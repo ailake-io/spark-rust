@@ -8,7 +8,7 @@ The Rust implementation delegates parsing to DataFusion's native timestamp
 provider after translating Spark datetime patterns. Audit found that lowercase
 `xx` offsets were translated as `%:z` (colon required), while Spark's pattern
 means `+HHMM`. The translator now uses Chrono `%z` for both `XX` and `xx`; a
-focused test covers that offset under a non-UTC session timezone, plus invalid
+focused SQL and Connect tests cover that offset under a non-UTC session timezone, plus invalid
 and NULL inputs. Other Spark pattern letters and invalid-pattern diagnostics
 still need broader differential checks.
 

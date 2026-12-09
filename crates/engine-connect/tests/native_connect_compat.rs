@@ -1,4 +1,6 @@
-use datafusion::arrow::array::{Array, Int32Array, Int64Array, NullArray, StringArray};
+use datafusion::arrow::array::{
+    Array, Int32Array, Int64Array, NullArray, StringArray, TimestampNanosecondArray,
+};
 use engine_connect::{proto, ConnectSession};
 
 fn sql_relation(query: &str) -> proto::Relation {
@@ -18,6 +20,20 @@ fn attribute(name: &str) -> proto::Expression {
             proto::expression::UnresolvedAttribute {
                 unparsed_identifier: name.to_owned(),
                 ..Default::default()
+            },
+        )),
+    }
+}
+
+fn string_literal(value: &str) -> proto::Expression {
+    proto::Expression {
+        common: None,
+        expr_type: Some(proto::expression::ExprType::Literal(
+            proto::expression::Literal {
+                data_type: None,
+                literal_type: Some(proto::expression::literal::LiteralType::String(
+                    value.to_owned(),
+                )),
             },
         )),
     }
@@ -155,6 +171,24 @@ async fn connect_assert_true_returns_null_and_fails_for_false_or_null() {
             .to_string()
             .contains("assert_true condition is not true"));
     }
+}
+
+#[tokio::test]
+async fn connect_try_to_timestamp_parses_spark_compact_timezone_offset() {
+    let plan = project(
+        sql_relation("SELECT '2024-01-02 03:04:05 -0800' AS value"),
+        vec![function(
+            "try_to_timestamp",
+            vec![attribute("value"), string_literal("yyyy-MM-dd HH:mm:ss xx")],
+        )],
+    );
+    let batches = execute(&ConnectSession::new(), plan).await;
+    let result = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<TimestampNanosecondArray>()
+        .expect("try_to_timestamp returns nanosecond timestamps");
+    assert_eq!(result.value(0), 1_704_193_445_000_000_000);
 }
 
 #[tokio::test]
