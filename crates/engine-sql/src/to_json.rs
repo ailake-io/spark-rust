@@ -175,34 +175,119 @@ impl ToJsonFunction {
         }
     }
 
-    fn ignore_null_fields(options: Option<&MapArray>, row: usize) -> Result<bool> {
+    fn date_format_to_chrono(pattern: &str) -> Result<String> {
+        let characters = pattern.chars().collect::<Vec<_>>();
+        let mut chrono = String::new();
+        let mut index = 0;
+        while index < characters.len() {
+            let character = characters[index];
+            if character == '\'' {
+                if characters.get(index + 1) == Some(&'\'') {
+                    chrono.push('\'');
+                    index += 2;
+                    continue;
+                }
+                index += 1;
+                let mut closed = false;
+                while index < characters.len() {
+                    if characters[index] == '\'' {
+                        if characters.get(index + 1) == Some(&'\'') {
+                            chrono.push('\'');
+                            index += 2;
+                        } else {
+                            index += 1;
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        Self::push_chrono_literal(&mut chrono, characters[index]);
+                        index += 1;
+                    }
+                }
+                if !closed {
+                    return Err(DataFusionError::Execution(format!(
+                        "to_json option dateFormat has an unterminated quoted literal: {pattern}"
+                    )));
+                }
+                continue;
+            }
+            if character.is_ascii_alphabetic() {
+                let start = index;
+                while characters.get(index) == Some(&character) {
+                    index += 1;
+                }
+                let width = index - start;
+                let directive = match (character, width) {
+                    ('y', 1) => "%-Y",
+                    ('y', 2) => "%y",
+                    ('y', 4) => "%Y",
+                    ('M', 1) => "%-m",
+                    ('M', 2) => "%m",
+                    ('d', 1) => "%-d",
+                    ('d', 2) => "%d",
+                    _ => {
+                        return Err(DataFusionError::Execution(format!(
+                            "to_json option dateFormat uses unsupported Spark pattern field {character} repeated {width} times"
+                        )));
+                    }
+                };
+                chrono.push_str(directive);
+                continue;
+            }
+            Self::push_chrono_literal(&mut chrono, character);
+            index += 1;
+        }
+        if chrono.is_empty() {
+            return Err(DataFusionError::Execution(
+                "to_json option dateFormat must not be empty".into(),
+            ));
+        }
+        Ok(chrono)
+    }
+
+    fn push_chrono_literal(output: &mut String, character: char) {
+        if character == '%' {
+            output.push_str("%%");
+        } else {
+            output.push(character);
+        }
+    }
+
+    fn row_options(options: Option<&MapArray>, row: usize) -> Result<(bool, Option<String>)> {
         let Some(options) = options else {
-            return Ok(true);
+            return Ok((true, None));
         };
         if options.is_null(row) {
-            return Ok(true);
+            return Ok((true, None));
         }
         let offsets = options.value_offsets();
         let keys = options.keys();
         let values = options.values();
+        let mut ignore_nulls = true;
+        let mut date_format = None;
         for index in offsets[row] as usize..offsets[row + 1] as usize {
             let Some(key) = Self::string_at(keys.as_ref(), index) else {
                 continue;
             };
             if key.eq_ignore_ascii_case("ignoreNullFields") {
                 let Some(value) = Self::string_at(values.as_ref(), index) else {
-                    return Ok(true);
+                    ignore_nulls = true;
+                    continue;
                 };
-                return match value.trim().to_ascii_lowercase().as_str() {
-                    "true" => Ok(true),
-                    "false" => Ok(false),
+                ignore_nulls = match value.trim().to_ascii_lowercase().as_str() {
+                    "true" => true,
+                    "false" => false,
                     _ => Err(DataFusionError::Execution(format!(
                         "to_json option ignoreNullFields expects true or false, got {value}"
-                    ))),
+                    )))?,
                 };
+            } else if key.eq_ignore_ascii_case("dateFormat") {
+                if let Some(value) = Self::string_at(values.as_ref(), index) {
+                    date_format = Some(Self::date_format_to_chrono(value)?);
+                }
             }
         }
-        Ok(true)
+        Ok((ignore_nulls, date_format))
     }
 }
 
@@ -260,6 +345,11 @@ impl ScalarUDFImpl for ToJsonFunction {
                 "to_json input exceeds local batch limit of {MAX_ROWS_PER_BATCH} rows"
             )));
         }
+        if rows == 0 {
+            return Ok(ColumnarValue::Array(
+                datafusion::arrow::array::new_empty_array(&DataType::Utf8),
+            ));
+        }
 
         let input = args.args[0].clone().into_array(rows)?;
         if input.get_array_memory_size() > MAX_INPUT_BYTES_PER_BATCH {
@@ -285,14 +375,27 @@ impl ScalarUDFImpl for ToJsonFunction {
             })
             .transpose()?;
 
-        let encoder_options = [
-            EncoderOptions::default().with_explicit_nulls(false),
-            EncoderOptions::default().with_explicit_nulls(true),
-        ];
-        let mut encoders = Vec::with_capacity(2);
-        for options in &encoder_options {
-            encoders.push(make_encoder(&input_field, input.as_ref(), options)?);
-        }
+        let fixed_options =
+            args.args.len() != 2 || matches!(args.args[1], ColumnarValue::Scalar(_));
+        let fixed_row_options = if fixed_options {
+            Some(Self::row_options(options_map, 0)?)
+        } else {
+            None
+        };
+        let fixed_encoder_options =
+            fixed_row_options
+                .as_ref()
+                .map(|(ignore_nulls, date_format)| {
+                    let mut options = EncoderOptions::default().with_explicit_nulls(!ignore_nulls);
+                    if let Some(format) = date_format {
+                        options = options.with_date_format(format.clone());
+                    }
+                    options
+                });
+        let mut fixed_encoder = fixed_encoder_options
+            .as_ref()
+            .map(|options| make_encoder(&input_field, input.as_ref(), options))
+            .transpose()?;
 
         let mut builder = StringBuilder::with_capacity(rows, 1024);
         let mut output_bytes = 0usize;
@@ -302,9 +405,21 @@ impl ScalarUDFImpl for ToJsonFunction {
                 builder.append_null();
                 continue;
             }
-            let ignore_nulls = Self::ignore_null_fields(options_map, row)?;
+            let (ignore_nulls, date_format) = match &fixed_row_options {
+                Some(options) => options.clone(),
+                None => Self::row_options(options_map, row)?,
+            };
             buffer.clear();
-            encoders[usize::from(!ignore_nulls)].encode(row, &mut buffer);
+            if let Some(encoder) = fixed_encoder.as_mut() {
+                encoder.encode(row, &mut buffer);
+            } else {
+                let mut options = EncoderOptions::default().with_explicit_nulls(!ignore_nulls);
+                if let Some(format) = date_format {
+                    options = options.with_date_format(format);
+                }
+                let mut encoder = make_encoder(&input_field, input.as_ref(), &options)?;
+                encoder.encode(row, &mut buffer);
+            }
             if buffer.len() > MAX_OUTPUT_BYTES_PER_VALUE {
                 return Err(DataFusionError::Execution(format!(
                     "to_json output exceeds local per-value limit of {MAX_OUTPUT_BYTES_PER_VALUE} bytes"

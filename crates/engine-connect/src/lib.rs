@@ -1626,9 +1626,9 @@ impl ConnectSession {
         support: Option<f64>,
     ) -> Result<NativeQuery, ConnectError> {
         let support = support.unwrap_or(0.01);
-        if !support.is_finite() || !(1e-4..=1.0).contains(&support) {
+        if !support.is_finite() || support <= 1e-4 || support > 1.0 {
             return Err(ConnectError::UnsupportedPlan(format!(
-                "freqItems support must be in [1e-4, 1], received {support}"
+                "freqItems support must be greater than 1e-4 and at most 1, received {support}"
             )));
         }
         let capacity = (1.0 / support) as usize;

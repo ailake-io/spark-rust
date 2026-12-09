@@ -15,6 +15,7 @@ mod byte_lengths;
 mod cardinality;
 mod collect_aggregates;
 mod conv;
+mod count_distinct;
 mod decode;
 mod encode;
 mod find_in_set;
@@ -16416,6 +16417,7 @@ impl NativeSession {
             .with_default_features()
             .with_spark_features()
             .with_analyzer_rule(Arc::new(NormalizeDistinctMapsRule))
+            .with_analyzer_rule(Arc::new(count_distinct::SparkCountDistinctRule))
             .with_analyzer_rule(Arc::new(SparkRegexOperatorRule))
             .with_analyzer_rule(Arc::new(SparkClockAliasesRule))
             .with_analyzer_rule(Arc::new(SparkArraysZipNamesRule))

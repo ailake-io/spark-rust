@@ -31,6 +31,21 @@ fn approx_quantile(input: proto::Relation, columns: &[&str]) -> proto::Plan {
     }
 }
 
+fn freq_items(input: proto::Relation, support: f64) -> proto::Plan {
+    proto::Plan {
+        op_type: Some(proto::plan::OpType::Root(proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::FreqItems(Box::new(
+                proto::StatFreqItems {
+                    input: Some(Box::new(input)),
+                    cols: vec!["value".to_owned()],
+                    support: Some(support),
+                },
+            ))),
+        })),
+    }
+}
+
 fn local_relation_with_duplicate_case_names() -> proto::Relation {
     let schema = Arc::new(Schema::new(vec![
         Field::new("Value", DataType::Int32, false),
@@ -168,4 +183,21 @@ async fn approx_quantile_resolves_unicode_case_variants() {
         .downcast_ref::<Float64Array>()
         .expect("quantile values");
     assert_eq!(values.values(), &[7.0, 7.0, 7.0]);
+}
+
+#[tokio::test]
+async fn freq_items_rejects_support_equal_to_minimum_boundary() {
+    let session = ConnectSession::new();
+    let result = session
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(freq_items(
+                sql_relation("SELECT * FROM (VALUES (1), (2)) AS t(value)"),
+                1e-4,
+            )),
+            ..Default::default()
+        })
+        .await;
+
+    let error = result.expect_err("freqItems support must be strictly greater than 1e-4");
+    assert!(error.to_string().contains("greater than 1e-4"), "{error}");
 }

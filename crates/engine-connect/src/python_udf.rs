@@ -2298,9 +2298,31 @@ fn json_to_decimal(value: &Value, precision: u8, scale: i8) -> Result<Option<i12
             "Python UDF Decimal value exceeds declared precision {precision}"
         )));
     }
-    let magnitude = digits.parse::<i128>().map_err(|_| {
+    let mut magnitude = digits.parse::<i128>().map_err(|_| {
         DataFusionError::Execution("Python UDF Decimal value exceeds the local i128 range".into())
     })?;
+    // Spark Decimal.changePrecision uses ROUND_HALF_UP when converting a
+    // Python UDF result to its declared DecimalType. Truncating here changed
+    // values such as Decimal("1.235") returned as DECIMAL(5, 2) to 1.23.
+    if fraction.len() > scale && fraction.as_bytes()[scale] >= b'5' {
+        magnitude = magnitude.checked_add(1).ok_or_else(|| {
+            DataFusionError::Execution(
+                "Python UDF Decimal value exceeds the local i128 range".into(),
+            )
+        })?;
+    }
+    let rounded_digits = magnitude.to_string();
+    let significant = rounded_digits.trim_start_matches('0');
+    let significant_digits = if significant.is_empty() {
+        1
+    } else {
+        significant.len()
+    };
+    if significant_digits > precision as usize {
+        return Err(DataFusionError::Execution(format!(
+            "Python UDF Decimal value exceeds declared precision {precision}"
+        )));
+    }
     Ok(Some(if negative { -magnitude } else { magnitude }))
 }
 

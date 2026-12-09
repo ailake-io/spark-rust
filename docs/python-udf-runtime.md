@@ -19,8 +19,8 @@ path does not use the JVM bridge.
 - `DecimalType` values use exact decimal strings across the worker boundary and
   arrive in Python as `decimal.Decimal`; UDF results must also be finite
   `decimal.Decimal` values or `None`. Values with more fractional digits than
-  the declared SQL scale are truncated toward zero, and results exceeding the
-  declared precision fail with an execution error.
+  the declared SQL scale are rescaled with Spark's `ROUND_HALF_UP` behavior;
+  results exceeding the declared precision fail with an execution error.
 - `BinaryType` values arrive as Python `bytes`; the UDF may return `bytes`,
   `bytearray`, or `None`. Bytes travel in a JSON-safe hexadecimal marker, with
   a 32 MiB limit per binary value and the existing 64 MiB limit per batch.
