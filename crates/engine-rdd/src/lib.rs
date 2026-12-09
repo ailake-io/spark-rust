@@ -1571,6 +1571,12 @@ where
         P: AsRef<Path>,
     {
         let path = path.as_ref();
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent).map_err(|error| RddError::Io(error.to_string()))?;
+        }
         std::fs::create_dir(path).map_err(|error| RddError::Io(error.to_string()))?;
         let result = (|| {
             for partition in 0..self.partition_count {
@@ -5373,5 +5379,34 @@ mod tests {
             RddError::Process(message)
                 if message.contains("status") && message.contains("command detail")
         ));
+    }
+
+    #[test]
+    fn save_as_text_file_creates_missing_parent_directories() {
+        let root = std::env::temp_dir().join(format!(
+            "spark-rust-rdd-text-{}-{}-{}",
+            std::process::id(),
+            super::NEXT_RDD_ID.fetch_add(1, Ordering::Relaxed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        let output = root.join("nested").join("result");
+        let rdd = Rdd::parallelize(vec!["first", "second"], 2).expect("RDD creation");
+
+        rdd.save_as_text_file(&output).expect("save text output");
+
+        assert_eq!(
+            std::fs::read_to_string(output.join("part-00000")).expect("first part"),
+            "first\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(output.join("part-00001")).expect("second part"),
+            "second\n"
+        );
+        assert!(output.join("_SUCCESS").is_file());
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

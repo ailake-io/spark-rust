@@ -1,5 +1,14 @@
 # Roadmap
 
+## Spark SQL `nvl`
+
+Spark 4.3 defines `nvl(expr1, expr2)` as the first argument when non-NULL and
+the second otherwise; it has the same common-type and short-circuit behavior as
+`coalesce`. The native DataFusion Rust provider uses `CoalesceFunc`, including
+its Spark-oriented coercion rules and branch laziness. The focused test checks
+both selector outcomes, NULL preservation, non-evaluation of a failing fallback
+for a non-NULL first value, and numeric promotion. Focused SQL and Connect tests pass; wider differential coverage remains.
+
 ## Spark SQL `try_to_timestamp`
 
 Spark 4.3's `try_to_timestamp` always returns NULL for invalid input, including
@@ -8,8 +17,8 @@ The Rust implementation delegates parsing to DataFusion's native timestamp
 provider after translating Spark datetime patterns. Audit found that lowercase
 `xx` offsets were translated as `%:z` (colon required), while Spark's pattern
 means `+HHMM`. The translator now uses Chrono `%z` for both `XX` and `xx`; a
-focused SQL and Connect tests cover that offset under a non-UTC session timezone, plus invalid
-and NULL inputs. Other Spark pattern letters and invalid-pattern diagnostics
+Focused SQL and Connect tests cover that offset under a non-UTC session
+timezone, plus invalid and NULL inputs. Other Spark pattern letters and invalid-pattern diagnostics
 still need broader differential checks.
 
 ## Spark SQL `nvl2`

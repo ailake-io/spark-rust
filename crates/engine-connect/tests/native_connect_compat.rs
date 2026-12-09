@@ -192,6 +192,38 @@ async fn connect_try_to_timestamp_parses_spark_compact_timezone_offset() {
 }
 
 #[tokio::test]
+async fn connect_nvl_returns_first_non_null_value_and_null_when_both_are_null() {
+    let session = ConnectSession::new();
+    let plan = project(
+        sql_relation(
+            "SELECT CAST(NULL AS INT) AS first_value, CAST(7 AS INT) AS fallback UNION ALL SELECT CAST(5 AS INT) AS first_value, CAST(8 AS INT) AS fallback UNION ALL SELECT CAST(NULL AS INT) AS first_value, CAST(NULL AS INT) AS fallback",
+        ),
+        vec![function(
+            "nvl",
+            vec![attribute("first_value"), attribute("fallback")],
+        )],
+    );
+
+    let batches = execute(&session, plan).await;
+    let mut values = batches
+        .iter()
+        .flat_map(|batch| {
+            let values = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .expect("nvl returns the common INT type");
+            (0..values.len())
+                .map(|index| (!values.is_null(index)).then(|| values.value(index)))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(values.len(), 3);
+    values.sort_unstable();
+    assert_eq!(values, [None, Some(5), Some(7)]);
+}
+
+#[tokio::test]
 async fn connect_project_explode_and_posexplode_expand_maps() {
     let session = ConnectSession::new();
     let explode_plan = project(
