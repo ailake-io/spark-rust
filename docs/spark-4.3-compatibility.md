@@ -96,6 +96,8 @@ e [Rand](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala
 
 `arrays_overlap(a1, a2)` compara elementos após coerção para um tipo comum e preserva a regra ternária de NULL do Spark: sem interseção, listas não vazias com elemento NULL resultam em NULL; lista vazia resulta em `false`. Testes SQL e Connect incluem NaN e coerção INT/BIGINT. Tipos aninhados/collation e diagnósticos exatos permanecem parciais.
 
+`array_append` e `array_prepend` têm testes SQL e Connect para ordem, NULLs existentes, elemento NULL e array NULL. Os caminhos usam o provider nested padrão do DataFusion; coerção de tipos, arrays aninhados e diagnósticos ainda não foram comparados de forma diferencial.
+
 `DataFrame.observe` usa `CollectMetrics` no Spark Connect. O executor Rust
 preserva as linhas da relação e envia agregações escalares com alias em
 `ExecutePlanResponse.observed_metrics`. O caminho local aceita até 256
