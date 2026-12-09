@@ -221,8 +221,9 @@ differential coverage.
    de comparação diferencial.
    `array_position(array, element)` envolve o kernel Rust para propagar nulo
    quando o array ou elemento pesquisado é nulo, transformar “não encontrado”
-   em `0`, retornar `LONG` assinado e derivar a nulabilidade do resultado dos
-   dois argumentos. Coerções e comparação de valores aninhados ainda requerem
+   em `0`, retornar `LONG` assinado e converter o valor pesquisado para o tipo
+   do elemento do array. Testes cobrem duplicatas, NULL, NaN e coerção
+   INT→BIGINT; coerções de tipos complexos e diagnósticos ainda requerem
    auditoria diferencial.
    `array_distinct` usa o provider Rust do DataFusion com wrapper local que
    preserva o metadata do array e define a nulabilidade do resultado pela
@@ -622,7 +623,8 @@ Spark 4.3.
 `StatCov` e `StatCorr` usam agregadores nativos de covariância amostral e
 correlação de Pearson, preenchendo nulos com zero conforme a API estatística
 Spark; resultados indefinidos retornam zero para covariância e NaN para
-correlação.
+correlação. `StatCorr` também valida o método com a grafia exata `pearson`, como
+Spark 4.3; `PEARSON` e outras variações de caixa falham explicitamente.
 `StatApproxQuantile` retorna a matriz de arrays esperada pelo Connect e usa
 resumo Greenwald-Khanna com os parâmetros de erro e regras de consulta do Spark
 4.3. A execução ainda coleta a relação localmente; a combinação de resumos entre

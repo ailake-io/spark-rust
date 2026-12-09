@@ -13293,6 +13293,27 @@ impl ScalarUDFImpl for SparkArrayPositionFunction {
         if matches!(array.data_type(), DataType::Null) {
             result.resize(row_count, None);
         } else {
+            // `coerce_types` resolves a common element type during planning,
+            // but the runtime ColumnarValue can still carry the needle's
+            // original physical type (for example INT against ARRAY<BIGINT>).
+            // Catalyst casts both expressions to the common type before the
+            // ArrayPosition expression evaluates them. Mirror that cast here
+            // before delegating to DataFusion's nested-array search kernel.
+            let array_element_type = match array.data_type() {
+                DataType::List(field)
+                | DataType::LargeList(field)
+                | DataType::FixedSizeList(field, _) => field.data_type(),
+                other => {
+                    return Err(DataFusionError::Plan(format!(
+                        "array_position expects an array, got {other}"
+                    )));
+                }
+            };
+            let element = if element.data_type() == array_element_type {
+                element
+            } else {
+                datafusion::arrow::compute::cast(&element, array_element_type)?
+            };
             let inner_args = ScalarFunctionArgs {
                 args: vec![
                     ColumnarValue::Array(std::sync::Arc::clone(&array)),

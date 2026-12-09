@@ -2539,7 +2539,9 @@ impl ConnectSession {
                 }
                 Some(proto::relation::RelType::Corr(correlation)) => {
                     let method = correlation.method.as_deref().unwrap_or("pearson");
-                    if !method.eq_ignore_ascii_case("pearson") {
+                    // Spark 4.3's StatFunctions validates `method == "pearson"`
+                    // exactly; accepting casing variants silently diverges.
+                    if method != "pearson" {
                         return Err(ConnectError::UnsupportedPlan(format!(
                             "native StatCorr supports Pearson only, received {method}"
                         )));

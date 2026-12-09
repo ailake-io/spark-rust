@@ -5437,6 +5437,52 @@ mod tests {
     }
 
     #[test]
+    fn zip_with_unique_id_uses_partition_stride_without_counting_parent() {
+        let computed = Arc::new(AtomicUsize::new(0));
+        let computed_by_partition = Arc::clone(&computed);
+        let rdd = Rdd::parallelize((0..7).collect::<Vec<_>>(), 5)
+            .expect("RDD creation")
+            .map_partitions_with_index(move |partition, values| {
+                computed_by_partition.fetch_add(1, Ordering::SeqCst);
+                values.into_iter().map(|value| (partition, value)).collect()
+            });
+
+        let with_ids = rdd.zip_with_unique_id();
+        // Unlike zipWithIndex, unique IDs need no construction-time count job.
+        assert_eq!(computed.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            with_ids.collect().expect("unique IDs"),
+            vec![
+                ((0, 0), 0),
+                ((0, 1), 5),
+                ((1, 2), 1),
+                ((1, 3), 6),
+                ((2, 4), 2),
+                ((3, 5), 3),
+                ((4, 6), 4),
+            ]
+        );
+        // Every source partition is evaluated once when output is collected.
+        assert_eq!(computed.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn zip_with_unique_id_handles_empty_partitions_and_empty_input() {
+        let with_empty_partitions = Rdd::parallelize(vec![10, 20], 4)
+            .expect("RDD with empty partitions")
+            .zip_with_unique_id();
+        assert_eq!(
+            with_empty_partitions.collect().expect("unique IDs"),
+            vec![(10, 0), (20, 1)]
+        );
+
+        let empty = Rdd::<i32>::parallelize(Vec::new(), 3)
+            .expect("empty RDD")
+            .zip_with_unique_id();
+        assert!(empty.collect().expect("empty unique IDs").is_empty());
+    }
+
+    #[test]
     fn keyed_ordered_actions_select_and_order_by_key() {
         let rdd = Rdd::parallelize(vec![(3, "c"), (1, "a"), (2, "b"), (4, "d")], 3)
             .expect("RDD creation");

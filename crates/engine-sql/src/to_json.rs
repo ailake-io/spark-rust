@@ -5,7 +5,7 @@
 
 use datafusion::arrow::array::{Array, ArrayRef, MapArray, StringArray, StringBuilder};
 use datafusion::arrow::datatypes::{DataType, Field};
-use datafusion::arrow::json::writer::{make_encoder, EncoderOptions};
+use datafusion::arrow::json::writer::{EncoderOptions, make_encoder};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
@@ -279,15 +279,87 @@ impl ToJsonFunction {
         }
     }
 
+    fn option_boolean(options: &MapArray, key: &str, row: usize, default: bool) -> Result<bool> {
+        let offsets = options.value_offsets();
+        let keys = options.keys();
+        let values = options.values();
+        for index in offsets[row] as usize..offsets[row + 1] as usize {
+            if Self::string_at(keys.as_ref(), index)
+                .is_some_and(|found| found.eq_ignore_ascii_case(key))
+            {
+                let Some(value) = Self::string_at(values.as_ref(), index) else {
+                    return Ok(default);
+                };
+                return match value.trim().to_ascii_lowercase().as_str() {
+                    "true" => Ok(true),
+                    "false" => Ok(false),
+                    _ => Err(DataFusionError::Execution(format!(
+                        "to_json option {key} expects true or false, got {value}"
+                    ))),
+                };
+            }
+        }
+        Ok(default)
+    }
+
+    fn sort_json_object_keys(value: serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Object(object) => {
+                let mut fields = object.into_iter().collect::<Vec<_>>();
+                fields.sort_by(|left, right| left.0.encode_utf16().cmp(right.0.encode_utf16()));
+                let mut sorted = serde_json::Map::new();
+                for (key, value) in fields {
+                    sorted.insert(key, Self::sort_json_object_keys(value));
+                }
+                serde_json::Value::Object(sorted)
+            }
+            serde_json::Value::Array(values) => serde_json::Value::Array(
+                values
+                    .into_iter()
+                    .map(Self::sort_json_object_keys)
+                    .collect(),
+            ),
+            other => other,
+        }
+    }
+
+    fn escape_non_ascii_json(input: &str) -> String {
+        let mut output = String::with_capacity(input.len());
+        let mut in_string = false;
+        let mut escaped = false;
+        for character in input.chars() {
+            if in_string && !escaped && character as u32 > 0x7f {
+                let mut utf16 = [0u16; 2];
+                for unit in character.encode_utf16(&mut utf16).iter() {
+                    output.push_str(&format!("\\u{unit:04X}"));
+                }
+                continue;
+            }
+            output.push(character);
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if character == '\\' {
+                    escaped = true;
+                } else if character == '"' {
+                    in_string = false;
+                }
+            } else if character == '"' {
+                in_string = true;
+            }
+        }
+        output
+    }
+
     fn row_options(
         options: Option<&MapArray>,
         row: usize,
-    ) -> Result<(bool, Option<String>, Option<String>)> {
+    ) -> Result<(bool, Option<String>, Option<String>, bool, bool)> {
         let Some(options) = options else {
-            return Ok((true, None, None));
+            return Ok((true, None, None, false, false));
         };
         if options.is_null(row) {
-            return Ok((true, None, None));
+            return Ok((true, None, None, false, false));
         }
         let offsets = options.value_offsets();
         let keys = options.keys();
@@ -321,7 +393,16 @@ impl ToJsonFunction {
                 }
             }
         }
-        Ok((ignore_nulls, date_format, timestamp_format))
+        let sort_keys = Self::option_boolean(options, "sortKeys", row, false)?;
+        let escape_non_ascii =
+            Self::option_boolean(options, "writeNonAsciiCharacterAsCodePoint", row, false)?;
+        Ok((
+            ignore_nulls,
+            date_format,
+            timestamp_format,
+            sort_keys,
+            escape_non_ascii,
+        ))
     }
 }
 
@@ -416,19 +497,18 @@ impl ScalarUDFImpl for ToJsonFunction {
         } else {
             None
         };
-        let fixed_encoder_options =
-            fixed_row_options
-                .as_ref()
-                .map(|(ignore_nulls, date_format, timestamp_format)| {
-                    let mut options = EncoderOptions::default().with_explicit_nulls(!ignore_nulls);
-                    if let Some(format) = date_format {
-                        options = options.with_date_format(format.clone());
-                    }
-                    if let Some(format) = timestamp_format {
-                        options = options.with_timestamp_format(format.clone());
-                    }
-                    options
-                });
+        let fixed_encoder_options = fixed_row_options.as_ref().map(
+            |(ignore_nulls, date_format, timestamp_format, _sort_keys, _escape_non_ascii)| {
+                let mut options = EncoderOptions::default().with_explicit_nulls(!ignore_nulls);
+                if let Some(format) = date_format {
+                    options = options.with_date_format(format.clone());
+                }
+                if let Some(format) = timestamp_format {
+                    options = options.with_timestamp_format(format.clone());
+                }
+                options
+            },
+        );
         let mut fixed_encoder = fixed_encoder_options
             .as_ref()
             .map(|options| make_encoder(&input_field, input.as_ref(), options))
@@ -442,10 +522,11 @@ impl ScalarUDFImpl for ToJsonFunction {
                 builder.append_null();
                 continue;
             }
-            let (ignore_nulls, date_format, timestamp_format) = match &fixed_row_options {
-                Some(options) => options.clone(),
-                None => Self::row_options(options_map, row)?,
-            };
+            let (ignore_nulls, date_format, timestamp_format, sort_keys, escape_non_ascii) =
+                match &fixed_row_options {
+                    Some(options) => options.clone(),
+                    None => Self::row_options(options_map, row)?,
+                };
             buffer.clear();
             if let Some(encoder) = fixed_encoder.as_mut() {
                 encoder.encode(row, &mut buffer);
@@ -460,12 +541,44 @@ impl ScalarUDFImpl for ToJsonFunction {
                 let mut encoder = make_encoder(&input_field, input.as_ref(), &options)?;
                 encoder.encode(row, &mut buffer);
             }
-            if buffer.len() > MAX_OUTPUT_BYTES_PER_VALUE {
+            let json = std::str::from_utf8(&buffer).map_err(|error| {
+                DataFusionError::Execution(format!("to_json produced invalid UTF-8: {error}"))
+            })?;
+            let sorted_json = if sort_keys {
+                let parsed: serde_json::Value = serde_json::from_str(json).map_err(|error| {
+                    DataFusionError::Execution(format!(
+                        "to_json could not sort generated JSON object keys: {error}"
+                    ))
+                })?;
+                Some(
+                    serde_json::to_string(&Self::sort_json_object_keys(parsed)).map_err(
+                        |error| {
+                            DataFusionError::Execution(format!(
+                                "to_json could not encode sorted JSON: {error}"
+                            ))
+                        },
+                    )?,
+                )
+            } else {
+                None
+            };
+            let escaped_json = if escape_non_ascii {
+                Some(Self::escape_non_ascii_json(
+                    sorted_json.as_deref().unwrap_or(json),
+                ))
+            } else {
+                None
+            };
+            let json = escaped_json
+                .as_deref()
+                .or(sorted_json.as_deref())
+                .unwrap_or(json);
+            if json.len() > MAX_OUTPUT_BYTES_PER_VALUE {
                 return Err(DataFusionError::Execution(format!(
                     "to_json output exceeds local per-value limit of {MAX_OUTPUT_BYTES_PER_VALUE} bytes"
                 )));
             }
-            output_bytes = output_bytes.checked_add(buffer.len()).ok_or_else(|| {
+            output_bytes = output_bytes.checked_add(json.len()).ok_or_else(|| {
                 DataFusionError::Execution("to_json output size overflowed".into())
             })?;
             if output_bytes > MAX_OUTPUT_BYTES_PER_BATCH {
@@ -473,9 +586,6 @@ impl ScalarUDFImpl for ToJsonFunction {
                     "to_json output exceeds local batch limit of {MAX_OUTPUT_BYTES_PER_BATCH} bytes"
                 )));
             }
-            let json = std::str::from_utf8(&buffer).map_err(|error| {
-                DataFusionError::Execution(format!("to_json produced invalid UTF-8: {error}"))
-            })?;
             builder.append_value(json);
         }
         let output = Arc::new(builder.finish()) as ArrayRef;
