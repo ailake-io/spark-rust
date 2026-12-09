@@ -94,6 +94,8 @@ e [Rand](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala
 
 `array_compact(array)` usa uma UDF Rust que remove somente elementos NULL do nível externo, mantendo array NULL e valores nulos em arrays internos. Testes SQL e Connect cobrem esses casos; a UDF aceita Arrow List/LargeList e tem limite local de 8 milhões de elementos de saída. Outros tipos Arrow, coerção e diagnósticos permanecem pendentes.
 
+`arrays_overlap(a1, a2)` compara elementos após coerção para um tipo comum e preserva a regra ternária de NULL do Spark: sem interseção, listas não vazias com elemento NULL resultam em NULL; lista vazia resulta em `false`. Testes SQL e Connect incluem NaN e coerção INT/BIGINT. Tipos aninhados/collation e diagnósticos exatos permanecem parciais.
+
 `DataFrame.observe` usa `CollectMetrics` no Spark Connect. O executor Rust
 preserva as linhas da relação e envia agregações escalares com alias em
 `ExecutePlanResponse.observed_metrics`. O caminho local aceita até 256

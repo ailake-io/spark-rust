@@ -14295,32 +14295,17 @@ impl ScalarUDFImpl for SparkArraysOverlapFunction {
         let [left, right] = take_function_args(self.name(), args.args)?;
         let left = left.to_array(row_count)?;
         let right = right.to_array(row_count)?;
-        let left_type = match left.data_type() {
-            DataType::List(_) | DataType::LargeList(_) => left.data_type().clone(),
-            DataType::Null => match right.data_type() {
-                DataType::LargeList(field) => DataType::LargeList(std::sync::Arc::clone(field)),
-                DataType::List(field) => DataType::List(std::sync::Arc::clone(field)),
-                _ => DataType::List(std::sync::Arc::new(
-                    datafusion::arrow::datatypes::Field::new("item", DataType::Null, true),
-                )),
-            },
-            other => {
-                return Err(DataFusionError::Internal(format!(
-                    "unexpected arrays_overlap input type {other}"
-                )));
-            }
+        let coerced_types = self.coerce_types(&[
+            left.data_type().clone(),
+            right.data_type().clone(),
+        ])?;
+        let [left_type, right_type] = coerced_types.as_slice() else {
+            return Err(DataFusionError::Internal(
+                "arrays_overlap coercion returned an unexpected number of types".into(),
+            ));
         };
-        let right_type = match right.data_type() {
-            DataType::List(_) | DataType::LargeList(_) => right.data_type().clone(),
-            DataType::Null => left_type.clone(),
-            other => {
-                return Err(DataFusionError::Internal(format!(
-                    "unexpected arrays_overlap input type {other}"
-                )));
-            }
-        };
-        let left = cast(&left, &left_type)?;
-        let right = cast(&right, &right_type)?;
+        let left = cast(&left, left_type)?;
+        let right = cast(&right, right_type)?;
         let mut results = Vec::with_capacity(row_count);
         for row in 0..row_count {
             let (left_values, left_null) = match left.data_type() {
