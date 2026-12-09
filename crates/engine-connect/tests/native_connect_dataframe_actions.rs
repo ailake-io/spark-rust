@@ -91,6 +91,31 @@ async fn drop_rows(column: &str) -> Vec<datafusion::arrow::record_batch::RecordB
         .expect("DataFrameNaFunctions.drop should execute")
 }
 
+async fn deduplicated_rows() -> Vec<datafusion::arrow::record_batch::RecordBatch> {
+    let relation = proto::Relation {
+        common: None,
+        rel_type: Some(proto::relation::RelType::Deduplicate(Box::new(
+            proto::Deduplicate {
+                input: Some(Box::new(sql_relation(
+                    "SELECT CAST(NULL AS INT) AS key, 'null' AS label UNION ALL SELECT CAST(NULL AS INT) AS key, 'null' AS label UNION ALL SELECT 1 AS key, 'one' AS label UNION ALL SELECT 1 AS key, 'one' AS label",
+                ))),
+                column_names: vec!["key".into()],
+                all_columns_as_keys: None,
+                within_watermark: Some(false),
+            },
+        ))),
+    };
+    ConnectSession::new()
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(proto::Plan {
+                op_type: Some(proto::plan::OpType::Root(relation)),
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("DataFrame.dropDuplicates should execute")
+}
+
 #[tokio::test]
 async fn dataframe_is_empty_probe_keeps_rows_without_projected_columns() {
     assert_eq!(row_count("SELECT 1 AS value WHERE false").await, 0);
@@ -160,4 +185,13 @@ async fn dataframe_na_drop_filters_nulls_and_nan_in_selected_columns() {
             1
         );
     }
+}
+
+#[tokio::test]
+async fn dataframe_drop_duplicates_keeps_one_row_per_nullable_key() {
+    let batches = deduplicated_rows().await;
+    assert_eq!(
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+        2
+    );
 }
