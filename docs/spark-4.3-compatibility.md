@@ -100,6 +100,12 @@ e [Rand](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala
 
 `array_distinct` tem testes SQL e Connect para manter a primeira ocorrência, remover duplicatas, reter um NULL e propagar array NULL. Igualdade para NaN/tipos complexos, coerções e diagnósticos continuam em auditoria.
 
+`array_min` e `array_max` usam UDFs Rust próprias. Testes SQL e Connect verificam seleção min/max em INT e STRING, NULLs internos/externos, arrays vazios e a ordenação de NaN prevista pelo Spark. Ordenação de tipos aninhados, coerções e diagnósticos permanecem parciais.
+
+`array_union` tem testes SQL e Connect para a ordem da primeira ocorrência ao combinar os arrays, remoção de duplicatas/NULLs repetidos e propagação de array NULL. O DataFusion nested provider ainda requer validação de coerção, igualdade de NaN/estruturas e diagnósticos.
+
+`array_intersect` e `array_except` têm testes SQL e Connect que verificam a ordem baseada no primeiro array, remoção de duplicatas, tratamento de elementos NULL e propagação de array NULL. Coerção, igualdade para NaN/valores complexos e diagnósticos do provider nested ainda não foram validados por completo.
+
 `DataFrame.observe` usa `CollectMetrics` no Spark Connect. O executor Rust
 preserva as linhas da relação e envia agregações escalares com alias em
 `ExecutePlanResponse.observed_metrics`. O caminho local aceita até 256
