@@ -41,6 +41,25 @@ async fn to_json_date_format_preserves_quoted_literals() {
 }
 
 #[tokio::test]
+async fn to_json_date_format_supports_textual_months_and_weekdays() {
+    let session = NativeSession::new();
+    let batches = session
+        .sql("SELECT to_json(named_struct('date', DATE '2024-03-05'), map('dateFormat', 'EEEE, MMMM d, yyyy')) AS json")
+        .await
+        .expect("textual dateFormat query should plan")
+        .collect()
+        .await
+        .expect("textual dateFormat query should execute");
+
+    let result = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("JSON string output");
+    assert_eq!(result.value(0), r#"{"date":"Tuesday, March 5, 2024"}"#);
+}
+
+#[tokio::test]
 async fn to_json_date_format_handles_zero_row_batches() {
     let session = NativeSession::new();
     let batches = session

@@ -221,10 +221,14 @@ impl ToJsonFunction {
                     ('y', 1) => "%-Y",
                     ('y', 2) => "%y",
                     ('y', 4) => "%Y",
-                    ('M', 1) => "%-m",
-                    ('M', 2) => "%m",
+                    ('M' | 'L', 1) => "%-m",
+                    ('M' | 'L', 2) => "%m",
+                    ('M' | 'L', 3) => "%b",
+                    ('M' | 'L', 4) => "%B",
                     ('d', 1) => "%-d",
                     ('d', 2) => "%d",
+                    ('E', 3) => "%a",
+                    ('E', 4) => "%A",
                     _ => {
                         return Err(DataFusionError::Execution(format!(
                             "to_json option dateFormat uses unsupported Spark pattern field {character} repeated {width} times"

@@ -3562,10 +3562,18 @@ impl ConnectSession {
                     let input = deduplicate.input.as_ref().ok_or_else(|| {
                         ConnectError::UnsupportedPlan("Deduplicate has no input".into())
                     })?;
-                    self.plan_relation(input)
-                        .await?
-                        .drop_duplicates(&deduplicate.column_names)
-                        .map_err(ConnectError::Sql)
+                    let query = self.plan_relation(input).await?;
+                    let case_sensitive = self
+                        .sql
+                        .get_spark_config("spark.sql.caseSensitive")
+                        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+                    let columns = resolve_connect_columns(
+                        &query.arrow_schema(),
+                        &deduplicate.column_names,
+                        case_sensitive,
+                        "dropDuplicates",
+                    )?;
+                    query.drop_duplicates(&columns).map_err(ConnectError::Sql)
                 }
                 Some(proto::relation::RelType::Sort(sort)) => {
                     let input = sort
@@ -4041,6 +4049,36 @@ fn resolve_approx_quantile_columns(
             _ => {
                 return Err(ConnectError::UnsupportedPlan(format!(
                     "approxQuantile column {name} is ambiguous under spark.sql.caseSensitive={case_sensitive}"
+                )));
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+fn resolve_connect_columns(
+    schema: &Schema,
+    columns: &[String],
+    case_sensitive: bool,
+    operation: &str,
+) -> Result<Vec<String>, ConnectError> {
+    let mut resolved = Vec::with_capacity(columns.len());
+    for name in columns {
+        let matches = schema
+            .fields()
+            .iter()
+            .filter(|field| spark_identifier_matches(field.name(), name, case_sensitive))
+            .collect::<Vec<_>>();
+        match matches.as_slice() {
+            [field] => resolved.push(field.name().clone()),
+            [] => {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "{operation} column {name:?} does not exist"
+                )));
+            }
+            _ => {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "{operation} column {name:?} is ambiguous under spark.sql.caseSensitive={case_sensitive}"
                 )));
             }
         }

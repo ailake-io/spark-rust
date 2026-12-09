@@ -1886,21 +1886,18 @@ where
             let worker = std::thread::Builder::new()
                 .name(format!("rdd-approx-{worker_index}"))
                 .spawn(move || loop {
-                    loop {
-                        if cancelled.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let partition = next_partition.fetch_add(1, Ordering::Relaxed);
-                        if partition >= parent.partition_count || cancelled.load(Ordering::Acquire)
-                        {
-                            break;
-                        }
-                        let result = parent
-                            .compute_partition(partition)
-                            .and_then(|values| map_partition(values));
-                        if sender.send((partition, result)).is_err() {
-                            break;
-                        }
+                    if cancelled.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let partition = next_partition.fetch_add(1, Ordering::Relaxed);
+                    if partition >= parent.partition_count || cancelled.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let result = parent
+                        .compute_partition(partition)
+                        .and_then(|values| map_partition(values));
+                    if sender.send((partition, result)).is_err() {
+                        break;
                     }
                 })
                 .map_err(|error| RddError::WorkerSpawn(error.to_string()))?;
@@ -2290,13 +2287,24 @@ where
     }
 
     /// Associa índices globais em ordem de partição e de elemento.
-    pub fn zip_with_index(&self) -> Rdd<(T, i64)> {
+    ///
+    /// Como em Spark, a construção dispara uma contagem de todas as partições
+    /// para calcular os prefixos. A saída ainda reavalia cada partição quando
+    /// materializada; portanto, a linhagem deve ser determinística entre os
+    /// dois passes.
+    pub fn zip_with_index(&self) -> Result<Rdd<(T, i64)>, RddError> {
         let parent = self.clone();
-        // Spark counts all preceding partitions once for zipWithIndex. Keep
-        // the equivalent local prefix sums so iterating output partitions does
-        // not repeatedly recompute every earlier partition (quadratic work).
-        let start_indices = Arc::new(Mutex::<Option<Result<Vec<i64>, RddError>>>::new(None));
-        Rdd {
+        // Spark runs countByPartition when zipWithIndex is constructed. Count
+        // every partition, including the last, then retain only each prefix.
+        let mut start_indices = Vec::with_capacity(parent.partition_count);
+        let mut offset = 0_i64;
+        for partition in 0..parent.partition_count {
+            start_indices.push(offset);
+            let partition_len = parent.compute_partition(partition)?.len();
+            offset = offset.wrapping_add(partition_len as i64);
+        }
+        let start_indices = Arc::new(start_indices);
+        Ok(Rdd {
             partition_count: self.partition_count,
             cache_clear: None,
             metadata: RddMetadata::new(),
@@ -2304,29 +2312,7 @@ where
                 if requested >= parent.partition_count {
                     return Err(RddError::PartitionOutOfBounds(requested));
                 }
-                let mut cached = start_indices.lock().map_err(|_| RddError::CachePoisoned)?;
-                if cached.is_none() {
-                    let starts = (|| {
-                        let mut starts = Vec::with_capacity(parent.partition_count);
-                        let mut offset = 0_i64;
-                        for partition in 0..parent.partition_count {
-                            starts.push(offset);
-                            // The last partition's size cannot affect any
-                            // start index, matching Spark's count job.
-                            if partition + 1 < parent.partition_count {
-                                let partition_len = parent.compute_partition(partition)?.len();
-                                offset = offset.wrapping_add(partition_len as i64);
-                            }
-                        }
-                        Ok(starts)
-                    })();
-                    *cached = Some(starts);
-                }
-                let offset = match cached.as_ref().expect("start indices are cached") {
-                    Ok(starts) => starts[requested],
-                    Err(error) => return Err(error.clone()),
-                };
-                drop(cached);
+                let offset = start_indices[requested];
                 parent
                     .compute_partition(requested)?
                     .into_iter()
@@ -2337,7 +2323,7 @@ where
                     })
                     .collect()
             }),
-        }
+        })
     }
 
     /// Cria pares `(chave, elemento)` aplicando a função sem materializar o RDD.
@@ -5386,6 +5372,34 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[test]
+    fn zip_with_index_counts_every_partition_when_constructed() {
+        let computed = Arc::new(AtomicUsize::new(0));
+        let computed_by_partition = Arc::clone(&computed);
+        let rdd = Rdd::parallelize((0..7).collect::<Vec<_>>(), 3)
+            .expect("RDD creation")
+            .map_partitions_with_index(move |partition, values| {
+                computed_by_partition.fetch_add(1, Ordering::SeqCst);
+                values.into_iter().map(|value| (partition, value)).collect()
+            });
+
+        let indexed = rdd.zip_with_index().expect("zipWithIndex count job");
+        assert_eq!(computed.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            indexed.collect().expect("indexed values"),
+            vec![
+                ((0, 0), 0),
+                ((0, 1), 1),
+                ((0, 2), 2),
+                ((1, 3), 3),
+                ((1, 4), 4),
+                ((2, 5), 5),
+                ((2, 6), 6),
+            ]
+        );
+        assert_eq!(computed.load(Ordering::SeqCst), 6);
+    }
 
     #[test]
     fn keyed_ordered_actions_select_and_order_by_key() {

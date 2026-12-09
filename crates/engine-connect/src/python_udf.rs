@@ -2328,7 +2328,7 @@ fn json_to_decimal(value: &Value, precision: u8, scale: i8) -> Result<Option<i12
 
 #[cfg(test)]
 mod tests {
-    use super::{validate_python_command_size, MAX_PYTHON_UDF_BATCH_BYTES};
+    use super::{json_to_decimal, validate_python_command_size, MAX_PYTHON_UDF_BATCH_BYTES};
 
     #[test]
     fn row_python_udf_rejects_commands_over_local_batch_limit() {
@@ -2340,5 +2340,21 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("Python UDF oversized command"));
         assert!(message.contains("local limit"));
+    }
+
+    #[test]
+    fn python_udf_decimal_rescaling_uses_half_up_and_checks_precision_after_rounding() {
+        let decimal = |value: &str| serde_json::json!({"__spark_decimal__": value});
+
+        assert_eq!(json_to_decimal(&decimal("1.235"), 5, 2).unwrap(), Some(124));
+        assert_eq!(json_to_decimal(&decimal("1.234"), 5, 2).unwrap(), Some(123));
+        assert_eq!(
+            json_to_decimal(&decimal("-1.235"), 5, 2).unwrap(),
+            Some(-124)
+        );
+
+        let error = json_to_decimal(&decimal("9.995"), 3, 2)
+            .expect_err("rounding into a fourth significant digit must exceed precision");
+        assert!(error.to_string().contains("exceeds declared precision"));
     }
 }

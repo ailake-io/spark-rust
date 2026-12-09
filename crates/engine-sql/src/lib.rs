@@ -15464,10 +15464,22 @@ fn zero_null_value(
     use datafusion::common::ScalarValue;
     use datafusion::logical_expr::ColumnarValue;
 
+    fn is_numeric_zero(value: &ScalarValue, zero: &ScalarValue) -> bool {
+        match value {
+            // IEEE 754 compares negative and positive zero as equal. ScalarValue's
+            // derived equality may preserve the sign bit, while Spark's numeric
+            // equality in nullifzero treats both representations as zero.
+            ScalarValue::Float16(Some(value)) => value.to_f32() == 0.0,
+            ScalarValue::Float32(Some(value)) => *value == 0.0,
+            ScalarValue::Float64(Some(value)) => *value == 0.0,
+            _ => value == zero,
+        }
+    }
+
     match input {
         ColumnarValue::Scalar(value) => {
             let zero = ScalarValue::new_zero(&value.data_type())?;
-            if null_on_zero && value == zero {
+            if null_on_zero && is_numeric_zero(&value, &zero) {
                 Ok(ColumnarValue::Scalar(ScalarValue::try_new_null(
                     &value.data_type(),
                 )?))
@@ -15486,7 +15498,7 @@ fn zero_null_value(
             let values = (0..array.len())
                 .map(|index| {
                     let value = ScalarValue::try_from_array(&array, index)?;
-                    if null_on_zero && value == zero {
+                    if null_on_zero && is_numeric_zero(&value, &zero) {
                         Ok(null.clone())
                     } else if !null_on_zero && value.is_null() {
                         Ok(zero.clone())
@@ -16324,6 +16336,7 @@ pub enum NativeBatchWriteMode {
 #[derive(Clone)]
 pub struct NativeSession {
     context: SessionContext,
+    case_sensitive: Arc<AtomicBool>,
     timestamp_nanos_types_enabled: Arc<AtomicBool>,
     timestamp_type_ntz: Arc<AtomicBool>,
     pivot_max_values: Arc<AtomicUsize>,
@@ -16390,6 +16403,7 @@ impl NativeSession {
     }
 
     pub fn with_options(options: SparkSessionOptions) -> Self {
+        let case_sensitive = Arc::new(AtomicBool::new(false));
         let timestamp_nanos_types_enabled =
             Arc::new(AtomicBool::new(options.timestamp_nanos_types_enabled));
         let timestamp_type_ntz = Arc::new(AtomicBool::new(options.timestamp_type_ntz));
@@ -16943,6 +16957,7 @@ impl NativeSession {
         );
         Self {
             context,
+            case_sensitive,
             timestamp_nanos_types_enabled,
             timestamp_type_ntz,
             pivot_max_values,
@@ -16996,6 +17011,9 @@ impl NativeSession {
         let state_ref = self.context.state_ref();
         let state = state_ref.read();
         match key {
+            "spark.sql.caseSensitive" => {
+                Some(self.case_sensitive.load(Ordering::Relaxed).to_string())
+            }
             "spark.sql.ansi.enabled" => Some(
                 state
                     .config()
@@ -17053,6 +17071,19 @@ impl NativeSession {
 
     /// Atualiza configurações Spark que o executor nativo implementa.
     pub fn set_spark_config(&self, key: &str, value: &str) -> Result<()> {
+        if key == "spark.sql.caseSensitive" {
+            let enabled = match value.to_ascii_lowercase().as_str() {
+                "true" => true,
+                "false" => false,
+                _ => {
+                    return Err(DataFusionError::Configuration(format!(
+                        "Invalid boolean value for {key}: {value}"
+                    )));
+                }
+            };
+            self.case_sensitive.store(enabled, Ordering::Relaxed);
+            return Ok(());
+        }
         if key == "spark.sql.legacy.javaCharsets" || key == "spark.sql.legacy.codingErrorAction" {
             let enabled = match value.to_ascii_lowercase().as_str() {
                 "true" => true,
@@ -18048,17 +18079,24 @@ impl NativeQuery {
                 "dropDuplicates subset contains duplicate column names".into(),
             ));
         }
-        let groups = keys.iter().map(|name| col(name)).collect::<Vec<_>>();
+        let exact_column =
+            |name: &str| Expr::Column(datafusion::common::Column::new_unqualified(name));
+        let groups = keys
+            .iter()
+            .map(|name| exact_column(name))
+            .collect::<Vec<_>>();
         let aggregates = names
             .iter()
             .filter(|name| !key_set.contains(*name))
-            .map(|name| aggregate_functions::first_value(col(name), vec![]).alias(name))
+            .map(|name| aggregate_functions::first_value(exact_column(name), vec![]).alias(name))
             .collect::<Vec<_>>();
         let grouped = self.0.clone().aggregate(groups, aggregates)?;
         if names.is_empty() {
             Ok(Self(grouped))
         } else {
-            grouped.select(names.iter().map(|name| col(name))).map(Self)
+            grouped
+                .select(names.iter().map(|name| exact_column(name)))
+                .map(Self)
         }
     }
 
