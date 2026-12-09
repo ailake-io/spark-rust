@@ -1,5 +1,16 @@
 # Roadmap
 
+## Spark SQL `nullif`
+
+Spark 4.3 returns `NULL` when the arguments compare equal and otherwise returns
+the first argument, retaining its type even when comparison requires coercion
+(for example, `nullif(1, 2.1D)` has INT type). DataFusion's generic
+`Comparable` coercion promotes both arguments and can therefore change the
+result type. The native Rust provider now simplifies to a CASE expression that
+compares with Spark's normal equality coercion but preserves the original first
+operand and result type; focused coverage checks mixed numeric values, equality
+and NULL operands.
+
 ## Spark SQL `try_to_date`
 
 Spark datetime pattern `yy` parses years in the fixed range 2000–2099. Chrono's

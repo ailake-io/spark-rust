@@ -1,7 +1,7 @@
 use datafusion::arrow::array::{
     Array, Int32Array, Int64Array, NullArray, StringArray, TimestampNanosecondArray,
 };
-use engine_connect::{ConnectSession, proto};
+use engine_connect::{proto, ConnectSession};
 
 fn sql_relation(query: &str) -> proto::Relation {
     proto::Relation {
@@ -167,11 +167,9 @@ async fn connect_assert_true_returns_null_and_fails_for_false_or_null() {
             })
             .await
             .expect_err("false or NULL assert_true conditions fail");
-        assert!(
-            error
-                .to_string()
-                .contains("assert_true condition is not true")
-        );
+        assert!(error
+            .to_string()
+            .contains("assert_true condition is not true"));
     }
 }
 

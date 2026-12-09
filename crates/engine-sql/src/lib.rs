@@ -2952,6 +2952,139 @@ fn adjust_try_to_date_two_digit_years(
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
+struct SparkNullIfFunction {
+    signature: Signature,
+}
+
+impl SparkNullIfFunction {
+    fn new() -> Self {
+        Self {
+            signature: Signature::any(2, Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for SparkNullIfFunction {
+    fn name(&self) -> &str {
+        "nullif"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn coerce_types(&self, arg_types: &[DataType]) -> datafusion::common::Result<Vec<DataType>> {
+        if arg_types.len() != 2 {
+            return Err(DataFusionError::Plan(format!(
+                "nullif requires exactly two arguments, got {}",
+                arg_types.len()
+            )));
+        }
+        // Keep the original left type here. The equality expression created
+        // during simplification performs Spark's normal comparison coercion.
+        Ok(arg_types.to_vec())
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> datafusion::common::Result<DataType> {
+        if arg_types.len() != 2 {
+            return Err(DataFusionError::Plan(format!(
+                "nullif requires exactly two arguments, got {}",
+                arg_types.len()
+            )));
+        }
+        Ok(arg_types[0].clone())
+    }
+
+    fn return_field_from_args(
+        &self,
+        args: ReturnFieldArgs,
+    ) -> datafusion::common::Result<Arc<datafusion::arrow::datatypes::Field>> {
+        if args.arg_fields.len() != 2 {
+            return Err(DataFusionError::Plan(format!(
+                "nullif requires exactly two arguments, got {}",
+                args.arg_fields.len()
+            )));
+        }
+        Ok(Arc::new(
+            args.arg_fields[0].as_ref().clone().with_nullable(true),
+        ))
+    }
+
+    fn simplify(
+        &self,
+        args: Vec<Expr>,
+        _info: &datafusion::logical_expr::simplify::SimplifyContext,
+    ) -> datafusion::common::Result<datafusion::logical_expr::simplify::ExprSimplifyResult> {
+        use datafusion::logical_expr::simplify::ExprSimplifyResult;
+        if args.len() != 2 {
+            return Err(DataFusionError::Plan(format!(
+                "nullif requires exactly two arguments, got {}",
+                args.len()
+            )));
+        }
+        // Keep the UDF intact so constant folding cannot narrow either the
+        // first argument's type or its nullable metadata. The runtime path
+        // below applies comparison coercion only to temporary operands.
+        Ok(ExprSimplifyResult::Original(args))
+    }
+
+    fn invoke_with_args(
+        &self,
+        args: ScalarFunctionArgs,
+    ) -> datafusion::common::Result<ColumnarValue> {
+        use datafusion::arrow::array::{Array, BooleanArray};
+        use datafusion::arrow::compute::cast;
+        use datafusion::arrow::compute::kernels::nullif::nullif;
+        use datafusion::common::utils::take_function_args;
+        use datafusion::logical_expr::type_coercion::binary::comparison_coercion;
+
+        let [left, right] = take_function_args(self.name(), &args.args)?;
+        let left_type = left.data_type();
+        let right_type = right.data_type();
+        let compare_type = comparison_coercion(&left_type, &right_type).ok_or_else(|| {
+            DataFusionError::Plan(format!(
+                "nullif arguments {left_type} and {right_type} are not comparable"
+            ))
+        })?;
+        let scalar =
+            matches!(left, ColumnarValue::Scalar(_)) && matches!(right, ColumnarValue::Scalar(_));
+        let rows = if scalar { 1 } else { args.number_rows };
+        let left_original = left.clone().into_array(rows)?;
+        let left_compare = cast(left_original.as_ref(), &compare_type)?;
+        let right_original = right.clone().into_array(rows)?;
+        let right_compare = cast(right_original.as_ref(), &compare_type)?;
+        let equality = datafusion::physical_expr_common::datum::apply_cmp(
+            Operator::Eq,
+            &ColumnarValue::Array(left_compare),
+            &ColumnarValue::Array(right_compare),
+        )?;
+        let ColumnarValue::Array(equality) = equality else {
+            return Err(DataFusionError::Internal(
+                "nullif comparison did not return an array".into(),
+            ));
+        };
+        let equal = equality
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .ok_or_else(|| {
+                DataFusionError::Internal("nullif comparison did not return BOOLEAN".into())
+            })?;
+        let result = nullif(left_original.as_ref(), equal)?;
+        if scalar {
+            Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
+                &result, 0,
+            )?))
+        } else {
+            Ok(ColumnarValue::Array(result))
+        }
+    }
+
+    fn short_circuits(&self) -> bool {
+        true
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
 struct TryToTimeFunction {
     signature: Signature,
     inner: datafusion::functions::datetime::to_time::ToTimeFunc,
@@ -16147,6 +16280,11 @@ impl NativeSession {
                 cardinality::CardinalityFunction::new(name, Arc::clone(&legacy_size_of_null)),
             ));
         }
+        // Spark returns NULLIF's first operand type even when the comparison
+        // widens operands (for example INT versus DOUBLE). Keep comparison
+        // coercion inside the equality expression and preserve the left type.
+        context.deregister_udf("nullif");
+        context.register_udf(ScalarUDF::new_from_impl(SparkNullIfFunction::new()));
         // Spark skips NULL array elements and uses Spark's total ordering for
         // floating point NaN. Replace DataFusion's built-in providers here so
         // local SQL and Connect share the same native implementation.

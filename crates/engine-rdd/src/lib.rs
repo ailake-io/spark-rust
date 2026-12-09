@@ -2087,24 +2087,12 @@ where
         if count > spark_max_sample_size {
             return Err(RddError::SampleSizeOverflow);
         }
-        let mut values = self.collect()?;
-        if values.is_empty() {
+        let initial_count = self.count()?;
+        if initial_count == 0 {
             return Ok(Vec::new());
         }
-        if with_replacement {
-            let mut rng = JavaRandom::new(seed);
-            let mut output = Vec::new();
-            output
-                .try_reserve(count)
-                .map_err(|_| RddError::SampleSizeOverflow)?;
-            for _ in 0..count {
-                let index = rng.next_int(values.len())?;
-                output.push(values[index].clone());
-            }
-            return Ok(output);
-        }
-
-        if count >= values.len() {
+        if !with_replacement && count as u64 >= initial_count {
+            let mut values = self.collect()?;
             if values.len() > i32::MAX as usize {
                 return Err(RddError::SampleSizeOverflow);
             }
@@ -2117,13 +2105,32 @@ where
         }
 
         let mut rng = JavaRandom::new(seed);
-        for index in 0..count {
-            let remaining = values.len() - index;
-            let swap_with = index + rng.next_int(remaining)?;
-            values.swap(index, swap_with);
+        let fraction = take_sample_fraction(count, initial_count, with_replacement);
+        let mut samples = self
+            .sample(
+                with_replacement,
+                fraction,
+                i64::from(rng.next_int_unbounded()),
+            )?
+            .collect()?;
+        while samples.len() < count {
+            samples = self
+                .sample(
+                    with_replacement,
+                    fraction,
+                    i64::from(rng.next_int_unbounded()),
+                )?
+                .collect()?;
         }
-        values.truncate(count);
-        Ok(values)
+
+        // Spark randomizes the oversampled result with the same driver RNG,
+        // then truncates it to the requested fixed size.
+        for index in (1..samples.len()).rev() {
+            let swap_with = rng.next_int(index + 1)?;
+            samples.swap(index, swap_with);
+        }
+        samples.truncate(count);
+        Ok(samples)
     }
 
     /// Retorna os maiores elementos em ordem decrescente usando memória O(count).
@@ -3988,6 +3995,30 @@ impl JavaRandom {
             }
         }
     }
+
+    fn next_int_unbounded(&mut self) -> i32 {
+        self.next(32) as i32
+    }
+}
+
+fn take_sample_fraction(sample_size: usize, total: u64, with_replacement: bool) -> f64 {
+    if with_replacement {
+        let size = sample_size as f64;
+        let standard_deviations = if size < 6.0 {
+            12.0
+        } else if size < 16.0 {
+            9.0
+        } else {
+            6.0
+        };
+        ((size + standard_deviations * size.sqrt()) / total as f64).max(1e-10)
+    } else {
+        let fraction = sample_size as f64 / total as f64;
+        let gamma = -(1e-4_f64).ln() / total as f64;
+        (fraction + gamma + (gamma * gamma + 2.0 * gamma * fraction).sqrt())
+            .max(1e-10)
+            .min(1.0)
+    }
 }
 
 fn exact_sample_by_key_partitions<K, V>(
@@ -5309,7 +5340,8 @@ impl std::error::Error for RddError {}
 
 #[cfg(test)]
 mod tests {
-    use super::{Rdd, RddError};
+    use super::{take_sample_fraction, JavaRandom, Rdd, RddError};
+    use std::collections::HashSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
@@ -5423,5 +5455,46 @@ mod tests {
             rdd.take_sample(true, spark_max + 1, 0),
             Err(RddError::SampleSizeOverflow)
         ));
+    }
+
+    #[test]
+    fn take_sample_uses_spark_sampling_and_driver_shuffle_for_seeded_samples() {
+        let rdd = Rdd::parallelize((0..8).collect::<Vec<_>>(), 3).expect("RDD creation");
+        let seed = 42;
+
+        for with_replacement in [false, true] {
+            let count = 3;
+            let total = rdd.count().expect("RDD count");
+            let fraction = take_sample_fraction(count, total, with_replacement);
+            let mut driver_rng = JavaRandom::new(seed);
+            let sample_seed = i64::from(driver_rng.next_int_unbounded());
+            let mut expected = rdd
+                .sample(with_replacement, fraction, sample_seed)
+                .expect("Spark-compatible sample")
+                .collect()
+                .expect("sample collection");
+            while expected.len() < count {
+                let sample_seed = i64::from(driver_rng.next_int_unbounded());
+                expected = rdd
+                    .sample(with_replacement, fraction, sample_seed)
+                    .expect("retry sample")
+                    .collect()
+                    .expect("retry collection");
+            }
+            for index in (1..expected.len()).rev() {
+                let swap_with = driver_rng.next_int(index + 1).expect("shuffle index");
+                expected.swap(index, swap_with);
+            }
+            expected.truncate(count);
+
+            let actual = rdd
+                .take_sample(with_replacement, count, seed)
+                .expect("take sample");
+            assert_eq!(actual, expected);
+            assert_eq!(actual.len(), count);
+            if !with_replacement {
+                assert_eq!(actual.iter().copied().collect::<HashSet<_>>().len(), count);
+            }
+        }
     }
 }
