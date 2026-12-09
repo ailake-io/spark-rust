@@ -3370,11 +3370,7 @@ impl ConnectSession {
                                 .fields()
                                 .iter()
                                 .filter(|field| {
-                                    if case_sensitive {
-                                        field.name() == name
-                                    } else {
-                                        field.name().eq_ignore_ascii_case(name)
-                                    }
+                                    spark_identifier_matches(field.name(), name, case_sensitive)
                                 })
                                 .collect::<Vec<_>>();
                             match matches.as_slice() {
@@ -3399,7 +3395,8 @@ impl ConnectSession {
                         let field = schema
                             .field_with_name(name)
                             .expect("resolved NADrop field must exist");
-                        let column = col(name);
+                        let column =
+                            Expr::Column(datafusion::common::Column::new_unqualified(name));
                         let non_null = match field.data_type() {
                             ArrowDataType::Float16 => datafusion::functions::math::nanvl()
                                 .call(vec![column, lit(ScalarValue::Float16(None))]),

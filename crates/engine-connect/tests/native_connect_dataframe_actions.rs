@@ -151,6 +151,38 @@ async fn deduplicate_query(
         .map_err(|error| error.to_string())
 }
 
+async fn drop_na_query(
+    query: &str,
+    columns: &[&str],
+    case_sensitive: bool,
+) -> Result<Vec<datafusion::arrow::record_batch::RecordBatch>, String> {
+    let session = ConnectSession::new();
+    session
+        .sql_session()
+        .set_spark_config(
+            "spark.sql.caseSensitive",
+            if case_sensitive { "true" } else { "false" },
+        )
+        .map_err(|error| error.to_string())?;
+    let relation = proto::Relation {
+        common: None,
+        rel_type: Some(proto::relation::RelType::DropNa(Box::new(proto::NaDrop {
+            input: Some(Box::new(sql_relation(query))),
+            cols: columns.iter().map(|name| (*name).to_owned()).collect(),
+            min_non_nulls: Some(1),
+        }))),
+    };
+    session
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(proto::Plan {
+                op_type: Some(proto::plan::OpType::Root(relation)),
+            }),
+            ..Default::default()
+        })
+        .await
+        .map_err(|error| error.to_string())
+}
+
 #[tokio::test]
 async fn dataframe_is_empty_probe_keeps_rows_without_projected_columns() {
     assert_eq!(row_count("SELECT 1 AS value WHERE false").await, 0);
@@ -265,4 +297,48 @@ async fn dataframe_drop_duplicates_resolves_columns_using_spark_case_sensitivity
     .await
     .expect_err("case-insensitive Spark resolution should detect ambiguity");
     assert!(ambiguous.contains("is ambiguous"), "{ambiguous}");
+}
+
+#[tokio::test]
+async fn dataframe_dropna_resolves_columns_using_spark_case_sensitivity_and_unicode() {
+    let insensitive = drop_na_query(
+        "SELECT CAST(NULL AS INT) AS `Value` UNION ALL SELECT 1 AS `Value`",
+        &["value"],
+        false,
+    )
+    .await
+    .expect("case-insensitive Spark resolution should find Value");
+    assert_eq!(
+        insensitive
+            .iter()
+            .map(|batch| batch.num_rows())
+            .sum::<usize>(),
+        1
+    );
+
+    let sensitive = drop_na_query(
+        "SELECT CAST(NULL AS INT) AS `Value` UNION ALL SELECT 1 AS `Value`",
+        &["value"],
+        true,
+    )
+    .await
+    .expect_err("case-sensitive Spark resolution should reject value");
+    assert!(sensitive.contains("cannot resolve column"), "{sensitive}");
+
+    let ambiguous = drop_na_query("SELECT 1 AS `Value`, 2 AS `value`", &["VALUE"], false)
+        .await
+        .expect_err("case-insensitive Spark resolution should detect ambiguity");
+    assert!(ambiguous.contains("is ambiguous"), "{ambiguous}");
+
+    let unicode = drop_na_query(
+        "SELECT CAST(NULL AS INT) AS `Σ` UNION ALL SELECT 1 AS `Σ`",
+        &["σ"],
+        false,
+    )
+    .await
+    .expect("case-insensitive Unicode Spark resolution should find Greek sigma");
+    assert_eq!(
+        unicode.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+        1
+    );
 }
