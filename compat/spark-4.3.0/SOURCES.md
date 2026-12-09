@@ -6,7 +6,7 @@ The provider inventory includes 99 custom providers from `datafusion-spark` 56.0
 
 - `datafusion-spark 56.0.0: 99 custom function providers registered; runtime semantics still require audit`
 - `spark_sql_builtin: 573 entries, 24 categories` (refreshed from the pinned Spark docs)
-- Current SQL status: 209 partial native Rust entries, 12 native implementations pending differential verification, 169 exact-name backend providers pending semantic audit, 176 requiring coverage audit, and 6 focused native implementations tested. Several overridden provider entries remain under a second review against function-specific roadmap notes.
+- Current SQL status: 209 partial native Rust entries, 12 native implementations pending differential verification, 168 exact-name backend providers pending semantic audit, 176 requiring coverage audit, and 7 focused native implementations tested. Several overridden provider entries remain under a second review against function-specific roadmap notes.
 - `  Aggregate Functions: 93`
 - `  Window Functions: 10`
 - `  Array Functions: 25`
@@ -43,9 +43,9 @@ preserva a saída nula de MAP NULL em `explode_outer`. SQL local também reconhe
 colunas MAP a partir do schema de tabelas registradas; múltiplos geradores e
 paridade completa de diagnósticos continuam pendentes.
 - `pyspark_sql_functions: 568 entries, 28 categories`
-- Current status: 133 entries are exposed through native Connect functions pending
+- Current status: 132 entries are exposed through native Connect functions pending
   semantic audit; 52 are partial, 91 have an exact-name native provider pending
-  semantic audit, 3 native implementations have focused Connect tests, and 288
+  semantic audit, 4 native implementations have focused Connect tests, and 288
   still require coverage audit. `collect_list` and
   `collect_set` now have partial native Rust aggregate implementations; the
   timestamp epoch constructors have focused SQL tests.
