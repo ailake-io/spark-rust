@@ -904,7 +904,11 @@ where
                     let mut values = Vec::new();
                     for partition in 0..parent.partition_count {
                         match parent.compute_partition(partition) {
-                            Ok(partition_values) => values.extend(partition_values),
+                            Ok(partition_values) => values.extend(
+                                partition_values
+                                    .into_iter()
+                                    .map(|value| (key(&value), value)),
+                            ),
                             Err(error) => {
                                 *cache = Some(Err(error));
                                 break;
@@ -913,18 +917,37 @@ where
                     }
                     if cache.is_none() {
                         values.sort_by(|left, right| {
-                            let ordering = key(left).cmp(&key(right));
+                            let ordering = left.0.cmp(&right.0);
                             if ascending {
                                 ordering
                             } else {
                                 ordering.reverse()
                             }
                         });
+                        let mut bounds = Vec::with_capacity(partition_count + 1);
+                        bounds.push(0);
+                        let length = values.len();
+                        let mut previous = 0;
+                        for partition in 1..partition_count {
+                            let mut boundary = (partition * (length / partition_count)
+                                + partition.min(length % partition_count))
+                            .max(previous);
+                            while boundary > 0
+                                && boundary < length
+                                && values[boundary - 1].0 == values[boundary].0
+                            {
+                                boundary += 1;
+                            }
+                            bounds.push(boundary);
+                            previous = boundary;
+                        }
+                        bounds.push(length);
                         let sorted_partitions = (0..partition_count)
                             .map(|partition| {
-                                let (start, end) =
-                                    partition_range(values.len(), partition, partition_count);
-                                values[start..end].to_vec()
+                                values[bounds[partition]..bounds[partition + 1]]
+                                    .iter()
+                                    .map(|(_, value)| value.clone())
+                                    .collect()
                             })
                             .collect();
                         *cache = Some(Ok(sorted_partitions));
@@ -5496,5 +5519,41 @@ mod tests {
                 assert_eq!(actual.iter().copied().collect::<HashSet<_>>().len(), count);
             }
         }
+    }
+
+    #[test]
+    fn sort_by_evaluates_keys_once_and_keeps_equal_keys_in_one_partition() {
+        let rdd = Rdd::parallelize(
+            vec![(0, "a"), (1, "b"), (1, "c"), (1, "d"), (2, "e"), (3, "f")],
+            3,
+        )
+        .expect("RDD creation");
+        let key_calls = Arc::new(AtomicUsize::new(0));
+        let key_calls_by_sort = Arc::clone(&key_calls);
+
+        let partitions = rdd
+            .sort_by(
+                move |value| {
+                    key_calls_by_sort.fetch_add(1, Ordering::SeqCst);
+                    value.0
+                },
+                true,
+            )
+            .collect_partitions()
+            .expect("sorted partitions");
+
+        assert_eq!(key_calls.load(Ordering::SeqCst), 6);
+        let partitions_with_duplicate_key = partitions
+            .iter()
+            .enumerate()
+            .filter(|(_, partition)| partition.iter().any(|value| value.0 == 1))
+            .map(|(partition, _)| partition)
+            .collect::<Vec<_>>();
+        assert_eq!(partitions_with_duplicate_key.len(), 1);
+        let flattened = partitions.into_iter().flatten().collect::<Vec<_>>();
+        assert_eq!(
+            flattened.iter().map(|value| value.0).collect::<Vec<_>>(),
+            vec![0, 1, 1, 1, 2, 3]
+        );
     }
 }

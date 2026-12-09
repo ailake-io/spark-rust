@@ -1,5 +1,14 @@
 # Roadmap
 
+## Spark SQL `nanvl`
+
+Spark 4.3 `nanvl` accepts FLOAT/DOUBLE values, returns the first argument's
+type, selects the fallback only when the first value is NaN, and propagates a
+NULL first value. The DataFusion provider widened mixed FLOAT/DOUBLE arguments
+to DOUBLE, so a Rust wrapper now preserves the first argument's type and
+selects between values after casting both inputs to that type. Focused SQL and
+Connect tests cover mixed precision, NaN fallback, finite values and NULLs.
+
 ## Spark SQL `nullif`
 
 Spark 4.3 returns `NULL` when the arguments compare equal and otherwise returns

@@ -356,6 +356,49 @@ async fn connect_nullif_returns_null_for_equal_values_and_first_value_otherwise(
 }
 
 #[tokio::test]
+async fn connect_nanvl_uses_fallback_for_nan_and_preserves_values_and_nulls() {
+    let plan = project(
+        sql_relation(
+            "SELECT CAST('NaN' AS DOUBLE) AS nan_value, CAST(1.25 AS DOUBLE) AS numeric_value, CAST(NULL AS DOUBLE) AS null_value, CAST(2.5 AS DOUBLE) AS fallback",
+        ),
+        vec![
+            function("nanvl", vec![attribute("nan_value"), attribute("fallback")]),
+            function(
+                "nanvl",
+                vec![attribute("numeric_value"), attribute("fallback")],
+            ),
+            function(
+                "nanvl",
+                vec![attribute("null_value"), attribute("fallback")],
+            ),
+        ],
+    );
+
+    let batches = execute(&ConnectSession::new(), plan).await;
+    let batch = &batches[0];
+    let nan_input = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Float64Array>()
+        .expect("nanvl returns DOUBLE");
+    assert_eq!(nan_input.value(0), 2.5);
+
+    let numeric_input = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Float64Array>()
+        .expect("nanvl returns DOUBLE");
+    assert_eq!(numeric_input.value(0), 1.25);
+
+    let null_input = batch
+        .column(2)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Float64Array>()
+        .expect("nanvl returns DOUBLE");
+    assert!(null_input.is_null(0));
+}
+
+#[tokio::test]
 async fn connect_project_explode_and_posexplode_expand_maps() {
     let session = ConnectSession::new();
     let explode_plan = project(

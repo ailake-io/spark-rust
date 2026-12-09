@@ -2956,6 +2956,133 @@ struct SparkNullIfFunction {
     signature: Signature,
 }
 
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct SparkNanvlFunction {
+    signature: Signature,
+}
+
+impl SparkNanvlFunction {
+    fn new() -> Self {
+        Self {
+            signature: Signature::any(2, Volatility::Immutable),
+        }
+    }
+
+    fn spark_result_type(arg_types: &[DataType]) -> datafusion::common::Result<DataType> {
+        if arg_types.len() != 2 {
+            return Err(DataFusionError::Plan(format!(
+                "nanvl requires exactly two arguments, got {}",
+                arg_types.len()
+            )));
+        }
+        use DataType::{Float16, Float32, Float64, Null};
+        Ok(match (&arg_types[0], &arg_types[1]) {
+            (Float32, _) | (Null, Float32) => Float32,
+            (Float64, _) | (Null, Float64) => Float64,
+            (Float16, _) | (_, Float16) => Float64,
+            _ => Float64,
+        })
+    }
+}
+
+impl ScalarUDFImpl for SparkNanvlFunction {
+    fn name(&self) -> &str {
+        "nanvl"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn coerce_types(&self, arg_types: &[DataType]) -> datafusion::common::Result<Vec<DataType>> {
+        let result_type = Self::spark_result_type(arg_types)?;
+        Ok(vec![result_type.clone(), result_type])
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> datafusion::common::Result<DataType> {
+        Self::spark_result_type(arg_types)
+    }
+
+    fn return_field_from_args(
+        &self,
+        args: ReturnFieldArgs,
+    ) -> datafusion::common::Result<Arc<datafusion::arrow::datatypes::Field>> {
+        let types = args
+            .arg_fields
+            .iter()
+            .map(|field| field.data_type().clone())
+            .collect::<Vec<_>>();
+        let data_type = Self::spark_result_type(&types)?;
+        let nullable = args.arg_fields.iter().any(|field| field.is_nullable());
+        Ok(Arc::new(datafusion::arrow::datatypes::Field::new(
+            self.name(),
+            data_type,
+            nullable,
+        )))
+    }
+
+    fn invoke_with_args(
+        &self,
+        args: ScalarFunctionArgs,
+    ) -> datafusion::common::Result<ColumnarValue> {
+        // Select between the already-coerced arguments here because the
+        // DataFusion scalar fast path can return the second literal's type,
+        // violating Spark's first-argument result type for mixed precisions.
+        use datafusion::arrow::array::{Array, Float32Array, Float64Array};
+        use datafusion::arrow::datatypes::DataType::{Float32, Float64};
+
+        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+        let left = datafusion::arrow::compute::cast(&arrays[0], args.return_type())?;
+        let right = datafusion::arrow::compute::cast(&arrays[1], args.return_type())?;
+        let result = match args.return_type() {
+            Float32 => {
+                let left = left
+                    .as_any()
+                    .downcast_ref::<Float32Array>()
+                    .ok_or_else(|| DataFusionError::Internal("nanvl expected FLOAT".into()))?;
+                let right = right
+                    .as_any()
+                    .downcast_ref::<Float32Array>()
+                    .ok_or_else(|| DataFusionError::Internal("nanvl expected FLOAT".into()))?;
+                let values = left
+                    .iter()
+                    .zip(right.iter())
+                    .map(|(left, right)| match left {
+                        Some(value) if value.is_nan() => right,
+                        _ => left,
+                    });
+                Arc::new(Float32Array::from_iter(values))
+                    as datafusion::common::arrow::array::ArrayRef
+            }
+            Float64 => {
+                let left = left
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .ok_or_else(|| DataFusionError::Internal("nanvl expected DOUBLE".into()))?;
+                let right = right
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .ok_or_else(|| DataFusionError::Internal("nanvl expected DOUBLE".into()))?;
+                let values = left
+                    .iter()
+                    .zip(right.iter())
+                    .map(|(left, right)| match left {
+                        Some(value) if value.is_nan() => right,
+                        _ => left,
+                    });
+                Arc::new(Float64Array::from_iter(values))
+                    as datafusion::common::arrow::array::ArrayRef
+            }
+            other => {
+                return Err(DataFusionError::Internal(format!(
+                    "nanvl expected FLOAT or DOUBLE, got {other:?}"
+                )))
+            }
+        };
+        Ok(ColumnarValue::Array(result))
+    }
+}
+
 impl SparkNullIfFunction {
     fn new() -> Self {
         Self {
@@ -16280,6 +16407,10 @@ impl NativeSession {
                 cardinality::CardinalityFunction::new(name, Arc::clone(&legacy_size_of_null)),
             ));
         }
+        // Spark keeps nanvl's result at the first operand's FLOAT/DOUBLE
+        // precision; the DataFusion provider widens mixed float arguments.
+        context.deregister_udf("nanvl");
+        context.register_udf(ScalarUDF::new_from_impl(SparkNanvlFunction::new()));
         // Spark returns NULLIF's first operand type even when the comparison
         // widens operands (for example INT versus DOUBLE). Keep comparison
         // coercion inside the equality expression and preserve the left type.
