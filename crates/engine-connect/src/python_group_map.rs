@@ -191,13 +191,13 @@ with contextlib.redirect_stdout(sys.stderr):
 sys.stdout.buffer.write(output.getvalue())
 "#;
 
-struct GroupRows {
+pub(super) struct GroupRows {
     key: GroupKey,
     rows: Vec<(usize, usize)>,
 }
 
 #[derive(Clone, Debug, Hash)]
-struct GroupKey(Vec<ScalarValue>);
+pub(super) struct GroupKey(pub(super) Vec<ScalarValue>);
 
 impl PartialEq for GroupKey {
     fn eq(&self, other: &Self) -> bool {
@@ -453,7 +453,7 @@ pub(super) async fn execute(
         .map_err(ConnectError::Sql)
 }
 
-fn normalize_group_key(value: ScalarValue) -> ScalarValue {
+pub(super) fn normalize_group_key(value: ScalarValue) -> ScalarValue {
     match value {
         ScalarValue::Float16(Some(value)) if value.is_nan() => {
             ScalarValue::Float16(Some(half::f16::NAN))
@@ -469,7 +469,7 @@ fn normalize_group_key(value: ScalarValue) -> ScalarValue {
     }
 }
 
-fn group_record_batches(
+pub(super) fn group_record_batches(
     schema: &SchemaRef,
     source_batches: &[RecordBatch],
     rows: &[(usize, usize)],
@@ -499,7 +499,7 @@ fn group_record_batches(
     Ok(batches)
 }
 
-fn encode_group(
+pub(super) fn encode_group(
     schema: &SchemaRef,
     batches: &[RecordBatch],
 ) -> Result<(Vec<u8>, usize, usize), ConnectError> {
@@ -528,7 +528,7 @@ fn encode_group(
     Ok((output, rows, bytes))
 }
 
-fn encode_schema(schema: &SchemaRef) -> Result<Vec<u8>, ConnectError> {
+pub(super) fn encode_schema(schema: &SchemaRef) -> Result<Vec<u8>, ConnectError> {
     let mut output = Vec::new();
     {
         let mut writer = StreamWriter::try_new(&mut output, schema.as_ref())?;
@@ -537,7 +537,7 @@ fn encode_schema(schema: &SchemaRef) -> Result<Vec<u8>, ConnectError> {
     Ok(output)
 }
 
-fn encode_group_key(values: &[ScalarValue]) -> Result<Vec<u8>, ConnectError> {
+pub(super) fn encode_group_key(values: &[ScalarValue]) -> Result<Vec<u8>, ConnectError> {
     let fields = values
         .iter()
         .enumerate()
@@ -570,7 +570,7 @@ fn encode_group_key(values: &[ScalarValue]) -> Result<Vec<u8>, ConnectError> {
     Ok(output)
 }
 
-fn decode_group(
+pub(super) fn decode_group(
     name: &str,
     schema: &SchemaRef,
     data: &[u8],

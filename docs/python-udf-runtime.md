@@ -128,4 +128,14 @@ ResourceProfile, `additional_includes`, stateful grouping, sorting expressions,
 and distributed scheduling remain unsupported. Run the worker integration
 tests after installing the requirements above with `CARGO_BUILD_JOBS=1 cargo
 test -p engine-connect --test native_connect_map_partitions --test
-native_connect_group_map`.
+native_connect_group_map --test native_connect_cogroup_map`.
+
+Spark Connect `CoGroupMap` also has a native `PandasCogroupedOps.applyInPandas`
+path for eval type 206. Rust evaluates both grouping expressions, groups NULL
+keys consistently, and performs a full outer cogroup so a callback also runs
+when a key exists on only one input. The bounded local pandas worker accepts
+the Spark 4.3 callback forms `(left, right)` and `(key_tuple, left, right)` and
+checks each returned DataFrame against the declared StructType. Per-side input,
+group count, callback output, and Arrow IPC are bounded by local limits; this is
+single-process execution and does not provide Spark's distributed shuffle.
+`PandasCogroupedOps.applyInArrow` (eval type 210) remains unsupported.

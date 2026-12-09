@@ -1,5 +1,19 @@
 # Roadmap
 
+## Spark SQL `assert_true`
+
+`assert_true(condition[, message])` está implementada como UDF Rust no SQL local. Testes verificam que a condição verdadeira retorna NULL e que condição falsa ou NULL gera erro de execução com a mensagem padrão ou personalizada. A checagem ainda é parcial: mensagens exatas do Spark, múltiplas linhas com falha e detalhes de avaliação vetorizada precisam de comparação diferencial.
+
+## Spark SQL `datediff`
+
+`datediff(endDate, startDate)` is registered as a spelling alias of the native
+`date_diff` provider, preserving the Spark argument order and return type for
+both SQL and Connect. Focused coverage checks positive and negative day counts,
+DATE/TIMESTAMP inputs, mixed inputs, and NULL propagation. Spark 4.3 documents
+both names as returning the number of days from start to end. The local test
+uses the session's default timezone; non-UTC timestamp coercion still merits
+differential coverage.
+
 1. **Núcleo local:** plano lógico, avaliação tipada, filtros, projeções,
    limites, ordenação, distinct, equi-joins e agregações. Estado: executor
    local inicial; ampliar tipos, operadores e semântica Spark.
@@ -424,6 +438,10 @@
    e mantém a contagem solicitada, inclusive acima da contagem original. A
    ordenação determinística local não reproduz a ordem dependente do scheduler
    Spark.
+   `count_approx` e `mean_approx` agora deixam de iniciar partições ainda
+   enfileiradas quando o prazo expira; uma partição que já começou não pode ser
+   interrompida com segurança no executor local. Estimativas parciais e
+   intervalos de confiança continuam pendentes de comparação diferencial.
    Auditoria de fonte de `sample`/`sampleByKey`/`sampleByKeyExact` contra Spark
    4.3.0 confirmou a estrutura de RNG, gap sampling, caminho Commons Math e as
    passagens com waitlist do algoritmo exact; `sample` também foi ajustado para

@@ -9,6 +9,7 @@ pub mod proto {
     tonic::include_proto!("spark.connect");
 }
 
+mod python_cogroup_map;
 mod python_group_map;
 mod python_map_partitions;
 mod python_udf;
@@ -2375,6 +2376,9 @@ impl ConnectSession {
                 }
                 Some(proto::relation::RelType::GroupMap(group_map)) => {
                     python_group_map::execute(self, group_map).await
+                }
+                Some(proto::relation::RelType::CoGroupMap(co_group_map)) => {
+                    python_cogroup_map::execute(self, co_group_map).await
                 }
                 Some(proto::relation::RelType::CollectMetrics(metrics)) => {
                     let input = metrics.input.as_deref().ok_or_else(|| {

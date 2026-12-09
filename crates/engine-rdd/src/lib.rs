@@ -1810,6 +1810,7 @@ where
         let (sender, receiver) = mpsc::channel();
         let map_partition = Arc::new(map_partition);
         let next_partition = Arc::new(AtomicUsize::new(0));
+        let cancelled = Arc::new(AtomicBool::new(false));
         let worker_count = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1)
@@ -1820,18 +1821,25 @@ where
             let sender = sender.clone();
             let map_partition = Arc::clone(&map_partition);
             let next_partition = Arc::clone(&next_partition);
+            let cancelled = Arc::clone(&cancelled);
             let worker = std::thread::Builder::new()
                 .name(format!("rdd-approx-{worker_index}"))
                 .spawn(move || loop {
-                    let partition = next_partition.fetch_add(1, Ordering::Relaxed);
-                    if partition >= parent.partition_count {
-                        break;
-                    }
-                    let result = parent
-                        .compute_partition(partition)
-                        .and_then(|values| map_partition(values));
-                    if sender.send((partition, result)).is_err() {
-                        break;
+                    loop {
+                        if cancelled.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let partition = next_partition.fetch_add(1, Ordering::Relaxed);
+                        if partition >= parent.partition_count || cancelled.load(Ordering::Acquire)
+                        {
+                            break;
+                        }
+                        let result = parent
+                            .compute_partition(partition)
+                            .and_then(|values| map_partition(values));
+                        if sender.send((partition, result)).is_err() {
+                            break;
+                        }
                     }
                 })
                 .map_err(|error| RddError::WorkerSpawn(error.to_string()))?;
@@ -1862,6 +1870,7 @@ where
         }
 
         if disconnected {
+            cancelled.store(true, Ordering::Release);
             for worker in workers {
                 worker.join().map_err(|_| RddError::WorkerPanicked)?;
             }
@@ -1871,6 +1880,11 @@ where
             for worker in workers {
                 worker.join().map_err(|_| RddError::WorkerPanicked)?;
             }
+        } else {
+            // Do not start queued partitions after the action's deadline. A
+            // partition already computing cannot be safely interrupted, so
+            // its worker is detached and will stop before taking more work.
+            cancelled.store(true, Ordering::Release);
         }
         Ok((partials, completed))
     }
@@ -5272,6 +5286,9 @@ impl std::error::Error for RddError {}
 #[cfg(test)]
 mod tests {
     use super::Rdd;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
 
     #[test]
     fn keyed_ordered_actions_select_and_order_by_key() {
@@ -5302,5 +5319,25 @@ mod tests {
             rdd.top_by(3, |value| value.len()).expect("top by key"),
             vec!["ddd", "bb", "cc"]
         );
+    }
+
+    #[test]
+    fn approximate_action_does_not_start_queued_partitions_after_timeout() {
+        let rdd = Rdd::parallelize((0..256).collect::<Vec<_>>(), 256).expect("RDD creation");
+        let started = Arc::new(AtomicUsize::new(0));
+        let started_by_worker = Arc::clone(&started);
+
+        let (partials, completed) = rdd
+            .compute_approximate_partitions(5, move |values| {
+                started_by_worker.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(50));
+                Ok(values.len())
+            })
+            .expect("approximate partitions");
+
+        assert!(completed < rdd.partition_count);
+        assert!(partials.iter().filter(|partial| partial.is_some()).count() < 256);
+        std::thread::sleep(Duration::from_millis(75));
+        assert!(started.load(Ordering::SeqCst) < 256);
     }
 }

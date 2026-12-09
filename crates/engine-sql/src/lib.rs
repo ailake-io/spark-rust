@@ -16100,6 +16100,13 @@ impl NativeSession {
             context.deregister_udf("dateadd");
             context.register_udf(date_add.as_ref().clone().with_aliases(["dateadd"]));
         }
+        // Spark 4.3 defines `datediff` and `date_diff` with identical argument
+        // order, coercion, and day-boundary semantics. Keep the legacy spelling
+        // on the same native provider so both SQL and Connect resolve it alike.
+        if let Ok(date_diff) = context.udf("date_diff") {
+            context.deregister_udf("datediff");
+            context.register_udf(date_diff.as_ref().clone().with_aliases(["datediff"]));
+        }
         // Spark's `len` shares the character/byte counting semantics of `length`.
         if let Ok(length) = context.udf("length") {
             context.deregister_udf("len");
