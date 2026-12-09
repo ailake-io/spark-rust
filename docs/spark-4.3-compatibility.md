@@ -98,6 +98,8 @@ e [Rand](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala
 
 `array_append` e `array_prepend` têm testes SQL e Connect para ordem, NULLs existentes, elemento NULL e array NULL. Os caminhos usam o provider nested padrão do DataFusion; coerção de tipos, arrays aninhados e diagnósticos ainda não foram comparados de forma diferencial.
 
+`array_distinct` tem testes SQL e Connect para manter a primeira ocorrência, remover duplicatas, reter um NULL e propagar array NULL. Igualdade para NaN/tipos complexos, coerções e diagnósticos continuam em auditoria.
+
 `DataFrame.observe` usa `CollectMetrics` no Spark Connect. O executor Rust
 preserva as linhas da relação e envia agregações escalares com alias em
 `ExecutePlanResponse.observed_metrics`. O caminho local aceita até 256
