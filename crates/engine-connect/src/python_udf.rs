@@ -1,0 +1,2295 @@
+//! Small local Python worker for Spark Connect scalar Python UDFs.
+//!
+//! This path is intentionally distinct from the JVM bridge. It executes the
+//! cloudpickled Python callable supplied by Spark Connect in a local CPython
+//! subprocess. The first implementation supports Spark's row-at-a-time
+//! `SQL_BATCHED_UDF` eval type and primitive or nested JSON-compatible SQL values,
+//! including decimal, binary, date, interval, and bounded UTC/NTZ timestamp values.
+
+use datafusion::arrow::array::{
+    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, FixedSizeListArray,
+    Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, LargeListArray,
+    LargeStringArray, ListArray, MapArray, StringArray, StructArray, UInt16Array, UInt32Array,
+    UInt64Array, UInt8Array,
+};
+use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
+use datafusion::arrow::datatypes::{
+    DataType, Field, Fields, IntervalDayTime, IntervalUnit, TimeUnit,
+};
+use datafusion::arrow::ipc::{reader::StreamReader, writer::StreamWriter};
+use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
+use datafusion::common::{DataFusionError, Result, ScalarValue};
+use datafusion::logical_expr::{
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+};
+use serde_json::{Number, Value};
+use std::io::{Cursor, Write};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+const PYTHON_UDF_SCRIPT: &str = r#"
+import contextlib
+import decimal
+import datetime
+import json
+import math
+import os
+import sys
+from datetime import timedelta
+
+expected = sys.argv[1]
+max_output_bytes = int(sys.argv[2])
+actual = f"{sys.version_info.major}.{sys.version_info.minor}"
+if actual != expected:
+    raise RuntimeError(f"Python version mismatch: client uses {expected}, worker uses {actual}")
+try:
+    import cloudpickle
+except ImportError as error:
+    raise RuntimeError("cloudpickle is required to execute Spark Connect Python UDFs") from error
+
+command_hex = sys.stdin.readline().rstrip("\n")
+rows = json.loads(sys.stdin.readline())
+function, _return_type = cloudpickle.loads(bytes.fromhex(command_hex))
+
+def contains_year_month_interval(data_type, depth=0):
+    if data_type is None or depth > 64:
+        return False
+    if data_type.__class__.__name__ == "YearMonthIntervalType":
+        return True
+    if contains_year_month_interval(getattr(data_type, "elementType", None), depth + 1):
+        return True
+    if contains_year_month_interval(getattr(data_type, "keyType", None), depth + 1):
+        return True
+    if contains_year_month_interval(getattr(data_type, "valueType", None), depth + 1):
+        return True
+    return any(contains_year_month_interval(getattr(field, "dataType", None), depth + 1)
+               for field in getattr(data_type, "fields", ()))
+
+if (contains_year_month_interval(_return_type)
+        and os.environ.get("PYSPARK_YM_INTERVAL_LEGACY") != "1"):
+    raise RuntimeError("YearMonthIntervalType Python UDF return types require PYSPARK_YM_INTERVAL_LEGACY=1")
+
+def revive(value):
+    if isinstance(value, dict) and set(value) == {"__spark_year_month_interval__"}:
+        if os.environ.get("PYSPARK_YM_INTERVAL_LEGACY") != "1":
+            raise RuntimeError("YearMonthIntervalType Python UDF values require PYSPARK_YM_INTERVAL_LEGACY=1")
+        return value["__spark_year_month_interval__"]
+    if isinstance(value, dict) and set(value) == {"__spark_day_time_interval__"}:
+        return datetime.timedelta(microseconds=value["__spark_day_time_interval__"])
+    if isinstance(value, dict) and set(value) == {"__spark_time__"}:
+        return datetime.time.fromisoformat(value["__spark_time__"])
+    if isinstance(value, dict) and set(value) == {"__spark_timestamp__"}:
+        return datetime.datetime.fromisoformat(value["__spark_timestamp__"])
+    if isinstance(value, dict) and set(value) == {"__spark_date__"}:
+        return datetime.date.fromisoformat(value["__spark_date__"])
+    if isinstance(value, dict) and set(value) == {"__spark_binary__"}:
+        return bytes.fromhex(value["__spark_binary__"])
+    if isinstance(value, dict) and set(value) == {"__spark_decimal__"}:
+        return decimal.Decimal(value["__spark_decimal__"])
+    if isinstance(value, dict) and set(value) == {"__spark_float__"}:
+        return {"nan": float("nan"), "inf": float("inf"), "-inf": float("-inf")}[value["__spark_float__"]]
+    if isinstance(value, dict) and set(value) == {"__spark_struct__"}:
+        from pyspark.sql import Row
+        return Row(**{key: revive(item) for key, item in value["__spark_struct__"].items()})
+    if isinstance(value, dict) and set(value) == {"__spark_map__"}:
+        return {revive(key): revive(item) for key, item in value["__spark_map__"]}
+    if isinstance(value, list):
+        return [revive(item) for item in value]
+    if isinstance(value, dict):
+        return {key: revive(item) for key, item in value.items()}
+    return value
+
+def encode(value):
+    if isinstance(value, datetime.timedelta):
+        micros = ((value.days * 86400 + value.seconds) * 1000000) + value.microseconds
+        return {"__spark_day_time_interval__": micros}
+    if isinstance(value, datetime.time):
+        if value.tzinfo is not None:
+            raise ValueError("Python UDF TimeType values must not carry a time zone")
+        return {"__spark_time__": value.isoformat(timespec="microseconds")}
+    if isinstance(value, datetime.datetime):
+        offset = value.utcoffset()
+        if offset is not None and offset != timedelta(0):
+            raise ValueError("Python UDF timestamps must be naive or UTC; other time zones are unsupported")
+        if offset is not None:
+            value = value.replace(tzinfo=None)
+        return {"__spark_timestamp__": value.isoformat(timespec="microseconds")}
+    if type(value) is datetime.date:
+        return {"__spark_date__": value.isoformat()}
+    if isinstance(value, (bytes, bytearray)):
+        if len(value) > max_output_bytes // 2:
+            raise ValueError("Python UDF binary value exceeds local limit")
+        return {"__spark_binary__": bytes(value).hex()}
+    if isinstance(value, decimal.Decimal):
+        if not value.is_finite():
+            raise ValueError("Python UDF returned a non-finite Decimal")
+        return {"__spark_decimal__": format(value, "f")}
+    if isinstance(value, float) and not math.isfinite(value):
+        return {"__spark_float__": "nan" if math.isnan(value) else ("inf" if value > 0 else "-inf")}
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (list, tuple)):
+        return [encode(item) for item in value]
+    if isinstance(value, dict):
+        return {"__spark_mapping__": [[encode(key), encode(item)] for key, item in value.items()]}
+    raise TypeError(f"Python UDF returned unsupported value type {type(value).__name__}")
+
+results = []
+with contextlib.redirect_stdout(sys.stderr):
+    for row in rows:
+        results.append(encode(function(*[revive(value) for value in row])))
+output = json.dumps(results, separators=(",", ":"), allow_nan=False).encode("utf-8")
+if len(output) > max_output_bytes:
+    raise RuntimeError(f"Python UDF output batch exceeds local limit of {max_output_bytes} bytes")
+sys.stdout.buffer.write(output + b"\n")
+"#;
+
+const PYTHON_ARROW_UDF_SCRIPT: &str = r#"
+import contextlib
+import io
+import struct
+import sys
+
+expected = sys.argv[1]
+max_bytes = int(sys.argv[2])
+eval_type = int(sys.argv[3])
+actual = f"{sys.version_info.major}.{sys.version_info.minor}"
+if actual != expected:
+    raise RuntimeError(f"Python version mismatch: client uses {expected}, worker uses {actual}")
+try:
+    import cloudpickle
+except ImportError as error:
+    raise RuntimeError("cloudpickle is required to execute Spark Connect Python UDFs") from error
+try:
+    import pyarrow as pa
+except ImportError as error:
+    raise RuntimeError("PyArrow is required for Spark Connect Arrow/Pandas UDFs (eval types 101 and 200); install pyarrow in the configured Python worker environment") from error
+
+command_hex = sys.stdin.buffer.readline().rstrip(b"\n")
+function, _return_type = cloudpickle.loads(bytes.fromhex(command_hex.decode("ascii")))
+
+def read_blob(stream):
+    header = stream.read(8)
+    if len(header) != 8:
+        raise RuntimeError("truncated Arrow UDF input frame")
+    length = struct.unpack(">Q", header)[0]
+    if length > max_bytes:
+        raise RuntimeError(f"Arrow UDF input frame exceeds local limit of {max_bytes} bytes")
+    payload = stream.read(length)
+    if len(payload) != length:
+        raise RuntimeError("truncated Arrow UDF input payload")
+    return payload
+
+input_ipc = read_blob(sys.stdin.buffer)
+output_schema_ipc = read_blob(sys.stdin.buffer)
+if sys.stdin.buffer.read(1):
+    raise RuntimeError("unexpected trailing bytes in Arrow UDF input")
+table = pa.ipc.open_stream(input_ipc).read_all()
+output_schema = pa.ipc.open_stream(output_schema_ipc).schema
+if len(output_schema) != 1:
+    raise RuntimeError("Arrow UDF output schema must have exactly one field")
+
+max_nested_depth = 64
+max_container_items = 1_000_000
+
+def check_depth(depth):
+    if depth > max_nested_depth:
+        raise RuntimeError(f"Arrow UDF nested value exceeds local depth limit of {max_nested_depth}")
+
+def check_size(value):
+    if len(value) > max_container_items:
+        raise RuntimeError(f"Arrow UDF nested container exceeds local item limit of {max_container_items}")
+
+def convert_plain_input(value, data_type, depth=0):
+    check_depth(depth)
+    if value is None:
+        return None
+    if pa.types.is_list(data_type) or pa.types.is_large_list(data_type) or pa.types.is_fixed_size_list(data_type):
+        check_size(value)
+        return [convert_plain_input(item, data_type.value_type, depth + 1) for item in value]
+    if pa.types.is_struct(data_type):
+        values = [convert_plain_input(value[field.name], field.type, depth + 1)
+                  for field in data_type]
+        from pyspark.sql import Row
+        names = [field.name for field in data_type]
+        return Row(*names)(*values) if names else Row()
+    if pa.types.is_map(data_type):
+        check_size(value)
+        items = value.items() if isinstance(value, dict) else value
+        result = {}
+        for key, item in items:
+            key = convert_plain_input(key, data_type.key_type, depth + 1)
+            if key in result:
+                raise RuntimeError("Arrow UDF Map input contains duplicate keys that cannot be represented by a Python dict")
+            result[key] = convert_plain_input(item, data_type.item_type, depth + 1)
+        return result
+    return value
+
+def from_arrow_input(scalar, data_type):
+    return convert_plain_input(scalar.as_py(), data_type)
+
+def normalize_output(value, data_type, depth=0):
+    check_depth(depth)
+    if value is None:
+        return None
+    if pa.types.is_list(data_type) or pa.types.is_large_list(data_type) or pa.types.is_fixed_size_list(data_type):
+        if not isinstance(value, (list, tuple)):
+            raise TypeError(f"Arrow UDF array output must be list/tuple, got {type(value).__name__}")
+        check_size(value)
+        return [normalize_output(item, data_type.value_type, depth + 1) for item in value]
+    if pa.types.is_struct(data_type):
+        if isinstance(value, tuple) and hasattr(value, "__fields__"):
+            value = list(value)
+        elif hasattr(value, "asDict"):
+            value = value.asDict(recursive=False)
+        if isinstance(value, dict):
+            return {field.name: normalize_output(value.get(field.name), field.type, depth + 1)
+                    for field in data_type}
+        if isinstance(value, (list, tuple)) and len(value) == data_type.num_fields:
+            return {field.name: normalize_output(value[index], field.type, depth + 1)
+                    for index, field in enumerate(data_type)}
+        raise TypeError(f"Arrow UDF struct output must be a mapping or a {data_type.num_fields}-item tuple/list")
+    if pa.types.is_map(data_type):
+        if isinstance(value, dict):
+            items = list(value.items())
+        elif isinstance(value, (list, tuple)):
+            items = list(value)
+        else:
+            raise TypeError(f"Arrow UDF map output must be a mapping or key/value pairs, got {type(value).__name__}")
+        check_size(items)
+        result = []
+        seen = set()
+        for key, item in items:
+            key = normalize_output(key, data_type.key_type, depth + 1)
+            if key in seen:
+                raise ValueError("Arrow UDF Map output contains duplicate keys")
+            seen.add(key)
+            result.append((key, normalize_output(item, data_type.item_type, depth + 1)))
+        return result
+    return value
+
+try:
+    output_type = output_schema.field(0).type
+    if eval_type == 200:
+        try:
+            import pandas as pd
+        except ImportError as error:
+            raise RuntimeError("pandas is required for Spark Connect SQL_SCALAR_PANDAS_UDF (eval type 200); install pandas in the configured Python worker environment") from error
+        with contextlib.redirect_stdout(sys.stderr):
+            arguments = [column.to_pandas() for column in table.columns]
+            result = function(*arguments)
+        if not isinstance(result, pd.Series):
+            raise TypeError(f"SQL_SCALAR_PANDAS_UDF must return pandas.Series, got {type(result).__name__}")
+        if len(result) != table.num_rows:
+            raise ValueError(f"SQL_SCALAR_PANDAS_UDF returned {len(result)} rows for {table.num_rows} input rows")
+        result_array = pa.Array.from_pandas(result, type=output_type)
+    elif eval_type == 101:
+        results = []
+        with contextlib.redirect_stdout(sys.stderr):
+            for row_index in range(table.num_rows):
+                results.append(function(*[
+                    from_arrow_input(column[row_index], table.schema.field(index).type)
+                    for index, column in enumerate(table.columns)
+                ]))
+        normalized = [normalize_output(result, output_type) for result in results]
+        result_array = pa.array(normalized, type=output_type, from_pandas=False)
+    else:
+        raise RuntimeError(f"unsupported Arrow Python UDF eval type {eval_type}")
+    result_batch = pa.RecordBatch.from_arrays([result_array], schema=output_schema)
+except Exception as error:
+    raise RuntimeError(f"Python UDF result does not match declared Arrow type {output_schema.field(0).type}: {error}") from error
+output = io.BytesIO()
+with pa.ipc.new_stream(output, output_schema) as writer:
+    writer.write_batch(result_batch)
+output_bytes = output.getvalue()
+if len(output_bytes) > max_bytes:
+    raise RuntimeError(f"Python UDF Arrow output batch exceeds local limit of {max_bytes} bytes")
+sys.stdout.buffer.write(output_bytes)
+"#;
+
+const MAX_PYTHON_UDF_BATCH_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PYTHON_UDF_BATCH_ROWS: usize = 10_000;
+const MAX_NESTED_SCHEMA_DEPTH: usize = 64;
+const MAX_NESTED_CONTAINER_ITEMS: usize = 1_000_000;
+
+/// Dynamic scalar UDF created from a Spark Connect `PythonUDF` expression.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PythonUdfFunction {
+    name: String,
+    command: Vec<u8>,
+    output_type: DataType,
+    python_version: String,
+    input_count: usize,
+    eval_type: i32,
+    signature: Signature,
+}
+
+impl PythonUdfFunction {
+    pub(crate) fn new(
+        name: String,
+        command: Vec<u8>,
+        output_type: DataType,
+        python_version: String,
+        input_count: usize,
+        eval_type: i32,
+        deterministic: bool,
+    ) -> Self {
+        Self {
+            name,
+            command,
+            output_type,
+            python_version,
+            input_count,
+            eval_type,
+            signature: Signature::any(
+                input_count,
+                if deterministic {
+                    Volatility::Immutable
+                } else {
+                    Volatility::Volatile
+                },
+            ),
+        }
+    }
+}
+
+impl ScalarUDFImpl for PythonUdfFunction {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, argument_types: &[DataType]) -> Result<DataType> {
+        if argument_types.len() != self.input_count {
+            return Err(DataFusionError::Plan(format!(
+                "Python UDF {} expects {} arguments, got {}",
+                self.name,
+                self.input_count,
+                argument_types.len()
+            )));
+        }
+        if !year_month_legacy_enabled() && contains_year_month_interval(&self.output_type, 0) {
+            return Err(DataFusionError::Plan(format!(
+                "Python UDF {} output type {} contains YearMonthIntervalType, which requires PYSPARK_YM_INTERVAL_LEGACY=1",
+                self.name, self.output_type
+            )));
+        }
+        if !year_month_legacy_enabled()
+            && argument_types
+                .iter()
+                .any(|data_type| contains_year_month_interval(data_type, 0))
+        {
+            return Err(DataFusionError::Plan(format!(
+                "Python UDF {} has a YearMonthIntervalType input, which requires PYSPARK_YM_INTERVAL_LEGACY=1",
+                self.name
+            )));
+        }
+        if self.eval_type == 100 && !is_json_compatible(&self.output_type) {
+            return Err(DataFusionError::Plan(format!(
+                "Python UDF {} output type {} is outside the current local worker subset",
+                self.name, self.output_type
+            )));
+        }
+        if self.eval_type == 100
+            && argument_types
+                .iter()
+                .any(|data_type| !is_json_compatible(data_type))
+        {
+            return Err(DataFusionError::Plan(format!(
+                "Python UDF {} accepts only primitive and nested array, struct, or map inputs in the current local worker",
+                self.name
+            )));
+        }
+        if self.eval_type == 101 || self.eval_type == 200 {
+            if self.eval_type == 200 && self.input_count == 0 {
+                return Err(DataFusionError::Plan(format!(
+                    "SQL_SCALAR_PANDAS_UDF {} requires at least one input column",
+                    self.name
+                )));
+            }
+            if !is_arrow_batch_compatible(&self.output_type)
+                || argument_types
+                    .iter()
+                    .any(|data_type| !is_arrow_batch_compatible(data_type))
+            {
+                return Err(DataFusionError::Plan(format!(
+                    "Python Arrow/Pandas UDF {} supports primitive Arrow types, nested lists/structs, and maps with simple scalar keys only",
+                    self.name
+                )));
+            }
+        }
+        Ok(self.output_type.clone())
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<Arc<Field>> {
+        let types = args
+            .arg_fields
+            .iter()
+            .map(|field| field.data_type().clone())
+            .collect::<Vec<_>>();
+        self.return_type(&types)?;
+        Ok(Arc::new(Field::new(
+            self.name(),
+            self.output_type.clone(),
+            true,
+        )))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let input_types = args
+            .args
+            .iter()
+            .map(ColumnarValue::data_type)
+            .collect::<Vec<_>>();
+        self.return_type(&input_types)?;
+        let scalar_result = args
+            .args
+            .iter()
+            .all(|value| matches!(value, ColumnarValue::Scalar(_)));
+        let row_count = if scalar_result {
+            args.number_rows.max(1)
+        } else {
+            args.number_rows
+        };
+        let arrays = args
+            .args
+            .iter()
+            .map(|value| value.clone().into_array(row_count))
+            .collect::<Result<Vec<_>>>()?;
+
+        if self.eval_type == 101 || self.eval_type == 200 {
+            if !is_arrow_batch_compatible(&self.output_type)
+                || arrays
+                    .iter()
+                    .any(|array| !is_arrow_batch_compatible(array.data_type()))
+            {
+                return Err(DataFusionError::Execution(format!(
+                    "Python Arrow/Pandas UDF {} supports primitive Arrow types, nested lists/structs, and maps with simple scalar keys only",
+                    self.name
+                )));
+            }
+            let output = run_arrow_python_batches(
+                &self.name,
+                &self.command,
+                &self.python_version,
+                self.eval_type,
+                &self.output_type,
+                &arrays,
+                row_count,
+            )?;
+            if scalar_result {
+                return Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
+                    &output, 0,
+                )?));
+            }
+            return Ok(ColumnarValue::Array(output));
+        }
+
+        let mut rows = Vec::with_capacity(row_count);
+        for row in 0..row_count {
+            let values = arrays
+                .iter()
+                .map(|array| scalar_to_json(ScalarValue::try_from_array(array, row)?))
+                .collect::<Result<Vec<_>>>()?;
+            rows.push(Value::Array(values));
+        }
+        let output = run_python_worker(
+            &self.name,
+            &self.command,
+            &self.python_version,
+            &Value::Array(rows),
+        )?;
+        let values = output.as_array().ok_or_else(|| {
+            DataFusionError::Execution(format!(
+                "Python UDF {} worker returned a non-array result",
+                self.name
+            ))
+        })?;
+        if values.len() != row_count {
+            return Err(DataFusionError::Execution(format!(
+                "Python UDF {} returned {} rows for {} inputs",
+                self.name,
+                values.len(),
+                row_count
+            )));
+        }
+        let array = json_to_array(&self.output_type, values)?;
+        if scalar_result {
+            Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
+                &array, 0,
+            )?))
+        } else {
+            Ok(ColumnarValue::Array(array))
+        }
+    }
+}
+
+fn is_json_compatible(data_type: &DataType) -> bool {
+    is_json_compatible_at(data_type, 0)
+}
+
+fn is_arrow_batch_compatible(data_type: &DataType) -> bool {
+    is_arrow_batch_compatible_at(data_type, 0)
+}
+
+fn is_arrow_batch_compatible_at(data_type: &DataType, depth: usize) -> bool {
+    if depth > MAX_NESTED_SCHEMA_DEPTH {
+        return false;
+    }
+    match data_type {
+        DataType::List(field) | DataType::LargeList(field) | DataType::FixedSizeList(field, _) => {
+            is_arrow_batch_compatible_at(field.data_type(), depth + 1)
+        }
+        DataType::Struct(fields) => fields
+            .iter()
+            .all(|field| is_arrow_batch_compatible_at(field.data_type(), depth + 1)),
+        DataType::Map(field, _) => match field.data_type() {
+            DataType::Struct(fields) if fields.len() == 2 => {
+                is_arrow_simple_map_key(fields[0].data_type())
+                    && is_arrow_batch_compatible_at(fields[1].data_type(), depth + 1)
+            }
+            _ => false,
+        },
+        _ => {
+            matches!(
+                data_type,
+                DataType::Null
+                    | DataType::Boolean
+                    | DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+                    | DataType::UInt64
+                    | DataType::Float32
+                    | DataType::Float64
+                    | DataType::Decimal128(_, _)
+                    | DataType::Date32
+                    | DataType::Binary
+                    | DataType::LargeBinary
+                    | DataType::FixedSizeBinary(_)
+                    | DataType::Utf8
+                    | DataType::LargeUtf8
+            ) || matches!(data_type, DataType::Timestamp(_, timezone)
+        if supported_timestamp_timezone(timezone.as_deref()))
+        }
+    }
+}
+
+fn is_arrow_simple_map_key(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Boolean
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Decimal128(_, _)
+            | DataType::Date32
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::FixedSizeBinary(_)
+            | DataType::Utf8
+            | DataType::LargeUtf8
+    ) || matches!(
+        data_type,
+        DataType::Timestamp(_, timezone) if supported_timestamp_timezone(timezone.as_deref())
+    )
+}
+
+fn run_arrow_python_batches(
+    name: &str,
+    cloudpickled_command: &[u8],
+    python_version: &str,
+    eval_type: i32,
+    output_type: &DataType,
+    input_arrays: &[ArrayRef],
+    row_count: usize,
+) -> Result<ArrayRef> {
+    let eval_name = if eval_type == 200 {
+        "SQL_SCALAR_PANDAS_UDF"
+    } else {
+        "SQL_ARROW_BATCHED_UDF"
+    };
+    let output_schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![Field::new(
+        name,
+        output_type.clone(),
+        true,
+    )]));
+    let output_schema_ipc = arrow_schema_stream(output_schema.as_ref())?;
+    let mut output_arrays = Vec::new();
+    let mut offset = 0;
+
+    while offset < row_count {
+        let chunk_rows = (row_count - offset).min(MAX_PYTHON_UDF_BATCH_ROWS);
+        let fields = input_arrays
+            .iter()
+            .enumerate()
+            .map(|(index, array)| {
+                Field::new(format!("arg_{index}"), array.data_type().clone(), true)
+            })
+            .collect::<Vec<_>>();
+        let input_schema = Arc::new(datafusion::arrow::datatypes::Schema::new(fields));
+        let columns = input_arrays
+            .iter()
+            .map(|array| array.slice(offset, chunk_rows))
+            .collect::<Vec<_>>();
+        let batch_options = RecordBatchOptions::new().with_row_count(Some(chunk_rows));
+        let input_batch =
+            RecordBatch::try_new_with_options(Arc::clone(&input_schema), columns, &batch_options)?;
+        let input_ipc = arrow_batch_stream(&input_batch)?;
+        if input_ipc.len() > MAX_PYTHON_UDF_BATCH_BYTES {
+            return Err(DataFusionError::Execution(format!(
+                "{eval_name} {name} Arrow input batch is {} bytes; local limit is {MAX_PYTHON_UDF_BATCH_BYTES}",
+                input_ipc.len()
+            )));
+        }
+        let output_ipc = run_arrow_python_worker(
+            name,
+            cloudpickled_command,
+            python_version,
+            eval_type,
+            &input_ipc,
+            &output_schema_ipc,
+        )?;
+        let mut reader = StreamReader::try_new(Cursor::new(output_ipc), None)?;
+        if reader.schema().as_ref() != output_schema.as_ref() {
+            return Err(DataFusionError::Execution(format!(
+                "{eval_name} {name} returned an Arrow schema that does not match the declared output type {output_type}"
+            )));
+        }
+        let output_batch = reader.next().transpose()?.ok_or_else(|| {
+            DataFusionError::Execution(format!("{eval_name} {name} returned no Arrow output batch"))
+        })?;
+        if output_batch.num_rows() != chunk_rows || output_batch.num_columns() != 1 {
+            return Err(DataFusionError::Execution(format!(
+                "{eval_name} {name} returned {} rows and {} columns for a batch of {chunk_rows} rows",
+                output_batch.num_rows(),
+                output_batch.num_columns()
+            )));
+        }
+        if !reader.schema().field(0).is_nullable() && output_batch.column(0).null_count() > 0 {
+            return Err(DataFusionError::Execution(format!(
+                "{eval_name} {name} returned NULL for non-nullable output field {:?}",
+                reader.schema().field(0).name()
+            )));
+        }
+        if let Some(extra) = reader.next() {
+            extra?;
+            return Err(DataFusionError::Execution(format!(
+                "{eval_name} {name} returned more than one Arrow batch for one input batch"
+            )));
+        }
+        output_arrays.push(output_batch.column(0).clone());
+        offset += chunk_rows;
+    }
+
+    if output_arrays.is_empty() {
+        return Ok(datafusion::arrow::array::new_empty_array(output_type));
+    }
+    let array_refs = output_arrays
+        .iter()
+        .map(|array| array.as_ref())
+        .collect::<Vec<_>>();
+    datafusion::arrow::compute::concat(&array_refs).map_err(Into::into)
+}
+
+fn arrow_batch_stream(batch: &RecordBatch) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    {
+        let mut writer = StreamWriter::try_new(&mut bytes, batch.schema().as_ref())?;
+        writer.write(batch)?;
+        writer.finish()?;
+    }
+    Ok(bytes)
+}
+
+fn arrow_schema_stream(schema: &datafusion::arrow::datatypes::Schema) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    {
+        let mut writer = StreamWriter::try_new(&mut bytes, schema)?;
+        writer.finish()?;
+    }
+    Ok(bytes)
+}
+
+fn run_arrow_python_worker(
+    name: &str,
+    cloudpickled_command: &[u8],
+    python_version: &str,
+    eval_type: i32,
+    input_ipc: &[u8],
+    output_schema_ipc: &[u8],
+) -> Result<Vec<u8>> {
+    let eval_name = if eval_type == 200 {
+        "SQL_SCALAR_PANDAS_UDF"
+    } else {
+        "SQL_ARROW_BATCHED_UDF"
+    };
+    fn write_frame(stdin: &mut impl Write, bytes: &[u8], name: &str) -> Result<()> {
+        let length = u64::try_from(bytes.len()).map_err(|_| {
+            DataFusionError::Execution(format!("Python UDF {name} Arrow frame is too large"))
+        })?;
+        stdin.write_all(&length.to_be_bytes()).map_err(|error| {
+            DataFusionError::Execution(format!(
+                "could not send Arrow frame for Python UDF {name}: {error}"
+            ))
+        })?;
+        stdin.write_all(bytes).map_err(|error| {
+            DataFusionError::Execution(format!(
+                "could not send Arrow frame for Python UDF {name}: {error}"
+            ))
+        })
+    }
+
+    if cloudpickled_command.len() > MAX_PYTHON_UDF_BATCH_BYTES
+        || input_ipc.len() > MAX_PYTHON_UDF_BATCH_BYTES
+        || output_schema_ipc.len() > MAX_PYTHON_UDF_BATCH_BYTES
+    {
+        return Err(DataFusionError::Execution(format!(
+            "{eval_name} {name} command or Arrow IPC frame exceeds local limit of {MAX_PYTHON_UDF_BATCH_BYTES} bytes"
+        )));
+    }
+    let executable =
+        std::env::var_os("SPARK_RUST_PYTHON_EXECUTABLE").unwrap_or_else(|| "python3".into());
+    let mut child = Command::new(&executable)
+        .arg("-c")
+        .arg(PYTHON_ARROW_UDF_SCRIPT)
+        .arg(python_version)
+        .arg(MAX_PYTHON_UDF_BATCH_BYTES.to_string())
+        .arg(eval_type.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| {
+            DataFusionError::Execution(format!(
+                "could not start Python worker for {eval_name} {name} using {:?}; ensure pandas and PyArrow are installed for eval type 200 and set SPARK_RUST_PYTHON_EXECUTABLE to the matching interpreter: {error}",
+                executable
+            ))
+        })?;
+    {
+        let mut stdin = child.stdin.take().ok_or_else(|| {
+            DataFusionError::Execution(format!(
+                "Python worker stdin unavailable for {eval_name} {name}"
+            ))
+        })?;
+        for byte in cloudpickled_command {
+            write!(stdin, "{byte:02x}").map_err(|error| {
+                DataFusionError::Execution(format!(
+                    "could not send Python UDF {name} command to worker: {error}"
+                ))
+            })?;
+        }
+        writeln!(stdin).map_err(|error| {
+            DataFusionError::Execution(format!(
+                "could not send Python UDF {name} command to worker: {error}"
+            ))
+        })?;
+        write_frame(&mut stdin, input_ipc, name)?;
+        write_frame(&mut stdin, output_schema_ipc, name)?;
+    }
+    let output = child.wait_with_output().map_err(|error| {
+        DataFusionError::Execution(format!(
+            "could not wait for {eval_name} {name} worker: {error}"
+        ))
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(DataFusionError::Execution(format!(
+            "{eval_name} {name} worker failed ({}): {}",
+            output.status,
+            stderr.trim()
+        )));
+    }
+    if output.stdout.len() > MAX_PYTHON_UDF_BATCH_BYTES {
+        return Err(DataFusionError::Execution(format!(
+            "{eval_name} {name} output batch exceeds local limit of {MAX_PYTHON_UDF_BATCH_BYTES} bytes"
+        )));
+    }
+    Ok(output.stdout)
+}
+
+fn contains_year_month_interval(data_type: &DataType, depth: usize) -> bool {
+    if depth > MAX_NESTED_SCHEMA_DEPTH {
+        return false;
+    }
+    match data_type {
+        DataType::Interval(IntervalUnit::YearMonth) => true,
+        DataType::List(field) | DataType::LargeList(field) | DataType::FixedSizeList(field, _) => {
+            contains_year_month_interval(field.data_type(), depth + 1)
+        }
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| contains_year_month_interval(field.data_type(), depth + 1)),
+        DataType::Map(field, _) => match field.data_type() {
+            DataType::Struct(fields) if fields.len() == 2 => {
+                contains_year_month_interval(fields[0].data_type(), depth + 1)
+                    || contains_year_month_interval(fields[1].data_type(), depth + 1)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_json_compatible_at(data_type: &DataType, depth: usize) -> bool {
+    if depth > MAX_NESTED_SCHEMA_DEPTH {
+        return false;
+    }
+    match data_type {
+        DataType::List(field) | DataType::LargeList(field) | DataType::FixedSizeList(field, _) => {
+            is_json_compatible_at(field.data_type(), depth + 1)
+        }
+        DataType::Struct(fields) => fields
+            .iter()
+            .all(|field| is_json_compatible_at(field.data_type(), depth + 1)),
+        DataType::Map(field, _) => match field.data_type() {
+            DataType::Struct(fields) if fields.len() == 2 => {
+                is_simple_map_key(fields[0].data_type())
+                    && is_json_compatible_at(fields[1].data_type(), depth + 1)
+            }
+            _ => false,
+        },
+        DataType::Timestamp(_, timezone) => supported_timestamp_timezone(timezone.as_deref()),
+        DataType::Time32(unit) => matches!(unit, TimeUnit::Second | TimeUnit::Millisecond),
+        DataType::Time64(unit) => matches!(unit, TimeUnit::Microsecond | TimeUnit::Nanosecond),
+        DataType::Interval(IntervalUnit::YearMonth) => year_month_legacy_enabled(),
+        DataType::Interval(IntervalUnit::DayTime) => true,
+        _ => matches!(
+            data_type,
+            DataType::Null
+                | DataType::Boolean
+                | DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+                | DataType::Float32
+                | DataType::Float64
+                | DataType::Decimal128(_, _)
+                | DataType::Date32
+                | DataType::Binary
+                | DataType::LargeBinary
+                | DataType::BinaryView
+                | DataType::FixedSizeBinary(_)
+                | DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Utf8View
+        ),
+    }
+}
+
+fn is_simple_map_key(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Boolean
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Date32
+            | DataType::Interval(IntervalUnit::DayTime)
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+            | DataType::FixedSizeBinary(_)
+            | DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+    ) || matches!(data_type,
+        DataType::Timestamp(_, timezone) if supported_timestamp_timezone(timezone.as_deref()))
+        || matches!(
+            data_type,
+            DataType::Time32(TimeUnit::Second | TimeUnit::Millisecond)
+        )
+        || matches!(
+            data_type,
+            DataType::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond)
+        )
+        || matches!(data_type, DataType::Interval(IntervalUnit::DayTime))
+        || matches!(data_type, DataType::Interval(IntervalUnit::YearMonth) if year_month_legacy_enabled())
+}
+
+fn supported_timestamp_timezone(timezone: Option<&str>) -> bool {
+    timezone.is_none_or(|zone| matches!(zone, "UTC" | "+00:00" | "Etc/UTC"))
+}
+
+fn scalar_to_json(value: ScalarValue) -> Result<Value> {
+    Ok(match value {
+        ScalarValue::Null => Value::Null,
+        ScalarValue::Boolean(value) => value.map_or(Value::Null, Value::Bool),
+        ScalarValue::Int8(value) => value.map_or(Value::Null, |v| Value::Number(v.into())),
+        ScalarValue::Int16(value) => value.map_or(Value::Null, |v| Value::Number(v.into())),
+        ScalarValue::Int32(value) => value.map_or(Value::Null, |v| Value::Number(v.into())),
+        ScalarValue::Int64(value) => value.map_or(Value::Null, |v| Value::Number(v.into())),
+        ScalarValue::UInt8(value) => value.map_or(Value::Null, |v| Value::Number(v.into())),
+        ScalarValue::UInt16(value) => value.map_or(Value::Null, |v| Value::Number(v.into())),
+        ScalarValue::UInt32(value) => value.map_or(Value::Null, |v| Value::Number(v.into())),
+        ScalarValue::UInt64(value) => value.map_or(Value::Null, |v| Value::Number(v.into())),
+        ScalarValue::Float32(value) => value.map_or(Value::Null, |v| float_to_json(v as f64)),
+        ScalarValue::Float64(value) => value.map_or(Value::Null, float_to_json),
+        ScalarValue::Utf8(value) | ScalarValue::LargeUtf8(value) => {
+            value.map_or(Value::Null, Value::String)
+        }
+        ScalarValue::Utf8View(value) => value.map_or(Value::Null, Value::String),
+        ScalarValue::Decimal128(value, _, scale) => value.map_or(Value::Null, |unscaled| {
+            let scale = scale.max(0) as u32;
+            let negative = unscaled < 0;
+            let digits = unscaled.unsigned_abs().to_string();
+            let formatted = if scale == 0 {
+                digits
+            } else if digits.len() <= scale as usize {
+                format!("0.{}{}", "0".repeat(scale as usize - digits.len()), digits)
+            } else {
+                let split = digits.len() - scale as usize;
+                format!("{}.{}", &digits[..split], &digits[split..])
+            };
+            let formatted = if negative {
+                format!("-{formatted}")
+            } else {
+                formatted
+            };
+            marked_decimal(&formatted)
+        }),
+        ScalarValue::Date32(value) => match value {
+            Some(days) => marked_date(civil_from_days(days)?),
+            None => Value::Null,
+        },
+        ScalarValue::IntervalYearMonth(value) => {
+            value.map_or(Value::Null, marked_year_month_interval)
+        }
+        ScalarValue::IntervalDayTime(value) => match value {
+            Some(interval) => {
+                let millis = i64::from(interval.days)
+                    .checked_mul(86_400_000)
+                    .and_then(|days| days.checked_add(i64::from(interval.milliseconds)))
+                    .ok_or_else(|| {
+                        DataFusionError::Execution("DayTime interval overflow".into())
+                    })?;
+                let micros = millis.checked_mul(1_000).ok_or_else(|| {
+                    DataFusionError::Execution(
+                        "DayTime interval exceeds Spark microsecond range".into(),
+                    )
+                })?;
+                marked_day_time_interval(micros)
+            }
+            None => Value::Null,
+        },
+        ScalarValue::Time32Second(value) => {
+            time_scalar_to_json(value.map(i64::from), TimeUnit::Second)?
+        }
+        ScalarValue::Time32Millisecond(value) => {
+            time_scalar_to_json(value.map(i64::from), TimeUnit::Millisecond)?
+        }
+        ScalarValue::Time64Microsecond(value) => time_scalar_to_json(value, TimeUnit::Microsecond)?,
+        ScalarValue::Time64Nanosecond(value) => time_scalar_to_json(value, TimeUnit::Nanosecond)?,
+        ScalarValue::TimestampSecond(value, timezone) => {
+            timestamp_scalar_to_json(value, TimeUnit::Second, timezone.as_deref())?
+        }
+        ScalarValue::TimestampMillisecond(value, timezone) => {
+            timestamp_scalar_to_json(value, TimeUnit::Millisecond, timezone.as_deref())?
+        }
+        ScalarValue::TimestampMicrosecond(value, timezone) => {
+            timestamp_scalar_to_json(value, TimeUnit::Microsecond, timezone.as_deref())?
+        }
+        ScalarValue::TimestampNanosecond(value, timezone) => {
+            timestamp_scalar_to_json(value, TimeUnit::Nanosecond, timezone.as_deref())?
+        }
+        ScalarValue::Binary(value)
+        | ScalarValue::BinaryView(value)
+        | ScalarValue::LargeBinary(value)
+        | ScalarValue::FixedSizeBinary(_, value) => match value {
+            None => Value::Null,
+            Some(bytes) => {
+                check_binary_value_size(bytes.len())?;
+                marked_binary(&bytes)
+            }
+        },
+        ScalarValue::List(array) => list_scalar_to_json(array.as_ref(), 0)?,
+        ScalarValue::LargeList(array) => list_scalar_to_json(array.as_ref(), 0)?,
+        ScalarValue::FixedSizeList(array) => list_scalar_to_json(array.as_ref(), 0)?,
+        ScalarValue::Struct(array) => {
+            if array.is_null(0) {
+                Value::Null
+            } else {
+                check_nested_container_size(array.fields().len())?;
+                let mut fields = serde_json::Map::new();
+                for (index, field) in array.fields().iter().enumerate() {
+                    let value = ScalarValue::try_from_array(array.column(index), 0)?;
+                    fields.insert(field.name().clone(), scalar_to_json(value)?);
+                }
+                let mut tagged = serde_json::Map::new();
+                tagged.insert("__spark_struct__".into(), Value::Object(fields));
+                Value::Object(tagged)
+            }
+        }
+        ScalarValue::Map(array) => {
+            if array.is_null(0) {
+                Value::Null
+            } else {
+                let entries = array.value(0);
+                check_nested_container_size(entries.len())?;
+                let keys = entries.column(0);
+                let values = entries.column(1);
+                let mut pairs = Vec::with_capacity(entries.len());
+                for row in 0..entries.len() {
+                    pairs.push(Value::Array(vec![
+                        scalar_to_json(ScalarValue::try_from_array(keys, row)?)?,
+                        scalar_to_json(ScalarValue::try_from_array(values, row)?)?,
+                    ]));
+                }
+                let mut tagged = serde_json::Map::new();
+                tagged.insert("__spark_map__".into(), Value::Array(pairs));
+                Value::Object(tagged)
+            }
+        }
+        other => {
+            return Err(DataFusionError::Execution(format!(
+                "Python UDF input value {other:?} is outside the local worker subset"
+            )));
+        }
+    })
+}
+
+fn list_scalar_to_json(array: &dyn Array, row: usize) -> Result<Value> {
+    if array.is_null(row) {
+        return Ok(Value::Null);
+    }
+    let values: ArrayRef = match array.data_type() {
+        DataType::List(_) => array
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .ok_or_else(|| DataFusionError::Internal("invalid List scalar".into()))?
+            .value(row),
+        DataType::LargeList(_) => array
+            .as_any()
+            .downcast_ref::<LargeListArray>()
+            .ok_or_else(|| DataFusionError::Internal("invalid LargeList scalar".into()))?
+            .value(row),
+        DataType::FixedSizeList(_, _) => array
+            .as_any()
+            .downcast_ref::<FixedSizeListArray>()
+            .ok_or_else(|| DataFusionError::Internal("invalid FixedSizeList scalar".into()))?
+            .value(row),
+        other => {
+            return Err(DataFusionError::Internal(format!(
+                "expected a list scalar, got {other}"
+            )));
+        }
+    };
+    check_nested_container_size(values.len())?;
+    let mut output = Vec::with_capacity(values.len());
+    for index in 0..values.len() {
+        output.push(scalar_to_json(ScalarValue::try_from_array(
+            &values, index,
+        )?)?);
+    }
+    Ok(Value::Array(output))
+}
+
+fn float_to_json(value: f64) -> Value {
+    if value.is_nan() {
+        marked_float("nan")
+    } else if value == f64::INFINITY {
+        marked_float("inf")
+    } else if value == f64::NEG_INFINITY {
+        marked_float("-inf")
+    } else {
+        Value::Number(Number::from_f64(value).expect("finite f64 is a JSON number"))
+    }
+}
+
+fn marked_float(kind: &str) -> Value {
+    let mut object = serde_json::Map::new();
+    object.insert(
+        String::from("__spark_float__"),
+        Value::String(kind.to_owned()),
+    );
+    Value::Object(object)
+}
+
+fn marked_decimal(value: &str) -> Value {
+    let mut object = serde_json::Map::new();
+    object.insert(
+        String::from("__spark_decimal__"),
+        Value::String(value.to_owned()),
+    );
+    Value::Object(object)
+}
+
+fn marked_day_time_interval(micros: i64) -> Value {
+    Value::Object(serde_json::Map::from_iter([(
+        "__spark_day_time_interval__".to_owned(),
+        Value::Number(micros.into()),
+    )]))
+}
+
+fn marked_year_month_interval(months: i32) -> Value {
+    Value::Object(serde_json::Map::from_iter([(
+        "__spark_year_month_interval__".to_owned(),
+        Value::Number(months.into()),
+    )]))
+}
+
+fn year_month_legacy_enabled() -> bool {
+    std::env::var_os("PYSPARK_YM_INTERVAL_LEGACY").is_some_and(|value| value.to_str() == Some("1"))
+}
+
+fn marked_binary(bytes: &[u8]) -> Value {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = String::with_capacity(bytes.len().saturating_mul(2));
+    for &byte in bytes {
+        hex.push(HEX[(byte >> 4) as usize] as char);
+        hex.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    let mut object = serde_json::Map::new();
+    object.insert("__spark_binary__".into(), Value::String(hex));
+    Value::Object(object)
+}
+
+fn marked_date(iso_date: String) -> Value {
+    let mut object = serde_json::Map::new();
+    object.insert("__spark_date__".into(), Value::String(iso_date));
+    Value::Object(object)
+}
+
+fn timestamp_scalar_to_json(
+    value: Option<i64>,
+    unit: TimeUnit,
+    timezone: Option<&str>,
+) -> Result<Value> {
+    let Some(value) = value else {
+        return Ok(Value::Null);
+    };
+    if !supported_timestamp_timezone(timezone) {
+        return Err(DataFusionError::Plan(format!(
+            "Python UDF supports timestamp timezone UTC only, got {timezone:?}"
+        )));
+    }
+    let micros = match unit {
+        TimeUnit::Second => value.checked_mul(1_000_000),
+        TimeUnit::Millisecond => value.checked_mul(1_000),
+        TimeUnit::Microsecond => Some(value),
+        TimeUnit::Nanosecond if value % 1_000 == 0 => Some(value / 1_000),
+        TimeUnit::Nanosecond => None,
+    }
+    .ok_or_else(|| {
+        DataFusionError::Execution(
+            "Python UDF timestamp is out of range or has sub-microsecond precision".into(),
+        )
+    })?;
+    Ok(marked_timestamp(timestamp_micros_to_iso(micros)?))
+}
+
+fn marked_timestamp(iso_timestamp: String) -> Value {
+    let mut object = serde_json::Map::new();
+    object.insert("__spark_timestamp__".into(), Value::String(iso_timestamp));
+    Value::Object(object)
+}
+
+fn time_scalar_to_json(value: Option<i64>, unit: TimeUnit) -> Result<Value> {
+    let Some(value) = value else {
+        return Ok(Value::Null);
+    };
+    let micros = match unit {
+        TimeUnit::Second => value.checked_mul(1_000_000),
+        TimeUnit::Millisecond => value.checked_mul(1_000),
+        TimeUnit::Microsecond => Some(value),
+        TimeUnit::Nanosecond if value % 1_000 == 0 => Some(value / 1_000),
+        TimeUnit::Nanosecond => None,
+    }
+    .filter(|micros| (0..86_400_000_000).contains(micros))
+    .ok_or_else(|| {
+        DataFusionError::Execution(
+            "Python UDF time is outside one day or has sub-microsecond precision".into(),
+        )
+    })?;
+    let hour = micros / 3_600_000_000;
+    let minute = (micros / 60_000_000) % 60;
+    let second = (micros / 1_000_000) % 60;
+    let subsecond = micros % 1_000_000;
+    let mut object = serde_json::Map::new();
+    object.insert(
+        "__spark_time__".into(),
+        Value::String(format!("{hour:02}:{minute:02}:{second:02}.{subsecond:06}")),
+    );
+    Ok(Value::Object(object))
+}
+
+fn timestamp_micros_to_iso(micros: i64) -> Result<String> {
+    let days = micros.div_euclid(86_400_000_000);
+    let within_day = micros.rem_euclid(86_400_000_000);
+    let days = i32::try_from(days).map_err(|_| {
+        DataFusionError::Execution("Python UDF timestamp is outside Date32 range".into())
+    })?;
+    let date = civil_from_days(days)?;
+    let hour = within_day / 3_600_000_000;
+    let minute = (within_day / 60_000_000) % 60;
+    let second = (within_day / 1_000_000) % 60;
+    let subsecond = within_day % 1_000_000;
+    Ok(format!(
+        "{date}T{hour:02}:{minute:02}:{second:02}.{subsecond:06}"
+    ))
+}
+
+fn civil_from_days(days_since_epoch: i32) -> Result<String> {
+    let z = i64::from(days_since_epoch) + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_part = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_part + 2) / 5 + 1;
+    let month = month_part + if month_part < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+    if !(1..=9999).contains(&year) {
+        return Err(DataFusionError::Execution(
+            "Python UDF DateType input is outside Python datetime.date range".into(),
+        ));
+    }
+    Ok(format!("{year:04}-{month:02}-{day:02}"))
+}
+
+fn run_python_worker(
+    name: &str,
+    cloudpickled_command: &[u8],
+    python_version: &str,
+    rows: &Value,
+) -> Result<Value> {
+    let rows_json = serde_json::to_vec(rows).map_err(|error| {
+        DataFusionError::Execution(format!(
+            "could not serialize inputs for Python UDF {name}: {error}"
+        ))
+    })?;
+    if rows_json.len() > MAX_PYTHON_UDF_BATCH_BYTES {
+        return Err(DataFusionError::Execution(format!(
+            "Python UDF {name} input batch is {} bytes; local limit is {MAX_PYTHON_UDF_BATCH_BYTES}",
+            rows_json.len()
+        )));
+    }
+    let executable =
+        std::env::var_os("SPARK_RUST_PYTHON_EXECUTABLE").unwrap_or_else(|| "python3".into());
+    let mut child = Command::new(&executable)
+        .arg("-c")
+        .arg(PYTHON_UDF_SCRIPT)
+        .arg(python_version)
+        .arg(MAX_PYTHON_UDF_BATCH_BYTES.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| {
+            DataFusionError::Execution(format!(
+                "could not start Python worker for UDF {name} using {:?}: {error}; set SPARK_RUST_PYTHON_EXECUTABLE to the matching Python interpreter",
+                executable
+            ))
+        })?;
+    {
+        let mut stdin = child.stdin.take().ok_or_else(|| {
+            DataFusionError::Execution(format!("Python worker stdin unavailable for UDF {name}"))
+        })?;
+        for byte in cloudpickled_command {
+            write!(stdin, "{byte:02x}").map_err(|error| {
+                DataFusionError::Execution(format!(
+                    "could not send Python UDF {name} command to worker: {error}"
+                ))
+            })?;
+        }
+        writeln!(stdin).map_err(|error| {
+            DataFusionError::Execution(format!(
+                "could not send Python UDF {name} command to worker: {error}"
+            ))
+        })?;
+        stdin.write_all(&rows_json).map_err(|error| {
+            DataFusionError::Execution(format!(
+                "could not send serialized inputs for Python UDF {name}: {error}"
+            ))
+        })?;
+        writeln!(stdin).map_err(|error| {
+            DataFusionError::Execution(format!(
+                "could not terminate input for Python UDF {name}: {error}"
+            ))
+        })?;
+    }
+    let output = child.wait_with_output().map_err(|error| {
+        DataFusionError::Execution(format!(
+            "could not wait for Python UDF {name} worker: {error}"
+        ))
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(DataFusionError::Execution(format!(
+            "Python UDF {name} worker failed ({}): {}",
+            output.status,
+            stderr.trim()
+        )));
+    }
+    serde_json::from_slice(&output.stdout).map_err(|error| {
+        DataFusionError::Execution(format!(
+            "Python UDF {name} worker returned invalid JSON: {error}; stderr: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    })
+}
+
+fn json_to_array(data_type: &DataType, values: &[Value]) -> Result<ArrayRef> {
+    match data_type {
+        DataType::List(field) => json_to_list_array(field, values),
+        DataType::LargeList(field) => json_to_large_list_array(field, values),
+        DataType::FixedSizeList(field, size) => json_to_fixed_size_list_array(field, *size, values),
+        DataType::Struct(fields) => json_to_struct_array(fields, values),
+        DataType::Map(field, ordered) => json_to_map_array(field, *ordered, values),
+        _ => json_to_primitive_array(data_type, values),
+    }
+}
+
+fn json_to_primitive_array(data_type: &DataType, values: &[Value]) -> Result<ArrayRef> {
+    macro_rules! signed_array {
+        ($ty:ty, $array:ty) => {{
+            let values = values
+                .iter()
+                .map(|value| {
+                    if value.is_null() {
+                        Ok(None)
+                    } else {
+                        value
+                            .as_i64()
+                            .and_then(|v| <$ty>::try_from(v).ok())
+                            .map(Some)
+                            .ok_or_else(|| {
+                                DataFusionError::Execution(format!(
+                                    "Python UDF result is not valid {data_type}"
+                                ))
+                            })
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Arc::new(<$array>::from(values)) as ArrayRef
+        }};
+    }
+    macro_rules! unsigned_array {
+        ($ty:ty, $array:ty) => {{
+            let values = values
+                .iter()
+                .map(|value| {
+                    if value.is_null() {
+                        Ok(None)
+                    } else {
+                        value
+                            .as_u64()
+                            .and_then(|v| <$ty>::try_from(v).ok())
+                            .map(Some)
+                            .ok_or_else(|| {
+                                DataFusionError::Execution(format!(
+                                    "Python UDF result is not valid {data_type}"
+                                ))
+                            })
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Arc::new(<$array>::from(values)) as ArrayRef
+        }};
+    }
+    Ok(match data_type {
+        DataType::Null => datafusion::arrow::array::new_null_array(data_type, values.len()),
+        DataType::Boolean => Arc::new(BooleanArray::from(
+            values
+                .iter()
+                .map(|value| {
+                    if value.is_null() {
+                        Ok(None)
+                    } else {
+                        value.as_bool().map(Some).ok_or_else(|| {
+                            DataFusionError::Execution("Python UDF result is not BOOLEAN".into())
+                        })
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?,
+        )),
+        DataType::Int8 => signed_array!(i8, Int8Array),
+        DataType::Int16 => signed_array!(i16, Int16Array),
+        DataType::Int32 => signed_array!(i32, Int32Array),
+        DataType::Int64 => signed_array!(i64, Int64Array),
+        DataType::UInt8 => unsigned_array!(u8, UInt8Array),
+        DataType::UInt16 => unsigned_array!(u16, UInt16Array),
+        DataType::UInt32 => unsigned_array!(u32, UInt32Array),
+        DataType::UInt64 => unsigned_array!(u64, UInt64Array),
+        DataType::Float32 => Arc::new(Float32Array::from(
+            values
+                .iter()
+                .map(json_to_f64)
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .map(|value| value.map(|v| v as f32))
+                .collect::<Vec<_>>(),
+        )),
+        DataType::Float64 => Arc::new(Float64Array::from(
+            values.iter().map(json_to_f64).collect::<Result<Vec<_>>>()?,
+        )),
+        DataType::Decimal128(precision, scale) => {
+            let unscaled = values
+                .iter()
+                .map(|value| json_to_decimal(value, *precision, *scale))
+                .collect::<Result<Vec<_>>>()?;
+            Arc::new(
+                Decimal128Array::from(unscaled)
+                    .with_precision_and_scale(*precision, *scale)
+                    .map_err(DataFusionError::from)?,
+            )
+        }
+        DataType::Date32 => Arc::new(Date32Array::from(
+            values
+                .iter()
+                .map(json_to_date)
+                .collect::<Result<Vec<_>>>()?,
+        )),
+        DataType::Timestamp(unit, timezone) => {
+            let scalars = values
+                .iter()
+                .map(|value| json_to_timestamp_scalar(value, *unit, timezone.clone()))
+                .collect::<Result<Vec<_>>>()?;
+            array_from_scalars(data_type, scalars)?
+        }
+        DataType::Time32(unit) | DataType::Time64(unit) => {
+            let scalars = values
+                .iter()
+                .map(|value| json_to_time_scalar(value, *unit))
+                .collect::<Result<Vec<_>>>()?;
+            array_from_scalars(data_type, scalars)?
+        }
+        DataType::Interval(IntervalUnit::YearMonth) => {
+            let scalars = values
+                .iter()
+                .map(|value| {
+                    if value.is_null() {
+                        Ok(ScalarValue::IntervalYearMonth(None))
+                    } else {
+                        value
+                            .as_i64()
+                            .and_then(|months| i32::try_from(months).ok())
+                            .map(|months| ScalarValue::IntervalYearMonth(Some(months)))
+                            .ok_or_else(|| {
+                                DataFusionError::Execution(
+                                    "Python UDF YearMonth interval must be an i32 month count"
+                                        .into(),
+                                )
+                            })
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
+            array_from_scalars(data_type, scalars)?
+        }
+        DataType::Interval(IntervalUnit::DayTime) => {
+            let scalars = values
+                .iter()
+                .map(|value| {
+                    if value.is_null() {
+                        return Ok(ScalarValue::IntervalDayTime(None));
+                    }
+                    let micros = value
+                        .get("__spark_day_time_interval__")
+                        .and_then(Value::as_i64)
+                        .ok_or_else(|| {
+                            DataFusionError::Execution(
+                                "Python UDF DayTime interval must be a timedelta".into(),
+                            )
+                        })?;
+                    if micros % 1_000 != 0 {
+                        return Err(DataFusionError::Execution(
+                            "Python UDF DayTime result has sub-millisecond precision unsupported by Arrow IntervalDayTime".into(),
+                        ));
+                    }
+                    let millis = micros / 1_000;
+                    let days = millis.div_euclid(86_400_000);
+                    let day_millis = millis.rem_euclid(86_400_000);
+                    let days = i32::try_from(days).map_err(|_| {
+                        DataFusionError::Execution("Python UDF DayTime interval exceeds Arrow range".into())
+                    })?;
+                    let day_millis = i32::try_from(day_millis).expect("remainder fits i32");
+                    Ok(ScalarValue::IntervalDayTime(Some(IntervalDayTime::new(
+                        days,
+                        day_millis,
+                    ))))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            array_from_scalars(data_type, scalars)?
+        }
+        DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView
+        | DataType::FixedSizeBinary(_) => {
+            let binary = BinaryArray::from_iter(
+                values
+                    .iter()
+                    .map(json_to_binary)
+                    .collect::<Result<Vec<_>>>()?,
+            );
+            let binary: ArrayRef = Arc::new(binary);
+            if binary.data_type() == data_type {
+                binary
+            } else {
+                datafusion::arrow::compute::cast(&binary, data_type)?
+            }
+        }
+        DataType::Utf8 => Arc::new(StringArray::from(
+            values
+                .iter()
+                .map(|value| {
+                    if value.is_null() {
+                        Ok(None)
+                    } else {
+                        value.as_str().map(str::to_owned).map(Some).ok_or_else(|| {
+                            DataFusionError::Execution("Python UDF result is not STRING".into())
+                        })
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?,
+        )),
+        DataType::LargeUtf8 => Arc::new(LargeStringArray::from(
+            values
+                .iter()
+                .map(|value| {
+                    if value.is_null() {
+                        Ok(None)
+                    } else {
+                        value.as_str().map(str::to_owned).map(Some).ok_or_else(|| {
+                            DataFusionError::Execution("Python UDF result is not STRING".into())
+                        })
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?,
+        )),
+        DataType::Utf8View => {
+            let strings = values
+                .iter()
+                .map(|value| {
+                    if value.is_null() {
+                        Ok(None)
+                    } else {
+                        value.as_str().map(str::to_owned).map(Some).ok_or_else(|| {
+                            DataFusionError::Execution("Python UDF result is not STRING".into())
+                        })
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let array: ArrayRef = Arc::new(StringArray::from(strings));
+            datafusion::arrow::compute::cast(&array, &DataType::Utf8View)?
+        }
+        other => {
+            return Err(DataFusionError::Plan(format!(
+                "Python UDF output type {other} is outside the local worker subset"
+            )));
+        }
+    })
+}
+
+fn json_to_scalar(data_type: &DataType, value: &Value) -> Result<ScalarValue> {
+    let array = json_to_array(data_type, std::slice::from_ref(value))?;
+    ScalarValue::try_from_array(&array, 0)
+}
+
+fn array_from_scalars(data_type: &DataType, values: Vec<ScalarValue>) -> Result<ArrayRef> {
+    if values.is_empty() {
+        return Ok(datafusion::arrow::array::new_empty_array(data_type));
+    }
+    let array = ScalarValue::iter_to_array(values)?;
+    if array.data_type() == data_type {
+        Ok(array)
+    } else {
+        datafusion::arrow::compute::cast(&array, data_type).map_err(DataFusionError::from)
+    }
+}
+
+fn json_to_list_array(field: &Arc<Field>, rows: &[Value]) -> Result<ArrayRef> {
+    let mut offsets = Vec::with_capacity(rows.len() + 1);
+    let mut validity = Vec::with_capacity(rows.len());
+    let mut children = Vec::new();
+    offsets.push(0_i32);
+    for row in rows {
+        validity.push(!row.is_null());
+        if !row.is_null() {
+            let elements = row.as_array().ok_or_else(|| {
+                DataFusionError::Execution("Python UDF array result must be a list".into())
+            })?;
+            check_nested_container_size(elements.len())?;
+            for element in elements {
+                children.push(json_to_scalar(field.data_type(), element)?);
+            }
+        }
+        offsets.push(i32::try_from(children.len()).map_err(|_| {
+            DataFusionError::Execution("Python UDF array result exceeds local offset limits".into())
+        })?);
+    }
+    let child_array = array_from_scalars(field.data_type(), children)?;
+    let array = ListArray::try_new(
+        field.clone(),
+        OffsetBuffer::new(ScalarBuffer::from(offsets)),
+        child_array,
+        Some(NullBuffer::from(validity)),
+    )
+    .map_err(DataFusionError::from)?;
+    Ok(Arc::new(array))
+}
+
+fn json_to_large_list_array(field: &Arc<Field>, rows: &[Value]) -> Result<ArrayRef> {
+    let mut offsets = Vec::with_capacity(rows.len() + 1);
+    let mut validity = Vec::with_capacity(rows.len());
+    let mut children = Vec::new();
+    offsets.push(0_i64);
+    for row in rows {
+        validity.push(!row.is_null());
+        if !row.is_null() {
+            let elements = row.as_array().ok_or_else(|| {
+                DataFusionError::Execution("Python UDF array result must be a list".into())
+            })?;
+            check_nested_container_size(elements.len())?;
+            for element in elements {
+                children.push(json_to_scalar(field.data_type(), element)?);
+            }
+        }
+        offsets.push(i64::try_from(children.len()).map_err(|_| {
+            DataFusionError::Execution(
+                "Python UDF large array result exceeds local offset limits".into(),
+            )
+        })?);
+    }
+    let child_array = array_from_scalars(field.data_type(), children)?;
+    let array = datafusion::arrow::array::LargeListArray::try_new(
+        field.clone(),
+        OffsetBuffer::new(ScalarBuffer::from(offsets)),
+        child_array,
+        Some(NullBuffer::from(validity)),
+    )
+    .map_err(DataFusionError::from)?;
+    Ok(Arc::new(array))
+}
+
+fn json_to_fixed_size_list_array(
+    field: &Arc<Field>,
+    size: i32,
+    rows: &[Value],
+) -> Result<ArrayRef> {
+    if size < 0 {
+        return Err(DataFusionError::Plan(
+            "Python UDF fixed-size list has a negative length".into(),
+        ));
+    }
+    let mut validity = Vec::with_capacity(rows.len());
+    let mut children = Vec::with_capacity(rows.len().saturating_mul(size as usize));
+    for row in rows {
+        validity.push(!row.is_null());
+        if row.is_null() {
+            children.extend(
+                (0..size)
+                    .map(|_| typed_null_scalar(field.data_type()))
+                    .collect::<Result<Vec<_>>>()?,
+            );
+            continue;
+        }
+        let elements = row.as_array().ok_or_else(|| {
+            DataFusionError::Execution("Python UDF fixed-size array result must be a list".into())
+        })?;
+        check_nested_container_size(elements.len())?;
+        if elements.len() != size as usize {
+            return Err(DataFusionError::Execution(format!(
+                "Python UDF fixed-size array expected {size} items, got {}",
+                elements.len()
+            )));
+        }
+        for element in elements {
+            children.push(json_to_scalar(field.data_type(), element)?);
+        }
+    }
+    let child_array = array_from_scalars(field.data_type(), children)?;
+    let array = FixedSizeListArray::try_new(
+        field.clone(),
+        size,
+        child_array,
+        Some(NullBuffer::from(validity)),
+    )
+    .map_err(DataFusionError::from)?;
+    Ok(Arc::new(array))
+}
+
+fn typed_null_scalar(data_type: &DataType) -> Result<ScalarValue> {
+    let array = datafusion::arrow::array::new_null_array(data_type, 1);
+    ScalarValue::try_from_array(&array, 0)
+}
+
+fn json_to_struct_array(fields: &Fields, rows: &[Value]) -> Result<ArrayRef> {
+    check_nested_container_size(fields.len())?;
+    let mut validity = Vec::with_capacity(rows.len());
+    let mut field_values = fields
+        .iter()
+        .map(|_| Vec::with_capacity(rows.len()))
+        .collect::<Vec<_>>();
+    for row in rows {
+        validity.push(!row.is_null());
+        for (index, field) in fields.iter().enumerate() {
+            let value = struct_field_value(row, field.name(), index)?;
+            field_values[index].push(json_to_scalar(field.data_type(), value)?);
+        }
+    }
+    let columns = fields
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            array_from_scalars(field.data_type(), std::mem::take(&mut field_values[index]))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let nulls = Some(NullBuffer::from(validity));
+    let array = if fields.is_empty() {
+        StructArray::try_new_with_length(fields.clone(), columns, nulls, rows.len())
+    } else {
+        StructArray::try_new(fields.clone(), columns, nulls)
+    }
+    .map_err(DataFusionError::from)?;
+    Ok(Arc::new(array))
+}
+
+fn struct_field_value<'a>(row: &'a Value, name: &str, index: usize) -> Result<&'a Value> {
+    static NULL_VALUE: Value = Value::Null;
+    if row.is_null() {
+        return Ok(&NULL_VALUE);
+    }
+    if let Some(fields) = row.as_object().and_then(|object| {
+        object
+            .get("__spark_struct__")
+            .or_else(|| object.get("__spark_mapping__"))
+    }) {
+        if let Some(fields) = fields.as_object() {
+            return Ok(fields.get(name).unwrap_or(&NULL_VALUE));
+        }
+        if let Some(pairs) = fields.as_array() {
+            for pair in pairs {
+                let Some(pair) = pair.as_array() else {
+                    continue;
+                };
+                if pair.len() == 2 && pair[0].as_str() == Some(name) {
+                    return Ok(&pair[1]);
+                }
+            }
+            return Ok(&NULL_VALUE);
+        }
+    }
+    if let Some(object) = row.as_object() {
+        return Ok(object.get(name).unwrap_or(&NULL_VALUE));
+    }
+    if let Some(values) = row.as_array() {
+        return Ok(values.get(index).unwrap_or(&NULL_VALUE));
+    }
+    Err(DataFusionError::Execution(
+        "Python UDF struct result must be a mapping, tuple, or list".into(),
+    ))
+}
+
+fn json_to_map_array(field: &Arc<Field>, ordered: bool, rows: &[Value]) -> Result<ArrayRef> {
+    let DataType::Struct(entry_fields) = field.data_type() else {
+        return Err(DataFusionError::Plan(
+            "Python UDF map entries must have a struct type".into(),
+        ));
+    };
+    if entry_fields.len() != 2 {
+        return Err(DataFusionError::Plan(
+            "Python UDF map entries must have key and value fields".into(),
+        ));
+    }
+    let key_type = entry_fields[0].data_type();
+    let value_type = entry_fields[1].data_type();
+    if !is_simple_map_key(key_type) || !is_json_compatible(value_type) {
+        return Err(DataFusionError::Plan(
+            "Python UDF map requires primitive keys and JSON-compatible values".into(),
+        ));
+    }
+    let mut offsets = Vec::with_capacity(rows.len() + 1);
+    let mut validity = Vec::with_capacity(rows.len());
+    let mut keys = Vec::new();
+    let mut values = Vec::new();
+    offsets.push(0_i32);
+    for row in rows {
+        validity.push(!row.is_null());
+        if !row.is_null() {
+            for (key, value) in map_pairs(row)? {
+                if key.is_null() {
+                    return Err(DataFusionError::Execution(
+                        "Python UDF map keys cannot be NULL".into(),
+                    ));
+                }
+                keys.push(json_to_scalar(key_type, &key)?);
+                values.push(json_to_scalar(value_type, &value)?);
+            }
+        }
+        offsets.push(i32::try_from(keys.len()).map_err(|_| {
+            DataFusionError::Execution("Python UDF map result exceeds local offset limits".into())
+        })?);
+    }
+    let keys = array_from_scalars(key_type, keys)?;
+    let values = array_from_scalars(value_type, values)?;
+    let entries = StructArray::try_new(entry_fields.clone(), vec![keys, values], None)
+        .map_err(DataFusionError::from)?;
+    let map = MapArray::try_new(
+        field.clone(),
+        OffsetBuffer::new(ScalarBuffer::from(offsets)),
+        entries,
+        Some(NullBuffer::from(validity)),
+        ordered,
+    )
+    .map_err(DataFusionError::from)?;
+    Ok(Arc::new(map))
+}
+
+fn map_pairs(row: &Value) -> Result<Vec<(Value, Value)>> {
+    let Some(object) = row.as_object() else {
+        return Err(DataFusionError::Execution(
+            "Python UDF map result must be a mapping".into(),
+        ));
+    };
+    let pairs = object
+        .get("__spark_map__")
+        .or_else(|| object.get("__spark_mapping__"));
+    if let Some(pairs) = pairs {
+        let pairs = pairs.as_array().ok_or_else(|| {
+            DataFusionError::Execution("Python UDF map marker must contain key/value pairs".into())
+        })?;
+        check_nested_container_size(pairs.len())?;
+        return pairs
+            .iter()
+            .map(|pair| {
+                let pair = pair.as_array().ok_or_else(|| {
+                    DataFusionError::Execution("Python UDF map entry must be a 2-item array".into())
+                })?;
+                if pair.len() != 2 {
+                    return Err(DataFusionError::Execution(
+                        "Python UDF map entry must be a 2-item array".into(),
+                    ));
+                }
+                Ok((pair[0].clone(), pair[1].clone()))
+            })
+            .collect();
+    }
+    check_nested_container_size(object.len())?;
+    Ok(object
+        .iter()
+        .map(|(key, value)| (Value::String(key.clone()), value.clone()))
+        .collect())
+}
+
+fn check_nested_container_size(length: usize) -> Result<()> {
+    if length > MAX_NESTED_CONTAINER_ITEMS {
+        Err(DataFusionError::Execution(format!(
+            "Python UDF nested container has {length} items; local limit is {MAX_NESTED_CONTAINER_ITEMS}"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+fn check_binary_value_size(length: usize) -> Result<()> {
+    if length > MAX_PYTHON_UDF_BATCH_BYTES / 2 {
+        Err(DataFusionError::Execution(format!(
+            "Python UDF binary value has {length} bytes; local limit is {}",
+            MAX_PYTHON_UDF_BATCH_BYTES / 2
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+fn json_to_binary(value: &Value) -> Result<Option<Vec<u8>>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let hex = value
+        .as_object()
+        .and_then(|object| object.get("__spark_binary__"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| DataFusionError::Execution("Python UDF result is not bytes".into()))?;
+    if hex.len() % 2 != 0 || !hex.is_ascii() {
+        return Err(DataFusionError::Execution(
+            "Python UDF returned invalid binary hex data".into(),
+        ));
+    }
+    let length = hex.len() / 2;
+    check_binary_value_size(length)?;
+    let bytes = hex.as_bytes();
+    let mut output = Vec::with_capacity(length);
+    for pair in bytes.chunks_exact(2) {
+        let high = hex_nibble(pair[0]).ok_or_else(|| {
+            DataFusionError::Execution("Python UDF returned invalid binary hex data".into())
+        })?;
+        let low = hex_nibble(pair[1]).ok_or_else(|| {
+            DataFusionError::Execution("Python UDF returned invalid binary hex data".into())
+        })?;
+        output.push((high << 4) | low);
+    }
+    Ok(Some(output))
+}
+
+fn json_to_date(value: &Value) -> Result<Option<i32>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let text = value
+        .as_object()
+        .and_then(|object| object.get("__spark_date__"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            DataFusionError::Execution("Python UDF result is not datetime.date".into())
+        })?;
+    let bytes = text.as_bytes();
+    if bytes.len() != 10 || !bytes.is_ascii() || bytes[4] != b'-' || bytes[7] != b'-' {
+        return Err(DataFusionError::Execution(
+            "Python UDF returned an invalid date".into(),
+        ));
+    }
+    let year = parse_date_part(&bytes[0..4])?;
+    let month = parse_date_part(&bytes[5..7])?;
+    let day = parse_date_part(&bytes[8..10])?;
+    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return Err(DataFusionError::Execution(
+            "Python UDF returned an invalid date".into(),
+        ));
+    }
+    let leap_year = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = [
+        31,
+        if leap_year { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if day < 1 || day > days_in_month[(month - 1) as usize] {
+        return Err(DataFusionError::Execution(
+            "Python UDF returned an invalid date".into(),
+        ));
+    }
+    let days = days_from_civil(year, month, day);
+    i32::try_from(days).map(Some).map_err(|_| {
+        DataFusionError::Execution("Python UDF date exceeds Arrow Date32 range".into())
+    })
+}
+
+fn json_to_timestamp_scalar(
+    value: &Value,
+    unit: TimeUnit,
+    timezone: Option<std::sync::Arc<str>>,
+) -> Result<ScalarValue> {
+    if !supported_timestamp_timezone(timezone.as_deref()) {
+        return Err(DataFusionError::Plan(format!(
+            "Python UDF supports timestamp timezone UTC only, got {:?}",
+            timezone.as_deref()
+        )));
+    }
+    let micros = if value.is_null() {
+        None
+    } else {
+        let text = value
+            .as_object()
+            .and_then(|object| object.get("__spark_timestamp__"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                DataFusionError::Execution("Python UDF result is not datetime.datetime".into())
+            })?;
+        Some(parse_datetime_micros(text)?)
+    };
+    let units = match micros {
+        None => None,
+        Some(micros) => {
+            let converted = match unit {
+                TimeUnit::Second if micros % 1_000_000 == 0 => Some(micros / 1_000_000),
+                TimeUnit::Millisecond if micros % 1_000 == 0 => Some(micros / 1_000),
+                TimeUnit::Microsecond => Some(micros),
+                TimeUnit::Nanosecond => micros.checked_mul(1_000),
+                _ => None,
+            }
+            .ok_or_else(|| {
+                DataFusionError::Execution(
+                    "Python UDF timestamp cannot be represented at the declared Arrow unit".into(),
+                )
+            })?;
+            Some(converted)
+        }
+    };
+    Ok(match unit {
+        TimeUnit::Second => ScalarValue::TimestampSecond(units, timezone),
+        TimeUnit::Millisecond => ScalarValue::TimestampMillisecond(units, timezone),
+        TimeUnit::Microsecond => ScalarValue::TimestampMicrosecond(units, timezone),
+        TimeUnit::Nanosecond => ScalarValue::TimestampNanosecond(units, timezone),
+    })
+}
+
+fn json_to_time_scalar(value: &Value, unit: TimeUnit) -> Result<ScalarValue> {
+    let micros = if value.is_null() {
+        None
+    } else {
+        let text = value
+            .as_object()
+            .and_then(|object| object.get("__spark_time__"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                DataFusionError::Execution("Python UDF result is not datetime.time".into())
+            })?;
+        Some(parse_time_micros(text)?)
+    };
+    let raw = match micros {
+        None => None,
+        Some(micros) => {
+            let raw = match unit {
+                TimeUnit::Second if micros % 1_000_000 == 0 => Some(micros / 1_000_000),
+                TimeUnit::Millisecond if micros % 1_000 == 0 => Some(micros / 1_000),
+                TimeUnit::Microsecond => Some(micros),
+                TimeUnit::Nanosecond => micros.checked_mul(1_000),
+                _ => None,
+            }
+            .ok_or_else(|| {
+                DataFusionError::Execution(
+                    "Python UDF time cannot be represented exactly at the declared Arrow unit"
+                        .into(),
+                )
+            })?;
+            Some(raw)
+        }
+    };
+    Ok(match unit {
+        TimeUnit::Second => {
+            ScalarValue::Time32Second(raw.map(i32::try_from).transpose().map_err(|_| {
+                DataFusionError::Execution("Python UDF time exceeds Time32 range".into())
+            })?)
+        }
+        TimeUnit::Millisecond => {
+            ScalarValue::Time32Millisecond(raw.map(i32::try_from).transpose().map_err(|_| {
+                DataFusionError::Execution("Python UDF time exceeds Time32 range".into())
+            })?)
+        }
+        TimeUnit::Microsecond => ScalarValue::Time64Microsecond(raw),
+        TimeUnit::Nanosecond => ScalarValue::Time64Nanosecond(raw),
+    })
+}
+
+fn parse_time_micros(text: &str) -> Result<i64> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 15
+        || !bytes.is_ascii()
+        || bytes[2] != b':'
+        || bytes[5] != b':'
+        || bytes[8] != b'.'
+    {
+        return Err(DataFusionError::Execution(
+            "Python UDF returned an invalid time".into(),
+        ));
+    }
+    let hour = parse_date_part(&bytes[0..2])?;
+    let minute = parse_date_part(&bytes[3..5])?;
+    let second = parse_date_part(&bytes[6..8])?;
+    let micros = parse_date_part(&bytes[9..15])?;
+    if hour > 23 || minute > 59 || second > 59 {
+        return Err(DataFusionError::Execution(
+            "Python UDF returned an invalid time".into(),
+        ));
+    }
+    Ok(hour * 3_600_000_000 + minute * 60_000_000 + second * 1_000_000 + micros)
+}
+
+fn parse_datetime_micros(text: &str) -> Result<i64> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 26
+        || !bytes.is_ascii()
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[19] != b'.'
+    {
+        return Err(DataFusionError::Execution(
+            "Python UDF returned an invalid datetime.datetime".into(),
+        ));
+    }
+    let year = parse_date_part(&bytes[0..4])?;
+    let month = parse_date_part(&bytes[5..7])?;
+    let day = parse_date_part(&bytes[8..10])?;
+    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return Err(DataFusionError::Execution(
+            "Python UDF returned an invalid datetime.datetime".into(),
+        ));
+    }
+    let leap_year = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = [
+        31,
+        if leap_year { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if day < 1 || day > days_in_month[(month - 1) as usize] {
+        return Err(DataFusionError::Execution(
+            "Python UDF returned an invalid datetime.datetime".into(),
+        ));
+    }
+    let hour = parse_date_part(&bytes[11..13])?;
+    let minute = parse_date_part(&bytes[14..16])?;
+    let second = parse_date_part(&bytes[17..19])?;
+    let micros = parse_date_part(&bytes[20..26])?;
+    if hour > 23 || minute > 59 || second > 59 {
+        return Err(DataFusionError::Execution(
+            "Python UDF returned an invalid datetime.datetime".into(),
+        ));
+    }
+    let days = days_from_civil(year, month, day);
+    days.checked_mul(86_400_000_000)
+        .and_then(|v| v.checked_add(hour * 3_600_000_000))
+        .and_then(|v| v.checked_add(minute * 60_000_000))
+        .and_then(|v| v.checked_add(second * 1_000_000))
+        .and_then(|v| v.checked_add(micros))
+        .ok_or_else(|| {
+            DataFusionError::Execution("Python UDF timestamp is outside local range".into())
+        })
+}
+
+fn parse_date_part(bytes: &[u8]) -> Result<i64> {
+    bytes.iter().try_fold(0_i64, |value, byte| {
+        if byte.is_ascii_digit() {
+            Ok(value * 10 + i64::from(*byte - b'0'))
+        } else {
+            Err(DataFusionError::Execution(
+                "Python UDF returned an invalid date".into(),
+            ))
+        }
+    })
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = year - if month <= 2 { 1 } else { 0 };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let adjusted_month = month + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * adjusted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn json_to_f64(value: &Value) -> Result<Option<f64>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    if let Some(object) = value.as_object() {
+        if let Some(Value::String(special)) = object.get("__spark_float__") {
+            return Ok(Some(match special.as_str() {
+                "nan" => f64::NAN,
+                "inf" => f64::INFINITY,
+                "-inf" => f64::NEG_INFINITY,
+                _ => {
+                    return Err(DataFusionError::Execution(
+                        "Python UDF returned an unknown special float".into(),
+                    ));
+                }
+            }));
+        }
+    }
+    value.as_f64().map(Some).ok_or_else(|| {
+        DataFusionError::Execution("Python UDF result is not a floating point value".into())
+    })
+}
+
+fn json_to_decimal(value: &Value, precision: u8, scale: i8) -> Result<Option<i128>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let text = value
+        .as_object()
+        .and_then(|object| object.get("__spark_decimal__"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            DataFusionError::Execution("Python UDF result is not a decimal.Decimal".into())
+        })?;
+    if precision == 0 || precision > 38 || scale < 0 || scale > precision as i8 {
+        return Err(DataFusionError::Plan(format!(
+            "Python UDF decimal({precision},{scale}) has invalid precision or scale"
+        )));
+    }
+    let (negative, unsigned) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let mut parts = unsigned.split('.');
+    let whole = parts.next().unwrap_or_default();
+    let fraction = parts.next().unwrap_or_default();
+    if parts.next().is_some()
+        || (whole.is_empty() && fraction.is_empty())
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(DataFusionError::Execution(
+            "Python UDF returned an invalid Decimal representation".into(),
+        ));
+    }
+    let scale = scale as usize;
+    let kept_fraction = &fraction[..fraction.len().min(scale)];
+    let mut digits = String::with_capacity(whole.len() + scale);
+    if whole.is_empty() {
+        digits.push('0');
+    } else {
+        digits.push_str(whole);
+    }
+    digits.push_str(kept_fraction);
+    digits.extend(std::iter::repeat('0').take(scale.saturating_sub(kept_fraction.len())));
+    let significant = digits.trim_start_matches('0');
+    let significant_digits = if significant.is_empty() {
+        1
+    } else {
+        significant.len()
+    };
+    if significant_digits > precision as usize {
+        return Err(DataFusionError::Execution(format!(
+            "Python UDF Decimal value exceeds declared precision {precision}"
+        )));
+    }
+    let magnitude = digits.parse::<i128>().map_err(|_| {
+        DataFusionError::Execution("Python UDF Decimal value exceeds the local i128 range".into())
+    })?;
+    Ok(Some(if negative { -magnitude } else { magnitude }))
+}

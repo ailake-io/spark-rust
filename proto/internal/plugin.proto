@@ -1,0 +1,36 @@
+syntax = "proto3";
+
+package spark.rust.plugin.v1;
+
+option java_multiple_files = true;
+option java_package = "spark.rust.plugin.v1";
+
+// Transporte independente do runtime. O payload de lote contém Arrow IPC;
+// nenhuma mensagem referencia classes ou tipos Java.
+service ExternalPlugin {
+  rpc Describe(DescribeRequest) returns (DescribeResponse);
+  rpc Invoke(InvokeRequest) returns (InvokeResponse);
+}
+
+message DescribeRequest {
+  uint32 protocol_major = 1;
+  uint32 protocol_minor = 2;
+}
+
+message DescribeResponse {
+  string name = 1;
+  string version = 2;
+  uint32 protocol_major = 3;
+  uint32 protocol_minor = 4;
+  repeated string capabilities = 5;
+}
+
+message InvokeRequest {
+  string operation = 1;
+  bytes arrow_ipc = 2;
+}
+
+message InvokeResponse {
+  bytes arrow_ipc = 1;
+  string error = 2;
+}

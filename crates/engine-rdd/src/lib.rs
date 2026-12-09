@@ -1,0 +1,5306 @@
+//! API RDD nativa em Rust, sem JNI ou dependência da JVM.
+//!
+//! Este primeiro executor preserva a avaliação preguiçosa e a ordem das
+//! partições, mas executa localmente. Serialização de closures, scheduler
+//! distribuído e shuffle remoto são camadas posteriores do motor.
+
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use statrs::distribution::{ContinuousCDF, DiscreteCDF, Normal, Poisson, StudentsT};
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+type Compute<T> = dyn Fn(usize) -> Result<Vec<T>, RddError> + Send + Sync;
+type CacheClear = dyn Fn() -> Result<(), RddError> + Send + Sync;
+
+/// Estratégia Rust para distribuir chaves entre partições.
+pub trait RddPartitioner<K>: Send + Sync + 'static {
+    fn num_partitions(&self) -> usize;
+    fn get_partition(&self, key: &K) -> usize;
+}
+
+/// Particionador hash compatível com o `HashPartitioner` de Spark para os
+/// tipos escalares JVM suportados por `spark_java_hash_code`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HashPartitioner {
+    partitions: usize,
+}
+
+#[derive(Clone)]
+enum PairSide<L, R> {
+    Left(L),
+    Right(R),
+}
+
+impl HashPartitioner {
+    pub fn new(partitions: usize) -> Result<Self, RddError> {
+        if partitions == 0 {
+            return Err(RddError::InvalidPartitionCount);
+        }
+        Ok(Self { partitions })
+    }
+}
+
+impl<K> RddPartitioner<K> for HashPartitioner
+where
+    K: std::hash::Hash + 'static,
+{
+    fn num_partitions(&self) -> usize {
+        self.partitions
+    }
+
+    fn get_partition(&self, key: &K) -> usize {
+        partition_index(key, self.partitions)
+    }
+}
+
+pub struct Rdd<T> {
+    partition_count: usize,
+    compute: Arc<Compute<T>>,
+    cache_clear: Option<Arc<CacheClear>>,
+    metadata: Arc<RddMetadata>,
+}
+
+struct OrderedHeapEntry<K, T> {
+    key: K,
+    ordinal: usize,
+    value: T,
+}
+
+impl<K: Ord, T> PartialEq for OrderedHeapEntry<K, T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && self.ordinal == other.ordinal
+    }
+}
+
+impl<K: Ord, T> Eq for OrderedHeapEntry<K, T> {}
+
+impl<K: Ord, T> PartialOrd for OrderedHeapEntry<K, T> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<K: Ord, T> Ord for OrderedHeapEntry<K, T> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key
+            .cmp(&other.key)
+            .then_with(|| self.ordinal.cmp(&other.ordinal))
+    }
+}
+
+/// Níveis de armazenamento disponíveis no executor local Rust.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RddStorageLevel {
+    None,
+    MemoryOnly,
+}
+
+/// Codifica um Writable Hadoop padrão sem carregar classes Java.
+pub trait HadoopWritable: Clone + Send + Sync + 'static {
+    fn writable_class_name() -> &'static str;
+    fn encode_writable(&self) -> Vec<u8>;
+}
+
+macro_rules! impl_hadoop_fixed_writable {
+    ($type:ty, $class:literal, $encode:expr) => {
+        impl HadoopWritable for $type {
+            fn writable_class_name() -> &'static str {
+                $class
+            }
+
+            fn encode_writable(&self) -> Vec<u8> {
+                ($encode)(*self).to_vec()
+            }
+        }
+    };
+}
+
+impl_hadoop_fixed_writable!(i32, "org.apache.hadoop.io.IntWritable", i32::to_be_bytes);
+impl_hadoop_fixed_writable!(i64, "org.apache.hadoop.io.LongWritable", i64::to_be_bytes);
+impl_hadoop_fixed_writable!(f32, "org.apache.hadoop.io.FloatWritable", f32::to_be_bytes);
+impl_hadoop_fixed_writable!(f64, "org.apache.hadoop.io.DoubleWritable", f64::to_be_bytes);
+
+impl HadoopWritable for bool {
+    fn writable_class_name() -> &'static str {
+        "org.apache.hadoop.io.BooleanWritable"
+    }
+
+    fn encode_writable(&self) -> Vec<u8> {
+        vec![u8::from(*self)]
+    }
+}
+
+impl HadoopWritable for String {
+    fn writable_class_name() -> &'static str {
+        "org.apache.hadoop.io.Text"
+    }
+
+    fn encode_writable(&self) -> Vec<u8> {
+        let bytes = self.as_bytes();
+        let mut output = Vec::with_capacity(bytes.len() + 5);
+        write_hadoop_vint(bytes.len() as i64, &mut output)
+            .expect("writing to a byte vector cannot fail");
+        output.extend_from_slice(bytes);
+        output
+    }
+}
+
+impl HadoopWritable for Vec<u8> {
+    fn writable_class_name() -> &'static str {
+        "org.apache.hadoop.io.BytesWritable"
+    }
+
+    fn encode_writable(&self) -> Vec<u8> {
+        let mut output = Vec::with_capacity(self.len() + 4);
+        output.extend_from_slice(&(self.len() as i32).to_be_bytes());
+        output.extend_from_slice(self);
+        output
+    }
+}
+
+impl HadoopWritable for () {
+    fn writable_class_name() -> &'static str {
+        "org.apache.hadoop.io.NullWritable"
+    }
+
+    fn encode_writable(&self) -> Vec<u8> {
+        Vec::new()
+    }
+}
+
+fn write_hadoop_vint(value: i64, output: &mut impl Write) -> Result<(), RddError> {
+    if (-112..=127).contains(&value) {
+        output
+            .write_all(&[value as i8 as u8])
+            .map_err(|error| RddError::Io(error.to_string()))?;
+        return Ok(());
+    }
+    let mut encoded = value;
+    let marker_base = if value < 0 {
+        encoded ^= -1;
+        -120
+    } else {
+        -112
+    };
+    let mut bytes = 0;
+    let mut remaining = encoded;
+    while remaining != 0 {
+        remaining >>= 8;
+        bytes += 1;
+    }
+    output
+        .write_all(&[(marker_base - bytes) as i8 as u8])
+        .map_err(|error| RddError::Io(error.to_string()))?;
+    for index in (0..bytes).rev() {
+        output
+            .write_all(&[(encoded >> (index * 8)) as u8])
+            .map_err(|error| RddError::Io(error.to_string()))?;
+    }
+    Ok(())
+}
+
+fn write_hadoop_text(value: &str, output: &mut impl Write) -> Result<(), RddError> {
+    write_hadoop_vint(value.len() as i64, output)?;
+    output
+        .write_all(value.as_bytes())
+        .map_err(|error| RddError::Io(error.to_string()))
+}
+
+/// Estimativa numérica com intervalo de confiança, no formato Spark `BoundedDouble`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoundedDouble {
+    pub mean: f64,
+    pub confidence: f64,
+    pub low: f64,
+    pub high: f64,
+}
+
+static NEXT_RDD_ID: AtomicU64 = AtomicU64::new(0);
+static CHECKPOINT_DIRECTORY: OnceLock<Mutex<Option<std::path::PathBuf>>> = OnceLock::new();
+
+struct RddMetadata {
+    id: u64,
+    name: Arc<Mutex<Option<String>>>,
+    persisted: Arc<AtomicBool>,
+    locally_checkpointed: Arc<AtomicBool>,
+    checkpointed: Arc<AtomicBool>,
+    checkpoint_file: Arc<Mutex<Option<String>>>,
+}
+
+/// Entrada local para uma etapa RDD que exige que todas as partições executem
+/// juntas. O executor Rust coordena threads do mesmo processo; não representa
+/// uma barreira distribuída entre workers.
+pub struct BarrierRdd<T> {
+    parent: Rdd<T>,
+}
+
+struct LocalBarrierState {
+    waiting: usize,
+    departed: usize,
+    completed: usize,
+    broken: bool,
+    messages: Vec<Option<String>>,
+    released_messages: Option<Vec<String>>,
+}
+
+struct LocalBarrier {
+    participants: usize,
+    state: Mutex<LocalBarrierState>,
+    changed: Condvar,
+}
+
+/// Contexto de tarefa para sincronizar partições numa etapa [`BarrierRdd`].
+pub struct BarrierTaskContext {
+    partition_id: usize,
+    num_partitions: usize,
+    barrier: Arc<LocalBarrier>,
+    finished: bool,
+}
+
+impl LocalBarrier {
+    fn new(participants: usize) -> Self {
+        Self {
+            participants,
+            state: Mutex::new(LocalBarrierState {
+                waiting: 0,
+                departed: 0,
+                completed: 0,
+                broken: false,
+                messages: vec![None; participants],
+                released_messages: None,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn break_barrier(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.broken = true;
+            self.changed.notify_all();
+        }
+    }
+
+    fn finish_task(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.completed += 1;
+            if state.released_messages.is_none() && state.waiting > 0 {
+                state.broken = true;
+            }
+            self.changed.notify_all();
+        }
+    }
+
+    fn arrive(&self, partition: usize, message: Option<String>) -> Result<Vec<String>, RddError> {
+        let mut state = self.state.lock().map_err(|_| RddError::CachePoisoned)?;
+        while state.released_messages.is_some() && !state.broken {
+            state = self
+                .changed
+                .wait(state)
+                .map_err(|_| RddError::CachePoisoned)?;
+        }
+        if state.broken || state.completed > 0 {
+            state.broken = true;
+            self.changed.notify_all();
+            return Err(RddError::BarrierBroken);
+        }
+
+        state.messages[partition] = message;
+        state.waiting += 1;
+        if state.waiting == self.participants {
+            let messages = state
+                .messages
+                .iter_mut()
+                .map(|message| message.take().unwrap_or_default())
+                .collect::<Vec<_>>();
+            state.waiting = 0;
+            state.departed = 1;
+            state.released_messages = Some(messages.clone());
+            if self.participants == 1 {
+                state.released_messages = None;
+                state.departed = 0;
+            }
+            self.changed.notify_all();
+            return Ok(messages);
+        }
+
+        while state.released_messages.is_none() && !state.broken {
+            state = self
+                .changed
+                .wait(state)
+                .map_err(|_| RddError::CachePoisoned)?;
+        }
+        if state.broken {
+            return Err(RddError::BarrierBroken);
+        }
+        let messages = state
+            .released_messages
+            .as_ref()
+            .cloned()
+            .ok_or(RddError::BarrierBroken)?;
+        state.departed += 1;
+        if state.departed == self.participants {
+            state.released_messages = None;
+            state.departed = 0;
+            self.changed.notify_all();
+        }
+        Ok(messages)
+    }
+}
+
+impl BarrierTaskContext {
+    /// Índice estável da partição nesta etapa.
+    pub fn partition_id(&self) -> usize {
+        self.partition_id
+    }
+
+    /// Quantidade de partições participantes da etapa.
+    pub fn num_partitions(&self) -> usize {
+        self.num_partitions
+    }
+
+    /// Aguarda até todas as partições alcançarem a mesma barreira.
+    pub fn sync_barrier(&self) -> Result<(), RddError> {
+        self.barrier.arrive(self.partition_id, None).map(|_| ())
+    }
+
+    /// Troca uma mensagem por partição e retorna as mensagens na ordem dos IDs.
+    pub fn all_gather(&self, message: impl Into<String>) -> Result<Vec<String>, RddError> {
+        self.barrier.arrive(self.partition_id, Some(message.into()))
+    }
+
+    fn finish(&mut self) {
+        self.barrier.finish_task();
+        self.finished = true;
+    }
+}
+
+impl Drop for BarrierTaskContext {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.barrier.break_barrier();
+        }
+    }
+}
+
+fn execute_barrier_partitions<T, U, F>(
+    parent: &Rdd<T>,
+    function: &F,
+) -> Result<Vec<Vec<U>>, RddError>
+where
+    T: Clone + Send + Sync + 'static,
+    U: Clone + Send + Sync + 'static,
+    F: Fn(usize, Vec<T>, &BarrierTaskContext) -> Result<Vec<U>, RddError> + Send + Sync,
+{
+    let partition_count = parent.partition_count;
+    let inputs = (0..partition_count)
+        .map(|partition| parent.compute_partition(partition))
+        .collect::<Result<Vec<_>, _>>()?;
+    let barrier = Arc::new(LocalBarrier::new(partition_count));
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(partition_count);
+        let mut spawn_error = None;
+        for (partition, input) in inputs.into_iter().enumerate() {
+            let task_barrier = Arc::clone(&barrier);
+            match std::thread::Builder::new().spawn_scoped(scope, move || {
+                let mut context = BarrierTaskContext {
+                    partition_id: partition,
+                    num_partitions: partition_count,
+                    barrier: Arc::clone(&task_barrier),
+                    finished: false,
+                };
+                let result = function(partition, input, &context);
+                if result.is_ok() {
+                    context.finish();
+                } else {
+                    task_barrier.break_barrier();
+                }
+                result
+            }) {
+                Ok(handle) => handles.push((partition, handle)),
+                Err(error) => {
+                    barrier.break_barrier();
+                    spawn_error = Some(RddError::WorkerSpawn(error.to_string()));
+                    break;
+                }
+            }
+        }
+
+        let mut outputs: Vec<Option<Vec<U>>> = (0..partition_count).map(|_| None).collect();
+        let mut task_error = None;
+        for (partition, handle) in handles {
+            match handle.join() {
+                Ok(Ok(output)) => outputs[partition] = Some(output),
+                Ok(Err(error)) => {
+                    barrier.break_barrier();
+                    task_error.get_or_insert(error);
+                }
+                Err(_) => {
+                    barrier.break_barrier();
+                    task_error.get_or_insert(RddError::WorkerPanicked);
+                }
+            }
+        }
+
+        if let Some(error) = spawn_error.or(task_error) {
+            return Err(error);
+        }
+        outputs
+            .into_iter()
+            .map(|output| output.ok_or(RddError::BarrierBroken))
+            .collect()
+    })
+}
+
+impl<T> BarrierRdd<T>
+where
+    T: Clone + Send + Sync + 'static,
+{
+    /// Executa uma função por partição numa etapa de barreira local e devolve
+    /// um RDD lazy. Todas as partições são iniciadas concorrentemente na mesma
+    /// materialização; `BarrierTaskContext` oferece `sync_barrier` e
+    /// `all_gather` entre essas threads.
+    pub fn map_partitions<U, F>(&self, function: F) -> Rdd<U>
+    where
+        U: Clone + Send + Sync + 'static,
+        F: Fn(usize, Vec<T>, &BarrierTaskContext) -> Result<Vec<U>, RddError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let parent = self.parent.clone();
+        let function = Arc::new(function);
+        let result = Arc::new(OnceLock::new());
+        let result_for_compute = Arc::clone(&result);
+        let function_for_compute = Arc::clone(&function);
+        Rdd {
+            partition_count: parent.partition_count,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |partition| {
+                let partitions = result_for_compute
+                    .get_or_init(|| {
+                        execute_barrier_partitions(&parent, function_for_compute.as_ref())
+                    })
+                    .clone()?;
+                partitions
+                    .get(partition)
+                    .cloned()
+                    .ok_or(RddError::PartitionOutOfBounds(partition))
+            }),
+        }
+    }
+}
+
+impl RddMetadata {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            id: NEXT_RDD_ID.fetch_add(1, Ordering::Relaxed),
+            name: Arc::new(Mutex::new(None)),
+            persisted: Arc::new(AtomicBool::new(false)),
+            locally_checkpointed: Arc::new(AtomicBool::new(false)),
+            checkpointed: Arc::new(AtomicBool::new(false)),
+            checkpoint_file: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    fn cached(&self) -> Arc<Self> {
+        Arc::new(Self {
+            id: self.id,
+            name: Arc::clone(&self.name),
+            persisted: Arc::new(AtomicBool::new(true)),
+            locally_checkpointed: Arc::clone(&self.locally_checkpointed),
+            checkpointed: Arc::clone(&self.checkpointed),
+            checkpoint_file: Arc::clone(&self.checkpoint_file),
+        })
+    }
+
+    fn local_checkpointed(&self) -> Arc<Self> {
+        Arc::new(Self {
+            id: self.id,
+            name: Arc::clone(&self.name),
+            persisted: Arc::new(AtomicBool::new(true)),
+            locally_checkpointed: Arc::new(AtomicBool::new(true)),
+            checkpointed: Arc::new(AtomicBool::new(true)),
+            checkpoint_file: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    fn durably_checkpointed(&self, path: String) -> Arc<Self> {
+        Arc::new(Self {
+            id: self.id,
+            name: Arc::clone(&self.name),
+            persisted: Arc::new(AtomicBool::new(false)),
+            locally_checkpointed: Arc::new(AtomicBool::new(false)),
+            checkpointed: Arc::new(AtomicBool::new(true)),
+            checkpoint_file: Arc::new(Mutex::new(Some(path))),
+        })
+    }
+}
+
+/// Define o diretório local usado por [`Rdd::checkpoint`].
+///
+/// Isso corresponde ao `SparkContext.setCheckpointDir` em um executor de
+/// processo único. O diretório é configuração global do processo Rust; para
+/// escolher um caminho por RDD, use [`Rdd::checkpoint_to`].
+pub fn set_checkpoint_dir<P: AsRef<Path>>(path: P) -> Result<(), RddError> {
+    let directory = CHECKPOINT_DIRECTORY.get_or_init(|| Mutex::new(None));
+    *directory.lock().map_err(|_| RddError::CachePoisoned)? = Some(path.as_ref().to_path_buf());
+    Ok(())
+}
+
+/// Itera pelo resultado do RDD materializando uma partição por vez.
+pub struct LocalRddIterator<T> {
+    rdd: Rdd<T>,
+    next_partition: usize,
+    current_partition: std::vec::IntoIter<T>,
+    prefetch_partitions: bool,
+    prefetched_partition: Option<std::sync::mpsc::Receiver<Result<Vec<T>, RddError>>>,
+    prefetch_error: Option<RddError>,
+    failed: bool,
+}
+
+impl<T> Iterator for LocalRddIterator<T>
+where
+    T: Clone + Send + Sync + 'static,
+{
+    type Item = Result<T, RddError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        if let Some(value) = self.current_partition.next() {
+            return Some(Ok(value));
+        }
+        if let Some(error) = self.prefetch_error.take() {
+            self.failed = true;
+            return Some(Err(error));
+        }
+        while self.prefetched_partition.is_some() || self.next_partition < self.rdd.partition_count
+        {
+            let result = if let Some(receiver) = self.prefetched_partition.take() {
+                match receiver.recv() {
+                    Ok(result) => result,
+                    Err(_) => Err(RddError::WorkerPanicked),
+                }
+            } else {
+                let partition = self.next_partition;
+                self.next_partition += 1;
+                self.rdd.compute_partition(partition)
+            };
+            match result {
+                Ok(values) => {
+                    self.current_partition = values.into_iter();
+                    if self.prefetch_partitions {
+                        if let Err(error) = self.schedule_prefetch() {
+                            self.prefetch_error = Some(error);
+                        }
+                    }
+                    if let Some(value) = self.current_partition.next() {
+                        return Some(Ok(value));
+                    }
+                }
+                Err(error) => {
+                    self.failed = true;
+                    return Some(Err(error));
+                }
+            }
+        }
+        None
+    }
+}
+
+impl<T> LocalRddIterator<T>
+where
+    T: Clone + Send + Sync + 'static,
+{
+    fn schedule_prefetch(&mut self) -> Result<(), RddError> {
+        if !self.prefetch_partitions
+            || self.prefetched_partition.is_some()
+            || self.next_partition >= self.rdd.partition_count
+        {
+            return Ok(());
+        }
+        let partition = self.next_partition;
+        self.next_partition += 1;
+        let rdd = self.rdd.clone();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name(format!("rdd-prefetch-{partition}"))
+            .spawn(move || {
+                let _ = sender.send(rdd.compute_partition(partition));
+            })
+            .map_err(|error| RddError::WorkerSpawn(error.to_string()))?;
+        self.prefetched_partition = Some(receiver);
+        Ok(())
+    }
+}
+
+impl<T> Clone for Rdd<T> {
+    fn clone(&self) -> Self {
+        Self {
+            partition_count: self.partition_count,
+            compute: Arc::clone(&self.compute),
+            cache_clear: self.cache_clear.as_ref().map(Arc::clone),
+            metadata: Arc::clone(&self.metadata),
+        }
+    }
+}
+
+impl<T> Rdd<T>
+where
+    T: Clone + Send + Sync + 'static,
+{
+    /// Divide os valores em partições contíguas e mantém a fonte em memória.
+    pub fn parallelize(values: Vec<T>, partitions: usize) -> Result<Self, RddError> {
+        if partitions == 0 {
+            return Err(RddError::InvalidPartitionCount);
+        }
+
+        let mut source = vec![Vec::new(); partitions];
+        let base = values.len() / partitions;
+        let remainder = values.len() % partitions;
+        let mut values = values.into_iter();
+        for (index, partition) in source.iter_mut().enumerate() {
+            let length = base + if index < remainder { 1 } else { 0 };
+            partition.extend(values.by_ref().take(length));
+        }
+
+        let compute = Arc::new(move |partition| {
+            source
+                .get(partition)
+                .cloned()
+                .ok_or(RddError::PartitionOutOfBounds(partition))
+        });
+        Ok(Self {
+            partition_count: partitions,
+            compute,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+        })
+    }
+
+    /// Identificador local e estável durante a vida deste RDD.
+    pub fn id(&self) -> u64 {
+        self.metadata.id
+    }
+
+    /// Nome opcional associado ao RDD.
+    pub fn name(&self) -> Result<Option<String>, RddError> {
+        self.metadata
+            .name
+            .lock()
+            .map(|name| name.clone())
+            .map_err(|_| RddError::CachePoisoned)
+    }
+
+    /// Define o nome visível deste RDD e retorna o próprio RDD para encadeamento.
+    pub fn set_name(&self, name: impl Into<String>) -> Result<&Self, RddError> {
+        *self
+            .metadata
+            .name
+            .lock()
+            .map_err(|_| RddError::CachePoisoned)? = Some(name.into());
+        Ok(self)
+    }
+
+    /// Representação textual da identidade e da quantidade de partições local.
+    pub fn to_debug_string(&self) -> Result<String, RddError> {
+        let name = self.name()?.unwrap_or_else(|| "RDD".to_owned());
+        Ok(format!(
+            "({}): {} [{} partitions]",
+            self.id(),
+            name,
+            self.partition_count
+        ))
+    }
+
+    pub fn num_partitions(&self) -> usize {
+        self.partition_count
+    }
+
+    /// Cria uma etapa de barreira local. A etapa só é executada quando o RDD
+    /// resultante é materializado e inicia uma thread por partição para que as
+    /// operações de sincronização sejam reais dentro do processo Rust.
+    pub fn barrier(&self) -> BarrierRdd<T> {
+        BarrierRdd {
+            parent: self.clone(),
+        }
+    }
+
+    /// Empacota cada partição em um único elemento, preservando suas fronteiras.
+    pub fn glom(&self) -> Rdd<Vec<T>> {
+        let parent = self.clone();
+        Rdd {
+            partition_count: self.partition_count,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |partition| Ok(vec![parent.compute_partition(partition)?])),
+        }
+    }
+
+    /// Anexa os IDs estáveis `índice_local * quantidade_de_partições + partição`.
+    pub fn zip_with_unique_id(&self) -> Rdd<(T, i64)> {
+        let parent = self.clone();
+        let partition_count = self.partition_count as i64;
+        Rdd {
+            partition_count: self.partition_count,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |partition| {
+                let partition_id = partition as i64;
+                parent
+                    .compute_partition(partition)?
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, value)| {
+                        let index = index as i64;
+                        let id = index
+                            .wrapping_mul(partition_count)
+                            .wrapping_add(partition_id);
+                        Ok((value, id))
+                    })
+                    .collect()
+            }),
+        }
+    }
+
+    /// Amostra cada partição com RNG compatível com o XORShift do Spark.
+    /// Sem reposição, `fraction` é uma probabilidade em `[0, 1]`; com reposição,
+    /// é o número esperado de cópias por elemento e pode ser maior que um.
+    pub fn sample(
+        &self,
+        with_replacement: bool,
+        fraction: f64,
+        seed: i64,
+    ) -> Result<Self, RddError> {
+        // Spark's BernoulliSampler and PoissonSampler tolerate a 1e-6
+        // floating-point margin around their lower/upper bounds. Fractions
+        // inside that margin are then handled by the sampler's <=0 / >=1
+        // branches. Keep rejecting non-finite values because the Rust Poisson
+        // implementation cannot represent their Commons Math behavior.
+        let below_spark_sampling_tolerance = fraction < -1e-6;
+        let above_spark_bernoulli_tolerance = !with_replacement && fraction > 1.0 + 1e-6;
+        if !fraction.is_finite()
+            || below_spark_sampling_tolerance
+            || above_spark_bernoulli_tolerance
+        {
+            return Err(RddError::InvalidSamplingFraction);
+        }
+        let parent = self.clone();
+        Ok(Self {
+            partition_count: self.partition_count,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |partition| {
+                let partition_seed = seed.wrapping_add(partition as i64);
+                let mut rng = SparkXorShiftRandom::new(partition_seed);
+                let mut poisson_rng = CommonsMathPoisson::new(partition_seed);
+                let mut bernoulli_gap = (!with_replacement && fraction > 0.0 && fraction <= 0.4)
+                    .then(|| GapSampling::new(fraction, &mut rng));
+                let mut poisson_gap = (with_replacement && fraction > 0.0 && fraction <= 0.4)
+                    .then(|| GapSamplingReplacement::new(fraction, &mut rng));
+                let mut output = Vec::new();
+                for value in parent.compute_partition(partition)? {
+                    let copies = if with_replacement {
+                        if let Some(gap) = poisson_gap.as_mut() {
+                            gap.sample(&mut rng)?
+                        } else {
+                            poisson_rng.sample(fraction)?
+                        }
+                    } else if fraction == 0.0 {
+                        0
+                    } else if fraction == 1.0 {
+                        1
+                    } else if let Some(gap) = bernoulli_gap.as_mut() {
+                        gap.sample(&mut rng)
+                    } else {
+                        usize::from(rng.next_double() <= fraction)
+                    };
+                    output
+                        .try_reserve(copies)
+                        .map_err(|_| RddError::SampleSizeOverflow)?;
+                    output.extend(std::iter::repeat_n(value, copies));
+                }
+                Ok(output)
+            }),
+        })
+    }
+
+    /// Divide o RDD em amostras disjuntas proporcionais aos pesos.
+    /// Os limites cumulativos compartilham o mesmo RNG por partição, como
+    /// `RDD.randomSplit` no Spark, de modo que uma linha não entra em duas partes.
+    pub fn random_split(&self, weights: &[f64], seed: i64) -> Result<Vec<Self>, RddError> {
+        if weights.is_empty()
+            || weights
+                .iter()
+                .any(|weight| !weight.is_finite() || *weight < 0.0)
+        {
+            return Err(RddError::InvalidSplitWeights);
+        }
+        let total = weights.iter().sum::<f64>();
+        if !total.is_finite() || total <= 0.0 {
+            return Err(RddError::InvalidSplitWeights);
+        }
+
+        let mut lower = 0.0;
+        let mut splits = Vec::with_capacity(weights.len());
+        for weight in weights {
+            let upper = lower + *weight / total;
+            splits.push(self.sample_in_range(lower, upper, seed));
+            lower = upper;
+        }
+        Ok(splits)
+    }
+
+    fn sample_in_range(&self, lower: f64, upper: f64, seed: i64) -> Self {
+        let parent = self.clone();
+        Self {
+            partition_count: self.partition_count,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |partition| {
+                let partition_seed = seed.wrapping_add(partition as i64);
+                let mut rng = SparkXorShiftRandom::new(partition_seed);
+                Ok(parent
+                    .compute_partition(partition)?
+                    .into_iter()
+                    .filter(|_| {
+                        let value = rng.next_double();
+                        value >= lower && value < upper
+                    })
+                    .collect())
+            }),
+        }
+    }
+
+    /// Ordena globalmente pela chave e distribui faixas ordenadas nas partições.
+    /// A avaliação e o sort global continuam lazy até uma partição ser lida.
+    pub fn sort_by<K, F>(&self, key: F, ascending: bool) -> Rdd<T>
+    where
+        K: Ord,
+        F: Fn(&T) -> K + Send + Sync + 'static,
+    {
+        let parent = self.clone();
+        let partition_count = self.partition_count;
+        let materialized = Arc::new(Mutex::<Option<Result<Vec<Vec<T>>, RddError>>>::new(None));
+        let key = Arc::new(key);
+        Rdd {
+            partition_count,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |requested| {
+                let mut cache = materialized.lock().map_err(|_| RddError::CachePoisoned)?;
+                if cache.is_none() {
+                    let mut values = Vec::new();
+                    for partition in 0..parent.partition_count {
+                        match parent.compute_partition(partition) {
+                            Ok(partition_values) => values.extend(partition_values),
+                            Err(error) => {
+                                *cache = Some(Err(error));
+                                break;
+                            }
+                        }
+                    }
+                    if cache.is_none() {
+                        values.sort_by(|left, right| {
+                            let ordering = key(left).cmp(&key(right));
+                            if ascending {
+                                ordering
+                            } else {
+                                ordering.reverse()
+                            }
+                        });
+                        let sorted_partitions = (0..partition_count)
+                            .map(|partition| {
+                                let (start, end) =
+                                    partition_range(values.len(), partition, partition_count);
+                                values[start..end].to_vec()
+                            })
+                            .collect();
+                        *cache = Some(Ok(sorted_partitions));
+                    }
+                }
+                match cache.as_ref().expect("sort result is cached") {
+                    Ok(partitions) => partitions
+                        .get(requested)
+                        .cloned()
+                        .ok_or(RddError::PartitionOutOfBounds(requested)),
+                    Err(error) => Err(error.clone()),
+                }
+            }),
+        }
+    }
+
+    /// Retorna uma linhagem que mantém os resultados computados em memória,
+    /// uma vez por partição e sob demanda.
+    pub fn cache(&self) -> Self {
+        let parent = self.clone();
+        let metadata = self.metadata.cached();
+        let partitions = Arc::new(
+            (0..self.partition_count)
+                .map(|_| Mutex::<Option<Vec<T>>>::new(None))
+                .collect::<Vec<_>>(),
+        );
+        let weak_partitions = Arc::downgrade(&partitions);
+        let active = Arc::clone(&metadata.persisted);
+        let active_compute = Arc::clone(&active);
+        Self {
+            partition_count: self.partition_count,
+            compute: Arc::new(move |partition| {
+                if !active_compute.load(Ordering::Acquire) {
+                    return parent.compute_partition(partition);
+                }
+                let slot = partitions
+                    .get(partition)
+                    .ok_or(RddError::PartitionOutOfBounds(partition))?;
+                let mut cache = slot.lock().map_err(|_| RddError::CachePoisoned)?;
+                if let Some(cached) = cache.as_ref() {
+                    return Ok(cached.clone());
+                }
+                let computed = parent.compute_partition(partition)?;
+                if active_compute.load(Ordering::Acquire) {
+                    *cache = Some(computed.clone());
+                }
+                Ok(computed)
+            }),
+            cache_clear: Some(Arc::new(move || {
+                active.store(false, Ordering::Release);
+                if let Some(partitions) = weak_partitions.upgrade() {
+                    for slot in partitions.iter() {
+                        *slot.lock().map_err(|_| RddError::CachePoisoned)? = None;
+                    }
+                }
+                Ok(())
+            })),
+            metadata,
+        }
+    }
+
+    /// Alias de `cache`; o nível atual é memória local do processo Rust.
+    pub fn persist(&self) -> Self {
+        self.cache()
+    }
+
+    /// Nível de armazenamento ativo nesta instância local do RDD.
+    pub fn get_storage_level(&self) -> RddStorageLevel {
+        if self.metadata.persisted.load(Ordering::Acquire) {
+            RddStorageLevel::MemoryOnly
+        } else {
+            RddStorageLevel::None
+        }
+    }
+
+    /// Materializa as partições localmente e cria um RDD sem dependência do
+    /// cálculo anterior. Os dados existem apenas na memória deste processo.
+    pub fn local_checkpoint(&self) -> Result<Self, RddError> {
+        let mut materialized = Vec::with_capacity(self.partition_count);
+        for partition in 0..self.partition_count {
+            materialized.push(self.compute_partition(partition)?);
+        }
+
+        let snapshot = Arc::new(Mutex::new(Some(materialized)));
+        let compute_snapshot = Arc::clone(&snapshot);
+        let clear_snapshot = Arc::clone(&snapshot);
+        let metadata = self.metadata.local_checkpointed();
+        let clear_metadata = Arc::clone(&metadata);
+        Ok(Self {
+            partition_count: self.partition_count,
+            compute: Arc::new(move |partition| {
+                let snapshot = compute_snapshot
+                    .lock()
+                    .map_err(|_| RddError::CachePoisoned)?;
+                match snapshot.as_ref() {
+                    Some(partitions) => partitions
+                        .get(partition)
+                        .cloned()
+                        .ok_or(RddError::PartitionOutOfBounds(partition)),
+                    None => Err(RddError::CheckpointDataUnavailable),
+                }
+            }),
+            cache_clear: Some(Arc::new(move || {
+                *clear_snapshot.lock().map_err(|_| RddError::CachePoisoned)? = None;
+                clear_metadata.persisted.store(false, Ordering::Release);
+                Ok(())
+            })),
+            metadata,
+        })
+    }
+
+    /// Grava um checkpoint confiável em diretório local e retorna uma linhagem
+    /// que lê exclusivamente os arquivos de checkpoint. Os registros usam
+    /// serde/bincode; o formato é interno a este motor, não intercambiável com
+    /// os checkpoints binários da JVM do Apache Spark.
+    pub fn checkpoint_to<P: AsRef<Path>>(&self, path: P) -> Result<Self, RddError>
+    where
+        T: Serialize + DeserializeOwned,
+    {
+        let path = path.as_ref();
+        std::fs::create_dir(path).map_err(|error| RddError::Io(error.to_string()))?;
+        let result = (|| {
+            for partition in 0..self.partition_count {
+                let file_path = checkpoint_partition_path(path, partition);
+                let file = std::fs::File::create(file_path)
+                    .map_err(|error| RddError::Io(error.to_string()))?;
+                let mut writer = BufWriter::new(file);
+                writer
+                    .write_all(b"SRDDCP\x01")
+                    .map_err(|error| RddError::Io(error.to_string()))?;
+                for item in self.compute_partition(partition)? {
+                    let encoded = bincode::serialize(&item)
+                        .map_err(|error| RddError::CheckpointSerialization(error.to_string()))?;
+                    let length = u64::try_from(encoded.len())
+                        .map_err(|_| RddError::SequenceRecordTooLarge)?;
+                    writer
+                        .write_all(&length.to_be_bytes())
+                        .and_then(|_| writer.write_all(&encoded))
+                        .map_err(|error| RddError::Io(error.to_string()))?;
+                }
+                writer
+                    .flush()
+                    .map_err(|error| RddError::Io(error.to_string()))?;
+            }
+            std::fs::File::create(path.join("_SUCCESS"))
+                .map_err(|error| RddError::Io(error.to_string()))?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = std::fs::remove_dir_all(path);
+            return Err(error);
+        }
+
+        let checkpoint_path =
+            std::fs::canonicalize(path).map_err(|error| RddError::Io(error.to_string()))?;
+        let compute_path = checkpoint_path.clone();
+        let checkpoint_file = checkpoint_path.to_string_lossy().into_owned();
+        let partition_count = self.partition_count;
+        Ok(Self {
+            partition_count,
+            compute: Arc::new(move |partition| {
+                if partition >= partition_count {
+                    return Err(RddError::PartitionOutOfBounds(partition));
+                }
+                read_checkpoint_partition(&compute_path, partition)
+            }),
+            cache_clear: None,
+            metadata: self.metadata.durably_checkpointed(checkpoint_file),
+        })
+    }
+
+    /// Grava imediatamente um checkpoint durável no diretório configurado
+    /// por [`set_checkpoint_dir`] e retorna um RDD que lê somente esse snapshot.
+    ///
+    /// O Spark marca o checkpoint e o materializa na próxima ação. Este
+    /// executor local materializa durante esta chamada porque ainda não possui
+    /// um scheduler que possa anexar a gravação a uma ação posterior.
+    pub fn checkpoint(&self) -> Result<Self, RddError>
+    where
+        T: Serialize + DeserializeOwned,
+    {
+        let directory = CHECKPOINT_DIRECTORY
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .map_err(|_| RddError::CachePoisoned)?
+            .clone()
+            .ok_or(RddError::CheckpointDirectoryNotConfigured)?;
+        std::fs::create_dir_all(&directory).map_err(|error| RddError::Io(error.to_string()))?;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| RddError::Io(error.to_string()))?
+            .as_nanos();
+        self.checkpoint_to(directory.join(format!("rdd-{}-{nonce}", self.id())))
+    }
+
+    /// Informa se este RDD lê de um checkpoint mantido apenas na memória local.
+    pub fn is_locally_checkpointed(&self) -> bool {
+        self.metadata.locally_checkpointed.load(Ordering::Acquire)
+    }
+
+    /// Informa se os dados deste RDD já foram materializados como checkpoint.
+    /// Checkpoints locais em memória e checkpoints duráveis do formato interno
+    /// Rust podem ser consultados por este estado.
+    pub fn is_checkpointed(&self) -> bool {
+        self.metadata.checkpointed.load(Ordering::Acquire)
+    }
+
+    /// Caminho do checkpoint durável, se houver.
+    pub fn get_checkpoint_file(&self) -> Option<String> {
+        self.metadata
+            .checkpoint_file
+            .lock()
+            .ok()
+            .and_then(|path| path.clone())
+    }
+
+    /// Limpa as partições em cache; consultas futuras recalculam a linhagem.
+    pub fn unpersist(&self) -> Result<(), RddError> {
+        if let Some(clear) = &self.cache_clear {
+            clear()?;
+        }
+        Ok(())
+    }
+
+    /// Limpa dependências de shuffle, quando houver alguma no runtime local.
+    ///
+    /// O executor local não grava arquivos de shuffle; seus operadores mantêm
+    /// closures de linhagem necessárias para recalcular partições. Por isso,
+    /// não há dependência de shuffle nem arquivo temporário que esta chamada
+    /// possa remover com segurança.
+    pub fn clean_shuffle_dependencies(&self) {}
+
+    /// Variante que aceita o argumento `blocking` da API PySpark. A limpeza
+    /// local é síncrona e atualmente não tem arquivos de shuffle para remover.
+    pub fn clean_shuffle_dependencies_with_blocking(&self, _blocking: bool) {
+        self.clean_shuffle_dependencies();
+    }
+
+    fn pickle_batches<U: Serialize>(
+        values: &[U],
+        batch_size: i32,
+    ) -> Result<Vec<Vec<u8>>, RddError> {
+        if batch_size < 0 {
+            return Err(RddError::InvalidPickleBatchSize);
+        }
+
+        let mut batches = Vec::new();
+        let mut offset = 0usize;
+        let mut next_batch_size = if batch_size == 0 {
+            1usize
+        } else {
+            batch_size as usize
+        };
+        const TARGET_PICKLE_BATCH_BYTES: usize = 1 << 16;
+
+        while offset < values.len() {
+            let end = offset.saturating_add(next_batch_size).min(values.len());
+            let serialized =
+                serde_pickle::to_vec(&&values[offset..end], serde_pickle::SerOptions::new())
+                    .map_err(|error| RddError::PickleSerialization(error.to_string()))?;
+            let serialized_size = serialized.len();
+            batches.push(serialized);
+            offset = end;
+
+            if batch_size == 0 {
+                if serialized_size < TARGET_PICKLE_BATCH_BYTES {
+                    next_batch_size = next_batch_size.saturating_mul(2).max(1);
+                } else if serialized_size > TARGET_PICKLE_BATCH_BYTES.saturating_mul(10)
+                    && next_batch_size > 1
+                {
+                    next_batch_size = (next_batch_size / 2).max(1);
+                }
+            }
+        }
+
+        Ok(batches)
+    }
+
+    fn serialize_pickle_object_batch(pickle_batches: &[Vec<u8>]) -> Result<Vec<u8>, RddError> {
+        use serde_java::{ArrayWriter, Class, ObjectWriter};
+
+        let class = Class::class_of_array(&Class::class_of_byte_array());
+        let mut serialized = Vec::new();
+        let mut writer = ObjectWriter::new(&mut serialized)
+            .map_err(|error| RddError::PickleSerialization(error.to_string()))?;
+        writer
+            .begin_array(&class, pickle_batches.len())
+            .map_err(|error| RddError::PickleSerialization(error.to_string()))?;
+        writer
+            .with_dyn(|writer| {
+                for batch in pickle_batches {
+                    writer.write_all(batch)?;
+                }
+                Ok::<(), std::io::Error>(())
+            })
+            .map_err(|error| RddError::PickleSerialization(error.to_string()))?;
+        Ok(serialized)
+    }
+
+    /// Transforma cada elemento quando uma ação executar a partição.
+    pub fn map<U, F>(&self, function: F) -> Rdd<U>
+    where
+        U: Clone + Send + Sync + 'static,
+        F: Fn(T) -> U + Send + Sync + 'static,
+    {
+        let parent = self.clone();
+        Rdd {
+            partition_count: self.partition_count,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |partition| {
+                Ok(parent
+                    .compute_partition(partition)?
+                    .into_iter()
+                    .map(&function)
+                    .collect())
+            }),
+        }
+    }
+
+    /// Mantém elementos cujo predicado retorna `true`.
+    pub fn filter<F>(&self, predicate: F) -> Self
+    where
+        F: Fn(&T) -> bool + Send + Sync + 'static,
+    {
+        let parent = self.clone();
+        Self {
+            partition_count: self.partition_count,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |partition| {
+                Ok(parent
+                    .compute_partition(partition)?
+                    .into_iter()
+                    .filter(|value| predicate(value))
+                    .collect())
+            }),
+        }
+    }
+
+    /// Expande cada elemento em zero ou mais valores.
+    pub fn flat_map<U, I, F>(&self, function: F) -> Rdd<U>
+    where
+        U: Clone + Send + Sync + 'static,
+        I: IntoIterator<Item = U>,
+        I::IntoIter: Send,
+        F: Fn(T) -> I + Send + Sync + 'static,
+    {
+        let parent = self.clone();
+        Rdd {
+            partition_count: self.partition_count,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |partition| {
+                Ok(parent
+                    .compute_partition(partition)?
+                    .into_iter()
+                    .flat_map(&function)
+                    .collect())
+            }),
+        }
+    }
+
+    /// Processa uma partição inteira por chamada, mantendo a fronteira lazy.
+    pub fn map_partitions<U, F>(&self, function: F) -> Rdd<U>
+    where
+        U: Clone + Send + Sync + 'static,
+        F: Fn(Vec<T>) -> Vec<U> + Send + Sync + 'static,
+    {
+        let parent = self.clone();
+        Rdd {
+            partition_count: self.partition_count,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |partition| Ok(function(parent.compute_partition(partition)?))),
+        }
+    }
+
+    /// Processa cada partição com seu índice estável nesta linhagem.
+    pub fn map_partitions_with_index<U, F>(&self, function: F) -> Rdd<U>
+    where
+        U: Clone + Send + Sync + 'static,
+        F: Fn(usize, Vec<T>) -> Vec<U> + Send + Sync + 'static,
+    {
+        let parent = self.clone();
+        Rdd {
+            partition_count: self.partition_count,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |partition| {
+                Ok(function(partition, parent.compute_partition(partition)?))
+            }),
+        }
+    }
+
+    /// Alias legado de `map_partitions_with_index`, mantendo a identificação
+    /// da partição local como índice da operação.
+    pub fn map_partitions_with_split<U, F>(&self, function: F) -> Rdd<U>
+    where
+        U: Clone + Send + Sync + 'static,
+        F: Fn(usize, Vec<T>) -> Vec<U> + Send + Sync + 'static,
+    {
+        self.map_partitions_with_index(function)
+    }
+
+    /// Une dois RDDs, preservando primeiro as partições da esquerda.
+    pub fn union(&self, other: &Self) -> Self {
+        let left = self.clone();
+        let right = other.clone();
+        let left_partitions = self.partition_count;
+        let partition_count = left_partitions + other.partition_count;
+        Self {
+            partition_count,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |partition| {
+                if partition < left_partitions {
+                    left.compute_partition(partition)
+                } else {
+                    right.compute_partition(partition - left_partitions)
+                }
+            }),
+        }
+    }
+
+    /// Emparelha elementos por posição. Spark exige a mesma quantidade de
+    /// partições e de elementos em cada partição.
+    pub fn zip<U>(&self, other: &Rdd<U>) -> Result<Rdd<(T, U)>, RddError>
+    where
+        U: Clone + Send + Sync + 'static,
+    {
+        if self.partition_count != other.partition_count {
+            return Err(RddError::PartitionCountMismatch {
+                left: self.partition_count,
+                right: other.partition_count,
+            });
+        }
+        let left = self.clone();
+        let right = other.clone();
+        Ok(Rdd {
+            partition_count: self.partition_count,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |partition| {
+                let left_values = left.compute_partition(partition)?;
+                let right_values = right.compute_partition(partition)?;
+                if left_values.len() != right_values.len() {
+                    return Err(RddError::PartitionLengthMismatch {
+                        partition,
+                        left: left_values.len(),
+                        right: right_values.len(),
+                    });
+                }
+                Ok(left_values.into_iter().zip(right_values).collect())
+            }),
+        })
+    }
+
+    /// Combina partições correspondentes sem exigir a mesma quantidade de
+    /// elementos em cada lado, seguindo a semântica de `RDD.zipPartitions`.
+    pub fn zip_partitions<U, V, I, F>(
+        &self,
+        other: &Rdd<U>,
+        function: F,
+    ) -> Result<Rdd<V>, RddError>
+    where
+        U: Clone + Send + Sync + 'static,
+        V: Clone + Send + Sync + 'static,
+        I: IntoIterator<Item = V>,
+        F: Fn(std::vec::IntoIter<T>, std::vec::IntoIter<U>) -> I + Send + Sync + 'static,
+    {
+        if self.partition_count != other.partition_count {
+            return Err(RddError::PartitionCountMismatch {
+                left: self.partition_count,
+                right: other.partition_count,
+            });
+        }
+
+        let left = self.clone();
+        let right = other.clone();
+        Ok(Rdd {
+            partition_count: self.partition_count,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |partition| {
+                let left_values = left.compute_partition(partition)?.into_iter();
+                let right_values = right.compute_partition(partition)?.into_iter();
+                Ok(function(left_values, right_values).into_iter().collect())
+            }),
+        })
+    }
+
+    /// Combina cada partição deste RDD com cada partição do outro RDD.
+    pub fn cartesian<U>(&self, other: &Rdd<U>) -> Result<Rdd<(T, U)>, RddError>
+    where
+        U: Clone + Send + Sync + 'static,
+    {
+        let partition_count = self
+            .partition_count
+            .checked_mul(other.partition_count)
+            .ok_or(RddError::PartitionCountOverflow)?;
+        let left = self.clone();
+        let right = other.clone();
+        let right_partitions = other.partition_count;
+        Ok(Rdd {
+            partition_count,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |requested| {
+                let left_partition = requested / right_partitions;
+                let right_partition = requested % right_partitions;
+                let left_values = left.compute_partition(left_partition)?;
+                let right_values = right.compute_partition(right_partition)?;
+                let mut output = Vec::new();
+                for left_value in left_values {
+                    for right_value in &right_values {
+                        output.push((left_value.clone(), right_value.clone()));
+                    }
+                }
+                Ok(output)
+            }),
+        })
+    }
+
+    /// Redistribui todos os elementos em exatamente `partitions` partições.
+    pub fn repartition(&self, partitions: usize) -> Result<Self, RddError> {
+        if partitions == 0 {
+            return Err(RddError::InvalidPartitionCount);
+        }
+        let parent = self.clone();
+        Ok(Self {
+            partition_count: partitions,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |requested| {
+                let mut output = Vec::new();
+                let mut index = 0_usize;
+                for partition in 0..parent.partition_count {
+                    for value in parent.compute_partition(partition)? {
+                        if index % partitions == requested {
+                            output.push(value);
+                        }
+                        index = index.checked_add(1).ok_or(RddError::CountOverflow)?;
+                    }
+                }
+                Ok(output)
+            }),
+        })
+    }
+
+    /// Reduz o número de partições agrupando partições adjacentes sem shuffle.
+    /// Se o pedido for maior que o número atual, mantém as partições existentes.
+    pub fn coalesce(&self, partitions: usize) -> Result<Self, RddError> {
+        if partitions == 0 {
+            return Err(RddError::InvalidPartitionCount);
+        }
+        let output_partitions = partitions.min(self.partition_count);
+        let parent = self.clone();
+        Ok(Self {
+            partition_count: output_partitions,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |requested| {
+                let (start, end) =
+                    partition_range(parent.partition_count, requested, output_partitions);
+                let mut output = Vec::new();
+                for partition in start..end {
+                    output.extend(parent.compute_partition(partition)?);
+                }
+                Ok(output)
+            }),
+        })
+    }
+
+    /// Coalesces this RDD with Spark's `shuffle` option exposed. Without a
+    /// shuffle, adjacent source partitions are grouped and a larger requested
+    /// count is capped at the current count. With a shuffle, values are
+    /// redistributed round-robin and the requested partition count is kept,
+    /// including when it is larger than the source count.
+    ///
+    /// The local round-robin assignment is deterministic and does not model
+    /// Spark's scheduler-dependent shuffle ordering.
+    pub fn coalesce_with_shuffle(
+        &self,
+        partitions: usize,
+        shuffle: bool,
+    ) -> Result<Self, RddError> {
+        if shuffle {
+            self.repartition(partitions)
+        } else {
+            self.coalesce(partitions)
+        }
+    }
+
+    /// Retorna os elementos na ordem de partição e de entrada.
+    pub fn collect(&self) -> Result<Vec<T>, RddError> {
+        let mut output = Vec::new();
+        for partition in self.collect_partitions()? {
+            output.extend(partition);
+        }
+        Ok(output)
+    }
+
+    /// Coleta todos os valores preservando as fronteiras das partições.
+    pub fn collect_partitions(&self) -> Result<Vec<Vec<T>>, RddError> {
+        (0..self.partition_count)
+            .map(|partition| self.compute_partition(partition))
+            .collect()
+    }
+
+    /// Itera em ordem pelas partições, mantendo somente uma partição carregada
+    /// por vez. Erros de avaliação são emitidos como item e encerram o iterator.
+    pub fn to_local_iterator(&self) -> LocalRddIterator<T> {
+        LocalRddIterator {
+            rdd: self.clone(),
+            next_partition: 0,
+            current_partition: Vec::new().into_iter(),
+            prefetch_partitions: false,
+            prefetched_partition: None,
+            prefetch_error: None,
+            failed: false,
+        }
+    }
+
+    /// Itera em ordem pelas partições e, quando solicitado, calcula uma única
+    /// partição seguinte em paralelo. O prefetch mantém no máximo a partição
+    /// atual e uma partição futura em memória.
+    pub fn to_local_iterator_with_prefetch(
+        &self,
+        prefetch_partitions: bool,
+    ) -> Result<LocalRddIterator<T>, RddError> {
+        let mut iterator = self.to_local_iterator();
+        iterator.prefetch_partitions = prefetch_partitions;
+        iterator.schedule_prefetch()?;
+        Ok(iterator)
+    }
+
+    /// Grava um arquivo de texto por partição em um diretório local novo.
+    /// Cada item é formatado com `Display` e terminado por newline. A escrita
+    /// é uma ação: todas as partições são avaliadas antes de retornar.
+    pub fn save_as_text_file<P>(&self, path: P) -> Result<(), RddError>
+    where
+        T: fmt::Display,
+        P: AsRef<Path>,
+    {
+        let path = path.as_ref();
+        std::fs::create_dir(path).map_err(|error| RddError::Io(error.to_string()))?;
+        let result = (|| {
+            for partition in 0..self.partition_count {
+                let file_path = path.join(format!("part-{partition:05}"));
+                let file = std::fs::File::create(file_path)
+                    .map_err(|error| RddError::Io(error.to_string()))?;
+                let mut writer = BufWriter::new(file);
+                for value in self.compute_partition(partition)? {
+                    writeln!(writer, "{value}").map_err(|error| RddError::Io(error.to_string()))?;
+                }
+                writer
+                    .flush()
+                    .map_err(|error| RddError::Io(error.to_string()))?;
+            }
+            std::fs::File::create(path.join("_SUCCESS"))
+                .map_err(|error| RddError::Io(error.to_string()))?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_dir_all(path);
+        }
+        result
+    }
+
+    /// Grava um SequenceFile local que PySpark `pickleFile` consegue ler para
+    /// valores representáveis por Serde. O formato segue o agrupamento de
+    /// `saveAsPickleFile`: CPickle de batches, batches em grupos de dez dentro
+    /// do objeto Java serializado e valores `BytesWritable` com chave
+    /// `NullWritable`.
+    ///
+    /// O codec Pickle Rust escreve o protocolo 3 (aceito por `pickle.loads`),
+    /// portanto os bytes não são idênticos ao protocolo mais recente gerado
+    /// por CPython. Tipos arbitrários específicos de Python, subclasses e
+    /// objetos com `__reduce__` continuam fora deste caminho nativo.
+    pub fn save_as_pickle_file<P>(&self, path: P, batch_size: i32) -> Result<(), RddError>
+    where
+        T: Serialize,
+        P: AsRef<Path>,
+    {
+        if batch_size < 0 {
+            return Err(RddError::InvalidPickleBatchSize);
+        }
+
+        let parent = self.clone();
+        let pickle_rdd = Rdd {
+            partition_count: self.partition_count,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |partition| {
+                let values = parent.compute_partition(partition)?;
+                let batches = Self::pickle_batches(&values, batch_size)?;
+                batches
+                    .chunks(10)
+                    .map(|object_batch| {
+                        Self::serialize_pickle_object_batch(object_batch).map(|bytes| ((), bytes))
+                    })
+                    .collect()
+            }),
+        };
+        pickle_rdd.save_as_sequence_file(path)
+    }
+
+    /// Executa um comando de sistema por partição, enviando cada elemento como
+    /// uma linha UTF-8 pela entrada padrão e lendo a saída padrão como linhas.
+    ///
+    /// A execução é local e sem JVM. `command` é interpretado pelo shell do
+    /// sistema operacional, portanto seus argumentos seguem as regras desse
+    /// shell. A saída de cada processo permanece na partição correspondente.
+    pub fn pipe(&self, command: impl Into<String>) -> Rdd<String>
+    where
+        T: fmt::Display,
+    {
+        self.pipe_with_env(command, HashMap::new(), false)
+    }
+
+    /// Versão configurável de [`Rdd::pipe`], equivalente às opções `env` e
+    /// `checkCode` da API PySpark. Com `check_code = false`, linhas produzidas
+    /// são mantidas mesmo se o processo terminar com código diferente de zero.
+    pub fn pipe_with_env(
+        &self,
+        command: impl Into<String>,
+        environment: HashMap<String, String>,
+        check_code: bool,
+    ) -> Rdd<String>
+    where
+        T: fmt::Display,
+    {
+        let parent = self.clone();
+        let command = command.into();
+        Rdd {
+            partition_count: self.partition_count,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |partition| {
+                let input = parent.compute_partition(partition)?;
+                #[cfg(windows)]
+                let mut process = {
+                    let mut process = Command::new("cmd");
+                    process.arg("/C").arg(&command);
+                    process
+                };
+                #[cfg(not(windows))]
+                let mut process = {
+                    let mut process = Command::new("sh");
+                    process.arg("-c").arg(&command);
+                    process
+                };
+
+                let mut child = process
+                    .envs(&environment)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|error| RddError::Process(error.to_string()))?;
+                let stdin = child.stdin.take().ok_or_else(|| {
+                    RddError::Process("child process has no standard input".into())
+                })?;
+                let stdout = child.stdout.take().ok_or_else(|| {
+                    RddError::Process("child process has no standard output".into())
+                })?;
+
+                let writer = std::thread::spawn(move || -> Result<(), RddError> {
+                    let mut stdin = stdin;
+                    for value in input {
+                        writeln!(stdin, "{value}")
+                            .map_err(|error| RddError::Process(error.to_string()))?;
+                    }
+                    Ok(())
+                });
+                let reader = std::thread::spawn(move || {
+                    BufReader::new(stdout)
+                        .lines()
+                        .collect::<std::io::Result<Vec<_>>>()
+                        .map_err(|error| RddError::Process(error.to_string()))
+                });
+
+                writer
+                    .join()
+                    .map_err(|_| RddError::Process("stdin writer thread panicked".into()))??;
+                let output = reader
+                    .join()
+                    .map_err(|_| RddError::Process("stdout reader thread panicked".into()))??;
+                let status = child
+                    .wait()
+                    .map_err(|error| RddError::Process(error.to_string()))?;
+                if check_code && !status.success() {
+                    return Err(RddError::Process(format!(
+                        "command exited with status {status}"
+                    )));
+                }
+                Ok(output)
+            }),
+        }
+    }
+
+    pub fn count(&self) -> Result<u64, RddError> {
+        let mut count = 0_u64;
+        for partition in 0..self.partition_count {
+            let partition_len = u64::try_from(self.compute_partition(partition)?.len())
+                .map_err(|_| RddError::CountOverflow)?;
+            count = count
+                .checked_add(partition_len)
+                .ok_or(RddError::CountOverflow)?;
+        }
+        Ok(count)
+    }
+
+    /// Conta partições em paralelo até a conclusão ou o timeout.
+    ///
+    /// Se todas terminarem, o resultado tem intervalo exato. Se o prazo
+    /// expirar, retorna uma estimativa escalada pela fração concluída e um
+    /// limite conservador `[observado, +∞]`.
+    pub fn count_approx(
+        &self,
+        timeout_ms: u64,
+        confidence: f64,
+    ) -> Result<BoundedDouble, RddError> {
+        validate_confidence(confidence)?;
+        let (partials, completed) = self.compute_approximate_partitions(timeout_ms, |values| {
+            u64::try_from(values.len()).map_err(|_| RddError::CountOverflow)
+        })?;
+        let observed = partials
+            .into_iter()
+            .flatten()
+            .try_fold(0_u64, |sum, count| sum.checked_add(count))
+            .ok_or(RddError::CountOverflow)?;
+
+        if completed == self.partition_count {
+            let exact = observed as f64;
+            Ok(BoundedDouble {
+                mean: exact,
+                confidence: 1.0,
+                low: exact,
+                high: exact,
+            })
+        } else if completed == 0 || observed == 0 {
+            Ok(BoundedDouble {
+                mean: 0.0,
+                confidence: 0.0,
+                low: 0.0,
+                high: f64::INFINITY,
+            })
+        } else {
+            let fraction = completed as f64 / self.partition_count as f64;
+            let remaining_mean = observed as f64 * (1.0 - fraction) / fraction;
+            let distribution = Poisson::new(remaining_mean)
+                .map_err(|error| RddError::Distribution(error.to_string()))?;
+            let low_remaining = distribution
+                .inverse_cdf((1.0 - confidence) / 2.0)
+                .min(i32::MAX as u64);
+            let high_remaining = distribution
+                .inverse_cdf((1.0 + confidence) / 2.0)
+                .min(i32::MAX as u64);
+            Ok(BoundedDouble {
+                mean: observed as f64 + remaining_mean,
+                confidence,
+                low: observed as f64 + low_remaining as f64,
+                high: observed as f64 + high_remaining as f64,
+            })
+        }
+    }
+
+    fn compute_approximate_partitions<R, F>(
+        &self,
+        timeout_ms: u64,
+        map_partition: F,
+    ) -> Result<(Vec<Option<R>>, usize), RddError>
+    where
+        T: Clone + Send + Sync + 'static,
+        R: Send + 'static,
+        F: Fn(Vec<T>) -> Result<R, RddError> + Send + Sync + 'static,
+    {
+        let start = Instant::now();
+        let timeout = Duration::from_millis(timeout_ms);
+        let deadline = start.checked_add(timeout);
+        let (sender, receiver) = mpsc::channel();
+        let map_partition = Arc::new(map_partition);
+        let next_partition = Arc::new(AtomicUsize::new(0));
+        let worker_count = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(self.partition_count);
+        let mut workers = Vec::with_capacity(worker_count);
+        for worker_index in 0..worker_count {
+            let parent = self.clone();
+            let sender = sender.clone();
+            let map_partition = Arc::clone(&map_partition);
+            let next_partition = Arc::clone(&next_partition);
+            let worker = std::thread::Builder::new()
+                .name(format!("rdd-approx-{worker_index}"))
+                .spawn(move || loop {
+                    let partition = next_partition.fetch_add(1, Ordering::Relaxed);
+                    if partition >= parent.partition_count {
+                        break;
+                    }
+                    let result = parent
+                        .compute_partition(partition)
+                        .and_then(|values| map_partition(values));
+                    if sender.send((partition, result)).is_err() {
+                        break;
+                    }
+                })
+                .map_err(|error| RddError::WorkerSpawn(error.to_string()))?;
+            workers.push(worker);
+        }
+        drop(sender);
+
+        let mut partials = (0..self.partition_count)
+            .map(|_| None)
+            .collect::<Vec<Option<R>>>();
+        let mut completed = 0;
+        let mut disconnected = false;
+        while completed < self.partition_count {
+            let remaining = deadline
+                .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or(timeout);
+            match receiver.recv_timeout(remaining) {
+                Ok((partition, result)) => {
+                    partials[partition] = Some(result?);
+                    completed += 1;
+                }
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+
+        if disconnected {
+            for worker in workers {
+                worker.join().map_err(|_| RddError::WorkerPanicked)?;
+            }
+            return Err(RddError::ApproximationTasksIncomplete);
+        }
+        if completed == self.partition_count {
+            for worker in workers {
+                worker.join().map_err(|_| RddError::WorkerPanicked)?;
+            }
+        }
+        Ok((partials, completed))
+    }
+
+    pub fn count_by_value(&self) -> Result<std::collections::HashMap<T, u64>, RddError>
+    where
+        T: Eq + std::hash::Hash,
+    {
+        let mut counts = std::collections::HashMap::new();
+        for partition in 0..self.partition_count {
+            for value in self.compute_partition(partition)? {
+                let count = counts.entry(value).or_insert(0_u64);
+                *count = count.checked_add(1).ok_or(RddError::CountOverflow)?;
+            }
+        }
+        Ok(counts)
+    }
+
+    /// Estima a cardinalidade distinta com erro relativo padrão de 5%.
+    pub fn count_approx_distinct(&self) -> Result<u64, RddError>
+    where
+        T: std::hash::Hash,
+    {
+        self.count_approx_distinct_with_relative_sd(0.05)
+    }
+
+    /// Estima a cardinalidade distinta com HyperLogLog nativo e erro relativo
+    /// solicitado. O resumo é combinável por partição e mantém memória
+    /// proporcional aos registradores ocupados.
+    pub fn count_approx_distinct_with_relative_sd(&self, relative_sd: f64) -> Result<u64, RddError>
+    where
+        T: std::hash::Hash,
+    {
+        if !relative_sd.is_finite() || relative_sd <= 0.000017 {
+            return Err(RddError::InvalidApproximationError);
+        }
+        let precision = (2.0 * (1.054 / relative_sd).ln() / std::f64::consts::LN_2)
+            .ceil()
+            .max(4.0);
+        if precision > 32.0 {
+            return Err(RddError::InvalidApproximationError);
+        }
+
+        let mut summary = HyperLogLogSummary::new(precision as u8);
+        for partition in 0..self.partition_count {
+            let mut partial = HyperLogLogSummary::new(precision as u8);
+            for value in self.compute_partition(partition)? {
+                partial.offer(&value);
+            }
+            summary.merge(partial);
+        }
+        Ok(summary.cardinality())
+    }
+
+    pub fn foreach<F>(&self, function: F) -> Result<(), RddError>
+    where
+        F: Fn(T),
+    {
+        for partition in 0..self.partition_count {
+            for value in self.compute_partition(partition)? {
+                function(value);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn foreach_partition<F>(&self, function: F) -> Result<(), RddError>
+    where
+        F: Fn(usize, Vec<T>),
+    {
+        for partition in 0..self.partition_count {
+            function(partition, self.compute_partition(partition)?);
+        }
+        Ok(())
+    }
+
+    pub fn take(&self, count: usize) -> Result<Vec<T>, RddError> {
+        let mut output = Vec::with_capacity(count.min(1024));
+        for partition in 0..self.partition_count {
+            let remaining = count.saturating_sub(output.len());
+            if remaining == 0 {
+                break;
+            }
+            output.extend(
+                self.compute_partition(partition)?
+                    .into_iter()
+                    .take(remaining),
+            );
+        }
+        Ok(output)
+    }
+
+    /// Retorna os menores elementos em ordem crescente usando memória O(count).
+    pub fn take_ordered(&self, count: usize) -> Result<Vec<T>, RddError>
+    where
+        T: Ord,
+    {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut smallest = BinaryHeap::<Reverse<T>>::with_capacity(count);
+        for partition in 0..self.partition_count {
+            for value in self.compute_partition(partition)? {
+                if smallest.len() < count {
+                    smallest.push(Reverse(value));
+                } else if smallest.peek().is_some_and(|current| value < current.0) {
+                    smallest.pop();
+                    smallest.push(Reverse(value));
+                }
+            }
+        }
+        let mut output = smallest
+            .into_iter()
+            .map(|Reverse(value)| value)
+            .collect::<Vec<_>>();
+        output.sort();
+        Ok(output)
+    }
+
+    /// Retorna os `count` elementos com as menores chaves, em ordem crescente.
+    /// A função de chave é avaliada uma vez por elemento e o heap guarda no
+    /// máximo `count` elementos, como a variante PySpark com argumento `key`.
+    pub fn take_ordered_by<K, F>(&self, count: usize, key: F) -> Result<Vec<T>, RddError>
+    where
+        K: Ord,
+        F: Fn(&T) -> K,
+    {
+        use std::collections::BinaryHeap;
+
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut smallest = BinaryHeap::<OrderedHeapEntry<K, T>>::new();
+        let mut ordinal = 0usize;
+        for partition in 0..self.partition_count {
+            for value in self.compute_partition(partition)? {
+                let entry = OrderedHeapEntry {
+                    key: key(&value),
+                    ordinal,
+                    value,
+                };
+                ordinal = ordinal.saturating_add(1);
+                if smallest.len() < count {
+                    smallest.push(entry);
+                } else if smallest
+                    .peek()
+                    .is_some_and(|current| entry.cmp(current).is_lt())
+                {
+                    smallest.pop();
+                    smallest.push(entry);
+                }
+            }
+        }
+        let mut output = smallest.into_vec();
+        output.sort();
+        Ok(output.into_iter().map(|entry| entry.value).collect())
+    }
+
+    /// Retorna até `count` elementos aleatórios, com tamanho fixo quando há
+    /// dados suficientes (ou com reposição em um RDD não vazio).
+    pub fn take_sample(
+        &self,
+        with_replacement: bool,
+        count: usize,
+        seed: i64,
+    ) -> Result<Vec<T>, RddError>
+    where
+        T: Clone,
+    {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        if count > i32::MAX as usize {
+            return Err(RddError::SampleSizeOverflow);
+        }
+        let mut values = self.collect()?;
+        if values.is_empty() {
+            return Ok(Vec::new());
+        }
+        if with_replacement {
+            let mut rng = JavaRandom::new(seed);
+            let mut output = Vec::new();
+            output
+                .try_reserve(count)
+                .map_err(|_| RddError::SampleSizeOverflow)?;
+            for _ in 0..count {
+                let index = rng.next_int(values.len())?;
+                output.push(values[index].clone());
+            }
+            return Ok(output);
+        }
+
+        if count >= values.len() {
+            if values.len() > i32::MAX as usize {
+                return Err(RddError::SampleSizeOverflow);
+            }
+            let mut rng = JavaRandom::new(seed);
+            for index in (1..values.len()).rev() {
+                let swap_with = rng.next_int(index + 1)?;
+                values.swap(index, swap_with);
+            }
+            return Ok(values);
+        }
+
+        let mut rng = JavaRandom::new(seed);
+        for index in 0..count {
+            let remaining = values.len() - index;
+            let swap_with = index + rng.next_int(remaining)?;
+            values.swap(index, swap_with);
+        }
+        values.truncate(count);
+        Ok(values)
+    }
+
+    /// Retorna os maiores elementos em ordem decrescente usando memória O(count).
+    pub fn top(&self, count: usize) -> Result<Vec<T>, RddError>
+    where
+        T: Ord,
+    {
+        let mut output = self.take_ordered(count)?;
+        output.reverse();
+        Ok(output)
+    }
+
+    /// Retorna os `count` elementos com as maiores chaves, em ordem
+    /// decrescente, como a variante PySpark `top(num, key=...)`.
+    pub fn top_by<K, F>(&self, count: usize, key: F) -> Result<Vec<T>, RddError>
+    where
+        K: Ord,
+        F: Fn(&T) -> K,
+    {
+        self.take_ordered_by(count, |value| std::cmp::Reverse(key(value)))
+    }
+
+    pub fn is_empty(&self) -> Result<bool, RddError> {
+        Ok(self.take(1)?.is_empty())
+    }
+
+    pub fn first(&self) -> Result<T, RddError> {
+        self.take(1)?.into_iter().next().ok_or(RddError::EmptyRdd)
+    }
+
+    /// Agrega valores com identidade, aplicando o operador dentro das
+    /// partições e depois combinando os resultados.
+    pub fn fold<F>(&self, zero: T, function: F) -> Result<T, RddError>
+    where
+        F: Fn(T, T) -> T,
+    {
+        let mut result = zero.clone();
+        for partition in 0..self.partition_count {
+            let mut partial = zero.clone();
+            for value in self.compute_partition(partition)? {
+                partial = function(partial, value);
+            }
+            result = function(result, partial);
+        }
+        Ok(result)
+    }
+
+    /// Agrega cada partição com `sequence` e combina os acumuladores com
+    /// `combine`, seguindo o contrato associativo de Spark `aggregate`.
+    pub fn aggregate<A, S, C>(&self, zero: A, sequence: S, combine: C) -> Result<A, RddError>
+    where
+        A: Clone,
+        S: Fn(A, T) -> A,
+        C: Fn(A, A) -> A,
+    {
+        let mut result = zero.clone();
+        for partition in 0..self.partition_count {
+            let partial = self
+                .compute_partition(partition)?
+                .into_iter()
+                .fold(zero.clone(), &sequence);
+            result = combine(result, partial);
+        }
+        Ok(result)
+    }
+
+    /// Agrega por partição e combina os acumuladores em uma árvore local.
+    /// `depth` positivo define a profundidade-alvo da árvore; como em Spark,
+    /// `sequence` e `combine` devem ser associativas e `zero` deve ser neutro.
+    pub fn tree_aggregate<A, S, C>(
+        &self,
+        zero: A,
+        sequence: S,
+        combine: C,
+        depth: usize,
+    ) -> Result<A, RddError>
+    where
+        A: Clone,
+        S: Fn(A, T) -> A,
+        C: Fn(A, A) -> A,
+    {
+        if depth == 0 {
+            return Err(RddError::InvalidTreeDepth);
+        }
+        let mut partials = Vec::with_capacity(self.partition_count);
+        for partition in 0..self.partition_count {
+            let partial = self
+                .compute_partition(partition)?
+                .into_iter()
+                .fold(zero.clone(), &sequence);
+            partials.push(partial);
+        }
+        combine_in_tree(partials, depth, combine)
+    }
+
+    /// Reduz cada partição não vazia e combina os resultados em uma árvore.
+    /// Falha com `EmptyReduce` se todas as partições estiverem vazias.
+    pub fn tree_reduce<F>(&self, function: F, depth: usize) -> Result<T, RddError>
+    where
+        F: Fn(T, T) -> T,
+    {
+        if depth == 0 {
+            return Err(RddError::InvalidTreeDepth);
+        }
+        let mut partials = Vec::with_capacity(self.partition_count);
+        for partition in 0..self.partition_count {
+            let mut values = self.compute_partition(partition)?.into_iter();
+            if let Some(first) = values.next() {
+                partials.push(values.fold(first, &function));
+            }
+        }
+        if partials.is_empty() {
+            return Err(RddError::EmptyReduce);
+        }
+        combine_in_tree(partials, depth, function)
+    }
+
+    /// Associa índices globais em ordem de partição e de elemento.
+    pub fn zip_with_index(&self) -> Rdd<(T, i64)> {
+        let parent = self.clone();
+        // Spark counts all preceding partitions once for zipWithIndex. Keep
+        // the equivalent local prefix sums so iterating output partitions does
+        // not repeatedly recompute every earlier partition (quadratic work).
+        let start_indices = Arc::new(Mutex::<Option<Result<Vec<i64>, RddError>>>::new(None));
+        Rdd {
+            partition_count: self.partition_count,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |requested| {
+                if requested >= parent.partition_count {
+                    return Err(RddError::PartitionOutOfBounds(requested));
+                }
+                let mut cached = start_indices.lock().map_err(|_| RddError::CachePoisoned)?;
+                if cached.is_none() {
+                    let starts = (|| {
+                        let mut starts = Vec::with_capacity(parent.partition_count);
+                        let mut offset = 0_i64;
+                        for partition in 0..parent.partition_count {
+                            starts.push(offset);
+                            // The last partition's size cannot affect any
+                            // start index, matching Spark's count job.
+                            if partition + 1 < parent.partition_count {
+                                let partition_len = parent.compute_partition(partition)?.len();
+                                offset = offset.wrapping_add(partition_len as i64);
+                            }
+                        }
+                        Ok(starts)
+                    })();
+                    *cached = Some(starts);
+                }
+                let offset = match cached.as_ref().expect("start indices are cached") {
+                    Ok(starts) => starts[requested],
+                    Err(error) => return Err(error.clone()),
+                };
+                drop(cached);
+                parent
+                    .compute_partition(requested)?
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, value)| {
+                        let index = offset.wrapping_add(index as i64);
+                        Ok((value, index))
+                    })
+                    .collect()
+            }),
+        }
+    }
+
+    /// Cria pares `(chave, elemento)` aplicando a função sem materializar o RDD.
+    pub fn key_by<K, F>(&self, function: F) -> Rdd<(K, T)>
+    where
+        K: Clone + Send + Sync + 'static,
+        F: Fn(&T) -> K + Send + Sync + 'static,
+    {
+        self.map(move |value| (function(&value), value))
+    }
+
+    pub fn group_by<K, F>(&self, function: F) -> Rdd<(K, Vec<T>)>
+    where
+        K: Clone + Eq + std::hash::Hash + Send + Sync + 'static,
+        F: Fn(&T) -> K + Send + Sync + 'static,
+    {
+        self.key_by(function).group_by_key()
+    }
+
+    /// Reduz todos os elementos; um RDD vazio retorna `EmptyReduce`.
+    pub fn reduce<F>(&self, function: F) -> Result<T, RddError>
+    where
+        F: Fn(T, T) -> T,
+    {
+        let mut accumulator = None;
+        for partition in 0..self.partition_count {
+            for value in self.compute_partition(partition)? {
+                accumulator = Some(match accumulator {
+                    Some(previous) => function(previous, value),
+                    None => value,
+                });
+            }
+        }
+        accumulator.ok_or(RddError::EmptyReduce)
+    }
+
+    pub fn min(&self) -> Result<T, RddError>
+    where
+        T: Ord,
+    {
+        self.reduce(std::cmp::min)
+    }
+
+    pub fn max(&self) -> Result<T, RddError>
+    where
+        T: Ord,
+    {
+        self.reduce(std::cmp::max)
+    }
+
+    /// Remove duplicatas mantendo a primeira ocorrência observada.
+    pub fn distinct(&self) -> Self
+    where
+        T: Eq + std::hash::Hash,
+    {
+        let parent = self.clone();
+        Self {
+            partition_count: self.partition_count,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |requested| {
+                let mut seen = HashSet::new();
+                let mut unique = Vec::new();
+                for partition in 0..parent.partition_count {
+                    for value in parent.compute_partition(partition)? {
+                        if seen.insert(value.clone()) {
+                            unique.push(value);
+                        }
+                    }
+                }
+                Ok(unique
+                    .into_iter()
+                    .filter(|value| partition_index(value, parent.partition_count) == requested)
+                    .collect())
+            }),
+        }
+    }
+
+    /// Retorna os valores presentes nos dois RDDs, removendo duplicatas.
+    pub fn intersection(&self, other: &Self) -> Self
+    where
+        T: Eq + std::hash::Hash,
+    {
+        let left = self.clone();
+        let right = other.clone();
+        let partition_count = self.partition_count.max(other.partition_count);
+        Self {
+            partition_count,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |requested| {
+                let mut right_values = HashSet::new();
+                for partition in 0..right.partition_count {
+                    right_values.extend(right.compute_partition(partition)?);
+                }
+                let mut emitted = HashSet::new();
+                let mut output = Vec::new();
+                for partition in 0..left.partition_count {
+                    for value in left.compute_partition(partition)? {
+                        if right_values.contains(&value)
+                            && emitted.insert(value.clone())
+                            && partition_index(&value, partition_count) == requested
+                        {
+                            output.push(value);
+                        }
+                    }
+                }
+                Ok(output)
+            }),
+        }
+    }
+
+    /// Remove do primeiro RDD todos os valores presentes no segundo, preservando
+    /// a multiplicidade dos valores restantes.
+    pub fn subtract(&self, other: &Self) -> Self
+    where
+        T: Eq + std::hash::Hash,
+    {
+        let left = self.clone();
+        let right = other.clone();
+        let partition_count = self.partition_count.max(other.partition_count);
+        Self {
+            partition_count,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |requested| {
+                let mut right_values = HashSet::new();
+                for partition in 0..right.partition_count {
+                    right_values.extend(right.compute_partition(partition)?);
+                }
+                let mut output = Vec::new();
+                for partition in 0..left.partition_count {
+                    for value in left.compute_partition(partition)? {
+                        if !right_values.contains(&value)
+                            && partition_index(&value, partition_count) == requested
+                        {
+                            output.push(value);
+                        }
+                    }
+                }
+                Ok(output)
+            }),
+        }
+    }
+
+    fn compute_partition(&self, partition: usize) -> Result<Vec<T>, RddError> {
+        if partition >= self.partition_count {
+            return Err(RddError::PartitionOutOfBounds(partition));
+        }
+        (self.compute)(partition)
+    }
+}
+
+fn checkpoint_partition_path(path: &Path, partition: usize) -> std::path::PathBuf {
+    path.join(format!("part-{partition:05}.bin"))
+}
+
+fn read_checkpoint_partition<T: DeserializeOwned>(
+    path: &Path,
+    partition: usize,
+) -> Result<Vec<T>, RddError> {
+    let file = std::fs::File::open(checkpoint_partition_path(path, partition))
+        .map_err(|error| RddError::Io(error.to_string()))?;
+    let file_length = file
+        .metadata()
+        .map_err(|error| RddError::Io(error.to_string()))?
+        .len();
+    let mut reader = BufReader::new(file);
+    let mut magic = [0; 7];
+    reader
+        .read_exact(&mut magic)
+        .map_err(|error| RddError::Io(error.to_string()))?;
+    if &magic != b"SRDDCP\x01" {
+        return Err(RddError::CheckpointDataUnavailable);
+    }
+    let mut output = Vec::new();
+    loop {
+        let mut length = [0; 8];
+        match reader.read(&mut length[..1]) {
+            Ok(0) => break,
+            Ok(1) => reader
+                .read_exact(&mut length[1..])
+                .map_err(|_| RddError::CheckpointDataUnavailable)?,
+            Ok(_) => unreachable!("one-byte read returned more than one byte"),
+            Err(error) => return Err(RddError::Io(error.to_string())),
+        }
+        let length = usize::try_from(u64::from_be_bytes(length))
+            .map_err(|_| RddError::CheckpointDataUnavailable)?;
+        if length as u64 > file_length {
+            return Err(RddError::CheckpointDataUnavailable);
+        }
+        let mut encoded = Vec::new();
+        encoded
+            .try_reserve_exact(length)
+            .map_err(|_| RddError::CheckpointDataUnavailable)?;
+        encoded.resize(length, 0);
+        reader
+            .read_exact(&mut encoded)
+            .map_err(|error| RddError::Io(error.to_string()))?;
+        output
+            .try_reserve(1)
+            .map_err(|_| RddError::CheckpointDataUnavailable)?;
+        output.push(
+            bincode::deserialize(&encoded)
+                .map_err(|error| RddError::CheckpointSerialization(error.to_string()))?,
+        );
+    }
+    Ok(output)
+}
+
+impl<K, V> Rdd<(K, V)>
+where
+    K: Clone + Eq + std::hash::Hash + Send + Sync + 'static,
+    V: Clone + Send + Sync + 'static,
+{
+    pub fn keys(&self) -> Rdd<K> {
+        self.map(|(key, _)| key)
+    }
+
+    pub fn values(&self) -> Rdd<V> {
+        self.map(|(_, value)| value)
+    }
+
+    pub fn map_values<U, F>(&self, function: F) -> Rdd<(K, U)>
+    where
+        U: Clone + Send + Sync + 'static,
+        F: Fn(V) -> U + Send + Sync + 'static,
+    {
+        self.map(move |(key, value)| (key, function(value)))
+    }
+
+    pub fn flat_map_values<U, I, F>(&self, function: F) -> Rdd<(K, U)>
+    where
+        U: Clone + Send + Sync + 'static,
+        I: IntoIterator<Item = U>,
+        I::IntoIter: Send,
+        F: Fn(V) -> I + Send + Sync + 'static,
+    {
+        self.flat_map(move |(key, value)| {
+            let key = key.clone();
+            function(value)
+                .into_iter()
+                .map(move |value| (key.clone(), value))
+        })
+    }
+
+    /// Amostragem estratificada de pares usando a fração definida para cada chave.
+    /// Uma chave sem entrada em `fractions` retorna erro quando sua partição for
+    /// avaliada, como a consulta direta ao mapa de frações do Spark.
+    pub fn sample_by_key(
+        &self,
+        with_replacement: bool,
+        fractions: std::collections::HashMap<K, f64>,
+        seed: i64,
+    ) -> Result<Self, RddError> {
+        // PairRDDFunctions.sampleByKey validates nonnegative rates. In the
+        // without-replacement path rates above one naturally accept every
+        // item, so do not impose BernoulliSampler's [0, 1] constructor bound.
+        if fractions
+            .values()
+            .any(|fraction| !fraction.is_finite() || *fraction < 0.0)
+        {
+            return Err(RddError::InvalidSamplingFraction);
+        }
+        let parent = self.clone();
+        let fractions = Arc::new(fractions);
+        Ok(Self {
+            partition_count: self.partition_count,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |partition| {
+                let mut rng = SparkXorShiftRandom::new(seed.wrapping_add(partition as i64));
+                let mut poisson_rngs = HashMap::<u64, CommonsMathPoisson>::new();
+                let mut output = Vec::new();
+                for (key, value) in parent.compute_partition(partition)? {
+                    let fraction = fractions
+                        .get(&key)
+                        .copied()
+                        .ok_or(RddError::MissingSamplingFraction)?;
+                    let copies = if with_replacement {
+                        poisson_rngs
+                            .entry(fraction.to_bits())
+                            .or_insert_with(|| {
+                                CommonsMathPoisson::new(seed.wrapping_add(partition as i64))
+                            })
+                            .sample(fraction)?
+                    } else {
+                        usize::from(rng.next_double() < fraction)
+                    };
+                    output
+                        .try_reserve(copies)
+                        .map_err(|_| RddError::SampleSizeOverflow)?;
+                    output.extend(std::iter::repeat_n((key, value), copies));
+                }
+                Ok(output)
+            }),
+        })
+    }
+
+    /// Amostragem estratificada com tamanho local determinístico por chave.
+    /// Com reposição retorna `ceil(contagem * fração)` cópias; sem reposição
+    /// limita essa quantidade ao número disponível de registros da chave.
+    /// Frações maiores que um são aceitas como no Spark `sampleByKeyExact`.
+    /// Com reposição, cópias podem vir do mesmo registro.
+    /// A primeira partição solicitada materializa o resultado exato em cache.
+    pub fn sample_by_key_exact(
+        &self,
+        with_replacement: bool,
+        fractions: std::collections::HashMap<K, f64>,
+        seed: i64,
+    ) -> Result<Self, RddError> {
+        // Spark PairRDDFunctions.sampleByKeyExact rejects negative fractions.
+        // This local API also rejects non-finite rates because its requested
+        // sample size must fit in memory. Without replacement, rates above one
+        // select every available item; they cannot produce more distinct
+        // records than the stratum contains.
+        if fractions
+            .values()
+            .any(|fraction| !fraction.is_finite() || *fraction < 0.0)
+        {
+            return Err(RddError::InvalidSamplingFraction);
+        }
+        let parent = self.clone();
+        let fractions = Arc::new(fractions);
+        let materialized = Arc::new(Mutex::<Option<Result<Vec<Vec<(K, V)>>, RddError>>>::new(
+            None,
+        ));
+        Ok(Self {
+            partition_count: self.partition_count,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |requested| {
+                let mut cache = materialized.lock().map_err(|_| RddError::CachePoisoned)?;
+                if cache.is_none() {
+                    *cache = Some(exact_sample_by_key_partitions(
+                        &parent,
+                        &fractions,
+                        with_replacement,
+                        seed,
+                    ));
+                }
+                match cache.as_ref().expect("exact sample result is cached") {
+                    Ok(partitions) => partitions
+                        .get(requested)
+                        .cloned()
+                        .ok_or(RddError::PartitionOutOfBounds(requested)),
+                    Err(error) => Err(error.clone()),
+                }
+            }),
+        })
+    }
+
+    /// Redistribui pares por hash da chave em um número de partições definido.
+    pub fn partition_by(&self, partitions: usize) -> Result<Self, RddError> {
+        self.partition_by_partitioner(HashPartitioner::new(partitions)?)
+    }
+
+    /// Redistribui pares usando um particionador definido em Rust.
+    pub fn partition_by_partitioner<P>(&self, partitioner: P) -> Result<Self, RddError>
+    where
+        P: RddPartitioner<K>,
+    {
+        let partitions = partitioner.num_partitions();
+        if partitions == 0 {
+            return Err(RddError::InvalidPartitionCount);
+        }
+        let partitioner = Arc::new(partitioner);
+        let parent = self.clone();
+        Ok(Self {
+            partition_count: partitions,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |requested| {
+                let mut output = Vec::new();
+                for partition in 0..parent.partition_count {
+                    for (key, value) in parent.compute_partition(partition)? {
+                        let target = partitioner.get_partition(&key);
+                        if target >= partitions {
+                            return Err(RddError::InvalidPartitionIndex {
+                                partition: target,
+                                partition_count: partitions,
+                            });
+                        }
+                        if target == requested {
+                            output.push((key, value));
+                        }
+                    }
+                }
+                Ok(output)
+            }),
+        })
+    }
+
+    /// Mantém pares cujas chaves estão no intervalo inclusivo `[lower, upper]`.
+    pub fn filter_by_range(&self, lower: K, upper: K) -> Self
+    where
+        K: Ord,
+    {
+        self.filter(move |(key, _)| key >= &lower && key <= &upper)
+    }
+
+    /// Reparticiona por hash e ordena as chaves em cada partição resultante.
+    pub fn repartition_and_sort_within_partitions(
+        &self,
+        partitions: usize,
+        ascending: bool,
+    ) -> Result<Self, RddError>
+    where
+        K: Ord,
+    {
+        if partitions == 0 {
+            return Err(RddError::InvalidPartitionCount);
+        }
+        let parent = self.clone();
+        Ok(Self {
+            partition_count: partitions,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |requested| {
+                let mut output = Vec::new();
+                for partition in 0..parent.partition_count {
+                    for pair in parent.compute_partition(partition)? {
+                        if partition_index(&pair.0, partitions) == requested {
+                            output.push(pair);
+                        }
+                    }
+                }
+                output.sort_by(|(left, _), (right, _)| {
+                    let ordering = left.cmp(right);
+                    if ascending {
+                        ordering
+                    } else {
+                        ordering.reverse()
+                    }
+                });
+                Ok(output)
+            }),
+        })
+    }
+
+    /// Remove todos os pares cujas chaves aparecem no RDD `other`.
+    pub fn subtract_by_key<W>(&self, other: &Rdd<(K, W)>) -> Self
+    where
+        W: Clone + Send + Sync + 'static,
+    {
+        let left = self.clone();
+        let right = other.clone();
+        let partitions = self.partition_count;
+        Self {
+            partition_count: partitions,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |requested| {
+                let mut excluded = HashSet::new();
+                for partition in 0..right.partition_count {
+                    for (key, _) in right.compute_partition(partition)? {
+                        excluded.insert(key);
+                    }
+                }
+                let mut output = Vec::new();
+                for partition in 0..left.partition_count {
+                    for (key, value) in left.compute_partition(partition)? {
+                        if !excluded.contains(&key)
+                            && partition_index(&key, partitions) == requested
+                        {
+                            output.push((key, value));
+                        }
+                    }
+                }
+                Ok(output)
+            }),
+        }
+    }
+
+    /// Coleta os pares em um mapa local; valores posteriores substituem valores anteriores.
+    pub fn collect_as_map(&self) -> Result<std::collections::HashMap<K, V>, RddError> {
+        let mut output = std::collections::HashMap::new();
+        for partition in 0..self.partition_count {
+            for (key, value) in self.compute_partition(partition)? {
+                output.insert(key, value);
+            }
+        }
+        Ok(output)
+    }
+
+    /// Agrega valores por chave. O reducer precisa ser associativo e
+    /// comutativo para que uma futura execução distribuída preserve o resultado.
+    pub fn reduce_by_key<F>(&self, reducer: F) -> Self
+    where
+        F: Fn(V, V) -> V + Send + Sync + 'static,
+    {
+        let reducer = Arc::new(reducer);
+        let merge_value = Arc::clone(&reducer);
+        self.combine_by_key(
+            |value| value,
+            move |left, right| merge_value(left, right),
+            move |left, right| reducer(left, right),
+        )
+    }
+
+    /// Variante de `reduce_by_key` com número explícito de partições de saída.
+    pub fn reduce_by_key_with_partitions<F>(
+        &self,
+        partitions: usize,
+        reducer: F,
+    ) -> Result<Rdd<(K, V)>, RddError>
+    where
+        F: Fn(V, V) -> V + Send + Sync + 'static,
+    {
+        let reducer = Arc::new(reducer);
+        let merge_value = Arc::clone(&reducer);
+        self.combine_by_key_with_partitions(
+            partitions,
+            |value| value,
+            move |left, right| merge_value(left, right),
+            move |left, right| reducer(left, right),
+        )
+    }
+
+    /// `reduce_by_key` com particionador customizado implementado em Rust.
+    pub fn reduce_by_key_with_partitioner<P, F>(
+        &self,
+        partitioner: P,
+        reducer: F,
+    ) -> Result<Rdd<(K, V)>, RddError>
+    where
+        P: RddPartitioner<K>,
+        F: Fn(V, V) -> V + Send + Sync + 'static,
+    {
+        let reducer = Arc::new(reducer);
+        let merge_value = Arc::clone(&reducer);
+        self.combine_by_key_with_partitioner(
+            partitioner,
+            |value| value,
+            move |left, right| merge_value(left, right),
+            move |left, right| reducer(left, right),
+        )
+    }
+
+    /// Reduz valores por chave e retorna o resultado em um mapa local.
+    /// Corresponde à ação `reduceByKeyLocally` do Spark: a redução ocorre
+    /// antes de coletar os resultados no processo chamador.
+    pub fn reduce_by_key_locally<F>(
+        &self,
+        reducer: F,
+    ) -> Result<std::collections::HashMap<K, V>, RddError>
+    where
+        F: Fn(V, V) -> V + Send + Sync + 'static,
+    {
+        self.reduce_by_key(reducer).collect_as_map()
+    }
+
+    /// Agrupa os valores de cada chave, preservando a ordem observada localmente.
+    pub fn group_by_key(&self) -> Rdd<(K, Vec<V>)> {
+        self.group_by_key_with_partitions(self.partition_count)
+            .expect("an RDD always has at least one partition")
+    }
+
+    /// `group_by_key` com número explícito de partições de saída.
+    pub fn group_by_key_with_partitions(
+        &self,
+        output_partitions: usize,
+    ) -> Result<Rdd<(K, Vec<V>)>, RddError> {
+        if output_partitions == 0 {
+            return Err(RddError::InvalidPartitionCount);
+        }
+        let parent = self.clone();
+        Ok(Rdd {
+            partition_count: output_partitions,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |requested| {
+                let mut positions = std::collections::HashMap::<K, usize>::new();
+                let mut grouped = Vec::<(K, Vec<V>)>::new();
+                for partition in 0..parent.partition_count {
+                    for (key, value) in parent.compute_partition(partition)? {
+                        if let Some(index) = positions.get(&key).copied() {
+                            grouped[index].1.push(value);
+                        } else {
+                            positions.insert(key.clone(), grouped.len());
+                            grouped.push((key, vec![value]));
+                        }
+                    }
+                }
+                Ok(grouped
+                    .into_iter()
+                    .filter(|(key, _)| partition_index(key, output_partitions) == requested)
+                    .collect())
+            }),
+        })
+    }
+
+    /// `group_by_key` com particionador customizado implementado em Rust.
+    pub fn group_by_key_with_partitioner<P>(
+        &self,
+        partitioner: P,
+    ) -> Result<Rdd<(K, Vec<V>)>, RddError>
+    where
+        P: RddPartitioner<K>,
+    {
+        self.combine_by_key_with_partitioner(
+            partitioner,
+            |value| vec![value],
+            |mut values, value| {
+                values.push(value);
+                values
+            },
+            |mut left, right| {
+                left.extend(right);
+                left
+            },
+        )
+    }
+
+    /// Combina valores por chave com agregação local por partição antes da
+    /// combinação entre partições, no padrão `combineByKey` do Spark.
+    pub fn combine_by_key<C, Create, MergeValue, MergeCombiners>(
+        &self,
+        create_combiner: Create,
+        merge_value: MergeValue,
+        merge_combiners: MergeCombiners,
+    ) -> Rdd<(K, C)>
+    where
+        C: Clone + Send + Sync + 'static,
+        Create: Fn(V) -> C + Send + Sync + 'static,
+        MergeValue: Fn(C, V) -> C + Send + Sync + 'static,
+        MergeCombiners: Fn(C, C) -> C + Send + Sync + 'static,
+    {
+        self.combine_by_key_partitioned(
+            Arc::new(HashPartitioner {
+                partitions: self.partition_count,
+            }),
+            create_combiner,
+            merge_value,
+            merge_combiners,
+        )
+    }
+
+    /// `combine_by_key` com um número explícito de partições de saída.
+    pub fn combine_by_key_with_partitions<C, Create, MergeValue, MergeCombiners>(
+        &self,
+        partitions: usize,
+        create_combiner: Create,
+        merge_value: MergeValue,
+        merge_combiners: MergeCombiners,
+    ) -> Result<Rdd<(K, C)>, RddError>
+    where
+        C: Clone + Send + Sync + 'static,
+        Create: Fn(V) -> C + Send + Sync + 'static,
+        MergeValue: Fn(C, V) -> C + Send + Sync + 'static,
+        MergeCombiners: Fn(C, C) -> C + Send + Sync + 'static,
+    {
+        if partitions == 0 {
+            return Err(RddError::InvalidPartitionCount);
+        }
+        Ok(self.combine_by_key_partitioned(
+            Arc::new(HashPartitioner { partitions }),
+            create_combiner,
+            merge_value,
+            merge_combiners,
+        ))
+    }
+
+    /// `combine_by_key` com particionador customizado implementado em Rust.
+    pub fn combine_by_key_with_partitioner<P, C, Create, MergeValue, MergeCombiners>(
+        &self,
+        partitioner: P,
+        create_combiner: Create,
+        merge_value: MergeValue,
+        merge_combiners: MergeCombiners,
+    ) -> Result<Rdd<(K, C)>, RddError>
+    where
+        P: RddPartitioner<K>,
+        C: Clone + Send + Sync + 'static,
+        Create: Fn(V) -> C + Send + Sync + 'static,
+        MergeValue: Fn(C, V) -> C + Send + Sync + 'static,
+        MergeCombiners: Fn(C, C) -> C + Send + Sync + 'static,
+    {
+        let partitions = partitioner.num_partitions();
+        if partitions == 0 {
+            return Err(RddError::InvalidPartitionCount);
+        }
+        Ok(self.combine_by_key_partitioned(
+            Arc::new(partitioner),
+            create_combiner,
+            merge_value,
+            merge_combiners,
+        ))
+    }
+
+    fn combine_by_key_partitioned<C, Create, MergeValue, MergeCombiners>(
+        &self,
+        partitioner: Arc<dyn RddPartitioner<K>>,
+        create_combiner: Create,
+        merge_value: MergeValue,
+        merge_combiners: MergeCombiners,
+    ) -> Rdd<(K, C)>
+    where
+        C: Clone + Send + Sync + 'static,
+        Create: Fn(V) -> C + Send + Sync + 'static,
+        MergeValue: Fn(C, V) -> C + Send + Sync + 'static,
+        MergeCombiners: Fn(C, C) -> C + Send + Sync + 'static,
+    {
+        let output_partitions = partitioner.num_partitions();
+        let parent = self.clone();
+        Rdd {
+            partition_count: output_partitions,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |requested| {
+                let mut global_positions = std::collections::HashMap::<K, usize>::new();
+                let mut global = Vec::<(K, C)>::new();
+
+                for partition in 0..parent.partition_count {
+                    let mut local_positions = std::collections::HashMap::<K, usize>::new();
+                    let mut local = Vec::<(K, C)>::new();
+                    for (key, value) in parent.compute_partition(partition)? {
+                        if let Some(index) = local_positions.get(&key).copied() {
+                            let current = local[index].1.clone();
+                            local[index].1 = merge_value(current, value);
+                        } else {
+                            local_positions.insert(key.clone(), local.len());
+                            local.push((key, create_combiner(value)));
+                        }
+                    }
+
+                    for (key, combiner) in local {
+                        if let Some(index) = global_positions.get(&key).copied() {
+                            let current = global[index].1.clone();
+                            global[index].1 = merge_combiners(current, combiner);
+                        } else {
+                            global_positions.insert(key.clone(), global.len());
+                            global.push((key, combiner));
+                        }
+                    }
+                }
+
+                let mut output = Vec::new();
+                for (key, value) in global {
+                    let target = partitioner.get_partition(&key);
+                    if target >= output_partitions {
+                        return Err(RddError::InvalidPartitionIndex {
+                            partition: target,
+                            partition_count: output_partitions,
+                        });
+                    }
+                    if target == requested {
+                        output.push((key, value));
+                    }
+                }
+                Ok(output)
+            }),
+        }
+    }
+
+    /// Agrega por chave com acumulador de tipo possivelmente diferente do valor.
+    pub fn aggregate_by_key<A, Sequence, Combine>(
+        &self,
+        zero: A,
+        sequence: Sequence,
+        combine: Combine,
+    ) -> Rdd<(K, A)>
+    where
+        A: Clone + Send + Sync + 'static,
+        Sequence: Fn(A, V) -> A + Send + Sync + 'static,
+        Combine: Fn(A, A) -> A + Send + Sync + 'static,
+    {
+        let sequence = Arc::new(sequence);
+        let merge_value = Arc::clone(&sequence);
+        self.combine_by_key(
+            move |value| sequence(zero.clone(), value),
+            move |accumulator, value| merge_value(accumulator, value),
+            combine,
+        )
+    }
+
+    /// Variante de `aggregate_by_key` com número explícito de partições.
+    pub fn aggregate_by_key_with_partitions<A, Sequence, Combine>(
+        &self,
+        partitions: usize,
+        zero: A,
+        sequence: Sequence,
+        combine: Combine,
+    ) -> Result<Rdd<(K, A)>, RddError>
+    where
+        A: Clone + Send + Sync + 'static,
+        Sequence: Fn(A, V) -> A + Send + Sync + 'static,
+        Combine: Fn(A, A) -> A + Send + Sync + 'static,
+    {
+        let sequence = Arc::new(sequence);
+        let merge_value = Arc::clone(&sequence);
+        self.combine_by_key_with_partitions(
+            partitions,
+            move |value| sequence(zero.clone(), value),
+            move |accumulator, value| merge_value(accumulator, value),
+            combine,
+        )
+    }
+
+    /// `aggregate_by_key` com particionador customizado implementado em Rust.
+    pub fn aggregate_by_key_with_partitioner<P, A, Sequence, Combine>(
+        &self,
+        partitioner: P,
+        zero: A,
+        sequence: Sequence,
+        combine: Combine,
+    ) -> Result<Rdd<(K, A)>, RddError>
+    where
+        P: RddPartitioner<K>,
+        A: Clone + Send + Sync + 'static,
+        Sequence: Fn(A, V) -> A + Send + Sync + 'static,
+        Combine: Fn(A, A) -> A + Send + Sync + 'static,
+    {
+        let sequence = Arc::new(sequence);
+        let merge_value = Arc::clone(&sequence);
+        self.combine_by_key_with_partitioner(
+            partitioner,
+            move |value| sequence(zero.clone(), value),
+            move |accumulator, value| merge_value(accumulator, value),
+            combine,
+        )
+    }
+
+    /// Agrega por chave com um valor neutro do mesmo tipo dos valores.
+    pub fn fold_by_key<F>(&self, zero: V, function: F) -> Self
+    where
+        F: Fn(V, V) -> V + Send + Sync + 'static,
+    {
+        let function = Arc::new(function);
+        let sequence = Arc::clone(&function);
+        self.aggregate_by_key(
+            zero,
+            move |left, right| sequence(left, right),
+            move |left, right| function(left, right),
+        )
+    }
+
+    /// Variante de `fold_by_key` com número explícito de partições.
+    pub fn fold_by_key_with_partitions<F>(
+        &self,
+        partitions: usize,
+        zero: V,
+        function: F,
+    ) -> Result<Rdd<(K, V)>, RddError>
+    where
+        F: Fn(V, V) -> V + Send + Sync + 'static,
+    {
+        let function = Arc::new(function);
+        let sequence = Arc::clone(&function);
+        self.aggregate_by_key_with_partitions(
+            partitions,
+            zero,
+            move |left, right| sequence(left, right),
+            move |left, right| function(left, right),
+        )
+    }
+
+    /// `fold_by_key` com particionador customizado implementado em Rust.
+    pub fn fold_by_key_with_partitioner<P, F>(
+        &self,
+        partitioner: P,
+        zero: V,
+        function: F,
+    ) -> Result<Rdd<(K, V)>, RddError>
+    where
+        P: RddPartitioner<K>,
+        F: Fn(V, V) -> V + Send + Sync + 'static,
+    {
+        let function = Arc::new(function);
+        let sequence = Arc::clone(&function);
+        self.aggregate_by_key_with_partitioner(
+            partitioner,
+            zero,
+            move |left, right| sequence(left, right),
+            move |left, right| function(left, right),
+        )
+    }
+
+    pub fn count_by_key(&self) -> Result<std::collections::HashMap<K, u64>, RddError> {
+        let mut counts = std::collections::HashMap::new();
+        for partition in 0..self.partition_count {
+            for (key, _) in self.compute_partition(partition)? {
+                let count = counts.entry(key).or_insert(0_u64);
+                *count = count.checked_add(1).ok_or(RddError::CountOverflow)?;
+            }
+        }
+        Ok(counts)
+    }
+
+    /// Alias pairwise de `cogroup`, correspondente a `groupWith(other)`.
+    /// A API Rust tipada aceita um RDD adicional por chamada.
+    pub fn group_with<W>(&self, other: &Rdd<(K, W)>) -> Rdd<(K, (Vec<V>, Vec<W>))>
+    where
+        W: Clone + Send + Sync + 'static,
+    {
+        self.cogroup(other)
+    }
+
+    /// Agrupa um RDD com vários RDDs adicionais pela chave. Cada vetor na
+    /// segunda posição corresponde aos valores de um RDD na ordem de `others`.
+    /// Como a API é estaticamente tipada, todos os RDDs adicionais usam o mesmo
+    /// tipo de valor `W`.
+    pub fn group_with_many<W>(&self, others: &[Rdd<(K, W)>]) -> Rdd<(K, (Vec<V>, Vec<Vec<W>>))>
+    where
+        W: Clone + Send + Sync + 'static,
+    {
+        let left = self.clone();
+        let others = others.to_vec();
+        let output_partitions = others
+            .iter()
+            .map(Rdd::num_partitions)
+            .fold(self.partition_count, usize::max);
+        let other_count = others.len();
+        Rdd {
+            partition_count: output_partitions,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |requested| {
+                let mut positions = HashMap::<K, usize>::new();
+                let mut grouped = Vec::<(K, (Vec<V>, Vec<Vec<W>>))>::new();
+                for partition in 0..left.partition_count {
+                    for (key, value) in left.compute_partition(partition)? {
+                        let index = match positions.get(&key).copied() {
+                            Some(index) => index,
+                            None => {
+                                let index = grouped.len();
+                                positions.insert(key.clone(), index);
+                                grouped.push((
+                                    key.clone(),
+                                    (Vec::new(), vec![Vec::new(); other_count]),
+                                ));
+                                index
+                            }
+                        };
+                        grouped[index].1 .0.push(value);
+                    }
+                }
+                for (source, rdd) in others.iter().enumerate() {
+                    for partition in 0..rdd.partition_count {
+                        for (key, value) in rdd.compute_partition(partition)? {
+                            let index = match positions.get(&key).copied() {
+                                Some(index) => index,
+                                None => {
+                                    let index = grouped.len();
+                                    positions.insert(key.clone(), index);
+                                    grouped.push((
+                                        key.clone(),
+                                        (Vec::new(), vec![Vec::new(); other_count]),
+                                    ));
+                                    index
+                                }
+                            };
+                            grouped[index].1 .1[source].push(value);
+                        }
+                    }
+                }
+                Ok(grouped
+                    .into_iter()
+                    .filter(|(key, _)| partition_index(key, output_partitions) == requested)
+                    .collect())
+            }),
+        }
+    }
+
+    /// Agrupa os valores de dois RDDs pelas chaves, incluindo chaves presentes
+    /// em apenas um dos lados.
+    pub fn cogroup<W>(&self, other: &Rdd<(K, W)>) -> Rdd<(K, (Vec<V>, Vec<W>))>
+    where
+        W: Clone + Send + Sync + 'static,
+    {
+        self.cogroup_with_partitions(other, self.partition_count.max(other.partition_count))
+            .expect("an RDD always has at least one partition")
+    }
+
+    /// `cogroup` com número explícito de partições de saída.
+    pub fn cogroup_with_partitions<W>(
+        &self,
+        other: &Rdd<(K, W)>,
+        output_partitions: usize,
+    ) -> Result<Rdd<(K, (Vec<V>, Vec<W>))>, RddError>
+    where
+        W: Clone + Send + Sync + 'static,
+    {
+        if output_partitions == 0 {
+            return Err(RddError::InvalidPartitionCount);
+        }
+        let left = self.clone();
+        let right = other.clone();
+        Ok(Rdd {
+            partition_count: output_partitions,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |requested| {
+                let mut positions = std::collections::HashMap::<K, usize>::new();
+                let mut grouped = Vec::<(K, (Vec<V>, Vec<W>))>::new();
+                for partition in 0..left.partition_count {
+                    for (key, value) in left.compute_partition(partition)? {
+                        let index = match positions.get(&key).copied() {
+                            Some(index) => index,
+                            None => {
+                                let index = grouped.len();
+                                positions.insert(key.clone(), index);
+                                grouped.push((key.clone(), (Vec::new(), Vec::new())));
+                                index
+                            }
+                        };
+                        grouped[index].1 .0.push(value);
+                    }
+                }
+                for partition in 0..right.partition_count {
+                    for (key, value) in right.compute_partition(partition)? {
+                        let index = match positions.get(&key).copied() {
+                            Some(index) => index,
+                            None => {
+                                let index = grouped.len();
+                                positions.insert(key.clone(), index);
+                                grouped.push((key.clone(), (Vec::new(), Vec::new())));
+                                index
+                            }
+                        };
+                        grouped[index].1 .1.push(value);
+                    }
+                }
+                Ok(grouped
+                    .into_iter()
+                    .filter(|(key, _)| partition_index(key, output_partitions) == requested)
+                    .collect())
+            }),
+        })
+    }
+
+    /// `cogroup` com particionador customizado implementado em Rust.
+    pub fn cogroup_with_partitioner<P, W>(
+        &self,
+        other: &Rdd<(K, W)>,
+        partitioner: P,
+    ) -> Result<Rdd<(K, (Vec<V>, Vec<W>))>, RddError>
+    where
+        P: RddPartitioner<K>,
+        W: Clone + Send + Sync + 'static,
+    {
+        let tagged_left = self.map(|(key, value)| (key, PairSide::<V, W>::Left(value)));
+        let tagged_right = other.map(|(key, value)| (key, PairSide::<V, W>::Right(value)));
+        tagged_left
+            .union(&tagged_right)
+            .combine_by_key_with_partitioner(
+                partitioner,
+                |side| match side {
+                    PairSide::Left(value) => (vec![value], Vec::new()),
+                    PairSide::Right(value) => (Vec::new(), vec![value]),
+                },
+                |mut grouped, side| {
+                    match side {
+                        PairSide::Left(value) => grouped.0.push(value),
+                        PairSide::Right(value) => grouped.1.push(value),
+                    }
+                    grouped
+                },
+                |mut left, right| {
+                    left.0.extend(right.0);
+                    left.1.extend(right.1);
+                    left
+                },
+            )
+    }
+
+    /// Ordenação global por chave, mantendo o número de partições.
+    pub fn sort_by_key(&self, ascending: bool) -> Self
+    where
+        K: Ord,
+    {
+        self.sort_by_key_with_partitions(self.partition_count, ascending)
+            .expect("an RDD always has at least one partition")
+    }
+
+    /// Ordena por chave e divide a saída em faixas sem separar chaves iguais.
+    pub fn sort_by_key_with_partitions(
+        &self,
+        partitions: usize,
+        ascending: bool,
+    ) -> Result<Self, RddError>
+    where
+        K: Ord,
+    {
+        if partitions == 0 {
+            return Err(RddError::InvalidPartitionCount);
+        }
+        let parent = self.clone();
+        Ok(Self {
+            partition_count: partitions,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |requested| {
+                let mut sorted = Vec::new();
+                for partition in 0..parent.partition_count {
+                    sorted.extend(parent.compute_partition(partition)?);
+                }
+                sorted.sort_by(|(left, _), (right, _)| {
+                    let ordering = left.cmp(right);
+                    if ascending {
+                        ordering
+                    } else {
+                        ordering.reverse()
+                    }
+                });
+                let mut bounds = Vec::new();
+                bounds
+                    .try_reserve_exact(partitions.saturating_add(1))
+                    .map_err(|_| RddError::SampleSizeOverflow)?;
+                bounds.push(0);
+                let length = sorted.len();
+                let mut previous = 0;
+                for partition in 1..partitions {
+                    let mut boundary = (partition * (length / partitions)
+                        + partition.min(length % partitions))
+                    .max(previous);
+                    while boundary > 0
+                        && boundary < length
+                        && sorted[boundary - 1].0 == sorted[boundary].0
+                    {
+                        boundary += 1;
+                    }
+                    bounds.push(boundary);
+                    previous = boundary;
+                }
+                bounds.push(length);
+                let start = bounds[requested];
+                let end = bounds[requested + 1];
+                Ok(sorted.into_iter().skip(start).take(end - start).collect())
+            }),
+        })
+    }
+
+    /// Busca todos os valores associados à chave no driver Rust local.
+    pub fn lookup(&self, key: &K) -> Result<Vec<V>, RddError> {
+        let mut output = Vec::new();
+        for partition in 0..self.partition_count {
+            output.extend(
+                self.compute_partition(partition)?
+                    .into_iter()
+                    .filter_map(|(candidate, value)| (candidate == *key).then_some(value)),
+            );
+        }
+        Ok(output)
+    }
+
+    /// Junção interna de pares; chaves repetidas produzem o produto cartesiano
+    /// dos valores correspondentes, como em `RDD.join`.
+    pub fn join<W>(&self, other: &Rdd<(K, W)>) -> Rdd<(K, (V, W))>
+    where
+        W: Clone + Send + Sync + 'static,
+    {
+        self.join_with_partitions(other, self.partition_count.max(other.partition_count))
+            .expect("an RDD always has at least one partition")
+    }
+
+    /// Junção interna com número explícito de partições de saída.
+    pub fn join_with_partitions<W>(
+        &self,
+        other: &Rdd<(K, W)>,
+        partitions: usize,
+    ) -> Result<Rdd<(K, (V, W))>, RddError>
+    where
+        W: Clone + Send + Sync + 'static,
+    {
+        Ok(self
+            .left_outer_join_with_partitions(other, partitions)?
+            .flat_map(|(key, (left, right))| right.map(|right| (key, (left, right)))))
+    }
+
+    pub fn left_outer_join<W>(&self, other: &Rdd<(K, W)>) -> Rdd<(K, (V, Option<W>))>
+    where
+        W: Clone + Send + Sync + 'static,
+    {
+        self.left_outer_join_with_partitions(other, self.partition_count.max(other.partition_count))
+            .expect("an RDD always has at least one partition")
+    }
+
+    /// Junção externa esquerda com número explícito de partições de saída.
+    pub fn left_outer_join_with_partitions<W>(
+        &self,
+        other: &Rdd<(K, W)>,
+        partition_count: usize,
+    ) -> Result<Rdd<(K, (V, Option<W>))>, RddError>
+    where
+        W: Clone + Send + Sync + 'static,
+    {
+        if partition_count == 0 {
+            return Err(RddError::InvalidPartitionCount);
+        }
+        let left = self.clone();
+        let right = other.clone();
+        Ok(Rdd {
+            partition_count,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |requested| {
+                let mut right_by_key = std::collections::HashMap::<K, Vec<W>>::new();
+                for partition in 0..right.partition_count {
+                    for (key, value) in right.compute_partition(partition)? {
+                        right_by_key.entry(key).or_default().push(value);
+                    }
+                }
+                let mut output = Vec::new();
+                for partition in 0..left.partition_count {
+                    for (key, value) in left.compute_partition(partition)? {
+                        if let Some(matches) = right_by_key.get(&key) {
+                            for right_value in matches {
+                                if partition_index(&key, partition_count) == requested {
+                                    output.push((
+                                        key.clone(),
+                                        (value.clone(), Some(right_value.clone())),
+                                    ));
+                                }
+                            }
+                        } else if partition_index(&key, partition_count) == requested {
+                            output.push((key, (value, None)));
+                        }
+                    }
+                }
+                Ok(output)
+            }),
+        })
+    }
+
+    pub fn right_outer_join<W>(&self, other: &Rdd<(K, W)>) -> Rdd<(K, (Option<V>, W))>
+    where
+        W: Clone + Send + Sync + 'static,
+    {
+        self.right_outer_join_with_partitions(
+            other,
+            self.partition_count.max(other.partition_count),
+        )
+        .expect("an RDD always has at least one partition")
+    }
+
+    pub fn right_outer_join_with_partitions<W>(
+        &self,
+        other: &Rdd<(K, W)>,
+        partitions: usize,
+    ) -> Result<Rdd<(K, (Option<V>, W))>, RddError>
+    where
+        W: Clone + Send + Sync + 'static,
+    {
+        if partitions == 0 {
+            return Err(RddError::InvalidPartitionCount);
+        }
+        Ok(other
+            .left_outer_join_with_partitions(self, partitions)?
+            .map(|(key, (right, left))| (key, (left, right))))
+    }
+
+    pub fn full_outer_join<W>(&self, other: &Rdd<(K, W)>) -> Rdd<(K, (Option<V>, Option<W>))>
+    where
+        W: Clone + Send + Sync + 'static,
+    {
+        self.full_outer_join_with_partitions(other, self.partition_count.max(other.partition_count))
+            .expect("an RDD always has at least one partition")
+    }
+
+    pub fn full_outer_join_with_partitions<W>(
+        &self,
+        other: &Rdd<(K, W)>,
+        partition_count: usize,
+    ) -> Result<Rdd<(K, (Option<V>, Option<W>))>, RddError>
+    where
+        W: Clone + Send + Sync + 'static,
+    {
+        if partition_count == 0 {
+            return Err(RddError::InvalidPartitionCount);
+        }
+        let left = self.clone();
+        let right = other.clone();
+        Ok(Rdd {
+            partition_count,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |requested| {
+                let mut right_rows = Vec::<(K, W)>::new();
+                let mut right_positions = std::collections::HashMap::<K, Vec<usize>>::new();
+                for partition in 0..right.partition_count {
+                    for (key, value) in right.compute_partition(partition)? {
+                        right_positions
+                            .entry(key.clone())
+                            .or_default()
+                            .push(right_rows.len());
+                        right_rows.push((key, value));
+                    }
+                }
+
+                let mut matched_right = vec![false; right_rows.len()];
+                let mut output = Vec::new();
+                for partition in 0..left.partition_count {
+                    for (key, value) in left.compute_partition(partition)? {
+                        if let Some(matches) = right_positions.get(&key) {
+                            for index in matches {
+                                matched_right[*index] = true;
+                                if partition_index(&key, partition_count) == requested {
+                                    output.push((
+                                        key.clone(),
+                                        (Some(value.clone()), Some(right_rows[*index].1.clone())),
+                                    ));
+                                }
+                            }
+                        } else if partition_index(&key, partition_count) == requested {
+                            output.push((key, (Some(value), None)));
+                        }
+                    }
+                }
+
+                for (index, (key, value)) in right_rows.into_iter().enumerate() {
+                    if !matched_right[index] && partition_index(&key, partition_count) == requested
+                    {
+                        output.push((key, (None, Some(value))));
+                    }
+                }
+                Ok(output)
+            }),
+        })
+    }
+
+    /// Junção interna usando um particionador customizado Rust.
+    pub fn join_with_partitioner<P, W>(
+        &self,
+        other: &Rdd<(K, W)>,
+        partitioner: P,
+    ) -> Result<Rdd<(K, (V, W))>, RddError>
+    where
+        P: RddPartitioner<K>,
+        W: Clone + Send + Sync + 'static,
+    {
+        Ok(self
+            .cogroup_with_partitioner(other, partitioner)?
+            .flat_map(|(key, (left, right))| {
+                let mut output = Vec::new();
+                for left_value in left {
+                    for right_value in &right {
+                        output.push((key.clone(), (left_value.clone(), right_value.clone())));
+                    }
+                }
+                output
+            }))
+    }
+
+    /// Junção externa esquerda usando um particionador customizado Rust.
+    pub fn left_outer_join_with_partitioner<P, W>(
+        &self,
+        other: &Rdd<(K, W)>,
+        partitioner: P,
+    ) -> Result<Rdd<(K, (V, Option<W>))>, RddError>
+    where
+        P: RddPartitioner<K>,
+        W: Clone + Send + Sync + 'static,
+    {
+        Ok(self
+            .cogroup_with_partitioner(other, partitioner)?
+            .flat_map(|(key, (left, right))| {
+                let mut output = Vec::new();
+                if right.is_empty() {
+                    output.extend(left.into_iter().map(|value| (key.clone(), (value, None))));
+                } else {
+                    for left_value in left {
+                        for right_value in &right {
+                            output.push((
+                                key.clone(),
+                                (left_value.clone(), Some(right_value.clone())),
+                            ));
+                        }
+                    }
+                }
+                output
+            }))
+    }
+
+    /// Junção externa direita usando um particionador customizado Rust.
+    pub fn right_outer_join_with_partitioner<P, W>(
+        &self,
+        other: &Rdd<(K, W)>,
+        partitioner: P,
+    ) -> Result<Rdd<(K, (Option<V>, W))>, RddError>
+    where
+        P: RddPartitioner<K>,
+        W: Clone + Send + Sync + 'static,
+    {
+        Ok(self
+            .cogroup_with_partitioner(other, partitioner)?
+            .flat_map(|(key, (left, right))| {
+                let mut output = Vec::new();
+                if left.is_empty() {
+                    output.extend(right.into_iter().map(|value| (key.clone(), (None, value))));
+                } else {
+                    for left_value in &left {
+                        for right_value in &right {
+                            output.push((
+                                key.clone(),
+                                (Some(left_value.clone()), right_value.clone()),
+                            ));
+                        }
+                    }
+                }
+                output
+            }))
+    }
+
+    /// Junção externa completa usando um particionador customizado Rust.
+    pub fn full_outer_join_with_partitioner<P, W>(
+        &self,
+        other: &Rdd<(K, W)>,
+        partitioner: P,
+    ) -> Result<Rdd<(K, (Option<V>, Option<W>))>, RddError>
+    where
+        P: RddPartitioner<K>,
+        W: Clone + Send + Sync + 'static,
+    {
+        Ok(self
+            .cogroup_with_partitioner(other, partitioner)?
+            .flat_map(|(key, (left, right))| {
+                let mut output = Vec::new();
+                if left.is_empty() {
+                    output.extend(
+                        right
+                            .into_iter()
+                            .map(|value| (key.clone(), (None, Some(value)))),
+                    );
+                } else if right.is_empty() {
+                    output.extend(
+                        left.into_iter()
+                            .map(|value| (key.clone(), (Some(value), None))),
+                    );
+                } else {
+                    for left_value in &left {
+                        for right_value in &right {
+                            output.push((
+                                key.clone(),
+                                (Some(left_value.clone()), Some(right_value.clone())),
+                            ));
+                        }
+                    }
+                }
+                output
+            }))
+    }
+}
+
+impl<K, V> Rdd<(K, V)>
+where
+    K: HadoopWritable,
+    V: HadoopWritable,
+{
+    /// Grava SequenceFiles Hadoop V6 sem compressão, um arquivo por partição.
+    /// A implementação local aceita valores que implementam `HadoopWritable`;
+    /// não depende de Hadoop, filesystem distribuído ou JVM.
+    pub fn save_as_sequence_file<P: AsRef<Path>>(&self, path: P) -> Result<(), RddError> {
+        let path = path.as_ref();
+        std::fs::create_dir(path).map_err(|error| RddError::Io(error.to_string()))?;
+        let result = (|| {
+            for partition in 0..self.partition_count {
+                let file_path = path.join(format!("part-{partition:05}"));
+                let file = std::fs::File::create(file_path)
+                    .map_err(|error| RddError::Io(error.to_string()))?;
+                let mut writer = BufWriter::new(file);
+                writer
+                    .write_all(b"SEQ\x06")
+                    .map_err(|error| RddError::Io(error.to_string()))?;
+                write_hadoop_text(K::writable_class_name(), &mut writer)?;
+                write_hadoop_text(V::writable_class_name(), &mut writer)?;
+                writer
+                    .write_all(&[0, 0]) // no compression; no block compression
+                    .map_err(|error| RddError::Io(error.to_string()))?;
+                write_hadoop_vint(0, &mut writer)?; // empty SequenceFile.Metadata
+
+                let time_seed = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos() as u64;
+                let mut marker_seed = time_seed ^ self.id().rotate_left(17) ^ partition as u64;
+                let mut sync = [0_u8; 16];
+                for chunk in sync.chunks_exact_mut(8) {
+                    marker_seed ^= marker_seed << 13;
+                    marker_seed ^= marker_seed >> 7;
+                    marker_seed ^= marker_seed << 17;
+                    chunk.copy_from_slice(&marker_seed.to_be_bytes());
+                }
+                writer
+                    .write_all(&sync)
+                    .map_err(|error| RddError::Io(error.to_string()))?;
+
+                let mut bytes_since_sync = 0usize;
+                for (key, value) in self.compute_partition(partition)? {
+                    let key = key.encode_writable();
+                    let value = value.encode_writable();
+                    let record_length = key
+                        .len()
+                        .checked_add(value.len())
+                        .and_then(|length| i32::try_from(length).ok())
+                        .ok_or(RddError::SequenceRecordTooLarge)?;
+                    let key_length =
+                        i32::try_from(key.len()).map_err(|_| RddError::SequenceRecordTooLarge)?;
+                    if bytes_since_sync >= 100 * 1024 {
+                        writer
+                            .write_all(&(-1_i32).to_be_bytes())
+                            .and_then(|_| writer.write_all(&sync))
+                            .map_err(|error| RddError::Io(error.to_string()))?;
+                        bytes_since_sync = 0;
+                    }
+                    writer
+                        .write_all(&record_length.to_be_bytes())
+                        .and_then(|_| writer.write_all(&key_length.to_be_bytes()))
+                        .and_then(|_| writer.write_all(&key))
+                        .and_then(|_| writer.write_all(&value))
+                        .map_err(|error| RddError::Io(error.to_string()))?;
+                    bytes_since_sync = bytes_since_sync
+                        .saturating_add(8)
+                        .saturating_add(record_length as usize);
+                }
+                writer
+                    .flush()
+                    .map_err(|error| RddError::Io(error.to_string()))?;
+            }
+            std::fs::File::create(path.join("_SUCCESS"))
+                .map_err(|error| RddError::Io(error.to_string()))?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_dir_all(path);
+        }
+        result
+    }
+}
+
+fn combine_in_tree<T, F>(mut partials: Vec<T>, depth: usize, combine: F) -> Result<T, RddError>
+where
+    F: Fn(T, T) -> T,
+{
+    if depth == 0 {
+        return Err(RddError::InvalidTreeDepth);
+    }
+    if partials.is_empty() {
+        return Err(RddError::EmptyReduce);
+    }
+
+    while partials.len() > 1 {
+        let fanout = ((partials.len() as f64).powf(1.0 / depth as f64).ceil() as usize)
+            .max(2)
+            .min(partials.len());
+        let mut next_level = Vec::with_capacity(partials.len().div_ceil(fanout));
+        let mut values = partials.into_iter();
+        loop {
+            let Some(first) = values.next() else {
+                break;
+            };
+            let mut partial = first;
+            for _ in 1..fanout {
+                let Some(value) = values.next() else {
+                    break;
+                };
+                partial = combine(partial, value);
+            }
+            next_level.push(partial);
+        }
+        partials = next_level;
+    }
+
+    Ok(partials.pop().expect("tree reduction keeps a result"))
+}
+
+fn partition_range(length: usize, partition: usize, partition_count: usize) -> (usize, usize) {
+    let base = length / partition_count;
+    let remainder = length % partition_count;
+    let start = partition * base + partition.min(remainder);
+    let end = start + base + if partition < remainder { 1 } else { 0 };
+    (start, end)
+}
+
+fn partition_index<T: std::hash::Hash + 'static>(value: &T, partition_count: usize) -> usize {
+    use std::hash::Hasher;
+
+    let hash_code = spark_java_hash_code(value).unwrap_or_else(|| {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish() as i32
+    });
+    let modulus = partition_count as u128;
+    let remainder = (i64::from(hash_code).unsigned_abs() as u128) % modulus;
+    if hash_code < 0 && remainder != 0 {
+        partition_count - remainder as usize
+    } else {
+        remainder as usize
+    }
+}
+
+/// Java/Scala wrapper hash codes used by Spark's `HashPartitioner` for common
+/// primitive keys. Types without a direct JVM scalar representation use the
+/// Rust `Hash` fallback in `partition_index`.
+fn spark_java_hash_code<T: 'static>(value: &T) -> Option<i32> {
+    use std::any::Any;
+
+    let value = value as &dyn Any;
+    macro_rules! int_hash {
+        ($($ty:ty),* $(,)?) => {
+            $(if let Some(value) = value.downcast_ref::<$ty>() {
+                return Some(*value as i32);
+            })*
+        };
+    }
+    int_hash!(i8, i16, i32, u8, u16, u32, char);
+
+    macro_rules! optional_int_hash {
+        ($($ty:ty),* $(,)?) => {
+            $(if let Some(value) = value.downcast_ref::<Option<$ty>>() {
+                return Some(value.map_or(0, |inner| inner as i32));
+            })*
+        };
+    }
+    optional_int_hash!(i8, i16, i32, u8, u16, u32, char);
+
+    macro_rules! long_hash {
+        ($($ty:ty),* $(,)?) => {
+            $(if let Some(value) = value.downcast_ref::<$ty>() {
+                let bits = *value as u64;
+                return Some((bits ^ (bits >> 32)) as i32);
+            })*
+        };
+    }
+    long_hash!(i64, u64, isize, usize);
+
+    macro_rules! optional_long_hash {
+        ($($ty:ty),* $(,)?) => {
+            $(if let Some(value) = value.downcast_ref::<Option<$ty>>() {
+                return Some(value.map_or(0, |inner| {
+                    let bits = inner as u64;
+                    (bits ^ (bits >> 32)) as i32
+                }));
+            })*
+        };
+    }
+    optional_long_hash!(i64, u64, isize, usize);
+
+    if let Some(value) = value.downcast_ref::<bool>() {
+        return Some(if *value { 1231 } else { 1237 });
+    }
+    if let Some(value) = value.downcast_ref::<Option<bool>>() {
+        return Some(value.map_or(0, |inner| if inner { 1231 } else { 1237 }));
+    }
+    if let Some(value) = value.downcast_ref::<String>() {
+        return Some(java_string_hash(value));
+    }
+    if let Some(value) = value.downcast_ref::<&'static str>() {
+        return Some(java_string_hash(value));
+    }
+    if let Some(value) = value.downcast_ref::<Option<String>>() {
+        return Some(value.as_ref().map_or(0, |inner| java_string_hash(inner)));
+    }
+    if let Some(value) = value.downcast_ref::<Option<&'static str>>() {
+        return Some(value.map_or(0, java_string_hash));
+    }
+    None
+}
+
+fn java_string_hash(value: &str) -> i32 {
+    value.encode_utf16().fold(0_i32, |hash, unit| {
+        hash.wrapping_mul(31).wrapping_add(i32::from(unit))
+    })
+}
+
+struct JavaRandom {
+    seed: u64,
+}
+
+impl JavaRandom {
+    fn new(seed: i64) -> Self {
+        Self {
+            seed: ((seed as u64) ^ 0x5deece66d) & ((1_u64 << 48) - 1),
+        }
+    }
+
+    fn next(&mut self, bits: u32) -> u32 {
+        self.seed = self.seed.wrapping_mul(0x5deece66d).wrapping_add(0xb) & ((1_u64 << 48) - 1);
+        (self.seed >> (48 - bits)) as u32
+    }
+
+    fn next_int(&mut self, bound: usize) -> Result<usize, RddError> {
+        if bound == 0 || bound > i32::MAX as usize {
+            return Err(RddError::SampleSizeOverflow);
+        }
+        let bound = bound as i32;
+        if (bound & -bound) == bound {
+            return Ok(((i64::from(bound) * i64::from(self.next(31))) >> 31) as usize);
+        }
+        loop {
+            let bits = self.next(31) as i32;
+            let value = bits % bound;
+            let check = bits.wrapping_sub(value).wrapping_add(bound.wrapping_sub(1));
+            if check >= 0 {
+                return Ok(value as usize);
+            }
+        }
+    }
+}
+
+fn exact_sample_by_key_partitions<K, V>(
+    parent: &Rdd<(K, V)>,
+    fractions: &std::collections::HashMap<K, f64>,
+    with_replacement: bool,
+    seed: i64,
+) -> Result<Vec<Vec<(K, V)>>, RddError>
+where
+    K: Clone + Eq + std::hash::Hash + Send + Sync + 'static,
+    V: Clone + Send + Sync + 'static,
+{
+    const MAX_EXACT_SAMPLE_ROWS: usize = 5_000_000;
+    const MAX_EXACT_SAMPLE_OUTPUT_COPIES: usize = 5_000_000;
+    const MAX_EXACT_SAMPLE_WAITLIST: usize = 5_000_000;
+
+    let mut input_partitions = Vec::with_capacity(parent.partition_count);
+    let mut key_positions = std::collections::HashMap::<K, usize>::new();
+    let mut positions_by_key = Vec::<Vec<(usize, usize)>>::new();
+    let mut total_rows = 0_usize;
+    for partition in 0..parent.partition_count {
+        let rows = parent.compute_partition(partition)?;
+        total_rows = total_rows
+            .checked_add(rows.len())
+            .ok_or(RddError::SampleSizeOverflow)?;
+        if total_rows > MAX_EXACT_SAMPLE_ROWS {
+            return Err(RddError::SampleSizeOverflow);
+        }
+        for (row_index, (key, _)) in rows.iter().enumerate() {
+            let key_index = match key_positions.get(key).copied() {
+                Some(index) => index,
+                None => {
+                    let index = positions_by_key.len();
+                    key_positions.insert(key.clone(), index);
+                    positions_by_key.push(Vec::new());
+                    index
+                }
+            };
+            positions_by_key[key_index].push((partition, row_index));
+        }
+        input_partitions.push(rows);
+    }
+
+    let mut selected = input_partitions
+        .iter()
+        .map(|partition| vec![false; partition.len()])
+        .collect::<Vec<_>>();
+    let mut copies = input_partitions
+        .iter()
+        .map(|partition| vec![0_usize; partition.len()])
+        .collect::<Vec<_>>();
+
+    // Spark's without-replacement exact sampler first draws one uniform value
+    // per row from a partition-seeded RNG, computes the per-key order statistic,
+    // then replays that same partition RNG stream and accepts values below the
+    // threshold. Selecting the lowest priorities directly is equivalent to
+    // that replay and avoids key-order-dependent RNG streams.
+    if !with_replacement {
+        let mut rngs = (0..input_partitions.len())
+            .map(|partition| SparkXorShiftRandom::new(seed.wrapping_add(partition as i64)))
+            .collect::<Vec<_>>();
+        let mut priorities = input_partitions
+            .iter()
+            .map(|partition| vec![0.0_f64; partition.len()])
+            .collect::<Vec<_>>();
+        for (partition, rows) in input_partitions.iter().enumerate() {
+            for row in 0..rows.len() {
+                priorities[partition][row] = rngs[partition].next_double();
+            }
+        }
+
+        for positions in &positions_by_key {
+            let key = &input_partitions[positions[0].0][positions[0].1].0;
+            let fraction = fractions
+                .get(key)
+                .copied()
+                .ok_or(RddError::MissingSamplingFraction)?;
+            let requested = ((positions.len() as f64) * fraction).ceil();
+            if !requested.is_finite() || requested > usize::MAX as f64 {
+                return Err(RddError::SampleSizeOverflow);
+            }
+            let requested = (requested as usize).min(positions.len());
+            if requested == positions.len() {
+                for &(partition, row) in positions {
+                    selected[partition][row] = true;
+                }
+                continue;
+            }
+            if requested == 0 {
+                continue;
+            }
+            let mut ordered = positions
+                .iter()
+                .map(|&(partition, row)| (priorities[partition][row], partition, row))
+                .collect::<Vec<_>>();
+            ordered.select_nth_unstable_by(requested, |left, right| left.0.total_cmp(&right.0));
+            for &(_, partition, row) in &ordered[..requested] {
+                selected[partition][row] = true;
+            }
+        }
+    }
+
+    let mut exact_thresholds = std::collections::HashMap::<K, (f64, f64, f64)>::new();
+    if with_replacement {
+        // Spark's exact replacement sampler first counts each key, then runs
+        // the Poisson acceptance/waitlist pass with one task RNG per partition.
+        // Commons Math Poisson generators are cached by mean and reseeded with
+        // the same task seed, matching StratifiedSamplingUtils.RandomDataGenerator.
+        for positions in &positions_by_key {
+            let key = &input_partitions[positions[0].0][positions[0].1].0;
+            let fraction = fractions
+                .get(key)
+                .copied()
+                .ok_or(RddError::MissingSamplingFraction)?;
+            let sample_size = ((positions.len() as f64) * fraction).ceil();
+            if !sample_size.is_finite() || sample_size > u64::MAX as f64 {
+                return Err(RddError::SampleSizeOverflow);
+            }
+            let sample_size = sample_size as f64;
+            let num_std = if sample_size < 6.0 {
+                12.0
+            } else if sample_size < 16.0 {
+                9.0
+            } else {
+                6.0
+            };
+            let lambda_lower = (sample_size - num_std * sample_size.sqrt()).max(1e-15);
+            let lambda_upper = (sample_size + num_std * sample_size.sqrt()).max(1e-10);
+            let count = positions.len() as f64;
+            exact_thresholds.insert(
+                key.clone(),
+                (
+                    fraction,
+                    lambda_lower / count,
+                    (lambda_upper - lambda_lower) / count,
+                ),
+            );
+        }
+
+        let mut accepted_by_key = std::collections::HashMap::<K, u64>::new();
+        let mut waitlist_by_key = std::collections::HashMap::<K, Vec<f64>>::new();
+        for (partition_index, rows) in input_partitions.iter().enumerate() {
+            let task_seed = seed.wrapping_add(partition_index as i64);
+            let mut uniform_rng = SparkXorShiftRandom::new(task_seed);
+            let mut poisson_rngs = HashMap::<u64, CommonsMathPoisson>::new();
+            for (key, _) in rows {
+                let (_, accept_bound, waitlist_bound) = exact_thresholds
+                    .get(key)
+                    .copied()
+                    .ok_or(RddError::MissingSamplingFraction)?;
+                let accepted = if accept_bound == 0.0 {
+                    0
+                } else {
+                    poisson_rngs
+                        .entry(accept_bound.to_bits())
+                        .or_insert_with(|| CommonsMathPoisson::new(task_seed))
+                        .sample(accept_bound)? as u64
+                };
+                let waitlisted = poisson_rngs
+                    .entry(waitlist_bound.to_bits())
+                    .or_insert_with(|| CommonsMathPoisson::new(task_seed))
+                    .sample(waitlist_bound)?;
+                let accepted_total = accepted_by_key.entry(key.clone()).or_default();
+                *accepted_total = accepted_total
+                    .checked_add(accepted)
+                    .ok_or(RddError::SampleSizeOverflow)?;
+                if waitlisted > 0 {
+                    let waitlist = waitlist_by_key.entry(key.clone()).or_default();
+                    let new_len = waitlist
+                        .len()
+                        .checked_add(waitlisted)
+                        .ok_or(RddError::SampleSizeOverflow)?;
+                    if new_len > MAX_EXACT_SAMPLE_WAITLIST {
+                        return Err(RddError::SampleSizeOverflow);
+                    }
+                    waitlist
+                        .try_reserve(waitlisted)
+                        .map_err(|_| RddError::SampleSizeOverflow)?;
+                    waitlist.extend((0..waitlisted).map(|_| uniform_rng.next_double()));
+                }
+            }
+        }
+
+        let mut thresholds_by_key = std::collections::HashMap::<K, f64>::new();
+        for positions in &positions_by_key {
+            let key = &input_partitions[positions[0].0][positions[0].1].0;
+            let (fraction, accept_bound, waitlist_bound) = exact_thresholds
+                .get(key)
+                .copied()
+                .ok_or(RddError::MissingSamplingFraction)?;
+            let desired = ((positions.len() as f64) * fraction).ceil();
+            if !desired.is_finite() || desired > u64::MAX as f64 {
+                return Err(RddError::SampleSizeOverflow);
+            }
+            let desired = desired as u64;
+            let accepted = accepted_by_key.get(key).copied().unwrap_or(0);
+            let waitlist = waitlist_by_key.entry(key.clone()).or_default();
+            let threshold = if accepted > desired {
+                accept_bound
+            } else {
+                let waitlist_accepted = usize::try_from(desired - accepted)
+                    .map_err(|_| RddError::SampleSizeOverflow)?;
+                if waitlist_accepted >= waitlist.len() {
+                    waitlist_bound
+                } else {
+                    waitlist.sort_by(f64::total_cmp);
+                    waitlist[waitlist_accepted]
+                }
+            };
+            thresholds_by_key.insert(key.clone(), threshold);
+        }
+
+        let mut total_output = 0_usize;
+        for (partition_index, rows) in input_partitions.iter().enumerate() {
+            let task_seed = seed.wrapping_add(partition_index as i64);
+            let mut uniform_rng = SparkXorShiftRandom::new(task_seed);
+            let mut poisson_rngs = HashMap::<u64, CommonsMathPoisson>::new();
+            for (row_index, (key, _)) in rows.iter().enumerate() {
+                let (_, accept_bound, waitlist_bound) = exact_thresholds
+                    .get(key)
+                    .copied()
+                    .ok_or(RddError::MissingSamplingFraction)?;
+                let accepted = if accept_bound == 0.0 {
+                    0
+                } else {
+                    poisson_rngs
+                        .entry(accept_bound.to_bits())
+                        .or_insert_with(|| CommonsMathPoisson::new(task_seed))
+                        .sample(accept_bound)?
+                };
+                let waitlisted = poisson_rngs
+                    .entry(waitlist_bound.to_bits())
+                    .or_insert_with(|| CommonsMathPoisson::new(task_seed))
+                    .sample(waitlist_bound)?;
+                let threshold = thresholds_by_key
+                    .get(key)
+                    .copied()
+                    .ok_or(RddError::MissingSamplingFraction)?;
+                let accepted_from_waitlist = (0..waitlisted)
+                    .filter(|_| uniform_rng.next_double() < threshold)
+                    .count();
+                let count = accepted
+                    .checked_add(accepted_from_waitlist)
+                    .ok_or(RddError::SampleSizeOverflow)?;
+                total_output = total_output
+                    .checked_add(count)
+                    .ok_or(RddError::SampleSizeOverflow)?;
+                if total_output > MAX_EXACT_SAMPLE_OUTPUT_COPIES {
+                    return Err(RddError::SampleSizeOverflow);
+                }
+                copies[partition_index][row_index] = count;
+            }
+        }
+    }
+
+    let mut output_partitions = Vec::with_capacity(parent.partition_count);
+    for (partition_index, rows) in input_partitions.into_iter().enumerate() {
+        let mut output = Vec::new();
+        for (row_index, (key, value)) in rows.into_iter().enumerate() {
+            let count = if with_replacement {
+                copies[partition_index][row_index]
+            } else {
+                usize::from(selected[partition_index][row_index])
+            };
+            output
+                .try_reserve(count)
+                .map_err(|_| RddError::SampleSizeOverflow)?;
+            output.extend(std::iter::repeat_n((key, value), count));
+        }
+        output_partitions.push(output);
+    }
+    Ok(output_partitions)
+}
+
+struct SparkXorShiftRandom {
+    seed: u64,
+}
+
+impl SparkXorShiftRandom {
+    fn new(seed: i64) -> Self {
+        Self {
+            seed: spark_hash_seed(seed),
+        }
+    }
+
+    fn next(&mut self, bits: u32) -> u32 {
+        let mut next_seed = self.seed ^ self.seed.wrapping_shl(21);
+        next_seed ^= next_seed >> 35;
+        next_seed ^= next_seed.wrapping_shl(4);
+        self.seed = next_seed;
+        (next_seed & ((1_u64 << bits) - 1)) as u32
+    }
+
+    fn next_double(&mut self) -> f64 {
+        let high = u64::from(self.next(26));
+        let low = u64::from(self.next(27));
+        ((high << 27) + low) as f64 / (1_u64 << 53) as f64
+    }
+}
+
+fn spark_hash_seed(seed: i64) -> u64 {
+    let bytes = seed.to_be_bytes();
+    let low = scala_bytes_hash(&bytes, 0x3c074a61);
+    let high = scala_bytes_hash(&bytes, low);
+    (u64::from(high as u32) << 32) | u64::from(low as u32)
+}
+
+fn scala_bytes_hash(bytes: &[u8], seed: i32) -> i32 {
+    let mut hash = seed;
+    let mut offset = 0;
+    while offset + 4 <= bytes.len() {
+        let block = i32::from_le_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]);
+        hash = scala_mix(hash, block);
+        offset += 4;
+    }
+    let remaining = &bytes[offset..];
+    if !remaining.is_empty() {
+        let mut tail = i32::from(remaining[0]);
+        if remaining.len() >= 2 {
+            tail ^= i32::from(remaining[1]) << 8;
+        }
+        if remaining.len() == 3 {
+            tail ^= i32::from(remaining[2]) << 16;
+        }
+        hash = scala_mix_last(hash, tail);
+    }
+    scala_finalize_hash(hash, bytes.len() as i32)
+}
+
+fn scala_mix(hash: i32, data: i32) -> i32 {
+    let mixed = data
+        .wrapping_mul(0xcc9e2d51_u32 as i32)
+        .rotate_left(15)
+        .wrapping_mul(0x1b873593);
+    (hash ^ mixed)
+        .rotate_left(13)
+        .wrapping_mul(5)
+        .wrapping_add(0xe6546b64_u32 as i32)
+}
+
+fn scala_mix_last(hash: i32, data: i32) -> i32 {
+    let mixed = data
+        .wrapping_mul(0xcc9e2d51_u32 as i32)
+        .rotate_left(15)
+        .wrapping_mul(0x1b873593);
+    hash ^ mixed
+}
+
+fn scala_finalize_hash(hash: i32, length: i32) -> i32 {
+    let mut value = hash ^ length;
+    value ^= (value as u32 >> 16) as i32;
+    value = value.wrapping_mul(0x85ebca6b_u32 as i32);
+    value ^= (value as u32 >> 13) as i32;
+    value = value.wrapping_mul(0xc2b2ae35_u32 as i32);
+    value ^ (value as u32 >> 16) as i32
+}
+
+struct GapSampling {
+    fraction: f64,
+    count_for_dropping: usize,
+}
+
+impl GapSampling {
+    fn new(fraction: f64, rng: &mut SparkXorShiftRandom) -> Self {
+        let mut sampling = Self {
+            fraction,
+            count_for_dropping: 0,
+        };
+        sampling.advance(rng);
+        sampling
+    }
+
+    fn sample(&mut self, rng: &mut SparkXorShiftRandom) -> usize {
+        if self.count_for_dropping > 0 {
+            self.count_for_dropping -= 1;
+            0
+        } else {
+            self.advance(rng);
+            1
+        }
+    }
+
+    fn advance(&mut self, rng: &mut SparkXorShiftRandom) {
+        let value = rng.next_double().max(5e-11);
+        self.count_for_dropping = (value.ln() / (-self.fraction).ln_1p()).max(0.0) as usize;
+    }
+}
+
+struct GapSamplingReplacement {
+    fraction: f64,
+    count_for_dropping: usize,
+}
+
+impl GapSamplingReplacement {
+    fn new(fraction: f64, rng: &mut SparkXorShiftRandom) -> Self {
+        let mut sampling = Self {
+            fraction,
+            count_for_dropping: 0,
+        };
+        sampling.advance(rng);
+        sampling
+    }
+
+    fn sample(&mut self, rng: &mut SparkXorShiftRandom) -> Result<usize, RddError> {
+        if self.count_for_dropping > 0 {
+            self.count_for_dropping -= 1;
+            Ok(0)
+        } else {
+            let q = (-self.fraction).exp();
+            let mut product = q + (1.0 - q) * rng.next_double();
+            let mut count = 1_usize;
+            product *= rng.next_double();
+            while product > q {
+                count = count.checked_add(1).ok_or(RddError::SampleSizeOverflow)?;
+                product *= rng.next_double();
+            }
+            self.advance(rng);
+            Ok(count)
+        }
+    }
+
+    fn advance(&mut self, rng: &mut SparkXorShiftRandom) {
+        self.count_for_dropping =
+            (rng.next_double().max(5e-11).ln() / -self.fraction).max(0.0) as usize;
+    }
+}
+
+/// WELL19937c and Poisson rejection sampling used by Commons Math 3.6.1.
+/// The port follows the Apache Commons Math RNG/distribution algorithms that
+/// Spark's `PoissonSampler` and `StratifiedSamplingUtils` use for seeded draws.
+struct CommonsMathPoisson {
+    state: Vec<u32>,
+    index: usize,
+    cached_gaussian: Option<f64>,
+    exponential_qi: Vec<f64>,
+}
+
+impl CommonsMathPoisson {
+    fn new(seed: i64) -> Self {
+        const STATE_WORDS: usize = 624;
+        let mut state = vec![0_u32; STATE_WORDS];
+        state[0] = ((seed as u64) >> 32) as u32;
+        state[1] = seed as u32;
+        for index in 2..STATE_WORDS {
+            // AbstractWell sign-extends each int before applying the recurrence.
+            let previous = i64::from(state[index - 2] as i32);
+            let mixed = previous ^ (previous >> 30);
+            let word = 1_812_433_253_i64
+                .wrapping_mul(mixed)
+                .wrapping_add(index as i64) as u64;
+            state[index] = word as u32;
+        }
+
+        let ln_two = std::f64::consts::LN_2;
+        let mut exponential_qi = Vec::with_capacity(16);
+        let mut cumulative = 0.0;
+        let mut factorial = 1.0;
+        for power in 1..=32 {
+            factorial *= power as f64;
+            cumulative += ln_two.powi(power) / factorial;
+            exponential_qi.push(cumulative);
+            if cumulative >= 1.0 {
+                break;
+            }
+        }
+
+        Self {
+            state,
+            index: 0,
+            cached_gaussian: None,
+            exponential_qi,
+        }
+    }
+
+    fn next_u32(&mut self) -> u32 {
+        const WORDS: usize = 624;
+        const M1: usize = 70;
+        const M2: usize = 179;
+        const M3: usize = 449;
+        let index = self.index;
+        let rm1 = (index + WORDS - 1) % WORDS;
+        let rm2 = (index + WORDS - 2) % WORDS;
+        let v0 = self.state[index];
+        let vm1 = self.state[(index + M1) % WORDS];
+        let vm2 = self.state[(index + M2) % WORDS];
+        let vm3 = self.state[(index + M3) % WORDS];
+        let z0 = (self.state[rm1] & 0x8000_0000) ^ (self.state[rm2] & 0x7fff_ffff);
+        let z1 = (v0 ^ (v0 << 25)) ^ (vm1 ^ (vm1 >> 27));
+        let z2 = (vm2 >> 9) ^ (vm3 ^ (vm3 >> 1));
+        let z3 = z1 ^ z2;
+        let mut z4 = z0 ^ (z1 ^ (z1 << 9)) ^ (z2 ^ (z2 << 21)) ^ (z3 ^ (z3 >> 21));
+
+        self.state[index] = z3;
+        self.state[rm1] = z4;
+        self.state[rm2] &= 0x8000_0000;
+        self.index = rm1;
+
+        z4 ^= (z4 << 7) & 0xe46e_1700;
+        z4 ^= (z4 << 15) & 0x9b86_8000;
+        z4
+    }
+
+    fn next_bits(&mut self, bits: u32) -> u32 {
+        self.next_u32() >> (32 - bits)
+    }
+
+    fn next_double(&mut self) -> f64 {
+        let high = u64::from(self.next_bits(26)) << 26;
+        let low = u64::from(self.next_bits(26));
+        (high | low) as f64 * (1.0 / ((1_u64 << 52) as f64))
+    }
+
+    fn next_gaussian(&mut self) -> f64 {
+        if let Some(value) = self.cached_gaussian.take() {
+            return value;
+        }
+        let x = self.next_double();
+        let y = self.next_double();
+        let angle = 2.0 * std::f64::consts::PI * x;
+        let radius = (-2.0 * y.ln()).sqrt();
+        self.cached_gaussian = Some(radius * angle.sin());
+        radius * angle.cos()
+    }
+
+    fn next_exponential(&mut self) -> f64 {
+        let ln_two = std::f64::consts::LN_2;
+        let mut a = 0.0;
+        let mut u = self.next_double();
+        while u < 0.5 {
+            a += ln_two;
+            u *= 2.0;
+        }
+        u += u - 1.0;
+        if u <= ln_two {
+            return a + u;
+        }
+
+        let mut index = 0;
+        let mut minimum = self.next_double();
+        loop {
+            index += 1;
+            let sample = self.next_double();
+            if sample < minimum {
+                minimum = sample;
+            }
+            if u <= self.exponential_qi[index] {
+                break;
+            }
+        }
+        a + minimum * ln_two
+    }
+
+    fn sample(&mut self, mean: f64) -> Result<usize, RddError> {
+        if mean <= 0.0 {
+            return Ok(0);
+        }
+        if mean > u32::MAX as f64 {
+            return Err(RddError::SampleSizeOverflow);
+        }
+        let sample = self.next_poisson(mean)?;
+        Ok(sample.min(i32::MAX as u64) as usize)
+    }
+
+    fn next_poisson(&mut self, mean: f64) -> Result<u64, RddError> {
+        if mean < 40.0 {
+            let stop = (-mean).exp();
+            let mut count = 0_u64;
+            let mut product = 1.0;
+            while (count as f64) < 1000.0 * mean {
+                product *= self.next_double();
+                if product >= stop {
+                    count = count.checked_add(1).ok_or(RddError::SampleSizeOverflow)?;
+                } else {
+                    return Ok(count);
+                }
+            }
+            return Ok(count);
+        }
+
+        let lambda = mean.floor();
+        let lambda_fractional = mean - lambda;
+        let lambda_log = lambda.ln();
+        let lambda_log_factorial = log_factorial(lambda as u64);
+        let fractional_count = if lambda_fractional < f64::from_bits(1) {
+            0
+        } else {
+            self.next_poisson(lambda_fractional)?
+        };
+        let delta = (lambda * (32.0 * lambda / std::f64::consts::PI + 1.0).ln()).sqrt();
+        let half_delta = delta / 2.0;
+        let two_lambda_plus_delta = 2.0 * lambda + delta;
+        let a1 =
+            (std::f64::consts::PI * two_lambda_plus_delta).sqrt() * (1.0 / (8.0 * lambda)).exp();
+        let a2 = (two_lambda_plus_delta / delta)
+            * (-delta * (1.0 + delta) / two_lambda_plus_delta).exp();
+        let sum = a1 + a2 + 1.0;
+        let p1 = a1 / sum;
+        let p2 = a2 / sum;
+        let c1 = 1.0 / (8.0 * lambda);
+
+        loop {
+            let u = self.next_double();
+            let x;
+            let y;
+            let v;
+            if u <= p1 {
+                let normal = self.next_gaussian();
+                x = normal * (lambda + half_delta).sqrt() - 0.5;
+                if x > delta || x < -lambda {
+                    continue;
+                }
+                y = if x < 0.0 { x.floor() } else { x.ceil() };
+                v = -self.next_exponential() - normal * normal / 2.0 + c1;
+            } else if u > p1 + p2 {
+                return Ok(fractional_count + lambda as u64);
+            } else {
+                x = delta + (two_lambda_plus_delta / delta) * self.next_exponential();
+                y = x.ceil();
+                v = -self.next_exponential() - delta * (x + 1.0) / two_lambda_plus_delta;
+            }
+
+            let a = if x < 0.0 { 1.0 } else { 0.0 };
+            let t = y * (y + 1.0) / (2.0 * lambda);
+            if v < -t && a == 0.0 {
+                return Ok(fractional_count + (lambda + y) as u64);
+            }
+            let qr = t * ((2.0 * y + 1.0) / (6.0 * lambda) - 1.0);
+            let qa = qr - (t * t) / (3.0 * (lambda + a * (y + 1.0)));
+            if v < qa {
+                return Ok(fractional_count + (lambda + y) as u64);
+            }
+            if v > qr {
+                continue;
+            }
+            if v < y * lambda_log - log_factorial((y + lambda) as u64) + lambda_log_factorial {
+                return Ok(fractional_count + (lambda + y) as u64);
+            }
+        }
+    }
+}
+
+fn log_factorial(value: u64) -> f64 {
+    if value < 256 {
+        return (2..=value).map(|number| (number as f64).ln()).sum();
+    }
+    let x = value as f64;
+    let inverse = 1.0 / x;
+    let inverse2 = inverse * inverse;
+    (x + 0.5) * x.ln() - x + 0.5 * (2.0 * std::f64::consts::PI).ln() + inverse / 12.0
+        - inverse * inverse2 / 360.0
+        + inverse * inverse2 * inverse2 / 1260.0
+        - inverse * inverse2 * inverse2 * inverse2 / 1680.0
+        + inverse * inverse2 * inverse2 * inverse2 * inverse2 / 1188.0
+}
+
+/// Resumo HyperLogLog combinável para estimativa de cardinalidade.
+struct HyperLogLogSummary {
+    precision: u8,
+    registers: HashMap<u32, u8>,
+}
+
+impl HyperLogLogSummary {
+    fn new(precision: u8) -> Self {
+        Self {
+            precision,
+            registers: HashMap::new(),
+        }
+    }
+
+    fn offer<T: std::hash::Hash>(&mut self, value: &T) {
+        use std::hash::Hasher;
+
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        value.hash(&mut hasher);
+        let hash = hasher.finish();
+        let index = (hash >> (64 - self.precision)) as u32;
+        let remainder = hash << self.precision;
+        let rank = (remainder.leading_zeros() + 1).min(u32::from(65 - self.precision)) as u8;
+        self.registers
+            .entry(index)
+            .and_modify(|current| *current = (*current).max(rank))
+            .or_insert(rank);
+    }
+
+    fn merge(&mut self, other: Self) {
+        debug_assert_eq!(self.precision, other.precision);
+        for (index, rank) in other.registers {
+            self.registers
+                .entry(index)
+                .and_modify(|current| *current = (*current).max(rank))
+                .or_insert(rank);
+        }
+    }
+
+    fn cardinality(&self) -> u64 {
+        let register_count = 1_u64 << self.precision;
+        let empty_registers = register_count - self.registers.len() as u64;
+        let harmonic_sum = empty_registers as f64
+            + self
+                .registers
+                .values()
+                .map(|rank| 2_f64.powi(-i32::from(*rank)))
+                .sum::<f64>();
+        let m = register_count as f64;
+        let alpha = match register_count {
+            16 => 0.673,
+            32 => 0.697,
+            64 => 0.709,
+            _ => 0.7213 / (1.0 + 1.079 / m),
+        };
+        let mut estimate = alpha * m * m / harmonic_sum;
+        if estimate <= 2.5 * m && empty_registers > 0 {
+            estimate = m * (m / empty_registers as f64).ln();
+        }
+        if estimate.is_finite() && estimate > 0.0 {
+            estimate.round().min(u64::MAX as f64) as u64
+        } else {
+            0
+        }
+    }
+}
+
+/// Estatísticas acumuladas para um RDD de `f64`, alinhadas a `StatCounter`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DoubleStats {
+    pub count: u64,
+    pub mean: f64,
+    pub sum: f64,
+    pub min: f64,
+    pub max: f64,
+    m2: f64,
+}
+
+impl DoubleStats {
+    fn empty() -> Self {
+        Self {
+            count: 0,
+            mean: f64::NAN,
+            sum: 0.0,
+            min: f64::INFINITY,
+            max: f64::NEG_INFINITY,
+            m2: 0.0,
+        }
+    }
+
+    fn add(&mut self, value: f64) -> Result<(), RddError> {
+        self.count = self.count.checked_add(1).ok_or(RddError::CountOverflow)?;
+        self.sum += value;
+        if self.count == 1 {
+            self.mean = value;
+            self.min = value;
+            self.max = value;
+        } else {
+            let delta = value - self.mean;
+            self.mean += delta / self.count as f64;
+            self.m2 += delta * (value - self.mean);
+            self.min = spark_min(self.min, value);
+            self.max = spark_max(self.max, value);
+        }
+        Ok(())
+    }
+
+    /// Combina contadores usando a fórmula estável de variância entre grupos.
+    pub fn merge(&mut self, other: Self) -> Result<(), RddError> {
+        if other.count == 0 {
+            return Ok(());
+        }
+        if self.count == 0 {
+            *self = other;
+            return Ok(());
+        }
+
+        let total_count = self
+            .count
+            .checked_add(other.count)
+            .ok_or(RddError::CountOverflow)?;
+        let delta = other.mean - self.mean;
+        let left_count = self.count as f64;
+        let right_count = other.count as f64;
+        let total = total_count as f64;
+        self.mean += delta * right_count / total;
+        self.m2 += other.m2 + delta * delta * left_count * right_count / total;
+        self.sum += other.sum;
+        self.min = spark_min(self.min, other.min);
+        self.max = spark_max(self.max, other.max);
+        self.count = total_count;
+        Ok(())
+    }
+
+    /// Variância populacional (divisor `N`).
+    pub fn variance(self) -> f64 {
+        if self.count == 0 {
+            0.0
+        } else {
+            self.m2 / self.count as f64
+        }
+    }
+
+    /// Variância amostral (divisor `N - 1`).
+    pub fn sample_variance(self) -> f64 {
+        if self.count <= 1 {
+            0.0
+        } else {
+            self.m2 / (self.count - 1) as f64
+        }
+    }
+
+    pub fn stdev(self) -> f64 {
+        self.variance().sqrt()
+    }
+
+    pub fn sample_stdev(self) -> f64 {
+        self.sample_variance().sqrt()
+    }
+}
+
+fn spark_min(left: f64, right: f64) -> f64 {
+    if left.is_nan() || right.is_nan() {
+        f64::NAN
+    } else {
+        left.min(right)
+    }
+}
+
+fn spark_max(left: f64, right: f64) -> f64 {
+    if left.is_nan() || right.is_nan() {
+        f64::NAN
+    } else {
+        left.max(right)
+    }
+}
+
+impl Rdd<f64> {
+    /// Calcula as estatísticas em uma única passagem local pelas partições.
+    pub fn stats(&self) -> Result<DoubleStats, RddError> {
+        let mut stats = DoubleStats::empty();
+        for partition in 0..self.partition_count {
+            let mut partial = DoubleStats::empty();
+            for value in self.compute_partition(partition)? {
+                partial.add(value)?;
+            }
+            stats.merge(partial)?;
+        }
+        Ok(stats)
+    }
+
+    pub fn sum(&self) -> Result<f64, RddError> {
+        Ok(self.stats()?.sum)
+    }
+
+    pub fn mean(&self) -> Result<f64, RddError> {
+        Ok(self.stats()?.mean)
+    }
+
+    /// Variância populacional; valores vazios retornam zero, como Spark.
+    pub fn variance(&self) -> Result<f64, RddError> {
+        Ok(self.stats()?.variance())
+    }
+
+    pub fn pop_variance(&self) -> Result<f64, RddError> {
+        self.variance()
+    }
+
+    pub fn sample_variance(&self) -> Result<f64, RddError> {
+        Ok(self.stats()?.sample_variance())
+    }
+
+    pub fn stdev(&self) -> Result<f64, RddError> {
+        Ok(self.stats()?.stdev())
+    }
+
+    pub fn pop_stdev(&self) -> Result<f64, RddError> {
+        self.stdev()
+    }
+
+    pub fn sample_stdev(&self) -> Result<f64, RddError> {
+        Ok(self.stats()?.sample_stdev())
+    }
+
+    /// Soma aproximada com execução paralela local e limite de espera.
+    /// Uma execução completa retorna um intervalo exato; timeout retorna
+    /// estimativa a partir das partições concluídas e intervalo não limitado.
+    pub fn sum_approx(&self, timeout_ms: u64, confidence: f64) -> Result<BoundedDouble, RddError> {
+        validate_confidence(confidence)?;
+        let (partials, completed) = self.compute_approximate_partitions(timeout_ms, |values| {
+            let mut stats = DoubleStats::empty();
+            for value in values {
+                stats.add(value)?;
+            }
+            Ok(stats)
+        })?;
+        let mut observed = DoubleStats::empty();
+        for partial in partials.into_iter().flatten() {
+            observed.merge(partial)?;
+        }
+
+        if completed == self.partition_count {
+            Ok(BoundedDouble {
+                mean: observed.sum,
+                confidence: 1.0,
+                low: observed.sum,
+                high: observed.sum,
+            })
+        } else if completed == 0 || observed.count == 0 {
+            Ok(BoundedDouble {
+                mean: 0.0,
+                confidence: 0.0,
+                low: f64::NEG_INFINITY,
+                high: f64::INFINITY,
+            })
+        } else if observed.count == 1 {
+            Ok(BoundedDouble {
+                mean: observed.sum
+                    + observed.mean
+                        * observed.count as f64
+                        * (self.partition_count - completed) as f64
+                        / completed as f64,
+                confidence,
+                low: f64::NEG_INFINITY,
+                high: f64::INFINITY,
+            })
+        } else {
+            let fraction = completed as f64 / self.partition_count as f64;
+            let remaining_count = observed.count as f64 * (1.0 - fraction) / fraction;
+            let mean_estimate = observed.mean;
+            let sum_estimate = mean_estimate * remaining_count;
+            let mean_variance = observed.m2 / (observed.count - 1) as f64 / observed.count as f64;
+            if mean_variance.is_nan() {
+                return Ok(BoundedDouble {
+                    mean: observed.sum + sum_estimate,
+                    confidence,
+                    low: f64::NEG_INFINITY,
+                    high: f64::INFINITY,
+                });
+            }
+            let count_variance = observed.count as f64 * (1.0 - fraction) / (fraction * fraction);
+            let sum_variance = mean_estimate * mean_estimate * count_variance
+                + remaining_count * remaining_count * mean_variance
+                + mean_variance * count_variance;
+            let confidence_factor = confidence_factor(observed.count, confidence)?;
+            let margin = confidence_factor * sum_variance.sqrt();
+            Ok(BoundedDouble {
+                mean: observed.sum + sum_estimate,
+                confidence,
+                low: observed.sum + sum_estimate - margin,
+                high: observed.sum + sum_estimate + margin,
+            })
+        }
+    }
+
+    /// Média aproximada. Em execução incompleta, o intervalo permanece não
+    /// limitado porque valores futuros não têm limites conhecidos.
+    pub fn mean_approx(&self, timeout_ms: u64, confidence: f64) -> Result<BoundedDouble, RddError> {
+        validate_confidence(confidence)?;
+        let (partials, completed) = self.compute_approximate_partitions(timeout_ms, |values| {
+            let mut stats = DoubleStats::empty();
+            for value in values {
+                stats.add(value)?;
+            }
+            Ok(stats)
+        })?;
+        let mut observed = DoubleStats::empty();
+        for partial in partials.into_iter().flatten() {
+            observed.merge(partial)?;
+        }
+
+        if completed == self.partition_count {
+            Ok(BoundedDouble {
+                mean: observed.mean,
+                confidence: 1.0,
+                low: observed.mean,
+                high: observed.mean,
+            })
+        } else if completed == 0 || observed.count == 0 {
+            Ok(BoundedDouble {
+                mean: 0.0,
+                confidence: 0.0,
+                low: f64::NEG_INFINITY,
+                high: f64::INFINITY,
+            })
+        } else if observed.count == 1 {
+            Ok(BoundedDouble {
+                mean: observed.mean,
+                confidence,
+                low: f64::NEG_INFINITY,
+                high: f64::INFINITY,
+            })
+        } else {
+            let degrees_of_freedom = observed.count - 1;
+            let sample_variance = observed.m2 / degrees_of_freedom as f64;
+            let standard_error = (sample_variance / observed.count as f64).sqrt();
+            let margin = confidence_factor(observed.count, confidence)? * standard_error;
+            Ok(BoundedDouble {
+                mean: observed.mean,
+                confidence,
+                low: observed.mean - margin,
+                high: observed.mean + margin,
+            })
+        }
+    }
+}
+
+fn validate_confidence(confidence: f64) -> Result<(), RddError> {
+    if confidence.is_finite() && (0.0..=1.0).contains(&confidence) {
+        Ok(())
+    } else {
+        Err(RddError::InvalidConfidence)
+    }
+}
+
+fn confidence_factor(sample_count: u64, confidence: f64) -> Result<f64, RddError> {
+    let probability = (1.0 + confidence) / 2.0;
+    if sample_count > 100 {
+        Normal::new(0.0, 1.0)
+            .map(|distribution| distribution.inverse_cdf(probability))
+            .map_err(|error| RddError::Distribution(error.to_string()))
+    } else {
+        StudentsT::new(0.0, 1.0, (sample_count - 1) as f64)
+            .map(|distribution| distribution.inverse_cdf(probability))
+            .map_err(|error| RddError::Distribution(error.to_string()))
+    }
+}
+
+/// Conversão para o domínio `Double` utilizado pela API histogram do Spark.
+pub trait HistogramValue: Clone + Send + Sync + 'static {
+    fn to_histogram_f64(&self) -> f64;
+}
+
+macro_rules! impl_histogram_value {
+    ($($ty:ty),* $(,)?) => {
+        $(impl HistogramValue for $ty {
+            fn to_histogram_f64(&self) -> f64 {
+                *self as f64
+            }
+        })*
+    };
+}
+
+impl_histogram_value!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize, f32, f64);
+
+impl<T> Rdd<T>
+where
+    T: HistogramValue,
+{
+    /// Conta valores em intervalos `buckets[i] <= x < buckets[i + 1]`,
+    /// exceto o último intervalo, que inclui o limite superior.
+    pub fn histogram_by_buckets(
+        &self,
+        buckets: &[f64],
+        even_buckets: bool,
+    ) -> Result<Vec<u64>, RddError> {
+        let equal_single_bucket =
+            even_buckets && buckets.len() == 2 && spark_double_cmp(buckets[0], buckets[1]).is_eq();
+        if buckets.len() < 2
+            || buckets.windows(2).any(|pair| {
+                let ordering = spark_double_cmp(pair[0], pair[1]);
+                ordering.is_gt() || (ordering.is_eq() && !equal_single_bucket)
+            })
+            || buckets[..buckets.len() - 1]
+                .iter()
+                .any(|value| value.is_nan())
+        {
+            return Err(RddError::InvalidHistogramBuckets);
+        }
+
+        let mut counts = vec![0_u64; buckets.len() - 1];
+        for partition in 0..self.partition_count {
+            for value in self.compute_partition(partition)? {
+                if let Some(index) =
+                    histogram_bucket(buckets, value.to_histogram_f64(), even_buckets)
+                {
+                    counts[index] = counts[index]
+                        .checked_add(1)
+                        .ok_or(RddError::CountOverflow)?;
+                }
+            }
+        }
+        Ok(counts)
+    }
+
+    /// Divide o intervalo observado em faixas uniformes e devolve limites e
+    /// contagens. Rejeita RDD vazio e valores NaN/infinito, como Spark.
+    pub fn histogram(&self, bucket_count: usize) -> Result<(Vec<f64>, Vec<u64>), RddError> {
+        if bucket_count == 0 || bucket_count > i32::MAX as usize {
+            return Err(RddError::InvalidHistogramBucketCount);
+        }
+        let mut stats = DoubleStats::empty();
+        for partition in 0..self.partition_count {
+            let mut partial = DoubleStats::empty();
+            for value in self.compute_partition(partition)? {
+                partial.add(value.to_histogram_f64())?;
+            }
+            stats.merge(partial)?;
+        }
+        if stats.count == 0
+            || stats.min.is_nan()
+            || stats.max.is_nan()
+            || !stats.min.is_finite()
+            || !stats.max.is_finite()
+        {
+            return Err(RddError::HistogramEmptyOrNonFinite);
+        }
+
+        let buckets = if stats.min == stats.max {
+            vec![stats.min, stats.max]
+        } else {
+            let steps = bucket_count as f64;
+            let span = stats.max - stats.min;
+            let mut limits = Vec::new();
+            limits
+                .try_reserve_exact(bucket_count.saturating_add(1))
+                .map_err(|_| RddError::SampleSizeOverflow)?;
+            limits.extend((0..bucket_count).map(|step| stats.min + (step as f64 * span) / steps));
+            limits.push(stats.max);
+            limits
+        };
+        let counts = if stats.min == stats.max {
+            vec![stats.count]
+        } else {
+            self.histogram_by_buckets(&buckets, true)?
+        };
+        Ok((buckets, counts))
+    }
+}
+
+fn histogram_bucket(buckets: &[f64], value: f64, even_buckets: bool) -> Option<usize> {
+    let last = buckets.len() - 1;
+    if even_buckets {
+        if value.is_nan() || value < buckets[0] || value > buckets[last] {
+            return None;
+        }
+        if buckets[0] == buckets[last] {
+            return Some(0);
+        }
+        let scaled = ((value - buckets[0]) / (buckets[last] - buckets[0])) * last as f64;
+        return Some((scaled as usize).min(last - 1));
+    }
+
+    if value.is_nan() {
+        return buckets[last].is_nan().then_some(last - 1);
+    }
+    match buckets.binary_search_by(|bucket| spark_double_cmp(*bucket, value)) {
+        Ok(index) if index < last => Some(index),
+        Ok(_) => Some(last - 1),
+        Err(index) if index > 0 && index < buckets.len() => Some(index - 1),
+        Err(_) => None,
+    }
+}
+
+fn spark_double_cmp(left: f64, right: f64) -> std::cmp::Ordering {
+    match (left.is_nan(), right.is_nan()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        (false, false) => left.total_cmp(&right),
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RddError {
+    InvalidPartitionCount,
+    InvalidPartitionIndex {
+        partition: usize,
+        partition_count: usize,
+    },
+    InvalidSamplingFraction,
+    InvalidSplitWeights,
+    MissingSamplingFraction,
+    PartitionCountOverflow,
+    PartitionOutOfBounds(usize),
+    EmptyRdd,
+    PartitionCountMismatch {
+        left: usize,
+        right: usize,
+    },
+    PartitionLengthMismatch {
+        partition: usize,
+        left: usize,
+        right: usize,
+    },
+    EmptyReduce,
+    InvalidTreeDepth,
+    CountOverflow,
+    SampleSizeOverflow,
+    CachePoisoned,
+    CheckpointDataUnavailable,
+    CheckpointDirectoryNotConfigured,
+    CheckpointSerialization(String),
+    InvalidConfidence,
+    WorkerSpawn(String),
+    WorkerPanicked,
+    BarrierBroken,
+    ApproximationTasksIncomplete,
+    Distribution(String),
+    Io(String),
+    Process(String),
+    InvalidApproximationError,
+    InvalidHistogramBuckets,
+    InvalidHistogramBucketCount,
+    HistogramEmptyOrNonFinite,
+    SequenceRecordTooLarge,
+    InvalidPickleBatchSize,
+    PickleSerialization(String),
+}
+
+impl fmt::Display for RddError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPartitionCount => write!(formatter, "partition count must be positive"),
+            Self::InvalidPartitionIndex {
+                partition,
+                partition_count,
+            } => write!(
+                formatter,
+                "partitioner returned index {partition} for {partition_count} partitions"
+            ),
+            Self::InvalidSamplingFraction => write!(formatter, "sampling fraction is invalid"),
+            Self::InvalidSplitWeights => write!(
+                formatter,
+                "split weights must be finite, nonnegative, and have a positive sum"
+            ),
+            Self::MissingSamplingFraction => write!(
+                formatter,
+                "no sampling fraction was provided for an RDD key"
+            ),
+            Self::PartitionCountOverflow => write!(formatter, "RDD partition count overflow"),
+            Self::PartitionOutOfBounds(partition) => {
+                write!(formatter, "partition {partition} does not exist")
+            }
+            Self::EmptyRdd => write!(formatter, "RDD has no elements"),
+            Self::PartitionCountMismatch { left, right } => write!(
+                formatter,
+                "zip requires equal partition counts, got {left} and {right}"
+            ),
+            Self::PartitionLengthMismatch {
+                partition,
+                left,
+                right,
+            } => write!(
+                formatter,
+                "zip partition {partition} has {left} and {right} elements"
+            ),
+            Self::EmptyReduce => write!(formatter, "cannot reduce an empty RDD"),
+            Self::InvalidTreeDepth => write!(formatter, "tree aggregation depth must be positive"),
+            Self::CountOverflow => write!(formatter, "RDD element count overflow"),
+            Self::SampleSizeOverflow => write!(
+                formatter,
+                "RDD sample size overflowed the local address space"
+            ),
+            Self::CachePoisoned => write!(formatter, "RDD cache lock was poisoned"),
+            Self::CheckpointDataUnavailable => {
+                write!(formatter, "checkpoint data is unavailable or corrupt")
+            }
+            Self::CheckpointDirectoryNotConfigured => {
+                write!(
+                    formatter,
+                    "RDD checkpoint directory has not been configured"
+                )
+            }
+            Self::CheckpointSerialization(message) => {
+                write!(formatter, "RDD checkpoint serialization failed: {message}")
+            }
+            Self::InvalidConfidence => write!(formatter, "confidence must be finite and in [0, 1]"),
+            Self::WorkerSpawn(message) => {
+                write!(formatter, "RDD local task could not start: {message}")
+            }
+            Self::WorkerPanicked => write!(formatter, "RDD approximate task panicked"),
+            Self::BarrierBroken => write!(formatter, "RDD barrier stage was interrupted"),
+            Self::ApproximationTasksIncomplete => {
+                write!(
+                    formatter,
+                    "RDD approximate tasks ended before completing all partitions"
+                )
+            }
+            Self::Distribution(message) => {
+                write!(formatter, "RDD approximate statistics failed: {message}")
+            }
+            Self::Io(message) => write!(formatter, "RDD text output failed: {message}"),
+            Self::Process(message) => write!(formatter, "RDD pipe command failed: {message}"),
+            Self::InvalidApproximationError => write!(
+                formatter,
+                "relative standard deviation must be finite, greater than 0.000017, and supported by this runtime"
+            ),
+            Self::InvalidHistogramBuckets => write!(
+                formatter,
+                "histogram buckets must be sorted, unique, and contain at least two limits"
+            ),
+            Self::InvalidHistogramBucketCount => {
+                write!(formatter, "histogram bucket count must be positive")
+            }
+            Self::HistogramEmptyOrNonFinite => {
+                write!(
+                    formatter,
+                    "histogram requires a non-empty RDD of finite values"
+                )
+            }
+            Self::SequenceRecordTooLarge => {
+                write!(
+                    formatter,
+                    "SequenceFile record exceeds Hadoop's 32-bit record size"
+                )
+            }
+            Self::InvalidPickleBatchSize => {
+                write!(formatter, "pickle batch size must be nonnegative")
+            }
+            Self::PickleSerialization(message) => {
+                write!(formatter, "pickle serialization failed: {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RddError {}
+
+#[cfg(test)]
+mod tests {
+    use super::Rdd;
+
+    #[test]
+    fn keyed_ordered_actions_select_and_order_by_key() {
+        let rdd = Rdd::parallelize(vec![(3, "c"), (1, "a"), (2, "b"), (4, "d")], 3)
+            .expect("RDD creation");
+
+        assert_eq!(
+            rdd.take_ordered_by(2, |(number, _)| *number)
+                .expect("take ordered by key"),
+            vec![(1, "a"), (2, "b")]
+        );
+        assert_eq!(
+            rdd.top_by(2, |(number, _)| *number).expect("top by key"),
+            vec![(4, "d"), (3, "c")]
+        );
+    }
+
+    #[test]
+    fn keyed_ordered_actions_keep_first_elements_for_tied_keys() {
+        let rdd = Rdd::parallelize(vec!["bb", "a", "cc", "ddd"], 2).expect("RDD creation");
+
+        assert_eq!(
+            rdd.take_ordered_by(3, |value| value.len())
+                .expect("take ordered by key"),
+            vec!["a", "bb", "cc"]
+        );
+        assert_eq!(
+            rdd.top_by(3, |value| value.len()).expect("top by key"),
+            vec!["ddd", "bb", "cc"]
+        );
+    }
+}

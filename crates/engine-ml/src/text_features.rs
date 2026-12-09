@@ -1,0 +1,232 @@
+//! Local Rust cores for Spark's basic text feature transformers.
+
+use std::fmt;
+
+use crate::locale::lowercase;
+
+/// Configuration errors for the local Tokenizer and NGram cores.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextFeatureError {
+    InvalidN(usize),
+    InvalidColumnName(&'static str),
+}
+
+impl fmt::Display for TextFeatureError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidN(n) => write!(f, "NGram n must be at least 1, received {n}"),
+            Self::InvalidColumnName(param) => {
+                write!(f, "text feature {param} must be a non-empty column name")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TextFeatureError {}
+
+/// Local string tokenizer matching Spark ML's default whitespace split.
+///
+/// Spark's DataFrame schema, `UnaryTransformer`, metadata, Params persistence,
+/// and non-Turkic JDK locale-specific lowercasing are outside this local string core.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tokenizer {
+    input_col: String,
+    output_col: String,
+    locale: Option<String>,
+}
+
+impl Default for Tokenizer {
+    fn default() -> Self {
+        Self {
+            input_col: String::new(),
+            output_col: String::new(),
+            locale: None,
+        }
+    }
+}
+
+impl Tokenizer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_input_col(mut self, input_col: impl Into<String>) -> Self {
+        self.input_col = input_col.into();
+        self
+    }
+
+    pub fn with_output_col(mut self, output_col: impl Into<String>) -> Self {
+        self.output_col = output_col.into();
+        self
+    }
+
+    /// Set the locale used for lowercase conversion. Turkish and Azerbaijani
+    /// `I` rules are supported; other locale-specific JVM mappings are not.
+    pub fn with_locale(mut self, locale: impl Into<String>) -> Self {
+        self.locale = Some(locale.into());
+        self
+    }
+
+    pub fn locale(&self) -> Option<&str> {
+        self.locale.as_deref()
+    }
+
+    pub fn input_col(&self) -> &str {
+        &self.input_col
+    }
+
+    pub fn output_col(&self) -> &str {
+        &self.output_col
+    }
+
+    /// Split on each Java-regex `\\s` character (Spark does not group adjacent
+    /// whitespace), retaining leading/interior empties and dropping trailing
+    /// empties like `String.split`.
+    pub fn transform(&self, input: &str) -> Vec<String> {
+        split_spark_whitespace(&lowercase(input, self.locale.as_deref()))
+    }
+
+    /// Validate names and the caller-provided string/existing-column sets.
+    pub fn validate_columns(
+        &self,
+        string_columns: &[&str],
+        existing_columns: &[&str],
+    ) -> Result<(), TextFeatureError> {
+        validate_columns(
+            &self.input_col,
+            &self.output_col,
+            string_columns,
+            existing_columns,
+        )
+    }
+}
+
+/// Local sliding-window N-gram transformer over a sequence of strings.
+///
+/// Spark's default is a bigram. Windows shorter than `n` produce no output;
+/// each output joins exactly `n` adjacent non-null tokens with one ASCII space.
+/// The DataFrame transformer and output metadata remain outside this core.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NGram {
+    n: usize,
+    input_col: String,
+    output_col: String,
+}
+
+impl Default for NGram {
+    fn default() -> Self {
+        Self {
+            n: 2,
+            input_col: String::new(),
+            output_col: String::new(),
+        }
+    }
+}
+
+impl NGram {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_n(mut self, n: usize) -> Result<Self, TextFeatureError> {
+        if n == 0 {
+            return Err(TextFeatureError::InvalidN(n));
+        }
+        self.n = n;
+        Ok(self)
+    }
+
+    pub fn n(&self) -> usize {
+        self.n
+    }
+
+    pub fn with_input_col(mut self, input_col: impl Into<String>) -> Self {
+        self.input_col = input_col.into();
+        self
+    }
+
+    pub fn with_output_col(mut self, output_col: impl Into<String>) -> Self {
+        self.output_col = output_col.into();
+        self
+    }
+
+    pub fn input_col(&self) -> &str {
+        &self.input_col
+    }
+
+    pub fn output_col(&self) -> &str {
+        &self.output_col
+    }
+
+    /// Produce all complete adjacent windows of `n` tokens.
+    pub fn transform(&self, input: &[String]) -> Vec<String> {
+        input
+            .windows(self.n)
+            .map(|window| window.join(" "))
+            .collect()
+    }
+
+    /// Transform a nullable array, propagating a null array and ignoring null
+    /// tokens as Spark's NGram does.
+    pub fn transform_nullable(&self, input: Option<&[Option<String>]>) -> Option<Vec<String>> {
+        input.map(|input| {
+            let non_null = input.iter().flatten().cloned().collect::<Vec<_>>();
+            self.transform(&non_null)
+        })
+    }
+
+    pub fn validate_columns(
+        &self,
+        string_array_columns: &[&str],
+        existing_columns: &[&str],
+    ) -> Result<(), TextFeatureError> {
+        validate_columns(
+            &self.input_col,
+            &self.output_col,
+            string_array_columns,
+            existing_columns,
+        )
+    }
+}
+
+fn validate_columns(
+    input_col: &str,
+    output_col: &str,
+    valid_input_columns: &[&str],
+    existing_columns: &[&str],
+) -> Result<(), TextFeatureError> {
+    if input_col.is_empty() || !valid_input_columns.contains(&input_col) {
+        return Err(TextFeatureError::InvalidColumnName("inputCol"));
+    }
+    if output_col.is_empty() || existing_columns.contains(&output_col) {
+        return Err(TextFeatureError::InvalidColumnName("outputCol"));
+    }
+    Ok(())
+}
+
+fn split_spark_whitespace(input: &str) -> Vec<String> {
+    if input.is_empty() {
+        return vec![String::new()];
+    }
+
+    let mut tokens = Vec::new();
+    let mut start = 0;
+    for (index, character) in input.char_indices() {
+        if is_java_regex_whitespace(character) {
+            tokens.push(input[start..index].to_owned());
+            start = index + character.len_utf8();
+        }
+    }
+    tokens.push(input[start..].to_owned());
+    while tokens.last().is_some_and(String::is_empty) {
+        tokens.pop();
+    }
+    tokens
+}
+
+fn is_java_regex_whitespace(character: char) -> bool {
+    matches!(
+        character,
+        ' ' | '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r'
+    )
+}

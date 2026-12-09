@@ -1,0 +1,244 @@
+use datafusion::arrow::array::{Array, Int32Array, Int64Array, StringArray};
+use engine_connect::{proto, ConnectSession};
+
+fn sql_relation(query: &str) -> proto::Relation {
+    proto::Relation {
+        common: None,
+        rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+            query: query.to_owned(),
+            ..Default::default()
+        })),
+    }
+}
+
+fn attribute(name: &str) -> proto::Expression {
+    proto::Expression {
+        common: None,
+        expr_type: Some(proto::expression::ExprType::UnresolvedAttribute(
+            proto::expression::UnresolvedAttribute {
+                unparsed_identifier: name.to_owned(),
+                ..Default::default()
+            },
+        )),
+    }
+}
+
+fn function(name: &str, arguments: Vec<proto::Expression>) -> proto::Expression {
+    proto::Expression {
+        common: None,
+        expr_type: Some(proto::expression::ExprType::UnresolvedFunction(
+            proto::expression::UnresolvedFunction {
+                function_name: name.to_owned(),
+                arguments,
+                is_distinct: false,
+                is_user_defined_function: false,
+                is_internal: None,
+            },
+        )),
+    }
+}
+
+fn alias(expression: proto::Expression, names: &[&str]) -> proto::Expression {
+    proto::Expression {
+        common: None,
+        expr_type: Some(proto::expression::ExprType::Alias(Box::new(
+            proto::expression::Alias {
+                expr: Some(Box::new(expression)),
+                name: names.iter().map(|name| (*name).to_owned()).collect(),
+                metadata: None,
+            },
+        ))),
+    }
+}
+
+fn project(input: proto::Relation, expressions: Vec<proto::Expression>) -> proto::Plan {
+    proto::Plan {
+        op_type: Some(proto::plan::OpType::Root(proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Project(Box::new(
+                proto::Project {
+                    input: Some(Box::new(input)),
+                    expressions,
+                },
+            ))),
+        })),
+    }
+}
+
+async fn execute(
+    session: &ConnectSession,
+    plan: proto::Plan,
+) -> Vec<datafusion::arrow::record_batch::RecordBatch> {
+    session
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(plan),
+            ..Default::default()
+        })
+        .await
+        .expect("Connect plan should execute")
+}
+
+#[tokio::test]
+async fn connect_project_explode_and_posexplode_expand_arrays() {
+    let session = ConnectSession::new();
+    let explode_plan = project(
+        sql_relation("SELECT array(10, 20) AS values"),
+        vec![function("explode", vec![attribute("values")])],
+    );
+    let batches = execute(&session, explode_plan).await;
+    assert_eq!(
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+        2
+    );
+    let values = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("explode value column");
+    assert_eq!(values.values(), &[10, 20]);
+
+    let posexplode_plan = project(
+        sql_relation("SELECT array(10, 20) AS values"),
+        vec![alias(
+            function("posexplode", vec![attribute("values")]),
+            &["position", "element"],
+        )],
+    );
+    let batches = execute(&session, posexplode_plan).await;
+    assert_eq!(
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+        2
+    );
+    let batch = &batches[0];
+    let positions = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("posexplode position column");
+    let values = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("posexplode value column");
+    assert_eq!(positions.values(), &[0, 1]);
+    assert_eq!(values.values(), &[10, 20]);
+}
+
+#[tokio::test]
+async fn connect_project_explode_and_posexplode_expand_maps() {
+    let session = ConnectSession::new();
+    let explode_plan = project(
+        sql_relation("SELECT map(10, 'ten', 20, 'twenty') AS values"),
+        vec![alias(
+            function("explode", vec![attribute("values")]),
+            &["map_key", "map_value"],
+        )],
+    );
+    let batches = execute(&session, explode_plan).await;
+    assert_eq!(
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+        2
+    );
+    let batch = &batches[0];
+    let keys = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("explode map key column");
+    let values = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("explode map value column");
+    assert_eq!(keys.values(), &[10, 20]);
+    assert_eq!(values.value(0), "ten");
+    assert_eq!(values.value(1), "twenty");
+
+    let posexplode_plan = project(
+        sql_relation("SELECT map(10, 'ten', 20, 'twenty') AS values"),
+        vec![alias(
+            function("posexplode", vec![attribute("values")]),
+            &["position", "map_key", "map_value"],
+        )],
+    );
+    let batches = execute(&session, posexplode_plan).await;
+    assert_eq!(
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+        2
+    );
+    let batch = &batches[0];
+    let positions = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("posexplode map position column");
+    let keys = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("posexplode map key column");
+    let values = batch
+        .column(2)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("posexplode map value column");
+    assert_eq!(positions.values(), &[0, 1]);
+    assert_eq!(keys.values(), &[10, 20]);
+    assert_eq!(values.value(0), "ten");
+    assert_eq!(values.value(1), "twenty");
+
+    let outer_plan = project(
+        sql_relation("SELECT CAST(NULL AS MAP<BIGINT, STRING>) AS values"),
+        vec![function("explode_outer", vec![attribute("values")])],
+    );
+    let batches = execute(&session, outer_plan).await;
+    assert_eq!(
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+        1
+    );
+    assert_eq!(batches[0].schema().field(0).name(), "key");
+    assert_eq!(batches[0].schema().field(1).name(), "value");
+    assert!(batches[0].column(0).is_null(0));
+    assert!(batches[0].column(1).is_null(0));
+
+    let outer_position_plan = project(
+        sql_relation("SELECT CAST(NULL AS MAP<BIGINT, STRING>) AS values"),
+        vec![function("posexplode_outer", vec![attribute("values")])],
+    );
+    let batches = execute(&session, outer_position_plan).await;
+    assert_eq!(
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+        1
+    );
+    assert_eq!(batches[0].schema().field(0).name(), "pos");
+    assert_eq!(batches[0].schema().field(1).name(), "key");
+    assert_eq!(batches[0].schema().field(2).name(), "value");
+    assert!(batches[0].column(0).is_null(0));
+    assert!(batches[0].column(1).is_null(0));
+    assert!(batches[0].column(2).is_null(0));
+}
+
+#[tokio::test]
+async fn connect_project_to_json_expands_nested_struct_star() {
+    let session = ConnectSession::new();
+    let star = proto::Expression {
+        common: None,
+        expr_type: Some(proto::expression::ExprType::UnresolvedStar(
+            proto::expression::UnresolvedStar::default(),
+        )),
+    };
+    let plan = project(
+        sql_relation("SELECT 1 AS x, CAST(NULL AS INT) AS y"),
+        vec![alias(
+            function("to_json", vec![function("struct", vec![star])]),
+            &["value"],
+        )],
+    );
+    let batches = execute(&session, plan).await;
+    let json = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("to_json output");
+    assert_eq!(json.value(0), r#"{"x":1}"#);
+}

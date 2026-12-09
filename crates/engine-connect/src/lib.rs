@@ -1,0 +1,6319 @@
+//! Protocolo Apache Spark Connect 4.3.0 para o runtime nativo em Rust.
+//!
+//! Este crate contém os tipos e stubs de transporte do contrato oficial, mais
+//! a tradução de relações para `engine-sql`. Operações que dependam de bytecode
+//! JVM ou de JARs legados ficam fora do motor nativo.
+
+/// Tipos gerados dos arquivos `.proto` oficiais do Spark Connect.
+pub mod proto {
+    tonic::include_proto!("spark.connect");
+}
+
+mod python_group_map;
+mod python_map_partitions;
+mod python_udf;
+mod spark_quantile;
+
+use datafusion::arrow::array::{
+    new_empty_array, Float64Array, Float64Builder, Int64Array, ListArray, ListBuilder, StringArray,
+    UInt32Array, UInt64Array,
+};
+use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
+use datafusion::arrow::datatypes::{
+    DataType as ArrowDataType, Field, IntervalUnit, Schema, SchemaRef, TimeUnit,
+};
+use datafusion::arrow::ipc::reader::StreamReader;
+use datafusion::arrow::ipc::writer::StreamWriter;
+use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::metadata::FieldMetadata;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::ScalarValue;
+use datafusion::logical_expr::expr_fn::ExprFunctionExt;
+use engine_sql::{
+    aggregate_functions, col, count_if, equal_null, from_base32, jaro_winkler_similarity, lit,
+    map_concat, map_contains_key, nullifzero, regexp_count, regexp_extract, regexp_extract_all,
+    regexp_like, regexp_substr, scalar_functions, spark_map, spark_reverse, to_base32,
+    try_validate_utf8, validate_utf8, vector_avg, vector_cosine_similarity, vector_inner_product,
+    vector_l2_distance, vector_norm, vector_normalize, vector_sum, zeroifnull, Expr, JoinType,
+    NativeBatchWriteMode, NativeQuery, NativeSession,
+};
+use prost::Message;
+use spark_quantile::SparkQuantileSummary;
+use std::collections::HashMap;
+use std::fmt;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock, RwLock};
+use tokio_stream::StreamExt;
+use uuid::Uuid;
+
+const CONNECT_METADATA_JSON_KEY: &str = "spark.connect.metadata.json";
+const MAX_GLOBAL_TEMP_VIEWS: usize = 512;
+const MAX_GLOBAL_TEMP_PLAN_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LOCAL_CACHE_ROWS: usize = 1_000_000;
+const MAX_LOCAL_CACHE_ARROW_BYTES: usize = 128 * 1024 * 1024;
+const MAX_LOCAL_CACHE_BATCHES: usize = 100_000;
+const MAX_SAMPLE_BY_ROWS: usize = 1_000_000;
+const MAX_SAMPLE_BY_ARROW_BYTES: usize = 128 * 1024 * 1024;
+const MAX_SAMPLE_BY_BATCHES: usize = 100_000;
+
+#[derive(Default)]
+struct GlobalTempViewRegistry {
+    // Preserve creation order so a global view may depend on a previously
+    // registered global view when another session synchronizes its catalog.
+    plans: Vec<(String, proto::Relation, usize)>,
+    encoded_bytes: usize,
+}
+
+fn global_temp_view_registry() -> &'static RwLock<GlobalTempViewRegistry> {
+    static REGISTRY: OnceLock<RwLock<GlobalTempViewRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| RwLock::new(GlobalTempViewRegistry::default()))
+}
+
+fn validate_global_temp_view_name(name: &str) -> Result<(), ConnectError> {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return Err(ConnectError::UnsupportedPlan(
+            "global temporary view name cannot be empty".into(),
+        ));
+    };
+    if name.len() > 128
+        || !(first == '_' || first.is_ascii_alphabetic())
+        || !chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+    {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "invalid global temporary view name {name:?}; expected a simple identifier"
+        )));
+    }
+    Ok(())
+}
+
+fn configured_checkpoint_directory() -> Option<PathBuf> {
+    std::env::var_os("SPARK_RUST_CHECKPOINT_DIR")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+}
+
+#[derive(Default)]
+struct LocalCacheMaterializationLimits {
+    rows: usize,
+    arrow_bytes: usize,
+    batches: usize,
+}
+
+impl LocalCacheMaterializationLimits {
+    fn check_and_add(&mut self, batch: &RecordBatch) -> Result<(), ConnectError> {
+        self.rows = self
+            .rows
+            .checked_add(batch.num_rows())
+            .ok_or_else(|| ConnectError::UnsupportedPlan("cache row count overflow".into()))?;
+        self.arrow_bytes = self
+            .arrow_bytes
+            .checked_add(batch.get_array_memory_size())
+            .ok_or_else(|| ConnectError::UnsupportedPlan("cache byte count overflow".into()))?;
+        self.batches = self
+            .batches
+            .checked_add(1)
+            .ok_or_else(|| ConnectError::UnsupportedPlan("cache batch count overflow".into()))?;
+        if self.rows > MAX_LOCAL_CACHE_ROWS
+            || self.arrow_bytes > MAX_LOCAL_CACHE_ARROW_BYTES
+            || self.batches > MAX_LOCAL_CACHE_BATCHES
+        {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "local Connect cache/checkpoint exceeds limits: {MAX_LOCAL_CACHE_ROWS} rows, {MAX_LOCAL_CACHE_ARROW_BYTES} Arrow bytes, {MAX_LOCAL_CACHE_BATCHES} batches"
+            )));
+        }
+        Ok(())
+    }
+}
+
+async fn write_durable_checkpoint(
+    data_path: &Path,
+    schema: &datafusion::arrow::datatypes::Schema,
+    query: &NativeQuery,
+) -> Result<(), ConnectError> {
+    let checkpoint_directory = data_path.parent().ok_or_else(|| {
+        ConnectError::UnsupportedPlan("checkpoint data path has no parent directory".into())
+    })?;
+    std::fs::create_dir_all(
+        checkpoint_directory
+            .parent()
+            .unwrap_or(checkpoint_directory),
+    )
+    .map_err(|error| {
+        ConnectError::UnsupportedPlan(format!(
+            "could not create checkpoint directory {:?}: {error}",
+            checkpoint_directory
+        ))
+    })?;
+    std::fs::create_dir(checkpoint_directory).map_err(|error| {
+        ConnectError::UnsupportedPlan(format!(
+            "could not create checkpoint path {:?}: {error}",
+            checkpoint_directory
+        ))
+    })?;
+    let write_result: Result<(), ConnectError> = async {
+        let mut file = std::fs::File::create(data_path).map_err(|error| {
+            ConnectError::UnsupportedPlan(format!(
+                "could not create checkpoint data file {:?}: {error}",
+                data_path
+            ))
+        })?;
+        {
+            let mut writer =
+                datafusion::arrow::ipc::writer::FileWriter::try_new(&mut file, schema)?;
+            let mut limits = LocalCacheMaterializationLimits::default();
+            for mut stream in query.execute_stream_partitioned().await? {
+                while let Some(batch) = stream.next().await {
+                    let batch = batch?;
+                    limits.check_and_add(&batch)?;
+                    writer.write(&batch)?;
+                }
+            }
+            writer.finish()?;
+        }
+        file.sync_all().map_err(|error| {
+            ConnectError::UnsupportedPlan(format!(
+                "could not flush checkpoint data file {:?}: {error}",
+                data_path
+            ))
+        })?;
+        std::fs::File::create(checkpoint_directory.join("_SUCCESS")).map_err(|error| {
+            ConnectError::UnsupportedPlan(format!(
+                "could not create checkpoint marker in {:?}: {error}",
+                checkpoint_directory
+            ))
+        })?;
+        Ok(())
+    }
+    .await;
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_dir_all(checkpoint_directory);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Erros de adaptação entre a sessão Rust e o protocolo Connect.
+#[derive(Debug)]
+pub enum ConnectError {
+    Sql(datafusion::error::DataFusionError),
+    Arrow(datafusion::arrow::error::ArrowError),
+    UnsupportedPlan(String),
+}
+
+impl fmt::Display for ConnectError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sql(error) => write!(formatter, "Spark SQL execution failed: {error}"),
+            Self::Arrow(error) => write!(formatter, "Arrow IPC encoding failed: {error}"),
+            Self::UnsupportedPlan(reason) => {
+                write!(formatter, "Unsupported Spark Connect plan: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConnectError {}
+
+impl From<datafusion::error::DataFusionError> for ConnectError {
+    fn from(error: datafusion::error::DataFusionError) -> Self {
+        Self::Sql(error)
+    }
+}
+
+impl From<datafusion::arrow::error::ArrowError> for ConnectError {
+    fn from(error: datafusion::arrow::error::ArrowError) -> Self {
+        Self::Arrow(error)
+    }
+}
+
+/// Sessão nativa que recebe SQL e serializa resultados para clientes
+/// Connect usando o formato Arrow IPC streaming.
+#[derive(Clone)]
+pub struct ConnectSession {
+    sql: NativeSession,
+    cached_relations: Arc<RwLock<Vec<(proto::Relation, CachedRelation)>>>,
+    cached_remote_relations: Arc<RwLock<HashMap<String, CachedRelation>>>,
+    checkpoint_directory: Arc<RwLock<Option<PathBuf>>>,
+}
+
+#[derive(Clone)]
+struct CachedRelation {
+    schema: SchemaRef,
+    query: NativeQuery,
+    materialized: Arc<tokio::sync::Mutex<Option<Vec<Vec<RecordBatch>>>>>,
+    storage_level: proto::StorageLevel,
+    durable_checkpoint_path: Option<PathBuf>,
+}
+
+impl ConnectSession {
+    pub fn new() -> Self {
+        Self {
+            sql: NativeSession::new(),
+            cached_relations: Arc::new(RwLock::new(Vec::new())),
+            cached_remote_relations: Arc::new(RwLock::new(HashMap::new())),
+            checkpoint_directory: Arc::new(RwLock::new(configured_checkpoint_directory())),
+        }
+    }
+
+    pub fn from_native_session(sql: NativeSession) -> Self {
+        Self {
+            sql,
+            cached_relations: Arc::new(RwLock::new(Vec::new())),
+            cached_remote_relations: Arc::new(RwLock::new(HashMap::new())),
+            checkpoint_directory: Arc::new(RwLock::new(configured_checkpoint_directory())),
+        }
+    }
+
+    pub fn sql_session(&self) -> &NativeSession {
+        &self.sql
+    }
+
+    /// Configures the durable directory used by reliable Spark Connect
+    /// DataFrame checkpoints. The default is `SPARK_RUST_CHECKPOINT_DIR`.
+    pub fn set_checkpoint_directory(&self, path: impl AsRef<Path>) -> Result<(), ConnectError> {
+        let path = path.as_ref();
+        if path.as_os_str().is_empty() {
+            return Err(ConnectError::UnsupportedPlan(
+                "checkpoint directory cannot be empty".into(),
+            ));
+        }
+        *self.checkpoint_directory.write().map_err(|_| {
+            ConnectError::UnsupportedPlan("checkpoint directory lock is poisoned".into())
+        })? = Some(path.to_path_buf());
+        Ok(())
+    }
+
+    /// Materializes a Connect relation into the local Arrow cache.
+    pub async fn persist_relation(
+        &self,
+        relation: &proto::Relation,
+        storage_level: Option<&proto::StorageLevel>,
+    ) -> Result<proto::StorageLevel, ConnectError> {
+        if let Some(cached) = self
+            .cached_relations
+            .read()
+            .map_err(|_| ConnectError::UnsupportedPlan("cache lock is poisoned".into()))?
+            .iter()
+            .find(|(cached_relation, _)| cached_relation == relation)
+            .map(|(_, cached)| cached)
+        {
+            return Ok(cached.storage_level.clone());
+        }
+        let level = storage_level.cloned().unwrap_or(proto::StorageLevel {
+            use_disk: true,
+            use_memory: true,
+            use_off_heap: false,
+            deserialized: true,
+            replication: 1,
+        });
+        if !level.use_memory || level.use_off_heap || level.replication != 1 {
+            return Err(ConnectError::UnsupportedPlan(
+                "native Connect cache requires memory storage, on-heap data, and replication=1; disk-only and off-heap levels are unsupported".into(),
+            ));
+        }
+
+        let query = self.plan_relation(relation).await?;
+        let cached = CachedRelation {
+            schema: query.arrow_schema(),
+            query,
+            materialized: Arc::new(tokio::sync::Mutex::new(None)),
+            storage_level: level,
+            durable_checkpoint_path: None,
+        };
+        let mut cache = self
+            .cached_relations
+            .write()
+            .map_err(|_| ConnectError::UnsupportedPlan("cache lock is poisoned".into()))?;
+        if let Some((_, existing)) = cache
+            .iter()
+            .find(|(cached_relation, _)| cached_relation == relation)
+        {
+            Ok(existing.storage_level.clone())
+        } else {
+            let result = cached.storage_level.clone();
+            cache.push((relation.clone(), cached));
+            Ok(result)
+        }
+    }
+
+    /// Removes a local cached relation. `blocking` has no effect because the
+    /// local executor has no asynchronous block manager.
+    pub fn unpersist_relation(&self, relation: &proto::Relation) -> Result<(), ConnectError> {
+        let mut cache = self
+            .cached_relations
+            .write()
+            .map_err(|_| ConnectError::UnsupportedPlan("cache lock is poisoned".into()))?;
+        if let Some(index) = cache
+            .iter()
+            .position(|(cached_relation, _)| cached_relation == relation)
+        {
+            cache.remove(index);
+        }
+        Ok(())
+    }
+
+    /// Returns Spark's storage level for a relation, or `NONE` when absent.
+    pub fn get_storage_level(
+        &self,
+        relation: &proto::Relation,
+    ) -> Result<proto::StorageLevel, ConnectError> {
+        Ok(self
+            .cached_relations
+            .read()
+            .map_err(|_| ConnectError::UnsupportedPlan("cache lock is poisoned".into()))?
+            .iter()
+            .find(|(cached_relation, _)| cached_relation == relation)
+            .map(|(_, entry)| entry.storage_level.clone())
+            .unwrap_or(proto::StorageLevel {
+                use_disk: false,
+                use_memory: false,
+                use_off_heap: false,
+                deserialized: false,
+                replication: 1,
+            }))
+    }
+
+    /// Creates a local Spark Connect checkpoint backed by the session's Arrow
+    /// cache and returns its opaque remote relation reference.
+    pub async fn checkpoint_relation(
+        &self,
+        command: &proto::CheckpointCommand,
+    ) -> Result<proto::CachedRemoteRelation, ConnectError> {
+        if !command.local {
+            return self.reliable_checkpoint_relation(command).await;
+        }
+        let relation = command.relation.as_ref().ok_or_else(|| {
+            ConnectError::UnsupportedPlan("CheckpointCommand has no relation".into())
+        })?;
+        let default_level = proto::StorageLevel {
+            use_disk: false,
+            use_memory: true,
+            use_off_heap: false,
+            deserialized: true,
+            replication: 1,
+        };
+        self.persist_relation(
+            relation,
+            Some(command.storage_level.as_ref().unwrap_or(&default_level)),
+        )
+        .await?;
+        let cached = self
+            .cached_relations
+            .read()
+            .map_err(|_| ConnectError::UnsupportedPlan("cache lock is poisoned".into()))?
+            .iter()
+            .find(|(cached_relation, _)| cached_relation == relation)
+            .map(|(_, cached)| cached.clone())
+            .ok_or_else(|| {
+                ConnectError::UnsupportedPlan("checkpoint cache entry was not registered".into())
+            })?;
+        if command.eager {
+            self.materialize_cached_relation(&cached).await?;
+        }
+        let relation_id = Uuid::new_v4().to_string();
+        self.cached_remote_relations
+            .write()
+            .map_err(|_| {
+                ConnectError::UnsupportedPlan("checkpoint relation lock is poisoned".into())
+            })?
+            .insert(relation_id.clone(), cached);
+        Ok(proto::CachedRemoteRelation { relation_id })
+    }
+
+    async fn reliable_checkpoint_relation(
+        &self,
+        command: &proto::CheckpointCommand,
+    ) -> Result<proto::CachedRemoteRelation, ConnectError> {
+        let directory = self
+            .checkpoint_directory
+            .read()
+            .map_err(|_| {
+                ConnectError::UnsupportedPlan("checkpoint directory lock is poisoned".into())
+            })?
+            .clone()
+            .ok_or_else(|| {
+                ConnectError::UnsupportedPlan(
+                    "reliable DataFrame checkpoint requires SPARK_RUST_CHECKPOINT_DIR or ConnectSession::set_checkpoint_directory".into(),
+                )
+            })?;
+        let relation = command.relation.as_ref().ok_or_else(|| {
+            ConnectError::UnsupportedPlan("CheckpointCommand has no relation".into())
+        })?;
+        let query = self.plan_relation(relation).await?;
+        let schema = query.arrow_schema();
+        std::fs::create_dir_all(&directory).map_err(|error| {
+            ConnectError::UnsupportedPlan(format!(
+                "could not create checkpoint directory {:?}: {error}",
+                directory
+            ))
+        })?;
+        let checkpoint_path = directory.join(format!("checkpoint-{}", Uuid::new_v4()));
+        let arrow_path = checkpoint_path.join("data.arrow");
+        let cached = CachedRelation {
+            schema,
+            query,
+            materialized: Arc::new(tokio::sync::Mutex::new(None)),
+            storage_level: proto::StorageLevel {
+                use_disk: true,
+                use_memory: false,
+                use_off_heap: false,
+                deserialized: false,
+                replication: 1,
+            },
+            durable_checkpoint_path: Some(arrow_path),
+        };
+        if command.eager {
+            self.materialize_cached_relation(&cached).await?;
+        }
+        let relation_id = Uuid::new_v4().to_string();
+        self.cached_remote_relations
+            .write()
+            .map_err(|_| {
+                ConnectError::UnsupportedPlan("checkpoint relation lock is poisoned".into())
+            })?
+            .insert(relation_id.clone(), cached);
+        Ok(proto::CachedRemoteRelation { relation_id })
+    }
+
+    async fn materialize_cached_relation(
+        &self,
+        cached: &CachedRelation,
+    ) -> Result<Vec<Vec<RecordBatch>>, ConnectError> {
+        let mut materialized = cached.materialized.lock().await;
+        if materialized.is_none() {
+            if let Some(path) = &cached.durable_checkpoint_path {
+                write_durable_checkpoint(path, cached.schema.as_ref(), &cached.query).await?;
+                // The durable plan reads from the Arrow file; do not retain
+                // every record batch in memory after writing the checkpoint.
+                *materialized = Some(Vec::new());
+                return Ok(Vec::new());
+            }
+            let mut limits = LocalCacheMaterializationLimits::default();
+            let mut partitions = Vec::new();
+            for mut stream in cached.query.execute_stream_partitioned().await? {
+                let mut partition = Vec::new();
+                while let Some(batch) = stream.next().await {
+                    let batch = batch?;
+                    limits.check_and_add(&batch)?;
+                    partition.push(batch);
+                }
+                partitions.push(partition);
+            }
+            *materialized = Some(partitions);
+        }
+        materialized
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| ConnectError::UnsupportedPlan("cache materialization failed".into()))
+    }
+
+    async fn query_from_cache(&self, cached: CachedRelation) -> Result<NativeQuery, ConnectError> {
+        let partitions = self.materialize_cached_relation(&cached).await?;
+        if let Some(path) = &cached.durable_checkpoint_path {
+            return Ok(self.sql.read_arrow(&path.to_string_lossy()).await?);
+        }
+        self.sql
+            .read_batches(cached.schema, partitions)
+            .map_err(ConnectError::Sql)
+    }
+
+    /// Executa um plano Connect e retorna dados Arrow IPC e quantidade de linhas.
+    pub async fn execute_plan_arrow_response(
+        &self,
+        plan: &proto::Plan,
+    ) -> Result<(Vec<u8>, i64), ConnectError> {
+        let (data, row_count, _) = self.execute_plan_arrow_response_with_metrics(plan).await?;
+        Ok((data, row_count))
+    }
+
+    /// Executes a Connect plan and returns Arrow IPC data, row count, and
+    /// metrics for a root CollectMetrics relation.
+    pub async fn execute_plan_arrow_response_with_metrics(
+        &self,
+        plan: &proto::Plan,
+    ) -> Result<
+        (
+            Vec<u8>,
+            i64,
+            Vec<proto::execute_plan_response::ObservedMetrics>,
+        ),
+        ConnectError,
+    > {
+        if let Some(proto::plan::OpType::Root(relation)) = plan.op_type.as_ref() {
+            if let Some(proto::relation::RelType::CollectMetrics(metrics)) =
+                relation.rel_type.as_ref()
+            {
+                let plan_id = relation
+                    .common
+                    .as_ref()
+                    .and_then(|common| common.plan_id)
+                    .unwrap_or_default();
+                let (data, row_count, observed) =
+                    self.execute_root_collect_metrics(metrics, plan_id).await?;
+                return Ok((data, row_count, vec![observed]));
+            }
+        }
+        let query = self.query_for_plan(plan).await?;
+        let schema = query.arrow_schema();
+        let batches = query.collect().await?;
+        let row_count = batches.iter().map(|batch| batch.num_rows() as i64).sum();
+        let data = encode_batches(schema.as_ref(), &batches)?;
+        Ok((data, row_count, Vec::new()))
+    }
+
+    async fn execute_root_collect_metrics(
+        &self,
+        metrics: &proto::CollectMetrics,
+        plan_id: i64,
+    ) -> Result<(Vec<u8>, i64, proto::execute_plan_response::ObservedMetrics), ConnectError> {
+        const MAX_OBSERVE_EXPRESSIONS: usize = 256;
+        const MAX_OBSERVE_ROWS: usize = 1_000_000;
+        const MAX_OBSERVE_ARROW_BYTES: usize = 64 * 1024 * 1024;
+
+        if metrics.name.trim().is_empty() {
+            return Err(ConnectError::UnsupportedPlan(
+                "CollectMetrics name cannot be empty".into(),
+            ));
+        }
+        if metrics.metrics.is_empty() || metrics.metrics.len() > MAX_OBSERVE_EXPRESSIONS {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "CollectMetrics requires between 1 and {MAX_OBSERVE_EXPRESSIONS} expressions"
+            )));
+        }
+        let input = metrics.input.as_deref().ok_or_else(|| {
+            ConnectError::UnsupportedPlan("CollectMetrics has no input relation".into())
+        })?;
+        let query = self.plan_relation(input).await?;
+        let schema = query.arrow_schema();
+        let bounded_query = query
+            .limit(0, Some(MAX_OBSERVE_ROWS + 1))
+            .map_err(ConnectError::Sql)?;
+        let partitions = bounded_query.collect_partitioned().await?;
+        let mut batches = Vec::new();
+        let mut row_count = 0_usize;
+        let mut arrow_bytes = 0_usize;
+        for batch in partitions.into_iter().flatten() {
+            row_count = row_count.checked_add(batch.num_rows()).ok_or_else(|| {
+                ConnectError::UnsupportedPlan("CollectMetrics row count overflow".into())
+            })?;
+            arrow_bytes = arrow_bytes
+                .checked_add(batch.get_array_memory_size())
+                .ok_or_else(|| {
+                    ConnectError::UnsupportedPlan("CollectMetrics byte count overflow".into())
+                })?;
+            if row_count > MAX_OBSERVE_ROWS || arrow_bytes > MAX_OBSERVE_ARROW_BYTES {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "CollectMetrics local input exceeds {MAX_OBSERVE_ROWS} rows or {MAX_OBSERVE_ARROW_BYTES} Arrow bytes"
+                )));
+            }
+            batches.push(batch);
+        }
+
+        let mut names = Vec::with_capacity(metrics.metrics.len());
+        let mut aggregates = Vec::with_capacity(metrics.metrics.len());
+        for (index, expression) in metrics.metrics.iter().enumerate() {
+            names.push(observed_metric_name(expression, index)?);
+            aggregates.push(connect_expression(expression, &self.sql)?);
+        }
+        let metrics_input = self
+            .sql
+            .read_batches(Arc::clone(&schema), vec![batches.clone()])
+            .map_err(ConnectError::Sql)?;
+        let aggregate_query = metrics_input
+            .aggregate(Vec::new(), aggregates)
+            .map_err(ConnectError::Sql)?;
+        let metric_batches = aggregate_query.collect().await?;
+        let result = metric_batches
+            .iter()
+            .find(|batch| batch.num_rows() > 0)
+            .ok_or_else(|| {
+                ConnectError::UnsupportedPlan(
+                    "CollectMetrics aggregate returned no result row".into(),
+                )
+            })?;
+        if result.num_rows() != 1 || result.num_columns() != names.len() {
+            return Err(ConnectError::UnsupportedPlan(
+                "CollectMetrics requires scalar aggregate expressions".into(),
+            ));
+        }
+        let values = (0..names.len())
+            .map(|index| {
+                let value = ScalarValue::try_from_array(result.column(index), 0)?;
+                scalar_to_connect_literal(value)
+            })
+            .collect::<Result<Vec<_>, ConnectError>>()?;
+        let observed = proto::execute_plan_response::ObservedMetrics {
+            name: metrics.name.clone(),
+            values,
+            keys: Vec::new(),
+            plan_id,
+            root_error_idx: None,
+            errors: Vec::new(),
+        };
+        let row_count = i64::try_from(row_count).map_err(|_| {
+            ConnectError::UnsupportedPlan("CollectMetrics row count exceeds i64".into())
+        })?;
+        let data = encode_batches(schema.as_ref(), &batches)?;
+        Ok((data, row_count, observed))
+    }
+
+    /// Executa o plano Connect e serializa seus lotes em Arrow IPC streaming.
+    pub async fn execute_plan_arrow_stream(
+        &self,
+        request: &proto::ExecutePlanRequest,
+    ) -> Result<Vec<u8>, ConnectError> {
+        let plan = request
+            .plan
+            .as_ref()
+            .ok_or_else(|| ConnectError::UnsupportedPlan("request has no plan".into()))?;
+        Ok(self.execute_plan_arrow_response(plan).await?.0)
+    }
+
+    /// Executa o plano Connect e devolve os lotes Arrow diretamente.
+    pub async fn execute_plan_batches(
+        &self,
+        request: &proto::ExecutePlanRequest,
+    ) -> Result<Vec<datafusion::arrow::record_batch::RecordBatch>, ConnectError> {
+        let plan = request
+            .plan
+            .as_ref()
+            .ok_or_else(|| ConnectError::UnsupportedPlan("request has no plan".into()))?;
+        Ok(self.query_for_plan(plan).await?.collect().await?)
+    }
+
+    /// Executa um plano como JSON lines por partição, para adapters locais de
+    /// `DataFrame.toJSON`. O protocolo Spark Connect não possui uma resposta
+    /// `RDD[str]`; este helper preserva partições para a ponte client-side.
+    pub async fn execute_plan_json_partitions(
+        &self,
+        plan: &proto::Plan,
+    ) -> Result<Vec<Vec<String>>, ConnectError> {
+        const MAX_ROWS: usize = 1_000_000;
+        const MAX_BATCHES: usize = 100_000;
+        const MAX_ARROW_BYTES: usize = 128 * 1024 * 1024;
+        const MAX_JSON_BYTES: usize = 128 * 1024 * 1024;
+
+        let query = self.query_for_plan(plan).await?;
+        let mut streams = query.execute_stream_partitioned().await?;
+        let mut rows = 0_usize;
+        let mut batches = 0_usize;
+        let mut arrow_bytes = 0_usize;
+        let mut json_bytes = 0_usize;
+        let mut output = Vec::with_capacity(streams.len());
+
+        for stream in &mut streams {
+            let mut encoded = Vec::new();
+            while let Some(batch) = stream.next().await {
+                let batch = batch.map_err(ConnectError::Sql)?;
+                rows = rows.checked_add(batch.num_rows()).ok_or_else(|| {
+                    ConnectError::UnsupportedPlan("toJSON row count overflow".into())
+                })?;
+                batches = batches.checked_add(1).ok_or_else(|| {
+                    ConnectError::UnsupportedPlan("toJSON batch count overflow".into())
+                })?;
+                arrow_bytes = arrow_bytes
+                    .checked_add(batch.get_array_memory_size())
+                    .ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("toJSON Arrow byte count overflow".into())
+                    })?;
+                if rows > MAX_ROWS || batches > MAX_BATCHES || arrow_bytes > MAX_ARROW_BYTES {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "local toJSON exceeds limits: {MAX_ROWS} rows, {MAX_BATCHES} batches, {MAX_ARROW_BYTES} Arrow bytes"
+                    )));
+                }
+
+                {
+                    let builder =
+                        arrow_json::writer::WriterBuilder::new().with_explicit_nulls(true);
+                    let mut writer =
+                        builder.build::<_, arrow_json::writer::LineDelimited>(&mut encoded);
+                    writer.write(&batch).map_err(ConnectError::Arrow)?;
+                    writer.finish().map_err(ConnectError::Arrow)?;
+                }
+                json_bytes = json_bytes.checked_add(encoded.len()).ok_or_else(|| {
+                    ConnectError::UnsupportedPlan("toJSON output byte count overflow".into())
+                })?;
+                if json_bytes > MAX_JSON_BYTES {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "local toJSON output exceeds {MAX_JSON_BYTES} UTF-8 bytes"
+                    )));
+                }
+            }
+
+            let encoded = String::from_utf8(encoded).map_err(|error| {
+                ConnectError::UnsupportedPlan(format!("toJSON produced invalid UTF-8: {error}"))
+            })?;
+            output.push(encoded.split_terminator('\n').map(str::to_owned).collect());
+        }
+        Ok(output)
+    }
+
+    /// Executa comandos de sessão suportados pelo motor nativo. Views locais
+    /// preservam o plano lógico como um provider lazy; demais comandos não
+    /// relacionais continuam fora desta rota.
+    pub async fn execute_command(&self, command: &proto::Command) -> Result<(), ConnectError> {
+        match command.command_type.as_ref() {
+            Some(proto::command::CommandType::CreateDataframeView(view)) => {
+                if view.name.trim().is_empty() {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "temporary view name cannot be empty".into(),
+                    ));
+                }
+                if view.is_global {
+                    self.sync_global_temp_views().await?;
+                }
+                let input = view.input.as_ref().ok_or_else(|| {
+                    ConnectError::UnsupportedPlan("CreateDataFrameView has no input".into())
+                })?;
+                let query = self.plan_relation(input).await?;
+                if !view.is_global {
+                    return self
+                        .sql
+                        .register_view(&view.name, &query, view.replace)
+                        .map_err(ConnectError::Sql);
+                }
+                validate_global_temp_view_name(&view.name)?;
+                self.ensure_global_temp_schema().await?;
+                let qualified_name = format!("global_temp.{}", view.name);
+                let plan_size = input.encoded_len();
+                let mut registry = global_temp_view_registry().write().map_err(|_| {
+                    ConnectError::UnsupportedPlan(
+                        "global temporary view registry lock is poisoned".into(),
+                    )
+                })?;
+                let key = view.name.to_ascii_lowercase();
+                let existing_index = registry.plans.iter().position(|(name, _, _)| name == &key);
+                if !view.replace && existing_index.is_some() {
+                    return Err(ConnectError::Sql(
+                        datafusion::common::DataFusionError::Execution(format!(
+                            "temporary table '{}' already exists",
+                            view.name
+                        )),
+                    ));
+                }
+                let old_size = existing_index
+                    .and_then(|index| registry.plans.get(index).map(|(_, _, size)| *size))
+                    .unwrap_or(0);
+                let new_total = registry
+                    .encoded_bytes
+                    .saturating_sub(old_size)
+                    .saturating_add(plan_size);
+                let new_count = registry.plans.len() + usize::from(existing_index.is_none());
+                if new_count > MAX_GLOBAL_TEMP_VIEWS
+                    || plan_size > MAX_GLOBAL_TEMP_PLAN_BYTES
+                    || new_total > MAX_GLOBAL_TEMP_PLAN_BYTES
+                {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "global temporary views exceed native registry bounds ({MAX_GLOBAL_TEMP_VIEWS} views, {MAX_GLOBAL_TEMP_PLAN_BYTES} bytes of plans)"
+                    )));
+                }
+                self.sql
+                    .register_view(&qualified_name, &query, view.replace)
+                    .map_err(ConnectError::Sql)?;
+                registry.encoded_bytes = new_total;
+                if let Some(index) = existing_index {
+                    registry.plans.remove(index);
+                }
+                registry.plans.push((key, input.clone(), plan_size));
+                Ok(())
+            }
+            Some(proto::command::CommandType::WriteOperation(write)) => {
+                self.execute_write_operation(write).await
+            }
+            Some(proto::command::CommandType::WriteOperationV2(write)) => {
+                self.execute_write_operation_v2(write).await
+            }
+            _ => Err(ConnectError::UnsupportedPlan(
+                "native Connect command is not implemented".into(),
+            )),
+        }
+    }
+
+    async fn execute_write_operation_v2(
+        &self,
+        write: &proto::WriteOperationV2,
+    ) -> Result<(), ConnectError> {
+        use proto::write_operation::SaveMode;
+        use proto::write_operation_v2::Mode;
+
+        let local_path = write
+            .table_name
+            .strip_prefix("file://")
+            .unwrap_or(&write.table_name);
+        let is_local_path =
+            std::path::Path::new(local_path).is_absolute() && !local_path.contains("://");
+        if !is_local_path {
+            if write.table_name.contains("://") {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "native DataFrameWriterV2 does not support remote destinations: {:?}",
+                    write.table_name
+                )));
+            }
+            validate_global_temp_view_name(&write.table_name).map_err(|_| {
+                ConnectError::UnsupportedPlan(format!(
+                    "native DataFrameWriterV2 memory tables require a simple unqualified identifier, got {:?}",
+                    write.table_name
+                ))
+            })?;
+            if write.provider.is_some()
+                || !write.options.is_empty()
+                || !write.table_properties.is_empty()
+                || !write.partitioning_columns.is_empty()
+            {
+                return Err(ConnectError::UnsupportedPlan(
+                    "native session-memory table writes require provider, options, table properties, and partitioning columns to be absent".into(),
+                ));
+            }
+            if !write.clustering_columns.is_empty() || write.with_schema_evolution {
+                return Err(ConnectError::UnsupportedPlan(
+                    "native session-memory table writes do not support clustering or schema evolution"
+                        .into(),
+                ));
+            }
+            if write.overwrite_condition.is_some() {
+                return Err(ConnectError::UnsupportedPlan(
+                    "conditional DataFrameWriterV2 overwrite requires table catalog semantics"
+                        .into(),
+                ));
+            }
+            let mode = Mode::try_from(write.mode).map_err(|_| {
+                ConnectError::UnsupportedPlan(format!(
+                    "unknown DataFrameWriterV2 mode {}",
+                    write.mode
+                ))
+            })?;
+            let batch_mode = match mode {
+                Mode::Create => NativeBatchWriteMode::Create,
+                Mode::Overwrite => NativeBatchWriteMode::Overwrite,
+                Mode::CreateOrReplace => NativeBatchWriteMode::CreateOrReplace,
+                Mode::Append => NativeBatchWriteMode::Append,
+                Mode::OverwritePartitions => {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "DataFrameWriterV2 overwritePartitions requires table partition metadata"
+                            .into(),
+                    ));
+                }
+                Mode::Replace => {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "DataFrameWriterV2 replace has catalog semantics and is not supported for session-memory tables"
+                            .into(),
+                    ));
+                }
+                Mode::Unspecified => {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "DataFrameWriterV2 mode must be specified".into(),
+                    ));
+                }
+            };
+            let input = write.input.as_ref().ok_or_else(|| {
+                ConnectError::UnsupportedPlan("WriteOperationV2 has no input relation".into())
+            })?;
+            let query = self.plan_relation(input).await?;
+            let schema = query.arrow_schema();
+            const MAX_TABLE_ROWS: usize = 1_000_000;
+            const MAX_TABLE_ARROW_BYTES: usize = 128 * 1024 * 1024;
+            const MAX_TABLE_BATCHES: usize = 1_000_000;
+            let mut total_rows = 0_usize;
+            let mut total_bytes = 0_usize;
+            let mut total_batches = 0_usize;
+            let mut partitions = Vec::new();
+            for mut stream in query.execute_stream_partitioned().await? {
+                let mut partition = Vec::new();
+                while let Some(batch) = stream.next().await {
+                    let batch = batch?;
+                    total_rows = total_rows.checked_add(batch.num_rows()).ok_or_else(|| {
+                        ConnectError::UnsupportedPlan(
+                            "session-memory table row count overflow".into(),
+                        )
+                    })?;
+                    total_bytes = total_bytes
+                        .checked_add(batch.get_array_memory_size())
+                        .ok_or_else(|| {
+                            ConnectError::UnsupportedPlan(
+                                "session-memory table Arrow byte count overflow".into(),
+                            )
+                        })?;
+                    total_batches = total_batches.checked_add(1).ok_or_else(|| {
+                        ConnectError::UnsupportedPlan(
+                            "session-memory table batch count overflow".into(),
+                        )
+                    })?;
+                    if total_rows > MAX_TABLE_ROWS
+                        || total_bytes > MAX_TABLE_ARROW_BYTES
+                        || total_batches > MAX_TABLE_BATCHES
+                    {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "session-memory table writes support at most {MAX_TABLE_ROWS} rows, {MAX_TABLE_ARROW_BYTES} Arrow bytes, or {MAX_TABLE_BATCHES} batches"
+                        )));
+                    }
+                    partition.push(batch);
+                }
+                partitions.push(partition);
+            }
+            self.sql
+                .write_table_batches(&write.table_name, schema, partitions, batch_mode)
+                .await?;
+            return Ok(());
+        }
+
+        if !write.table_properties.is_empty() {
+            return Err(ConnectError::UnsupportedPlan(
+                "native path-backed DataFrameWriterV2 does not support table properties".into(),
+            ));
+        }
+        if !write.clustering_columns.is_empty() || write.with_schema_evolution {
+            return Err(ConnectError::UnsupportedPlan(
+                "native path-backed DataFrameWriterV2 does not support clustering or schema evolution"
+                    .into(),
+            ));
+        }
+        if write.overwrite_condition.is_some() {
+            return Err(ConnectError::UnsupportedPlan(
+                "conditional DataFrameWriterV2 overwrite requires a table catalog writer".into(),
+            ));
+        }
+        if !write.options.is_empty() {
+            let mut options = write.options.keys().cloned().collect::<Vec<_>>();
+            options.sort();
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "native DataFrameWriterV2 path writes do not support options: {}",
+                options.join(", ")
+            )));
+        }
+        let mode = Mode::try_from(write.mode).map_err(|_| {
+            ConnectError::UnsupportedPlan(format!("unknown DataFrameWriterV2 mode {}", write.mode))
+        })?;
+        let save_mode = match mode {
+            Mode::Create => SaveMode::ErrorIfExists,
+            Mode::CreateOrReplace | Mode::Overwrite => SaveMode::Overwrite,
+            Mode::Append => SaveMode::Append,
+            Mode::OverwritePartitions => {
+                return Err(ConnectError::UnsupportedPlan(
+                    "DataFrameWriterV2 overwritePartitions requires table partition metadata"
+                        .into(),
+                ));
+            }
+            Mode::Replace => {
+                return Err(ConnectError::UnsupportedPlan(
+                    "DataFrameWriterV2 replace has table-catalog semantics and is not supported for paths"
+                        .into(),
+                ));
+            }
+            Mode::Unspecified => {
+                return Err(ConnectError::UnsupportedPlan(
+                    "DataFrameWriterV2 mode must be specified".into(),
+                ));
+            }
+        };
+        let partitioning_columns = write
+            .partitioning_columns
+            .iter()
+            .map(connect_named_column)
+            .collect::<Result<Vec<_>, _>>()?;
+        let legacy_write = proto::WriteOperation {
+            input: write.input.clone(),
+            source: write.provider.clone(),
+            save_type: Some(proto::write_operation::SaveType::Path(
+                write.table_name.clone(),
+            )),
+            mode: save_mode as i32,
+            sort_column_names: Vec::new(),
+            partitioning_columns,
+            bucket_by: None,
+            options: HashMap::new(),
+            clustering_columns: Vec::new(),
+            with_schema_evolution: false,
+        };
+        self.execute_write_operation(&legacy_write).await
+    }
+
+    async fn execute_write_operation(
+        &self,
+        write: &proto::WriteOperation,
+    ) -> Result<(), ConnectError> {
+        use proto::write_operation::{SaveMode, SaveType};
+
+        let path = match write.save_type.as_ref() {
+            Some(SaveType::Path(path)) => path,
+            Some(SaveType::Table(_)) => {
+                return Err(ConnectError::UnsupportedPlan(
+                    "native DataFrameWriter supports file paths; table writes require a native catalog writer".into(),
+                ));
+            }
+            None => {
+                return Err(ConnectError::UnsupportedPlan(
+                    "native DataFrameWriter requires a path destination".into(),
+                ));
+            }
+        };
+        let local_path = path.strip_prefix("file://").unwrap_or(path);
+        if local_path.is_empty() || local_path.contains("://") {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "native DataFrameWriter only supports local filesystem paths, got {path:?}"
+            )));
+        }
+        if let Some(bucket) = write.bucket_by.as_ref() {
+            if bucket.num_buckets > 0 || !bucket.bucket_column_names.is_empty() {
+                return Err(ConnectError::UnsupportedPlan(
+                    "bucketBy output is not supported by the native file writer".into(),
+                ));
+            }
+        }
+        if !write.clustering_columns.is_empty() || write.with_schema_evolution {
+            return Err(ConnectError::UnsupportedPlan(
+                "clustering and schema evolution require a table writer".into(),
+            ));
+        }
+        let format = write.source.as_deref().unwrap_or("parquet");
+        let format = format.to_ascii_lowercase();
+        if !["parquet", "csv", "json", "text", "orc"]
+            .iter()
+            .any(|supported| format == *supported)
+        {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "native file writer supports parquet, csv, json, and text; got {format:?}"
+            )));
+        }
+
+        let (text_line_sep, text_compression) = if format == "text" {
+            for key in write.options.keys() {
+                if !key.eq_ignore_ascii_case("lineSep") && !key.eq_ignore_ascii_case("compression")
+                {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "native text writer does not support option {key:?}"
+                    )));
+                }
+            }
+            let line_sep = write
+                .options
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("lineSep"))
+                .map(|(_, value)| value.as_str())
+                .unwrap_or("\n");
+            let compression = write
+                .options
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("compression"))
+                .map(|(_, value)| value.as_str());
+            (line_sep, compression)
+        } else {
+            if !write.options.is_empty() {
+                let mut names = write.options.keys().cloned().collect::<Vec<_>>();
+                names.sort();
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "native file writer does not yet support per-write options: {}",
+                    names.join(", ")
+                )));
+            }
+            ("\n", None)
+        };
+        if format == "text"
+            && (!write.partitioning_columns.is_empty() || !write.sort_column_names.is_empty())
+        {
+            return Err(ConnectError::UnsupportedPlan(
+                "native text writer does not yet support partitionBy or sortBy".into(),
+            ));
+        }
+        if format == "orc"
+            && (!write.partitioning_columns.is_empty() || !write.sort_column_names.is_empty())
+        {
+            return Err(ConnectError::UnsupportedPlan(
+                "native ORC writer does not yet support partitionBy or sortBy".into(),
+            ));
+        }
+
+        let mode = SaveMode::try_from(write.mode).map_err(|_| {
+            ConnectError::UnsupportedPlan(format!(
+                "unknown DataFrameWriter save mode {}",
+                write.mode
+            ))
+        })?;
+        let mode = match mode {
+            SaveMode::Unspecified | SaveMode::ErrorIfExists => SaveMode::ErrorIfExists,
+            mode => mode,
+        };
+        let path_obj = std::path::Path::new(local_path);
+        let exists = path_obj.exists();
+        match mode {
+            SaveMode::Ignore if exists => return Ok(()),
+            SaveMode::ErrorIfExists if exists => {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "output path already exists: {local_path}"
+                )));
+            }
+            SaveMode::Overwrite if exists => {
+                if path_obj.is_dir() {
+                    std::fs::remove_dir_all(path_obj).map_err(|error| {
+                        ConnectError::UnsupportedPlan(format!(
+                            "could not remove existing output directory {local_path}: {error}"
+                        ))
+                    })?;
+                } else {
+                    std::fs::remove_file(path_obj).map_err(|error| {
+                        ConnectError::UnsupportedPlan(format!(
+                            "could not remove existing output file {local_path}: {error}"
+                        ))
+                    })?;
+                }
+            }
+            SaveMode::Append if exists && !path_obj.is_dir() => {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "append output path must be a directory: {local_path}"
+                )));
+            }
+            _ => {}
+        }
+
+        let input = write.input.as_ref().ok_or_else(|| {
+            ConnectError::UnsupportedPlan("WriteOperation has no input relation".into())
+        })?;
+        let query = self.plan_relation(input).await?;
+        if format == "text" {
+            if mode == SaveMode::Append && exists {
+                let output_name = path_obj
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("text-output");
+                let parent = path_obj
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new("."));
+                let temporary_path = parent.join(format!(
+                    ".{output_name}.spark-rust-text-{}",
+                    uuid::Uuid::new_v4()
+                ));
+                query
+                    .write_text_with_options(
+                        &temporary_path.to_string_lossy(),
+                        text_line_sep,
+                        text_compression,
+                    )
+                    .await?;
+                let extension = if text_compression.is_some_and(|codec| {
+                    codec.eq_ignore_ascii_case("gzip") || codec.eq_ignore_ascii_case("gzipcodec")
+                }) {
+                    "txt.gz"
+                } else {
+                    "txt"
+                };
+                let temporary_file = temporary_path.join(format!("part-00000.{extension}"));
+                let output_file =
+                    path_obj.join(format!("part-{}.{extension}", uuid::Uuid::new_v4()));
+                if let Err(error) = std::fs::rename(&temporary_file, &output_file) {
+                    let _ = std::fs::remove_dir_all(&temporary_path);
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "could not append native text output to {local_path:?}: {error}"
+                    )));
+                }
+                let _ = std::fs::remove_dir_all(&temporary_path);
+                let success_marker = path_obj.join("_SUCCESS");
+                if !success_marker.exists() {
+                    std::fs::File::create(&success_marker).map_err(|error| {
+                        ConnectError::UnsupportedPlan(format!(
+                            "could not create text output success marker in {local_path:?}: {error}"
+                        ))
+                    })?;
+                }
+            } else {
+                query
+                    .write_text_with_options(local_path, text_line_sep, text_compression)
+                    .await?;
+            }
+        } else if format != "orc" {
+            query
+                .write_to_path(
+                    &format,
+                    local_path,
+                    write.partitioning_columns.clone(),
+                    write.sort_column_names.clone(),
+                )
+                .await?;
+        }
+        if format == "orc" {
+            std::fs::create_dir_all(path_obj).map_err(|error| {
+                ConnectError::UnsupportedPlan(format!(
+                    "could not create ORC output directory {local_path:?}: {error}"
+                ))
+            })?;
+            let file_name = if mode == SaveMode::Append && exists {
+                format!("part-{}.orc", uuid::Uuid::new_v4())
+            } else {
+                "part-00000.orc".to_owned()
+            };
+            query
+                .write_orc(&path_obj.join(file_name).to_string_lossy())
+                .await?;
+            let success_marker = path_obj.join("_SUCCESS");
+            if !success_marker.exists() {
+                std::fs::File::create(&success_marker).map_err(|error| {
+                    ConnectError::UnsupportedPlan(format!(
+                        "could not create ORC output success marker in {local_path:?}: {error}"
+                    ))
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Analisa um plano sem materializar seu resultado.
+    pub async fn analyze_plan_schema(
+        &self,
+        plan: &proto::Plan,
+    ) -> Result<datafusion::arrow::datatypes::SchemaRef, ConnectError> {
+        Ok(self.query_for_plan(plan).await?.arrow_schema())
+    }
+
+    /// Retorna uma representação nativa do plano lógico para `treeString()`.
+    pub async fn analyze_plan_tree_string(
+        &self,
+        plan: &proto::Plan,
+    ) -> Result<String, ConnectError> {
+        let query = self.query_for_plan(plan).await?;
+        let tree = query.logical_plan().display_indent_schema().to_string();
+        Ok(tree)
+    }
+
+    /// Retorna o plano de execução planejado pelo backend Rust.
+    pub async fn explain_plan(
+        &self,
+        plan: &proto::Plan,
+        verbose: bool,
+    ) -> Result<String, ConnectError> {
+        Ok(self
+            .query_for_plan(plan)
+            .await?
+            .explain_string(verbose)
+            .await?)
+    }
+
+    pub fn parse_schema_ddl(&self, ddl: &str) -> Result<SchemaRef, ConnectError> {
+        parse_spark_schema(ddl)
+    }
+
+    pub fn schema_json_to_ddl(&self, json: &str) -> Result<String, ConnectError> {
+        let schema = parse_spark_schema_json(json)?;
+        schema_fields_to_ddl(schema.fields())
+    }
+
+    async fn stat_approx_quantile(
+        &self,
+        input: &proto::Relation,
+        columns: &[String],
+        probabilities: &[f64],
+        relative_error: f64,
+    ) -> Result<NativeQuery, ConnectError> {
+        if relative_error.is_nan() || relative_error < 0.0 {
+            return Err(ConnectError::UnsupportedPlan(
+                "approxQuantile relativeError must be non-negative".into(),
+            ));
+        }
+        if let Some(probability) = probabilities
+            .iter()
+            .copied()
+            .find(|probability| !probability.is_finite() || !(0.0..=1.0).contains(probability))
+        {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "approxQuantile probability must be between 0 and 1, received {probability}"
+            )));
+        }
+
+        let query = self.plan_relation(input).await?;
+        let input_schema = query.arrow_schema();
+        for name in columns {
+            let field = input_schema
+                .fields()
+                .iter()
+                .find(|field| field.name() == name)
+                .ok_or_else(|| {
+                    ConnectError::UnsupportedPlan(format!(
+                        "approxQuantile column {name} does not exist"
+                    ))
+                })?;
+            if !field.data_type().is_numeric() {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "approxQuantile column {name} must be numeric, received {:?}",
+                    field.data_type()
+                )));
+            }
+        }
+
+        let accuracy = if relative_error == 0.0 {
+            i32::MAX
+        } else {
+            (1.0 / relative_error)
+                .ceil()
+                .clamp(1.0, f64::from(i32::MAX)) as i32
+        };
+        let summary_error = 1.0 / f64::from(accuracy);
+        let mut summaries = (0..columns.len())
+            .map(|_| SparkQuantileSummary::new(summary_error))
+            .collect::<Vec<_>>();
+        if !columns.is_empty() && !probabilities.is_empty() {
+            let projection = query.select(columns.iter().map(|name| {
+                datafusion::logical_expr::expr_fn::cast(col(name), ArrowDataType::Float64)
+                    .alias(name)
+            }))?;
+            for batch in projection.collect().await? {
+                for (index, summary) in summaries.iter_mut().enumerate() {
+                    let casted = datafusion::arrow::compute::cast(
+                        batch.column(index).as_ref(),
+                        &ArrowDataType::Float64,
+                    )?;
+                    let array =
+                        casted
+                            .as_any()
+                            .downcast_ref::<Float64Array>()
+                            .ok_or_else(|| {
+                                ConnectError::UnsupportedPlan(
+                                    "approxQuantile could not convert values to DOUBLE".into(),
+                                )
+                            })?;
+                    for value in array.iter().flatten().filter(|value| !value.is_nan()) {
+                        summary.insert(value);
+                    }
+                }
+            }
+        }
+
+        let quantiles = summaries
+            .iter_mut()
+            .map(|summary| summary.query(probabilities))
+            .collect::<Vec<_>>();
+
+        let inner_type =
+            ArrowDataType::List(Arc::new(Field::new("item", ArrowDataType::Float64, true)));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "approx_quantile",
+            ArrowDataType::List(Arc::new(Field::new("item", inner_type, false))),
+            false,
+        )]));
+        let mut outer = ListBuilder::new(ListBuilder::new(Float64Builder::new()));
+        for column_values in quantiles {
+            for value in column_values {
+                outer.values().values().append_value(value);
+            }
+            outer.values().append(true);
+        }
+        outer.append(true);
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(outer.finish())])?;
+        self.sql.read_batch(batch).map_err(ConnectError::Sql)
+    }
+
+    async fn stat_sample_by(
+        &self,
+        input: &proto::Relation,
+        column: &proto::Expression,
+        fractions: &[proto::stat_sample_by::Fraction],
+        seed: Option<i64>,
+    ) -> Result<NativeQuery, ConnectError> {
+        use datafusion::arrow::array::UInt32Array;
+        use datafusion::arrow::compute::take;
+
+        let query = self.plan_relation(input).await?;
+        let schema = query.arrow_schema();
+        let stratum_expression = connect_expression(column, &self.sql)?;
+        let mut expressions = schema
+            .fields()
+            .iter()
+            .map(|field| col(field.name()).alias(field.name()))
+            .collect::<Vec<_>>();
+        let stratum_index = expressions.len();
+        expressions.push(stratum_expression.alias("__spark_sample_by_stratum"));
+        let projected = query.select(expressions)?;
+
+        let mut fraction_by_stratum = HashMap::<ScalarValue, f64>::new();
+        for entry in fractions {
+            let stratum = entry.stratum.as_ref().ok_or_else(|| {
+                ConnectError::UnsupportedPlan("SampleBy fraction has no stratum".into())
+            })?;
+            if !entry.fraction.is_finite() || !(0.0..=1.0).contains(&entry.fraction) {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "SampleBy fraction must be between 0 and 1, received {}",
+                    entry.fraction
+                )));
+            }
+            fraction_by_stratum.insert(connect_literal_scalar(stratum)?, entry.fraction);
+        }
+
+        let seed = seed.unwrap_or_else(|| rand::random::<i64>());
+        let mut output_partitions = Vec::new();
+        let mut total_rows = 0usize;
+        let mut total_arrow_bytes = 0usize;
+        let mut total_batches = 0usize;
+        let mut retained_output_bytes = 0usize;
+        for (partition_index, mut stream) in projected
+            .execute_stream_partitioned()
+            .await?
+            .into_iter()
+            .enumerate()
+        {
+            let partition_seed = seed.wrapping_add(partition_index as i64);
+            let mut rng = SparkXorShiftRandom::new(partition_seed);
+            let mut output_batches = Vec::new();
+            while let Some(batch) = stream.next().await {
+                let batch = batch?;
+                total_rows = total_rows.checked_add(batch.num_rows()).ok_or_else(|| {
+                    ConnectError::UnsupportedPlan("SampleBy row count overflow".into())
+                })?;
+                total_arrow_bytes = total_arrow_bytes
+                    .checked_add(batch.get_array_memory_size())
+                    .ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("SampleBy Arrow byte count overflow".into())
+                    })?;
+                total_batches = total_batches.checked_add(1).ok_or_else(|| {
+                    ConnectError::UnsupportedPlan("SampleBy batch count overflow".into())
+                })?;
+                if total_rows > MAX_SAMPLE_BY_ROWS
+                    || total_arrow_bytes > MAX_SAMPLE_BY_ARROW_BYTES
+                    || total_batches > MAX_SAMPLE_BY_BATCHES
+                {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "local Connect sampleBy exceeds limits: {MAX_SAMPLE_BY_ROWS} rows, {MAX_SAMPLE_BY_BATCHES} batches, {MAX_SAMPLE_BY_ARROW_BYTES} Arrow bytes"
+                    )));
+                }
+                let strata = batch.column(stratum_index);
+                let mut selected_rows = Vec::new();
+                for row in 0..batch.num_rows() {
+                    let stratum = ScalarValue::try_from_array(strata, row)?;
+                    let fraction = fraction_by_stratum.get(&stratum).copied().unwrap_or(0.0);
+                    if rng.next_double() < fraction {
+                        selected_rows.push(u32::try_from(row).map_err(|_| {
+                            ConnectError::UnsupportedPlan(
+                                "SampleBy batch exceeds Arrow index range".into(),
+                            )
+                        })?);
+                    }
+                }
+                if selected_rows.is_empty() {
+                    continue;
+                }
+                let indices = UInt32Array::from(selected_rows);
+                let columns = (0..schema.fields().len())
+                    .map(|index| take(batch.column(index).as_ref(), &indices, None))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let output_batch = RecordBatch::try_new(Arc::clone(&schema), columns)?;
+                retained_output_bytes = retained_output_bytes
+                    .checked_add(output_batch.get_array_memory_size())
+                    .ok_or_else(|| {
+                        ConnectError::UnsupportedPlan(
+                            "SampleBy retained Arrow byte count overflow".into(),
+                        )
+                    })?;
+                if retained_output_bytes > MAX_SAMPLE_BY_ARROW_BYTES {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "local Connect sampleBy retained output exceeds {MAX_SAMPLE_BY_ARROW_BYTES} Arrow bytes"
+                    )));
+                }
+                output_batches.push(output_batch);
+            }
+            output_partitions.push(output_batches);
+        }
+
+        self.sql
+            .read_batches(schema, output_partitions)
+            .map_err(ConnectError::Sql)
+    }
+
+    async fn stat_crosstab(
+        &self,
+        input: &proto::Relation,
+        col1: &str,
+        col2: &str,
+    ) -> Result<NativeQuery, ConnectError> {
+        let query = self.plan_relation(input).await?;
+        let schema = query.arrow_schema();
+        let left_index = schema.index_of(col1).map_err(|_| {
+            ConnectError::UnsupportedPlan(format!("crosstab column {col1} does not exist"))
+        })?;
+        let right_index = schema.index_of(col2).map_err(|_| {
+            ConnectError::UnsupportedPlan(format!("crosstab column {col2} does not exist"))
+        })?;
+        let batches = query.collect().await?;
+        let mut row_values = std::collections::BTreeSet::new();
+        let mut column_values = std::collections::BTreeSet::new();
+        let mut frequencies = HashMap::<(String, String), i64>::new();
+        // Crosstab is necessarily wide. These local-engine caps keep a query
+        // with adversarial cardinality from allocating an unbounded pivot map.
+        const MAX_ROW_VALUES: usize = 100_000;
+        const MAX_CELLS: usize = 5_000_000;
+
+        for batch in &batches {
+            let left = batch.column(left_index);
+            let right = batch.column(right_index);
+            for row in 0..batch.num_rows() {
+                let row_value = crosstab_string(&ScalarValue::try_from_array(left, row)?, false)?;
+                let column_value =
+                    crosstab_string(&ScalarValue::try_from_array(right, row)?, true)?;
+                row_values.insert(row_value.clone());
+                column_values.insert(column_value.clone());
+                if row_values.len() > MAX_ROW_VALUES {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "crosstab has more than {MAX_ROW_VALUES} distinct values in {col1}"
+                    )));
+                }
+                if column_values.len() > 10_000 {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "crosstab has more than 10000 distinct values in {col2}; the default Spark limit is 10000"
+                    )));
+                }
+                let pair = (row_value, column_value);
+                if !frequencies.contains_key(&pair) && frequencies.len() >= MAX_CELLS {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "crosstab exceeds the local pivot cell limit of {MAX_CELLS}"
+                    )));
+                }
+                let frequency = frequencies.entry(pair).or_default();
+                *frequency = frequency.checked_add(1).ok_or_else(|| {
+                    ConnectError::UnsupportedPlan("crosstab count exceeds BIGINT range".into())
+                })?;
+            }
+        }
+
+        // Spark's default spark.sql.pivotMaxValues is 10,000.
+        let first_column_name = format!("{col1}_{col2}");
+        if column_values.contains(&first_column_name) {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "crosstab output column name {first_column_name} is duplicated"
+            )));
+        }
+        let mut output_names = std::collections::HashSet::new();
+        for column in &column_values {
+            if !output_names.insert(column) {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "crosstab values in {col2} produce duplicate output column {column}"
+                )));
+            }
+        }
+
+        let output_schema = Arc::new(Schema::new(
+            std::iter::once(Field::new(&first_column_name, ArrowDataType::Utf8, false))
+                .chain(
+                    column_values
+                        .iter()
+                        .map(|column| Field::new(column, ArrowDataType::Int64, false)),
+                )
+                .collect::<Vec<_>>(),
+        ));
+        let row_values = row_values.into_iter().collect::<Vec<_>>();
+        let columns =
+            std::iter::once(Arc::new(StringArray::from(row_values.clone()))
+                as datafusion::arrow::array::ArrayRef)
+            .chain(column_values.iter().map(|column| {
+                Arc::new(Int64Array::from(
+                    row_values
+                        .iter()
+                        .map(|row| {
+                            frequencies
+                                .get(&(row.clone(), column.clone()))
+                                .copied()
+                                .unwrap_or(0)
+                        })
+                        .collect::<Vec<_>>(),
+                )) as datafusion::arrow::array::ArrayRef
+            }))
+            .collect::<Vec<_>>();
+        let batch = RecordBatch::try_new(Arc::clone(&output_schema), columns)?;
+        self.sql.read_batch(batch).map_err(ConnectError::Sql)
+    }
+
+    async fn stat_freq_items(
+        &self,
+        input: &proto::Relation,
+        columns: &[String],
+        support: Option<f64>,
+    ) -> Result<NativeQuery, ConnectError> {
+        let support = support.unwrap_or(0.01);
+        if !support.is_finite() || !(1e-4..=1.0).contains(&support) {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "freqItems support must be in [1e-4, 1], received {support}"
+            )));
+        }
+        let capacity = (1.0 / support) as usize;
+        let query = self.plan_relation(input).await?;
+        let input_schema = query.arrow_schema();
+        let indices = columns
+            .iter()
+            .map(|name| {
+                input_schema.index_of(name).map_err(|_| {
+                    ConnectError::UnsupportedPlan(format!("freqItems column {name} does not exist"))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut counters = vec![HashMap::<ScalarValue, i64>::new(); columns.len()];
+
+        // Spark's CollectFrequentItems uses the Karp-Schenker-Papadimitriou
+        // frequent-elements counter. It keeps floor(1 / support) candidates,
+        // includes null as a value, and may return false positives.
+        for batch in query.collect().await? {
+            for row in 0..batch.num_rows() {
+                for (counter, column_index) in counters.iter_mut().zip(&indices) {
+                    let value = ScalarValue::try_from_array(batch.column(*column_index), row)?;
+                    frequent_item_add(counter, value, 1, capacity)?;
+                }
+            }
+        }
+
+        let mut output_fields = Vec::with_capacity(columns.len());
+        let mut output_arrays = Vec::with_capacity(columns.len());
+        for ((name, input_index), counter) in columns.iter().zip(indices).zip(counters) {
+            let input_field = input_schema.field(input_index);
+            let item_field = Arc::new(Field::new(
+                "item",
+                input_field.data_type().clone(),
+                input_field.is_nullable(),
+            ));
+            let mut values = counter.into_keys().collect::<Vec<_>>();
+            let values_array = if values.is_empty() {
+                new_empty_array(input_field.data_type())
+            } else {
+                ScalarValue::iter_to_array(values.drain(..))?
+            };
+            let list_array = ListArray::new(
+                Arc::clone(&item_field),
+                OffsetBuffer::new(ScalarBuffer::from(vec![0, values_array.len() as i32])),
+                values_array,
+                None,
+            );
+            output_fields.push(Field::new(
+                format!("{name}_freqItems"),
+                ArrowDataType::List(item_field),
+                false,
+            ));
+            output_arrays.push(Arc::new(list_array) as datafusion::arrow::array::ArrayRef);
+        }
+
+        let schema = Arc::new(Schema::new(output_fields));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), output_arrays)?;
+        self.sql.read_batch(batch).map_err(ConnectError::Sql)
+    }
+
+    async fn ensure_global_temp_schema(&self) -> Result<(), ConnectError> {
+        let command = self
+            .sql
+            .sql("CREATE SCHEMA IF NOT EXISTS global_temp")
+            .await?;
+        command.collect().await?;
+        Ok(())
+    }
+
+    async fn sync_global_temp_views(&self) -> Result<(), ConnectError> {
+        let plans = {
+            let registry = global_temp_view_registry().read().map_err(|_| {
+                ConnectError::UnsupportedPlan(
+                    "global temporary view registry lock is poisoned".into(),
+                )
+            })?;
+            registry
+                .plans
+                .iter()
+                .map(|(name, plan, _)| (name.clone(), plan.clone()))
+                .collect::<Vec<_>>()
+        };
+        if plans.is_empty() {
+            return Ok(());
+        }
+        self.ensure_global_temp_schema().await?;
+        for (name, plan) in plans {
+            let query = self.plan_relation(&plan).await?;
+            self.sql
+                .register_view(&format!("global_temp.{name}"), &query, true)
+                .map_err(ConnectError::Sql)?;
+        }
+        Ok(())
+    }
+
+    async fn query_for_plan(&self, plan: &proto::Plan) -> Result<NativeQuery, ConnectError> {
+        self.sync_global_temp_views().await?;
+        match plan.op_type.as_ref() {
+            Some(proto::plan::OpType::Root(root)) => self.plan_relation(root).await,
+            Some(proto::plan::OpType::Command(_)) => Err(ConnectError::UnsupportedPlan(
+                "commands are not implemented in the native Connect session yet".into(),
+            )),
+            Some(proto::plan::OpType::CompressedOperation(_)) => {
+                Err(ConnectError::UnsupportedPlan(
+                    "compressed operations are not implemented yet".into(),
+                ))
+            }
+            None => Err(ConnectError::UnsupportedPlan(
+                "plan operation is unset".into(),
+            )),
+        }
+    }
+
+    /// Permite ao host registrar tabelas Arrow na sessão atendida pelo Connect.
+    pub fn register_batch(
+        &self,
+        table: &str,
+        batch: datafusion::arrow::record_batch::RecordBatch,
+    ) -> Result<(), ConnectError> {
+        self.sql
+            .register_batch(table, batch)
+            .map_err(ConnectError::Sql)
+    }
+
+    /// Permite ao host registrar um conjunto particionado de tabelas Arrow.
+    pub fn register_batches(
+        &self,
+        table: &str,
+        schema: datafusion::arrow::datatypes::SchemaRef,
+        partitions: Vec<Vec<datafusion::arrow::record_batch::RecordBatch>>,
+    ) -> Result<(), ConnectError> {
+        self.sql
+            .register_batches(table, schema, partitions)
+            .map_err(ConnectError::Sql)
+    }
+
+    async fn read_data_source(
+        &self,
+        format: &str,
+        path: &str,
+        options: &HashMap<String, String>,
+        schema: Option<&str>,
+    ) -> Result<NativeQuery, ConnectError> {
+        match format {
+            "csv" => {
+                let options = options
+                    .iter()
+                    .map(|(key, value)| (key.to_ascii_lowercase(), value.as_str()))
+                    .collect::<HashMap<_, _>>();
+                let header = option_bool(&options, "header")?.unwrap_or(false);
+                let infer_schema = option_bool(&options, "inferschema")?.unwrap_or(false);
+                let delimiter = option_char(&options, &["sep", "delimiter"], b',')?;
+                let quote = option_char(&options, &["quote"], b'"')?;
+                let escape = match options.get("escape") {
+                    Some(value) => parse_option_char("escape", value)?,
+                    None => Some(b'\\'),
+                };
+                let comment = option_char_optional(&options, "comment")?;
+                let multiline = option_bool(&options, "multiline")?.unwrap_or(false);
+                let terminator = option_char_optional(&options, "linesep")?;
+                if let Some(encoding) = options.get("encoding") {
+                    if !encoding.eq_ignore_ascii_case("utf-8")
+                        && !encoding.eq_ignore_ascii_case("utf8")
+                    {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "native CSV reader only supports UTF-8 encoding, received {encoding}"
+                        )));
+                    }
+                }
+                validate_csv_options(&options)?;
+                let schema = schema.map(parse_spark_schema).transpose()?;
+                let null_value = options.get("nullvalue").copied().unwrap_or("");
+                let null_regex = Some(format!("^{}$", escape_regex(null_value)));
+                Ok(self
+                    .sql
+                    .read_csv_with_settings(
+                        path,
+                        schema,
+                        header,
+                        delimiter,
+                        quote,
+                        escape,
+                        comment,
+                        terminator,
+                        multiline,
+                        infer_schema,
+                        null_regex,
+                    )
+                    .await?)
+            }
+            "json" => {
+                let options = options
+                    .iter()
+                    .map(|(key, value)| (key.to_ascii_lowercase(), value.as_str()))
+                    .collect::<HashMap<_, _>>();
+                validate_json_options(&options)?;
+                let multiline = option_bool(&options, "multiline")?.unwrap_or(false);
+                let infer_schema = option_bool(&options, "inferschema")?.unwrap_or(true);
+                let schema = schema.map(parse_spark_schema).transpose()?;
+                Ok(self
+                    .sql
+                    .read_json_with_settings(path, schema, multiline, infer_schema)
+                    .await?)
+            }
+            "parquet" => {
+                if !options.is_empty() {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "native Parquet reader options are not implemented yet".into(),
+                    ));
+                }
+                let schema = schema.map(parse_spark_schema).transpose()?;
+                Ok(self.sql.read_parquet_with_schema(path, schema).await?)
+            }
+            "avro" => {
+                if !options.is_empty() {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "native Avro reader options are not implemented yet".into(),
+                    ));
+                }
+                let schema = schema.map(parse_spark_schema).transpose()?;
+                Ok(self.sql.read_avro_with_schema(path, schema).await?)
+            }
+            "orc" => {
+                let options = options
+                    .iter()
+                    .map(|(key, value)| (key.to_ascii_lowercase(), value.as_str()))
+                    .collect::<HashMap<_, _>>();
+                let merge_schema = option_bool(&options, "mergeschema")?.unwrap_or(false);
+                if merge_schema {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "native ORC reader does not yet merge schemas across files; set mergeSchema=false or provide a schema".into(),
+                    ));
+                }
+                let unsupported = options
+                    .keys()
+                    .filter(|key| key.as_str() != "mergeschema")
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if !unsupported.is_empty() {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "native ORC reader does not yet support options: {}",
+                        unsupported.join(", ")
+                    )));
+                }
+                let query = self.sql.read_orc(path)?;
+                match schema {
+                    Some(schema) => {
+                        let schema = parse_spark_schema(schema)?;
+                        apply_data_source_schema(&self.sql, query, schema)
+                    }
+                    None => Ok(query),
+                }
+            }
+            "arrow" | "arrow_ipc" => {
+                if schema.is_some() || !options.is_empty() {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "native Arrow reader does not accept Spark data source options".into(),
+                    ));
+                }
+                Ok(self.sql.read_arrow(path).await?)
+            }
+            "text" => {
+                if schema.is_some() {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "native text reader uses the Spark value: STRING schema and does not accept an explicit schema yet".into(),
+                    ));
+                }
+                let options = options
+                    .iter()
+                    .map(|(key, value)| (key.to_ascii_lowercase(), value.as_str()))
+                    .collect::<HashMap<_, _>>();
+                let wholetext = option_bool(&options, "wholetext")?.unwrap_or(false);
+                let unsupported = options
+                    .keys()
+                    .filter(|key| key.as_str() != "wholetext")
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if !unsupported.is_empty() {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "native text reader does not yet support options: {}",
+                        unsupported.join(", ")
+                    )));
+                }
+                self.sql
+                    .read_text_with_wholetext(path, wholetext)
+                    .map_err(ConnectError::Sql)
+            }
+            _ => Err(ConnectError::UnsupportedPlan(format!(
+                "native data source format {format} is not supported"
+            ))),
+        }
+    }
+
+    async fn plan_nearest_by_join(
+        &self,
+        nearest: &proto::NearestByJoin,
+    ) -> Result<NativeQuery, ConnectError> {
+        const MAX_PAIRS: u64 = 5_000_000;
+        const LEFT_ROW_ID: &str = "__spark_nearest_left_row_id";
+        const RANKING_VALUE: &str = "__spark_nearest_ranking_value";
+
+        let left_relation = nearest.left.as_ref().ok_or_else(|| {
+            ConnectError::UnsupportedPlan("NearestByJoin has no left input".into())
+        })?;
+        let right_relation = nearest.right.as_ref().ok_or_else(|| {
+            ConnectError::UnsupportedPlan("NearestByJoin has no right input".into())
+        })?;
+        if !(1..=100_000).contains(&nearest.num_results) {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "NearestByJoin num_results must be between 1 and 100000, received {}",
+                nearest.num_results
+            )));
+        }
+        let join_type = match nearest.join_type.to_ascii_lowercase().as_str() {
+            "inner" => JoinType::Inner,
+            "leftouter" => JoinType::Left,
+            other => {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "NearestByJoin join_type must be inner or leftouter, received {other}"
+                )));
+            }
+        };
+        let mode = nearest.mode.to_ascii_lowercase();
+        if mode != "exact" && mode != "approx" {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "NearestByJoin mode must be exact or approx, received {}",
+                nearest.mode
+            )));
+        }
+        let descending = match nearest.direction.to_ascii_lowercase().as_str() {
+            "distance" => false,
+            "similarity" => true,
+            other => {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "NearestByJoin direction must be distance or similarity, received {other}"
+                )));
+            }
+        };
+
+        let left = self.plan_relation(left_relation).await?;
+        let right = self.plan_relation(right_relation).await?;
+        let left_schema = left.arrow_schema();
+        let right_schema = right.arrow_schema();
+        let left_names = left.column_names();
+        let right_names = right.column_names();
+        let ambiguous = left_names
+            .iter()
+            .filter(|name| right_names.contains(*name))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !ambiguous.is_empty() {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "NearestByJoin currently requires distinct left/right column names; ambiguous names: {}",
+                ambiguous.join(", ")
+            )));
+        }
+
+        let left_internal_names = left_names
+            .iter()
+            .enumerate()
+            .map(|(index, _)| format!("__spark_nearest_left_{index}"))
+            .collect::<Vec<_>>();
+        let right_internal_names = right_names
+            .iter()
+            .enumerate()
+            .map(|(index, _)| format!("__spark_nearest_right_{index}"))
+            .collect::<Vec<_>>();
+        let left_renamed = left.rename_columns(&left_internal_names)?;
+        let right_renamed = right.rename_columns(&right_internal_names)?;
+        let left_batches = left_renamed.collect().await?;
+        let right_batches = right_renamed.collect().await?;
+        let left_rows = left_batches
+            .iter()
+            .map(|batch| batch.num_rows() as u64)
+            .sum::<u64>();
+        let right_rows = right_batches
+            .iter()
+            .map(|batch| batch.num_rows() as u64)
+            .sum::<u64>();
+        if left_rows.saturating_mul(right_rows) > MAX_PAIRS {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "NearestByJoin local execution is capped at {MAX_PAIRS} candidate pairs, requested {} x {}",
+                left_rows, right_rows
+            )));
+        }
+
+        // A per-query row id keeps duplicate left rows independent, including
+        // rows whose values are identical. This is local and eager because the
+        // Connect planner currently has no distributed row-id operator.
+        let mut left_fields = left_renamed
+            .arrow_schema()
+            .fields()
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        left_fields.push(Arc::new(Field::new(
+            LEFT_ROW_ID,
+            ArrowDataType::UInt64,
+            false,
+        )));
+        let left_with_id_schema = Arc::new(Schema::new(left_fields));
+        let mut next_id = 0u64;
+        let mut left_with_id_batches = Vec::with_capacity(left_batches.len());
+        for batch in left_batches {
+            let count = batch.num_rows();
+            let ids = (0..count)
+                .map(|_| {
+                    let value = next_id;
+                    next_id = next_id.wrapping_add(1);
+                    value
+                })
+                .collect::<Vec<_>>();
+            let mut columns = batch.columns().to_vec();
+            columns.push(Arc::new(UInt64Array::from(ids)));
+            left_with_id_batches.push(RecordBatch::try_new(
+                Arc::clone(&left_with_id_schema),
+                columns,
+            )?);
+        }
+        let left = self
+            .sql
+            .read_batches(left_with_id_schema, vec![left_with_id_batches])?;
+        let right = self
+            .sql
+            .read_batches(right_renamed.arrow_schema(), vec![right_batches])?;
+
+        let mut ranking_expression = nearest
+            .ranking_expression
+            .as_ref()
+            .ok_or_else(|| {
+                ConnectError::UnsupportedPlan("NearestByJoin has no ranking_expression".into())
+            })
+            .and_then(|expression| connect_expression(expression, &self.sql))?;
+        if mode == "exact" && ranking_expression.is_volatile() {
+            return Err(ConnectError::UnsupportedPlan(
+                "NearestByJoin exact mode requires a deterministic ranking expression".into(),
+            ));
+        }
+        let mut column_mapping = HashMap::with_capacity(left_names.len() + right_names.len());
+        for (name, internal) in left_names.iter().zip(&left_internal_names) {
+            column_mapping.insert(name.clone(), internal.clone());
+        }
+        for (name, internal) in right_names.iter().zip(&right_internal_names) {
+            column_mapping.insert(name.clone(), internal.clone());
+        }
+        ranking_expression = ranking_expression
+            .transform_down(|expression| match &expression {
+                Expr::Column(column) if column.relation.is_none() => {
+                    let identifier = column.name.trim_matches('`');
+                    let identifier = identifier.rsplit('.').next().unwrap_or(identifier);
+                    match column_mapping.get(identifier) {
+                        Some(internal) => Ok(Transformed::yes(col(internal))),
+                        None => Err(datafusion::common::DataFusionError::Plan(format!(
+                            "NearestByJoin ranking expression references unknown column {}",
+                            column.name
+                        ))),
+                    }
+                }
+                _ => Ok(Transformed::no(expression)),
+            })?
+            .data;
+
+        let joined = left.join_using(&right, join_type, &[], &[], Some(lit(true)))?;
+        let scored = joined.with_column(RANKING_VALUE, ranking_expression)?;
+        let ranking_type = scored
+            .arrow_schema()
+            .field_with_name(RANKING_VALUE)?
+            .data_type()
+            .clone();
+        let orderable = ranking_type.is_numeric()
+            || matches!(
+                ranking_type,
+                ArrowDataType::Boolean
+                    | ArrowDataType::Utf8
+                    | ArrowDataType::LargeUtf8
+                    | ArrowDataType::Utf8View
+                    | ArrowDataType::Date32
+                    | ArrowDataType::Date64
+                    | ArrowDataType::Time32(_)
+                    | ArrowDataType::Time64(_)
+                    | ArrowDataType::Timestamp(_, _)
+                    | ArrowDataType::Decimal128(_, _)
+                    | ArrowDataType::Decimal256(_, _)
+            );
+        if !orderable {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "NearestByJoin ranking expression has non-orderable type {ranking_type}"
+            )));
+        }
+        let ordered = scored.sort(vec![
+            datafusion::logical_expr::SortExpr::new(col(LEFT_ROW_ID), true, false),
+            datafusion::logical_expr::SortExpr::new(col(RANKING_VALUE), !descending, false),
+        ])?;
+        let ordered_batches = ordered.collect().await?;
+        let ordered_schema = ordered.arrow_schema();
+        let joined_batch = if ordered_batches.is_empty() {
+            let arrays = ordered_schema
+                .fields()
+                .iter()
+                .map(|field| new_empty_array(field.data_type()))
+                .collect::<Vec<_>>();
+            RecordBatch::try_new(ordered_schema.clone(), arrays)?
+        } else {
+            datafusion::arrow::compute::concat_batches(&ordered_schema, &ordered_batches)?
+        };
+        let row_id_index = left_internal_names.len();
+        let row_ids = joined_batch
+            .column(row_id_index)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .ok_or_else(|| {
+                ConnectError::UnsupportedPlan(
+                    "NearestByJoin internal left row id has invalid type".into(),
+                )
+            })?;
+        let mut retained_per_left = HashMap::<u64, i32>::new();
+        let mut selected = Vec::<u32>::new();
+        for row in 0..joined_batch.num_rows() {
+            let row_id = row_ids.value(row);
+            let retained = retained_per_left.entry(row_id).or_default();
+            if *retained < nearest.num_results {
+                selected.push(u32::try_from(row).map_err(|_| {
+                    ConnectError::UnsupportedPlan(
+                        "NearestByJoin local result exceeds Arrow row index capacity".into(),
+                    )
+                })?);
+                *retained += 1;
+            }
+        }
+        let take_indices = UInt32Array::from(selected);
+        let mut output_fields = left_schema.fields().iter().cloned().collect::<Vec<_>>();
+        output_fields.extend(right_schema.fields().iter().cloned());
+        let output_schema = Arc::new(Schema::new(output_fields));
+        let output_column_indices = (0..left_internal_names.len()).chain(
+            (left_internal_names.len() + 1)
+                ..(left_internal_names.len() + 1 + right_internal_names.len()),
+        );
+        let output_columns = output_column_indices
+            .map(|joined_column| {
+                datafusion::arrow::compute::take(
+                    joined_batch.column(joined_column),
+                    &take_indices,
+                    None,
+                )
+                .map_err(ConnectError::from)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let output_batch = RecordBatch::try_new(output_schema.clone(), output_columns)?;
+        self.sql
+            .read_batches(output_schema, vec![vec![output_batch]])
+            .map_err(ConnectError::Sql)
+    }
+
+    async fn repartition_by_range(
+        &self,
+        query: NativeQuery,
+        partition_exprs: &[proto::Expression],
+        output_count: usize,
+    ) -> Result<NativeQuery, ConnectError> {
+        const MAX_RANGE_PARTITIONS: usize = 4_096;
+        const MAX_RANGE_ROWS: usize = 1_000_000;
+        const MAX_RANGE_ARROW_BYTES: usize = 128 * 1024 * 1024;
+        const MAX_RANGE_OUTPUT_BATCHES: usize = 1_000_000;
+
+        if output_count == 0 || output_count > MAX_RANGE_PARTITIONS {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "local repartitionByRange supports 1..={MAX_RANGE_PARTITIONS} partitions"
+            )));
+        }
+        if partition_exprs.is_empty() {
+            return Err(ConnectError::UnsupportedPlan(
+                "repartitionByRange requires at least one sort expression".into(),
+            ));
+        }
+        let output_schema = query.arrow_schema();
+        if output_schema.fields().is_empty() {
+            return Err(ConnectError::UnsupportedPlan(
+                "local repartitionByRange does not support zero-column input".into(),
+            ));
+        }
+
+        let mut keyed_query = query.clone();
+        let mut sort_exprs = Vec::with_capacity(partition_exprs.len());
+        let mut key_columns = Vec::with_capacity(partition_exprs.len());
+        let mut used_names = output_schema
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect::<std::collections::HashSet<_>>();
+        for (index, expression) in partition_exprs.iter().enumerate() {
+            let Some(proto::expression::ExprType::SortOrder(order)) = expression.expr_type.as_ref()
+            else {
+                return Err(ConnectError::UnsupportedPlan(
+                    "repartitionByRange requires SortOrder expressions".into(),
+                ));
+            };
+            if !matches!(order.direction, 1 | 2) || !matches!(order.null_ordering, 0 | 1 | 2) {
+                return Err(ConnectError::UnsupportedPlan(
+                    "repartitionByRange has an invalid sort direction or null ordering".into(),
+                ));
+            }
+            let sort_order = connect_sort_order(order, &self.sql)?;
+            let mut key_name = format!("__spark_range_key_{index}");
+            while !used_names.insert(key_name.clone()) {
+                key_name.push('_');
+            }
+            keyed_query = keyed_query.with_column(&key_name, sort_order.expr.clone())?;
+            sort_exprs.push(datafusion::logical_expr::SortExpr::new(
+                col(&key_name),
+                sort_order.asc,
+                sort_order.nulls_first,
+            ));
+            key_columns.push(output_schema.fields().len() + index);
+        }
+
+        // Bound the input before the local sort so a large source cannot be
+        // fully collected just to calculate range boundaries.
+        let bounded_query = keyed_query
+            .limit(0, Some(MAX_RANGE_ROWS + 1))
+            .map_err(ConnectError::Sql)?;
+        let input_partitions = bounded_query.collect_partitioned().await?;
+        let mut input_batches = Vec::new();
+        let mut input_rows = 0_usize;
+        let mut input_bytes = 0_usize;
+        for batch in input_partitions.into_iter().flatten() {
+            input_rows = input_rows.checked_add(batch.num_rows()).ok_or_else(|| {
+                ConnectError::UnsupportedPlan("range partition row count overflow".into())
+            })?;
+            input_bytes = input_bytes
+                .checked_add(batch.get_array_memory_size())
+                .ok_or_else(|| {
+                    ConnectError::UnsupportedPlan("range partition byte count overflow".into())
+                })?;
+            if input_rows > MAX_RANGE_ROWS || input_bytes > MAX_RANGE_ARROW_BYTES {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "local repartitionByRange supports at most {MAX_RANGE_ROWS} rows or {MAX_RANGE_ARROW_BYTES} Arrow bytes"
+                )));
+            }
+            input_batches.push(batch);
+        }
+
+        let keyed_schema = keyed_query.arrow_schema();
+        let local_input = self
+            .sql
+            .read_batches(keyed_schema, vec![input_batches])
+            .map_err(ConnectError::Sql)?;
+        let sorted = local_input.sort(sort_exprs).map_err(ConnectError::Sql)?;
+        let sorted_batches = sorted.collect().await?;
+        let mut batch_starts = Vec::with_capacity(sorted_batches.len() + 1);
+        let mut total_rows = 0_usize;
+        let mut total_bytes = 0_usize;
+        for batch in &sorted_batches {
+            batch_starts.push(total_rows);
+            total_rows = total_rows.checked_add(batch.num_rows()).ok_or_else(|| {
+                ConnectError::UnsupportedPlan("sorted range row count overflow".into())
+            })?;
+            total_bytes = total_bytes
+                .checked_add(batch.get_array_memory_size())
+                .ok_or_else(|| {
+                    ConnectError::UnsupportedPlan("sorted range byte count overflow".into())
+                })?;
+        }
+        batch_starts.push(total_rows);
+        if total_rows != input_rows || total_bytes > MAX_RANGE_ARROW_BYTES {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "local repartitionByRange sorted output exceeds the row or {MAX_RANGE_ARROW_BYTES}-byte limit"
+            )));
+        }
+
+        let mut boundaries = Vec::with_capacity(output_count + 1);
+        boundaries.push(0_usize);
+        for partition in 1..output_count {
+            let numerator = total_rows.saturating_mul(partition);
+            let target = numerator.saturating_add(output_count - 1) / output_count;
+            let mut boundary = target.max(*boundaries.last().unwrap_or(&0));
+            while boundary > 0
+                && boundary < total_rows
+                && range_keys_equal_at(
+                    &sorted_batches,
+                    &batch_starts,
+                    &key_columns,
+                    boundary - 1,
+                    boundary,
+                )?
+            {
+                boundary += 1;
+            }
+            boundaries.push(boundary);
+        }
+        boundaries.push(total_rows);
+
+        let mut output_partitions = vec![Vec::<RecordBatch>::new(); output_count];
+        let mut output_batches = 0_usize;
+        for (batch_index, batch) in sorted_batches.iter().enumerate() {
+            let batch_start = batch_starts[batch_index];
+            let batch_end = batch_starts[batch_index + 1];
+            for partition in 0..output_count {
+                let start = batch_start.max(boundaries[partition]);
+                let end = batch_end.min(boundaries[partition + 1]);
+                if start >= end {
+                    continue;
+                }
+                output_batches = output_batches.checked_add(1).ok_or_else(|| {
+                    ConnectError::UnsupportedPlan("range output batch count overflow".into())
+                })?;
+                if output_batches > MAX_RANGE_OUTPUT_BATCHES {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "local repartitionByRange supports at most {MAX_RANGE_OUTPUT_BATCHES} output batches"
+                    )));
+                }
+                let offset = start - batch_start;
+                let length = end - start;
+                let columns = (0..output_schema.fields().len())
+                    .map(|column| batch.column(column).slice(offset, length))
+                    .collect::<Vec<_>>();
+                output_partitions[partition]
+                    .push(RecordBatch::try_new(Arc::clone(&output_schema), columns)?);
+            }
+        }
+        self.sql
+            .read_batches(output_schema, output_partitions)
+            .map_err(ConnectError::Sql)
+    }
+
+    fn plan_relation<'a>(
+        &'a self,
+        relation: &'a proto::Relation,
+    ) -> Pin<Box<dyn Future<Output = Result<NativeQuery, ConnectError>> + Send + 'a>> {
+        Box::pin(async move {
+            let cached = self
+                .cached_relations
+                .read()
+                .map_err(|_| ConnectError::UnsupportedPlan("cache lock is poisoned".into()))?
+                .iter()
+                .find(|(cached_relation, _)| cached_relation == relation)
+                .map(|(_, cached)| cached.clone());
+            if let Some(cached) = cached {
+                return self.query_from_cache(cached).await;
+            }
+            match relation.rel_type.as_ref() {
+                Some(proto::relation::RelType::Sql(sql)) => Ok(self.sql.sql(&sql.query).await?),
+                Some(proto::relation::RelType::MapPartitions(map_partitions)) => {
+                    python_map_partitions::execute(self, map_partitions).await
+                }
+                Some(proto::relation::RelType::GroupMap(group_map)) => {
+                    python_group_map::execute(self, group_map).await
+                }
+                Some(proto::relation::RelType::CollectMetrics(metrics)) => {
+                    let input = metrics.input.as_deref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("CollectMetrics has no input relation".into())
+                    })?;
+                    self.plan_relation(input).await
+                }
+                Some(proto::relation::RelType::LocalRelation(local)) => {
+                    let data = local.data.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan(
+                            "LocalRelation without Arrow data is not implemented yet".into(),
+                        )
+                    })?;
+                    let reader = StreamReader::try_new(std::io::Cursor::new(data), None)?;
+                    let schema = reader.schema();
+                    let batches = reader.collect::<Result<Vec<_>, _>>()?;
+                    self.sql
+                        .read_batches(schema, vec![batches])
+                        .map_err(ConnectError::Sql)
+                }
+                Some(proto::relation::RelType::CachedRemoteRelation(remote)) => {
+                    let cached = self
+                        .cached_remote_relations
+                        .read()
+                        .map_err(|_| {
+                            ConnectError::UnsupportedPlan(
+                                "checkpoint relation lock is poisoned".into(),
+                            )
+                        })?
+                        .get(&remote.relation_id)
+                        .cloned()
+                        .ok_or_else(|| {
+                            ConnectError::UnsupportedPlan(format!(
+                                "cached remote relation {:?} was not found in this session",
+                                remote.relation_id
+                            ))
+                        })?;
+                    self.query_from_cache(cached).await
+                }
+                Some(proto::relation::RelType::Read(read)) => match read.read_type.as_ref() {
+                    Some(proto::read::ReadType::NamedTable(table)) => self
+                        .sql
+                        .table(&table.unparsed_identifier)
+                        .await
+                        .map_err(ConnectError::Sql),
+                    Some(proto::read::ReadType::DataSource(source)) => {
+                        let format = source
+                            .format
+                            .as_deref()
+                            .unwrap_or("parquet")
+                            .to_ascii_lowercase();
+                        let schema = source
+                            .schema
+                            .as_deref()
+                            .filter(|schema| !schema.trim().is_empty());
+                        let mut paths = source.paths.iter();
+                        let first = paths.next().ok_or_else(|| {
+                            ConnectError::UnsupportedPlan("file data source has no path".into())
+                        })?;
+                        let mut query = self
+                            .read_data_source(&format, first, &source.options, schema)
+                            .await?;
+                        for path in paths {
+                            let next = self
+                                .read_data_source(&format, path, &source.options, schema)
+                                .await?;
+                            query = query.union(&next).map_err(ConnectError::Sql)?;
+                        }
+                        Ok(query)
+                    }
+                    None => Err(ConnectError::UnsupportedPlan(
+                        "Read relation has no source".into(),
+                    )),
+                },
+                Some(proto::relation::RelType::ShowString(show)) => {
+                    if show.num_rows < 0 {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "ShowString row count cannot be negative".into(),
+                        ));
+                    }
+                    let input = show.input.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("ShowString has no input".into())
+                    })?;
+                    let query = self.plan_relation(input).await?;
+                    let schema = query.arrow_schema();
+                    let fetch = usize::try_from(show.num_rows)
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    let batches = query.limit(0, Some(fetch))?.collect().await?;
+                    let output = format_show_string(
+                        schema.as_ref(),
+                        &batches,
+                        show.num_rows as usize,
+                        show.truncate,
+                        show.vertical,
+                    )?;
+                    let schema = Arc::new(Schema::new(vec![Field::new(
+                        "show_string",
+                        ArrowDataType::Utf8,
+                        false,
+                    )]));
+                    let batch = RecordBatch::try_new(
+                        Arc::clone(&schema),
+                        vec![Arc::new(StringArray::from(vec![output]))],
+                    )?;
+                    self.sql.read_batch(batch).map_err(ConnectError::Sql)
+                }
+                Some(proto::relation::RelType::Describe(describe)) => {
+                    let input = describe.input.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("StatDescribe has no input".into())
+                    })?;
+                    self.plan_relation(input)
+                        .await?
+                        .stat_describe(&describe.cols)
+                        .map_err(ConnectError::Sql)
+                }
+                Some(proto::relation::RelType::Summary(summary)) => {
+                    let input = summary.input.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("StatSummary has no input".into())
+                    })?;
+                    self.plan_relation(input)
+                        .await?
+                        .stat_summary(&summary.statistics)
+                        .map_err(ConnectError::Sql)
+                }
+                Some(proto::relation::RelType::Crosstab(crosstab)) => {
+                    let input = crosstab.input.as_deref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("StatCrosstab has no input".into())
+                    })?;
+                    self.stat_crosstab(input, &crosstab.col1, &crosstab.col2)
+                        .await
+                }
+                Some(proto::relation::RelType::FreqItems(freq_items)) => {
+                    let input = freq_items.input.as_deref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("StatFreqItems has no input".into())
+                    })?;
+                    self.stat_freq_items(input, &freq_items.cols, freq_items.support)
+                        .await
+                }
+                Some(proto::relation::RelType::SampleBy(sample_by)) => {
+                    let input = sample_by.input.as_deref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("StatSampleBy has no input".into())
+                    })?;
+                    let column = sample_by.col.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("StatSampleBy has no column".into())
+                    })?;
+                    self.stat_sample_by(input, column, &sample_by.fractions, sample_by.seed)
+                        .await
+                }
+                Some(proto::relation::RelType::Cov(covariance)) => {
+                    let input = covariance.input.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("StatCov has no input".into())
+                    })?;
+                    self.plan_relation(input)
+                        .await?
+                        .stat_cov(&covariance.col1, &covariance.col2)
+                        .map_err(ConnectError::Sql)
+                }
+                Some(proto::relation::RelType::Corr(correlation)) => {
+                    let method = correlation.method.as_deref().unwrap_or("pearson");
+                    if !method.eq_ignore_ascii_case("pearson") {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "native StatCorr supports Pearson only, received {method}"
+                        )));
+                    }
+                    let input = correlation.input.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("StatCorr has no input".into())
+                    })?;
+                    self.plan_relation(input)
+                        .await?
+                        .stat_corr(&correlation.col1, &correlation.col2)
+                        .map_err(ConnectError::Sql)
+                }
+                Some(proto::relation::RelType::ApproxQuantile(quantile)) => {
+                    let input = quantile.input.as_deref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("StatApproxQuantile has no input".into())
+                    })?;
+                    self.stat_approx_quantile(
+                        input,
+                        &quantile.cols,
+                        &quantile.probabilities,
+                        quantile.relative_error,
+                    )
+                    .await
+                }
+                Some(proto::relation::RelType::Range(range)) => {
+                    let partitions =
+                        range.num_partitions.unwrap_or(1).try_into().map_err(|_| {
+                            ConnectError::UnsupportedPlan(
+                                "Range partition count must be positive".into(),
+                            )
+                        })?;
+                    self.sql
+                        .range(range.start.unwrap_or(0), range.end, range.step, partitions)
+                        .map_err(ConnectError::Sql)
+                }
+                Some(proto::relation::RelType::Sample(sample)) => {
+                    let input = sample.input.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("Sample has no input".into())
+                    })?;
+                    let query = self.plan_relation(input).await?;
+                    let schema = query.arrow_schema();
+                    let batches = query.collect_partitioned().await?;
+                    let sampled = sample_arrow_batches(&schema, batches, sample)?;
+                    self.sql
+                        .read_batches(schema, sampled)
+                        .map_err(ConnectError::Sql)
+                }
+                Some(proto::relation::RelType::Repartition(repartition)) => {
+                    if repartition.num_partitions <= 0 {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "Repartition partition count must be positive".into(),
+                        ));
+                    }
+                    let input = repartition.input.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("Repartition has no input".into())
+                    })?;
+                    let query = self.plan_relation(input).await?;
+                    if repartition.shuffle.unwrap_or(false) {
+                        const MAX_LOCAL_REPARTITION_PARTITIONS: usize = 4_096;
+                        const MAX_LOCAL_REPARTITION_ROWS: usize = 5_000_000;
+                        const MAX_LOCAL_REPARTITION_BYTES: usize = 128 * 1024 * 1024;
+                        const MAX_LOCAL_REPARTITION_BATCHES: usize = 1_000_000;
+
+                        let output_count = repartition.num_partitions as usize;
+                        if output_count > MAX_LOCAL_REPARTITION_PARTITIONS {
+                            return Err(ConnectError::UnsupportedPlan(format!(
+                                "local repartition supports at most {MAX_LOCAL_REPARTITION_PARTITIONS} partitions"
+                            )));
+                        }
+                        let schema = query.arrow_schema();
+                        // Read at most one row beyond the local guard so an
+                        // oversized relation fails before being collected in full.
+                        let bounded_query = query
+                            .limit(0, Some(MAX_LOCAL_REPARTITION_ROWS + 1))
+                            .map_err(ConnectError::Sql)?;
+                        let input_partitions = bounded_query.collect_partitioned().await?;
+                        let mut output_partitions = vec![Vec::<RecordBatch>::new(); output_count];
+                        let mut output_batch_count = 0_usize;
+                        let mut total_rows = 0_usize;
+                        let mut total_bytes = 0_usize;
+                        let mut target_partition = 0_usize;
+
+                        // Spark's round-robin exchange may start at a different
+                        // partition depending on task scheduling. The local
+                        // executor assigns rows deterministically in input order.
+                        for batch in input_partitions.iter().flatten() {
+                            total_rows =
+                                total_rows.checked_add(batch.num_rows()).ok_or_else(|| {
+                                    ConnectError::UnsupportedPlan(
+                                        "local repartition row count overflow".into(),
+                                    )
+                                })?;
+                            if total_rows > MAX_LOCAL_REPARTITION_ROWS {
+                                return Err(ConnectError::UnsupportedPlan(format!(
+                                    "local repartition supports at most {MAX_LOCAL_REPARTITION_ROWS} rows"
+                                )));
+                            }
+                            total_bytes = total_bytes
+                                .checked_add(batch.get_array_memory_size())
+                                .ok_or_else(|| {
+                                    ConnectError::UnsupportedPlan(
+                                        "local repartition byte count overflow".into(),
+                                    )
+                                })?;
+                            if total_bytes > MAX_LOCAL_REPARTITION_BYTES {
+                                return Err(ConnectError::UnsupportedPlan(format!(
+                                    "local repartition supports at most {MAX_LOCAL_REPARTITION_BYTES} bytes of Arrow arrays"
+                                )));
+                            }
+                            let mut selected_rows = HashMap::<usize, Vec<u32>>::new();
+                            selected_rows
+                                .try_reserve(batch.num_rows().min(output_count))
+                                .map_err(|error| {
+                                    ConnectError::UnsupportedPlan(format!(
+                                        "cannot allocate local repartition groups: {error}"
+                                    ))
+                                })?;
+                            for row in 0..batch.num_rows() {
+                                let indices = selected_rows.entry(target_partition).or_default();
+                                indices.try_reserve(1).map_err(|error| {
+                                    ConnectError::UnsupportedPlan(format!(
+                                        "cannot allocate local repartition indices: {error}"
+                                    ))
+                                })?;
+                                indices.push(u32::try_from(row).map_err(|_| {
+                                    ConnectError::UnsupportedPlan(
+                                        "repartition input batch exceeds Arrow index range".into(),
+                                    )
+                                })?);
+                                target_partition += 1;
+                                if target_partition == output_count {
+                                    target_partition = 0;
+                                }
+                            }
+
+                            for (partition, selected) in selected_rows {
+                                output_batch_count =
+                                    output_batch_count.checked_add(1).ok_or_else(|| {
+                                        ConnectError::UnsupportedPlan(
+                                            "local repartition batch count overflow".into(),
+                                        )
+                                    })?;
+                                if output_batch_count > MAX_LOCAL_REPARTITION_BATCHES {
+                                    return Err(ConnectError::UnsupportedPlan(format!(
+                                        "local repartition supports at most {MAX_LOCAL_REPARTITION_BATCHES} output batches"
+                                    )));
+                                }
+                                let indices = UInt32Array::from(selected);
+                                let columns = batch
+                                    .columns()
+                                    .iter()
+                                    .map(|column| {
+                                        datafusion::arrow::compute::take(
+                                            column.as_ref(),
+                                            &indices,
+                                            None,
+                                        )
+                                    })
+                                    .collect::<Result<Vec<_>, _>>()?;
+                                output_partitions[partition]
+                                    .push(RecordBatch::try_new(Arc::clone(&schema), columns)?);
+                            }
+                        }
+                        return self
+                            .sql
+                            .read_batches(schema, output_partitions)
+                            .map_err(ConnectError::Sql);
+                    }
+
+                    // Coalesce is a narrow operation: preserve parent partition order and
+                    // combine adjacent partitions. Spark cannot increase the number of
+                    // partitions through this path.
+                    let schema = query.arrow_schema();
+                    let input_partitions = query.collect_partitioned().await?;
+                    let input_count = input_partitions.len();
+                    let output_count = (repartition.num_partitions as usize).min(input_count);
+                    if output_count == input_count {
+                        return Ok(query);
+                    }
+                    let mut output_partitions = vec![Vec::new(); output_count];
+                    for (index, partition) in input_partitions.into_iter().enumerate() {
+                        let output_index = index.saturating_mul(output_count) / input_count;
+                        let output_index = output_index.min(output_count.saturating_sub(1));
+                        output_partitions[output_index].extend(partition);
+                    }
+                    self.sql
+                        .read_batches(schema, output_partitions)
+                        .map_err(ConnectError::Sql)
+                }
+                Some(proto::relation::RelType::RepartitionByExpression(repartition)) => {
+                    if repartition.num_partitions.is_some_and(|count| count <= 0) {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "Repartition partition count must be positive".into(),
+                        ));
+                    }
+                    let input = repartition.input.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("RepartitionByExpression has no input".into())
+                    })?;
+                    let has_range_order = repartition.partition_exprs.iter().any(|expression| {
+                        matches!(
+                            expression.expr_type.as_ref(),
+                            Some(proto::expression::ExprType::SortOrder(_))
+                        )
+                    });
+                    if has_range_order {
+                        if repartition.partition_exprs.iter().any(|expression| {
+                            !matches!(
+                                expression.expr_type.as_ref(),
+                                Some(proto::expression::ExprType::SortOrder(_))
+                            )
+                        }) {
+                            return Err(ConnectError::UnsupportedPlan(
+                                "range repartition requires all partition expressions to be SortOrder"
+                                    .into(),
+                            ));
+                        }
+                        let partitions = repartition.num_partitions.unwrap_or(200) as usize;
+                        let query = self.plan_relation(input).await?;
+                        self.repartition_by_range(query, &repartition.partition_exprs, partitions)
+                            .await
+                    } else {
+                        Err(ConnectError::UnsupportedPlan(
+                            "local RepartitionByExpression supports range SortOrder only; hash and partition-id repartitioning are not implemented"
+                                .into(),
+                        ))
+                    }
+                }
+                Some(proto::relation::RelType::Hint(hint)) => {
+                    let input = hint
+                        .input
+                        .as_ref()
+                        .ok_or_else(|| ConnectError::UnsupportedPlan("Hint has no input".into()))?;
+                    // Join and partitioning hints affect distributed physical planning, which
+                    // is not part of the local executor yet; the relational result is unchanged.
+                    self.plan_relation(input).await
+                }
+                Some(proto::relation::RelType::Unpivot(unpivot)) => {
+                    let input = unpivot.input.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("Unpivot has no input".into())
+                    })?;
+                    let query = self.plan_relation(input).await?;
+                    let schema = query.arrow_schema();
+                    let ids = unpivot
+                        .ids
+                        .iter()
+                        .map(|expression| {
+                            let name = connect_named_column(expression)?;
+                            Ok((name, connect_expression(expression, &self.sql)?))
+                        })
+                        .collect::<Result<Vec<_>, ConnectError>>()?;
+                    let values: Vec<String> = match unpivot.values.as_ref() {
+                        Some(values) => values
+                            .values
+                            .iter()
+                            .map(connect_named_column)
+                            .collect::<Result<_, _>>()?,
+                        None => {
+                            let id_names = ids
+                                .iter()
+                                .map(|(name, _)| name.as_str())
+                                .collect::<Vec<_>>();
+                            schema
+                                .fields()
+                                .iter()
+                                .map(|field| field.name().clone())
+                                .filter(|name| !id_names.contains(&name.as_str()))
+                                .collect()
+                        }
+                    };
+                    if values.is_empty() {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "Unpivot requires at least one value column".into(),
+                        ));
+                    }
+                    let mut branches = values.into_iter().map(|name| {
+                        let mut projection = ids
+                            .iter()
+                            .map(|(_, expression)| expression.clone())
+                            .collect::<Vec<_>>();
+                        projection.push(lit(name.clone()).alias(&unpivot.variable_column_name));
+                        projection.push(col(&name).alias(&unpivot.value_column_name));
+                        query.select(projection).map_err(ConnectError::Sql)
+                    });
+                    let Some(result) = branches.next() else {
+                        unreachable!("validated non-empty unpivot values")
+                    };
+                    let mut result_query = result?;
+                    for branch in branches {
+                        result_query = result_query.union(&branch?).map_err(ConnectError::Sql)?;
+                    }
+                    Ok(result_query)
+                }
+                Some(proto::relation::RelType::Transpose(transpose)) => {
+                    let input = transpose.input.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("Transpose has no input".into())
+                    })?;
+                    let query = self.plan_relation(input).await?;
+                    transpose_query(&self.sql, query, &transpose.index_columns).await
+                }
+                Some(proto::relation::RelType::ToSchema(to_schema)) => {
+                    let input = to_schema.input.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("ToSchema has no input".into())
+                    })?;
+                    let desired = to_schema.schema.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("ToSchema has no schema".into())
+                    })?;
+                    let Some(proto::data_type::Kind::Struct(desired)) = desired.kind.as_ref()
+                    else {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "ToSchema requires a struct schema".into(),
+                        ));
+                    };
+                    let query = self.plan_relation(input).await?;
+                    let source_schema = query.arrow_schema();
+                    let mut projection = Vec::with_capacity(desired.fields.len());
+                    for field in &desired.fields {
+                        let source = source_schema.field_with_name(&field.name).map_err(|_| {
+                            ConnectError::UnsupportedPlan(format!(
+                                "ToSchema field {} does not exist in the input",
+                                field.name
+                            ))
+                        })?;
+                        if source.is_nullable() && !field.nullable {
+                            return Err(ConnectError::UnsupportedPlan(format!(
+                                "ToSchema cannot make nullable field {} non-nullable",
+                                field.name
+                            )));
+                        }
+                        let target = field.data_type.as_ref().ok_or_else(|| {
+                            ConnectError::UnsupportedPlan(format!(
+                                "ToSchema field {} has no data type",
+                                field.name
+                            ))
+                        })?;
+                        let target = connect_data_type(target)?;
+                        let expression = col(&field.name);
+                        let expression = if source.data_type() == &target {
+                            expression
+                        } else {
+                            datafusion::logical_expr::expr_fn::cast(expression, target.clone())
+                        };
+                        let expression = if field.nullable && !source.is_nullable() {
+                            // The strict cast above handles conversion errors; this same-type
+                            // try_cast only widens the declared output nullability.
+                            datafusion::logical_expr::expr_fn::try_cast(expression, target)
+                        } else {
+                            expression
+                        };
+                        let metadata = connect_metadata_to_field(field.metadata.as_deref())?;
+                        projection.push(expression.alias_with_metadata(&field.name, metadata));
+                    }
+                    query.select(projection).map_err(ConnectError::Sql)
+                }
+                Some(proto::relation::RelType::Tail(tail)) => {
+                    if tail.limit < 0 {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "Tail limit cannot be negative".into(),
+                        ));
+                    }
+                    let input = tail
+                        .input
+                        .as_ref()
+                        .ok_or_else(|| ConnectError::UnsupportedPlan("Tail has no input".into()))?;
+                    let query = self.plan_relation(input).await?;
+                    let schema = query.arrow_schema();
+                    let batches = query.collect().await?;
+                    let total_rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+                    let take_rows = (tail.limit as usize).min(total_rows);
+                    let start = total_rows - take_rows;
+                    let mut batch_offset = 0usize;
+                    let mut tail_batches = Vec::new();
+                    for batch in batches {
+                        let batch_end = batch_offset + batch.num_rows();
+                        let slice_start = start.max(batch_offset);
+                        let slice_end = total_rows.min(batch_end);
+                        if slice_start < slice_end {
+                            tail_batches.push(
+                                batch.slice(slice_start - batch_offset, slice_end - slice_start),
+                            );
+                        }
+                        batch_offset = batch_end;
+                    }
+                    self.sql
+                        .read_batches(schema, vec![tail_batches])
+                        .map_err(ConnectError::Sql)
+                }
+                Some(proto::relation::RelType::Project(project)) => {
+                    let input = project.input.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan(
+                            "Project without an input is not supported yet".into(),
+                        )
+                    })?;
+                    let mut input = self.plan_relation(input).await?;
+                    let input_field_names = input.column_names();
+                    let input_schema = input.arrow_schema();
+                    let mut explode_generator = None;
+                    for (index, expression) in project.expressions.iter().enumerate() {
+                        if let Some(generator) = project_explode_generator(expression)? {
+                            if explode_generator.is_some() {
+                                return Err(ConnectError::UnsupportedPlan(
+                                    "a native Project can contain only one explode generator"
+                                        .into(),
+                                ));
+                            }
+                            explode_generator = Some((index, generator));
+                        }
+                    }
+                    let explode_temp_column = if let Some((_, generator)) = &explode_generator {
+                        let field = input_schema
+                            .field_with_name(&generator.source_column)
+                            .map_err(|error| ConnectError::UnsupportedPlan(error.to_string()))?;
+                        let is_map = matches!(field.data_type(), ArrowDataType::Map(_, _));
+                        let is_array = matches!(
+                            field.data_type(),
+                            ArrowDataType::List(_)
+                                | ArrowDataType::LargeList(_)
+                                | ArrowDataType::FixedSizeList(_, _)
+                        );
+                        if !is_array && !is_map {
+                            return Err(ConnectError::UnsupportedPlan(format!(
+                                "native {} requires an ARRAY or MAP column, got {}",
+                                if generator.outer {
+                                    "explode_outer"
+                                } else {
+                                    "explode"
+                                },
+                                field.data_type()
+                            )));
+                        }
+                        let mut temporary = "__spark_rust_explode_value".to_string();
+                        let input_names = input.column_names();
+                        while input_names.iter().any(|name| name == &temporary) {
+                            temporary.push('_');
+                        }
+                        let mut unnest_columns = Vec::new();
+                        let key_column = if is_map {
+                            let mut key_column = "__spark_rust_explode_key".to_string();
+                            while input_names.iter().any(|name| name == &key_column)
+                                || key_column == temporary
+                            {
+                                key_column.push('_');
+                            }
+                            let keys = self
+                                .sql
+                                .call_native_function(
+                                    "map_keys",
+                                    vec![col(&generator.source_column)],
+                                )
+                                .map_err(ConnectError::Sql)?;
+                            input = input
+                                .with_column(&key_column, keys)
+                                .map_err(ConnectError::Sql)?;
+                            unnest_columns.push(key_column.clone());
+                            Some(key_column)
+                        } else {
+                            input = input
+                                .with_column(&temporary, col(&generator.source_column))
+                                .map_err(ConnectError::Sql)?;
+                            unnest_columns.push(temporary.clone());
+                            None
+                        };
+                        if is_map {
+                            let mut value_column = temporary.clone();
+                            while input_names.iter().any(|name| name == &value_column)
+                                || key_column.as_ref() == Some(&value_column)
+                            {
+                                value_column.push('_');
+                            }
+                            let values = self
+                                .sql
+                                .call_native_function(
+                                    "map_values",
+                                    vec![col(&generator.source_column)],
+                                )
+                                .map_err(ConnectError::Sql)?;
+                            input = input
+                                .with_column(&value_column, values)
+                                .map_err(ConnectError::Sql)?;
+                            unnest_columns.push(value_column.clone());
+                        }
+                        let position_column = if generator.with_position {
+                            let mut position_column = "__spark_rust_explode_pos".to_string();
+                            while input_names.iter().any(|name| name == &position_column)
+                                || position_column == temporary
+                            {
+                                position_column.push('_');
+                            }
+                            let index_source =
+                                key_column.as_deref().unwrap_or(&generator.source_column);
+                            let indices = self
+                                .sql
+                                .call_native_function(
+                                    "__spark_rust_array_indices",
+                                    vec![col(index_source)],
+                                )
+                                .map_err(ConnectError::Sql)?;
+                            input = input
+                                .with_column(&position_column, indices)
+                                .map_err(ConnectError::Sql)?;
+                            unnest_columns.push(position_column.clone());
+                            Some(position_column)
+                        } else {
+                            None
+                        };
+                        let unnest_columns = unnest_columns
+                            .iter()
+                            .map(String::as_str)
+                            .collect::<Vec<_>>();
+                        input = input
+                            .unnest_columns_with_options(
+                                &unnest_columns,
+                                datafusion::common::UnnestOptions::new().with_null_handling(
+                                    if generator.outer {
+                                        datafusion::common::NullHandling::PreserveAndExpandEmpty
+                                    } else {
+                                        datafusion::common::NullHandling::Drop
+                                    },
+                                ),
+                            )
+                            .map_err(ConnectError::Sql)?;
+                        Some((temporary, key_column, position_column, is_map))
+                    } else {
+                        None
+                    };
+                    let mut expressions = Vec::new();
+                    for (index, expression) in project.expressions.iter().enumerate() {
+                        if let (
+                            Some((generator_index, generator)),
+                            Some((temp_column, key_column, pos_column, is_map)),
+                        ) = (&explode_generator, &explode_temp_column)
+                        {
+                            if index == *generator_index {
+                                let value_output_index = if generator.with_position {
+                                    if *is_map {
+                                        2
+                                    } else {
+                                        1
+                                    }
+                                } else if *is_map {
+                                    1
+                                } else {
+                                    0
+                                };
+                                if generator.with_position {
+                                    let pos_column = pos_column.as_ref().ok_or_else(|| {
+                                        ConnectError::UnsupportedPlan(
+                                            "posexplode position column was not planned".into(),
+                                        )
+                                    })?;
+                                    expressions.push(
+                                        col(pos_column).alias(
+                                            generator
+                                                .aliases
+                                                .first()
+                                                .map(String::as_str)
+                                                .unwrap_or("pos"),
+                                        ),
+                                    );
+                                }
+                                if *is_map {
+                                    let key_column = key_column.as_ref().ok_or_else(|| {
+                                        ConnectError::UnsupportedPlan(
+                                            "MAP generator key column was not planned".into(),
+                                        )
+                                    })?;
+                                    expressions.push(
+                                        col(key_column).alias(
+                                            generator
+                                                .aliases
+                                                .get(if generator.with_position { 1 } else { 0 })
+                                                .map(String::as_str)
+                                                .unwrap_or("key"),
+                                        ),
+                                    );
+                                }
+                                expressions.push(
+                                    col(temp_column).alias(
+                                        generator
+                                            .aliases
+                                            .get(value_output_index)
+                                            .map(String::as_str)
+                                            .unwrap_or(if *is_map { "value" } else { "col" }),
+                                    ),
+                                );
+                                continue;
+                            }
+                        }
+                        match expression.expr_type.as_ref() {
+                            Some(proto::expression::ExprType::UnresolvedStar(_)) => {
+                                expressions.extend(input_field_names.iter().map(|name| col(name)));
+                            }
+                            Some(proto::expression::ExprType::UnresolvedRegex(regex)) => {
+                                let raw_pattern = regex
+                                    .col_name
+                                    .strip_prefix('`')
+                                    .and_then(|pattern| pattern.strip_suffix('`'))
+                                    .unwrap_or(&regex.col_name);
+                                let case_sensitive = self
+                                    .sql
+                                    .get_spark_config("spark.sql.caseSensitive")
+                                    .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+                                let pattern_text = if case_sensitive {
+                                    format!("^(?:{raw_pattern})$")
+                                } else {
+                                    format!("(?i)^(?:{raw_pattern})$")
+                                };
+                                let pattern =
+                                    fancy_regex::Regex::new(&pattern_text).map_err(|error| {
+                                        ConnectError::UnsupportedPlan(format!(
+                                            "invalid column regex {:?}: {error}",
+                                            regex.col_name
+                                        ))
+                                    })?;
+                                for field_name in &input_field_names {
+                                    let Ok(field) = input_schema.field_with_name(field_name) else {
+                                        continue;
+                                    };
+                                    if pattern.is_match(field.name()).map_err(|error| {
+                                        ConnectError::UnsupportedPlan(format!(
+                                            "could not match column regex {:?}: {error}",
+                                            regex.col_name
+                                        ))
+                                    })? {
+                                        expressions.push(col(field.name()));
+                                    }
+                                }
+                            }
+                            _ => expressions.push(connect_project_expression(
+                                expression,
+                                &self.sql,
+                                &input_field_names,
+                            )?),
+                        }
+                    }
+                    input.select(expressions).map_err(ConnectError::Sql)
+                }
+                Some(proto::relation::RelType::WithColumns(with_columns)) => {
+                    let input = with_columns.input.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("WithColumns has no input".into())
+                    })?;
+                    let query = self.plan_relation(input).await?;
+                    let mut columns = Vec::with_capacity(with_columns.aliases.len());
+                    for alias in &with_columns.aliases {
+                        let name = alias.name.last().ok_or_else(|| {
+                            ConnectError::UnsupportedPlan(
+                                "WithColumns alias has no output name".into(),
+                            )
+                        })?;
+                        let expression = alias.expr.as_deref().ok_or_else(|| {
+                            ConnectError::UnsupportedPlan(
+                                "WithColumns alias has no expression".into(),
+                            )
+                        })?;
+                        columns.push((
+                            name.clone(),
+                            connect_expression(expression, &self.sql)?,
+                            connect_metadata_to_field(alias.metadata.as_deref())?,
+                        ));
+                    }
+                    query
+                        .with_columns_with_metadata(columns)
+                        .map_err(ConnectError::Sql)
+                }
+                Some(proto::relation::RelType::WithColumnsRenamed(renamed)) => {
+                    let input = renamed.input.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("WithColumnsRenamed has no input".into())
+                    })?;
+                    let mut query = self.plan_relation(input).await?;
+                    for (old_name, new_name) in &renamed.rename_columns_map {
+                        query = query
+                            .with_column_renamed(old_name, new_name)
+                            .map_err(ConnectError::Sql)?;
+                    }
+                    for rename in &renamed.renames {
+                        query = query
+                            .with_column_renamed(&rename.col_name, &rename.new_col_name)
+                            .map_err(ConnectError::Sql)?;
+                    }
+                    Ok(query)
+                }
+                Some(proto::relation::RelType::ToDf(rename)) => {
+                    let input = rename
+                        .input
+                        .as_ref()
+                        .ok_or_else(|| ConnectError::UnsupportedPlan("ToDF has no input".into()))?;
+                    self.plan_relation(input)
+                        .await?
+                        .rename_columns(&rename.column_names)
+                        .map_err(ConnectError::Sql)
+                }
+                Some(proto::relation::RelType::SubqueryAlias(alias)) => {
+                    let input = alias.input.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("SubqueryAlias has no input".into())
+                    })?;
+                    self.plan_relation(input)
+                        .await?
+                        .alias(&alias.alias)
+                        .map_err(ConnectError::Sql)
+                }
+                Some(proto::relation::RelType::Drop(drop)) => {
+                    let input = drop
+                        .input
+                        .as_ref()
+                        .ok_or_else(|| ConnectError::UnsupportedPlan("Drop has no input".into()))?;
+                    let mut columns = drop.column_names.clone();
+                    for expression in &drop.columns {
+                        match expression.expr_type.as_ref() {
+                            Some(proto::expression::ExprType::UnresolvedAttribute(attribute)) => {
+                                columns.push(attribute.unparsed_identifier.clone());
+                            }
+                            _ => {
+                                return Err(ConnectError::UnsupportedPlan(
+                                    "Drop only supports named columns".into(),
+                                ));
+                            }
+                        }
+                    }
+                    self.plan_relation(input)
+                        .await?
+                        .drop_columns(&columns)
+                        .map_err(ConnectError::Sql)
+                }
+                Some(proto::relation::RelType::FillNa(fill)) => {
+                    let input = fill.input.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("NAFill has no input".into())
+                    })?;
+                    let mut query = self.plan_relation(input).await?;
+                    if fill.values.is_empty() {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "NAFill requires at least one replacement value".into(),
+                        ));
+                    }
+                    if fill.values.len() != 1 && fill.values.len() != fill.cols.len() {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "NAFill replacement count must be one or match the column count".into(),
+                        ));
+                    }
+                    let schema = query.arrow_schema();
+                    let requested_columns = if fill.cols.is_empty() {
+                        query.column_names()
+                    } else {
+                        fill.cols.clone()
+                    };
+                    let case_sensitive = self
+                        .sql
+                        .get_spark_config("spark.sql.caseSensitive")
+                        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+                    let columns = requested_columns
+                        .iter()
+                        .map(|name| {
+                            let matches = schema
+                                .fields()
+                                .iter()
+                                .filter(|field| {
+                                    if case_sensitive {
+                                        field.name() == name
+                                    } else {
+                                        field.name().eq_ignore_ascii_case(name)
+                                    }
+                                })
+                                .collect::<Vec<_>>();
+                            match matches.as_slice() {
+                                [field] => Ok(field.name().clone()),
+                                [] => Err(ConnectError::UnsupportedPlan(format!(
+                                    "NAFill cannot resolve column {name:?}"
+                                ))),
+                                _ => Err(ConnectError::UnsupportedPlan(format!(
+                                    "NAFill column {name:?} is ambiguous"
+                                ))),
+                            }
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    for (index, name) in columns.iter().enumerate() {
+                        let field = schema.field_with_name(name).map_err(|_| {
+                            ConnectError::UnsupportedPlan(format!(
+                                "NAFill cannot resolve column {name:?}"
+                            ))
+                        })?;
+                        let literal = &fill.values[if fill.values.len() == 1 { 0 } else { index }];
+                        let value = connect_literal_scalar(literal)?;
+                        if !na_fill_compatible(&value, field.data_type()) {
+                            continue;
+                        }
+                        let cast_value = datafusion::logical_expr::expr_fn::cast(
+                            lit(value),
+                            field.data_type().clone(),
+                        );
+                        let input_column = col(name);
+                        let input_without_nan = match field.data_type() {
+                            ArrowDataType::Float32 => datafusion::functions::math::nanvl()
+                                .call(vec![input_column, lit(ScalarValue::Float32(None))]),
+                            ArrowDataType::Float64 => datafusion::functions::math::nanvl()
+                                .call(vec![input_column, lit(ScalarValue::Float64(None))]),
+                            ArrowDataType::Float16 => datafusion::functions::math::nanvl()
+                                .call(vec![input_column, lit(ScalarValue::Float16(None))]),
+                            _ => input_column,
+                        };
+                        let expression =
+                            scalar_functions::coalesce(vec![input_without_nan, cast_value]);
+                        query = query
+                            .with_column(name, expression)
+                            .map_err(ConnectError::Sql)?;
+                    }
+                    Ok(query)
+                }
+                Some(proto::relation::RelType::DropNa(drop_na)) => {
+                    let input = drop_na.input.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("NADrop has no input".into())
+                    })?;
+                    let query = self.plan_relation(input).await?;
+                    let columns = if drop_na.cols.is_empty() {
+                        query.column_names()
+                    } else {
+                        drop_na.cols.clone()
+                    };
+                    if columns.is_empty() {
+                        return Ok(query);
+                    }
+                    let schema = query.arrow_schema();
+                    let case_sensitive = self
+                        .sql
+                        .get_spark_config("spark.sql.caseSensitive")
+                        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+                    let columns = columns
+                        .iter()
+                        .map(|name| {
+                            let matches = schema
+                                .fields()
+                                .iter()
+                                .filter(|field| {
+                                    if case_sensitive {
+                                        field.name() == name
+                                    } else {
+                                        field.name().eq_ignore_ascii_case(name)
+                                    }
+                                })
+                                .collect::<Vec<_>>();
+                            match matches.as_slice() {
+                                [field] => Ok(field.name().clone()),
+                                [] => Err(ConnectError::UnsupportedPlan(format!(
+                                    "NADrop cannot resolve column {name:?}"
+                                ))),
+                                _ => Err(ConnectError::UnsupportedPlan(format!(
+                                    "NADrop column {name:?} is ambiguous"
+                                ))),
+                            }
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let threshold = drop_na.min_non_nulls.unwrap_or(columns.len() as i32);
+                    if threshold <= 0 {
+                        return Ok(query);
+                    }
+                    if threshold as usize > columns.len() {
+                        return query.filter(lit(false)).map_err(ConnectError::Sql);
+                    }
+                    let non_null_count = columns.iter().fold(lit(0_i64), |count, name| {
+                        let field = schema
+                            .field_with_name(name)
+                            .expect("resolved NADrop field must exist");
+                        let column = col(name);
+                        let non_null = match field.data_type() {
+                            ArrowDataType::Float16 => datafusion::functions::math::nanvl()
+                                .call(vec![column, lit(ScalarValue::Float16(None))]),
+                            ArrowDataType::Float32 => datafusion::functions::math::nanvl()
+                                .call(vec![column, lit(ScalarValue::Float32(None))]),
+                            ArrowDataType::Float64 => datafusion::functions::math::nanvl()
+                                .call(vec![column, lit(ScalarValue::Float64(None))]),
+                            _ => column,
+                        }
+                        .is_not_null();
+                        count
+                            + datafusion::logical_expr::expr_fn::cast(
+                                non_null,
+                                ArrowDataType::Int64,
+                            )
+                    });
+                    let condition = non_null_count.gt_eq(lit(i64::from(threshold)));
+                    query.filter(condition).map_err(ConnectError::Sql)
+                }
+                Some(proto::relation::RelType::Replace(replace)) => {
+                    let input = replace.input.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("NAReplace has no input".into())
+                    })?;
+                    let mut query = self.plan_relation(input).await?;
+                    let schema = query.arrow_schema();
+                    let requested: Vec<String> = if replace.cols.is_empty() {
+                        schema
+                            .fields()
+                            .iter()
+                            .map(|field| field.name().clone())
+                            .collect::<Vec<_>>()
+                    } else {
+                        replace.cols.clone()
+                    };
+                    let case_sensitive = self
+                        .sql
+                        .get_spark_config("spark.sql.caseSensitive")
+                        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+                    let mut selected = Vec::with_capacity(requested.len());
+                    for requested_name in requested {
+                        let matches = schema
+                            .fields()
+                            .iter()
+                            .filter(|field| {
+                                if case_sensitive {
+                                    field.name() == &requested_name
+                                } else {
+                                    field.name().eq_ignore_ascii_case(&requested_name)
+                                }
+                            })
+                            .collect::<Vec<_>>();
+                        let field = match matches.as_slice() {
+                            [field] => *field,
+                            [] => {
+                                return Err(ConnectError::UnsupportedPlan(format!(
+                                    "NAReplace cannot resolve column {requested_name:?}"
+                                )));
+                            }
+                            _ => {
+                                return Err(ConnectError::UnsupportedPlan(format!(
+                                    "NAReplace column {requested_name:?} is ambiguous"
+                                )));
+                            }
+                        };
+                        if !selected.iter().any(|name| name == field.name()) {
+                            selected.push(field.name().clone());
+                        }
+                    }
+                    for name in selected {
+                        let field = schema
+                            .field_with_name(&name)
+                            .expect("resolved NAReplace field must exist");
+                        let mut builder: Option<
+                            datafusion::logical_expr::conditional_expressions::CaseBuilder,
+                        > = None;
+                        for replacement in &replace.replacements {
+                            let (Some(old), Some(new)) = (
+                                replacement.old_value.as_ref(),
+                                replacement.new_value.as_ref(),
+                            ) else {
+                                return Err(ConnectError::UnsupportedPlan(
+                                    "NAReplace mapping requires old and new values".into(),
+                                ));
+                            };
+                            let old_value = connect_literal_scalar(old)?;
+                            let new_value = connect_literal_scalar(new)?;
+                            if !na_fill_compatible(&old_value, field.data_type())
+                                || !na_fill_compatible(&new_value, field.data_type())
+                            {
+                                continue;
+                            }
+                            let condition = if old_value.is_null() {
+                                col(&name).is_null()
+                            } else {
+                                col(&name).eq(lit(old_value))
+                            };
+                            builder = Some(match builder.take() {
+                                Some(mut current) => current.when(condition, lit(new_value)),
+                                None => datafusion::logical_expr::expr_fn::when(
+                                    condition,
+                                    lit(new_value),
+                                ),
+                            });
+                        }
+                        if let Some(mut builder) = builder {
+                            let expression =
+                                builder.otherwise(col(&name)).map_err(ConnectError::Sql)?;
+                            query = query
+                                .with_column(&name, expression)
+                                .map_err(ConnectError::Sql)?;
+                        }
+                    }
+                    Ok(query)
+                }
+                Some(proto::relation::RelType::Filter(filter)) => {
+                    let input = filter.input.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("Filter has no input".into())
+                    })?;
+                    let condition = filter.condition.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("Filter has no condition".into())
+                    })?;
+                    self.plan_relation(input)
+                        .await?
+                        .filter(connect_expression(condition, &self.sql)?)
+                        .map_err(ConnectError::Sql)
+                }
+                Some(proto::relation::RelType::Limit(limit)) => {
+                    // PySpark Connect 4.3 implements DataFrame.isEmpty as
+                    // select().take(1), so this standard relation carries the
+                    // one-row bound; ExecutePlan responds with ArrowBatch and
+                    // the Python client turns its row count into the boolean.
+                    if limit.limit < 0 {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "negative limit {}",
+                            limit.limit
+                        )));
+                    }
+                    let input = limit.input.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("Limit has no input".into())
+                    })?;
+                    self.plan_relation(input)
+                        .await?
+                        .limit(0, Some(limit.limit as usize))
+                        .map_err(ConnectError::Sql)
+                }
+                Some(proto::relation::RelType::Deduplicate(deduplicate)) => {
+                    if deduplicate.within_watermark.unwrap_or(false) {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "streaming watermark deduplication is not available in the batch engine"
+                                .into(),
+                        ));
+                    }
+                    if deduplicate.all_columns_as_keys == Some(true)
+                        && !deduplicate.column_names.is_empty()
+                    {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "Deduplicate cannot specify both all columns and a subset".into(),
+                        ));
+                    }
+                    let input = deduplicate.input.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("Deduplicate has no input".into())
+                    })?;
+                    self.plan_relation(input)
+                        .await?
+                        .drop_duplicates(&deduplicate.column_names)
+                        .map_err(ConnectError::Sql)
+                }
+                Some(proto::relation::RelType::Sort(sort)) => {
+                    let input = sort
+                        .input
+                        .as_ref()
+                        .ok_or_else(|| ConnectError::UnsupportedPlan("Sort has no input".into()))?;
+                    let expressions = sort
+                        .order
+                        .iter()
+                        .map(|order| connect_sort_order(order, &self.sql))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    self.plan_relation(input)
+                        .await?
+                        .sort(expressions)
+                        .map_err(ConnectError::Sql)
+                }
+                Some(proto::relation::RelType::Offset(offset)) => {
+                    if offset.offset < 0 {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "negative offset {}",
+                            offset.offset
+                        )));
+                    }
+                    let input = offset.input.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("Offset has no input".into())
+                    })?;
+                    self.plan_relation(input)
+                        .await?
+                        .limit(offset.offset as usize, None)
+                        .map_err(ConnectError::Sql)
+                }
+                Some(proto::relation::RelType::SetOp(set_op)) => {
+                    let left = set_op.left_input.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("SetOperation has no left input".into())
+                    })?;
+                    let right = set_op.right_input.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("SetOperation has no right input".into())
+                    })?;
+                    let left = self.plan_relation(left).await?;
+                    let right = self.plan_relation(right).await?;
+                    let all = set_op.is_all.unwrap_or(false);
+                    let by_name = set_op.by_name.unwrap_or(false);
+                    let allow_missing = set_op.allow_missing_columns.unwrap_or(false);
+                    if set_op.set_op_type != 2 && (by_name || allow_missing) {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "by_name and allow_missing_columns are only valid for UNION".into(),
+                        ));
+                    }
+                    if allow_missing && !by_name {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "allow_missing_columns requires UNION BY NAME".into(),
+                        ));
+                    }
+                    if by_name && !allow_missing {
+                        let left_names = left.column_names();
+                        let right_names = right.column_names();
+                        if left_names.len() != right_names.len()
+                            || left_names.iter().any(|name| !right_names.contains(name))
+                        {
+                            return Err(ConnectError::UnsupportedPlan(
+                                "UNION BY NAME requires matching column names unless allow_missing_columns is enabled"
+                                    .into(),
+                            ));
+                        }
+                    }
+                    match set_op.set_op_type {
+                        1 if all => left.intersect(&right).map_err(ConnectError::Sql),
+                        1 => left.intersect_distinct(&right).map_err(ConnectError::Sql),
+                        2 if by_name && all => {
+                            left.union_by_name(&right).map_err(ConnectError::Sql)
+                        }
+                        2 if by_name => left
+                            .union_by_name_distinct(&right)
+                            .map_err(ConnectError::Sql),
+                        2 if all => left.union(&right).map_err(ConnectError::Sql),
+                        2 => left.union_distinct(&right).map_err(ConnectError::Sql),
+                        3 if all => left.except(&right).map_err(ConnectError::Sql),
+                        3 => left.except_distinct(&right).map_err(ConnectError::Sql),
+                        kind => Err(ConnectError::UnsupportedPlan(format!(
+                            "set operation type {kind} is not supported"
+                        ))),
+                    }
+                }
+                Some(proto::relation::RelType::Aggregate(aggregate)) => {
+                    let input = aggregate.input.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("Aggregate has no input".into())
+                    })?;
+                    let query = self.plan_relation(input).await?;
+                    let groups = aggregate
+                        .grouping_expressions
+                        .iter()
+                        .map(|expression| connect_expression(expression, &self.sql))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let aggregates = aggregate
+                        .aggregate_expressions
+                        .iter()
+                        .map(|expression| connect_expression(expression, &self.sql))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let group_type = proto::aggregate::GroupType::try_from(aggregate.group_type)
+                        .map_err(|_| {
+                            ConnectError::UnsupportedPlan(format!(
+                                "Aggregate has unknown group type {}",
+                                aggregate.group_type
+                            ))
+                        })?;
+                    let groups = match group_type {
+                        proto::aggregate::GroupType::Groupby => {
+                            if !aggregate.grouping_sets.is_empty() {
+                                return Err(ConnectError::UnsupportedPlan(
+                                    "GROUPBY aggregate cannot include grouping_sets".into(),
+                                ));
+                            }
+                            groups
+                        }
+                        proto::aggregate::GroupType::Rollup => {
+                            if !aggregate.grouping_sets.is_empty() {
+                                return Err(ConnectError::UnsupportedPlan(
+                                    "ROLLUP aggregate cannot include explicit grouping_sets".into(),
+                                ));
+                            }
+                            vec![datafusion::logical_expr::Expr::GroupingSet(
+                                datafusion::logical_expr::expr::GroupingSet::Rollup(groups),
+                            )]
+                        }
+                        proto::aggregate::GroupType::Cube => {
+                            if !aggregate.grouping_sets.is_empty() {
+                                return Err(ConnectError::UnsupportedPlan(
+                                    "CUBE aggregate cannot include explicit grouping_sets".into(),
+                                ));
+                            }
+                            vec![datafusion::logical_expr::Expr::GroupingSet(
+                                datafusion::logical_expr::expr::GroupingSet::Cube(groups),
+                            )]
+                        }
+                        proto::aggregate::GroupType::GroupingSets => {
+                            let sets = aggregate
+                                .grouping_sets
+                                .iter()
+                                .map(|set| {
+                                    set.grouping_set
+                                        .iter()
+                                        .map(|expression| connect_expression(expression, &self.sql))
+                                        .collect::<Result<Vec<_>, _>>()
+                                })
+                                .collect::<Result<Vec<_>, _>>()?;
+                            if sets.is_empty() {
+                                return Err(ConnectError::UnsupportedPlan(
+                                    "GROUPING_SETS aggregate requires at least one set".into(),
+                                ));
+                            }
+                            vec![datafusion::logical_expr::Expr::GroupingSet(
+                                datafusion::logical_expr::expr::GroupingSet::GroupingSets(sets),
+                            )]
+                        }
+                        proto::aggregate::GroupType::Unspecified => {
+                            return Err(ConnectError::UnsupportedPlan(
+                                "Aggregate group type is unspecified".into(),
+                            ));
+                        }
+                        proto::aggregate::GroupType::Pivot => {
+                            let pivot = aggregate.pivot.as_ref().ok_or_else(|| {
+                                ConnectError::UnsupportedPlan(
+                                    "PIVOT aggregate has no pivot specification".into(),
+                                )
+                            })?;
+                            if !aggregate.grouping_sets.is_empty() {
+                                return Err(ConnectError::UnsupportedPlan(
+                                    "PIVOT aggregate cannot include explicit grouping_sets".into(),
+                                ));
+                            }
+                            let pivot_expression = pivot.col.as_ref().ok_or_else(|| {
+                                ConnectError::UnsupportedPlan(
+                                    "PIVOT aggregate has no pivot column".into(),
+                                )
+                            })?;
+                            let pivot_expression = connect_expression(pivot_expression, &self.sql)?;
+                            let implicit_pivot_values = pivot.values.is_empty();
+                            let pivot_max_values = if implicit_pivot_values {
+                                self.sql
+                                    .get_spark_config("spark.sql.pivotMaxValues")
+                                    .map(|value| {
+                                        value.parse::<i32>().map_err(|_| {
+                                            ConnectError::UnsupportedPlan(format!(
+                                                "spark.sql.pivotMaxValues must be an integer, got {value:?}"
+                                            ))
+                                        })
+                                    })
+                                    .transpose()?
+                                    .unwrap_or(10_000)
+                            } else {
+                                10_000
+                            };
+                            let pivot_values = if implicit_pivot_values {
+                                let batches = query
+                                    .select([pivot_expression.clone()])
+                                    .and_then(|query| query.distinct())
+                                    .and_then(|query| {
+                                        query.sort(vec![pivot_expression.clone().sort(true, true)])
+                                    })
+                                    .map_err(ConnectError::Sql)?
+                                    .collect()
+                                    .await
+                                    .map_err(ConnectError::Sql)?;
+                                let mut values = Vec::new();
+                                for batch in batches {
+                                    for row in 0..batch.num_rows() {
+                                        values.push(ScalarValue::try_from_array(
+                                            batch.column(0),
+                                            row,
+                                        )?);
+                                        if i64::try_from(values.len()).unwrap_or(i64::MAX)
+                                            > i64::from(pivot_max_values)
+                                        {
+                                            return Err(ConnectError::UnsupportedPlan(format!(
+                                                "PIVOT has more than the spark.sql.pivotMaxValues limit of {pivot_max_values} distinct values"
+                                            )));
+                                        }
+                                    }
+                                }
+                                values
+                            } else {
+                                pivot
+                                    .values
+                                    .iter()
+                                    .map(connect_literal_scalar)
+                                    .collect::<Result<Vec<_>, _>>()?
+                            };
+                            if implicit_pivot_values
+                                && i64::try_from(pivot_values.len()).unwrap_or(i64::MAX)
+                                    > i64::from(pivot_max_values)
+                            {
+                                return Err(ConnectError::UnsupportedPlan(format!(
+                                    "PIVOT has {} values; spark.sql.pivotMaxValues is {pivot_max_values}",
+                                    pivot_values.len(),
+                                )));
+                            }
+                            if aggregates.is_empty() {
+                                return Err(ConnectError::UnsupportedPlan(
+                                    "PIVOT requires at least one aggregate expression".into(),
+                                ));
+                            }
+                            let multiple_aggregates = aggregates.len() > 1;
+                            let mut pivot_aggregates = Vec::with_capacity(
+                                pivot_values.len().saturating_mul(aggregates.len()),
+                            );
+                            for value in pivot_values {
+                                let predicate = if value.is_null() {
+                                    pivot_expression.clone().is_null()
+                                } else {
+                                    pivot_expression.clone().eq(lit(value.clone()))
+                                };
+                                let value_name = pivot_value_column_name(&value)?;
+                                for aggregate_expression in &aggregates {
+                                    let aggregate_name = aggregate_expression
+                                        .name_for_alias()
+                                        .map_err(ConnectError::Sql)?;
+                                    let name = if multiple_aggregates {
+                                        format!("{value_name}_{aggregate_name}")
+                                    } else {
+                                        value_name.clone()
+                                    };
+                                    pivot_aggregates.push(
+                                        add_pivot_filter(
+                                            aggregate_expression.clone(),
+                                            predicate.clone(),
+                                        )?
+                                        .alias(name),
+                                    );
+                                }
+                            }
+                            return query
+                                .aggregate(groups, pivot_aggregates)
+                                .map_err(ConnectError::Sql);
+                        }
+                    };
+                    query
+                        .aggregate(groups, aggregates)
+                        .map_err(ConnectError::Sql)
+                }
+                Some(proto::relation::RelType::Join(join)) => {
+                    let left_relation = join.left.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("Join has no left input".into())
+                    })?;
+                    let right_relation = join.right.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("Join has no right input".into())
+                    })?;
+                    let left = self.plan_relation(left_relation).await?;
+                    let right = self.plan_relation(right_relation).await?;
+                    let join_type = connect_join_type(join.join_type)?;
+                    let mut condition = join
+                        .join_condition
+                        .as_ref()
+                        .map(|expression| connect_expression(expression, &self.sql))
+                        .transpose()?;
+                    if join.join_type == 7 && condition.is_none() {
+                        condition = Some(lit(true));
+                    }
+                    let columns: Vec<&str> =
+                        join.using_columns.iter().map(String::as_str).collect();
+                    left.join_using(&right, join_type, &columns, &columns, condition)
+                        .map_err(ConnectError::Sql)
+                }
+                Some(proto::relation::RelType::NearestByJoin(nearest)) => {
+                    self.plan_nearest_by_join(nearest).await
+                }
+                Some(proto::relation::RelType::LateralJoin(join)) => {
+                    let left_relation = join.left.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("LateralJoin has no left input".into())
+                    })?;
+                    let right_relation = join.right.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("LateralJoin has no right input".into())
+                    })?;
+                    if !lateral_right_is_independent_leaf(right_relation) {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "native LateralJoin currently supports only independent right-side leaf relations; correlated right-side plans require Spark Connect plan-reference resolution"
+                                .into(),
+                        ));
+                    }
+                    if !matches!(join.join_type, 1 | 3 | 7) {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "LateralJoin supports inner, left, and cross join types; got {}",
+                            join.join_type
+                        )));
+                    }
+                    let left = self.plan_relation(left_relation).await?;
+                    let right = self.plan_relation(right_relation).await?;
+                    let join_type = connect_join_type(join.join_type)?;
+                    let condition = join
+                        .join_condition
+                        .as_ref()
+                        .map(|expression| connect_expression(expression, &self.sql))
+                        .transpose()?
+                        .or_else(|| Some(lit(true)));
+                    let left_names = left.column_names();
+                    let right_names = right.column_names();
+                    if condition.as_ref().is_some_and(|condition| {
+                        condition.column_refs().iter().any(|column| {
+                            column.relation.is_none()
+                                && left_names.iter().any(|name| name == &column.name)
+                                && right_names.iter().any(|name| name == &column.name)
+                        })
+                    }) {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "LateralJoin conditions with ambiguous unqualified column names require Connect plan-id resolution"
+                                .into(),
+                        ));
+                    }
+                    left.join_using(&right, join_type, &[], &[], condition)
+                        .map_err(ConnectError::Sql)
+                }
+                Some(proto::relation::RelType::Zip(zip)) => {
+                    let left_relation = zip.left.as_deref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("Zip has no left input".into())
+                    })?;
+                    let right_relation = zip.right.as_deref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("Zip has no right input".into())
+                    })?;
+                    if relation_without_outer_projects(left_relation)
+                        != relation_without_outer_projects(right_relation)
+                    {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "Zip inputs must share the same plan after removing outer projects"
+                                .into(),
+                        ));
+                    }
+
+                    let left = self.plan_relation(left_relation).await?;
+                    let right = self.plan_relation(right_relation).await?;
+                    let left_schema = left.arrow_schema();
+                    let right_schema = right.arrow_schema();
+                    let left_partitions = left.collect_partitioned().await?;
+                    let right_partitions = right.collect_partitioned().await?;
+                    if left_partitions.len() != right_partitions.len() {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "Zip inputs have different partition counts: {} and {}",
+                            left_partitions.len(),
+                            right_partitions.len()
+                        )));
+                    }
+
+                    let mut fields = left_schema.fields().iter().cloned().collect::<Vec<_>>();
+                    fields.extend(right_schema.fields().iter().cloned());
+                    let output_schema = Arc::new(Schema::new(fields));
+                    let mut output_partitions = Vec::with_capacity(left_partitions.len());
+                    for (partition_index, (left_batches, right_batches)) in left_partitions
+                        .into_iter()
+                        .zip(right_partitions)
+                        .enumerate()
+                    {
+                        let left_batch = datafusion::arrow::compute::concat_batches(
+                            &left_schema,
+                            &left_batches,
+                        )?;
+                        let right_batch = datafusion::arrow::compute::concat_batches(
+                            &right_schema,
+                            &right_batches,
+                        )?;
+                        if left_batch.num_rows() != right_batch.num_rows() {
+                            return Err(ConnectError::UnsupportedPlan(format!(
+                                "Zip partition {partition_index} has {} left rows and {} right rows",
+                                left_batch.num_rows(),
+                                right_batch.num_rows()
+                            )));
+                        }
+                        let columns = left_batch
+                            .columns()
+                            .iter()
+                            .chain(right_batch.columns())
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        let mut options =
+                            datafusion::arrow::record_batch::RecordBatchOptions::default();
+                        options.row_count = Some(left_batch.num_rows());
+                        output_partitions.push(vec![RecordBatch::try_new_with_options(
+                            Arc::clone(&output_schema),
+                            columns,
+                            &options,
+                        )?]);
+                    }
+                    self.sql
+                        .read_batches(output_schema, output_partitions)
+                        .map_err(ConnectError::Sql)
+                }
+                Some(_) => Err(ConnectError::UnsupportedPlan(
+                    "this relation has not been translated to a native Rust plan yet".into(),
+                )),
+                None => Err(ConnectError::UnsupportedPlan(
+                    "relation type is unset".into(),
+                )),
+            }
+        })
+    }
+
+    async fn encode_query(&self, query: NativeQuery) -> Result<Vec<u8>, ConnectError> {
+        let schema = query.arrow_schema();
+        let batches = query.collect().await?;
+        encode_batches(schema.as_ref(), &batches)
+    }
+
+    /// Executa uma consulta SQL no motor Rust e entrega um stream Arrow IPC.
+    /// A execução permanece lazy até a chamada aqui, assim como uma ação Spark.
+    pub async fn execute_sql_arrow_stream(&self, statement: &str) -> Result<Vec<u8>, ConnectError> {
+        self.encode_query(self.sql.sql(statement).await?).await
+    }
+
+    pub async fn execute_sql(
+        &self,
+        statement: &str,
+    ) -> Result<Vec<datafusion::arrow::record_batch::RecordBatch>, ConnectError> {
+        Ok(self.sql.sql(statement).await?.collect().await?)
+    }
+}
+
+fn crosstab_string(value: &ScalarValue, remove_backticks: bool) -> Result<String, ConnectError> {
+    if value.is_null() {
+        return Ok("null".to_owned());
+    }
+    let value = match value.cast_to(&ArrowDataType::Utf8)? {
+        ScalarValue::Utf8(Some(value)) => value,
+        ScalarValue::LargeUtf8(Some(value)) => value,
+        ScalarValue::Utf8View(Some(value)) => value,
+        converted => Err(ConnectError::UnsupportedPlan(format!(
+            "crosstab could not convert value {value:?} to STRING: {converted:?}"
+        )))?,
+    };
+    Ok(if remove_backticks {
+        value.replace('`', "")
+    } else {
+        value
+    })
+}
+
+fn format_show_string(
+    schema: &Schema,
+    batches: &[RecordBatch],
+    max_rows: usize,
+    truncate: i32,
+    vertical: bool,
+) -> Result<String, ConnectError> {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for batch in batches {
+        for row_index in 0..batch.num_rows() {
+            if rows.len() >= max_rows.saturating_add(1) {
+                break;
+            }
+            let mut row = Vec::with_capacity(batch.num_columns());
+            for column in batch.columns() {
+                row.push(
+                    ScalarValue::try_from_array(column, row_index)
+                        .map_err(ConnectError::Sql)?
+                        .to_string(),
+                );
+            }
+            rows.push(row);
+        }
+    }
+    let truncated_rows = rows.len() > max_rows;
+    rows.truncate(max_rows);
+    let fields = schema.fields();
+    let names: Vec<String> = fields.iter().map(|field| field.name().clone()).collect();
+    let display_value = |value: &str| {
+        if truncate > 0 && value.chars().count() > truncate as usize {
+            let mut prefix: String = value.chars().take(truncate as usize).collect();
+            prefix.push_str("...");
+            prefix
+        } else {
+            value.to_owned()
+        }
+    };
+    if vertical {
+        let mut output = String::new();
+        for (row_index, row) in rows.iter().enumerate() {
+            if row_index > 0 {
+                output.push('\n');
+            }
+            output.push_str(&format!("-RECORD {row_index}-----"));
+            for (name, value) in names.iter().zip(row) {
+                output.push_str(&format!("\n {name} | {}", display_value(value)));
+            }
+        }
+        if truncated_rows {
+            output.push_str(&format!("\nonly showing top {max_rows} rows"));
+        }
+        return Ok(output);
+    }
+
+    let shown: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| row.iter().map(|value| display_value(value)).collect())
+        .collect();
+    let mut widths: Vec<usize> = names.iter().map(|name| name.chars().count()).collect();
+    for row in &shown {
+        for (index, value) in row.iter().enumerate() {
+            widths[index] = widths[index].max(value.chars().count());
+        }
+    }
+    let border = format!(
+        "+{}+",
+        widths
+            .iter()
+            .map(|width| "-".repeat(width + 2))
+            .collect::<Vec<_>>()
+            .join("+")
+    );
+    let right_align = truncate > 0;
+    let render_row = |cells: &[String]| {
+        let rendered = cells
+            .iter()
+            .zip(&widths)
+            .map(|(cell, width)| {
+                if right_align {
+                    format!(" {:>width$} ", cell)
+                } else {
+                    format!(" {:<width$} ", cell)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("|");
+        format!("|{rendered}|")
+    };
+    let mut lines = vec![border.clone(), render_row(&names), border.clone()];
+    lines.extend(shown.iter().map(|row| render_row(row)));
+    lines.push(border);
+    if truncated_rows {
+        lines.push(format!("only showing top {max_rows} rows"));
+    }
+    Ok(lines.join("\n"))
+}
+
+fn na_fill_compatible(value: &ScalarValue, target: &ArrowDataType) -> bool {
+    match value {
+        ScalarValue::Boolean(_) => matches!(target, ArrowDataType::Boolean),
+        ScalarValue::Utf8(_) | ScalarValue::LargeUtf8(_) => matches!(
+            target,
+            ArrowDataType::Utf8
+                | ArrowDataType::LargeUtf8
+                | ArrowDataType::Utf8View
+                | ArrowDataType::Dictionary(_, _)
+        ),
+        ScalarValue::Int8(_)
+        | ScalarValue::Int16(_)
+        | ScalarValue::Int32(_)
+        | ScalarValue::Int64(_)
+        | ScalarValue::UInt8(_)
+        | ScalarValue::UInt16(_)
+        | ScalarValue::UInt32(_)
+        | ScalarValue::UInt64(_)
+        | ScalarValue::Float16(_)
+        | ScalarValue::Float32(_)
+        | ScalarValue::Float64(_) => matches!(
+            target,
+            ArrowDataType::Int8
+                | ArrowDataType::Int16
+                | ArrowDataType::Int32
+                | ArrowDataType::Int64
+                | ArrowDataType::UInt8
+                | ArrowDataType::UInt16
+                | ArrowDataType::UInt32
+                | ArrowDataType::UInt64
+                | ArrowDataType::Float16
+                | ArrowDataType::Float32
+                | ArrowDataType::Float64
+                | ArrowDataType::Decimal128(_, _)
+                | ArrowDataType::Decimal256(_, _)
+        ),
+        _ => false,
+    }
+}
+
+fn frequent_item_add(
+    counters: &mut HashMap<ScalarValue, i64>,
+    value: ScalarValue,
+    increment: i64,
+    capacity: usize,
+) -> Result<(), ConnectError> {
+    if let Some(count) = counters.get_mut(&value) {
+        *count = count.checked_add(increment).ok_or_else(|| {
+            ConnectError::UnsupportedPlan("freqItems counter exceeds BIGINT range".into())
+        })?;
+        return Ok(());
+    }
+
+    if counters.len() < capacity {
+        counters.insert(value, increment);
+        return Ok(());
+    }
+
+    let minimum = counters.values().copied().min().unwrap_or(0);
+    let remaining = increment.checked_sub(minimum).ok_or_else(|| {
+        ConnectError::UnsupportedPlan("freqItems counter exceeds BIGINT range".into())
+    })?;
+    if remaining >= 0 {
+        counters.insert(value, increment);
+        counters.retain(|_, count| *count > minimum);
+        for count in counters.values_mut() {
+            *count -= minimum;
+        }
+    } else {
+        for count in counters.values_mut() {
+            *count -= increment;
+        }
+    }
+    Ok(())
+}
+
+fn relation_without_outer_projects(mut relation: &proto::Relation) -> &proto::Relation {
+    loop {
+        let Some(proto::relation::RelType::Project(project)) = relation.rel_type.as_ref() else {
+            return relation;
+        };
+        let Some(input) = project.input.as_deref() else {
+            return relation;
+        };
+        relation = input;
+    }
+}
+
+/// Restrict the currently supported lateral-join subset to a right input that
+/// cannot carry references to the left plan. Correlated Connect plans require
+/// plan-id and `WithRelations` resolution before building DataFusion's
+/// `LateralSubquery` expression.
+fn lateral_right_is_independent_leaf(relation: &proto::Relation) -> bool {
+    match relation.rel_type.as_ref() {
+        Some(proto::relation::RelType::Read(_))
+        | Some(proto::relation::RelType::LocalRelation(_))
+        | Some(proto::relation::RelType::Range(_)) => true,
+        Some(proto::relation::RelType::SubqueryAlias(alias)) => alias
+            .input
+            .as_deref()
+            .is_some_and(lateral_right_is_independent_leaf),
+        _ => false,
+    }
+}
+
+/// Applies one pivot-value predicate to every aggregate expression below an
+/// expression tree. Spark implements a pivot as one filtered aggregate per
+/// requested value, while DataFusion represents those filters directly on the
+/// aggregate function.
+fn add_pivot_filter(expression: Expr, predicate: Expr) -> Result<Expr, ConnectError> {
+    let mut found_aggregate = false;
+    let transformed = expression
+        .transform_up(|expression| {
+            let Expr::AggregateFunction(mut aggregate) = expression else {
+                return Ok(Transformed::no(expression));
+            };
+            found_aggregate = true;
+            aggregate.params.filter = Some(Box::new(match aggregate.params.filter {
+                Some(filter) => datafusion::logical_expr::and(*filter, predicate.clone()),
+                None => predicate.clone(),
+            }));
+            Ok(Transformed::yes(Expr::AggregateFunction(aggregate)))
+        })?
+        .data;
+    if !found_aggregate {
+        return Err(ConnectError::UnsupportedPlan(
+            "PIVOT aggregate expressions must contain an aggregate function".into(),
+        ));
+    }
+    Ok(transformed)
+}
+
+fn pivot_value_column_name(value: &ScalarValue) -> Result<String, ConnectError> {
+    if value.is_null() {
+        return Ok("null".into());
+    }
+    match value.cast_to(&ArrowDataType::Utf8)? {
+        ScalarValue::Utf8(Some(value)) => Ok(value),
+        other => Ok(other.to_string()),
+    }
+}
+
+fn connect_literal_scalar(
+    literal: &proto::expression::Literal,
+) -> Result<ScalarValue, ConnectError> {
+    match literal.literal_type.as_ref() {
+        Some(proto::expression::literal::LiteralType::Boolean(value)) => {
+            Ok(ScalarValue::Boolean(Some(*value)))
+        }
+        Some(proto::expression::literal::LiteralType::Byte(value)) => {
+            Ok(ScalarValue::Int8(i8::try_from(*value).ok()))
+        }
+        Some(proto::expression::literal::LiteralType::Short(value)) => {
+            Ok(ScalarValue::Int16(i16::try_from(*value).ok()))
+        }
+        Some(proto::expression::literal::LiteralType::Integer(value)) => {
+            Ok(ScalarValue::Int32(Some(*value)))
+        }
+        Some(proto::expression::literal::LiteralType::Long(value)) => {
+            Ok(ScalarValue::Int64(Some(*value)))
+        }
+        Some(proto::expression::literal::LiteralType::Float(value)) => {
+            Ok(ScalarValue::Float32(Some(*value)))
+        }
+        Some(proto::expression::literal::LiteralType::Double(value)) => {
+            Ok(ScalarValue::Float64(Some(*value)))
+        }
+        Some(proto::expression::literal::LiteralType::String(value)) => {
+            Ok(ScalarValue::Utf8(Some(value.clone())))
+        }
+        Some(proto::expression::literal::LiteralType::Null(_)) => {
+            let data_type = literal.data_type.as_ref().ok_or_else(|| {
+                ConnectError::UnsupportedPlan("NULL literal has no data type".into())
+            })?;
+            ScalarValue::try_from(connect_data_type(data_type)?).map_err(ConnectError::Sql)
+        }
+        _ => Err(ConnectError::UnsupportedPlan(
+            "this literal type is not supported yet".into(),
+        )),
+    }
+}
+
+fn observed_metric_name(
+    expression: &proto::Expression,
+    index: usize,
+) -> Result<String, ConnectError> {
+    match expression.expr_type.as_ref() {
+        Some(proto::expression::ExprType::Alias(alias)) if alias.name.len() == 1 => {
+            let name = alias.name[0].trim();
+            if name.is_empty() {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "CollectMetrics expression {index} has an empty alias"
+                )));
+            }
+            Ok(alias.name[0].clone())
+        }
+        _ => Err(ConnectError::UnsupportedPlan(format!(
+            "CollectMetrics expression {index} must have one scalar alias"
+        ))),
+    }
+}
+
+fn scalar_to_connect_literal(
+    value: ScalarValue,
+) -> Result<proto::expression::Literal, ConnectError> {
+    use proto::expression::literal::LiteralType;
+
+    let arrow_type = value.data_type();
+    let data_type = crate::server::arrow_type_to_connect(&arrow_type);
+    let literal_type = match value {
+        ScalarValue::Null
+        | ScalarValue::Boolean(None)
+        | ScalarValue::Int8(None)
+        | ScalarValue::Int16(None)
+        | ScalarValue::Int32(None)
+        | ScalarValue::Int64(None)
+        | ScalarValue::UInt8(None)
+        | ScalarValue::UInt16(None)
+        | ScalarValue::UInt32(None)
+        | ScalarValue::UInt64(None)
+        | ScalarValue::Float16(None)
+        | ScalarValue::Float32(None)
+        | ScalarValue::Float64(None)
+        | ScalarValue::Utf8(None)
+        | ScalarValue::LargeUtf8(None)
+        | ScalarValue::Utf8View(None)
+        | ScalarValue::Decimal32(None, _, _)
+        | ScalarValue::Decimal64(None, _, _)
+        | ScalarValue::Decimal128(None, _, _) => LiteralType::Null(data_type.clone()),
+        ScalarValue::Boolean(Some(value)) => LiteralType::Boolean(value),
+        ScalarValue::Int8(Some(value)) => LiteralType::Byte(i32::from(value)),
+        ScalarValue::Int16(Some(value)) => LiteralType::Short(i32::from(value)),
+        ScalarValue::Int32(Some(value)) => LiteralType::Integer(value),
+        ScalarValue::Int64(Some(value)) => LiteralType::Long(value),
+        ScalarValue::UInt8(Some(value)) => LiteralType::Integer(i32::from(value)),
+        ScalarValue::UInt16(Some(value)) => LiteralType::Integer(i32::from(value)),
+        ScalarValue::UInt32(Some(value)) => LiteralType::Long(i64::from(value)),
+        ScalarValue::UInt64(Some(value)) => {
+            LiteralType::Long(i64::try_from(value).map_err(|_| {
+                ConnectError::UnsupportedPlan("observed UInt64 metric exceeds i64".into())
+            })?)
+        }
+        ScalarValue::Float16(Some(value)) => LiteralType::Float(f32::from(value)),
+        ScalarValue::Float32(Some(value)) => LiteralType::Float(value),
+        ScalarValue::Float64(Some(value)) => LiteralType::Double(value),
+        ScalarValue::Utf8(Some(value))
+        | ScalarValue::LargeUtf8(Some(value))
+        | ScalarValue::Utf8View(Some(value)) => LiteralType::String(value),
+        ScalarValue::Decimal32(Some(value), precision, scale) => LiteralType::Decimal(
+            observed_decimal_literal(i128::from(value), precision, scale),
+        ),
+        ScalarValue::Decimal64(Some(value), precision, scale) => LiteralType::Decimal(
+            observed_decimal_literal(i128::from(value), precision, scale),
+        ),
+        ScalarValue::Decimal128(Some(value), precision, scale) => {
+            LiteralType::Decimal(observed_decimal_literal(value, precision, scale))
+        }
+        other => {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "CollectMetrics result type {:?} is not supported in observed metrics",
+                other.data_type()
+            )));
+        }
+    };
+    let is_null = matches!(&literal_type, LiteralType::Null(_));
+    Ok(proto::expression::Literal {
+        data_type: is_null.then_some(data_type),
+        literal_type: Some(literal_type),
+    })
+}
+
+fn observed_decimal_literal(
+    value: i128,
+    precision: u8,
+    scale: i8,
+) -> proto::expression::literal::Decimal {
+    let negative = value < 0;
+    let mut digits = value.unsigned_abs().to_string();
+    let value = if scale > 0 {
+        let scale = scale as usize;
+        if digits.len() <= scale {
+            let zeros = "0".repeat(scale + 1 - digits.len());
+            digits = format!("{zeros}{digits}");
+        }
+        let decimal_position = digits.len() - scale;
+        digits.insert(decimal_position, '.');
+        digits
+    } else if scale < 0 {
+        digits.push_str(&"0".repeat(scale.unsigned_abs() as usize));
+        digits
+    } else {
+        digits
+    };
+    proto::expression::literal::Decimal {
+        value: if negative { format!("-{value}") } else { value },
+        precision: Some(i32::from(precision)),
+        scale: Some(i32::from(scale)),
+    }
+}
+
+async fn transpose_query(
+    sql: &NativeSession,
+    query: NativeQuery,
+    index_columns: &[proto::Expression],
+) -> Result<NativeQuery, ConnectError> {
+    if index_columns.len() > 1 {
+        return Err(ConnectError::UnsupportedPlan(
+            "native Transpose supports one index column".into(),
+        ));
+    }
+
+    let input_schema = query.arrow_schema();
+    let default_index = input_schema
+        .fields()
+        .first()
+        .ok_or_else(|| ConnectError::UnsupportedPlan("Transpose input has no columns".into()))?
+        .name()
+        .clone();
+    let index_name = match index_columns.first() {
+        Some(expression) => connect_named_column(expression)?,
+        None => default_index,
+    };
+    let index_position = input_schema
+        .fields()
+        .iter()
+        .position(|field| field.name() == &index_name)
+        .ok_or_else(|| {
+            ConnectError::UnsupportedPlan(format!(
+                "Transpose index column {index_name:?} does not exist"
+            ))
+        })?;
+    let value_columns = input_schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != index_position)
+        .map(|(index, field)| (index, field.name().clone(), field.data_type().clone()))
+        .collect::<Vec<_>>();
+
+    let transpose_max_values = sql
+        .get_spark_config("spark.sql.transposeMaxValues")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(500);
+    let distinct_batches = query
+        .clone()
+        .select([col(&index_name)])?
+        .filter(col(&index_name).is_not_null())?
+        .distinct()?
+        .sort(vec![col(&index_name).sort(true, true)])?
+        .collect()
+        .await?;
+    let mut index_values = Vec::new();
+    for batch in distinct_batches {
+        for row in 0..batch.num_rows() {
+            if index_values.len() >= transpose_max_values {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "Transpose has more than spark.sql.transposeMaxValues={transpose_max_values} distinct index values"
+                )));
+            }
+            index_values.push(ScalarValue::try_from_array(batch.column(0), row)?);
+        }
+    }
+
+    let mut output_names = Vec::with_capacity(index_values.len());
+    let mut unique_names = std::collections::HashSet::new();
+    for value in &index_values {
+        let name = match value.cast_to(&ArrowDataType::Utf8)? {
+            ScalarValue::Utf8(Some(name))
+            | ScalarValue::LargeUtf8(Some(name))
+            | ScalarValue::Utf8View(Some(name)) => name,
+            other => other.to_string(),
+        };
+        if !unique_names.insert(name.clone()) {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "Transpose index values produce duplicate output column name {name:?}"
+            )));
+        }
+        output_names.push(name);
+    }
+
+    let value_type = if value_columns.is_empty() {
+        ArrowDataType::Null
+    } else {
+        let input_types = value_columns
+            .iter()
+            .map(|(_, _, data_type)| data_type.clone())
+            .collect::<Vec<_>>();
+        datafusion::logical_expr::type_coercion::binary::type_union_resolution(&input_types)
+            .ok_or_else(|| {
+                ConnectError::UnsupportedPlan(format!(
+                    "Transpose value columns have no common type: {:?}",
+                    input_types
+                ))
+            })?
+    };
+
+    let input_batches = query.collect().await?;
+    let mut value_maps = (0..value_columns.len())
+        .map(|_| HashMap::<ScalarValue, ScalarValue>::new())
+        .collect::<Vec<_>>();
+    for batch in &input_batches {
+        for row in 0..batch.num_rows() {
+            let index_value = ScalarValue::try_from_array(batch.column(index_position), row)?;
+            if index_value.is_null() {
+                continue;
+            }
+            for (value_position, (source_position, _, _)) in value_columns.iter().enumerate() {
+                let value = ScalarValue::try_from_array(batch.column(*source_position), row)?
+                    .cast_to(&value_type)?;
+                value_maps[value_position]
+                    .entry(index_value.clone())
+                    .or_insert(value);
+            }
+        }
+    }
+
+    let mut fields = Vec::with_capacity(output_names.len() + 1);
+    fields.push(Field::new("key", ArrowDataType::Utf8, false));
+    fields.extend(
+        output_names
+            .iter()
+            .map(|name| Field::new(name, value_type.clone(), true)),
+    );
+    let schema = Arc::new(Schema::new(fields));
+    let null_value = ScalarValue::try_new_null(&value_type)?;
+    let mut columns = vec![Arc::new(StringArray::from(
+        value_columns
+            .iter()
+            .map(|(_, name, _)| name.clone())
+            .collect::<Vec<_>>(),
+    )) as datafusion::arrow::array::ArrayRef];
+    for index_value in &index_values {
+        let values = value_maps
+            .iter()
+            .map(|value_map| {
+                value_map
+                    .get(index_value)
+                    .cloned()
+                    .unwrap_or_else(|| null_value.clone())
+            })
+            .collect::<Vec<_>>();
+        columns.push(ScalarValue::iter_to_array(values)?);
+    }
+    let batch = RecordBatch::try_new(schema.clone(), columns)?;
+    sql.read_batch(batch).map_err(ConnectError::Sql)
+}
+
+fn connect_named_column(expression: &proto::Expression) -> Result<String, ConnectError> {
+    match expression.expr_type.as_ref() {
+        Some(proto::expression::ExprType::UnresolvedAttribute(attribute)) => {
+            Ok(attribute.unparsed_identifier.clone())
+        }
+        Some(proto::expression::ExprType::Alias(alias)) => alias
+            .name
+            .last()
+            .cloned()
+            .ok_or_else(|| ConnectError::UnsupportedPlan("column alias has no name".into())),
+        _ => Err(ConnectError::UnsupportedPlan(
+            "this operation requires named columns".into(),
+        )),
+    }
+}
+
+fn connect_metadata_to_arrow(
+    metadata: Option<&str>,
+) -> Result<HashMap<String, String>, ConnectError> {
+    let Some(metadata) = metadata else {
+        return Ok(HashMap::new());
+    };
+    let value: serde_json::Value = serde_json::from_str(metadata).map_err(|error| {
+        ConnectError::UnsupportedPlan(format!("invalid Connect field metadata JSON: {error}"))
+    })?;
+    if !value.is_object() {
+        return Err(ConnectError::UnsupportedPlan(
+            "Connect field metadata must be a JSON object".into(),
+        ));
+    }
+    Ok(HashMap::from([(
+        CONNECT_METADATA_JSON_KEY.to_owned(),
+        metadata.to_owned(),
+    )]))
+}
+
+fn connect_metadata_to_field(
+    metadata: Option<&str>,
+) -> Result<Option<FieldMetadata>, ConnectError> {
+    let metadata = connect_metadata_to_arrow(metadata)?;
+    Ok((!metadata.is_empty()).then(|| FieldMetadata::from(metadata)))
+}
+
+pub(crate) fn arrow_metadata_to_connect(
+    metadata: &datafusion::arrow::datatypes::Metadata,
+) -> Option<String> {
+    let entries = metadata
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<HashMap<_, _>>();
+    if let Some(json) = entries.get(CONNECT_METADATA_JSON_KEY) {
+        return Some(json.clone());
+    }
+    if entries.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&entries).ok()
+    }
+}
+
+fn option_bool(options: &HashMap<String, &str>, name: &str) -> Result<Option<bool>, ConnectError> {
+    let Some(value) = options.get(name) else {
+        return Ok(None);
+    };
+    match value.to_ascii_lowercase().as_str() {
+        "true" => Ok(Some(true)),
+        "false" => Ok(Some(false)),
+        _ => Err(ConnectError::UnsupportedPlan(format!(
+            "CSV option {name} must be true or false"
+        ))),
+    }
+}
+
+fn option_char(
+    options: &HashMap<String, &str>,
+    names: &[&str],
+    default: u8,
+) -> Result<u8, ConnectError> {
+    let Some((name, value)) = names
+        .iter()
+        .find_map(|name| options.get(*name).map(|value| (*name, *value)))
+    else {
+        return Ok(default);
+    };
+    Ok(parse_option_char(name, value)?.unwrap_or(0))
+}
+
+fn option_char_optional(
+    options: &HashMap<String, &str>,
+    name: &str,
+) -> Result<Option<u8>, ConnectError> {
+    options
+        .get(name)
+        .map(|value| parse_option_char(name, value))
+        .unwrap_or(Ok(None))
+}
+
+fn parse_option_char(name: &str, value: &str) -> Result<Option<u8>, ConnectError> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let mut bytes = value.bytes();
+    let Some(byte) = bytes.next() else {
+        return Ok(None);
+    };
+    if bytes.next().is_some() {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "CSV option {name} must contain a single-byte character"
+        )));
+    }
+    Ok(Some(byte))
+}
+
+fn validate_csv_options(options: &HashMap<String, &str>) -> Result<(), ConnectError> {
+    const SUPPORTED: &[&str] = &[
+        "sep",
+        "delimiter",
+        "header",
+        "inferschema",
+        "quote",
+        "escape",
+        "comment",
+        "multiline",
+        "linesep",
+        "nullvalue",
+        "encoding",
+    ];
+    if let Some(option) = options
+        .keys()
+        .find(|key| !SUPPORTED.contains(&key.as_str()))
+    {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "native CSV reader does not implement option {option}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_json_options(options: &HashMap<String, &str>) -> Result<(), ConnectError> {
+    const SUPPORTED: &[&str] = &["multiline", "inferschema"];
+    if let Some(option) = options
+        .keys()
+        .find(|key| !SUPPORTED.contains(&key.as_str()))
+    {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "native JSON reader does not implement option {option}"
+        )));
+    }
+    Ok(())
+}
+
+fn escape_regex(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        if matches!(
+            character,
+            '\\' | '.' | '^' | '$' | '|' | '?' | '*' | '+' | '(' | ')' | '[' | ']' | '{' | '}'
+        ) {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
+}
+
+fn parse_spark_schema(schema_text: &str) -> Result<SchemaRef, ConnectError> {
+    if schema_text.trim_start().starts_with('{') {
+        return parse_spark_schema_json(schema_text);
+    }
+    let definitions = split_top_level(schema_text, ',')?;
+    if definitions.is_empty() {
+        return Err(ConnectError::UnsupportedPlan(
+            "native data source DDL schema has no fields".into(),
+        ));
+    }
+    let fields = definitions
+        .iter()
+        .map(|definition| parse_spark_ddl_field(definition))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Arc::new(Schema::new(fields)))
+}
+
+/// Applies an explicit Spark data-source schema by field name. ORC reads use
+/// the file schema for decoding, then reorder/cast requested columns and fill
+/// absent columns with typed NULL values, matching Spark's schema-on-read
+/// behavior for a single file.
+fn apply_data_source_schema(
+    session: &NativeSession,
+    query: NativeQuery,
+    requested: SchemaRef,
+) -> Result<NativeQuery, ConnectError> {
+    let input_schema = query.arrow_schema();
+    let case_sensitive = session
+        .get_spark_config("spark.sql.caseSensitive")
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    let mut expressions = Vec::with_capacity(requested.fields().len());
+    for requested_field in requested.fields() {
+        let matches = input_schema
+            .fields()
+            .iter()
+            .filter(|field| {
+                if case_sensitive {
+                    field.name() == requested_field.name()
+                } else {
+                    field.name().eq_ignore_ascii_case(requested_field.name())
+                }
+            })
+            .collect::<Vec<_>>();
+        let expression = match matches.as_slice() {
+            [field] => col(field.name()),
+            [] => lit(ScalarValue::Null),
+            _ => {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "ORC schema field {:?} is ambiguous under spark.sql.caseSensitive={case_sensitive}",
+                    requested_field.name()
+                )));
+            }
+        };
+        expressions.push(
+            datafusion::logical_expr::expr_fn::cast(
+                expression,
+                requested_field.data_type().clone(),
+            )
+            .alias(requested_field.name()),
+        );
+    }
+    query.select(expressions).map_err(ConnectError::Sql)
+}
+
+fn parse_spark_schema_json(schema_json: &str) -> Result<SchemaRef, ConnectError> {
+    let value: serde_json::Value = serde_json::from_str(schema_json).map_err(|error| {
+        ConnectError::UnsupportedPlan(format!(
+            "native data source schema must be Spark StructType JSON: {error}"
+        ))
+    })?;
+    if value.get("type").and_then(serde_json::Value::as_str) != Some("struct") {
+        return Err(ConnectError::UnsupportedPlan(
+            "native data source schema JSON must have top-level type struct".into(),
+        ));
+    }
+    let fields = value
+        .get("fields")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            ConnectError::UnsupportedPlan(
+                "native data source schema JSON must describe a struct with fields".into(),
+            )
+        })?;
+    let fields = fields
+        .iter()
+        .map(parse_spark_schema_field)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Arc::new(Schema::new(fields)))
+}
+
+fn schema_fields_to_ddl(
+    fields: &datafusion::arrow::datatypes::Fields,
+) -> Result<String, ConnectError> {
+    fields
+        .iter()
+        .map(|field| {
+            let mut definition = format!(
+                "{} {}",
+                quote_ddl_identifier(field.name()),
+                arrow_type_to_spark_ddl(field.data_type())?
+            );
+            if !field.is_nullable() {
+                definition.push_str(" NOT NULL");
+            }
+            Ok(definition)
+        })
+        .collect::<Result<Vec<_>, ConnectError>>()
+        .map(|definitions| definitions.join(", "))
+}
+
+fn quote_ddl_identifier(identifier: &str) -> String {
+    if !identifier.is_empty()
+        && identifier
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '_')
+        && identifier
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_alphabetic() || character == '_')
+    {
+        identifier.to_owned()
+    } else {
+        format!("`{}`", identifier.replace('`', "``"))
+    }
+}
+
+fn arrow_type_to_spark_ddl(data_type: &ArrowDataType) -> Result<String, ConnectError> {
+    use ArrowDataType as DataType;
+    let ddl = match data_type {
+        DataType::Null => "void".to_owned(),
+        DataType::Boolean => "boolean".to_owned(),
+        DataType::Int8 => "tinyint".to_owned(),
+        DataType::Int16 => "smallint".to_owned(),
+        DataType::Int32 => "int".to_owned(),
+        DataType::Int64 => "bigint".to_owned(),
+        DataType::Float32 => "float".to_owned(),
+        DataType::Float64 => "double".to_owned(),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "string".to_owned(),
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => "binary".to_owned(),
+        DataType::Date32 | DataType::Date64 => "date".to_owned(),
+        DataType::Timestamp(_, Some(_)) => "timestamp".to_owned(),
+        DataType::Timestamp(_, None) => "timestamp_ntz".to_owned(),
+        DataType::Decimal128(precision, scale) => format!("decimal({precision},{scale})"),
+        DataType::Decimal256(precision, scale) => format!("decimal({precision},{scale})"),
+        DataType::List(field) | DataType::LargeList(field) | DataType::ListView(field) => {
+            format!("array<{}>", arrow_type_to_spark_ddl(field.data_type())?)
+        }
+        DataType::FixedSizeList(field, _) => {
+            format!("array<{}>", arrow_type_to_spark_ddl(field.data_type())?)
+        }
+        DataType::Struct(fields) => format!("struct<{}>", schema_fields_to_ddl(fields)?),
+        DataType::Map(entries, _) => match entries.data_type() {
+            DataType::Struct(fields) if fields.len() == 2 => format!(
+                "map<{},{}>",
+                arrow_type_to_spark_ddl(fields[0].data_type())?,
+                arrow_type_to_spark_ddl(fields[1].data_type())?
+            ),
+            _ => {
+                return Err(ConnectError::UnsupportedPlan(
+                    "cannot convert malformed Arrow map schema to Spark DDL".into(),
+                ));
+            }
+        },
+        DataType::Time32(_) | DataType::Time64(_) => "time".to_owned(),
+        other => {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "native JSON-to-DDL does not support Arrow type {other:?}"
+            )));
+        }
+    };
+    Ok(ddl)
+}
+
+fn parse_spark_ddl_field(definition: &str) -> Result<Field, ConnectError> {
+    let (name, type_text) = parse_ddl_identifier_and_rest(definition.trim())?;
+    let upper = type_text.to_ascii_uppercase();
+    let nullable = !upper.ends_with(" NOT NULL");
+    let type_text = if nullable {
+        type_text.trim()
+    } else {
+        type_text[..type_text.len() - " NOT NULL".len()].trim()
+    };
+    Ok(Field::new(name, parse_spark_ddl_type(type_text)?, nullable))
+}
+
+fn parse_ddl_identifier_and_rest(input: &str) -> Result<(String, &str), ConnectError> {
+    let Some(first) = input.chars().next() else {
+        return Err(ConnectError::UnsupportedPlan(
+            "empty field in DDL schema".into(),
+        ));
+    };
+    if first == '`' || first == '"' {
+        let mut name = String::new();
+        let mut chars = input[1..].char_indices().peekable();
+        while let Some((offset, character)) = chars.next() {
+            if character == first {
+                if chars.peek().is_some_and(|(_, next)| *next == first) {
+                    chars.next();
+                    name.push(first);
+                    continue;
+                }
+                let end = 1 + offset + character.len_utf8();
+                let rest = input[end..].trim_start();
+                if rest.is_empty() {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "DDL schema field has no data type".into(),
+                    ));
+                }
+                return Ok((name, rest));
+            }
+            name.push(character);
+        }
+        return Err(ConnectError::UnsupportedPlan(
+            "unterminated quoted field name in DDL schema".into(),
+        ));
+    }
+    let split = input
+        .find(char::is_whitespace)
+        .ok_or_else(|| ConnectError::UnsupportedPlan("DDL schema field has no data type".into()))?;
+    Ok((input[..split].to_owned(), input[split..].trim_start()))
+}
+
+fn parse_spark_ddl_type(type_text: &str) -> Result<ArrowDataType, ConnectError> {
+    let type_text = type_text.trim();
+    let lower = type_text.to_ascii_lowercase();
+    if let Some(inner) = strip_type_arguments(type_text, "array") {
+        let element_type = parse_spark_ddl_type(inner)?;
+        return Ok(ArrowDataType::List(Arc::new(Field::new(
+            "element",
+            element_type,
+            true,
+        ))));
+    }
+    if let Some(inner) = strip_type_arguments(type_text, "map") {
+        let parts = split_top_level(inner, ',')?;
+        if parts.len() != 2 {
+            return Err(ConnectError::UnsupportedPlan(
+                "DDL map type requires key and value types".into(),
+            ));
+        }
+        let entries = ArrowDataType::Struct(
+            vec![
+                Arc::new(Field::new("key", parse_spark_ddl_type(parts[0])?, false)),
+                Arc::new(Field::new("value", parse_spark_ddl_type(parts[1])?, true)),
+            ]
+            .into(),
+        );
+        return Ok(ArrowDataType::Map(
+            Arc::new(Field::new("entries", entries, false)),
+            false,
+        ));
+    }
+    if let Some(inner) = strip_type_arguments(type_text, "struct") {
+        let fields = split_top_level(inner, ',')?
+            .iter()
+            .map(|field| {
+                let colon = find_top_level_delimiter(field, ':').ok_or_else(|| {
+                    ConnectError::UnsupportedPlan(format!(
+                        "invalid nested struct field in DDL type: {field}"
+                    ))
+                })?;
+                let nested_definition =
+                    format!("{} {}", field[..colon].trim(), &field[colon + 1..]);
+                let (name, trailing) = parse_ddl_identifier_and_rest(&nested_definition)?;
+                if !trailing
+                    .trim()
+                    .eq_ignore_ascii_case(field[colon + 1..].trim())
+                {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "invalid nested struct field in DDL type: {field}"
+                    )));
+                }
+                let field_type = parse_spark_ddl_type(field[colon + 1..].trim())?;
+                Ok(Arc::new(Field::new(name, field_type, true)))
+            })
+            .collect::<Result<Vec<_>, ConnectError>>()?;
+        return Ok(ArrowDataType::Struct(fields.into()));
+    }
+    if lower == "decimal" || lower == "numeric" {
+        return Ok(ArrowDataType::Decimal128(10, 0));
+    }
+    parse_spark_json_type(&serde_json::Value::String(lower))
+}
+
+fn strip_type_arguments<'a>(type_text: &'a str, name: &str) -> Option<&'a str> {
+    let type_text = type_text.trim();
+    let (prefix, suffix) = type_text.split_at_checked(name.len())?;
+    if !prefix.eq_ignore_ascii_case(name) {
+        return None;
+    }
+    suffix.trim().strip_prefix('<')?.strip_suffix('>')
+}
+
+fn split_top_level(input: &str, delimiter: char) -> Result<Vec<&str>, ConnectError> {
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut depth = 0i32;
+    let mut quote = None;
+    let mut chars = input.char_indices().peekable();
+    while let Some((index, character)) = chars.next() {
+        if let Some(active_quote) = quote {
+            if character == active_quote {
+                if chars.peek().is_some_and(|(_, next)| *next == active_quote) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+        match character {
+            '`' | '"' | '\'' => quote = Some(character),
+            '<' | '(' => depth += 1,
+            '>' | ')' => depth -= 1,
+            _ if character == delimiter && depth == 0 => {
+                let segment = input[start..index].trim();
+                if segment.is_empty() {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "empty field in DDL schema".into(),
+                    ));
+                }
+                segments.push(segment);
+                start = index + character.len_utf8();
+            }
+            _ => {}
+        }
+        if depth < 0 {
+            return Err(ConnectError::UnsupportedPlan(
+                "unbalanced brackets in DDL schema".into(),
+            ));
+        }
+    }
+    if quote.is_some() || depth != 0 {
+        return Err(ConnectError::UnsupportedPlan(
+            "unbalanced quotes or brackets in DDL schema".into(),
+        ));
+    }
+    let segment = input[start..].trim();
+    if !segment.is_empty() {
+        segments.push(segment);
+    } else if !input.trim().is_empty() {
+        return Err(ConnectError::UnsupportedPlan(
+            "empty field in DDL schema".into(),
+        ));
+    }
+    Ok(segments)
+}
+
+fn find_top_level_delimiter(input: &str, delimiter: char) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut quote = None;
+    let mut chars = input.char_indices().peekable();
+    while let Some((index, character)) = chars.next() {
+        if let Some(active_quote) = quote {
+            if character == active_quote {
+                if chars.peek().is_some_and(|(_, next)| *next == active_quote) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+        match character {
+            '`' | '"' | '\'' => quote = Some(character),
+            '<' | '(' => depth += 1,
+            '>' | ')' => depth -= 1,
+            _ if character == delimiter && depth == 0 => return Some(index),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_spark_schema_field(field: &serde_json::Value) -> Result<Field, ConnectError> {
+    let name = field
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| ConnectError::UnsupportedPlan("schema field has no name".into()))?;
+    let data_type = field
+        .get("type")
+        .ok_or_else(|| ConnectError::UnsupportedPlan(format!("schema field {name} has no type")))?;
+    let nullable = field
+        .get("nullable")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let metadata = field.get("metadata").map(|metadata| metadata.to_string());
+    let arrow_metadata = connect_metadata_to_arrow(metadata.as_deref())?;
+    Ok(Field::new(name, parse_spark_json_type(data_type)?, nullable).with_metadata(arrow_metadata))
+}
+
+fn parse_spark_json_type(value: &serde_json::Value) -> Result<ArrowDataType, ConnectError> {
+    use ArrowDataType as DataType;
+    if let Some(type_name) = value.as_str() {
+        let lower = type_name.to_ascii_lowercase();
+        return match lower.as_str() {
+            "null" | "void" => Ok(DataType::Null),
+            "boolean" => Ok(DataType::Boolean),
+            "byte" | "tinyint" => Ok(DataType::Int8),
+            "short" | "smallint" => Ok(DataType::Int16),
+            "integer" | "int" => Ok(DataType::Int32),
+            "long" | "bigint" => Ok(DataType::Int64),
+            "float" => Ok(DataType::Float32),
+            "double" => Ok(DataType::Float64),
+            "string" => Ok(DataType::Utf8),
+            "binary" => Ok(DataType::Binary),
+            "date" => Ok(DataType::Date32),
+            "timestamp" | "timestamp_ltz" => Ok(DataType::Timestamp(
+                TimeUnit::Microsecond,
+                Some("UTC".into()),
+            )),
+            "timestamp_ntz" => Ok(DataType::Timestamp(TimeUnit::Microsecond, None)),
+            "time" => Ok(DataType::Time64(TimeUnit::Microsecond)),
+            "calendarinterval" | "interval" => Ok(DataType::Interval(IntervalUnit::MonthDayNano)),
+            _ if lower.starts_with("char(") || lower.starts_with("varchar(") => Ok(DataType::Utf8),
+            _ if lower.starts_with("decimal(") => parse_decimal_type(&lower),
+            _ => Err(ConnectError::UnsupportedPlan(format!(
+                "native data source schema type {type_name} is not supported"
+            ))),
+        };
+    }
+
+    match value.get("type").and_then(serde_json::Value::as_str) {
+        Some("struct") => {
+            let fields = value
+                .get("fields")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| {
+                    ConnectError::UnsupportedPlan("nested struct schema has no fields".into())
+                })?
+                .iter()
+                .map(parse_spark_schema_field)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(DataType::Struct(fields.into()))
+        }
+        Some("array") => {
+            let element_type = value.get("elementType").ok_or_else(|| {
+                ConnectError::UnsupportedPlan("array schema has no elementType".into())
+            })?;
+            let contains_null = value
+                .get("containsNull")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            Ok(DataType::List(Arc::new(Field::new(
+                "element",
+                parse_spark_json_type(element_type)?,
+                contains_null,
+            ))))
+        }
+        Some("map") => {
+            let key_type = value
+                .get("keyType")
+                .ok_or_else(|| ConnectError::UnsupportedPlan("map schema has no keyType".into()))?;
+            let value_type = value.get("valueType").ok_or_else(|| {
+                ConnectError::UnsupportedPlan("map schema has no valueType".into())
+            })?;
+            let value_nullable = value
+                .get("valueContainsNull")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            let entries = DataType::Struct(
+                vec![
+                    Arc::new(Field::new("key", parse_spark_json_type(key_type)?, false)),
+                    Arc::new(Field::new(
+                        "value",
+                        parse_spark_json_type(value_type)?,
+                        value_nullable,
+                    )),
+                ]
+                .into(),
+            );
+            Ok(DataType::Map(
+                Arc::new(Field::new("entries", entries, false)),
+                false,
+            ))
+        }
+        Some(type_name) => Err(ConnectError::UnsupportedPlan(format!(
+            "native data source schema type {type_name} is not supported"
+        ))),
+        None => Err(ConnectError::UnsupportedPlan(
+            "native data source schema type must be a name or a complex type object".into(),
+        )),
+    }
+}
+
+fn parse_decimal_type(type_name: &str) -> Result<ArrowDataType, ConnectError> {
+    let parameters = type_name
+        .strip_prefix("decimal(")
+        .and_then(|value| value.strip_suffix(')'))
+        .ok_or_else(|| ConnectError::UnsupportedPlan("invalid decimal schema type".into()))?;
+    let (precision, scale) = parameters.split_once(',').ok_or_else(|| {
+        ConnectError::UnsupportedPlan("decimal schema type requires precision and scale".into())
+    })?;
+    let precision = precision
+        .trim()
+        .parse::<u8>()
+        .map_err(|_| ConnectError::UnsupportedPlan("invalid decimal precision in schema".into()))?;
+    let scale = scale
+        .trim()
+        .parse::<i8>()
+        .map_err(|_| ConnectError::UnsupportedPlan("invalid decimal scale in schema".into()))?;
+    Ok(ArrowDataType::Decimal128(precision, scale))
+}
+
+fn sample_arrow_batches(
+    schema: &datafusion::arrow::datatypes::SchemaRef,
+    partitions: Vec<Vec<RecordBatch>>,
+    sample: &proto::Sample,
+) -> Result<Vec<Vec<RecordBatch>>, ConnectError> {
+    let lower = sample.lower_bound;
+    let upper = sample.upper_bound;
+    let with_replacement = sample.with_replacement.unwrap_or(false);
+    if !lower.is_finite() || !upper.is_finite() || lower < 0.0 || lower > upper {
+        return Err(ConnectError::UnsupportedPlan(
+            "Sample bounds must be finite, non-negative, and ordered".into(),
+        ));
+    }
+    if with_replacement {
+        if lower != 0.0 {
+            return Err(ConnectError::UnsupportedPlan(
+                "sampling with replacement requires a zero lower bound".into(),
+            ));
+        }
+    } else if upper > 1.0 {
+        return Err(ConnectError::UnsupportedPlan(
+            "sampling without replacement requires an upper bound at most one".into(),
+        ));
+    }
+
+    let seed = sample.seed.unwrap_or_else(|| rand::random::<i64>());
+    let mut java_rng = JavaRandom::new(seed);
+    let mut output = Vec::with_capacity(partitions.len());
+    for (partition_index, batches) in partitions.into_iter().enumerate() {
+        // Spark's randomSplit uses seed + partition index; ordinary sample derives
+        // a distinct partition seed from java.util.Random(seed).
+        let partition_seed = if sample.deterministic_order {
+            seed.wrapping_add(partition_index as i64)
+        } else {
+            java_rng.next_long()
+        };
+        let mut rng = SparkXorShiftRandom::new(partition_seed);
+        let fraction = upper - lower;
+        let mut bernoulli_gap =
+            (!with_replacement && !sample.deterministic_order && fraction > 0.0 && fraction <= 0.4)
+                .then(|| GapSampling::new(fraction, &mut rng));
+        let mut poisson_gap = (with_replacement && fraction > 0.0 && fraction <= 0.4)
+            .then(|| GapSamplingReplacement::new(fraction, &mut rng));
+        let mut output_partition = Vec::with_capacity(batches.len());
+        for batch in batches {
+            let mut indices = Vec::new();
+            for row in 0..batch.num_rows() {
+                let copies = if with_replacement {
+                    if let Some(gap) = poisson_gap.as_mut() {
+                        gap.sample(&mut rng)?
+                    } else {
+                        poisson_sample_count(&mut rng, fraction)?
+                    }
+                } else if sample.deterministic_order {
+                    let value = rng.next_double();
+                    usize::from(value >= lower && value < upper)
+                } else if fraction <= 0.0 {
+                    0
+                } else if fraction >= 1.0 {
+                    1
+                } else if let Some(gap) = bernoulli_gap.as_mut() {
+                    gap.sample(&mut rng)
+                } else {
+                    usize::from(rng.next_double() <= fraction)
+                };
+                if copies == 0 {
+                    continue;
+                }
+                let index = u32::try_from(row).map_err(|_| {
+                    ConnectError::UnsupportedPlan("sample batch exceeds Arrow index range".into())
+                })?;
+                indices.try_reserve(copies).map_err(|error| {
+                    ConnectError::UnsupportedPlan(format!("cannot allocate sampled rows: {error}"))
+                })?;
+                indices.extend(std::iter::repeat_n(index, copies));
+            }
+            let take_indices = UInt32Array::from(indices);
+            let columns = batch
+                .columns()
+                .iter()
+                .map(|column| {
+                    datafusion::arrow::compute::take(column.as_ref(), &take_indices, None)
+                        .map_err(ConnectError::Arrow)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            output_partition.push(RecordBatch::try_new(Arc::clone(schema), columns)?);
+        }
+        output.push(output_partition);
+    }
+    Ok(output)
+}
+
+fn poisson_sample_count(
+    rng: &mut SparkXorShiftRandom,
+    mut lambda: f64,
+) -> Result<usize, ConnectError> {
+    if lambda > u32::MAX as f64 {
+        return Err(ConnectError::UnsupportedPlan(
+            "replacement fraction exceeds the local Arrow row index range".into(),
+        ));
+    }
+    let mut total = 0usize;
+    while lambda > 0.0 {
+        // Independent Poisson variables add, which keeps Knuth's exact sampler stable
+        // when a caller requests a large replacement fraction.
+        let rate = lambda.min(20.0);
+        let stop = (-rate).exp();
+        let mut product = 1.0;
+        let mut count = 0usize;
+        loop {
+            product *= rng.next_double();
+            if product <= stop {
+                break;
+            }
+            count = count.checked_add(1).ok_or_else(|| {
+                ConnectError::UnsupportedPlan("Poisson sample count overflowed".into())
+            })?;
+        }
+        total = total.checked_add(count).ok_or_else(|| {
+            ConnectError::UnsupportedPlan("Poisson sample count overflowed".into())
+        })?;
+        lambda -= rate;
+    }
+    Ok(total)
+}
+
+struct JavaRandom {
+    seed: u64,
+}
+
+impl JavaRandom {
+    fn new(seed: i64) -> Self {
+        Self {
+            seed: ((seed as u64) ^ 0x5deece66d) & ((1u64 << 48) - 1),
+        }
+    }
+
+    fn next(&mut self, bits: u32) -> u32 {
+        self.seed = self.seed.wrapping_mul(0x5deece66d).wrapping_add(0xb) & ((1u64 << 48) - 1);
+        (self.seed >> (48 - bits)) as u32
+    }
+
+    fn next_long(&mut self) -> i64 {
+        ((self.next(32) as i32 as i64) << 32).wrapping_add(self.next(32) as i32 as i64)
+    }
+}
+
+struct SparkXorShiftRandom {
+    seed: u64,
+}
+
+impl SparkXorShiftRandom {
+    fn new(seed: i64) -> Self {
+        Self {
+            seed: spark_hash_seed(seed),
+        }
+    }
+
+    fn next(&mut self, bits: u32) -> u32 {
+        let mut next_seed = self.seed ^ self.seed.wrapping_shl(21);
+        next_seed ^= next_seed >> 35;
+        next_seed ^= next_seed.wrapping_shl(4);
+        self.seed = next_seed;
+        (next_seed & ((1u64 << bits) - 1)) as u32
+    }
+
+    fn next_double(&mut self) -> f64 {
+        let high = u64::from(self.next(26));
+        let low = u64::from(self.next(27));
+        ((high << 27) + low) as f64 / (1u64 << 53) as f64
+    }
+}
+
+fn spark_hash_seed(seed: i64) -> u64 {
+    let bytes = seed.to_be_bytes();
+    let low = scala_bytes_hash(&bytes, 0x3c074a61);
+    let high = scala_bytes_hash(&bytes, low);
+    (u64::from(high as u32) << 32) | u64::from(low as u32)
+}
+
+fn scala_bytes_hash(bytes: &[u8], seed: i32) -> i32 {
+    let mut hash = seed;
+    let mut offset = 0usize;
+    while offset + 4 <= bytes.len() {
+        let block = i32::from_le_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]);
+        hash = scala_mix(hash, block);
+        offset += 4;
+    }
+    let remaining = &bytes[offset..];
+    if !remaining.is_empty() {
+        let mut tail = i32::from(remaining[0]);
+        if remaining.len() >= 2 {
+            tail ^= i32::from(remaining[1]) << 8;
+        }
+        if remaining.len() == 3 {
+            tail ^= i32::from(remaining[2]) << 16;
+        }
+        hash = scala_mix_last(hash, tail);
+    }
+    scala_finalize_hash(hash, bytes.len() as i32)
+}
+
+fn scala_mix(hash: i32, data: i32) -> i32 {
+    let mixed = data
+        .wrapping_mul(0xcc9e2d51_u32 as i32)
+        .rotate_left(15)
+        .wrapping_mul(0x1b873593);
+    (hash ^ mixed)
+        .rotate_left(13)
+        .wrapping_mul(5)
+        .wrapping_add(0xe6546b64_u32 as i32)
+}
+
+fn scala_mix_last(hash: i32, data: i32) -> i32 {
+    let mixed = data
+        .wrapping_mul(0xcc9e2d51_u32 as i32)
+        .rotate_left(15)
+        .wrapping_mul(0x1b873593);
+    hash ^ mixed
+}
+
+fn scala_finalize_hash(hash: i32, length: i32) -> i32 {
+    let mut value = hash ^ length;
+    value ^= (value as u32 >> 16) as i32;
+    value = value.wrapping_mul(0x85ebca6b_u32 as i32);
+    value ^= (value as u32 >> 13) as i32;
+    value = value.wrapping_mul(0xc2b2ae35_u32 as i32);
+    value ^ (value as u32 >> 16) as i32
+}
+
+struct GapSampling {
+    fraction: f64,
+    count_for_dropping: usize,
+}
+
+impl GapSampling {
+    fn new(fraction: f64, rng: &mut SparkXorShiftRandom) -> Self {
+        let mut sampling = Self {
+            fraction,
+            count_for_dropping: 0,
+        };
+        sampling.advance(rng);
+        sampling
+    }
+
+    fn sample(&mut self, rng: &mut SparkXorShiftRandom) -> usize {
+        if self.count_for_dropping > 0 {
+            self.count_for_dropping -= 1;
+            0
+        } else {
+            self.advance(rng);
+            1
+        }
+    }
+
+    fn advance(&mut self, rng: &mut SparkXorShiftRandom) {
+        let epsilon = 5e-11;
+        let value = rng.next_double().max(epsilon);
+        let logarithm = (-self.fraction).ln_1p();
+        self.count_for_dropping = (value.ln() / logarithm).floor() as usize;
+    }
+}
+
+struct GapSamplingReplacement {
+    fraction: f64,
+    count_for_dropping: usize,
+}
+
+impl GapSamplingReplacement {
+    fn new(fraction: f64, rng: &mut SparkXorShiftRandom) -> Self {
+        let mut sampling = Self {
+            fraction,
+            count_for_dropping: 0,
+        };
+        sampling.advance(rng);
+        sampling
+    }
+
+    fn sample(&mut self, rng: &mut SparkXorShiftRandom) -> Result<usize, ConnectError> {
+        if self.count_for_dropping > 0 {
+            self.count_for_dropping -= 1;
+            Ok(0)
+        } else {
+            let count = self.poisson_at_least_one(rng)?;
+            self.advance(rng);
+            Ok(count)
+        }
+    }
+
+    fn poisson_at_least_one(&self, rng: &mut SparkXorShiftRandom) -> Result<usize, ConnectError> {
+        let zero_probability = (-self.fraction).exp();
+        let mut product = zero_probability + (1.0 - zero_probability) * rng.next_double();
+        let mut count = 1usize;
+        product *= rng.next_double();
+        while product > zero_probability {
+            count = count.checked_add(1).ok_or_else(|| {
+                ConnectError::UnsupportedPlan("Poisson sample count overflowed".into())
+            })?;
+            product *= rng.next_double();
+        }
+        Ok(count)
+    }
+
+    fn advance(&mut self, rng: &mut SparkXorShiftRandom) {
+        let epsilon = 5e-11;
+        let value = rng.next_double().max(epsilon);
+        self.count_for_dropping = (value.ln() / -self.fraction).floor() as usize;
+    }
+}
+
+fn connect_data_type(data_type: &proto::DataType) -> Result<ArrowDataType, ConnectError> {
+    use proto::data_type::Kind;
+    match data_type.kind.as_ref() {
+        Some(Kind::Null(_)) => Ok(ArrowDataType::Null),
+        Some(Kind::Binary(_)) => Ok(ArrowDataType::Binary),
+        Some(Kind::Boolean(_)) => Ok(ArrowDataType::Boolean),
+        Some(Kind::Byte(_)) => Ok(ArrowDataType::Int8),
+        Some(Kind::Short(_)) => Ok(ArrowDataType::Int16),
+        Some(Kind::Integer(_)) => Ok(ArrowDataType::Int32),
+        Some(Kind::Long(_)) => Ok(ArrowDataType::Int64),
+        Some(Kind::Float(_)) => Ok(ArrowDataType::Float32),
+        Some(Kind::Double(_)) => Ok(ArrowDataType::Float64),
+        Some(Kind::Decimal(decimal)) => {
+            let precision = decimal.precision.unwrap_or(38);
+            let scale = decimal.scale.unwrap_or(18);
+            Ok(ArrowDataType::Decimal128(
+                u8::try_from(precision).map_err(|_| {
+                    ConnectError::UnsupportedPlan("decimal precision is outside Arrow range".into())
+                })?,
+                i8::try_from(scale).map_err(|_| {
+                    ConnectError::UnsupportedPlan("decimal scale is outside Arrow range".into())
+                })?,
+            ))
+        }
+        Some(Kind::String(_) | Kind::Char(_) | Kind::VarChar(_)) => Ok(ArrowDataType::Utf8),
+        Some(Kind::Date(_)) => Ok(ArrowDataType::Date32),
+        Some(Kind::Timestamp(_)) => Ok(ArrowDataType::Timestamp(
+            TimeUnit::Microsecond,
+            Some("UTC".into()),
+        )),
+        Some(Kind::TimestampNtz(_)) => Ok(ArrowDataType::Timestamp(TimeUnit::Microsecond, None)),
+        Some(Kind::TimestampNtzNanos(_)) => {
+            Ok(ArrowDataType::Timestamp(TimeUnit::Nanosecond, None))
+        }
+        Some(Kind::TimestampLtzNanos(_)) => Ok(ArrowDataType::Timestamp(
+            TimeUnit::Nanosecond,
+            Some("UTC".into()),
+        )),
+        Some(Kind::Time(time)) => {
+            let precision = time.precision.unwrap_or(6);
+            if !(0..=9).contains(&precision) {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "TIME precision must be between 0 and 9, received {precision}"
+                )));
+            }
+            Ok(ArrowDataType::Time64(match precision {
+                0 => TimeUnit::Second,
+                1..=3 => TimeUnit::Millisecond,
+                4..=6 => TimeUnit::Microsecond,
+                _ => TimeUnit::Nanosecond,
+            }))
+        }
+        Some(Kind::CalendarInterval(_)) => Ok(ArrowDataType::Interval(IntervalUnit::MonthDayNano)),
+        Some(Kind::YearMonthInterval(_)) => Ok(ArrowDataType::Interval(IntervalUnit::YearMonth)),
+        Some(Kind::DayTimeInterval(_)) => Ok(ArrowDataType::Interval(IntervalUnit::DayTime)),
+        Some(Kind::Array(array)) => {
+            let element = array.element_type.as_deref().ok_or_else(|| {
+                ConnectError::UnsupportedPlan("Array type has no element type".into())
+            })?;
+            Ok(ArrowDataType::List(Arc::new(Field::new(
+                "item",
+                connect_data_type(element)?,
+                array.contains_null,
+            ))))
+        }
+        Some(Kind::Struct(structure)) => Ok(ArrowDataType::Struct(
+            structure
+                .fields
+                .iter()
+                .map(|field| {
+                    let data_type = field.data_type.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan(format!(
+                            "Struct field {} has no data type",
+                            field.name
+                        ))
+                    })?;
+                    let metadata = connect_metadata_to_arrow(field.metadata.as_deref())?;
+                    Ok(
+                        Field::new(&field.name, connect_data_type(data_type)?, field.nullable)
+                            .with_metadata(metadata),
+                    )
+                })
+                .collect::<Result<Vec<_>, ConnectError>>()?
+                .into(),
+        )),
+        Some(Kind::Map(map)) => {
+            let key = map
+                .key_type
+                .as_deref()
+                .ok_or_else(|| ConnectError::UnsupportedPlan("Map type has no key type".into()))?;
+            let value = map.value_type.as_deref().ok_or_else(|| {
+                ConnectError::UnsupportedPlan("Map type has no value type".into())
+            })?;
+            let entries = Field::new(
+                "entries",
+                ArrowDataType::Struct(
+                    vec![
+                        Field::new("key", connect_data_type(key)?, false),
+                        Field::new("value", connect_data_type(value)?, map.value_contains_null),
+                    ]
+                    .into(),
+                ),
+                false,
+            );
+            Ok(ArrowDataType::Map(Arc::new(entries), false))
+        }
+        Some(Kind::Udt(udt)) => match udt.sql_type.as_deref() {
+            Some(sql_type) => connect_data_type(sql_type),
+            None => Err(ConnectError::UnsupportedPlan(
+                "UDT without SQL storage type is not supported".into(),
+            )),
+        },
+        Some(Kind::Unparsed(unparsed)) => parse_spark_ddl_type(&unparsed.data_type_string),
+        Some(Kind::Variant(_) | Kind::Geometry(_) | Kind::Geography(_)) | None => {
+            Err(ConnectError::UnsupportedPlan(
+                "this Spark Connect data type has no native Arrow mapping yet".into(),
+            ))
+        }
+    }
+}
+
+fn encode_batches(
+    schema: &datafusion::arrow::datatypes::Schema,
+    batches: &[datafusion::arrow::record_batch::RecordBatch],
+) -> Result<Vec<u8>, ConnectError> {
+    let mut writer = StreamWriter::try_new(Vec::new(), schema)?;
+    for batch in batches {
+        writer.write(batch)?;
+    }
+    writer.finish()?;
+    Ok(writer.into_inner()?)
+}
+
+fn connect_sort_order(
+    order: &proto::expression::SortOrder,
+    session: &NativeSession,
+) -> Result<engine_sql::SortExpr, ConnectError> {
+    let expression = order
+        .child
+        .as_ref()
+        .ok_or_else(|| ConnectError::UnsupportedPlan("SortOrder has no expression".into()))?;
+    let ascending = order.direction != 2;
+    let nulls_first = match order.null_ordering {
+        1 => true,
+        2 => false,
+        _ => ascending,
+    };
+    Ok(connect_expression(expression, session)?.sort(ascending, nulls_first))
+}
+
+fn range_keys_equal_at(
+    batches: &[RecordBatch],
+    batch_starts: &[usize],
+    key_columns: &[usize],
+    left_row: usize,
+    right_row: usize,
+) -> Result<bool, ConnectError> {
+    let left = range_key_at(batches, batch_starts, key_columns, left_row)?;
+    let right = range_key_at(batches, batch_starts, key_columns, right_row)?;
+    Ok(left
+        .iter()
+        .zip(&right)
+        .all(|(left, right)| match (left, right) {
+            (ScalarValue::Float16(Some(left)), ScalarValue::Float16(Some(right)))
+                if left.is_nan() && right.is_nan() =>
+            {
+                true
+            }
+            (ScalarValue::Float32(Some(left)), ScalarValue::Float32(Some(right)))
+                if left.is_nan() && right.is_nan() =>
+            {
+                true
+            }
+            (ScalarValue::Float64(Some(left)), ScalarValue::Float64(Some(right)))
+                if left.is_nan() && right.is_nan() =>
+            {
+                true
+            }
+            _ => left == right,
+        }))
+}
+
+fn range_key_at(
+    batches: &[RecordBatch],
+    batch_starts: &[usize],
+    key_columns: &[usize],
+    row_index: usize,
+) -> Result<Vec<ScalarValue>, ConnectError> {
+    let batch_index = batch_starts
+        .partition_point(|start| *start <= row_index)
+        .saturating_sub(1);
+    let batch = batches.get(batch_index).ok_or_else(|| {
+        ConnectError::UnsupportedPlan("range boundary points outside sorted input".into())
+    })?;
+    let local_row = row_index - batch_starts[batch_index];
+    key_columns
+        .iter()
+        .map(|column| {
+            let array = batch.column(*column);
+            ScalarValue::try_from_array(array, local_row).map_err(ConnectError::from)
+        })
+        .collect()
+}
+
+fn connect_join_type(join_type: i32) -> Result<JoinType, ConnectError> {
+    match join_type {
+        1 => Ok(JoinType::Inner),
+        2 => Ok(JoinType::Full),
+        3 => Ok(JoinType::Left),
+        4 => Ok(JoinType::Right),
+        5 => Ok(JoinType::LeftAnti),
+        6 => Ok(JoinType::LeftSemi),
+        7 => Ok(JoinType::Inner),
+        _ => Err(ConnectError::UnsupportedPlan(format!(
+            "join type {join_type} is not supported"
+        ))),
+    }
+}
+
+struct ProjectExplodeGenerator {
+    outer: bool,
+    with_position: bool,
+    source_column: String,
+    aliases: Vec<String>,
+}
+
+fn project_explode_generator(
+    expression: &proto::Expression,
+) -> Result<Option<ProjectExplodeGenerator>, ConnectError> {
+    let (expression, aliases) = match expression.expr_type.as_ref() {
+        Some(proto::expression::ExprType::Alias(alias)) => (
+            alias
+                .expr
+                .as_deref()
+                .ok_or_else(|| ConnectError::UnsupportedPlan("Alias has no expression".into()))?,
+            alias.name.clone(),
+        ),
+        _ => (expression, Vec::new()),
+    };
+    let Some(proto::expression::ExprType::UnresolvedFunction(function)) =
+        expression.expr_type.as_ref()
+    else {
+        return Ok(None);
+    };
+    let function_name = function.function_name.to_ascii_lowercase();
+    let (outer, with_position) = match function_name.as_str() {
+        "explode" => (false, false),
+        "explode_outer" => (true, false),
+        "posexplode" => (false, true),
+        "posexplode_outer" => (true, true),
+        _ => return Ok(None),
+    };
+    if function.is_distinct || function.arguments.len() != 1 {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "{function_name} requires one collection argument"
+        )));
+    }
+    let Some(proto::expression::ExprType::UnresolvedAttribute(attribute)) =
+        function.arguments[0].expr_type.as_ref()
+    else {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "native {function_name} currently requires a direct column reference"
+        )));
+    };
+    Ok(Some(ProjectExplodeGenerator {
+        outer,
+        with_position,
+        source_column: attribute.unparsed_identifier.clone(),
+        aliases,
+    }))
+}
+
+fn connect_project_expression(
+    expression: &proto::Expression,
+    session: &NativeSession,
+    input_columns: &[String],
+) -> Result<Expr, ConnectError> {
+    let Some(expr_type) = expression.expr_type.as_ref() else {
+        return Err(ConnectError::UnsupportedPlan(
+            "expression type is unset".into(),
+        ));
+    };
+    if let proto::expression::ExprType::Alias(alias) = expr_type {
+        let child = alias
+            .expr
+            .as_deref()
+            .ok_or_else(|| ConnectError::UnsupportedPlan("Alias has no expression".into()))?;
+        let name = alias
+            .name
+            .last()
+            .ok_or_else(|| ConnectError::UnsupportedPlan("Alias has no output name".into()))?;
+        if let Some(value) = connect_to_json_struct_star(child, session, input_columns)? {
+            let metadata = connect_metadata_to_field(alias.metadata.as_deref())?;
+            return if let Some(metadata) = metadata {
+                Ok(Expr::Alias(
+                    datafusion::logical_expr::expr::Alias::new(value, None::<String>, name)
+                        .with_metadata(Some(metadata)),
+                ))
+            } else {
+                Ok(value.alias(name))
+            };
+        }
+    } else if let Some(value) = connect_to_json_struct_star(expression, session, input_columns)? {
+        return Ok(value);
+    }
+    connect_expression(expression, session)
+}
+
+/// Spark Connect's DataFrame.toJSON emits `to_json(struct(*))`. The star is
+/// valid inside the struct call, although the general expression translator
+/// only handles stars at the Project root.
+fn connect_to_json_struct_star(
+    expression: &proto::Expression,
+    session: &NativeSession,
+    input_columns: &[String],
+) -> Result<Option<Expr>, ConnectError> {
+    let Some(proto::expression::ExprType::UnresolvedFunction(to_json)) =
+        expression.expr_type.as_ref()
+    else {
+        return Ok(None);
+    };
+    if !to_json.function_name.eq_ignore_ascii_case("to_json") || to_json.arguments.len() != 1 {
+        return Ok(None);
+    }
+    let Some(proto::expression::ExprType::UnresolvedFunction(struct_fn)) =
+        to_json.arguments[0].expr_type.as_ref()
+    else {
+        return Ok(None);
+    };
+    if !struct_fn.function_name.eq_ignore_ascii_case("struct")
+        || struct_fn.arguments.len() != 1
+        || !matches!(
+            struct_fn.arguments[0].expr_type.as_ref(),
+            Some(proto::expression::ExprType::UnresolvedStar(_))
+        )
+    {
+        return Ok(None);
+    }
+    let mut fields = Vec::with_capacity(input_columns.len() * 2);
+    for name in input_columns {
+        fields.push(lit(name.clone()));
+        fields.push(col(name));
+    }
+    let row = session
+        .call_native_function("named_struct", fields)
+        .map_err(ConnectError::Sql)?;
+    session
+        .call_native_function("to_json", vec![row])
+        .map(Some)
+        .map_err(ConnectError::Sql)
+}
+
+fn connect_expression(
+    expression: &proto::Expression,
+    session: &NativeSession,
+) -> Result<Expr, ConnectError> {
+    match expression.expr_type.as_ref() {
+        Some(proto::expression::ExprType::UnresolvedAttribute(attribute)) => {
+            Ok(col(&attribute.unparsed_identifier))
+        }
+        Some(proto::expression::ExprType::Alias(alias)) => {
+            let expression = alias
+                .expr
+                .as_deref()
+                .ok_or_else(|| ConnectError::UnsupportedPlan("Alias has no expression".into()))?;
+            let name = alias
+                .name
+                .last()
+                .ok_or_else(|| ConnectError::UnsupportedPlan("Alias has no output name".into()))?;
+            let expression = connect_expression(expression, session)?;
+            let metadata = connect_metadata_to_field(alias.metadata.as_deref())?;
+            if metadata.is_some() {
+                Ok(Expr::Alias(
+                    datafusion::logical_expr::expr::Alias::new(expression, None::<String>, name)
+                        .with_metadata(metadata),
+                ))
+            } else {
+                Ok(expression.alias(name))
+            }
+        }
+        Some(proto::expression::ExprType::Cast(cast)) => {
+            let child = cast.expr.as_deref().ok_or_else(|| {
+                ConnectError::UnsupportedPlan("Cast has no input expression".into())
+            })?;
+            let target = match cast.cast_to_type.as_ref() {
+                Some(proto::expression::cast::CastToType::Type(data_type)) => {
+                    connect_data_type(data_type)?
+                }
+                Some(proto::expression::cast::CastToType::TypeStr(type_name)) => {
+                    parse_spark_ddl_type(type_name)?
+                }
+                None => {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "Cast has no target type".into(),
+                    ));
+                }
+            };
+            let child = connect_expression(child, session)?;
+            if cast.eval_mode == 3 {
+                Ok(datafusion::logical_expr::expr_fn::try_cast(child, target))
+            } else {
+                Ok(datafusion::logical_expr::expr_fn::cast(child, target))
+            }
+        }
+        Some(proto::expression::ExprType::Literal(literal)) => {
+            Ok(lit(connect_literal_scalar(literal)?))
+        }
+        Some(proto::expression::ExprType::UnresolvedNamedLambdaVariable(variable)) => {
+            let name = variable.name_parts.last().ok_or_else(|| {
+                ConnectError::UnsupportedPlan("Lambda variable has no name parts".into())
+            })?;
+            Ok(Expr::LambdaVariable(
+                datafusion::logical_expr::expr::LambdaVariable::new(name.clone(), None),
+            ))
+        }
+        Some(proto::expression::ExprType::LambdaFunction(function)) => {
+            let body = function.function.as_deref().ok_or_else(|| {
+                ConnectError::UnsupportedPlan("Lambda function has no body".into())
+            })?;
+            if function.arguments.is_empty() || function.arguments.len() > 3 {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "Lambda function expects 1 to 3 variables, got {}",
+                    function.arguments.len()
+                )));
+            }
+            let names = function
+                .arguments
+                .iter()
+                .map(|argument| {
+                    argument.name_parts.last().cloned().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("Lambda variable has no name parts".into())
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut body = connect_expression(body, session)?;
+            body = body
+                .transform_down(|expression| match &expression {
+                    Expr::Column(column) if column.relation.is_none() => {
+                        let parameter = names
+                            .iter()
+                            .find(|name| column.name.eq_ignore_ascii_case(name));
+                        if let Some(name) = parameter {
+                            Ok(Transformed::yes(Expr::LambdaVariable(
+                                datafusion::logical_expr::expr::LambdaVariable::new(
+                                    name.clone(),
+                                    None,
+                                ),
+                            )))
+                        } else {
+                            Ok(Transformed::no(expression))
+                        }
+                    }
+                    Expr::Lambda(_) => {
+                        Ok(Transformed::new(expression, false, TreeNodeRecursion::Jump))
+                    }
+                    _ => Ok(Transformed::no(expression)),
+                })?
+                .data;
+            Ok(Expr::Lambda(datafusion::logical_expr::expr::Lambda::new(
+                names, body,
+            )))
+        }
+        Some(proto::expression::ExprType::UnresolvedFunction(function)) => {
+            let name = function.function_name.to_ascii_lowercase();
+            let args = function
+                .arguments
+                .iter()
+                .map(|argument| connect_expression(argument, session))
+                .collect::<Result<Vec<_>, _>>()?;
+            if name == "when" {
+                if args.len() < 2 {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "when requires at least one condition/value pair".into(),
+                    ));
+                }
+                let has_else = args.len() % 2 == 1;
+                let pair_end = if has_else { args.len() - 1 } else { args.len() };
+                let mut builder =
+                    datafusion::logical_expr::expr_fn::when(args[0].clone(), args[1].clone());
+                for index in (2..pair_end).step_by(2) {
+                    builder = builder.when(args[index].clone(), args[index + 1].clone());
+                }
+                return if has_else {
+                    builder
+                        .otherwise(args[pair_end].clone())
+                        .map_err(ConnectError::Sql)
+                } else {
+                    builder.end().map_err(ConnectError::Sql)
+                };
+            }
+            if function.is_distinct {
+                if name == "count" && !args.is_empty() {
+                    if args.len() == 1 {
+                        return Ok(aggregate_functions::count_distinct(args[0].clone()));
+                    }
+                    let non_null = args
+                        .iter()
+                        .cloned()
+                        .map(Expr::is_not_null)
+                        .reduce(Expr::and)
+                        .expect("count distinct has at least one argument");
+                    let tuple = scalar_functions::r#struct(args);
+                    return Ok(aggregate_functions::count(tuple)
+                        .distinct()
+                        .filter(non_null)
+                        .build()?);
+                }
+                if args.len() == 1 {
+                    let argument = args[0].clone();
+                    match name.as_str() {
+                        "sum" => return Ok(aggregate_functions::sum_distinct(argument)),
+                        "avg" | "mean" => {
+                            return Ok(aggregate_functions::avg_distinct(argument));
+                        }
+                        "min" => {
+                            return Ok(aggregate_functions::min(argument).distinct().build()?);
+                        }
+                        "max" => {
+                            return Ok(aggregate_functions::max(argument).distinct().build()?);
+                        }
+                        _ => {}
+                    }
+                }
+                let expression = session
+                    .call_native_function(&name, args)
+                    .map_err(ConnectError::Sql)?;
+                return match expression {
+                    Expr::AggregateFunction(mut aggregate) => {
+                        aggregate.params.distinct = true;
+                        Ok(Expr::AggregateFunction(aggregate))
+                    }
+                    _ => Err(ConnectError::UnsupportedPlan(format!(
+                        "function {name} does not resolve to a native aggregate"
+                    ))),
+                };
+            }
+            if name == "map_concat" && !args.is_empty() {
+                return Ok(map_concat(args));
+            }
+            if matches!(name.as_str(), "map" | "create_map") && !args.is_empty() {
+                return Ok(spark_map(args));
+            }
+            if name == "regexp_extract_all" && (args.len() == 2 || args.len() == 3) {
+                return Ok(regexp_extract_all(
+                    args[0].clone(),
+                    args[1].clone(),
+                    args.get(2).cloned(),
+                ));
+            }
+            if name == "regexp_extract" && (args.len() == 2 || args.len() == 3) {
+                return Ok(regexp_extract(
+                    args[0].clone(),
+                    args[1].clone(),
+                    args.get(2).cloned(),
+                ));
+            }
+            if name == "ilike" && (args.len() == 2 || args.len() == 3) {
+                let input = args[0].clone();
+                let pattern = args[1].clone();
+                if args.len() == 2 {
+                    return Ok(input.ilike(pattern));
+                }
+
+                let escape = match &args[2] {
+                    Expr::Literal(value, _) => value.try_as_str().flatten().and_then(|value| {
+                        let mut chars = value.chars();
+                        let first = chars.next()?;
+                        chars.next().is_none().then_some(first)
+                    }),
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    ConnectError::UnsupportedPlan(
+                        "ilike escapeChar must be a non-null, single-character string literal"
+                            .into(),
+                    )
+                })?;
+                return Ok(Expr::Like(datafusion::logical_expr::Like::new(
+                    false,
+                    Box::new(input),
+                    Box::new(pattern),
+                    Some(escape),
+                    true,
+                )));
+            }
+            if args.len() == 1 {
+                let argument = args[0].clone();
+                match name.as_str() {
+                    "count_if" => return Ok(count_if(argument)),
+                    "any" | "some" | "bool_or" => {
+                        return Ok(aggregate_functions::bool_or(argument));
+                    }
+                    "every" | "bool_and" => {
+                        return Ok(aggregate_functions::bool_and(argument));
+                    }
+                    "validate_utf8" => return Ok(validate_utf8(argument)),
+                    "try_validate_utf8" => return Ok(try_validate_utf8(argument)),
+                    "from_base32" => return Ok(from_base32(argument)),
+                    "to_base32" => return Ok(to_base32(argument)),
+                    "vector_norm" => return Ok(vector_norm(argument, None)),
+                    "vector_normalize" => return Ok(vector_normalize(argument, None)),
+                    "vector_avg" => return Ok(vector_avg(argument)),
+                    "vector_sum" => return Ok(vector_sum(argument)),
+                    "sum" => return Ok(aggregate_functions::sum(argument)),
+                    "avg" | "mean" => return Ok(aggregate_functions::avg(argument)),
+                    "min" => return Ok(aggregate_functions::min(argument)),
+                    "max" => return Ok(aggregate_functions::max(argument)),
+                    "count" => return Ok(aggregate_functions::count(argument)),
+                    "zeroifnull" => return Ok(zeroifnull(argument)),
+                    "nullifzero" => return Ok(nullifzero(argument)),
+                    "not" => return Ok(!argument),
+                    "isnull" | "is_null" => return Ok(argument.is_null()),
+                    "isnotnull" | "is_not_null" => return Ok(argument.is_not_null()),
+                    "upper" => return Ok(scalar_functions::upper(argument)),
+                    "lower" => return Ok(scalar_functions::lower(argument)),
+                    "length" | "char_length" => {
+                        // Resolve through the session registry: Spark's registered `length`
+                        // provider also handles binary values, unlike DataFusion's
+                        // string-only `character_length` expression helper.
+                        return session
+                            .call_native_function(&name, vec![argument])
+                            .map_err(ConnectError::Sql);
+                    }
+                    "abs" => return Ok(scalar_functions::abs(argument)),
+                    "sqrt" => return Ok(scalar_functions::sqrt(argument)),
+                    "reverse" => return Ok(spark_reverse(argument)),
+                    "initcap" => return Ok(scalar_functions::initcap(argument)),
+                    "round" => return Ok(scalar_functions::round(vec![argument, lit(0_i32)])),
+                    _ => {}
+                }
+            }
+            if args.is_empty() && name == "count" {
+                return Ok(aggregate_functions::count(lit(1_i32)));
+            }
+            if args.len() == 2 {
+                let left = args[0].clone();
+                let right = args[1].clone();
+                match name.as_str() {
+                    "equal_null" => return Ok(equal_null(left, right)),
+                    "vector_cosine_similarity" => {
+                        return Ok(vector_cosine_similarity(left, right));
+                    }
+                    "vector_inner_product" => return Ok(vector_inner_product(left, right)),
+                    "vector_l2_distance" => return Ok(vector_l2_distance(left, right)),
+                    "vector_norm" => return Ok(vector_norm(left, Some(right))),
+                    "vector_normalize" => return Ok(vector_normalize(left, Some(right))),
+                    "regexp_like" | "regexp" | "rlike" => {
+                        return Ok(regexp_like(left, right));
+                    }
+                    "regexp_count" => return Ok(regexp_count(left, right)),
+                    "regexp_substr" => return Ok(regexp_substr(left, right)),
+                    "jaro_winkler_similarity" => {
+                        return Ok(jaro_winkler_similarity(left, right));
+                    }
+                    "map_contains_key" => return Ok(map_contains_key(left, right)),
+                    "equalto" | "eq" | "=" => return Ok(left.eq(right)),
+                    "notequalto" | "neq" | "!=" | "<>" => return Ok(left.not_eq(right)),
+                    "greaterthan" | "gt" | ">" => return Ok(left.gt(right)),
+                    "greaterthanorequal" | "gte" | ">=" => return Ok(left.gt_eq(right)),
+                    "lessthan" | "lt" | "<" => return Ok(left.lt(right)),
+                    "lessthanorequal" | "lte" | "<=" => return Ok(left.lt_eq(right)),
+                    "and" | "&&" => return Ok(left.and(right)),
+                    "or" | "||" => return Ok(left.or(right)),
+                    "add" | "+" => return Ok(left + right),
+                    "subtract" | "-" => return Ok(left - right),
+                    "multiply" | "*" => return Ok(left * right),
+                    "divide" | "/" => return Ok(left / right),
+                    "remainder" | "mod" | "%" => return Ok(left % right),
+                    "startswith" | "starts_with" => {
+                        return Ok(scalar_functions::starts_with(left, right));
+                    }
+                    "endswith" | "ends_with" => {
+                        return Ok(scalar_functions::ends_with(left, right));
+                    }
+                    "contains" => return Ok(scalar_functions::contains(left, right)),
+                    "concat" => return Ok(scalar_functions::concat(args)),
+                    "coalesce" => return Ok(scalar_functions::coalesce(args)),
+                    "round" => return Ok(scalar_functions::round(args)),
+                    "substring" | "substr" => return Ok(scalar_functions::substr(left, right)),
+                    "pow" | "power" => return Ok(scalar_functions::power(left, right)),
+                    _ => {}
+                }
+            }
+            if name == "concat" && !args.is_empty() {
+                return Ok(scalar_functions::concat(args));
+            }
+            if name == "coalesce" && !args.is_empty() {
+                return Ok(scalar_functions::coalesce(args));
+            }
+            session
+                .call_native_function(&name, args)
+                .map_err(ConnectError::Sql)
+        }
+        Some(proto::expression::ExprType::CommonInlineUserDefinedFunction(function)) => {
+            if function.is_distinct {
+                return Err(ConnectError::UnsupportedPlan(
+                    "DISTINCT is not supported for inline Python UDFs".into(),
+                ));
+            }
+            let Some(proto::common_inline_user_defined_function::Function::PythonUdf(python)) =
+                function.function.as_ref()
+            else {
+                return Err(ConnectError::UnsupportedPlan(
+                    "inline Java/Scala UDFs require the postponed JVM bridge".into(),
+                ));
+            };
+            if !matches!(python.eval_type, 100 | 101 | 200) {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "Python UDF eval_type {} is not supported by the local worker; SQL_BATCHED_UDF (100), SQL_ARROW_BATCHED_UDF (101), and SQL_SCALAR_PANDAS_UDF (200) are supported for bounded local batches",
+                    python.eval_type
+                )));
+            }
+            if !python.additional_includes.is_empty() {
+                return Err(ConnectError::UnsupportedPlan(
+                    "Python UDF additional_includes are not supported by the local worker yet"
+                        .into(),
+                ));
+            }
+            let output_type = python
+                .output_type
+                .as_ref()
+                .ok_or_else(|| {
+                    ConnectError::UnsupportedPlan("inline Python UDF has no output type".into())
+                })
+                .and_then(connect_data_type)?;
+            let arguments = function
+                .arguments
+                .iter()
+                .map(|argument| connect_expression(argument, session))
+                .collect::<Result<Vec<_>, _>>()?;
+            let udf = Arc::new(datafusion::logical_expr::ScalarUDF::new_from_impl(
+                python_udf::PythonUdfFunction::new(
+                    function.function_name.clone(),
+                    python.command.clone(),
+                    output_type,
+                    python.python_ver.clone(),
+                    arguments.len(),
+                    python.eval_type,
+                    function.deterministic,
+                ),
+            ));
+            Ok(Expr::ScalarFunction(
+                datafusion::logical_expr::expr::ScalarFunction::new_udf(udf, arguments),
+            ))
+        }
+        Some(_) => Err(ConnectError::UnsupportedPlan(
+            "this expression has not been translated to a native Rust expression yet".into(),
+        )),
+        None => Err(ConnectError::UnsupportedPlan(
+            "expression type is unset".into(),
+        )),
+    }
+}
+
+pub mod server;

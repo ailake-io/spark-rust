@@ -1,0 +1,30 @@
+[package]
+name = "engine-sql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bigdecimal = "=0.4.11"
+chrono = { version = "=0.4.45", default-features = false, features = ["std"] }
+chrono-tz = "=0.10.4"
+datafusion.workspace = true
+datafusion-spark.workspace = true
+arrow59.workspace = true
+arrow-ipc59.workspace = true
+orc-rust.workspace = true
+engine-rdd = { path = "../engine-rdd" }
+engine-ml = { path = "../engine-ml" }
+strsim.workspace = true
+fancy-regex.workspace = true
+flate2.workspace = true
+unicode-general-category = "=1.1.0"
+url = "=2.5.9"
+serde_json = { version = "=1.0.157", features = ["preserve_order"] }
+sqlparser = { version = "=0.63.0", features = ["visitor"] }
+
+[dev-dependencies]
+tokio = { version = "1.52", features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

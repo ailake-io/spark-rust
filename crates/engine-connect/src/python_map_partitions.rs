@@ -1,0 +1,402 @@
+//! Local Python iterator workers for Spark Connect `MapPartitions` relations.
+//!
+//! The DataFrame plan and Arrow input/output stay in Rust. A bounded CPython
+//! subprocess runs the user iterator for each local partition; no JVM is used.
+
+use super::{connect_data_type, proto, ConnectError, ConnectSession, NativeQuery};
+use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
+use datafusion::arrow::ipc::reader::StreamReader;
+use datafusion::arrow::ipc::writer::StreamWriter;
+use datafusion::arrow::record_batch::RecordBatch;
+use std::io::{Cursor, Write};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+const MAP_PANDAS_ITER_UDF: i32 = 205;
+const MAP_ARROW_ITER_UDF: i32 = 207;
+const MAX_COMMAND_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PARTITION_ARROW_BYTES: usize = 128 * 1024 * 1024;
+const MAX_PARTITION_ROWS: usize = 1_000_000;
+const MAX_PARTITION_BATCHES: usize = 100_000;
+const MAX_RELATION_ARROW_BYTES: usize = 128 * 1024 * 1024;
+const MAX_RELATION_ROWS: usize = 1_000_000;
+const MAX_RELATION_BATCHES: usize = 100_000;
+
+const PYTHON_MAP_PARTITIONS_SCRIPT: &str = r#"
+import contextlib
+import io
+import struct
+import sys
+from collections.abc import Iterator
+
+expected = sys.argv[1]
+eval_type = int(sys.argv[2])
+max_bytes = int(sys.argv[3])
+actual = f"{sys.version_info.major}.{sys.version_info.minor}"
+if actual != expected:
+    raise RuntimeError(f"Python version mismatch: client uses {expected}, worker uses {actual}")
+try:
+    import cloudpickle
+except ImportError as error:
+    raise RuntimeError("cloudpickle is required to execute Spark Connect Python mapInArrow/mapInPandas") from error
+try:
+    import pyarrow as pa
+except ImportError as error:
+    raise RuntimeError("PyArrow is required to execute Spark Connect Python mapInArrow/mapInPandas") from error
+if eval_type == 205:
+    try:
+        import pandas as pd
+    except ImportError as error:
+        raise RuntimeError("pandas is required for Spark Connect DataFrame.mapInPandas") from error
+
+def read_frame(stream):
+    header = stream.read(8)
+    if len(header) != 8:
+        raise RuntimeError("truncated mapInBatch Arrow frame header")
+    length = struct.unpack(">Q", header)[0]
+    if length > max_bytes:
+        raise RuntimeError(f"mapInBatch Arrow frame exceeds local limit of {max_bytes} bytes")
+    payload = stream.read(length)
+    if len(payload) != length:
+        raise RuntimeError("truncated mapInBatch Arrow frame payload")
+    return payload
+
+command = bytes.fromhex(sys.stdin.buffer.readline().rstrip(b"\n").decode("ascii"))
+loaded = cloudpickle.loads(command)
+function = loaded[0] if isinstance(loaded, tuple) else loaded
+input_ipc = read_frame(sys.stdin.buffer)
+schema_ipc = read_frame(sys.stdin.buffer)
+if sys.stdin.buffer.read(1):
+    raise RuntimeError("unexpected trailing bytes in mapInBatch input")
+input_reader = pa.ipc.open_stream(input_ipc)
+output_schema = pa.ipc.open_stream(schema_ipc).schema
+
+def input_batches():
+    for batch in input_reader:
+        if eval_type == 205:
+            yield batch.to_pandas()
+        else:
+            yield batch
+
+with contextlib.redirect_stdout(sys.stderr):
+    result = function(input_batches())
+    if not isinstance(result, Iterator):
+        raise TypeError("mapInArrow/mapInPandas function must return an iterator")
+    output = io.BytesIO()
+    output_bytes = 0
+    with pa.ipc.new_stream(output, output_schema) as writer:
+        for item in result:
+            if eval_type == 205:
+                if not isinstance(item, pd.DataFrame):
+                    raise TypeError(f"mapInPandas iterator returned {type(item).__name__}; expected pandas.DataFrame")
+                batch = pa.RecordBatch.from_pandas(item, schema=output_schema, preserve_index=False)
+                # `from_pandas` attaches a pandas metadata blob even when the
+                # declared Spark schema has no metadata. Return the schema
+                # declared by Connect, including its metadata, on the batch.
+                batch = batch.replace_schema_metadata(output_schema.metadata)
+            else:
+                if not isinstance(item, pa.RecordBatch):
+                    raise TypeError(f"mapInArrow iterator returned {type(item).__name__}; expected pyarrow.RecordBatch")
+                batch = item
+            if not batch.schema.equals(output_schema, check_metadata=True):
+                raise TypeError(f"mapInBatch returned schema {batch.schema}; expected {output_schema}")
+            output_bytes += batch.nbytes
+            if output_bytes > max_bytes:
+                raise RuntimeError(f"mapInBatch output exceeds local limit of {max_bytes} bytes")
+            writer.write_batch(batch)
+            if output.tell() > max_bytes:
+                raise RuntimeError(f"mapInBatch output exceeds local limit of {max_bytes} bytes")
+sys.stdout.buffer.write(output.getvalue())
+"#;
+
+pub(super) async fn execute(
+    session: &ConnectSession,
+    plan: &proto::MapPartitions,
+) -> Result<NativeQuery, ConnectError> {
+    if plan.is_barrier.unwrap_or(false) {
+        return Err(ConnectError::UnsupportedPlan(
+            "MapPartitions barrier execution is not supported by the local Rust scheduler".into(),
+        ));
+    }
+    if plan.profile_id.is_some() {
+        return Err(ConnectError::UnsupportedPlan(
+            "MapPartitions ResourceProfile is not supported by the local Rust scheduler".into(),
+        ));
+    }
+    let input_relation = plan.input.as_deref().ok_or_else(|| {
+        ConnectError::UnsupportedPlan("MapPartitions has no input relation".into())
+    })?;
+    let function = plan.func.as_ref().ok_or_else(|| {
+        ConnectError::UnsupportedPlan("MapPartitions has no inline function".into())
+    })?;
+    if function.is_distinct || !function.arguments.is_empty() {
+        return Err(ConnectError::UnsupportedPlan(
+            "MapPartitions does not accept distinct or scalar arguments".into(),
+        ));
+    }
+    let Some(proto::common_inline_user_defined_function::Function::PythonUdf(python)) =
+        function.function.as_ref()
+    else {
+        return Err(ConnectError::UnsupportedPlan(
+            "MapPartitions supports Python functions only; JVM UDFs remain in the postponed plugin"
+                .into(),
+        ));
+    };
+    if !matches!(python.eval_type, MAP_PANDAS_ITER_UDF | MAP_ARROW_ITER_UDF) {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "MapPartitions supports SQL_MAP_PANDAS_ITER_UDF (205) and SQL_MAP_ARROW_ITER_UDF (207), received eval_type {}",
+            python.eval_type
+        )));
+    }
+    if !python.additional_includes.is_empty() {
+        return Err(ConnectError::UnsupportedPlan(
+            "MapPartitions additional_includes are not supported by the local worker".into(),
+        ));
+    }
+    let output_type = python.output_type.as_ref().ok_or_else(|| {
+        ConnectError::UnsupportedPlan("MapPartitions function has no output schema".into())
+    })?;
+    let output_type = connect_data_type(output_type)?;
+    let DataType::Struct(fields) = output_type else {
+        return Err(ConnectError::UnsupportedPlan(
+            "MapPartitions output type must be a StructType".into(),
+        ));
+    };
+    let output_schema = Arc::new(Schema::new(fields));
+
+    let input = session.plan_relation(input_relation).await?;
+    let input_schema = input.arrow_schema();
+    let input_partitions = input.collect_partitioned().await?;
+    let mut output_partitions = Vec::with_capacity(input_partitions.len());
+    let mut total_input_rows = 0_usize;
+    let mut total_input_bytes = 0_usize;
+    let mut total_input_batches = 0_usize;
+    let mut total_output_rows = 0_usize;
+    let mut total_output_bytes = 0_usize;
+    let mut total_output_batches = 0_usize;
+    for partition in input_partitions {
+        let (input_ipc, rows, arrow_bytes) = encode_partition(&input_schema, &partition)?;
+        total_input_rows = total_input_rows.saturating_add(rows);
+        total_input_bytes = total_input_bytes.saturating_add(arrow_bytes);
+        total_input_batches = total_input_batches.saturating_add(partition.len());
+        if total_input_rows > MAX_RELATION_ROWS
+            || total_input_bytes > MAX_RELATION_ARROW_BYTES
+            || total_input_batches > MAX_RELATION_BATCHES
+        {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "MapPartitions input relation exceeds local limit ({MAX_RELATION_ROWS} rows, {MAX_RELATION_BATCHES} batches, {MAX_RELATION_ARROW_BYTES} Arrow bytes)"
+            )));
+        }
+        if python.command.len() > MAX_COMMAND_BYTES {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "MapPartitions command exceeds local limit of {MAX_COMMAND_BYTES} bytes"
+            )));
+        }
+        let schema_ipc = encode_schema(&output_schema)?;
+        let output_ipc = run_worker(
+            &function.function_name,
+            &python.command,
+            &python.python_ver,
+            python.eval_type,
+            &input_ipc,
+            &schema_ipc,
+        )?;
+        let output_partition =
+            decode_partition(&function.function_name, &output_schema, &output_ipc)?;
+        for batch in &output_partition {
+            total_output_rows = total_output_rows.saturating_add(batch.num_rows());
+            total_output_bytes = total_output_bytes.saturating_add(batch.get_array_memory_size());
+        }
+        total_output_batches = total_output_batches.saturating_add(output_partition.len());
+        if total_output_rows > MAX_RELATION_ROWS
+            || total_output_bytes > MAX_RELATION_ARROW_BYTES
+            || total_output_batches > MAX_RELATION_BATCHES
+        {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "MapPartitions output relation exceeds local limit ({MAX_RELATION_ROWS} rows, {MAX_RELATION_BATCHES} batches, {MAX_RELATION_ARROW_BYTES} Arrow bytes)"
+            )));
+        }
+        output_partitions.push(output_partition);
+    }
+    session
+        .sql
+        .read_batches(output_schema, output_partitions)
+        .map_err(ConnectError::Sql)
+}
+
+fn encode_partition(
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+) -> Result<(Vec<u8>, usize, usize), ConnectError> {
+    let mut rows = 0_usize;
+    let mut bytes = 0_usize;
+    if batches.len() > MAX_PARTITION_BATCHES {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "MapPartitions input has more than {MAX_PARTITION_BATCHES} batches in one local partition"
+        )));
+    }
+    let mut output = Vec::new();
+    {
+        let mut writer = StreamWriter::try_new(&mut output, schema.as_ref())?;
+        for batch in batches {
+            if batch.schema().as_ref() != schema.as_ref() {
+                return Err(ConnectError::UnsupportedPlan(
+                    "MapPartitions input batch schema changed within a partition".into(),
+                ));
+            }
+            rows = rows.saturating_add(batch.num_rows());
+            bytes = bytes.saturating_add(batch.get_array_memory_size());
+            if rows > MAX_PARTITION_ROWS || bytes > MAX_PARTITION_ARROW_BYTES {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "MapPartitions input partition exceeds local limit ({MAX_PARTITION_ROWS} rows, {MAX_PARTITION_ARROW_BYTES} Arrow bytes)"
+                )));
+            }
+            writer.write(batch)?;
+        }
+        writer.finish()?;
+    }
+    if output.len() > MAX_PARTITION_ARROW_BYTES {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "MapPartitions input IPC partition exceeds local limit of {MAX_PARTITION_ARROW_BYTES} bytes"
+        )));
+    }
+    Ok((output, rows, bytes))
+}
+
+fn encode_schema(schema: &Schema) -> Result<Vec<u8>, ConnectError> {
+    let mut output = Vec::new();
+    {
+        let mut writer = StreamWriter::try_new(&mut output, schema)?;
+        writer.finish()?;
+    }
+    Ok(output)
+}
+
+fn decode_partition(
+    name: &str,
+    schema: &SchemaRef,
+    bytes: &[u8],
+) -> Result<Vec<RecordBatch>, ConnectError> {
+    if bytes.len() > MAX_PARTITION_ARROW_BYTES {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "MapPartitions output exceeds local limit of {MAX_PARTITION_ARROW_BYTES} Arrow bytes"
+        )));
+    }
+    let mut reader = StreamReader::try_new(Cursor::new(bytes), None)?;
+    if reader.schema().as_ref() != schema.as_ref() {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "MapPartitions {name} output schema does not match the declared Spark schema"
+        )));
+    }
+    let mut batches = Vec::new();
+    let mut rows = 0_usize;
+    let mut array_bytes = 0_usize;
+    while let Some(batch) = reader.next() {
+        let batch = batch?;
+        rows = rows.saturating_add(batch.num_rows());
+        array_bytes = array_bytes.saturating_add(batch.get_array_memory_size());
+        if rows > MAX_PARTITION_ROWS
+            || batches.len() >= MAX_PARTITION_BATCHES
+            || array_bytes > MAX_PARTITION_ARROW_BYTES
+        {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "MapPartitions output partition exceeds local limit ({MAX_PARTITION_ROWS} rows, {MAX_PARTITION_BATCHES} batches, {MAX_PARTITION_ARROW_BYTES} Arrow bytes)"
+            )));
+        }
+        for (field, column) in schema.fields().iter().zip(batch.columns()) {
+            if !field.is_nullable() && column.null_count() > 0 {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "MapPartitions {name} returned NULL for non-nullable field {:?}",
+                    field.name()
+                )));
+            }
+        }
+        batches.push(batch);
+    }
+    Ok(batches)
+}
+
+fn run_worker(
+    name: &str,
+    command: &[u8],
+    python_version: &str,
+    eval_type: i32,
+    input_ipc: &[u8],
+    schema_ipc: &[u8],
+) -> Result<Vec<u8>, ConnectError> {
+    let executable =
+        std::env::var_os("SPARK_RUST_PYTHON_EXECUTABLE").unwrap_or_else(|| "python3".into());
+    let mut child = Command::new(&executable)
+        .arg("-c")
+        .arg(PYTHON_MAP_PARTITIONS_SCRIPT)
+        .arg(python_version)
+        .arg(eval_type.to_string())
+        .arg(MAX_PARTITION_ARROW_BYTES.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| {
+            ConnectError::UnsupportedPlan(format!(
+                "could not start Python mapInBatch worker for {name} using {executable:?}: {error}"
+            ))
+        })?;
+    {
+        let mut stdin = child.stdin.take().ok_or_else(|| {
+            ConnectError::UnsupportedPlan(format!(
+                "Python mapInBatch worker stdin unavailable for {name}"
+            ))
+        })?;
+        for byte in command {
+            write!(stdin, "{byte:02x}").map_err(|error| {
+                ConnectError::UnsupportedPlan(format!(
+                    "could not send Python mapInBatch command for {name}: {error}"
+                ))
+            })?;
+        }
+        writeln!(stdin).map_err(|error| {
+            ConnectError::UnsupportedPlan(format!(
+                "could not terminate Python mapInBatch command for {name}: {error}"
+            ))
+        })?;
+        write_frame(&mut stdin, input_ipc, name)?;
+        write_frame(&mut stdin, schema_ipc, name)?;
+    }
+    let output = child.wait_with_output().map_err(|error| {
+        ConnectError::UnsupportedPlan(format!(
+            "could not wait for Python mapInBatch worker {name}: {error}"
+        ))
+    })?;
+    if !output.status.success() {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "Python mapInBatch worker {name} failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    if output.stdout.len() > MAX_PARTITION_ARROW_BYTES {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "Python mapInBatch worker {name} output exceeds local IPC limit of {MAX_PARTITION_ARROW_BYTES} bytes"
+        )));
+    }
+    Ok(output.stdout)
+}
+
+fn write_frame(output: &mut impl Write, bytes: &[u8], name: &str) -> Result<(), ConnectError> {
+    let length = u64::try_from(bytes.len()).map_err(|_| {
+        ConnectError::UnsupportedPlan(format!(
+            "Python mapInBatch worker {name} input frame is too large"
+        ))
+    })?;
+    output.write_all(&length.to_be_bytes()).map_err(|error| {
+        ConnectError::UnsupportedPlan(format!(
+            "could not write Python mapInBatch frame for {name}: {error}"
+        ))
+    })?;
+    output.write_all(bytes).map_err(|error| {
+        ConnectError::UnsupportedPlan(format!(
+            "could not write Python mapInBatch payload for {name}: {error}"
+        ))
+    })?;
+    Ok(())
+}

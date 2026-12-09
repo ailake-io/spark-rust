@@ -1,0 +1,1011 @@
+//! Servidor gRPC Spark Connect com sessões SQL nativas em Rust.
+
+use crate::{proto, ConnectError, ConnectSession};
+use datafusion::arrow::datatypes::{DataType as ArrowDataType, Schema};
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::{Arc, RwLock};
+use tokio_stream::Iter;
+use tonic::{Request, Response, Status};
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct SparkConnectServer {
+    sessions: Arc<RwLock<HashMap<(String, String), Arc<SessionState>>>>,
+}
+
+struct SessionState {
+    connect: ConnectSession,
+    server_side_session_id: String,
+    configs: RwLock<HashMap<String, String>>,
+}
+
+impl SparkConnectServer {
+    pub fn new() -> Self {
+        Self {
+            sessions: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    pub async fn serve(self, address: SocketAddr) -> Result<(), tonic::transport::Error> {
+        tonic::transport::Server::builder()
+            .add_service(proto::spark_connect_service_server::SparkConnectServiceServer::new(self))
+            .serve(address)
+            .await
+    }
+
+    fn session(
+        &self,
+        session_id: &str,
+        user_context: Option<&proto::UserContext>,
+    ) -> Result<Arc<SessionState>, Status> {
+        if session_id.is_empty() {
+            return Err(Status::invalid_argument("session_id is required"));
+        }
+        let user_id = user_context
+            .map(|context| context.user_id.as_str())
+            .unwrap_or("anonymous");
+        let key = (user_id.to_owned(), session_id.to_owned());
+        let mut sessions = self
+            .sessions
+            .write()
+            .map_err(|_| Status::internal("session registry lock is poisoned"))?;
+        Ok(Arc::clone(sessions.entry(key).or_insert_with(|| {
+            let connect = ConnectSession::new();
+            let mut configs =
+                HashMap::from([("spark.sql.ansi.enabled".to_owned(), "true".to_owned())]);
+            if let Some(timezone) = connect
+                .sql_session()
+                .get_spark_config("spark.sql.session.timeZone")
+            {
+                configs.insert("spark.sql.session.timeZone".into(), timezone);
+            }
+            Arc::new(SessionState {
+                connect,
+                server_side_session_id: Uuid::new_v4().to_string(),
+                configs: RwLock::new(configs),
+            })
+        })))
+    }
+
+    fn validate_observed_session_id(
+        session: &SessionState,
+        observed_session_id: Option<&str>,
+    ) -> Result<(), Status> {
+        if observed_session_id.is_some_and(|observed| observed != session.server_side_session_id) {
+            return Err(Status::failed_precondition(
+                "client observed a different server-side session id",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Default for SparkConnectServer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn connect_status(error: ConnectError) -> Status {
+    match error {
+        ConnectError::UnsupportedPlan(message) => Status::unimplemented(message),
+        ConnectError::Sql(error) => Status::invalid_argument(error.to_string()),
+        ConnectError::Arrow(error) => Status::internal(error.to_string()),
+    }
+}
+
+fn schema_to_connect(schema: &Schema) -> proto::DataType {
+    let fields = schema
+        .fields()
+        .iter()
+        .map(|field| proto::data_type::StructField {
+            name: field.name().clone(),
+            data_type: Some(arrow_type_to_connect(field.data_type())),
+            nullable: field.is_nullable(),
+            metadata: crate::arrow_metadata_to_connect(field.metadata()),
+        })
+        .collect();
+    proto::DataType {
+        kind: Some(proto::data_type::Kind::Struct(proto::data_type::Struct {
+            fields,
+            type_variation_reference: 0,
+        })),
+    }
+}
+
+fn input_files_for_plan(plan: &proto::Plan) -> Result<Vec<String>, Status> {
+    let Some(proto::plan::OpType::Root(root)) = plan.op_type.as_ref() else {
+        return Err(Status::unimplemented(
+            "input files analysis requires a root relation plan",
+        ));
+    };
+    let mut files = Vec::new();
+    collect_input_files(root, &mut files)?;
+    let mut seen = HashSet::new();
+    files.retain(|file| seen.insert(file.clone()));
+    files.sort();
+    Ok(files)
+}
+
+fn collect_input_files(relation: &proto::Relation, output: &mut Vec<String>) -> Result<(), Status> {
+    use proto::relation::RelType;
+
+    let visit = |input: Option<&Box<proto::Relation>>, output: &mut Vec<String>| {
+        let input = input
+            .map(Box::as_ref)
+            .ok_or_else(|| Status::invalid_argument("relation is missing its input"))?;
+        collect_input_files(input, output)
+    };
+
+    match relation.rel_type.as_ref() {
+        Some(RelType::Read(read)) => {
+            if let Some(proto::read::ReadType::DataSource(source)) = read.read_type.as_ref() {
+                for path in &source.paths {
+                    append_local_input_files(path, output)?;
+                }
+            }
+            Ok(())
+        }
+        Some(RelType::RelationChanges(_)) => Ok(()),
+        Some(RelType::Project(project)) => visit(project.input.as_ref(), output),
+        Some(RelType::Filter(filter)) => visit(filter.input.as_ref(), output),
+        Some(RelType::Sort(sort)) => visit(sort.input.as_ref(), output),
+        Some(RelType::Limit(limit)) => visit(limit.input.as_ref(), output),
+        Some(RelType::Aggregate(aggregate)) => visit(aggregate.input.as_ref(), output),
+        Some(RelType::Sample(sample)) => visit(sample.input.as_ref(), output),
+        Some(RelType::Offset(offset)) => visit(offset.input.as_ref(), output),
+        Some(RelType::Deduplicate(deduplicate)) => visit(deduplicate.input.as_ref(), output),
+        Some(RelType::SubqueryAlias(alias)) => visit(alias.input.as_ref(), output),
+        Some(RelType::Repartition(repartition)) => visit(repartition.input.as_ref(), output),
+        Some(RelType::ToDf(rename)) => visit(rename.input.as_ref(), output),
+        Some(RelType::WithColumnsRenamed(rename)) => visit(rename.input.as_ref(), output),
+        Some(RelType::ShowString(show)) => visit(show.input.as_ref(), output),
+        Some(RelType::Drop(drop)) => visit(drop.input.as_ref(), output),
+        Some(RelType::Tail(tail)) => visit(tail.input.as_ref(), output),
+        Some(RelType::WithColumns(columns)) => visit(columns.input.as_ref(), output),
+        Some(RelType::Hint(hint)) => visit(hint.input.as_ref(), output),
+        Some(RelType::Unpivot(unpivot)) => visit(unpivot.input.as_ref(), output),
+        Some(RelType::ToSchema(to_schema)) => visit(to_schema.input.as_ref(), output),
+        Some(RelType::RepartitionByExpression(repartition)) => {
+            visit(repartition.input.as_ref(), output)
+        }
+        Some(RelType::FillNa(fill)) => visit(fill.input.as_ref(), output),
+        Some(RelType::DropNa(drop)) => visit(drop.input.as_ref(), output),
+        Some(RelType::Replace(replace)) => visit(replace.input.as_ref(), output),
+        Some(RelType::Describe(describe)) => visit(describe.input.as_ref(), output),
+        Some(RelType::Summary(summary)) => visit(summary.input.as_ref(), output),
+        Some(RelType::Cov(cov)) => visit(cov.input.as_ref(), output),
+        Some(RelType::Corr(corr)) => visit(corr.input.as_ref(), output),
+        Some(RelType::ApproxQuantile(quantile)) => visit(quantile.input.as_ref(), output),
+        Some(RelType::Join(join)) => {
+            visit(join.left.as_ref(), output)?;
+            visit(join.right.as_ref(), output)
+        }
+        Some(RelType::SetOp(set_op)) => {
+            visit(set_op.left_input.as_ref(), output)?;
+            visit(set_op.right_input.as_ref(), output)
+        }
+        Some(RelType::Zip(zip)) => {
+            visit(zip.left.as_ref(), output)?;
+            visit(zip.right.as_ref(), output)
+        }
+        Some(RelType::Crosstab(crosstab)) => visit(crosstab.input.as_ref(), output),
+        Some(RelType::FreqItems(freq_items)) => visit(freq_items.input.as_ref(), output),
+        Some(RelType::SampleBy(sample_by)) => visit(sample_by.input.as_ref(), output),
+        Some(
+            RelType::Sql(_)
+            | RelType::LocalRelation(_)
+            | RelType::Range(_)
+            | RelType::CachedLocalRelation(_)
+            | RelType::CachedRemoteRelation(_)
+            | RelType::ChunkedCachedLocalRelation(_),
+        ) => Ok(()),
+        Some(other) => Err(Status::unimplemented(format!(
+            "input files analysis does not support relation {other:?}"
+        ))),
+        None => Err(Status::invalid_argument("relation type is unset")),
+    }
+}
+
+fn append_local_input_files(path: &str, output: &mut Vec<String>) -> Result<(), Status> {
+    let local_path = path.strip_prefix("file://").unwrap_or(path);
+    let path_ref = Path::new(local_path);
+    if path_ref.is_file() {
+        output.push(path.to_owned());
+        return Ok(());
+    }
+    if !path_ref.is_dir() {
+        // Non-local URIs and globs cannot be enumerated by this local executor.
+        // Keep the requested path as a best-effort description of the source.
+        output.push(path.to_owned());
+        return Ok(());
+    }
+
+    let mut pending = vec![path_ref.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let entries = std::fs::read_dir(&directory)
+            .map_err(|error| Status::internal(format!("cannot list input path: {error}")))?;
+        for entry in entries {
+            let entry = entry
+                .map_err(|error| Status::internal(format!("cannot read input path: {error}")))?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') || name.starts_with('_') {
+                continue;
+            }
+            let entry_path = entry.path();
+            let metadata = entry
+                .metadata()
+                .map_err(|error| Status::internal(format!("cannot inspect input path: {error}")))?;
+            if metadata.is_dir() {
+                pending.push(entry_path);
+            } else if metadata.is_file() {
+                output.push(entry_path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn arrow_type_to_connect(data_type: &ArrowDataType) -> proto::DataType {
+    use proto::data_type::{self, Kind};
+    let kind = match data_type {
+        ArrowDataType::Null => Kind::Null(data_type::Null {
+            type_variation_reference: 0,
+        }),
+        ArrowDataType::Boolean => Kind::Boolean(data_type::Boolean {
+            type_variation_reference: 0,
+        }),
+        ArrowDataType::Int8 => Kind::Byte(data_type::Byte {
+            type_variation_reference: 0,
+        }),
+        ArrowDataType::Int16 => Kind::Short(data_type::Short {
+            type_variation_reference: 0,
+        }),
+        ArrowDataType::Int32 => Kind::Integer(data_type::Integer {
+            type_variation_reference: 0,
+        }),
+        ArrowDataType::Int64 => Kind::Long(data_type::Long {
+            type_variation_reference: 0,
+        }),
+        ArrowDataType::Float32 => Kind::Float(data_type::Float {
+            type_variation_reference: 0,
+        }),
+        ArrowDataType::Float64 => Kind::Double(data_type::Double {
+            type_variation_reference: 0,
+        }),
+        ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View => {
+            Kind::String(data_type::String {
+                type_variation_reference: 0,
+                collation: "".into(),
+            })
+        }
+        ArrowDataType::Binary
+        | ArrowDataType::LargeBinary
+        | ArrowDataType::BinaryView
+        | ArrowDataType::FixedSizeBinary(_) => Kind::Binary(data_type::Binary {
+            type_variation_reference: 0,
+        }),
+        ArrowDataType::Date32 | ArrowDataType::Date64 => Kind::Date(data_type::Date {
+            type_variation_reference: 0,
+        }),
+        ArrowDataType::Time32(unit) | ArrowDataType::Time64(unit) => {
+            let precision = match unit {
+                datafusion::arrow::datatypes::TimeUnit::Second => 0,
+                datafusion::arrow::datatypes::TimeUnit::Millisecond => 3,
+                datafusion::arrow::datatypes::TimeUnit::Microsecond => 6,
+                datafusion::arrow::datatypes::TimeUnit::Nanosecond => 9,
+            };
+            Kind::Time(data_type::Time {
+                precision: Some(precision),
+                type_variation_reference: 0,
+            })
+        }
+        ArrowDataType::Interval(datafusion::arrow::datatypes::IntervalUnit::MonthDayNano) => {
+            Kind::CalendarInterval(data_type::CalendarInterval {
+                type_variation_reference: 0,
+            })
+        }
+        ArrowDataType::Interval(datafusion::arrow::datatypes::IntervalUnit::YearMonth) => {
+            Kind::YearMonthInterval(data_type::YearMonthInterval {
+                start_field: None,
+                end_field: None,
+                type_variation_reference: 0,
+            })
+        }
+        ArrowDataType::Interval(datafusion::arrow::datatypes::IntervalUnit::DayTime) => {
+            Kind::DayTimeInterval(data_type::DayTimeInterval {
+                start_field: None,
+                end_field: None,
+                type_variation_reference: 0,
+            })
+        }
+        ArrowDataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Nanosecond, Some(_)) => {
+            Kind::TimestampLtzNanos(data_type::TimestampLtzNanos {
+                precision: Some(9),
+                type_variation_reference: 0,
+            })
+        }
+        ArrowDataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Nanosecond, None) => {
+            Kind::TimestampNtzNanos(data_type::TimestampNtzNanos {
+                precision: Some(9),
+                type_variation_reference: 0,
+            })
+        }
+        ArrowDataType::Timestamp(_, timezone) if timezone.is_some() => {
+            Kind::Timestamp(data_type::Timestamp {
+                type_variation_reference: 0,
+            })
+        }
+        ArrowDataType::Timestamp(_, _) => Kind::TimestampNtz(data_type::TimestampNtz {
+            type_variation_reference: 0,
+        }),
+        ArrowDataType::Decimal128(precision, scale) => Kind::Decimal(data_type::Decimal {
+            scale: Some(i32::from(*scale)),
+            precision: Some(i32::from(*precision)),
+            type_variation_reference: 0,
+        }),
+        ArrowDataType::List(field)
+        | ArrowDataType::LargeList(field)
+        | ArrowDataType::FixedSizeList(field, _) => Kind::Array(Box::new(data_type::Array {
+            element_type: Some(Box::new(arrow_type_to_connect(field.data_type()))),
+            contains_null: field.is_nullable(),
+            type_variation_reference: 0,
+        })),
+        ArrowDataType::Struct(fields) => Kind::Struct(data_type::Struct {
+            fields: fields
+                .iter()
+                .map(|field| proto::data_type::StructField {
+                    name: field.name().clone(),
+                    data_type: Some(arrow_type_to_connect(field.data_type())),
+                    nullable: field.is_nullable(),
+                    metadata: crate::arrow_metadata_to_connect(field.metadata()),
+                })
+                .collect(),
+            type_variation_reference: 0,
+        }),
+        ArrowDataType::Map(entries, _) => {
+            let entry = entries.data_type();
+            if let ArrowDataType::Struct(fields) = entry {
+                let key_type = fields
+                    .first()
+                    .map(|field| Box::new(arrow_type_to_connect(field.data_type())));
+                let value_type = fields
+                    .get(1)
+                    .map(|field| Box::new(arrow_type_to_connect(field.data_type())));
+                Kind::Map(Box::new(data_type::Map {
+                    key_type,
+                    value_type,
+                    value_contains_null: fields.get(1).is_some_and(|field| field.is_nullable()),
+                    type_variation_reference: 0,
+                }))
+            } else {
+                Kind::Unparsed(data_type::Unparsed {
+                    data_type_string: format!("{data_type:?}"),
+                })
+            }
+        }
+        ArrowDataType::Dictionary(_, value_type) => return arrow_type_to_connect(value_type),
+        _ => Kind::Unparsed(data_type::Unparsed {
+            data_type_string: format!("{data_type:?}"),
+        }),
+    };
+    proto::DataType { kind: Some(kind) }
+}
+
+#[tonic::async_trait]
+impl proto::spark_connect_service_server::SparkConnectService for SparkConnectServer {
+    type ExecutePlanStream = Iter<std::vec::IntoIter<Result<proto::ExecutePlanResponse, Status>>>;
+    type ReattachExecuteStream =
+        Iter<std::vec::IntoIter<Result<proto::ExecutePlanResponse, Status>>>;
+
+    async fn execute_plan(
+        &self,
+        request: Request<proto::ExecutePlanRequest>,
+    ) -> Result<Response<Self::ExecutePlanStream>, Status> {
+        let request = request.into_inner();
+        let session = self.session(&request.session_id, request.user_context.as_ref())?;
+        Self::validate_observed_session_id(
+            &session,
+            request.client_observed_server_side_session_id.as_deref(),
+        )?;
+        let plan = request
+            .plan
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("plan is required"))?;
+        if let Some(proto::plan::OpType::Command(command)) = plan.op_type.as_ref() {
+            if let Some(proto::command::CommandType::CheckpointCommand(checkpoint)) =
+                command.command_type.as_ref()
+            {
+                let relation = session
+                    .connect
+                    .checkpoint_relation(checkpoint)
+                    .await
+                    .map_err(connect_status)?;
+                let response = proto::ExecutePlanResponse {
+                    session_id: request.session_id,
+                    server_side_session_id: session.server_side_session_id.clone(),
+                    operation_id: request
+                        .operation_id
+                        .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                    response_id: Uuid::new_v4().to_string(),
+                    metrics: None,
+                    observed_metrics: Vec::new(),
+                    schema: None,
+                    response_type: Some(
+                        proto::execute_plan_response::ResponseType::CheckpointCommandResult(
+                            proto::CheckpointCommandResult {
+                                relation: Some(relation),
+                            },
+                        ),
+                    ),
+                };
+                return Ok(Response::new(tokio_stream::iter(vec![Ok(response)])));
+            }
+            session
+                .connect
+                .execute_command(command)
+                .await
+                .map_err(connect_status)?;
+            // Spark's ExecutePlan command path completes without emitting a
+            // relational response for CreateDataFrameViewCommand.
+            return Ok(Response::new(tokio_stream::iter(Vec::<
+                Result<proto::ExecutePlanResponse, Status>,
+            >::new())));
+        }
+        let (response_type, observed_metrics) = match plan.op_type.as_ref() {
+            Some(proto::plan::OpType::Command(_)) => unreachable!("command handled above"),
+            Some(proto::plan::OpType::Root(_)) => {
+                let (data, row_count, metrics) = session
+                    .connect
+                    .execute_plan_arrow_response_with_metrics(plan)
+                    .await
+                    .map_err(connect_status)?;
+                (
+                    proto::execute_plan_response::ResponseType::ArrowBatch(
+                        proto::execute_plan_response::ArrowBatch {
+                            row_count,
+                            data,
+                            start_offset: Some(0),
+                            chunk_index: None,
+                            num_chunks_in_batch: None,
+                        },
+                    ),
+                    metrics,
+                )
+            }
+            Some(proto::plan::OpType::CompressedOperation(_)) => {
+                return Err(Status::unimplemented(
+                    "compressed Connect plans are not implemented",
+                ));
+            }
+            None => return Err(Status::invalid_argument("plan operation is required")),
+        };
+        let response = proto::ExecutePlanResponse {
+            session_id: request.session_id,
+            server_side_session_id: session.server_side_session_id.clone(),
+            operation_id: request
+                .operation_id
+                .unwrap_or_else(|| Uuid::new_v4().to_string()),
+            response_id: Uuid::new_v4().to_string(),
+            metrics: None,
+            observed_metrics,
+            schema: None,
+            response_type: Some(response_type),
+        };
+        Ok(Response::new(tokio_stream::iter(vec![Ok(response)])))
+    }
+
+    async fn analyze_plan(
+        &self,
+        request: Request<proto::AnalyzePlanRequest>,
+    ) -> Result<Response<proto::AnalyzePlanResponse>, Status> {
+        let request = request.into_inner();
+        let session = self.session(&request.session_id, request.user_context.as_ref())?;
+        Self::validate_observed_session_id(
+            &session,
+            request.client_observed_server_side_session_id.as_deref(),
+        )?;
+        let result = match request.analyze {
+            Some(proto::analyze_plan_request::Analyze::Schema(query)) => {
+                let plan = query
+                    .plan
+                    .as_ref()
+                    .ok_or_else(|| Status::invalid_argument("schema analysis requires a plan"))?;
+                let schema = session
+                    .connect
+                    .analyze_plan_schema(plan)
+                    .await
+                    .map_err(connect_status)?;
+                proto::analyze_plan_response::Result::Schema(proto::analyze_plan_response::Schema {
+                    schema: Some(schema_to_connect(schema.as_ref())),
+                })
+            }
+            Some(proto::analyze_plan_request::Analyze::Explain(query)) => {
+                let plan = query
+                    .plan
+                    .as_ref()
+                    .ok_or_else(|| Status::invalid_argument("explain analysis requires a plan"))?;
+                let mode =
+                    proto::analyze_plan_request::explain::ExplainMode::try_from(query.explain_mode)
+                        .map_err(|_| Status::invalid_argument("unknown explain mode"))?;
+                let verbose = match mode {
+                    proto::analyze_plan_request::explain::ExplainMode::Simple => false,
+                    proto::analyze_plan_request::explain::ExplainMode::Extended => true,
+                    other => {
+                        return Err(Status::unimplemented(format!(
+                            "native explain mode {other:?} is not implemented"
+                        )));
+                    }
+                };
+                let explain_string = session
+                    .connect
+                    .explain_plan(plan, verbose)
+                    .await
+                    .map_err(connect_status)?;
+                proto::analyze_plan_response::Result::Explain(
+                    proto::analyze_plan_response::Explain { explain_string },
+                )
+            }
+            Some(proto::analyze_plan_request::Analyze::TreeString(query)) => {
+                let plan = query.plan.as_ref().ok_or_else(|| {
+                    Status::invalid_argument("treeString analysis requires a plan")
+                })?;
+                let tree_string = session
+                    .connect
+                    .analyze_plan_tree_string(plan)
+                    .await
+                    .map_err(connect_status)?;
+                proto::analyze_plan_response::Result::TreeString(
+                    proto::analyze_plan_response::TreeString { tree_string },
+                )
+            }
+            Some(proto::analyze_plan_request::Analyze::InputFiles(query)) => {
+                let plan = query.plan.as_ref().ok_or_else(|| {
+                    Status::invalid_argument("input files analysis requires a plan")
+                })?;
+                proto::analyze_plan_response::Result::InputFiles(
+                    proto::analyze_plan_response::InputFiles {
+                        files: input_files_for_plan(plan)?,
+                    },
+                )
+            }
+            Some(proto::analyze_plan_request::Analyze::DdlParse(query)) => {
+                let schema = session
+                    .connect
+                    .parse_schema_ddl(&query.ddl_string)
+                    .map_err(connect_status)?;
+                proto::analyze_plan_response::Result::DdlParse(
+                    proto::analyze_plan_response::DdlParse {
+                        parsed: Some(schema_to_connect(schema.as_ref())),
+                    },
+                )
+            }
+            Some(proto::analyze_plan_request::Analyze::JsonToDdl(query)) => {
+                let ddl_string = session
+                    .connect
+                    .schema_json_to_ddl(&query.json_string)
+                    .map_err(connect_status)?;
+                proto::analyze_plan_response::Result::JsonToDdl(
+                    proto::analyze_plan_response::JsonToDdl { ddl_string },
+                )
+            }
+            Some(proto::analyze_plan_request::Analyze::SparkVersion(_)) => {
+                proto::analyze_plan_response::Result::SparkVersion(
+                    proto::analyze_plan_response::SparkVersion {
+                        version: "4.3.0".into(),
+                    },
+                )
+            }
+            Some(proto::analyze_plan_request::Analyze::IsLocal(_)) => {
+                proto::analyze_plan_response::Result::IsLocal(
+                    proto::analyze_plan_response::IsLocal { is_local: true },
+                )
+            }
+            Some(proto::analyze_plan_request::Analyze::IsStreaming(_)) => {
+                proto::analyze_plan_response::Result::IsStreaming(
+                    proto::analyze_plan_response::IsStreaming {
+                        is_streaming: false,
+                    },
+                )
+            }
+            Some(proto::analyze_plan_request::Analyze::Persist(query)) => {
+                let relation = query.relation.as_ref().ok_or_else(|| {
+                    Status::invalid_argument("persist analysis requires a relation")
+                })?;
+                session
+                    .connect
+                    .persist_relation(relation, query.storage_level.as_ref())
+                    .await
+                    .map_err(connect_status)?;
+                proto::analyze_plan_response::Result::Persist(
+                    proto::analyze_plan_response::Persist {},
+                )
+            }
+            Some(proto::analyze_plan_request::Analyze::Unpersist(query)) => {
+                let relation = query.relation.as_ref().ok_or_else(|| {
+                    Status::invalid_argument("unpersist analysis requires a relation")
+                })?;
+                session
+                    .connect
+                    .unpersist_relation(relation)
+                    .map_err(connect_status)?;
+                proto::analyze_plan_response::Result::Unpersist(
+                    proto::analyze_plan_response::Unpersist {},
+                )
+            }
+            Some(proto::analyze_plan_request::Analyze::GetStorageLevel(query)) => {
+                let relation = query.relation.as_ref().ok_or_else(|| {
+                    Status::invalid_argument("getStorageLevel analysis requires a relation")
+                })?;
+                let storage_level = session
+                    .connect
+                    .get_storage_level(relation)
+                    .map_err(connect_status)?;
+                proto::analyze_plan_response::Result::GetStorageLevel(
+                    proto::analyze_plan_response::GetStorageLevel {
+                        storage_level: Some(storage_level),
+                    },
+                )
+            }
+            Some(proto::analyze_plan_request::Analyze::SameSemantics(query)) => {
+                let target_plan = query.target_plan.as_ref().ok_or_else(|| {
+                    Status::invalid_argument("sameSemantics requires a target plan")
+                })?;
+                let other_plan = query.other_plan.as_ref().ok_or_else(|| {
+                    Status::invalid_argument("sameSemantics requires an other plan")
+                })?;
+                let target = session
+                    .connect
+                    .query_for_plan(target_plan)
+                    .await
+                    .map_err(connect_status)?;
+                let other = session
+                    .connect
+                    .query_for_plan(other_plan)
+                    .await
+                    .map_err(connect_status)?;
+                proto::analyze_plan_response::Result::SameSemantics(
+                    proto::analyze_plan_response::SameSemantics {
+                        // DataFusion equality is structural, not Catalyst
+                        // canonicalization. It only reports equality for plans
+                        // represented identically after native Connect planning.
+                        result: target.logical_plan() == other.logical_plan(),
+                    },
+                )
+            }
+            Some(proto::analyze_plan_request::Analyze::SemanticHash(query)) => {
+                let plan = query
+                    .plan
+                    .as_ref()
+                    .ok_or_else(|| Status::invalid_argument("semanticHash requires a plan"))?;
+                let query = session
+                    .connect
+                    .query_for_plan(plan)
+                    .await
+                    .map_err(connect_status)?;
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                std::hash::Hash::hash(query.logical_plan(), &mut hasher);
+                proto::analyze_plan_response::Result::SemanticHash(
+                    proto::analyze_plan_response::SemanticHash {
+                        // Spark's Catalyst hashCode is not reproduced here;
+                        // this value is consistent with native structural equality.
+                        result: std::hash::Hasher::finish(&hasher) as i32,
+                    },
+                )
+            }
+            _ => {
+                return Err(Status::unimplemented(
+                    "analyze operation is not implemented",
+                ));
+            }
+        };
+        Ok(Response::new(proto::AnalyzePlanResponse {
+            session_id: request.session_id,
+            server_side_session_id: session.server_side_session_id.clone(),
+            result: Some(result),
+        }))
+    }
+
+    async fn config(
+        &self,
+        request: Request<proto::ConfigRequest>,
+    ) -> Result<Response<proto::ConfigResponse>, Status> {
+        let request = request.into_inner();
+        let session = self.session(&request.session_id, request.user_context.as_ref())?;
+        Self::validate_observed_session_id(
+            &session,
+            request.client_observed_server_side_session_id.as_deref(),
+        )?;
+        let operation = request
+            .operation
+            .and_then(|operation| operation.op_type)
+            .ok_or_else(|| Status::invalid_argument("config operation is required"))?;
+        let mut pairs = Vec::new();
+        let mut warnings = Vec::new();
+        match operation {
+            proto::config_request::operation::OpType::Set(set) => {
+                for pair in set.pairs {
+                    let value = pair.value.ok_or_else(|| {
+                        Status::invalid_argument(format!("config {} has no value", pair.key))
+                    })?;
+                    if let Err(error) = session
+                        .connect
+                        .sql_session()
+                        .set_spark_config(&pair.key, &value)
+                    {
+                        if set.silent.unwrap_or(false) {
+                            warnings.push(error.to_string());
+                            continue;
+                        }
+                        return Err(Status::invalid_argument(error.to_string()));
+                    }
+                    session
+                        .configs
+                        .write()
+                        .map_err(|_| Status::internal("config lock is poisoned"))?
+                        .insert(pair.key, value);
+                }
+            }
+            proto::config_request::operation::OpType::Get(get) => {
+                let configs = session
+                    .configs
+                    .read()
+                    .map_err(|_| Status::internal("config lock is poisoned"))?;
+                for key in get.keys {
+                    let value = configs
+                        .get(&key)
+                        .cloned()
+                        .or_else(|| session.connect.sql_session().get_spark_config(&key))
+                        .ok_or_else(|| Status::not_found(format!("unknown config {key}")))?;
+                    pairs.push(proto::KeyValue {
+                        key,
+                        value: Some(value),
+                    });
+                }
+            }
+            proto::config_request::operation::OpType::GetWithDefault(get) => {
+                let configs = session
+                    .configs
+                    .read()
+                    .map_err(|_| Status::internal("config lock is poisoned"))?;
+                for pair in get.pairs {
+                    let value = configs
+                        .get(&pair.key)
+                        .cloned()
+                        .or_else(|| session.connect.sql_session().get_spark_config(&pair.key))
+                        .or_else(|| pair.value.clone())
+                        .unwrap_or_default();
+                    pairs.push(proto::KeyValue {
+                        key: pair.key,
+                        value: Some(value),
+                    });
+                }
+            }
+            proto::config_request::operation::OpType::GetOption(get) => {
+                let configs = session
+                    .configs
+                    .read()
+                    .map_err(|_| Status::internal("config lock is poisoned"))?;
+                for key in get.keys {
+                    let value = configs
+                        .get(&key)
+                        .cloned()
+                        .or_else(|| session.connect.sql_session().get_spark_config(&key));
+                    pairs.push(proto::KeyValue { value, key });
+                }
+            }
+            proto::config_request::operation::OpType::GetAll(get) => {
+                let configs = session
+                    .configs
+                    .read()
+                    .map_err(|_| Status::internal("config lock is poisoned"))?;
+                pairs.extend(
+                    configs
+                        .iter()
+                        .filter(|(key, _)| {
+                            get.prefix
+                                .as_ref()
+                                .is_none_or(|prefix| key.starts_with(prefix))
+                        })
+                        .map(|(key, value)| proto::KeyValue {
+                            key: key.clone(),
+                            value: Some(value.clone()),
+                        }),
+                );
+            }
+            proto::config_request::operation::OpType::Unset(unset) => {
+                for key in unset.keys {
+                    if key == "spark.sql.ansi.enabled" {
+                        session
+                            .connect
+                            .sql_session()
+                            .set_spark_config(&key, "true")
+                            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+                        session
+                            .configs
+                            .write()
+                            .map_err(|_| Status::internal("config lock is poisoned"))?
+                            .insert(key, "true".into());
+                    } else if key == "spark.sql.legacy.lpadRpadAlwaysReturnString" {
+                        session
+                            .connect
+                            .sql_session()
+                            .set_spark_config(&key, "false")
+                            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+                        session
+                            .configs
+                            .write()
+                            .map_err(|_| Status::internal("config lock is poisoned"))?
+                            .insert(key, "false".into());
+                    } else {
+                        return Err(Status::unimplemented(format!(
+                            "unsetting config {key} is not implemented"
+                        )));
+                    }
+                }
+            }
+            proto::config_request::operation::OpType::IsModifiable(is_modifiable) => {
+                for key in is_modifiable.keys {
+                    let modifiable = matches!(
+                        key.as_str(),
+                        "spark.sql.ansi.enabled"
+                            | "spark.sql.session.timeZone"
+                            | "spark.sql.legacy.lpadRpadAlwaysReturnString"
+                    );
+                    pairs.push(proto::KeyValue {
+                        key,
+                        value: Some(modifiable.to_string()),
+                    });
+                }
+            }
+        }
+        Ok(Response::new(proto::ConfigResponse {
+            session_id: request.session_id,
+            server_side_session_id: session.server_side_session_id.clone(),
+            pairs,
+            warnings,
+        }))
+    }
+
+    async fn add_artifacts(
+        &self,
+        request: Request<tonic::Streaming<proto::AddArtifactsRequest>>,
+    ) -> Result<Response<proto::AddArtifactsResponse>, Status> {
+        let mut stream = request.into_inner();
+        if let Some(request) = stream.message().await? {
+            let session = self.session(&request.session_id, request.user_context.as_ref())?;
+            Self::validate_observed_session_id(
+                &session,
+                request.client_observed_server_side_session_id.as_deref(),
+            )?;
+        }
+        Err(Status::unimplemented("artifact upload is not implemented"))
+    }
+
+    async fn artifact_status(
+        &self,
+        request: Request<proto::ArtifactStatusesRequest>,
+    ) -> Result<Response<proto::ArtifactStatusesResponse>, Status> {
+        let request = request.into_inner();
+        let session = self.session(&request.session_id, request.user_context.as_ref())?;
+        Self::validate_observed_session_id(
+            &session,
+            request.client_observed_server_side_session_id.as_deref(),
+        )?;
+        Err(Status::unimplemented("artifact status is not implemented"))
+    }
+
+    async fn interrupt(
+        &self,
+        request: Request<proto::InterruptRequest>,
+    ) -> Result<Response<proto::InterruptResponse>, Status> {
+        let request = request.into_inner();
+        let session = self.session(&request.session_id, request.user_context.as_ref())?;
+        Self::validate_observed_session_id(
+            &session,
+            request.client_observed_server_side_session_id.as_deref(),
+        )?;
+        Err(Status::unimplemented("interrupt is not implemented"))
+    }
+
+    async fn reattach_execute(
+        &self,
+        request: Request<proto::ReattachExecuteRequest>,
+    ) -> Result<Response<Self::ReattachExecuteStream>, Status> {
+        let request = request.into_inner();
+        let session = self.session(&request.session_id, request.user_context.as_ref())?;
+        Self::validate_observed_session_id(
+            &session,
+            request.client_observed_server_side_session_id.as_deref(),
+        )?;
+        Err(Status::unimplemented(
+            "reattachable executions are not implemented",
+        ))
+    }
+
+    async fn release_execute(
+        &self,
+        request: Request<proto::ReleaseExecuteRequest>,
+    ) -> Result<Response<proto::ReleaseExecuteResponse>, Status> {
+        let request = request.into_inner();
+        let session = self.session(&request.session_id, request.user_context.as_ref())?;
+        Self::validate_observed_session_id(
+            &session,
+            request.client_observed_server_side_session_id.as_deref(),
+        )?;
+        Err(Status::unimplemented("release execute is not implemented"))
+    }
+
+    async fn release_session(
+        &self,
+        request: Request<proto::ReleaseSessionRequest>,
+    ) -> Result<Response<proto::ReleaseSessionResponse>, Status> {
+        let request = request.into_inner();
+        let user_id = request
+            .user_context
+            .as_ref()
+            .map(|context| context.user_id.clone())
+            .unwrap_or_else(|| "anonymous".into());
+        let key = (user_id, request.session_id.clone());
+        let state = self
+            .sessions
+            .write()
+            .map_err(|_| Status::internal("session registry lock is poisoned"))?
+            .remove(&key);
+        Ok(Response::new(proto::ReleaseSessionResponse {
+            session_id: request.session_id,
+            server_side_session_id: state
+                .map(|state| state.server_side_session_id.clone())
+                .unwrap_or_default(),
+        }))
+    }
+
+    async fn fetch_error_details(
+        &self,
+        request: Request<proto::FetchErrorDetailsRequest>,
+    ) -> Result<Response<proto::FetchErrorDetailsResponse>, Status> {
+        let request = request.into_inner();
+        let session = self.session(&request.session_id, request.user_context.as_ref())?;
+        Self::validate_observed_session_id(
+            &session,
+            request.client_observed_server_side_session_id.as_deref(),
+        )?;
+        Err(Status::unimplemented(
+            "error detail lookup is not implemented",
+        ))
+    }
+
+    async fn clone_session(
+        &self,
+        request: Request<proto::CloneSessionRequest>,
+    ) -> Result<Response<proto::CloneSessionResponse>, Status> {
+        let request = request.into_inner();
+        let session = self.session(&request.session_id, request.user_context.as_ref())?;
+        Self::validate_observed_session_id(
+            &session,
+            request.client_observed_server_side_session_id.as_deref(),
+        )?;
+        Err(Status::unimplemented("session cloning is not implemented"))
+    }
+
+    async fn get_status(
+        &self,
+        request: Request<proto::GetStatusRequest>,
+    ) -> Result<Response<proto::GetStatusResponse>, Status> {
+        let request = request.into_inner();
+        let session = self.session(&request.session_id, request.user_context.as_ref())?;
+        Self::validate_observed_session_id(
+            &session,
+            request.client_observed_server_side_session_id.as_deref(),
+        )?;
+        Ok(Response::new(proto::GetStatusResponse {
+            session_id: request.session_id,
+            server_side_session_id: session.server_side_session_id.clone(),
+            operation_statuses: Vec::new(),
+            extensions: Vec::new(),
+        }))
+    }
+}

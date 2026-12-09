@@ -1,0 +1,4 @@
+# Local Python worker dependencies used by Spark Connect Python UDFs.
+cloudpickle>=3.0,<4
+pyarrow>=15,<25
+pandas>=2,<4
