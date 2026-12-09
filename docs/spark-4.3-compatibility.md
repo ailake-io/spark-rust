@@ -66,6 +66,11 @@ o limite é rejeitado antes de ser retido no cache. Checkpoints confiáveis loca
 usam os mesmos limites e gravam cada batch diretamente no arquivo IPC, sem
 manter o conjunto em memória.
 
+`DataFrame.fillna` tem teste Connect focal para preencher NULL em INT a partir
+de literal LONG, substituir NaN em DOUBLE e deixar uma coluna não selecionada
+intacta. Resolução de subsets, demais tipos/coerções e diagnósticos ainda não
+foram validados diferencialmente.
+
 `DataFrame.sampleBy` executa a relação Connect `StatSampleBy` localmente. Como
 no Spark 4.3, cada linha recebe um `rand(seed)` e é mantida quando o valor é
 menor que a fração de seu estrato; estratos não presentes no mapa, incluindo
