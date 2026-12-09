@@ -106,6 +106,8 @@ e [Rand](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala
 
 `array_intersect` e `array_except` têm testes SQL e Connect que verificam a ordem baseada no primeiro array, remoção de duplicatas, tratamento de elementos NULL e propagação de array NULL. Coerção, igualdade para NaN/valores complexos e diagnósticos do provider nested ainda não foram validados por completo.
 
+`sort_array` tem testes SQL e Connect para ordem ascendente e descendente, NULLs no início/fim, NaN e array NULL. A ordenação de tipos complexos, coerções e diagnósticos continuam parciais. O Spark documenta essa ordem de NULLs e NaN na [referência da função para 4.3](https://spark.apache.org/docs/4.3.0/api/sql/array-functions/).
+
 `DataFrame.observe` usa `CollectMetrics` no Spark Connect. O executor Rust
 preserva as linhas da relação e envia agregações escalares com alias em
 `ExecutePlanResponse.observed_metrics`. O caminho local aceita até 256
