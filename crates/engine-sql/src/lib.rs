@@ -8765,7 +8765,7 @@ fn spark_datetime_pattern_to_chrono(pattern: &str) -> std::result::Result<String
             's' => "%S",
             'S' | 'n' => "%f",
             'e' | 'c' => "%u",
-            'X' if count == 2 => "%z",
+            'X' | 'x' if count == 2 => "%z",
             'X' | 'x' => "%:z",
             'Z' => "%z",
             'z' => "%Z",

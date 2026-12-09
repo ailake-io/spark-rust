@@ -1277,6 +1277,7 @@ fn run_python_worker(
     python_version: &str,
     rows: &Value,
 ) -> Result<Value> {
+    validate_python_command_size(name, cloudpickled_command.len())?;
     let rows_json = serde_json::to_vec(rows).map_err(|error| {
         DataFusionError::Execution(format!(
             "could not serialize inputs for Python UDF {name}: {error}"
@@ -1351,6 +1352,15 @@ fn run_python_worker(
             String::from_utf8_lossy(&output.stderr).trim()
         ))
     })
+}
+
+fn validate_python_command_size(name: &str, command_bytes: usize) -> Result<()> {
+    if command_bytes > MAX_PYTHON_UDF_BATCH_BYTES {
+        return Err(DataFusionError::Execution(format!(
+            "Python UDF {name} command is {command_bytes} bytes; local limit is {MAX_PYTHON_UDF_BATCH_BYTES}"
+        )));
+    }
+    Ok(())
 }
 
 fn json_to_array(data_type: &DataType, values: &[Value]) -> Result<ArrayRef> {
@@ -2292,4 +2302,21 @@ fn json_to_decimal(value: &Value, precision: u8, scale: i8) -> Result<Option<i12
         DataFusionError::Execution("Python UDF Decimal value exceeds the local i128 range".into())
     })?;
     Ok(Some(if negative { -magnitude } else { magnitude }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{validate_python_command_size, MAX_PYTHON_UDF_BATCH_BYTES};
+
+    #[test]
+    fn row_python_udf_rejects_commands_over_local_batch_limit() {
+        validate_python_command_size("small", MAX_PYTHON_UDF_BATCH_BYTES)
+            .expect("command exactly at the limit is allowed");
+
+        let error = validate_python_command_size("oversized", MAX_PYTHON_UDF_BATCH_BYTES + 1)
+            .expect_err("command over the limit must be rejected before spawning Python");
+        let message = error.to_string();
+        assert!(message.contains("Python UDF oversized command"));
+        assert!(message.contains("local limit"));
+    }
 }

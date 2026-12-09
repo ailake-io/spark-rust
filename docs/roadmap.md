@@ -1,5 +1,17 @@
 # Roadmap
 
+## Spark SQL `try_to_timestamp`
+
+Spark 4.3's `try_to_timestamp` always returns NULL for invalid input, including
+with ANSI mode enabled, and its output type follows `spark.sql.timestampType`.
+The Rust implementation delegates parsing to DataFusion's native timestamp
+provider after translating Spark datetime patterns. Audit found that lowercase
+`xx` offsets were translated as `%:z` (colon required), while Spark's pattern
+means `+HHMM`. The translator now uses Chrono `%z` for both `XX` and `xx`; a
+focused test covers that offset under a non-UTC session timezone, plus invalid
+and NULL inputs. Other Spark pattern letters and invalid-pattern diagnostics
+still need broader differential checks.
+
 ## Spark SQL `nvl2`
 
 Spark 4.3 defines `nvl2(expr1, expr2, expr3)` as `expr2` when `expr1` is not
