@@ -152,13 +152,21 @@ async fn connect_assert_true_returns_null_and_fails_for_false_or_null() {
     assert!(result.as_any().downcast_ref::<NullArray>().is_some());
     assert_eq!(result.len(), 1);
 
-    for query in [
-        "SELECT false AS condition",
-        "SELECT CAST(NULL AS BOOLEAN) AS condition",
+    for (query, custom_message) in [
+        ("SELECT false AS condition", None),
+        ("SELECT false AS condition", Some("custom false")),
+        (
+            "SELECT CAST(NULL AS BOOLEAN) AS condition",
+            Some("custom null"),
+        ),
     ] {
+        let mut arguments = vec![attribute("condition")];
+        if let Some(message) = custom_message {
+            arguments.push(string_literal(message));
+        }
         let plan = project(
             sql_relation(query),
-            vec![function("assert_true", vec![attribute("condition")])],
+            vec![function("assert_true", arguments)],
         );
         let error = session
             .execute_plan_batches(&proto::ExecutePlanRequest {
@@ -167,9 +175,8 @@ async fn connect_assert_true_returns_null_and_fails_for_false_or_null() {
             })
             .await
             .expect_err("false or NULL assert_true conditions fail");
-        assert!(error
-            .to_string()
-            .contains("assert_true condition is not true"));
+        let expected = custom_message.unwrap_or("assert_true condition is not true");
+        assert!(error.to_string().contains(expected));
     }
 }
 
