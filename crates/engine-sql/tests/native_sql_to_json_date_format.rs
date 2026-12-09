@@ -165,3 +165,47 @@ async fn to_json_write_non_ascii_as_codepoints_escapes_bmp_and_supplementary_cha
         .expect("JSON string output");
     assert_eq!(result.value(0), r#"{"text":"caf\u00E9 \uD83E\uDDE1"}"#);
 }
+
+#[tokio::test]
+async fn to_json_pretty_uses_spark_object_and_array_layout() {
+    let session = NativeSession::new();
+    let batches = session
+        .sql("SELECT to_json(named_struct('b', array(1, 2), 'a', named_struct('x', true)), map('pretty', 'true')) AS json")
+        .await
+        .expect("pretty query should plan")
+        .collect()
+        .await
+        .expect("pretty query should execute");
+
+    let result = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("JSON string output");
+    assert_eq!(
+        result.value(0),
+        "{\n  \"b\" : [ 1, 2 ],\n  \"a\" : {\n    \"x\" : true\n  }\n}"
+    );
+}
+
+#[tokio::test]
+async fn to_json_pretty_preserves_jackson_empty_container_and_nested_array_layout() {
+    let session = NativeSession::new();
+    let batches = session
+        .sql("SELECT to_json(named_struct('items', array(named_struct('x', 1)), 'empty', CAST(array() AS ARRAY<INT>)), map('pretty', 'true')) AS json")
+        .await
+        .expect("nested pretty query should plan")
+        .collect()
+        .await
+        .expect("nested pretty query should execute");
+
+    let result = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("JSON string output");
+    assert_eq!(
+        result.value(0),
+        "{\n  \"items\" : [ {\n    \"x\" : 1\n  } ],\n  \"empty\" : [ ]\n}"
+    );
+}

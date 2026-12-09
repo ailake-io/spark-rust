@@ -34,8 +34,10 @@ are supported. `sortKeys=true` sorts struct and string-map keys recursively in
 the emitted JSON while preserving array order and decimal number precision.
 `writeNonAsciiCharacterAsCodePoint=true` escapes non-ASCII JSON string contents
 as uppercase UTF-16 `\uXXXX` code points, including surrogate pairs for
-supplementary characters.
-Timezone/era tokens, locale-specific names, `pretty` output, variant values,
+supplementary characters. `pretty=true` uses Spark/Jackson object indentation,
+field separators, and inline array separators; it composes with `sortKeys` and
+non-ASCII escaping.
+Timezone/era tokens, locale-specific names, variant values,
 and Spark's session-config override remain unsupported.
 Other timestamp formats, decimal/binary formatting, and non-string map keys
 remain partial. Errors are returned when local bounds or supported type

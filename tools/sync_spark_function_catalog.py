@@ -197,21 +197,28 @@ def write_catalog(
                 if registered and status in {
                     "coverage_audit_required",
                     "backend_registered_semantics_pending",
+                    "datafusion_spark_provider_unverified",
+                    "datafusion_default_unverified",
+                    "native_implementation_unverified",
+                    "native_alias_behavior_unverified",
                 }:
                     # Keep unverified registrations out of all "ready"
                     # counts. Separate Spark-specific providers from generic
                     # DataFusion defaults; neither status means Spark parity.
                     status = (
-                        "datafusion_spark_provider_unverified"
+                        "datafusion_spark_provider_registered_no_spark_parity_evidence"
                         if name in spark_providers
-                        else "native_alias_behavior_unverified"
+                        else "native_alias_registered_no_spark_parity_evidence"
                         if override.startswith("native_alias:")
-                        else "datafusion_default_unverified"
+                        else "datafusion_default_registered_no_spark_parity_evidence"
                     )
                 elif status in {
                     "backend_registered_semantics_pending",
                     "datafusion_spark_provider_unverified",
                     "datafusion_default_unverified",
+                    "datafusion_spark_provider_registered_no_spark_parity_evidence",
+                    "datafusion_default_registered_no_spark_parity_evidence",
+                    "native_alias_registered_no_spark_parity_evidence",
                 } and not registered:
                     status = "coverage_audit_required"
             elif status == "backend_registered_semantics_pending":
@@ -279,13 +286,16 @@ def main() -> None:
         "are counted as behavior-tested; these mean repository tests exercise "
         "recorded behavior, not "
         "complete differential parity with Apache Spark. "
-        "`datafusion_default_unverified` means a generic DataFusion provider "
-        "is registered without Spark differential evidence; "
-        "`datafusion_spark_provider_unverified` means a datafusion-spark "
-        "provider exists but has no checked Spark differential evidence. "
-        "`native_implementation_unverified`, `native_alias_behavior_unverified` and "
-        "`connect_native_behavior_unverified` mean Rust execution code exists "
-        "but Spark behavior has not been verified. "
+        "`datafusion_default_registered_no_spark_parity_evidence` and "
+        "`datafusion_spark_provider_registered_no_spark_parity_evidence` state "
+        "that a provider is registered but there is no evidence of Spark parity. "
+        "`native_implementation_registered_no_spark_parity_evidence` and "
+        "`native_alias_registered_no_spark_parity_evidence` state that Rust code "
+        "or an alias exists but behavior has not been verified against Spark. "
+        "`native_implementation_audit_pending` means the catalog currently has "
+        "no focused behavior test or verified compatibility note for that row. "
+        "`connect_native_behavior_unverified` means a Connect handler exists "
+        "without tested Spark behavior. "
         "`python_api_wrapper_only` means a Python API symbol exists in the "
         "reference inventory, not that the native Connect server implements "
         "it. `coverage_audit_required` means implementation and behavior have "

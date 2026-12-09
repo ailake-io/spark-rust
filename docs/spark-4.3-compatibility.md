@@ -82,11 +82,13 @@ map) ainda não são suportadas. Referências:
 [DataFrameStatFunctions.sampleBy no Spark 4.3.0](https://github.com/apache/spark/blob/v4.3.0/sql/core/src/main/scala/org/apache/spark/sql/DataFrameStatFunctions.scala)
 e [Rand](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/randomExpressions.scala).
 
-`DataFrame.toJSON()` agora traduz `to_json(struct(*))` no Connect: o Project expande a estrela aninhada para as colunas de entrada e chama o provider SQL Rust. O helper `ConnectSession::execute_plan_json_partitions` continua oferecendo JSON local por partição, com limites de linhas/batches/bytes. O provider suporta estruturas, listas, mapas com chaves string, `ignoreNullFields`, ordenação recursiva com `sortKeys` e escapes `writeNonAsciiCharacterAsCodePoint`; formatos de timezone/locale, pretty output e valores variant continuam parciais. Veja [dataframe_tojson.md](dataframe_tojson.md).
+`DataFrame.toJSON()` agora traduz `to_json(struct(*))` no Connect: o Project expande a estrela aninhada para as colunas de entrada e chama o provider SQL Rust. O helper `ConnectSession::execute_plan_json_partitions` continua oferecendo JSON local por partição, com limites de linhas/batches/bytes. O provider suporta estruturas, listas, mapas com chaves string, `ignoreNullFields`, ordenação recursiva com `sortKeys`, escapes `writeNonAsciiCharacterAsCodePoint` e pretty output; formatos de timezone/locale e valores variant continuam parciais. Veja [dataframe_tojson.md](dataframe_tojson.md).
 
 `explode(array_col)`, `explode_outer(array_col)`, `posexplode(array_col)` e `posexplode_outer(array_col)` usam Unnest nativo para uma coluna array direta. Connect aceita uma expressão geradora por projeção; SQL local reescreve funções diretas da lista SELECT. `posexplode` retorna posição INT zero-based e valor. O modo comum remove arrays nulos/vazios, e o modo outer produz uma linha com saída null nesses casos. Mapas, `inline`, `stack`, expressões compostas e múltiplos geradores em uma projeção Connect ainda não estão cobertos. Veja [connect_explode.md](connect_explode.md).
 
 `array_contains(array, value)` foi substituído por uma UDF Rust para respeitar a propagação de `NULL` do Spark quando não há correspondência e o array contém algum item nulo. O provider atende SQL local e Connect para arrays Arrow List/LargeList/FixedSizeList, com limites locais de linhas, bytes e elementos varridos; coerções e igualdade de tipos aninhados ainda precisam de comparação diferencial. Veja [array_contains-native.md](array_contains-native.md).
+
+`array_size(array)` tem um teste SQL focal para saída INT, array comum/vazio, elementos NULL e entrada NULL. Esse teste valida os resultados locais cobertos; os demais tipos, diagnósticos e paridade diferencial ainda precisam de auditoria.
 
 `DataFrame.observe` usa `CollectMetrics` no Spark Connect. O executor Rust
 preserva as linhas da relação e envia agregações escalares com alias em
@@ -138,12 +140,15 @@ O inventário também inclui funções recentes de variant, geoespacial, vetores
 sketches. Essas áreas precisam de auditoria própria e implementação nativa
 quando o backend não fornecer semântica compatível. Só `*_behavior_tested`
 significa que há testes locais do comportamento descrito; isso ainda não garante
-paridade diferencial completa com Apache Spark. `datafusion_default_unverified`
-e `datafusion_spark_provider_unverified` significam apenas que há um provider
-registrado, sem prova de compatibilidade. `native_implementation_unverified`
-indica código Rust sem validação suficiente; `python_api_wrapper_only` indica
-uma entrada de API PySpark sem prova de execução pelo Connect nativo. Esses
-status não são contados como recursos prontos.
+paridade diferencial completa com Apache Spark. `datafusion_default_registered_no_spark_parity_evidence`
+e `datafusion_spark_provider_registered_no_spark_parity_evidence` significam
+explicitamente que existe um provider registrado, sem evidência de paridade
+Spark. `native_implementation_registered_no_spark_parity_evidence` e
+`native_alias_registered_no_spark_parity_evidence` indicam implementação ou
+alias sem comportamento validado contra Spark. A presença de handler Connect,
+wrapper Python ou nome no builder também não basta: apenas testes locais do
+comportamento descrito contam como evidência focal, e não como paridade total.
+Esses status não são contados como recursos prontos.
 
 ## Atualizar o inventário
 

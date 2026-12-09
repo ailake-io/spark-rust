@@ -2532,9 +2532,32 @@ impl ConnectSession {
                     let input = covariance.input.as_ref().ok_or_else(|| {
                         ConnectError::UnsupportedPlan("StatCov has no input".into())
                     })?;
-                    self.plan_relation(input)
-                        .await?
-                        .stat_cov(&covariance.col1, &covariance.col2)
+                    let query = self.plan_relation(input).await?;
+                    let input_schema = query.arrow_schema();
+                    let case_sensitive = self
+                        .sql
+                        .get_spark_config("spark.sql.caseSensitive")
+                        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+                    let requested = [covariance.col1.clone(), covariance.col2.clone()];
+                    let resolved = resolve_connect_columns(
+                        &input_schema,
+                        &requested,
+                        case_sensitive,
+                        "cov",
+                    )?;
+                    for (name, resolved_name) in requested.iter().zip(&resolved) {
+                        let field = input_schema
+                            .field_with_name(resolved_name)
+                            .map_err(ConnectError::Arrow)?;
+                        if !field.data_type().is_numeric() {
+                            return Err(ConnectError::UnsupportedPlan(format!(
+                                "cov column {name:?} must be numeric, received {:?}",
+                                field.data_type()
+                            )));
+                        }
+                    }
+                    query
+                        .stat_cov(&resolved[0], &resolved[1])
                         .map_err(ConnectError::Sql)
                 }
                 Some(proto::relation::RelType::Corr(correlation)) => {

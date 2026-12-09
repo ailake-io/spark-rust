@@ -1,12 +1,12 @@
 # Spark 4.3.0 function inventory
 
-Generated from Apache Spark's version-pinned SQL built-in and PySpark functions reference pages. These rows inventory the Spark surface; they do not claim every entry works. Only the behavior covered by repository tests is called tested, and those tests are not a complete Spark differential suite. `datafusion_default_unverified` means a generic DataFusion provider exists without Spark parity evidence; `datafusion_spark_provider_unverified` means a `datafusion-spark` provider exists without checked differential evidence; `native_implementation_unverified` and `native_alias_behavior_unverified` mean Rust code or an alias exists without adequate behavior verification; `python_api_wrapper_only` means only a PySpark API entry is identified, not native Connect execution. None count as ready. `partial_native_rust` and `partial` mean a known implementation has known gaps; `coverage_audit_required` means implementation and behavior have not yet been established.
+Generated from Apache Spark's version-pinned SQL built-in and PySpark functions reference pages. These rows inventory the Spark surface; they do not claim every entry works. Only behavior exercised by repository tests is called tested, and those tests are not a complete Spark differential suite. `datafusion_default_registered_no_spark_parity_evidence` and `datafusion_spark_provider_registered_no_spark_parity_evidence` mean a provider is registered but has no evidence of Spark parity. `native_implementation_registered_no_spark_parity_evidence` and `native_alias_registered_no_spark_parity_evidence` mean Rust code or an alias exists without tested Spark behavior. `python_api_wrapper_only` means only a PySpark API entry is identified, not native Connect execution. None count as ready. Partial statuses mean a known implementation has known gaps; `coverage_audit_required` means implementation and behavior have not yet been established.
 
 The provider inventory includes 99 custom providers from `datafusion-spark` 56.0.0 and 226 exact function names from DataFusion 56's default scalar, nested/higher-order, and aggregate registration vectors. Fifteen names occur in both sets, giving 310 unique names across 325 source records. `NativeSession` calls `with_default_features()` followed by `with_spark_features()`; the latter may override same-name defaults. These provider counts are audit inputs only; registration is not counted as Spark support.
 
 - `datafusion-spark 56.0.0: 99 custom function providers registered; runtime semantics still require audit`
 - `spark_sql_builtin: 573 entries, 24 categories` (refreshed from the pinned Spark docs)
-- Current SQL status: 209 partial native Rust entries; 96 generic DataFusion providers and 70 `datafusion-spark` providers remain unverified; 12 native implementations and 1 alias lack behavior verification; 175 require coverage audit; only 8 implementations and 2 aliases have focused behavior tests. No count here claims full Spark differential parity.
+- Current SQL status: 186 implementations await behavior audit, 23 have documented partial behavior, 96 generic DataFusion providers, 70 `datafusion-spark` providers, 12 native implementations, and 1 alias have no Spark parity evidence; 175 require coverage audit; only 9 implementations and 2 aliases have focused behavior tests. No count here claims full Spark differential parity.
 - `  Aggregate Functions: 93`
 - `  Window Functions: 10`
 - `  Array Functions: 25`
@@ -43,10 +43,10 @@ preserva a saída nula de MAP NULL em `explode_outer`. SQL local também reconhe
 colunas MAP a partir do schema de tabelas registradas; múltiplos geradores e
 paridade completa de diagnósticos continuam pendentes.
 - `pyspark_sql_functions: 568 entries, 28 categories`
-- Current status: 131 native Connect implementations remain behavior-unverified;
-  52 are partial, 90 are Python API wrapper entries without Connect proof, 6
-  implementations and 1 alias have focused Connect behavior tests, and 288
-  still require coverage audit. `collect_list` and
+- Current status: 171 Connect entries remain behavior-unverified; 12 have
+  documented partial behavior, 90 are Python API wrapper entries without
+  Connect proof, 6 implementations and 1 alias have focused Connect behavior
+  tests, and 288 still require coverage audit. `collect_list` and
   `collect_set` now have partial native Rust aggregate implementations; the
   timestamp epoch constructors have focused SQL tests.
 - `  Normal Functions: 6`
