@@ -1,4 +1,4 @@
-//! Local CPython execution for Spark Connect `PandasCogroupedOps.applyInPandas`.
+//! Local CPython execution for Spark Connect `PandasCogroupedOps`.
 //!
 //! Rust performs both grouping passes and the full outer cogroup. Python runs
 //! only the bounded callback for each key present on either side.
@@ -19,6 +19,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 const SQL_COGROUPED_MAP_PANDAS_UDF: i32 = 206;
+const SQL_COGROUPED_MAP_ARROW_UDF: i32 = 210;
 const MAX_COMMAND_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ROWS: usize = 1_000_000;
 const MAX_BATCHES: usize = 100_000;
@@ -34,11 +35,12 @@ if actual != expected:
     raise RuntimeError(f"Python version mismatch: client uses {expected}, worker uses {actual}")
 try:
     import cloudpickle
-    import pandas as pd
     import pyarrow as pa
     import numpy as np
+    if eval_type == 206:
+        import pandas as pd
 except ImportError as error:
-    raise RuntimeError("cloudpickle, pandas, and PyArrow are required for applyInPandas") from error
+    raise RuntimeError("cloudpickle and PyArrow are required for cogrouped Python callbacks; eval type 206 also requires pandas") from error
 
 def read_frame():
     header = sys.stdin.buffer.read(8)
@@ -63,12 +65,18 @@ def table_from(data):
 left, right, key_table = map(table_from, (left_ipc, right_ipc, key_ipc))
 def key_value(column):
     scalar = column[0]
+    if eval_type == 210: return scalar
     if not scalar.is_valid: return None
     value = scalar.as_py()
     try: return np.asarray(value, dtype=column.type.to_pandas_dtype())[()]
     except (TypeError, ValueError, NotImplementedError): return value
 key = tuple(key_value(column) for column in key_table.columns)
-left_pdf, right_pdf = left.to_pandas(), right.to_pandas()
+if eval_type == 206:
+    left_input, right_input = left.to_pandas(), right.to_pandas()
+elif eval_type == 210:
+    left_input, right_input = left, right
+else:
+    raise RuntimeError(f"unsupported cogroup eval type {eval_type}")
 output_schema = pa.ipc.open_stream(schema_ipc).schema
 try: arity = len(inspect.signature(function).parameters)
 except (TypeError, ValueError): arity = 2
@@ -82,15 +90,33 @@ def normalize(frame):
         raise TypeError(f"cogroup function returned schema {batch.schema}; expected {output_schema}")
     return batch
 
+def normalize_arrow(table):
+    if not isinstance(table, pa.Table):
+        raise TypeError(f"cogroup function returned {type(table).__name__}; expected pyarrow.Table")
+    if len(table.column_names) != len(output_schema) or set(table.column_names) != set(output_schema.names):
+        raise TypeError(f"cogroup function returned columns {table.column_names}; expected {output_schema.names}")
+    try:
+        return table.select(output_schema.names).cast(output_schema, safe=True)
+    except (pa.ArrowInvalid, pa.ArrowNotImplementedError) as error:
+        raise TypeError(f"cogroup function returned schema {table.schema}; expected safe conversion to {output_schema}: {error}") from error
+
 output = io.BytesIO()
 output_bytes = 0
 with contextlib.redirect_stdout(sys.stderr):
     with pa.ipc.new_stream(output, output_schema) as writer:
-        result = function(key, left_pdf, right_pdf) if arity >= 3 else function(left_pdf, right_pdf)
-        batch = normalize(result)
-        output_bytes += batch.nbytes
-        if output_bytes > max_bytes: raise RuntimeError(f"cogroup output exceeds local limit of {max_bytes} bytes")
-        writer.write_batch(batch)
+        result = function(key, left_input, right_input) if arity >= 3 else function(left_input, right_input)
+        if eval_type == 206:
+            batch = normalize(result)
+            output_bytes += batch.nbytes
+            if output_bytes > max_bytes: raise RuntimeError(f"cogroup output exceeds local limit of {max_bytes} bytes")
+            writer.write_batch(batch)
+        elif eval_type == 210:
+            table = normalize_arrow(result)
+            output_bytes += table.nbytes
+            if output_bytes > max_bytes: raise RuntimeError(f"cogroup output exceeds local limit of {max_bytes} bytes")
+            writer.write_table(table)
+        else:
+            raise RuntimeError(f"unsupported cogroup eval type {eval_type}")
 sys.stdout.buffer.write(output.getvalue())
 "#;
 
@@ -142,9 +168,11 @@ pub(super) async fn execute(
             "PandasCogroupedOps.applyInPandas supports Python callbacks only; JVM UDFs remain in the postponed plugin".into(),
         ));
     };
-    if python.eval_type != SQL_COGROUPED_MAP_PANDAS_UDF {
+    if python.eval_type != SQL_COGROUPED_MAP_PANDAS_UDF
+        && python.eval_type != SQL_COGROUPED_MAP_ARROW_UDF
+    {
         return Err(ConnectError::UnsupportedPlan(format!(
-            "PandasCogroupedOps.applyInPandas supports eval type {SQL_COGROUPED_MAP_PANDAS_UDF}, received {}",
+            "PandasCogroupedOps supports eval types {SQL_COGROUPED_MAP_PANDAS_UDF} (Pandas) and {SQL_COGROUPED_MAP_ARROW_UDF} (Arrow), received {}",
             python.eval_type
         )));
     }
@@ -224,6 +252,7 @@ pub(super) async fn execute(
             &function.function_name,
             &python.command,
             &python.python_ver,
+            python.eval_type,
             &left_ipc,
             &right_ipc,
             &key_ipc,
@@ -345,6 +374,7 @@ fn run_worker(
     name: &str,
     command: &[u8],
     version: &str,
+    eval_type: i32,
     left: &[u8],
     right: &[u8],
     key: &[u8],
@@ -356,7 +386,7 @@ fn run_worker(
         .arg("-c")
         .arg(PYTHON_COGROUP_MAP_SCRIPT)
         .arg(version)
-        .arg(SQL_COGROUPED_MAP_PANDAS_UDF.to_string())
+        .arg(eval_type.to_string())
         .arg(MAX_ARROW_BYTES.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

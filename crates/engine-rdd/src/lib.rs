@@ -1683,7 +1683,7 @@ where
                     .envs(&environment)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
+                    .stderr(Stdio::piped())
                     .spawn()
                     .map_err(|error| RddError::Process(error.to_string()))?;
                 let stdin = child.stdin.take().ok_or_else(|| {
@@ -1691,6 +1691,9 @@ where
                 })?;
                 let stdout = child.stdout.take().ok_or_else(|| {
                     RddError::Process("child process has no standard output".into())
+                })?;
+                let stderr = child.stderr.take().ok_or_else(|| {
+                    RddError::Process("child process has no standard error".into())
                 })?;
 
                 let writer = std::thread::spawn(move || -> Result<(), RddError> {
@@ -1707,6 +1710,13 @@ where
                         .collect::<std::io::Result<Vec<_>>>()
                         .map_err(|error| RddError::Process(error.to_string()))
                 });
+                let error_reader = std::thread::spawn(move || {
+                    let mut bytes = Vec::new();
+                    BufReader::new(stderr)
+                        .read_to_end(&mut bytes)
+                        .map_err(|error| RddError::Process(error.to_string()))?;
+                    Ok(String::from_utf8_lossy(&bytes).into_owned())
+                });
 
                 writer
                     .join()
@@ -1714,12 +1724,16 @@ where
                 let output = reader
                     .join()
                     .map_err(|_| RddError::Process("stdout reader thread panicked".into()))??;
+                let error_output = error_reader
+                    .join()
+                    .map_err(|_| RddError::Process("stderr reader thread panicked".into()))??;
                 let status = child
                     .wait()
                     .map_err(|error| RddError::Process(error.to_string()))?;
                 if check_code && !status.success() {
                     return Err(RddError::Process(format!(
-                        "command exited with status {status}"
+                        "command exited with status {status}: {}",
+                        error_output.trim_end()
                     )));
                 }
                 Ok(output)
@@ -5285,7 +5299,7 @@ impl std::error::Error for RddError {}
 
 #[cfg(test)]
 mod tests {
-    use super::Rdd;
+    use super::{Rdd, RddError};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
@@ -5339,5 +5353,25 @@ mod tests {
         assert!(partials.iter().filter(|partial| partial.is_some()).count() < 256);
         std::thread::sleep(Duration::from_millis(75));
         assert!(started.load(Ordering::SeqCst) < 256);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pipe_check_code_includes_stderr_from_failed_command() {
+        let rdd = Rdd::parallelize(vec!["input".to_owned()], 1).expect("RDD creation");
+        let error = rdd
+            .pipe_with_env(
+                "printf 'command detail' >&2; exit 7",
+                Default::default(),
+                true,
+            )
+            .collect()
+            .expect_err("nonzero exit status");
+
+        assert!(matches!(
+            error,
+            RddError::Process(message)
+                if message.contains("status") && message.contains("command detail")
+        ));
     }
 }

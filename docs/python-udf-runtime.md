@@ -138,4 +138,4 @@ the Spark 4.3 callback forms `(left, right)` and `(key_tuple, left, right)` and
 checks each returned DataFrame against the declared StructType. Per-side input,
 group count, callback output, and Arrow IPC are bounded by local limits; this is
 single-process execution and does not provide Spark's distributed shuffle.
-`PandasCogroupedOps.applyInArrow` (eval type 210) remains unsupported.
+`PandasCogroupedOps.applyInArrow` (eval type 210) now runs PyArrow Table callbacks in the same bounded local CoGroupMap worker. Both callbacks with `(left, right)` and `(key, left, right)` are supported; the optional key is a tuple of `pyarrow.Scalar` values, matching [the Spark 4.3.0 API contract](https://spark.apache.org/docs/4.3.0/api/python/reference/pyspark.sql/api/pyspark.sql.PandasCogroupedOps.applyInArrow.html). Output column names are checked and Arrow performs safe casts to the declared StructType. Distributed shuffle/scheduling and `additional_includes` remain unsupported.

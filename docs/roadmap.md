@@ -1,5 +1,15 @@
 # Roadmap
 
+## Spark SQL `nvl2`
+
+Spark 4.3 defines `nvl2(expr1, expr2, expr3)` as `expr2` when `expr1` is not
+NULL and `expr3` otherwise; the conditional arms must have a common type. The
+DataFusion 56 native Rust provider implements this by lowering to a
+short-circuiting CASE and coercing both result arms to a common type. Focused
+SQL coverage passes for both selector states, selected NULL values, and numeric
+promotion. Broader differential tests against a running Spark 4.3 instance
+remain to be added.
+
 ## Spark SQL `assert_true`
 
 `assert_true(condition[, message])` está implementada como UDF Rust no SQL local. Testes verificam que a condição verdadeira retorna NULL e que condição falsa ou NULL gera erro de execução com a mensagem padrão ou personalizada. A checagem ainda é parcial: mensagens exatas do Spark, múltiplas linhas com falha e detalhes de avaliação vetorizada precisam de comparação diferencial.
@@ -948,4 +958,4 @@ O novo crate `engine-graph` oferece grafo local genérico sem JVM: construção 
 
 `collect_list` e `collect_set` agora têm agregadores nativos Rust. Ignoram NULL; a lista preserva duplicatas, enquanto o conjunto remove duplicatas. Há limites locais de itens e memória por grupo; ordem após merge distribuído e igualdade Spark para valores complexos ainda não têm paridade verificada.
 
-`DataFrame.mapInArrow` e `mapInPandas` executam callbacks reais em um worker Python local por meio de Arrow IPC; `GroupedData.applyInPandas` também executa callbacks reais após o agrupamento local em Rust, incluindo chaves NULL. Os testes passaram com as dependências declaradas em `crates/engine-connect/python-requirements.txt`. Barrier, ResourceProfile, `additional_includes`, agrupamento stateful, cogrouped Python e scheduler distribuído seguem pendentes.
+`DataFrame.mapInArrow` e `mapInPandas` executam callbacks reais em um worker Python local por meio de Arrow IPC; `GroupedData.applyInPandas` também executa callbacks reais após o agrupamento local em Rust, incluindo chaves NULL. Os testes passaram com as dependências declaradas em `crates/engine-connect/python-requirements.txt`. Barrier, ResourceProfile, `additional_includes`, agrupamento stateful e scheduler distribuído seguem pendentes. `PandasCogroupedOps.applyInArrow` (eval 210) também usa CoGroupMap em Rust, com callbacks PyArrow Table de dois ou três argumentos e schema validado; permanece limitado à execução local com limites de volume.
