@@ -1,4 +1,4 @@
-use datafusion::arrow::array::{Array, Int32Array, Int64Array, StringArray};
+use datafusion::arrow::array::{Array, Int32Array, Int64Array, NullArray, StringArray};
 use engine_connect::{proto, ConnectSession};
 
 fn sql_relation(query: &str) -> proto::Relation {
@@ -122,6 +122,39 @@ async fn connect_project_explode_and_posexplode_expand_arrays() {
         .expect("posexplode value column");
     assert_eq!(positions.values(), &[0, 1]);
     assert_eq!(values.values(), &[10, 20]);
+}
+
+#[tokio::test]
+async fn connect_assert_true_returns_null_and_fails_for_false_or_null() {
+    let session = ConnectSession::new();
+    let success_plan = project(
+        sql_relation("SELECT true AS condition"),
+        vec![function("assert_true", vec![attribute("condition")])],
+    );
+    let batches = execute(&session, success_plan).await;
+    let result = batches[0].column(0);
+    assert!(result.as_any().downcast_ref::<NullArray>().is_some());
+    assert_eq!(result.len(), 1);
+
+    for query in [
+        "SELECT false AS condition",
+        "SELECT CAST(NULL AS BOOLEAN) AS condition",
+    ] {
+        let plan = project(
+            sql_relation(query),
+            vec![function("assert_true", vec![attribute("condition")])],
+        );
+        let error = session
+            .execute_plan_batches(&proto::ExecutePlanRequest {
+                plan: Some(plan),
+                ..Default::default()
+            })
+            .await
+            .expect_err("false or NULL assert_true conditions fail");
+        assert!(error
+            .to_string()
+            .contains("assert_true condition is not true"));
+    }
 }
 
 #[tokio::test]
