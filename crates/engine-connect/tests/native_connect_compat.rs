@@ -1,7 +1,7 @@
 use datafusion::arrow::array::{
     Array, Int32Array, Int64Array, NullArray, StringArray, TimestampNanosecondArray,
 };
-use engine_connect::{proto, ConnectSession};
+use engine_connect::{ConnectSession, proto};
 
 fn sql_relation(query: &str) -> proto::Relation {
     proto::Relation {
@@ -167,9 +167,11 @@ async fn connect_assert_true_returns_null_and_fails_for_false_or_null() {
             })
             .await
             .expect_err("false or NULL assert_true conditions fail");
-        assert!(error
-            .to_string()
-            .contains("assert_true condition is not true"));
+        assert!(
+            error
+                .to_string()
+                .contains("assert_true condition is not true")
+        );
     }
 }
 
@@ -295,6 +297,57 @@ async fn connect_nvl2_checks_selector_and_coerces_selected_branches() {
         .downcast_ref::<datafusion::arrow::array::Float64Array>()
         .expect("mixed SMALLINT/DOUBLE branches coerce to DOUBLE");
     assert_eq!(coerced.value(0), 3.5);
+}
+
+#[tokio::test]
+async fn connect_nullif_returns_null_for_equal_values_and_first_value_otherwise() {
+    let plan = project(
+        sql_relation(
+            "SELECT CAST(5 AS INT) AS first_value, CAST(5 AS INT) AS equal_value, CAST(8 AS INT) AS different_value, CAST(NULL AS INT) AS null_value, CAST(1 AS INT) AS one",
+        ),
+        vec![
+            function(
+                "nullif",
+                vec![attribute("first_value"), attribute("equal_value")],
+            ),
+            function(
+                "nullif",
+                vec![attribute("first_value"), attribute("different_value")],
+            ),
+            function("nullif", vec![attribute("null_value"), attribute("one")]),
+            function("nullif", vec![attribute("one"), attribute("null_value")]),
+        ],
+    );
+
+    let batches = execute(&ConnectSession::new(), plan).await;
+    let batch = &batches[0];
+    let equal = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("NULLIF preserves the INT type");
+    assert!(equal.is_null(0));
+
+    let different = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("NULLIF preserves the INT type");
+    assert_eq!(different.value(0), 5);
+
+    let null_first = batch
+        .column(2)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("NULLIF preserves the INT type");
+    assert!(null_first.is_null(0));
+
+    let null_second = batch
+        .column(3)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("NULLIF preserves the INT type");
+    assert_eq!(null_second.value(0), 1);
 }
 
 #[tokio::test]
