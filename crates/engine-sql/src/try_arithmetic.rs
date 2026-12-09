@@ -6,7 +6,7 @@
 //! inputs; decimal precision rules, ANSI intervals, and date/timestamp
 //! coercions still need dedicated parity work.
 
-use datafusion::arrow::array::{new_empty_array, Array, ArrayRef};
+use datafusion::arrow::array::{Array, ArrayRef, new_empty_array};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::{DataFusionError, Result, ScalarValue};

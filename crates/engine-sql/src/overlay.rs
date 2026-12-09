@@ -38,12 +38,22 @@ impl OverlayFunction {
                 types.len()
             )));
         }
-        if types[0] != types[1] || !matches!(types[0], DataType::Utf8 | DataType::Binary) {
-            return Err(DataFusionError::Plan(
-                "overlay input and replacement must have the same STRING or BINARY type".into(),
-            ));
-        }
-        Ok(types[0].clone())
+        let output = match (&types[0], &types[1]) {
+            (
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null,
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null,
+            ) => DataType::Utf8,
+            (
+                DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::Null,
+                DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::Null,
+            ) => DataType::Binary,
+            _ => {
+                return Err(DataFusionError::Plan(
+                    "overlay input and replacement must have the same STRING or BINARY type".into(),
+                ));
+            }
+        };
+        Ok(output)
     }
 
     fn coerce_types(types: &[DataType]) -> Result<Vec<DataType>> {

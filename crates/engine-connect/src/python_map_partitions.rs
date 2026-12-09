@@ -3,7 +3,7 @@
 //! The DataFrame plan and Arrow input/output stay in Rust. A bounded CPython
 //! subprocess runs the user iterator for each local partition; no JVM is used.
 
-use super::{connect_data_type, proto, ConnectError, ConnectSession, NativeQuery};
+use super::{ConnectError, ConnectSession, NativeQuery, connect_data_type, proto};
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::arrow::ipc::writer::StreamWriter;

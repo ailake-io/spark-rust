@@ -1,7 +1,8 @@
 //! Native Spark SQL trim family with Spark's trim-character-set semantics.
 
 use datafusion::arrow::array::{
-    Array, LargeStringArray, LargeStringBuilder, StringArray, StringBuilder,
+    Array, BinaryArray, BinaryBuilder, LargeBinaryArray, LargeBinaryBuilder, LargeStringArray,
+    LargeStringBuilder, StringArray, StringBuilder, StringViewArray, StringViewBuilder,
 };
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::{DataFusionError, Result};
@@ -57,8 +58,10 @@ impl ScalarUDFImpl for TrimFunction {
         if types.len() == 2
             && !matches!(
                 types[1],
-                DataType::Utf8 | DataType::LargeUtf8 | DataType::Null
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null
             )
+            && !(self.name == "btrim"
+                && matches!(types[1], DataType::Binary | DataType::LargeBinary))
         {
             return Err(DataFusionError::Plan(format!(
                 "{} trim set must be STRING, got {}",
@@ -68,6 +71,8 @@ impl ScalarUDFImpl for TrimFunction {
         match source {
             DataType::Utf8 | DataType::Null => Ok(DataType::Utf8),
             DataType::LargeUtf8 => Ok(DataType::LargeUtf8),
+            DataType::Utf8View => Ok(DataType::Utf8View),
+            DataType::Binary | DataType::LargeBinary if self.name == "btrim" => Ok(source.clone()),
             other => Err(DataFusionError::Plan(format!(
                 "{} expects STRING, got {other}",
                 self.name
@@ -87,7 +92,11 @@ impl ScalarUDFImpl for TrimFunction {
         Ok(Arc::new(Field::new(
             self.name,
             self.return_type(&types)?,
-            source.is_nullable() || source.data_type() == &DataType::Null,
+            source.is_nullable()
+                || source.data_type() == &DataType::Null
+                || args.arg_fields.get(1).is_some_and(|field| {
+                    field.is_nullable() || field.data_type() == &DataType::Null
+                }),
         )))
     }
 
@@ -135,6 +144,67 @@ impl TrimFunction {
         }
         let default = " ";
         let output = match source_type {
+            DataType::Binary => {
+                let src = src.as_any().downcast_ref::<BinaryArray>().ok_or_else(|| {
+                    DataFusionError::Internal("btrim received invalid Binary array".into())
+                })?;
+                let set = set_array
+                    .as_ref()
+                    .map(|a| {
+                        a.as_any().downcast_ref::<BinaryArray>().ok_or_else(|| {
+                            DataFusionError::Internal(
+                                "btrim received invalid Binary trim set".into(),
+                            )
+                        })
+                    })
+                    .transpose()?;
+                let mut out = BinaryBuilder::new();
+                for i in 0..src.len() {
+                    if src.is_null(i) || set.is_some_and(|s| s.is_null(i)) {
+                        out.append_null();
+                    } else {
+                        out.append_value(trim_bytes(
+                            src.value(i),
+                            set.map_or(&b" "[..], |s| s.value(i)),
+                            &self.direction,
+                        ));
+                    }
+                }
+                Arc::new(out.finish()) as _
+            }
+            DataType::LargeBinary => {
+                let src = src
+                    .as_any()
+                    .downcast_ref::<LargeBinaryArray>()
+                    .ok_or_else(|| {
+                        DataFusionError::Internal("btrim received invalid LargeBinary array".into())
+                    })?;
+                let set = set_array
+                    .as_ref()
+                    .map(|a| {
+                        a.as_any()
+                            .downcast_ref::<LargeBinaryArray>()
+                            .ok_or_else(|| {
+                                DataFusionError::Internal(
+                                    "btrim received invalid LargeBinary trim set".into(),
+                                )
+                            })
+                    })
+                    .transpose()?;
+                let mut out = LargeBinaryBuilder::new();
+                for i in 0..src.len() {
+                    if src.is_null(i) || set.is_some_and(|s| s.is_null(i)) {
+                        out.append_null();
+                    } else {
+                        out.append_value(trim_bytes(
+                            src.value(i),
+                            set.map_or(&b" "[..], |s| s.value(i)),
+                            &self.direction,
+                        ));
+                    }
+                }
+                Arc::new(out.finish()) as _
+            }
             DataType::Utf8 => {
                 let src = src.as_any().downcast_ref::<StringArray>().ok_or_else(|| {
                     DataFusionError::Internal("trim received invalid Utf8 array".into())
@@ -194,6 +264,37 @@ impl TrimFunction {
                 }
                 Arc::new(out.finish()) as _
             }
+            DataType::Utf8View => {
+                let src = src
+                    .as_any()
+                    .downcast_ref::<StringViewArray>()
+                    .ok_or_else(|| {
+                        DataFusionError::Internal("trim received invalid Utf8View array".into())
+                    })?;
+                let set = set_array
+                    .as_ref()
+                    .map(|a| {
+                        a.as_any().downcast_ref::<StringViewArray>().ok_or_else(|| {
+                            DataFusionError::Internal(
+                                "trim received invalid Utf8View trim set".into(),
+                            )
+                        })
+                    })
+                    .transpose()?;
+                let mut out = StringViewBuilder::new();
+                for i in 0..src.len() {
+                    if src.is_null(i) || set.is_some_and(|s| s.is_null(i)) {
+                        out.append_null();
+                    } else {
+                        out.append_value(trim_value(
+                            src.value(i),
+                            set.map_or(default, |s| s.value(i)),
+                            &self.direction,
+                        ));
+                    }
+                }
+                Arc::new(out.finish()) as _
+            }
             _ => unreachable!("return_type checked trim source"),
         };
         Ok(ColumnarValue::Array(output))
@@ -207,4 +308,20 @@ fn trim_value<'a>(value: &'a str, set: &str, direction: &TrimDirection) -> &'a s
         TrimDirection::Leading => value.trim_start_matches(contains),
         TrimDirection::Trailing => value.trim_end_matches(contains),
     }
+}
+
+fn trim_bytes<'a>(value: &'a [u8], set: &[u8], direction: &TrimDirection) -> &'a [u8] {
+    let mut start = 0;
+    let mut end = value.len();
+    if matches!(direction, TrimDirection::Both | TrimDirection::Leading) {
+        while start < end && set.contains(&value[start]) {
+            start += 1;
+        }
+    }
+    if matches!(direction, TrimDirection::Both | TrimDirection::Trailing) {
+        while end > start && set.contains(&value[end - 1]) {
+            end -= 1;
+        }
+    }
+    &value[start..end]
 }

@@ -8,9 +8,9 @@
 
 use datafusion::arrow::array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, FixedSizeListArray,
-    Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, LargeListArray,
-    LargeStringArray, ListArray, MapArray, StringArray, StructArray, UInt16Array, UInt32Array,
-    UInt64Array, UInt8Array,
+    Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeListArray,
+    LargeStringArray, ListArray, MapArray, StringArray, StructArray, UInt8Array, UInt16Array,
+    UInt32Array, UInt64Array,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::datatypes::{
@@ -2328,7 +2328,7 @@ fn json_to_decimal(value: &Value, precision: u8, scale: i8) -> Result<Option<i12
 
 #[cfg(test)]
 mod tests {
-    use super::{json_to_decimal, validate_python_command_size, MAX_PYTHON_UDF_BATCH_BYTES};
+    use super::{MAX_PYTHON_UDF_BATCH_BYTES, json_to_decimal, validate_python_command_size};
 
     #[test]
     fn row_python_udf_rejects_commands_over_local_batch_limit() {

@@ -1,9 +1,10 @@
 //! Native implementation of Spark SQL `reverse` for arrays, strings, and binary data.
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, BinaryArray, BinaryBuilder, FixedSizeListArray, LargeBinaryArray,
-    LargeBinaryBuilder, LargeListArray, LargeStringArray, LargeStringBuilder, ListArray,
-    StringArray, StringBuilder, UInt64Array,
+    Array, ArrayRef, BinaryArray, BinaryBuilder, BinaryViewArray, BinaryViewBuilder,
+    FixedSizeListArray, LargeBinaryArray, LargeBinaryBuilder, LargeListArray, LargeStringArray,
+    LargeStringBuilder, ListArray, StringArray, StringBuilder, StringViewArray, StringViewBuilder,
+    UInt64Array,
 };
 use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::compute::take;
@@ -92,6 +93,12 @@ impl ScalarUDFImpl for ReverseFunction {
                     .downcast_ref::<LargeStringArray>()
                     .ok_or_else(|| DataFusionError::Internal("invalid LargeUtf8 array".into()))?,
             ),
+            DataType::Utf8View => reverse_string_views(
+                input
+                    .as_any()
+                    .downcast_ref::<StringViewArray>()
+                    .ok_or_else(|| DataFusionError::Internal("invalid Utf8View array".into()))?,
+            ),
             DataType::Binary => reverse_binary(
                 input
                     .as_any()
@@ -103,6 +110,12 @@ impl ScalarUDFImpl for ReverseFunction {
                     .as_any()
                     .downcast_ref::<LargeBinaryArray>()
                     .ok_or_else(|| DataFusionError::Internal("invalid LargeBinary array".into()))?,
+            ),
+            DataType::BinaryView => reverse_binary_views(
+                input
+                    .as_any()
+                    .downcast_ref::<BinaryViewArray>()
+                    .ok_or_else(|| DataFusionError::Internal("invalid BinaryView array".into()))?,
             ),
             DataType::List(_) => reverse_list(
                 input
@@ -135,8 +148,10 @@ fn supported_type(data_type: &DataType) -> bool {
         data_type,
         DataType::Utf8
             | DataType::LargeUtf8
+            | DataType::Utf8View
             | DataType::Binary
             | DataType::LargeBinary
+            | DataType::BinaryView
             | DataType::List(_)
             | DataType::LargeList(_)
             | DataType::FixedSizeList(_, _)
@@ -167,6 +182,18 @@ fn reverse_large_strings(array: &LargeStringArray) -> ArrayRef {
     Arc::new(builder.finish())
 }
 
+fn reverse_string_views(array: &StringViewArray) -> ArrayRef {
+    let mut builder = StringViewBuilder::new();
+    for row in 0..array.len() {
+        if array.is_null(row) {
+            builder.append_null();
+        } else {
+            builder.append_value(array.value(row).chars().rev().collect::<String>());
+        }
+    }
+    Arc::new(builder.finish())
+}
+
 fn reverse_binary(array: &BinaryArray) -> ArrayRef {
     let mut builder = BinaryBuilder::new();
     for row in 0..array.len() {
@@ -181,6 +208,18 @@ fn reverse_binary(array: &BinaryArray) -> ArrayRef {
 
 fn reverse_large_binary(array: &LargeBinaryArray) -> ArrayRef {
     let mut builder = LargeBinaryBuilder::new();
+    for row in 0..array.len() {
+        if array.is_null(row) {
+            builder.append_null();
+        } else {
+            builder.append_value(array.value(row).iter().rev().copied().collect::<Vec<_>>());
+        }
+    }
+    Arc::new(builder.finish())
+}
+
+fn reverse_binary_views(array: &BinaryViewArray) -> ArrayRef {
+    let mut builder = BinaryViewBuilder::new();
     for row in 0..array.len() {
         if array.is_null(row) {
             builder.append_null();

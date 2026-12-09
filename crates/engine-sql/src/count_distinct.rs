@@ -1,7 +1,7 @@
 //! Spark-compatible rewrites for multi-expression COUNT(DISTINCT ...).
 
-use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::Result;
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::logical_expr::logical_plan::LogicalPlan;
 use datafusion::logical_expr::{Expr, ScalarUDF};

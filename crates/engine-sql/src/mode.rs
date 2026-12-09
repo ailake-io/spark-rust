@@ -39,6 +39,9 @@ impl AggregateUDFImpl for ModeFunction {
     fn signature(&self) -> &Signature {
         &self.signature
     }
+    fn supports_within_group_clause(&self) -> bool {
+        true
+    }
     fn return_type(&self, args: &[DataType]) -> Result<DataType> {
         match args {
             [value] if is_orderable_scalar(value) => Ok(value.clone()),
@@ -92,6 +95,7 @@ impl AggregateUDFImpl for ModeFunction {
             value_type,
             counts: HashMap::new(),
             deterministic: None,
+            order_by_descending: args.order_bys.first().map(|sort| sort.options.descending),
         }))
     }
 }
@@ -138,6 +142,7 @@ struct ModeAccumulator {
     value_type: DataType,
     counts: HashMap<ScalarValue, u64>,
     deterministic: Option<bool>,
+    order_by_descending: Option<bool>,
 }
 
 impl ModeAccumulator {
@@ -171,6 +176,11 @@ impl Accumulator for ModeAccumulator {
     fn update_batch(&mut self, arrays: &[datafusion::arrow::array::ArrayRef]) -> Result<()> {
         let (values, deterministic) = match arrays {
             [values] => (values, None),
+            // Ordered-set planning supplies the WITHIN GROUP value as a
+            // normal argument and may also retain the ordering expression in
+            // the accumulator's input array list. It is not the regular
+            // `mode(value, deterministic)` boolean argument.
+            [values, _ordering_value] if self.order_by_descending.is_some() => (values, None),
             [values, deterministic] => (
                 values,
                 Some(
@@ -206,7 +216,14 @@ impl Accumulator for ModeAccumulator {
     fn evaluate(&mut self) -> Result<ScalarValue> {
         let Some((candidate, _max_count)) = self.counts.iter().max_by(|(ka, ca), (kb, cb)| {
             ca.cmp(cb).then_with(|| {
-                if self.deterministic.unwrap_or(false) {
+                if let Some(descending) = self.order_by_descending {
+                    let ordering = compare_values(ka, kb).unwrap_or(Ordering::Equal);
+                    if descending {
+                        ordering
+                    } else {
+                        ordering.reverse()
+                    }
+                } else if self.deterministic.unwrap_or(false) {
                     compare_values(ka, kb).unwrap_or(Ordering::Equal).reverse()
                 } else {
                     Ordering::Equal

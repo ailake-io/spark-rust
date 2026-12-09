@@ -99,9 +99,9 @@ differential coverage.
    nulos; a auditoria diferencial de coerções e igualdade de chaves ainda está
    pendente.
    `cardinality(array|map)` e `size(array|map)` agora usam UDFs Rust que
-   retornam `INT` e respeitam `spark.sql.legacy.sizeOfNull` junto com ANSI para
-   a entrada nula; detalhes
-   de erros e coleções de tamanho além do limite `INT` permanecem sob auditoria.
+   retornam `INT`, contam `List`/`LargeList`/`FixedSizeList`/`Map` e respeitam
+   `spark.sql.legacy.sizeOfNull` junto com ANSI para a entrada nula; overflow,
+   erros e paridade diferencial permanecem sob auditoria.
    `positive(expr)` agora está registrada em Rust como identidade numérica
    tipada, preservando o valor e a nulidade da entrada; a comparação de tipos
    numéricos aceitos e mensagens de erro continua pendente.
@@ -113,9 +113,11 @@ differential coverage.
    `lcase` e `ucase` agora são aliases nativos Rust de `lower` e `upper` para
    SQL e Connect. Diferenças de collation e conversão Unicode ainda aguardam
    comparação diferencial.
-   `trim`, `btrim`, `ltrim` e `rtrim` aceitam o conjunto opcional de caracteres
-   em Rust no SQL local e no Connect, preservam `NULL` e mantêm o tipo da string
-   (`STRING`/`LARGE_STRING`). Semântica de collation e mensagens de análise ainda
+   `trim`, `btrim`, `ltrim` e `rtrim` usam UDFs Rust no SQL local e Connect,
+   preservam `NULL`, implementam o conjunto de caracteres e as formas SQL
+   `BOTH`/`LEADING`/`TRAILING ... FROM ...`; `btrim` também aceita BINARY. SQL e
+   Connect têm testes focais para Unicode, conjuntos customizados e NULLs.
+   Collations, mensagens de análise e serialização do frontend PySpark ainda
    aguardam comparação diferencial.
    `printf` agora é alias nativo Rust de `format_string` no SQL local e Connect,
    cobrindo substituições printf-style; diagnósticos e casos de borda do
@@ -145,16 +147,18 @@ differential coverage.
    e respeita `mapKeyDedupPolicy`. Coerções e mensagens de erro exatas ainda
    precisam de auditoria diferencial.
    `map_keys`, `map_values` e `map_entries` agora projetam os buffers de mapas
-   Arrow em arrays Rust, preservando a ordem dos pares e a nulidade do mapa.
-   Coerções e detalhes de tipo para colunas aninhadas ainda precisam de
-   auditoria diferencial.
+   Arrow em arrays Rust, preservando a sequência da representação Arrow e a
+   nulidade do mapa. Spark não garante uma ordem específica para esses arrays;
+   testes comparam seus elementos como coleções sem ordem. Coerções e tipos de
+   colunas aninhadas ainda precisam de auditoria diferencial.
    `str_to_map` agora usa delimitadores regex, propagação de nulidade e a política
    `mapKeyDedupPolicy` em uma UDF Rust compartilhada por SQL e Connect. Collations,
    regex Java exata e detalhes de erro ainda aguardam comparação diferencial.
    `reverse(expr)` agora tem UDF Rust compartilhada por SQL local e Connect
    para strings, binários e arrays Arrow, preservando linhas nulas e elementos
-   nulos. Strings válidas são revertidas por ponto de código; collations e bytes
-   UTF-8 malformados continuam fora da paridade auditada.
+   nulos. Strings válidas são revertidas por ponto de código; testes SQL também
+   verificam `Utf8View`/`BinaryView`. Tipos Large, arrays aninhados, collations e
+   paridade diferencial continuam pendentes.
    `array_size(array)` também está registrada como UDF Rust no SQL e no Connect;
    calcula o tamanho da primeira dimensão usando Arrow, retorna `INT` e mantém
    entradas nulas como `NULL`. Conversões de tipos de array e casos de overflow
@@ -439,12 +443,15 @@ differential coverage.
    `regexp_extract` e `regexp_count` também usam `fancy-regex`; a extração
    retorna string vazia quando não há captura e a contagem segue as ocorrências
    não sobrepostas do matcher.
-   `regexp_instr` usa `fancy-regex` e retorna posição 1-based em unidades
-   UTF-16, zero quando não há correspondência e aceita índice de grupo para
-   PySpark; o dialeto Java e as classes de erro ainda precisam de auditoria.
-   `regexp_replace` também usa `fancy-regex`, aceita posição inicial 1-based
-   e expande grupos numéricos/nomeados na substituição; o dialeto Java, limites
-   entre pares substitutos e classes de erro ainda precisam de auditoria.
+   `regexp_instr` usa `fancy-regex` e retorna posição 1-based por code point
+   Unicode (incluindo caracteres suplementares), zero quando não há
+   correspondência e aceita índice de grupo para PySpark. Isso segue a correção
+   SPARK-57932 do Spark 4.3; o dialeto Java, coerções de grupo e classes de erro
+   ainda precisam de auditoria.
+   `regexp_replace` também usa `fancy-regex`, aceita posição inicial 1-based por
+   code point Unicode (incluindo emojis suplementares, corrigindo a contagem
+   antiga por unidade UTF-16) e expande grupos numéricos/nomeados; o dialeto Java,
+   replacement groups e classes de erro ainda precisam de auditoria.
    `regexp_like`, `regexp` e `rlike` agora compartilham o predicado Rust com
    suporte a nulos e aliases SQL/Connect; o operador binário SQL `RLIKE` também
    é reescrito pelo analisador para esse predicado. A validação diferencial do
@@ -493,9 +500,10 @@ differential coverage.
    e shuffle Rust. `cleanShuffleDependencies` tem um no-op local documentado:
    este executor não grava arquivos de shuffle, enquanto as closures da linhagem
    precisam continuar disponíveis para recalcular partições. O inventário
-   separado da API PySpark `RDD` lista 106 métodos: 70 têm implementação local
-   Rust com validação diferencial pendente, 29 são parciais e 7 dependem de
-   runtime ausente ou ainda não têm suporte nativo. Portanto, RDD local ainda
+   separado da API PySpark `RDD` lista 106 métodos: 55 operações locais ainda
+   não tiveram semântica Spark verificada, 25 têm auditoria parcial pendente,
+   19 têm testes focados de subconjuntos e 7 dependem de runtime ausente ou ainda
+   não têm suporte nativo. Portanto, RDD local ainda
    não fechou paridade completa com `pyspark.RDD`.
    As ações `take_ordered_by` e `top_by` aceitam seletores de chave Rust,
    ordenando registros sem exigir que o registro inteiro implemente `Ord`; o
@@ -609,6 +617,11 @@ Spark para assinaturas ainda não auditadas; funções ausentes do registro segu
 como erro explícito e não fazem fallback para JVM.
 `withColumns` monta uma projeção única para que cada expressão veja somente a
 relação de entrada, mantendo colunas substituídas nas posições originais.
+`DataFrame.selectExpr` agora trata `ExpressionString` do Connect por meio do
+parser SQL DataFusion vinculado ao schema da relação, e converte literais
+inteiros não sufixados dentro da faixa de INT para a tipagem Spark. O teste cobre
+alias aritmético e `CAST(NULL AS INT)`; Dialeto Spark completo e diagnósticos
+ainda são parciais.
 `StatDescribe` produz `count`, `mean`, `stddev`, `min` e `max` com agregações
 lazy nativas em Rust. `StatSummary` preserva os rótulos solicitados, limita as
 colunas a tipos numéricos/textuais e faz cast tolerante de texto para as
@@ -921,6 +934,8 @@ As funções de busca de texto implementadas (`contains`, `startswith`, `endswit
 
 `bit_length(expr)` e `octet_length(expr)` agora usam UDFs Rust no SQL local e Connect. Ambas contam bytes UTF-8 ou bytes binários e retornam `INT`; `bit_length` multiplica a contagem por oito com overflow de `INT` compatível com a expressão Catalyst. A implementação segue [BitLength e OctetLength do Spark 4.3.0](https://raw.githubusercontent.com/apache/spark/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/stringExpressions.scala); coerções implícitas e erro exato ainda precisam de auditoria diferencial.
 
+`replace(str, search[, replace])` agora é um UDF Rust registrado no SQL e Connect, com o argumento `replace` opcional, substituição literal de todas as ocorrências e sem alteração quando a busca é vazia, conforme Spark 4.3. Os testes SQL/Connect cobrem strings Unicode e NULLs. Collations ICU/LCASE e paridade exata de coerção/diagnóstico continuam pendentes; evidências em `native_sql_replace_compat.rs` e `native_connect_replace.rs`.
+
 `parse_url` e `try_parse_url` estão registradas como UDFs Rust para SQL local e Connect. O parser aceita URLs absolutas, extrai as partes Spark documentadas e retorna `NULL` nas falhas de `try_parse_url`; a diferença entre o parser WHATWG de Rust e `java.net.URL` ainda deixa casos de normalização, esquemas não HTTP e erros sob auditoria.
 
 `getbit(expr, pos)` está registrada como UDF Rust no SQL local e Connect. Ela propaga `NULL`, retorna `TINYINT`, conta bits da direita para a esquerda e rejeita posições fora da largura do tipo inteiro. A implementação segue `BitwiseGet` do Spark 4.3.0; a equivalência de mensagens/metadata de erro e coerções implícitas ainda precisa de comparação diferencial.
@@ -980,7 +995,11 @@ O novo crate `engine-graph` oferece grafo local genérico sem JVM: construção 
 
 `conv(num, from_base, to_base)` agora está registrada em Rust no SQL local e em Spark Connect. O núcleo reproduz o intermediário unsigned de 64 bits do Spark, bases de entrada 2–36, bases de saída positivas (unsigned) ou negativas (com sinal), trim de espaços ASCII, interrupção no primeiro dígito inválido e conversão para maiúsculas; overflow respeita o modo ANSI ou usa o sentinel unsigned `-1`. Casts implícitos, collations e classe/mensagem exata do erro ANSI ainda precisam de validação diferencial com o Catalyst 4.3.0, conforme [`Conv`](https://raw.githubusercontent.com/apache/spark/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/mathExpressions.scala) e [`NumberConverter`](https://raw.githubusercontent.com/apache/spark/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/util/NumberConverter.scala).
 
-`trim`, `btrim`, `ltrim` e `rtrim` agora têm implementação Rust para SQL local e Connect, com um argumento (espaço ASCII padrão) ou dois argumentos `(str, trimStr)`. O segundo argumento é um conjunto de caracteres Unicode, como descrito em [Catalyst 4.3.0](https://raw.githubusercontent.com/apache/spark/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/stringExpressions.scala); os cortes operam em limites de `char`/UTF-8 e propagam `NULL`, incluindo conjunto de corte nulo. As formas SQL `BOTH`/`LEADING`/`TRAILING ... FROM ...` são sintaxe especial de parser e ainda precisam de suporte no parser do motor; as chamadas funcionais estão registradas. Collations Spark e coerções implícitas continuam pendentes de auditoria diferencial.
+`trim`, `btrim`, `ltrim` e `rtrim` têm implementação Rust para SQL local e Connect, com corte por conjunto de caracteres Unicode, propagação de `NULL` e sintaxe SQL `BOTH`/`LEADING`/`TRAILING ... FROM ...`. `btrim` também aceita entrada e conjunto BINARY. Testes focais cobrem sintaxe, Unicode, conjuntos customizados, NULLs e bytes binários; collation, coerções e serialização do frontend PySpark continuam pendentes de auditoria diferencial.
+
+`substring`/`substr` agora usam UDF Rust em SQL e Connect: STRING é cortada por ponto de código, BINARY por byte, posição zero inicia no primeiro item, posição negativa conta do fim e comprimento negativo produz vazio. SQL e Connect cobrem aliases, Unicode, BINARY, tipos Arrow View/Large e NULLs. Conversão/overflow INT em modo ANSI, collations e serialização do cliente PySpark ainda precisam de comparação.
+
+`greatest` e `least` continuam usando o provider escalar DataFusion, agora com testes SQL para NULLs individuais e totais, coerção INT/DOUBLE e strings. NaN, DECIMAL, tipos temporais/complexos, collations e erros exatos ainda precisam de validação contra Spark.
 
 `DataFrame.nearestByJoin` agora é planejado em Rust a partir da relação Spark Connect. Para ranking escalar ordenável, suporta `exact`/`approx`, direção distância/similaridade, top-K independente por linha esquerda e tipos inner/leftouter. A execução é local e materializa o produto cartesiano, com limite de 5 milhões de pares para proteger memória; nomes de coluna duplicados entre os lados, resolução Connect de plan IDs, desempates determinísticos e estratégias indexadas permanecem pendentes. A API PySpark 4.3.0 descreve o cálculo cartesiano atual e desempates não especificados: https://spark.apache.org/docs/4.3.0/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.nearestByJoin.html.
 
@@ -1001,7 +1020,7 @@ O novo crate `engine-graph` oferece grafo local genérico sem JVM: construção 
 
 `GaussianMixture` / `GaussianMixtureModel` agora oferecem EM local em Rust sobre `MlVector` denso ou esparso: `k`, `maxIter`, `tol`, `seed`, pesos de linha opcionais, covariância full ou diagonal, pesos do mixture, log-likelihood, probabilidades e predição. Para proteger o notebook, o núcleo limita entrada a 50 mil linhas, 32 dimensões, 5 milhões de células linha×feature×componente e 100 iterações. A inicialização local usa amostragem determinística de linhas; Spark 4.3 faz `takeSample` com reposição de cinco amostras ponderadas por componente, e as reduções locais mudam arredondamentos. O Spark aprende covariâncias full (inicializando com variâncias diagonais); modo diagonal aqui é extensão Rust. API Estimator/Model de DataFrame/PySpark, schema/metadata, treinamento distribuído, summary e persistência Spark não estão cobertos. Referência auditada: [GaussianMixture.scala do Spark 4.3.0](https://raw.githubusercontent.com/apache/spark/v4.3.0/mllib/src/main/scala/org/apache/spark/ml/clustering/GaussianMixture.scala).
 
-`mode(expr[, deterministic])` agora é uma UDAF Rust para SQL local e Connect. Ignora nulos, retorna `NULL` em grupo vazio e desempata pelo menor valor quando `deterministic=true`; o estado limita cada grupo a 100 mil valores distintos. Collations e valores complexos seguem fora do escopo nativo atual. Referência: [Mode.scala do Spark 4.3.0](https://raw.githubusercontent.com/apache/spark/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/aggregate/Mode.scala).
+`mode(expr[, deterministic])` agora é uma UDAF Rust para SQL local e Connect. Ignora nulos, retorna `NULL` em grupo vazio e desempata pelo menor valor quando `deterministic=true`; testes cobrem esses casos com INT/STRING e entrada vazia. O estado limita cada grupo a 100 mil valores distintos. Collations, valores complexos, normalização de NaN/zero negativo, validação constante do argumento e `mode() WITHIN GROUP` seguem sem paridade validada. Referência: [Mode.scala do Spark 4.3.0](https://raw.githubusercontent.com/apache/spark/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/aggregate/Mode.scala).
 
 `lpad` e `rpad` agora têm providers Rust compartilhados por SQL local e Connect. STRING usa code points Unicode; BINARY preserva bytes e usa `0x00` como padding default; pads mistos seguem o overload STRING de Spark 4.3. A sessão implementa `spark.sql.legacy.lpadRpadAlwaysReturnString` com Set/Get/Unset no Connect. A execução limita a saída local a 16 MiB por valor e 64 MiB por batch; collations e mensagens exatas de análise ainda requerem paridade diferencial. `DataFrame.sampleBy` também foi revisado contra o Spark 4.3: RNG seeded por partição local, estratos não mapeados com fração zero e limites incrementais de entrada/saída; chaves de estrato compostas e reprodução idêntica entre layouts de cluster seguem pendentes.
 

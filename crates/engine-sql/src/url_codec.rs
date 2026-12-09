@@ -5,7 +5,7 @@ use datafusion::arrow::array::{
     StringViewArray, StringViewBuilder,
 };
 use datafusion::arrow::datatypes::{DataType, Field};
-use datafusion::common::types::{logical_string, NativeType};
+use datafusion::common::types::{NativeType, logical_string};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::logical_expr::{
     Coercion, ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,

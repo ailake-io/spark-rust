@@ -6,7 +6,7 @@ The provider inventory includes 99 custom providers from `datafusion-spark` 56.0
 
 - `datafusion-spark 56.0.0: 99 custom function providers registered; runtime semantics still require audit`
 - `spark_sql_builtin: 573 entries, 24 categories` (refreshed from the pinned Spark docs)
-- Current SQL status: 172 implementations await behavior audit, 36 have documented partial behavior, 96 generic DataFusion providers, 70 `datafusion-spark` providers, 12 native implementations, and 1 alias have no Spark parity evidence; 175 require coverage audit; only 9 implementations and 2 aliases have focused behavior tests. No count here claims full Spark differential parity.
+- Current SQL status: 97 implementations await behavior audit, 123 have documented partial behavior, 89 generic DataFusion providers, 65 `datafusion-spark` providers, 12 native implementations, and 1 alias have no Spark parity evidence; 175 require coverage audit; 9 entries use `native_behavior_tested` and 2 use `native_alias_behavior_tested`, while partial entries may also have focused subset tests. `exists` and `forall` now have focused SQL tests for NULL logic, empty arrays and lambda forms. `concat_ws`, `contains`, `length`, `left`, `right`, `startswith`, trim/btrim, cardinality/size, aggregate/reduce, greatest/least, reverse and substring/substr have focused SQL coverage for the behaviors listed in their catalog rows. `bit_length`, `octet_length`, `replace`, `map_entries`, `map_keys`/`map_values`, `first`/`last`, `mode(col[, deterministic])`, `regexp_instr`, `regexp_replace`, `instr`, `overlay`, `try_add`, `grouping_id`, `mode() WITHIN GROUP`, `map_contains_key`, `date_from_unix_date`, `from_unixtime`, `regexp_extract`/`regexp_extract_all`, `str_to_map`, `map_filter`, `map_zip_with`, `transform_values`, `zip_with`, `transform_keys`, `to_date`, `try_divide`, `conv` and calendar extraction now have focused subset tests; their catalog rows spell out the remaining gaps. No count here claims full Spark differential parity.
 - `  Aggregate Functions: 93`
 - `  Window Functions: 10`
 - `  Array Functions: 25`
@@ -43,12 +43,55 @@ preserva a saída nula de MAP NULL em `explode_outer`. SQL local também reconhe
 colunas MAP a partir do schema de tabelas registradas; múltiplos geradores e
 paridade completa de diagnósticos continuam pendentes.
 - `pyspark_sql_functions: 568 entries, 28 categories`
-- Current status: 157 Connect entries remain behavior-unverified; 12 have
-  documented partial behavior, 90 are Python API wrapper entries without
-  Connect proof, 20 implementations and 1 alias have focused Connect behavior
-  tests, and 288 still require coverage audit. `collect_list` and
+- Current status: 123 Connect entries remain behavior-unverified; 30 have
+  documented partial behavior, 83 are Python API wrapper entries without
+  Connect proof, 51 functions and 1 alias are classified
+  `connect_native_behavior_tested`; partial entries may also have focused
+  subset tests. 280 still require coverage audit. `exists` and `forall` now have focused
+  Connect element/index lambda and NULL behavior coverage. `concat_ws` has a
+  focused server-side Connect test; Python frontend serialization is unverified.
+  `startswith`, `endswith` and `contains` have focused Connect string/binary tests;
+  collation and Python frontend serialization remain partial.
+  `bit_length` and `octet_length` have focused server-side Connect tests for
+  UTF-8/binary byte counts, NULL propagation and INT output; frontend
+  serialization remains unverified. `replace` has a server-side Connect test
+  for omitted replacement, Unicode matching and NULL propagation; Python
+  frontend serialization and non-binary collations remain pending.
+  `regexp_replace` tests 1-based positions by Unicode code point, all-match
+  replacement and NULLs; Java regex/replacement behavior and PySpark client
+  serialization remain pending. `map_entries` tests the unordered key/value
+  struct array, empty/NULL maps and Connect schema. `map_filter`, `map_zip_with`
+  and `transform_values` now have server-side Connect subset tests; `map_contains_key`
+  and `date_from_unix_date` also have focused server-side tests; `from_unixtime`,
+  `regexp_extract`/`regexp_extract_all` and `str_to_map` now have Connect tests; client
+  serialization and wider type/coercion parity remain pending. `grouping_id`
+  now has SQL and Connect tests for grouping sets, bit positions and mismatch
+  errors, with Python serialization still unverified. `mode` tests deterministic
+  tie-breaking, NULLs and an empty global aggregate; client serialization and
+  complex types remain pending. `regexp_instr` now has SQL-level Unicode
+  code-point position coverage but remains Connect-unverified. `left` and
+  `right` have focused Connect tests for Unicode and negative lengths;
+  `conv` covers bases, signs, NULLs and ANSI overflow; `try_divide` covers DOUBLE
+  output, zero divisors and NULLs; `to_date` covers DATE output, explicit/default
+  patterns and Spark's two-digit year window; Python wrapper serialization for
+  these functions and `left`/`right` remains unverified. The trim family has focused
+  SQL tests, including BINARY `btrim`, and a server-side Connect test for default
+  and custom trim sets plus NULL propagation; PySpark frontend serialization
+  remains unverified. `reverse` also has a server-side Connect test for UTF-8,
+  arrays and BINARY, while its Python frontend serialization remains pending.
+  `substring` and `substr` now have focused server-side Connect tests for string
+  and binary slicing, positions, and NULLs; Python frontend serialization remains
+  pending. `instr`, `overlay` and `try_add` now have focused Connect tests; their
+  subset behavior is recorded as partial, with coercion/type coverage and Python
+  client serialization still pending.
+  `collect_list` and
   `collect_set` now have partial native Rust aggregate implementations; the
-  timestamp epoch constructors have focused SQL tests.
+  timestamp epoch constructors have focused SQL tests. Connect `struct` now
+  preserves names of input columns in a focused test; Connect `add_months`,
+  `array_repeat` and `transform`, plus SQL `array_repeat` and `array_sort`, have
+  focused subset tests. The SQL AST casts unsuffixed integral literals within
+  `i32` range to Spark INT and preserves `ORDER BY` ordinals and `LIMIT` values;
+  coercion and edge-case work for individual functions remains pending.
 - `  Normal Functions: 6`
 - `  Conditional Functions: 9`
 - `  Predicate Functions: 9`
@@ -82,13 +125,20 @@ paridade completa de diagnósticos continuam pendentes.
 
 [`pyspark_rdd_api.csv`](pyspark_rdd_api.csv) lista os 106 métodos documentados
 em `pyspark.RDD` no Spark 4.3.0 e compara seus nomes com a API atual de
-`engine-rdd`. O estado `implemented_local_native_semantics_pending` confirma
+`engine-rdd`. O estado `local_rust_operation_spark_semantics_unverified` confirma
 somente que existe um método Rust correspondente; compatibilidade de assinatura,
 erros e comportamento ainda exige auditoria diferencial. Métodos `partial` têm
 limitações descritas na própria linha. Os ausentes foram separados entre lacunas
 de API nativa e recursos de scheduler, checkpoint, Hadoop ou worker Python. No
-inventário atual, 69 métodos estão catalogados como implementação local com
-auditoria semântica pendente, 30 são parciais e 7 dependem de suporte ausente.
+inventário atual, 55 operações locais têm semântica Spark sem verificar, 25 têm
+auditoria parcial pendente, 19 têm testes focados que cobrem apenas subconjuntos e
+7 dependem de suporte ausente. Os testes recentes para `groupByKey`, `reduceByKey`
+e `aggregateByKey` cobrem chaves repetidas em múltiplas partições, acumulador com
+tipo distinto, entradas vazias e produto cartesiano de chaves duplicadas;
+`portable_hash` e shuffle distribuído permanecem pendentes. `reduce`, `fold` e
+`aggregate` cobrem partições vazias, entrada vazia, acumuladores mutáveis com
+cópias independentes de `zeroValue` e tipo distinto; agendamento distribuído
+ainda não está validado.
 `checkpoint()` agora usa um diretório configurável
 via `set_checkpoint_dir`, materializa um formato interno Rust e corta a linhagem;
 serialização intercambiável com Spark e materialização lazy ainda faltam.
@@ -109,10 +159,35 @@ Fonte: <https://spark.apache.org/docs/4.3.0/api/python/reference/api/pyspark.RDD
 em 11 classes, incluindo `DataFrame`, `GroupedData`, `DataFrameReader/Writer`,
 `DataStreamReader/Writer`, `TableArg` e operações cogrouped. Os links apontam
 para as referências oficiais Spark 4.3.0; `rust_evidence` identifica o caminho
-Rust observado sem afirmar paridade. Há 69 entradas Connect pendentes de
-comparação semântica; 74 parciais em quatro estados do catálogo; 24 sem suporte
-nativo/worker observado; 29 pendentes do motor de streaming; e 9 que aguardam
-auditoria de cobertura. `mapInArrow`, `mapInPandas` e `GroupedData.applyInPandas`
+Rust observado sem afirmar paridade. Há 48 entradas Connect pendentes de
+comparação semântica, 60 com auditoria parcial pendente e 34 com testes de
+subconjuntos parciais; 16 sem suporte nativo, 29 pendentes do motor de streaming
+e 9 que aguardam auditoria de cobertura. `DataFrame.groupBy` tem teste Connect
+focal para chaves NULL, aliases, `count` e `sum`; outras agregações e formas de
+agrupamento seguem sem validar. `select`, `filter`/`where` e `withColumn` têm
+teste Connect focal para predicados NULL, aliases, substituição/adição de coluna
+e schema. `selectExpr` agora aceita Expressão SQL serializada em Connect e tem
+teste para expressão aritmética com alias e NULL tipado; Dialeto Spark completo
+e serialização cliente ainda são parciais. `toDF` testa nomes por posição,
+preservação de dados/schema e aridade, com texto de erro diferente. `offset`
+cobre limites não negativos em uma entrada ordenada. `withColumnRenamed` cobre renomeação básica, preservação de valores e
+schema, nome ausente como no-op e resolução case-insensitive padrão; schemas de
+saída com nomes duplicados são rejeitados pela validação de projeções atual do
+DataFusion. `fillna` e `dropna` têm testes Connect para NULL/NaN, subsets, limites
+de validade e tipos incompatíveis ignorados. `distinct` cobre deduplicação em
+todas as colunas e chaves NULL. O Join `using_columns` cobre INNER/LEFT/SEMI/ANTI
+em subconjuntos; RIGHT/FULL com nomes não chave repetidos falham na camada de
+schema e permanecem como lacuna conhecida. `unionByName` cobre ordem do schema,
+colunas exclusivas e padding de NULL tipado, com análise parcial restante.
+`DataFrameWriterV2` `create`, `append` e `createOrReplace` têm teste Connect
+focal para tabelas de memória de sessão, incluindo rejeições de duplicata/schema
+sem alteração da tabela; caminhos e as demais operações WriterV2 seguem parciais.
+`DataFrame.drop` tem um teste Connect focal para remover um nome literal com ponto,
+ignorar uma coluna ausente e preservar as linhas; resolução por `Column`, colunas
+duplicadas e diagnósticos completos seguem pendentes. `DataFrame.sort`/`orderBy`
+agora também cobrem múltiplas chaves e opções de ordem
+de NULL no teste Connect; ordinais e formas da API Python continuam pendentes.
+`mapInArrow`, `mapInPandas`, `GroupedData.applyInPandas`
 e `GroupedData.applyInArrow` têm execução parcial por relações Connect e workers
 Python locais; callbacks reais passaram nos testes com dependências em
 `crates/engine-connect/python-requirements.txt`. Stateful grouping,
@@ -175,7 +250,7 @@ Fontes: <https://spark.apache.org/docs/4.3.0/ml-guide.html> e
 
 `mask()` foi implementada no motor SQL Rust e fica disponível para chamadas SQL/Connect. Aceita texto e até quatro substituições constantes; as categorias Lu, Ll e Nd do Unicode escolhem maiúsculas, minúsculas e dígitos. Substituições `NULL` preservam a categoria correspondente. A tabela Unicode da crate Rust pode diferir da versão usada por `java.lang.Character` no JDK do Spark.
 
-`startswith()` e `endswith()` estão registradas como funções nativas: comparação literal sensível a maiúsculas sobre strings ou binários, duas entradas e propagação de `NULL`.
+`startswith()` e `endswith()` estão registradas como funções nativas: comparação literal sensível a maiúsculas sobre strings ou binários, duas entradas e propagação de `NULL`. O teste SQL focado de `endswith` verifica STRING/BINARY, sufixos ASCII/Unicode, sufixo vazio, diferença de caixa e `NULL`; collations explícitas seguem pendentes (`native_sql_endswith_compat.rs`).
 
 `substring_index(str, delim, count)` foi adicionada ao SQL/Connect Rust. Busca delimitador literal sensível a maiúsculas, conta da esquerda para valores positivos e da direita para negativos; contagem zero ou delimitador vazio retorna string vazia; se faltarem ocorrências, preserva a entrada.
 

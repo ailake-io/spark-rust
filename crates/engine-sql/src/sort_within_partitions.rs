@@ -3,13 +3,13 @@
 use async_trait::async_trait;
 use datafusion::catalog::Session;
 use datafusion::common::{DFSchemaRef, DataFusionError, Result};
-use datafusion::execution::{context::QueryPlanner, SessionStateBuilder};
+use datafusion::execution::{SessionStateBuilder, context::QueryPlanner};
 use datafusion::logical_expr::logical_plan::{Extension, LogicalPlan};
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::logical_expr::{Expr, SortExpr, UserDefinedLogicalNodeCore};
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
-use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_planner::{DefaultPhysicalPlanner, ExtensionPlanner, PhysicalPlanner};
 use std::fmt;
 use std::hash::Hash;

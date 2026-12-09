@@ -3,7 +3,7 @@
 use datafusion::arrow::array::{
     Array, ArrayRef, FixedSizeListArray, LargeListArray, ListArray, UInt64Array,
 };
-use datafusion::arrow::compute::{sort_to_indices, take, SortOptions};
+use datafusion::arrow::compute::{SortOptions, sort_to_indices, take};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::logical_expr::{

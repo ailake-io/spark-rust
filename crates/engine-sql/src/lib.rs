@@ -1,5 +1,6 @@
 //! Sessão SQL local baseada em DataFusion e Arrow, sem runtime JVM.
 
+mod add_months;
 mod array_compact;
 mod array_contains;
 mod array_distinct;
@@ -18,6 +19,7 @@ mod conv;
 mod count_distinct;
 mod decode;
 mod encode;
+mod exists_lambda_rewrite;
 mod find_in_set;
 mod first_last;
 mod format_number;
@@ -25,6 +27,7 @@ mod get_json_object;
 mod getbit;
 mod ifnull;
 mod json_structural;
+mod left_right;
 mod levenshtein;
 mod luhn_check;
 mod map_extractors;
@@ -40,6 +43,7 @@ mod parse_url;
 mod quote;
 mod randstr;
 mod repeat;
+mod replace;
 mod reverse;
 mod sort_within_partitions;
 mod soundex;
@@ -48,6 +52,7 @@ mod spark_typeof;
 mod split;
 mod sql_generator;
 mod str_to_map;
+mod substring;
 mod to_json;
 mod to_number;
 mod translate;
@@ -57,29 +62,29 @@ mod uniform;
 mod url_codec;
 
 use datafusion::arrow::datatypes::DataType;
-use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::ScalarValue;
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::dataframe::DataFrameWriteOptions;
+use datafusion::datasource::MemTable;
 use datafusion::datasource::file_format::options::{
     ArrowReadOptions, AvroReadOptions, CsvReadOptions, JsonReadOptions, ParquetReadOptions,
 };
-use datafusion::datasource::MemTable;
-use datafusion::execution::context::{SQLOptions, SessionConfig, SessionContext};
 use datafusion::execution::SessionStateBuilder;
+use datafusion::execution::context::{SQLOptions, SessionConfig, SessionContext};
 use datafusion::logical_expr::logical_plan::{Aggregate, LogicalPlan};
 use datafusion::logical_expr::{
-    registry::FunctionRegistry, Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue,
-    ExprSchemable, HigherOrderFunctionArgs, HigherOrderReturnFieldArgs, HigherOrderSignature,
-    HigherOrderUDF, HigherOrderUDFImpl, LambdaParametersProgress, Operator, ReturnFieldArgs,
-    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, ValueOrLambda, Volatility,
+    Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, ExprSchemable,
+    HigherOrderFunctionArgs, HigherOrderReturnFieldArgs, HigherOrderSignature, HigherOrderUDF,
+    HigherOrderUDFImpl, LambdaParametersProgress, Operator, ReturnFieldArgs, ScalarFunctionArgs,
+    ScalarUDF, ScalarUDFImpl, Signature, ValueOrLambda, Volatility, registry::FunctionRegistry,
 };
 pub use datafusion::logical_expr::{Expr, JoinType, SortExpr};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use datafusion_spark::SessionStateBuilderSpark;
 use engine_rdd::Rdd;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 fn evaluate_indexed_array_lambda(
     input: datafusion::arrow::array::ArrayRef,
@@ -332,7 +337,10 @@ impl HigherOrderUDFImpl for SparkArraySortFunction {
 
         let array = match args.arg_fields {
             [ValueOrLambda::Value(array)] => Arc::clone(array),
-            [ValueOrLambda::Value(array), ValueOrLambda::Lambda(comparator)] => {
+            [
+                ValueOrLambda::Value(array),
+                ValueOrLambda::Lambda(comparator),
+            ] => {
                 if comparator.data_type() != &DataType::Int32 {
                     return Err(DataFusionError::Plan(format!(
                         "array_sort comparator must return INT, received {}",
@@ -361,17 +369,18 @@ impl HigherOrderUDFImpl for SparkArraySortFunction {
     ) -> datafusion::common::Result<ColumnarValue> {
         use datafusion::arrow::array::{Array, AsArray, UInt64Array};
         use datafusion::arrow::datatypes::{ArrowNativeType, DataType};
+        use datafusion::common::ScalarValue;
         use datafusion::common::utils::{
             adjust_offsets_for_slice, list_values, list_values_row_number, remove_list_null_values,
         };
-        use datafusion::common::ScalarValue;
         use datafusion::logical_expr::ValueOrLambda;
 
         let (input, comparator) = match args.args.as_slice() {
             [ValueOrLambda::Value(input)] => (input, None),
-            [ValueOrLambda::Value(input), ValueOrLambda::Lambda(comparator)] => {
-                (input, Some(comparator))
-            }
+            [
+                ValueOrLambda::Value(input),
+                ValueOrLambda::Lambda(comparator),
+            ] => (input, Some(comparator)),
             _ => {
                 return Err(DataFusionError::Execution(
                     "array_sort expects an array and an optional comparator lambda".into(),
@@ -1047,12 +1056,17 @@ impl HigherOrderUDFImpl for SparkArrayAggregateFunction {
     ) -> datafusion::common::Result<LambdaParametersProgress> {
         use datafusion::arrow::datatypes::{DataType, Field};
         let (array, initial, lambda_count) = match fields {
-            [ValueOrLambda::Value(array), ValueOrLambda::Value(initial), ValueOrLambda::Lambda(_)] => {
-                (array, initial, 1)
-            }
-            [ValueOrLambda::Value(array), ValueOrLambda::Value(initial), ValueOrLambda::Lambda(_), ValueOrLambda::Lambda(_)] => {
-                (array, initial, 2)
-            }
+            [
+                ValueOrLambda::Value(array),
+                ValueOrLambda::Value(initial),
+                ValueOrLambda::Lambda(_),
+            ] => (array, initial, 1),
+            [
+                ValueOrLambda::Value(array),
+                ValueOrLambda::Value(initial),
+                ValueOrLambda::Lambda(_),
+                ValueOrLambda::Lambda(_),
+            ] => (array, initial, 2),
             _ => {
                 return Err(DataFusionError::Plan(
                     "aggregate expects (array, start, merge[, finish])".into(),
@@ -1085,12 +1099,17 @@ impl HigherOrderUDFImpl for SparkArrayAggregateFunction {
     ) -> datafusion::common::Result<Arc<datafusion::arrow::datatypes::Field>> {
         use datafusion::arrow::datatypes::Field;
         let (array, initial, merge, finish) = match args.arg_fields {
-            [ValueOrLambda::Value(array), ValueOrLambda::Value(initial), ValueOrLambda::Lambda(merge)] => {
-                (array, initial, merge, None)
-            }
-            [ValueOrLambda::Value(array), ValueOrLambda::Value(initial), ValueOrLambda::Lambda(merge), ValueOrLambda::Lambda(finish)] => {
-                (array, initial, merge, Some(finish))
-            }
+            [
+                ValueOrLambda::Value(array),
+                ValueOrLambda::Value(initial),
+                ValueOrLambda::Lambda(merge),
+            ] => (array, initial, merge, None),
+            [
+                ValueOrLambda::Value(array),
+                ValueOrLambda::Value(initial),
+                ValueOrLambda::Lambda(merge),
+                ValueOrLambda::Lambda(finish),
+            ] => (array, initial, merge, Some(finish)),
             _ => {
                 return Err(DataFusionError::Plan(
                     "aggregate expects (array, start, merge[, finish])".into(),
@@ -1126,12 +1145,17 @@ impl HigherOrderUDFImpl for SparkArrayAggregateFunction {
         };
 
         let (input, initial, merge, finish) = match args.args.as_slice() {
-            [ValueOrLambda::Value(input), ValueOrLambda::Value(initial), ValueOrLambda::Lambda(merge)] => {
-                (input, initial, merge, None)
-            }
-            [ValueOrLambda::Value(input), ValueOrLambda::Value(initial), ValueOrLambda::Lambda(merge), ValueOrLambda::Lambda(finish)] => {
-                (input, initial, merge, Some(finish))
-            }
+            [
+                ValueOrLambda::Value(input),
+                ValueOrLambda::Value(initial),
+                ValueOrLambda::Lambda(merge),
+            ] => (input, initial, merge, None),
+            [
+                ValueOrLambda::Value(input),
+                ValueOrLambda::Value(initial),
+                ValueOrLambda::Lambda(merge),
+                ValueOrLambda::Lambda(finish),
+            ] => (input, initial, merge, Some(finish)),
             _ => {
                 return Err(DataFusionError::Execution(
                     "aggregate expects (array, start, merge[, finish])".into(),
@@ -1315,8 +1339,11 @@ impl HigherOrderUDFImpl for SparkZipWithFunction {
         >],
     ) -> datafusion::common::Result<LambdaParametersProgress> {
         use datafusion::arrow::datatypes::{DataType, Field};
-        let [ValueOrLambda::Value(left), ValueOrLambda::Value(right), ValueOrLambda::Lambda(_)] =
-            fields
+        let [
+            ValueOrLambda::Value(left),
+            ValueOrLambda::Value(right),
+            ValueOrLambda::Lambda(_),
+        ] = fields
         else {
             return Err(DataFusionError::Plan(
                 "zip_with expects two arrays followed by a lambda".into(),
@@ -1343,8 +1370,11 @@ impl HigherOrderUDFImpl for SparkZipWithFunction {
         args: HigherOrderReturnFieldArgs,
     ) -> datafusion::common::Result<Arc<datafusion::arrow::datatypes::Field>> {
         use datafusion::arrow::datatypes::{DataType, Field};
-        let [ValueOrLambda::Value(left), ValueOrLambda::Value(right), ValueOrLambda::Lambda(value)] =
-            args.arg_fields
+        let [
+            ValueOrLambda::Value(left),
+            ValueOrLambda::Value(right),
+            ValueOrLambda::Lambda(value),
+        ] = args.arg_fields
         else {
             return Err(DataFusionError::Plan(
                 "zip_with expects two arrays followed by a lambda".into(),
@@ -1387,8 +1417,11 @@ impl HigherOrderUDFImpl for SparkZipWithFunction {
         use datafusion::common::utils::{list_values, remove_list_null_values};
         use datafusion::logical_expr::ValueOrLambda;
 
-        let [ValueOrLambda::Value(left_input), ValueOrLambda::Value(right_input), ValueOrLambda::Lambda(lambda)] =
-            &args.args[..]
+        let [
+            ValueOrLambda::Value(left_input),
+            ValueOrLambda::Value(right_input),
+            ValueOrLambda::Lambda(lambda),
+        ] = &args.args[..]
         else {
             return Err(DataFusionError::Execution(
                 "zip_with expects two arrays followed by a lambda".into(),
@@ -1618,8 +1651,11 @@ impl HigherOrderUDFImpl for SparkMapZipWithFunction {
         >],
     ) -> datafusion::common::Result<LambdaParametersProgress> {
         use datafusion::arrow::datatypes::DataType;
-        let [ValueOrLambda::Value(left), ValueOrLambda::Value(right), ValueOrLambda::Lambda(_)] =
-            fields
+        let [
+            ValueOrLambda::Value(left),
+            ValueOrLambda::Value(right),
+            ValueOrLambda::Lambda(_),
+        ] = fields
         else {
             return Err(DataFusionError::Plan(
                 "map_zip_with expects two maps followed by a lambda".into(),
@@ -1650,8 +1686,11 @@ impl HigherOrderUDFImpl for SparkMapZipWithFunction {
         args: HigherOrderReturnFieldArgs,
     ) -> datafusion::common::Result<Arc<datafusion::arrow::datatypes::Field>> {
         use datafusion::arrow::datatypes::{DataType, Field, Fields};
-        let [ValueOrLambda::Value(left), ValueOrLambda::Value(right), ValueOrLambda::Lambda(value)] =
-            args.arg_fields
+        let [
+            ValueOrLambda::Value(left),
+            ValueOrLambda::Value(right),
+            ValueOrLambda::Lambda(value),
+        ] = args.arg_fields
         else {
             return Err(DataFusionError::Plan(
                 "map_zip_with expects two maps followed by a lambda".into(),
@@ -1691,8 +1730,11 @@ impl HigherOrderUDFImpl for SparkMapZipWithFunction {
         use datafusion::common::ScalarValue;
         use datafusion::logical_expr::ValueOrLambda;
 
-        let [ValueOrLambda::Value(left_input), ValueOrLambda::Value(right_input), ValueOrLambda::Lambda(lambda)] =
-            &args.args[..]
+        let [
+            ValueOrLambda::Value(left_input),
+            ValueOrLambda::Value(right_input),
+            ValueOrLambda::Lambda(lambda),
+        ] = &args.args[..]
         else {
             return Err(DataFusionError::Execution(
                 "map_zip_with expects two maps followed by a lambda".into(),
@@ -1924,9 +1966,9 @@ impl HigherOrderUDFImpl for SparkTransformKeysFunction {
         use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
         use datafusion::arrow::compute::{filter, take_arrays};
         use datafusion::arrow::datatypes::{ArrowNativeType, DataType};
+        use datafusion::common::ScalarValue;
         use datafusion::common::config::MapKeyDedupPolicy;
         use datafusion::common::utils::list_values_row_number;
-        use datafusion::common::ScalarValue;
         use datafusion::logical_expr::ValueOrLambda;
 
         let [ValueOrLambda::Value(input), ValueOrLambda::Lambda(lambda)] = &args.args[..] else {
@@ -3080,7 +3122,7 @@ impl ScalarUDFImpl for SparkNanvlFunction {
             other => {
                 return Err(DataFusionError::Internal(format!(
                     "nanvl expected FLOAT or DOUBLE, got {other:?}"
-                )))
+                )));
             }
         };
         Ok(ColumnarValue::Array(result))
@@ -4547,7 +4589,7 @@ impl ScalarUDFImpl for MaskFunction {
                 let masked = input
                     .chars()
                     .map(|character| {
-                        use unicode_general_category::{get_general_category, GeneralCategory};
+                        use unicode_general_category::{GeneralCategory, get_general_category};
                         let replacement = match get_general_category(character) {
                             GeneralCategory::UppercaseLetter => replacements[0],
                             GeneralCategory::LowercaseLetter => replacements[1],
@@ -5381,7 +5423,8 @@ impl ScalarUDFImpl for DateFormatFunction {
                 }
                 let pattern = scalar_to_string(pattern)?;
                 let timestamp = scalar_to_local_datetime(value, &timezone)?;
-                let formatted = format_spark_datetime(&timestamp, &pattern)?;
+                let formatted =
+                    format_spark_datetime_with_timezone(&timestamp, &pattern, Some(&timezone))?;
                 Ok(ColumnarValue::Scalar(
                     datafusion::common::ScalarValue::Utf8(Some(formatted)),
                 ))
@@ -5825,7 +5868,8 @@ impl ScalarUDFImpl for FromUnixTimeFunction {
                     .map(scalar_to_string)
                     .transpose()?
                     .unwrap_or_else(|| "yyyy-MM-dd HH:mm:ss".to_owned());
-                let formatted = format_spark_datetime(&timestamp, &pattern)?;
+                let formatted =
+                    format_spark_datetime_with_timezone(&timestamp, &pattern, Some(&timezone))?;
                 Ok(ColumnarValue::Scalar(
                     datafusion::common::ScalarValue::Utf8(Some(formatted)),
                 ))
@@ -8474,7 +8518,7 @@ fn timestamp_seconds_to_micros(
         _ => {
             return Err(DataFusionError::Execution(
                 "timestamp_seconds requires a non-null numeric value".into(),
-            ))
+            ));
         }
     }
     .ok_or_else(overflow)?;
@@ -9185,7 +9229,7 @@ fn chrono_pattern_for_spark_format(
         }
         fraction_widths.push(width);
     }
-    let mut chrono_pattern = spark_datetime_pattern_to_chrono(pattern)?;
+    let mut chrono_pattern = spark_datetime_format_pattern_to_chrono(pattern)?;
     let fractions = fraction_widths
         .into_iter()
         .enumerate()
@@ -9198,17 +9242,177 @@ fn chrono_pattern_for_spark_format(
     Ok((chrono_pattern, fractions))
 }
 
+fn spark_datetime_format_pattern_to_chrono(pattern: &str) -> std::result::Result<String, ()> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut output = String::with_capacity(pattern.len());
+    let mut index = 0;
+    let mut quoted = false;
+    while index < chars.len() {
+        let current = chars[index];
+        if current == '\'' {
+            if chars.get(index + 1) == Some(&'\'') {
+                output.push('\'');
+                index += 2;
+            } else {
+                quoted = !quoted;
+                index += 1;
+            }
+            continue;
+        }
+        if quoted {
+            output.push(current);
+            index += 1;
+            continue;
+        }
+        if !current.is_ascii_alphabetic() {
+            output.push(current);
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while chars.get(index) == Some(&current) {
+            index += 1;
+        }
+        let count = index - start;
+        let directive = match current {
+            'y' if count == 2 => "%y".to_owned(),
+            'y' => "%Y".to_owned(),
+            'M' | 'L' if count == 1 => "%-m".to_owned(),
+            'M' | 'L' if count == 2 => "%m".to_owned(),
+            'M' | 'L' if count == 3 => "%b".to_owned(),
+            'M' | 'L' => "%B".to_owned(),
+            'd' if count == 1 => "%-d".to_owned(),
+            'd' => "%d".to_owned(),
+            'D' if count == 1 => "%-j".to_owned(),
+            'D' => "%j".to_owned(),
+            'E' if count <= 3 => "%a".to_owned(),
+            'E' if count == 4 => "%A".to_owned(),
+            'E' => return Err(()),
+            'H' if count == 1 => "%-H".to_owned(),
+            'H' => "%H".to_owned(),
+            'h' | 'K' if count == 1 => "%-I".to_owned(),
+            'h' | 'K' => "%I".to_owned(),
+            'm' if count == 1 => "%-M".to_owned(),
+            'm' => "%M".to_owned(),
+            's' if count == 1 => "%-S".to_owned(),
+            's' => "%S".to_owned(),
+            _ => spark_datetime_pattern_to_chrono(&current.to_string())?,
+        };
+        output.push_str(&directive);
+    }
+    if quoted {
+        return Err(());
+    }
+    Ok(output)
+}
+
 fn format_spark_datetime(
     timestamp: &chrono::NaiveDateTime,
     pattern: &str,
 ) -> datafusion::common::Result<String> {
-    let (chrono_pattern, fractions) = chrono_pattern_for_spark_format(pattern).map_err(|_| {
-        DataFusionError::Execution(format!("unsupported Spark datetime pattern {pattern:?}"))
-    })?;
+    format_spark_datetime_with_timezone(timestamp, pattern, None)
+}
+
+fn format_spark_datetime_with_timezone(
+    timestamp: &chrono::NaiveDateTime,
+    pattern: &str,
+    timezone: Option<&str>,
+) -> datafusion::common::Result<String> {
+    let mut chrono_compatible = String::with_capacity(pattern.len());
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut zones = Vec::new();
+    let mut index = 0;
+    let mut quoted = false;
+    while index < chars.len() {
+        let current = chars[index];
+        if current == '\'' {
+            chrono_compatible.push(current);
+            if chars.get(index + 1) == Some(&'\'') {
+                chrono_compatible.push('\'');
+                index += 2;
+            } else {
+                quoted = !quoted;
+                index += 1;
+            }
+            continue;
+        }
+        if !quoted && matches!(current, 'X' | 'x' | 'Z' | 'z' | 'O' | 'V') {
+            let start = index;
+            while chars.get(index) == Some(&current) {
+                index += 1;
+            }
+            let count = index - start;
+            let marker = format!("__SPARK_ZONE_{}__", zones.len());
+            zones.push((marker.clone(), current, count));
+            chrono_compatible.push('\'');
+            chrono_compatible.push_str(&marker);
+            chrono_compatible.push('\'');
+            continue;
+        }
+        chrono_compatible.push(current);
+        index += 1;
+    }
+
+    let (chrono_pattern, fractions) =
+        chrono_pattern_for_spark_format(&chrono_compatible).map_err(|_| {
+            DataFusionError::Execution(format!("unsupported Spark datetime pattern {pattern:?}"))
+        })?;
     let mut formatted = timestamp.format(&chrono_pattern).to_string();
     let nanos = format!("{:09}", chrono::Timelike::nanosecond(timestamp));
     for (marker, digits) in fractions {
         formatted = formatted.replace(&marker, &nanos[..digits]);
+    }
+    if !zones.is_empty() {
+        use chrono::{Offset, TimeZone};
+        let zone_name = timezone.unwrap_or("UTC");
+        let offset = if let Some(offset) = parse_fixed_offset(zone_name) {
+            offset
+        } else {
+            let zone = zone_name.parse::<chrono_tz::Tz>().map_err(|_| {
+                DataFusionError::Execution(format!("invalid session timezone {zone_name:?}"))
+            })?;
+            match zone.from_local_datetime(timestamp) {
+                chrono::LocalResult::Single(value) => value.offset().fix(),
+                chrono::LocalResult::Ambiguous(first, _) => first.offset().fix(),
+                chrono::LocalResult::None => {
+                    return Err(DataFusionError::Execution(
+                        "local timestamp falls in a daylight-saving gap".into(),
+                    ));
+                }
+            }
+        };
+        let local = timestamp
+            .and_local_timezone(offset)
+            .single()
+            .ok_or_else(|| DataFusionError::Execution("invalid timezone offset".into()))?;
+        for (marker, token, width) in zones {
+            let rendered = match token {
+                'X' if offset.local_minus_utc() == 0 => "Z".to_owned(),
+                'X' | 'x' | 'Z' => match width {
+                    1 => local.format("%:z").to_string(),
+                    2 => local.format("%z").to_string(),
+                    3 => local.format("%:z").to_string(),
+                    4 => local.format("%::z").to_string(),
+                    5 => local.format("%:::z").to_string(),
+                    _ => {
+                        return Err(DataFusionError::Execution(format!(
+                            "unsupported Spark datetime pattern {pattern:?}"
+                        )));
+                    }
+                },
+                'z' => local.format("%Z").to_string(),
+                'O' => local
+                    .format(if width == 1 { "GMT%:z" } else { "GMT%::z" })
+                    .to_string(),
+                'V' if width == 2 => timezone.unwrap_or("UTC").to_owned(),
+                _ => {
+                    return Err(DataFusionError::Execution(format!(
+                        "unsupported Spark datetime pattern {pattern:?}"
+                    )));
+                }
+            };
+            formatted = formatted.replace(&marker, &rendered);
+        }
     }
     Ok(formatted)
 }
@@ -9320,7 +9524,7 @@ impl ScalarUDFImpl for RegexpExtractAllFunction {
         }
         Ok(DataType::List(std::sync::Arc::new(Field::new_list_field(
             DataType::Utf8,
-            false,
+            true,
         ))))
     }
 
@@ -9602,19 +9806,13 @@ impl RegexpReplaceFunction {
     }
 }
 
-fn utf16_position_to_byte(value: &str, position: usize) -> Option<usize> {
+fn codepoint_position_to_byte(value: &str, position: usize) -> Option<usize> {
     let target = position.checked_sub(1)?;
-    let mut units = 0;
-    for (byte, character) in value.char_indices() {
-        if units == target {
-            return Some(byte);
-        }
-        units += character.len_utf16();
-        if units > target {
-            return Some(byte);
-        }
-    }
-    (units == target).then_some(value.len())
+    value
+        .char_indices()
+        .nth(target)
+        .map(|(byte, _)| byte)
+        .or_else(|| (target == value.chars().count()).then_some(value.len()))
 }
 
 fn expand_java_replacement(
@@ -9805,7 +10003,7 @@ impl ScalarUDFImpl for RegexpReplaceFunction {
                 DataFusionError::Internal("compiled regular expression was not cached".into())
             })?;
             let value = input.value(row);
-            let Some(byte_position) = utf16_position_to_byte(value, position) else {
+            let Some(byte_position) = codepoint_position_to_byte(value, position) else {
                 output.append_value(value);
                 continue;
             };
@@ -9944,7 +10142,9 @@ impl ScalarUDFImpl for RegexpInstrFunction {
             let position = matched
                 .map(|capture| {
                     let prefix = &input.value(row)[..capture.start()];
-                    i32::try_from(prefix.encode_utf16().count() + 1).map_err(|_| {
+                    // Spark 4.3 uses 1-based Unicode code-point positions;
+                    // UTF-16 code-unit counting misplaces supplementary chars.
+                    i32::try_from(prefix.chars().count() + 1).map_err(|_| {
                         DataFusionError::Execution("regexp_instr result exceeds INT range".into())
                     })
                 })
@@ -11097,8 +11297,8 @@ impl ScalarUDFImpl for MapConcatFunction {
         use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
         use datafusion::arrow::compute::cast;
         use datafusion::arrow::datatypes::DataType;
-        use datafusion::common::config::MapKeyDedupPolicy;
         use datafusion::common::ScalarValue;
+        use datafusion::common::config::MapKeyDedupPolicy;
         use datafusion::logical_expr::ColumnarValue;
 
         if args.args.is_empty() {
@@ -11274,8 +11474,8 @@ impl ScalarUDFImpl for SparkMapFunction {
         use datafusion::arrow::buffer::OffsetBuffer;
         use datafusion::arrow::compute::cast;
         use datafusion::arrow::datatypes::DataType;
-        use datafusion::common::config::MapKeyDedupPolicy;
         use datafusion::common::ScalarValue;
+        use datafusion::common::config::MapKeyDedupPolicy;
         use datafusion::logical_expr::ColumnarValue;
 
         if args.args.len() < 2 || args.args.len() % 2 != 0 {
@@ -11860,7 +12060,7 @@ struct SparkGroupingIdFunction {
 impl SparkGroupingIdFunction {
     fn new() -> Self {
         Self {
-            signature: Signature::variadic_any(Volatility::Immutable),
+            signature: Signature::user_defined(Volatility::Immutable),
         }
     }
 }
@@ -11876,6 +12076,10 @@ impl AggregateUDFImpl for SparkGroupingIdFunction {
 
     fn return_type(&self, _argument_types: &[DataType]) -> Result<DataType> {
         Ok(DataType::Int64)
+    }
+
+    fn coerce_types(&self, argument_types: &[DataType]) -> Result<Vec<DataType>> {
+        Ok(argument_types.to_vec())
     }
 
     fn accumulator(
@@ -11959,12 +12163,17 @@ fn unwrap_grouping_id(
 }
 
 fn rewrite_grouping_id_aggregate(aggregate: Aggregate) -> Result<LogicalPlan> {
+    use datafusion::logical_expr::cast;
     use datafusion::logical_expr::utils::grouping_set_to_exprlist;
-    use datafusion::logical_expr::{bitwise_and, bitwise_or, bitwise_shift_left, cast};
 
     let group_exprs = grouping_set_to_exprlist(&aggregate.group_expr)?;
     let group_count = aggregate.group_expr_len()?;
     let grouping_set = matches!(aggregate.group_expr.as_slice(), [Expr::GroupingSet(_)]);
+    if group_exprs.len() > u64::BITS as usize {
+        return Err(DataFusionError::Plan(
+            "grouping_id supports at most 64 grouping expressions".into(),
+        ));
+    }
     let original_columns = aggregate.schema.columns();
     let mut rewritten_aggr_expr = Vec::new();
     let group_outputs = original_columns
@@ -11988,57 +12197,29 @@ fn rewrite_grouping_id_aggregate(aggregate: Aggregate) -> Result<LogicalPlan> {
         } else {
             function.params.args.iter().collect::<Vec<_>>()
         };
-        for argument in &selected {
-            if !group_exprs
+        if !grouping_set {
+            return Err(DataFusionError::Plan(
+                "grouping_id must be used with GROUPING SETS, CUBE, or ROLLUP".into(),
+            ));
+        }
+        if selected.len() != group_exprs.len()
+            || selected
                 .iter()
-                .any(|group_expr| *group_expr == *argument)
-            {
-                return Err(DataFusionError::Plan(format!(
-                    "grouping_id argument {argument} is not in the grouping columns"
-                )));
-            }
+                .zip(&group_exprs)
+                .any(|(argument, group_expr)| *argument != *group_expr)
+        {
+            return Err(DataFusionError::Plan(
+                "grouping_id arguments must match grouping columns exactly and in order".into(),
+            ));
         }
 
-        let value = if selected.is_empty() || !grouping_set {
-            Expr::Literal(ScalarValue::Int64(Some(0)), None)
-        } else {
-            let id_column = Expr::Column(datafusion::common::Column::from(
+        let value = cast(
+            Expr::Column(datafusion::common::Column::from(
                 Aggregate::INTERNAL_GROUPING_ID,
-            ));
-            let mut terms = Vec::with_capacity(selected.len());
-            for (argument_index, argument) in selected.iter().enumerate() {
-                let group_index = group_exprs
-                    .iter()
-                    .position(|group_expr| *group_expr == *argument)
-                    .expect("grouping_id argument was validated");
-                let bit_index = group_exprs.len() - group_index - 1;
-                if bit_index >= u64::BITS as usize {
-                    return Err(DataFusionError::Plan(
-                        "grouping_id supports at most 64 grouping expressions".into(),
-                    ));
-                }
-                let bit = bitwise_and(
-                    cast(id_column.clone(), DataType::UInt64),
-                    Expr::Literal(ScalarValue::UInt64(Some(1u64 << bit_index)), None),
-                );
-                let shifted = bitwise_shift_left(
-                    bit,
-                    Expr::Literal(
-                        ScalarValue::UInt64(Some((selected.len() - argument_index - 1) as u64)),
-                        None,
-                    ),
-                );
-                terms.push(shifted);
-            }
-            cast(
-                terms
-                    .into_iter()
-                    .reduce(bitwise_or)
-                    .expect("selected grouping expressions is non-empty"),
-                DataType::Int64,
-            )
-        };
-        let output_column = &original_columns[group_count + usize::from(grouping_set) + index];
+            )),
+            DataType::Int64,
+        );
+        let output_column = &original_columns[group_count + index];
         projection_outputs.push(GroupingIdProjectionOutput::Expression(Expr::Alias(
             datafusion::logical_expr::expr::Alias::new(
                 value,
@@ -12055,16 +12236,11 @@ fn rewrite_grouping_id_aggregate(aggregate: Aggregate) -> Result<LogicalPlan> {
     )?);
     let rewritten_columns = rewritten.schema().columns();
     let mut projection_exprs = group_outputs;
-    if grouping_set {
-        projection_exprs.push(Expr::Column(datafusion::common::Column::from(
-            Aggregate::INTERNAL_GROUPING_ID,
-        )));
-    }
     for output in projection_outputs {
         projection_exprs.push(match output {
-            GroupingIdProjectionOutput::Aggregate(index) => Expr::Column(
-                rewritten_columns[group_count + usize::from(grouping_set) + index].clone(),
-            ),
+            GroupingIdProjectionOutput::Aggregate(index) => {
+                Expr::Column(rewritten_columns[group_count + index].clone())
+            }
             GroupingIdProjectionOutput::Expression(expression) => expression,
         });
     }
@@ -12219,7 +12395,7 @@ fn normalize_maps_in_array(
         MapArray, StructArray, UInt32Array,
     };
     use datafusion::arrow::buffer::OffsetBuffer;
-    use datafusion::arrow::compute::{sort_to_indices, take, SortOptions};
+    use datafusion::arrow::compute::{SortOptions, sort_to_indices, take};
     use datafusion::arrow::datatypes::DataType;
 
     match array.data_type() {
@@ -12529,11 +12705,7 @@ impl ScalarUDFImpl for SparkSequenceFunction {
         } else if *start == DataType::Null && *stop == DataType::Null {
             DataType::Int64
         } else if signed_integer(start) && signed_integer(stop) {
-            datafusion::logical_expr::type_coercion::binary::type_union_resolution(&[
-                start.clone(),
-                stop.clone(),
-            ])
-            .ok_or_else(|| {
+            sequence_wider_signed_type(start, stop).ok_or_else(|| {
                 DataFusionError::Plan(format!(
                     "sequence start and stop types cannot be unified: {start} and {stop}"
                 ))
@@ -12566,11 +12738,7 @@ impl ScalarUDFImpl for SparkSequenceFunction {
             } else if *step == DataType::Null || *step == endpoint_type {
                 coerced.push(endpoint_type);
             } else if signed_integer(step) {
-                let common = datafusion::logical_expr::type_coercion::binary::type_union_resolution(&[
-                    endpoint_type.clone(),
-                    step.clone(),
-                ])
-                .ok_or_else(|| {
+                let common = sequence_wider_signed_type(&endpoint_type, step).ok_or_else(|| {
                     DataFusionError::Plan(format!(
                         "sequence step type {step} cannot be unified with endpoint type {endpoint_type}"
                     ))
@@ -12601,7 +12769,20 @@ impl ScalarUDFImpl for SparkSequenceFunction {
                 | DataType::Int64
                 | DataType::Date32
                 | DataType::Timestamp(_, _),
-            ) => arg_types[0].clone(),
+            ) => {
+                let endpoints = arg_types
+                    .get(1)
+                    .and_then(|stop| sequence_wider_signed_type(&arg_types[0], stop));
+                arg_types
+                    .get(2)
+                    .and_then(|step| {
+                        endpoints
+                            .as_ref()
+                            .and_then(|endpoints| sequence_wider_signed_type(endpoints, step))
+                    })
+                    .or(endpoints)
+                    .unwrap_or_else(|| arg_types[0].clone())
+            }
             Some(DataType::Null) => DataType::Int64,
             Some(other) => {
                 return Err(DataFusionError::Plan(format!(
@@ -12671,21 +12852,46 @@ impl ScalarUDFImpl for SparkSequenceFunction {
                 )));
             }
         };
-        let start = start.to_array(row_count)?;
-        let stop = stop.to_array(row_count)?;
-        let step = step.map(|value| value.to_array(row_count)).transpose()?;
-        let item_type = match start.data_type() {
-            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
+        let mut start = start.to_array(row_count)?;
+        let mut stop = stop.to_array(row_count)?;
+        let mut step = step.map(|value| value.to_array(row_count)).transpose()?;
+        let item_type = match (start.data_type(), stop.data_type()) {
+            (
+                DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64,
+                DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64,
+            ) => {
+                let endpoints = sequence_wider_signed_type(start.data_type(), stop.data_type())
+                    .unwrap_or_else(|| start.data_type().clone());
+                step.as_ref()
+                    .and_then(|step| sequence_wider_signed_type(&endpoints, step.data_type()))
+                    .unwrap_or(endpoints)
+            }
+            (DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64, _) => {
                 start.data_type().clone()
             }
-            DataType::Date32 | DataType::Timestamp(_, _) => start.data_type().clone(),
-            DataType::Null => DataType::Int64,
-            other => {
+            (DataType::Date32 | DataType::Timestamp(_, _), _) => start.data_type().clone(),
+            (DataType::Null, _) => DataType::Int64,
+            (other, _) => {
                 return Err(DataFusionError::Execution(format!(
                     "sequence does not support endpoint type {other}"
                 )));
             }
         };
+        if start.data_type() != &item_type {
+            start = datafusion::arrow::compute::cast(&start, &item_type)?;
+        }
+        if stop.data_type() != &item_type {
+            stop = datafusion::arrow::compute::cast(&stop, &item_type)?;
+        }
+        if let Some(step) = step.as_mut() {
+            if matches!(
+                item_type,
+                DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
+            ) && step.data_type() != &item_type
+            {
+                *step = datafusion::arrow::compute::cast(step, &item_type)?;
+            }
+        }
         if matches!(
             item_type,
             DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Nanosecond, _)
@@ -12793,7 +12999,7 @@ impl ScalarUDFImpl for SparkSequenceFunction {
                 || (start_value > stop_value && step_value > 0)
             {
                 return Err(DataFusionError::Execution(format!(
-                    "sequence step {step_value} does not move from {start_value} toward {stop_value}"
+                    "Illegal sequence boundaries: {start_value} to {stop_value} by {step_value}"
                 )));
             }
 
@@ -12827,7 +13033,11 @@ impl ScalarUDFImpl for SparkSequenceFunction {
             })?);
         }
 
-        let child: ArrayRef = datafusion::common::ScalarValue::iter_to_array(values)?;
+        let child: ArrayRef = if values.is_empty() {
+            datafusion::arrow::array::new_empty_array(&item_type)
+        } else {
+            datafusion::common::ScalarValue::iter_to_array(values)?
+        };
         let output = ListArray::new(
             Arc::new(Field::new_list_field(item_type, false)),
             OffsetBuffer::new(ScalarBuffer::from(offsets)),
@@ -12841,6 +13051,27 @@ impl ScalarUDFImpl for SparkSequenceFunction {
         } else {
             Ok(ColumnarValue::Array(Arc::new(output)))
         }
+    }
+}
+
+fn sequence_wider_signed_type(
+    left: &datafusion::arrow::datatypes::DataType,
+    right: &datafusion::arrow::datatypes::DataType,
+) -> Option<datafusion::arrow::datatypes::DataType> {
+    use datafusion::arrow::datatypes::DataType;
+
+    let rank = |data_type: &DataType| match data_type {
+        DataType::Int8 => Some(0),
+        DataType::Int16 => Some(1),
+        DataType::Int32 => Some(2),
+        DataType::Int64 => Some(3),
+        _ => None,
+    };
+    match (rank(left)?, rank(right)?) {
+        (0, 0) => Some(DataType::Int8),
+        (0..=1, 0..=1) => Some(DataType::Int16),
+        (0..=2, 0..=2) => Some(DataType::Int32),
+        _ => Some(DataType::Int64),
     }
 }
 
@@ -14272,8 +14503,8 @@ impl ScalarUDFImpl for SparkArraysOverlapFunction {
         use datafusion::arrow::array::{Array, BooleanArray, LargeListArray, ListArray};
         use datafusion::arrow::compute::cast;
         use datafusion::arrow::datatypes::DataType;
-        use datafusion::common::utils::take_function_args;
         use datafusion::common::ScalarValue;
+        use datafusion::common::utils::take_function_args;
 
         fn scalar_equal(left: &ScalarValue, right: &ScalarValue) -> bool {
             match (left, right) {
@@ -14295,10 +14526,8 @@ impl ScalarUDFImpl for SparkArraysOverlapFunction {
         let [left, right] = take_function_args(self.name(), args.args)?;
         let left = left.to_array(row_count)?;
         let right = right.to_array(row_count)?;
-        let coerced_types = self.coerce_types(&[
-            left.data_type().clone(),
-            right.data_type().clone(),
-        ])?;
+        let coerced_types =
+            self.coerce_types(&[left.data_type().clone(), right.data_type().clone()])?;
         let [left_type, right_type] = coerced_types.as_slice() else {
             return Err(DataFusionError::Internal(
                 "arrays_overlap coercion returned an unexpected number of types".into(),
@@ -14507,8 +14736,8 @@ impl ScalarUDFImpl for SparkArrayInsertFunction {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         use datafusion::arrow::array::{
-            make_array, Array, ArrayRef, GenericListArray, Int32Array, MutableArrayData,
-            OffsetSizeTrait,
+            Array, ArrayRef, GenericListArray, Int32Array, MutableArrayData, OffsetSizeTrait,
+            make_array,
         };
         use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
         use datafusion::arrow::compute::cast;
@@ -14598,8 +14827,8 @@ impl ScalarUDFImpl for SparkArrayInsertFunction {
                     output.try_extend_nulls(*trailing_nulls)?;
                     output.try_extend(1, row, row + 1)?;
                 } else {
-                    output.try_extend(1, row, row + 1)?;
                     output.try_extend_nulls(*leading_nulls)?;
+                    output.try_extend(1, row, row + 1)?;
                     output.try_extend(0, start + before, end)?;
                 }
             }
@@ -14866,7 +15095,7 @@ fn invoke_spark_array_mutator(
     mut args: ScalarFunctionArgs,
     prepend: bool,
 ) -> Result<ColumnarValue> {
-    use datafusion::arrow::array::{new_null_array, Array, LargeListArray, ListArray};
+    use datafusion::arrow::array::{Array, LargeListArray, ListArray, new_null_array};
     use datafusion::arrow::datatypes::DataType;
     use datafusion::common::ScalarValue;
 
@@ -15351,10 +15580,12 @@ impl ScalarUDFImpl for ArraySizeFunction {
         use datafusion::arrow::datatypes::DataType;
 
         match argument_types {
-            [DataType::Null
-            | DataType::List(_)
-            | DataType::LargeList(_)
-            | DataType::FixedSizeList(_, _)] => Ok(DataType::Int32),
+            [
+                DataType::Null
+                | DataType::List(_)
+                | DataType::LargeList(_)
+                | DataType::FixedSizeList(_, _),
+            ] => Ok(DataType::Int32),
             [other] => Err(DataFusionError::Plan(format!(
                 "array_size expects an array, got {other}"
             ))),
@@ -16447,6 +16678,18 @@ impl NativeSession {
         )
         .build();
         let context = SessionContext::new_with_state(state);
+        // Spark's add_months accepts numeric month literals via INT coercion;
+        // DataFusion's provider requires an exact Int32 second argument.
+        context.deregister_udf("add_months");
+        context.register_udf(ScalarUDF::new_from_impl(
+            add_months::AddMonthsFunction::new(),
+        ));
+        // Spark substring/substr counts UTF-8 code points, accepts BINARY,
+        // treats position zero as the first character, and returns empty for
+        // negative lengths. Replace DataFusion's provider with that behavior.
+        context.deregister_udf("substring");
+        context.deregister_udf("substr");
+        context.register_udf(ScalarUDF::new_from_impl(substring::SubstringFunction::new()));
         // Spark 4.0+ uses strict charset defaults for encode/decode.
         register_charset_functions(
             &context,
@@ -16625,6 +16868,10 @@ impl NativeSession {
         context.register_udf(ScalarUDF::new_from_impl(
             byte_lengths::ByteLengthFunction::octet_length(),
         ));
+        // Spark accepts the optional replacement argument and treats it as
+        // the empty string when omitted; DataFusion's built-in requires 3.
+        context.deregister_udf("replace");
+        context.register_udf(ScalarUDF::new_from_impl(replace::ReplaceFunction::new()));
         // The scalar DataFusion function cannot accept a comparator lambda.
         // Route Spark's one- and two-argument overloads through the native HOF.
         context.deregister_udf("array_sort");
@@ -16637,6 +16884,12 @@ impl NativeSession {
         context.register_higher_order_function(Arc::new(HigherOrderUDF::new_from_impl(
             SparkArrayFilterFunction::new(),
         )));
+        // DataFusion exposes `array_any_match` and `any_match` as scalar UDFs
+        // in its default catalog. Remove those scalar entries so SQL planning
+        // reaches the registered higher-order function and accepts lambdas.
+        for name in ["array_any_match", "any_match", "list_any_match"] {
+            context.deregister_udf(name);
+        }
         context.register_higher_order_function(Arc::new(HigherOrderUDF::new_from_impl(
             SparkArrayExistsFunction::new(),
         )));
@@ -16677,6 +16930,15 @@ impl NativeSession {
         context.register_udf(ScalarUDF::new_from_impl(MaskFunction::new()));
         context.register_udf(ScalarUDF::new_from_impl(PrefixSuffixFunction::new(false)));
         context.register_udf(ScalarUDF::new_from_impl(PrefixSuffixFunction::new(true)));
+        for name in ["left", "right"] {
+            context.deregister_udf(name);
+        }
+        context.register_udf(ScalarUDF::new_from_impl(
+            left_right::LeftRightFunction::left(),
+        ));
+        context.register_udf(ScalarUDF::new_from_impl(
+            left_right::LeftRightFunction::right(),
+        ));
         context.register_udf(ScalarUDF::new_from_impl(ContainsFunction::new()));
         context.register_udf(ScalarUDF::new_from_impl(SubstringIndexFunction::new()));
         context.register_udf(ScalarUDF::new_from_impl(InstrFunction::new()));
@@ -16929,7 +17191,6 @@ impl NativeSession {
             ("ltrim", trim::TrimDirection::Leading),
             ("rtrim", trim::TrimDirection::Trailing),
         ] {
-            context.deregister_udf(name);
             context.register_udf(ScalarUDF::new_from_impl(trim::TrimFunction::new(
                 name, direction,
             )));
@@ -17048,6 +17309,13 @@ impl NativeSession {
                 self.legacy_coding_error_action
                     .load(Ordering::Relaxed)
                     .to_string(),
+            ),
+            "spark.sql.mapKeyDedupPolicy" => Some(
+                match state.config().options().spark.map_key_dedup_policy {
+                    datafusion::common::config::MapKeyDedupPolicy::Exception => "EXCEPTION",
+                    datafusion::common::config::MapKeyDedupPolicy::LastWin => "LAST_WIN",
+                }
+                .to_owned(),
             ),
             "spark.sql.session.timeZone" => state
                 .config()
@@ -17196,6 +17464,16 @@ impl NativeSession {
                 })?;
             self.transpose_max_values
                 .store(max_values, Ordering::Relaxed);
+            return Ok(());
+        }
+        if key == "spark.sql.mapKeyDedupPolicy" {
+            let _: datafusion::common::config::MapKeyDedupPolicy = value.parse()?;
+            let state_ref = self.context.state_ref();
+            let mut state = state_ref.write();
+            state
+                .config_mut()
+                .options_mut()
+                .set("datafusion.spark.map_key_dedup_policy", value)?;
             return Ok(());
         }
         let backend_key = match key {
@@ -17856,7 +18134,9 @@ impl NativeSession {
         // Mantém DDL, DML e comandos de sessão habilitados como no uso normal
         // do Spark SQL. O parser/executor DataFusion ainda limita quais
         // comandos Spark específicos estão implementados nativamente.
-        let query = spark_typeof::rewrite_integer_literals(query).unwrap_or_else(|| query.into());
+        let query =
+            exists_lambda_rewrite::rewrite_exists_lambda(query).unwrap_or_else(|| query.into());
+        let query = spark_typeof::rewrite_integer_literals(&query).unwrap_or(query);
         let mut registered_map_columns = std::collections::HashMap::new();
         for table_name in sql_generator::referenced_table_names(&query) {
             let Ok(provider) = self.context.table_provider(table_name.as_str()).await else {
@@ -17907,6 +18187,16 @@ impl NativeQuery {
     /// Projeta colunas ou expressões sem executar o plano.
     pub fn select(&self, expressions: impl IntoIterator<Item = Expr>) -> Result<Self> {
         self.0.clone().select(expressions).map(Self)
+    }
+
+    /// Analisa uma expressão SQL no schema desta relação, para APIs Connect
+    /// como `DataFrame.selectExpr` que transportam texto SQL no plano.
+    pub fn parse_sql_expr(&self, expression: &str) -> Result<Expr> {
+        let wrapped = format!("SELECT {expression}");
+        let spark_typed_expression = spark_typeof::rewrite_integer_literals(&wrapped)
+            .and_then(|query| query.strip_prefix("SELECT ").map(str::to_owned))
+            .unwrap_or_else(|| expression.to_owned());
+        self.0.parse_sql_expr(&spark_typed_expression)
     }
 
     pub fn select_columns(&self, columns: &[&str]) -> Result<Self> {
@@ -18027,7 +18317,17 @@ impl NativeQuery {
     }
 
     pub fn drop_columns(&self, columns: &[String]) -> Result<Self> {
-        self.0.clone().drop_columns(columns).map(Self)
+        let columns = columns
+            .iter()
+            .map(String::as_str)
+            .collect::<std::collections::HashSet<_>>();
+        let expressions = self
+            .column_names()
+            .into_iter()
+            .filter(|name| !columns.contains(name.as_str()))
+            .map(|name| Expr::Column(datafusion::common::Column::new_unqualified(name)))
+            .collect::<Vec<_>>();
+        self.0.clone().select(expressions).map(Self)
     }
 
     pub fn alias(&self, alias: &str) -> Result<Self> {
@@ -18391,11 +18691,13 @@ impl NativeQuery {
             .clone()
             .aggregate(
                 vec![],
-                vec![scalar_functions::coalesce(vec![
-                    aggregate_functions::covar_samp(x, y),
-                    lit(0.0),
-                ])
-                .alias("cov")],
+                vec![
+                    scalar_functions::coalesce(vec![
+                        aggregate_functions::covar_samp(x, y),
+                        lit(0.0),
+                    ])
+                    .alias("cov"),
+                ],
             )
             .map(Self)
     }
@@ -18411,11 +18713,13 @@ impl NativeQuery {
             .clone()
             .aggregate(
                 vec![],
-                vec![scalar_functions::coalesce(vec![
-                    aggregate_functions::corr(x, y),
-                    lit(f64::NAN),
-                ])
-                .alias("corr")],
+                vec![
+                    scalar_functions::coalesce(vec![
+                        aggregate_functions::corr(x, y),
+                        lit(f64::NAN),
+                    ])
+                    .alias("corr"),
+                ],
             )
             .map(Self)
     }

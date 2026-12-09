@@ -95,7 +95,9 @@ impl ScalarUDFImpl for ConvFunction {
         Ok(Arc::new(Field::new(
             "conv",
             self.return_type(&types)?,
-            args.arg_fields.iter().any(|field| field.is_nullable()),
+            // Invalid bases and empty input return NULL even when all source
+            // columns are non-nullable, so this UDF's result is always nullable.
+            true,
         )))
     }
 

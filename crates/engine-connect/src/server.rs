@@ -1,6 +1,6 @@
 //! Servidor gRPC Spark Connect com sessões SQL nativas em Rust.
 
-use crate::{proto, ConnectError, ConnectSession};
+use crate::{ConnectError, ConnectSession, proto};
 use datafusion::arrow::datatypes::{DataType as ArrowDataType, Schema};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;

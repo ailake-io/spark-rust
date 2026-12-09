@@ -4,11 +4,11 @@
 //! only the bounded callback for each key present on either side.
 
 use super::python_group_map::{
-    decode_group, encode_group, encode_group_key, encode_schema, group_record_batches,
-    normalize_group_key, GroupKey,
+    GroupKey, decode_group, encode_group, encode_group_key, encode_schema, group_record_batches,
+    normalize_group_key,
 };
 use super::{
-    connect_data_type, connect_expression, proto, ConnectError, ConnectSession, NativeQuery,
+    ConnectError, ConnectSession, NativeQuery, connect_data_type, connect_expression, proto,
 };
 use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::arrow::record_batch::RecordBatch;

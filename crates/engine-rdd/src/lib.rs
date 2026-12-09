@@ -4,8 +4,8 @@
 //! partições, mas executa localmente. Serialização de closures, scheduler
 //! distribuído e shuffle remoto são camadas posteriores do motor.
 
-use serde::de::DeserializeOwned;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use statrs::distribution::{ContinuousCDF, DiscreteCDF, Normal, Poisson, StudentsT};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -1885,19 +1885,22 @@ where
             let cancelled = Arc::clone(&cancelled);
             let worker = std::thread::Builder::new()
                 .name(format!("rdd-approx-{worker_index}"))
-                .spawn(move || loop {
-                    if cancelled.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let partition = next_partition.fetch_add(1, Ordering::Relaxed);
-                    if partition >= parent.partition_count || cancelled.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let result = parent
-                        .compute_partition(partition)
-                        .and_then(|values| map_partition(values));
-                    if sender.send((partition, result)).is_err() {
-                        break;
+                .spawn(move || {
+                    loop {
+                        if cancelled.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let partition = next_partition.fetch_add(1, Ordering::Relaxed);
+                        if partition >= parent.partition_count || cancelled.load(Ordering::Acquire)
+                        {
+                            break;
+                        }
+                        let result = parent
+                            .compute_partition(partition)
+                            .and_then(|values| map_partition(values));
+                        if sender.send((partition, result)).is_err() {
+                            break;
+                        }
                     }
                 })
                 .map_err(|error| RddError::WorkerSpawn(error.to_string()))?;
@@ -3258,7 +3261,7 @@ where
                                 index
                             }
                         };
-                        grouped[index].1 .0.push(value);
+                        grouped[index].1.0.push(value);
                     }
                 }
                 for (source, rdd) in others.iter().enumerate() {
@@ -3276,7 +3279,7 @@ where
                                     index
                                 }
                             };
-                            grouped[index].1 .1[source].push(value);
+                            grouped[index].1.1[source].push(value);
                         }
                     }
                 }
@@ -3330,7 +3333,7 @@ where
                                 index
                             }
                         };
-                        grouped[index].1 .0.push(value);
+                        grouped[index].1.0.push(value);
                     }
                 }
                 for partition in 0..right.partition_count {
@@ -3344,7 +3347,7 @@ where
                                 index
                             }
                         };
-                        grouped[index].1 .1.push(value);
+                        grouped[index].1.1.push(value);
                     }
                 }
                 Ok(grouped
@@ -5402,10 +5405,10 @@ impl std::error::Error for RddError {}
 
 #[cfg(test)]
 mod tests {
-    use super::{take_sample_fraction, JavaRandom, Rdd, RddError};
-    use std::collections::HashSet;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use super::{JavaRandom, Rdd, RddError, take_sample_fraction};
+    use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     #[test]
@@ -5510,6 +5513,283 @@ mod tests {
         assert_eq!(
             rdd.top_by(3, |value| value.len()).expect("top by key"),
             vec!["ddd", "bb", "cc"]
+        );
+    }
+
+    #[test]
+    fn pair_group_and_reduce_operations_merge_keys_across_local_partitions() {
+        let input = Rdd::parallelize(
+            vec![("a", 1), ("b", 3), ("a", 2), ("c", 5), ("b", 4), ("a", 6)],
+            4,
+        )
+        .expect("multi-partition pair RDD");
+
+        let grouped = input.group_by_key();
+        assert_eq!(grouped.num_partitions(), 4);
+        let grouped = grouped
+            .collect()
+            .expect("groupByKey should merge values across partitions")
+            .into_iter()
+            .collect::<std::collections::HashMap<_, _>>();
+        let mut a_values = grouped["a"].clone();
+        let mut b_values = grouped["b"].clone();
+        let mut c_values = grouped["c"].clone();
+        a_values.sort_unstable();
+        b_values.sort_unstable();
+        c_values.sort_unstable();
+        assert_eq!(a_values, vec![1, 2, 6]);
+        assert_eq!(b_values, vec![3, 4]);
+        assert_eq!(c_values, vec![5]);
+
+        let reduced = input
+            .reduce_by_key(|left, right| left + right)
+            .collect()
+            .expect("reduceByKey should merge partial sums");
+        assert_eq!(
+            reduced
+                .into_iter()
+                .collect::<std::collections::HashMap<_, _>>(),
+            HashMap::from([("a", 9), ("b", 7), ("c", 5),])
+        );
+    }
+
+    #[test]
+    fn pair_aggregate_by_key_supports_a_different_accumulator_type() {
+        let input = Rdd::parallelize(
+            vec![("left", 2_i64), ("right", 7), ("left", 5), ("left", 3)],
+            3,
+        )
+        .expect("multi-partition pair RDD");
+
+        let aggregated = input
+            .aggregate_by_key(
+                (0_i64, 0_usize),
+                |(sum, count), value| (sum + value, count + 1),
+                |(left_sum, left_count), (right_sum, right_count)| {
+                    (left_sum + right_sum, left_count + right_count)
+                },
+            )
+            .collect()
+            .expect("aggregateByKey should combine per-partition accumulators");
+
+        assert_eq!(
+            aggregated
+                .into_iter()
+                .collect::<std::collections::HashMap<_, _>>(),
+            HashMap::from([("left", (10, 3)), ("right", (7, 1)),])
+        );
+    }
+
+    #[test]
+    fn pair_group_and_reduce_operations_handle_empty_rdds_and_invalid_partitions() {
+        let empty = Rdd::<(&str, i32)>::parallelize(Vec::new(), 3).expect("empty pair RDD");
+
+        assert!(
+            empty
+                .group_by_key()
+                .collect()
+                .expect("empty groupByKey")
+                .is_empty()
+        );
+        assert!(
+            empty
+                .reduce_by_key(|left, right| left + right)
+                .collect()
+                .expect("empty reduceByKey")
+                .is_empty()
+        );
+        assert!(
+            empty
+                .aggregate_by_key(
+                    0_i64,
+                    |sum, value| sum + i64::from(value),
+                    |left, right| left + right
+                )
+                .collect()
+                .expect("empty aggregateByKey")
+                .is_empty()
+        );
+        assert!(matches!(
+            empty.group_by_key_with_partitions(0),
+            Err(RddError::InvalidPartitionCount)
+        ));
+        assert!(matches!(
+            empty.reduce_by_key_with_partitions(0, |left, right| left + right),
+            Err(RddError::InvalidPartitionCount)
+        ));
+        assert!(matches!(
+            empty.aggregate_by_key_with_partitions(
+                0,
+                0_i64,
+                |sum, value| sum + i64::from(value),
+                |left, right| left + right
+            ),
+            Err(RddError::InvalidPartitionCount)
+        ));
+    }
+
+    #[test]
+    fn pair_joins_and_cogroup_match_duplicate_key_and_partition_semantics() {
+        let left = Rdd::parallelize(vec![("a", 1), ("b", 3), ("a", 2), ("d", 4)], 4)
+            .expect("left pair RDD");
+        let right =
+            Rdd::parallelize(vec![("a", 10), ("c", 30), ("a", 20)], 3).expect("right pair RDD");
+
+        let cogrouped = left.cogroup(&right);
+        assert_eq!(cogrouped.num_partitions(), 4);
+        let groups = cogrouped
+            .collect()
+            .expect("cogroup should include keys from both RDDs")
+            .into_iter()
+            .collect::<HashMap<_, _>>();
+        let mut a_left = groups["a"].0.clone();
+        let mut a_right = groups["a"].1.clone();
+        a_left.sort_unstable();
+        a_right.sort_unstable();
+        assert_eq!(a_left, vec![1, 2]);
+        assert_eq!(a_right, vec![10, 20]);
+        assert_eq!(groups["b"], (vec![3], Vec::new()));
+        assert_eq!(groups["c"], (Vec::new(), vec![30]));
+        assert_eq!(groups["d"], (vec![4], Vec::new()));
+
+        let joined = left
+            .join(&right)
+            .collect()
+            .expect("join should form the Cartesian product for duplicate keys");
+        assert_eq!(joined.len(), 4);
+        assert!(joined.iter().all(|(key, _)| *key == "a"));
+        let mut pairs = joined.into_iter().map(|(_, pair)| pair).collect::<Vec<_>>();
+        pairs.sort_unstable();
+        assert_eq!(pairs, vec![(1, 10), (1, 20), (2, 10), (2, 20)]);
+
+        let partitioned = left
+            .cogroup_with_partitions(&right, 2)
+            .expect("cogroup should accept explicit output partitions");
+        assert_eq!(partitioned.num_partitions(), 2);
+        assert_eq!(partitioned.collect().expect("cogroup partitions").len(), 4);
+        assert!(matches!(
+            left.cogroup_with_partitions(&right, 0),
+            Err(RddError::InvalidPartitionCount)
+        ));
+    }
+
+    #[test]
+    fn left_outer_join_preserves_unmatched_left_rows_and_empty_right_input() {
+        let left = Rdd::parallelize(vec![("matched", 1), ("matched", 2), ("left_only", 3)], 4)
+            .expect("left pair RDD");
+        let right =
+            Rdd::parallelize(vec![("matched", 10), ("matched", 20)], 2).expect("right pair RDD");
+
+        let joined = left
+            .left_outer_join(&right)
+            .collect()
+            .expect("leftOuterJoin should keep unmatched left rows");
+        assert_eq!(joined.len(), 5);
+        let mut matched = joined
+            .iter()
+            .filter_map(|(key, (left_value, right_value))| {
+                if *key == "matched" {
+                    Some((*left_value, *right_value.as_ref().unwrap()))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        matched.sort_unstable();
+        assert_eq!(matched, vec![(1, 10), (1, 20), (2, 10), (2, 20)]);
+        assert_eq!(
+            joined
+                .iter()
+                .filter(|(key, (value, right_value))| {
+                    *key == "left_only" && *value == 3 && right_value.is_none()
+                })
+                .count(),
+            1
+        );
+
+        let empty_right =
+            Rdd::<(&str, i32)>::parallelize(Vec::new(), 3).expect("empty right pair RDD");
+        let all_left = left
+            .left_outer_join(&empty_right)
+            .collect()
+            .expect("leftOuterJoin with empty right input");
+        assert_eq!(all_left.len(), 3);
+        assert!(
+            all_left
+                .iter()
+                .all(|(_, (_, right_value))| right_value.is_none())
+        );
+        assert!(
+            left.join(&empty_right)
+                .collect()
+                .expect("join empty right")
+                .is_empty()
+        );
+        assert!(matches!(
+            left.left_outer_join_with_partitions(&right, 0),
+            Err(RddError::InvalidPartitionCount)
+        ));
+    }
+
+    #[test]
+    fn reduce_combines_values_across_empty_and_nonempty_partitions() {
+        let input = Rdd::parallelize(vec![3, 5, 7], 5).expect("RDD with empty partitions");
+        assert_eq!(input.reduce(|left, right| left + right), Ok(15));
+
+        let empty = Rdd::<i32>::parallelize(Vec::new(), 4).expect("empty RDD");
+        assert!(matches!(
+            empty.reduce(|left, right| left + right),
+            Err(RddError::EmptyReduce)
+        ));
+    }
+
+    #[test]
+    fn fold_and_aggregate_use_independent_mutable_zero_copies() {
+        let fold_input = Rdd::parallelize(vec![vec![1], vec![2], vec![3]], 5)
+            .expect("RDD with empty partitions");
+        let mut folded = fold_input
+            .fold(Vec::new(), |mut accumulator, mut values| {
+                accumulator.append(&mut values);
+                accumulator
+            })
+            .expect("fold mutable vectors");
+        folded.sort_unstable();
+        assert_eq!(folded, vec![1, 2, 3]);
+
+        let aggregate_input =
+            Rdd::parallelize(vec![1, 2, 3, 4], 6).expect("RDD with empty partitions");
+        let mut aggregated = aggregate_input
+            .aggregate(
+                Vec::new(),
+                |mut accumulator, value| {
+                    accumulator.push(value);
+                    accumulator
+                },
+                |mut left, mut right| {
+                    left.append(&mut right);
+                    left
+                },
+            )
+            .expect("aggregate into mutable vector");
+        aggregated.sort_unstable();
+        assert_eq!(aggregated, vec![1, 2, 3, 4]);
+
+        let empty = Rdd::<i32>::parallelize(Vec::new(), 3).expect("empty RDD");
+        assert_eq!(
+            empty
+                .aggregate(
+                    Vec::<i32>::new(),
+                    |mut accumulator, value| {
+                        accumulator.push(value);
+                        accumulator
+                    },
+                    |mut left, mut right| {
+                        left.append(&mut right);
+                        left
+                    },
+                )
+                .expect("aggregate empty input"),
+            Vec::<i32>::new()
         );
     }
 

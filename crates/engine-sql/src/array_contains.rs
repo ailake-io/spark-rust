@@ -38,7 +38,10 @@ impl ScalarUDFImpl for ArrayContainsFunction {
 
     fn return_type(&self, argument_types: &[DataType]) -> Result<DataType> {
         match argument_types {
-            [DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(_, _), _]
+            [
+                DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(_, _),
+                _,
+            ]
             | [DataType::Null, _] => Ok(DataType::Boolean),
             [other, _] => Err(DataFusionError::Plan(format!(
                 "array_contains expects an ARRAY, got {other}"

@@ -97,7 +97,11 @@ impl ScalarUDFImpl for ArrayRepeatFunction {
             && matches!(count, ColumnarValue::Scalar(_));
         let rows = if scalar { 1 } else { args.number_rows };
         let element_array = element.clone().into_array(rows)?;
-        let count_array = count.clone().into_array(rows)?;
+        // DataFusion's logical coercion can leave a scalar literal at its
+        // original integer width in `ScalarFunctionArgs`. Spark analyzes the
+        // count as INT, so enforce the analyzed type at the UDF boundary too.
+        let count = count.cast_to(&DataType::Int32, None)?;
+        let count_array = count.into_array(rows)?;
         let count_array = count_array
             .as_any()
             .downcast_ref::<Int32Array>()

@@ -4,7 +4,7 @@
 //! Rust engine. Python runs only the user callback for each local group.
 
 use super::{
-    connect_data_type, connect_expression, proto, ConnectError, ConnectSession, NativeQuery,
+    ConnectError, ConnectSession, NativeQuery, connect_data_type, connect_expression, proto,
 };
 use datafusion::arrow::array::UInt32Array;
 use datafusion::arrow::compute::take;
@@ -667,7 +667,7 @@ fn write_hex(writer: &mut impl Write, payload: &[u8]) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_group_key, GroupKey};
+    use super::{GroupKey, normalize_group_key};
     use datafusion::common::ScalarValue;
     use half::f16;
     use std::hash::{Hash, Hasher};

@@ -1,6 +1,6 @@
 //! Native Spark SQL `getbit` (alias of `bit_get`) implementation.
 
-use datafusion::arrow::array::{Array, ArrayRef, Int32Array, Int64Array, Int8Array};
+use datafusion::arrow::array::{Array, ArrayRef, Int8Array, Int32Array, Int64Array};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::{DataFusionError, Result};

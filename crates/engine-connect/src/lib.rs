@@ -16,8 +16,8 @@ mod python_udf;
 mod spark_quantile;
 
 use datafusion::arrow::array::{
-    new_empty_array, Float64Array, Float64Builder, Int64Array, ListArray, ListBuilder, StringArray,
-    UInt32Array, UInt64Array,
+    Float64Array, Float64Builder, Int64Array, ListArray, ListBuilder, StringArray, UInt32Array,
+    UInt64Array, new_empty_array,
 };
 use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::datatypes::{
@@ -26,17 +26,17 @@ use datafusion::arrow::datatypes::{
 use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::ScalarValue;
 use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::ScalarValue;
 use datafusion::logical_expr::expr_fn::ExprFunctionExt;
 use engine_sql::{
-    aggregate_functions, col, count_if, equal_null, from_base32, jaro_winkler_similarity, lit,
-    map_concat, map_contains_key, nullifzero, regexp_count, regexp_extract, regexp_extract_all,
-    regexp_like, regexp_substr, scalar_functions, spark_map, spark_reverse, to_base32,
-    try_validate_utf8, validate_utf8, vector_avg, vector_cosine_similarity, vector_inner_product,
-    vector_l2_distance, vector_norm, vector_normalize, vector_sum, zeroifnull, Expr, JoinType,
-    NativeBatchWriteMode, NativeQuery, NativeSession,
+    Expr, JoinType, NativeBatchWriteMode, NativeQuery, NativeSession, aggregate_functions, col,
+    count_if, equal_null, from_base32, jaro_winkler_similarity, lit, map_concat, map_contains_key,
+    nullifzero, regexp_count, regexp_extract, regexp_extract_all, regexp_like, regexp_substr,
+    scalar_functions, spark_map, spark_reverse, to_base32, try_validate_utf8, validate_utf8,
+    vector_avg, vector_cosine_similarity, vector_inner_product, vector_l2_distance, vector_norm,
+    vector_normalize, vector_sum, zeroifnull,
 };
 use prost::Message;
 use spark_quantile::SparkQuantileSummary;
@@ -2539,12 +2539,8 @@ impl ConnectSession {
                         .get_spark_config("spark.sql.caseSensitive")
                         .is_some_and(|value| value.eq_ignore_ascii_case("true"));
                     let requested = [covariance.col1.clone(), covariance.col2.clone()];
-                    let resolved = resolve_connect_columns(
-                        &input_schema,
-                        &requested,
-                        case_sensitive,
-                        "cov",
-                    )?;
+                    let resolved =
+                        resolve_connect_columns(&input_schema, &requested, case_sensitive, "cov")?;
                     for (name, resolved_name) in requested.iter().zip(&resolved) {
                         let field = input_schema
                             .field_with_name(resolved_name)
@@ -3098,11 +3094,7 @@ impl ConnectSession {
                         {
                             if index == *generator_index {
                                 let value_output_index = if generator.with_position {
-                                    if *is_map {
-                                        2
-                                    } else {
-                                        1
-                                    }
+                                    if *is_map { 2 } else { 1 }
                                 } else if *is_map {
                                     1
                                 } else {
@@ -3191,6 +3183,13 @@ impl ConnectSession {
                                         expressions.push(col(field.name()));
                                     }
                                 }
+                            }
+                            Some(proto::expression::ExprType::ExpressionString(expression)) => {
+                                expressions.push(
+                                    input
+                                        .parse_sql_expr(&expression.expression)
+                                        .map_err(ConnectError::Sql)?,
+                                );
                             }
                             _ => expressions.push(connect_project_expression(
                                 expression,
@@ -3653,17 +3652,18 @@ impl ConnectSession {
                             "allow_missing_columns requires UNION BY NAME".into(),
                         ));
                     }
-                    if by_name && !allow_missing {
-                        let left_names = left.column_names();
-                        let right_names = right.column_names();
-                        if left_names.len() != right_names.len()
-                            || left_names.iter().any(|name| !right_names.contains(name))
-                        {
-                            return Err(ConnectError::UnsupportedPlan(
-                                "UNION BY NAME requires matching column names unless allow_missing_columns is enabled"
-                                    .into(),
-                            ));
-                        }
+                    if set_op.set_op_type == 2 && by_name {
+                        let case_sensitive = self
+                            .sql
+                            .get_spark_config("spark.sql.caseSensitive")
+                            .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+                        let (left, right) =
+                            align_union_by_name(&left, &right, case_sensitive, allow_missing)?;
+                        return if all {
+                            left.union(&right).map_err(ConnectError::Sql)
+                        } else {
+                            left.union_distinct(&right).map_err(ConnectError::Sql)
+                        };
                     }
                     match set_op.set_op_type {
                         1 if all => left.intersect(&right).map_err(ConnectError::Sql),
@@ -3899,8 +3899,62 @@ impl ConnectSession {
                     }
                     let columns: Vec<&str> =
                         join.using_columns.iter().map(String::as_str).collect();
-                    left.join_using(&right, join_type, &columns, &columns, condition)
-                        .map_err(ConnectError::Sql)
+                    if columns.is_empty() {
+                        return left
+                            .join_using(&right, join_type, &columns, &columns, condition)
+                            .map_err(ConnectError::Sql);
+                    }
+
+                    // DataFusion's DataFrame::join retains both key columns for
+                    // its key-list API. Spark Connect `using_columns` exposes a
+                    // single key, followed by the left and right non-key columns.
+                    let left_names = left.column_names();
+                    let right_names = right.column_names();
+                    const LEFT_JOIN_ALIAS: &str = "__spark_connect_join_left";
+                    const RIGHT_JOIN_ALIAS: &str = "__spark_connect_join_right";
+                    let left_for_join = left.alias(LEFT_JOIN_ALIAS)?;
+                    let right_for_join = right.alias(RIGHT_JOIN_ALIAS)?;
+                    let joined = left_for_join.join_using(
+                        &right_for_join,
+                        join_type,
+                        &columns,
+                        &columns,
+                        condition,
+                    )?;
+                    let using_names: std::collections::HashSet<&str> =
+                        columns.iter().copied().collect();
+                    let left_only_join = matches!(join.join_type, 5 | 6);
+                    let mut projection =
+                        Vec::with_capacity(columns.len() + left_names.len() + right_names.len());
+                    for name in &columns {
+                        let left_key = col(format!("{LEFT_JOIN_ALIAS}.{name}"));
+                        let right_key = col(format!("{RIGHT_JOIN_ALIAS}.{name}"));
+                        let output_key = match join.join_type {
+                            2 => scalar_functions::coalesce(vec![left_key, right_key]),
+                            4 => right_key,
+                            _ => left_key,
+                        };
+                        projection.push(output_key.alias((*name).to_owned()));
+                    }
+                    projection.extend(
+                        left_names
+                            .iter()
+                            .filter(|name| !using_names.contains(name.as_str()))
+                            .map(|name| {
+                                col(format!("{LEFT_JOIN_ALIAS}.{name}")).alias(name.clone())
+                            }),
+                    );
+                    if !left_only_join {
+                        projection.extend(
+                            right_names
+                                .iter()
+                                .filter(|name| !using_names.contains(name.as_str()))
+                                .map(|name| {
+                                    col(format!("{RIGHT_JOIN_ALIAS}.{name}")).alias(name.clone())
+                                }),
+                        );
+                    }
+                    joined.select(projection).map_err(ConnectError::Sql)
                 }
                 Some(proto::relation::RelType::NearestByJoin(nearest)) => {
                     self.plan_nearest_by_join(nearest).await
@@ -4110,6 +4164,107 @@ fn resolve_connect_columns(
         }
     }
     Ok(resolved)
+}
+
+fn align_union_by_name(
+    left: &NativeQuery,
+    right: &NativeQuery,
+    case_sensitive: bool,
+    allow_missing: bool,
+) -> Result<(NativeQuery, NativeQuery), ConnectError> {
+    let left_schema = left.arrow_schema();
+    let right_schema = right.arrow_schema();
+    let left_names = left.column_names();
+    let right_names = right.column_names();
+
+    for (index, name) in left_names.iter().enumerate() {
+        if left_names[index + 1..]
+            .iter()
+            .any(|other| spark_identifier_matches(name, other, case_sensitive))
+        {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "UNION BY NAME cannot resolve ambiguous left column {name:?}"
+            )));
+        }
+    }
+
+    let mut output_columns = left_schema
+        .fields()
+        .iter()
+        .zip(&left_names)
+        .map(|(field, name)| {
+            (
+                name.clone(),
+                Some(name.clone()),
+                None,
+                field.data_type().clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    for (right_field, right_name) in right_schema.fields().iter().zip(&right_names) {
+        let matches = output_columns
+            .iter()
+            .enumerate()
+            .filter(|(_, (output_name, _, _, _))| {
+                spark_identifier_matches(output_name, right_name, case_sensitive)
+            })
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        match matches.as_slice() {
+            [index] => {
+                let column = &mut output_columns[*index];
+                if column.2.replace(right_name.clone()).is_some() {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "UNION BY NAME cannot resolve ambiguous right column {right_name:?}"
+                    )));
+                }
+            }
+            [] if allow_missing => output_columns.push((
+                right_name.clone(),
+                None,
+                Some(right_name.clone()),
+                right_field.data_type().clone(),
+            )),
+            [] => {
+                return Err(ConnectError::UnsupportedPlan(
+                    "UNION BY NAME requires matching column names unless allow_missing_columns is enabled"
+                        .into(),
+                ));
+            }
+            _ => {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "UNION BY NAME cannot resolve ambiguous right column {right_name:?}"
+                )));
+            }
+        }
+    }
+
+    if !allow_missing && output_columns.iter().any(|column| column.2.is_none()) {
+        return Err(ConnectError::UnsupportedPlan(
+            "UNION BY NAME requires matching column names unless allow_missing_columns is enabled"
+                .into(),
+        ));
+    }
+
+    let project = |is_left: bool| {
+        output_columns
+            .iter()
+            .map(|(output_name, left_name, right_name, data_type)| {
+                let source_name = if is_left { left_name } else { right_name };
+                let expression = match source_name {
+                    Some(name) => col(name),
+                    None => datafusion::logical_expr::expr_fn::cast(
+                        lit(ScalarValue::Null),
+                        data_type.clone(),
+                    ),
+                };
+                expression.alias(output_name.clone())
+            })
+            .collect::<Vec<_>>()
+    };
+
+    Ok((left.select(project(true))?, right.select(project(false))?))
 }
 
 fn spark_identifier_matches(left: &str, right: &str, case_sensitive: bool) -> bool {
@@ -6171,6 +6326,37 @@ fn connect_expression(
                 .iter()
                 .map(|argument| connect_expression(argument, session))
                 .collect::<Result<Vec<_>, _>>()?;
+            if name == "struct" && !args.is_empty() {
+                // Spark preserves names for named expressions passed to struct();
+                // DataFusion's struct() constructor instead labels fields c0, c1, ... .
+                // Build the equivalent named_struct explicitly so Arrow's schema
+                // matches Spark (with colN for unnamed expressions).
+                let mut named_args = Vec::with_capacity(args.len() * 2);
+                for (index, (argument, value)) in function.arguments.iter().zip(args).enumerate() {
+                    let field_name = match argument.expr_type.as_ref() {
+                        Some(proto::expression::ExprType::UnresolvedAttribute(attribute)) => {
+                            attribute
+                                .unparsed_identifier
+                                .rsplit('.')
+                                .next()
+                                .unwrap_or(&attribute.unparsed_identifier)
+                                .trim_matches('`')
+                                .to_owned()
+                        }
+                        Some(proto::expression::ExprType::Alias(alias)) => alias
+                            .name
+                            .last()
+                            .cloned()
+                            .unwrap_or_else(|| format!("col{}", index + 1)),
+                        _ => format!("col{}", index + 1),
+                    };
+                    named_args.push(lit(field_name));
+                    named_args.push(value);
+                }
+                return session
+                    .call_native_function("named_struct", named_args)
+                    .map_err(ConnectError::Sql);
+            }
             if name == "when" {
                 if args.len() < 2 {
                     return Err(ConnectError::UnsupportedPlan(
@@ -6371,12 +6557,25 @@ fn connect_expression(
                     "divide" | "/" => return Ok(left / right),
                     "remainder" | "mod" | "%" => return Ok(left % right),
                     "startswith" | "starts_with" => {
-                        return Ok(scalar_functions::starts_with(left, right));
+                        return session
+                            .call_native_function("startswith", vec![left, right])
+                            .map_err(ConnectError::Sql);
                     }
                     "endswith" | "ends_with" => {
-                        return Ok(scalar_functions::ends_with(left, right));
+                        return session
+                            .call_native_function("endswith", vec![left, right])
+                            .map_err(ConnectError::Sql);
                     }
-                    "contains" => return Ok(scalar_functions::contains(left, right)),
+                    "contains" => {
+                        return session
+                            .call_native_function("contains", vec![left, right])
+                            .map_err(ConnectError::Sql);
+                    }
+                    "left" | "right" => {
+                        return session
+                            .call_native_function(&name, vec![left, right])
+                            .map_err(ConnectError::Sql);
+                    }
                     "concat" => return Ok(scalar_functions::concat(args)),
                     "coalesce" => return Ok(scalar_functions::coalesce(args)),
                     "round" => return Ok(scalar_functions::round(args)),

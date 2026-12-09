@@ -2,7 +2,7 @@
 
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::utils::ListCoercion;
-use datafusion::common::{internal_err, Result};
+use datafusion::common::{Result, internal_err};
 use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };

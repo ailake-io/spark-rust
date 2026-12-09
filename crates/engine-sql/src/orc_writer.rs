@@ -1,9 +1,9 @@
 //! ORC writer local. The native ORC crate currently supports only a limited
 //! set of flat primitive columns, so validate before calling its encoder.
 
+use arrow_ipc59::reader::StreamReader as Arrow59StreamReader;
 use arrow59::datatypes::SchemaRef as Arrow59SchemaRef;
 use arrow59::record_batch::RecordBatch as Arrow59RecordBatch;
-use arrow_ipc59::reader::StreamReader as Arrow59StreamReader;
 use datafusion::arrow::datatypes::{DataType as Arrow60DataType, SchemaRef as Arrow60SchemaRef};
 use datafusion::arrow::ipc::writer::StreamWriter as Arrow60StreamWriter;
 use datafusion::arrow::record_batch::RecordBatch as Arrow60RecordBatch;

@@ -7,8 +7,8 @@ use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug)]
 pub(crate) struct CardinalityFunction {
@@ -56,11 +56,13 @@ impl ScalarUDFImpl for CardinalityFunction {
 
     fn return_type(&self, argument_types: &[DataType]) -> Result<DataType> {
         match argument_types {
-            [DataType::Null
-            | DataType::List(_)
-            | DataType::LargeList(_)
-            | DataType::FixedSizeList(_, _)
-            | DataType::Map(_, _)] => Ok(DataType::Int32),
+            [
+                DataType::Null
+                | DataType::List(_)
+                | DataType::LargeList(_)
+                | DataType::FixedSizeList(_, _)
+                | DataType::Map(_, _),
+            ] => Ok(DataType::Int32),
             [other] => Err(DataFusionError::Plan(format!(
                 "{} expects ARRAY or MAP, got {other}",
                 self.name
