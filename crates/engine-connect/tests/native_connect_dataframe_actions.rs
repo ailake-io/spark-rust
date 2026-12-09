@@ -69,6 +69,28 @@ async fn fill_plan(
         .expect("DataFrameNaFunctions.fill should execute")
 }
 
+async fn drop_rows(column: &str) -> Vec<datafusion::arrow::record_batch::RecordBatch> {
+    let relation = proto::Relation {
+        common: None,
+        rel_type: Some(proto::relation::RelType::DropNa(Box::new(proto::NaDrop {
+            input: Some(Box::new(sql_relation(
+                "SELECT CAST(NULL AS INT) AS number, CAST('NaN' AS DOUBLE) AS value UNION ALL SELECT CAST(1 AS INT) AS number, 2.0 AS value",
+            ))),
+            cols: vec![column.to_owned()],
+            min_non_nulls: Some(1),
+        }))),
+    };
+    ConnectSession::new()
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(proto::Plan {
+                op_type: Some(proto::plan::OpType::Root(relation)),
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("DataFrameNaFunctions.drop should execute")
+}
+
 #[tokio::test]
 async fn dataframe_is_empty_probe_keeps_rows_without_projected_columns() {
     assert_eq!(row_count("SELECT 1 AS value WHERE false").await, 0);
@@ -127,4 +149,15 @@ async fn dataframe_na_fill_handles_typed_nulls_and_nan_in_selected_columns() {
             .value(0),
         0.25
     );
+}
+
+#[tokio::test]
+async fn dataframe_na_drop_filters_nulls_and_nan_in_selected_columns() {
+    for column in ["number", "value"] {
+        let batches = drop_rows(column).await;
+        assert_eq!(
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            1
+        );
+    }
 }
