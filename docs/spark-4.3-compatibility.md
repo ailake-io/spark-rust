@@ -136,10 +136,14 @@ operadores e funções herdadas ainda exigem auditoria separada.
 
 O inventário também inclui funções recentes de variant, geoespacial, vetores e
 sketches. Essas áreas precisam de auditoria própria e implementação nativa
-quando o backend não fornecer semântica compatível. O catálogo distingue
-`implemented_native_semantics_pending`, `backend_registered_semantics_pending`,
-`partial` e `coverage_audit_required`; nenhum status de registro comprova paridade
-semântica.
+quando o backend não fornecer semântica compatível. Só `*_behavior_tested`
+significa que há testes locais do comportamento descrito; isso ainda não garante
+paridade diferencial completa com Apache Spark. `datafusion_default_unverified`
+e `datafusion_spark_provider_unverified` significam apenas que há um provider
+registrado, sem prova de compatibilidade. `native_implementation_unverified`
+indica código Rust sem validação suficiente; `python_api_wrapper_only` indica
+uma entrada de API PySpark sem prova de execução pelo Connect nativo. Esses
+status não são contados como recursos prontos.
 
 ## Atualizar o inventário
 

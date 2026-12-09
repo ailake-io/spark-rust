@@ -41,6 +41,7 @@ mod quote;
 mod randstr;
 mod repeat;
 mod reverse;
+mod sort_within_partitions;
 mod soundex;
 mod space;
 mod spark_typeof;
@@ -16426,17 +16427,19 @@ impl NativeSession {
         if let Some(time_zone) = options.time_zone {
             config = config.set_str("datafusion.execution.time_zone", &time_zone);
         }
-        let state = SessionStateBuilder::new()
-            .with_config(config)
-            .with_default_features()
-            .with_spark_features()
-            .with_analyzer_rule(Arc::new(NormalizeDistinctMapsRule))
-            .with_analyzer_rule(Arc::new(count_distinct::SparkCountDistinctRule))
-            .with_analyzer_rule(Arc::new(SparkRegexOperatorRule))
-            .with_analyzer_rule(Arc::new(SparkClockAliasesRule))
-            .with_analyzer_rule(Arc::new(SparkArraysZipNamesRule))
-            .with_analyzer_rule(Arc::new(SparkGroupingIdRule))
-            .build();
+        let state = sort_within_partitions::configure_query_planner(
+            SessionStateBuilder::new()
+                .with_config(config)
+                .with_default_features()
+                .with_spark_features()
+                .with_analyzer_rule(Arc::new(NormalizeDistinctMapsRule))
+                .with_analyzer_rule(Arc::new(count_distinct::SparkCountDistinctRule))
+                .with_analyzer_rule(Arc::new(SparkRegexOperatorRule))
+                .with_analyzer_rule(Arc::new(SparkClockAliasesRule))
+                .with_analyzer_rule(Arc::new(SparkArraysZipNamesRule))
+                .with_analyzer_rule(Arc::new(SparkGroupingIdRule)),
+        )
+        .build();
         let context = SessionContext::new_with_state(state);
         // Spark 4.0+ uses strict charset defaults for encode/decode.
         register_charset_functions(
@@ -18052,6 +18055,20 @@ impl NativeQuery {
 
     pub fn sort(&self, expressions: Vec<SortExpr>) -> Result<Self> {
         self.0.clone().sort(expressions).map(Self)
+    }
+
+    /// Sorts rows independently inside each existing physical partition.
+    ///
+    /// Unlike `sort`, this does not merge the partitions into a global order.
+    pub fn sort_within_partitions(&self, expressions: Vec<SortExpr>) -> Result<Self> {
+        if expressions.is_empty() {
+            return Err(DataFusionError::Plan(
+                "SortWithinPartitions requires at least one sort expression".into(),
+            ));
+        }
+        let (state, input) = self.0.clone().into_parts();
+        let plan = sort_within_partitions::Node::into_plan(input, expressions);
+        Ok(Self(datafusion::dataframe::DataFrame::new(state, plan)))
     }
 
     pub fn limit(&self, skip: usize, fetch: Option<usize>) -> Result<Self> {

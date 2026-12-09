@@ -60,6 +60,25 @@ async fn to_json_date_format_supports_textual_months_and_weekdays() {
 }
 
 #[tokio::test]
+async fn to_json_timestamp_format_supports_numeric_datetime_fields() {
+    let session = NativeSession::new();
+    let batches = session
+        .sql("SELECT to_json(named_struct('ts', TIMESTAMP '2024-03-05 16:07:08.123'), map('timestampFormat', 'yyyy-MM-dd HH:mm:ss.SSS')) AS json")
+        .await
+        .expect("timestampFormat query should plan")
+        .collect()
+        .await
+        .expect("timestampFormat query should execute");
+
+    let result = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("JSON string output");
+    assert_eq!(result.value(0), r#"{"ts":"2024-03-05 16:07:08.123"}"#);
+}
+
+#[tokio::test]
 async fn to_json_date_format_handles_zero_row_batches() {
     let session = NativeSession::new();
     let batches = session

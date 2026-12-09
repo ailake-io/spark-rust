@@ -3582,10 +3582,14 @@ impl ConnectSession {
                         .iter()
                         .map(|order| connect_sort_order(order, &self.sql))
                         .collect::<Result<Vec<_>, _>>()?;
-                    self.plan_relation(input)
-                        .await?
-                        .sort(expressions)
-                        .map_err(ConnectError::Sql)
+                    let query = self.plan_relation(input).await?;
+                    if sort.is_global.unwrap_or(true) {
+                        query.sort(expressions).map_err(ConnectError::Sql)
+                    } else {
+                        query
+                            .sort_within_partitions(expressions)
+                            .map_err(ConnectError::Sql)
+                    }
                 }
                 Some(proto::relation::RelType::Offset(offset)) => {
                     if offset.offset < 0 {

@@ -194,17 +194,31 @@ def write_catalog(
             )
             if kind == "spark_sql_builtin":
                 registered = name in spark_providers or name in default_providers
-                if registered and status == "coverage_audit_required":
-                    # The pinned DataFusion or DataFusion Spark source has an
-                    # exact-name provider registered by the session builders.
-                    # Registration is not proof of Spark semantic parity.
-                    status = "backend_registered_semantics_pending"
-                elif (
-                    status == "backend_registered_semantics_pending"
-                    and not registered
-                ):
-                    # This status is derived from the pinned provider set.
+                if registered and status in {
+                    "coverage_audit_required",
+                    "backend_registered_semantics_pending",
+                }:
+                    # Keep unverified registrations out of all "ready"
+                    # counts. Separate Spark-specific providers from generic
+                    # DataFusion defaults; neither status means Spark parity.
+                    status = (
+                        "datafusion_spark_provider_unverified"
+                        if name in spark_providers
+                        else "native_alias_behavior_unverified"
+                        if override.startswith("native_alias:")
+                        else "datafusion_default_unverified"
+                    )
+                elif status in {
+                    "backend_registered_semantics_pending",
+                    "datafusion_spark_provider_unverified",
+                    "datafusion_default_unverified",
+                } and not registered:
                     status = "coverage_audit_required"
+            elif status == "backend_registered_semantics_pending":
+                # This catalog documents Python API names, not the Connect
+                # server's expression execution. A PySpark wrapper entry is
+                # not evidence of a native backend implementation.
+                status = "python_api_wrapper_only"
             statuses[status] += 1
             writer.writerow((category, signature, requirement, override, status, url))
     return Counter(category for category, _ in rows), statuses
@@ -260,22 +274,30 @@ def main() -> None:
     (OUTPUT / "SOURCES.md").write_text(
         f"# Spark {VERSION} function inventory\n\n"
         "Generated from Apache Spark's version-pinned SQL built-in and PySpark "
-        "functions reference pages. `coverage_audit_required` means the entry "
-        "must be compared with this engine's registered functions and Spark's "
-        "behavior; it does not claim the function is absent. "
-        "`backend_registered_semantics_pending` means an exact-name provider "
-        "is registered by DataFusion `with_default_features()` or DataFusion "
-        "Spark `with_spark_features()`, but Spark behavior has not been "
-        "differentially verified. Existing manual `partial` and "
-        "`implemented_native_semantics_pending` decisions are preserved when "
-        "the catalog is refreshed.\n\n"
+        "functions reference pages. Only `native_behavior_tested`, "
+        "`native_alias_behavior_tested`, and `connect_native_behavior_tested` "
+        "are counted as behavior-tested; these mean repository tests exercise "
+        "recorded behavior, not "
+        "complete differential parity with Apache Spark. "
+        "`datafusion_default_unverified` means a generic DataFusion provider "
+        "is registered without Spark differential evidence; "
+        "`datafusion_spark_provider_unverified` means a datafusion-spark "
+        "provider exists but has no checked Spark differential evidence. "
+        "`native_implementation_unverified`, `native_alias_behavior_unverified` and "
+        "`connect_native_behavior_unverified` mean Rust execution code exists "
+        "but Spark behavior has not been verified. "
+        "`python_api_wrapper_only` means a Python API symbol exists in the "
+        "reference inventory, not that the native Connect server implements "
+        "it. `coverage_audit_required` means implementation and behavior have "
+        "not yet been established. None of these unverified states count as "
+        "ready.\n\n"
         f"The provider inventory includes the published `datafusion-spark` "
         f"{DATAFUSION_SPARK_VERSION} custom functions and the checked-in "
         "DataFusion 56 default scalar, nested/higher-order and aggregate function "
         "vectors. `NativeSession` calls `with_default_features()` followed by "
         "`with_spark_features()`; later registrations may override same-name "
-        "defaults. This inventory proves a native registration path, not which "
-        "implementation wins or Spark semantic parity.\n\n"
+        "defaults. Provider registration alone is never counted as support or "
+        "Spark semantic parity.\n\n"
         + "\n".join(f"- `{line}`" for line in summary)
         + "\n",
         encoding="utf-8",

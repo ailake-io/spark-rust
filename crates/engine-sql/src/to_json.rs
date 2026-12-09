@@ -175,7 +175,8 @@ impl ToJsonFunction {
         }
     }
 
-    fn date_format_to_chrono(pattern: &str) -> Result<String> {
+    fn format_to_chrono(pattern: &str, option: &str) -> Result<String> {
+        let timestamp_format = option.eq_ignore_ascii_case("timestampFormat");
         let characters = pattern.chars().collect::<Vec<_>>();
         let mut chrono = String::new();
         let mut index = 0;
@@ -206,7 +207,7 @@ impl ToJsonFunction {
                 }
                 if !closed {
                     return Err(DataFusionError::Execution(format!(
-                        "to_json option dateFormat has an unterminated quoted literal: {pattern}"
+                        "to_json option {option} has an unterminated quoted literal: {pattern}"
                     )));
                 }
                 continue;
@@ -229,9 +230,22 @@ impl ToJsonFunction {
                     ('d', 2) => "%d",
                     ('E', 3) => "%a",
                     ('E', 4) => "%A",
+                    ('H', 1) if timestamp_format => "%-H",
+                    ('H', 2) if timestamp_format => "%H",
+                    ('h', 1) if timestamp_format => "%-I",
+                    ('h', 2) if timestamp_format => "%I",
+                    ('m', 1) if timestamp_format => "%-M",
+                    ('m', 2) if timestamp_format => "%M",
+                    ('s', 1) if timestamp_format => "%-S",
+                    ('s', 2) if timestamp_format => "%S",
+                    ('S', 1..=9) if timestamp_format => {
+                        chrono.push_str(&format!("%{width}f"));
+                        continue;
+                    }
+                    ('a', 1) if timestamp_format => "%p",
                     _ => {
                         return Err(DataFusionError::Execution(format!(
-                            "to_json option dateFormat uses unsupported Spark pattern field {character} repeated {width} times"
+                            "to_json option {option} uses unsupported Spark pattern field {character} repeated {width} times"
                         )));
                     }
                 };
@@ -242,11 +256,19 @@ impl ToJsonFunction {
             index += 1;
         }
         if chrono.is_empty() {
-            return Err(DataFusionError::Execution(
-                "to_json option dateFormat must not be empty".into(),
-            ));
+            return Err(DataFusionError::Execution(format!(
+                "to_json option {option} must not be empty"
+            )));
         }
         Ok(chrono)
+    }
+
+    fn date_format_to_chrono(pattern: &str) -> Result<String> {
+        Self::format_to_chrono(pattern, "dateFormat")
+    }
+
+    fn timestamp_format_to_chrono(pattern: &str) -> Result<String> {
+        Self::format_to_chrono(pattern, "timestampFormat")
     }
 
     fn push_chrono_literal(output: &mut String, character: char) {
@@ -257,18 +279,22 @@ impl ToJsonFunction {
         }
     }
 
-    fn row_options(options: Option<&MapArray>, row: usize) -> Result<(bool, Option<String>)> {
+    fn row_options(
+        options: Option<&MapArray>,
+        row: usize,
+    ) -> Result<(bool, Option<String>, Option<String>)> {
         let Some(options) = options else {
-            return Ok((true, None));
+            return Ok((true, None, None));
         };
         if options.is_null(row) {
-            return Ok((true, None));
+            return Ok((true, None, None));
         }
         let offsets = options.value_offsets();
         let keys = options.keys();
         let values = options.values();
         let mut ignore_nulls = true;
         let mut date_format = None;
+        let mut timestamp_format = None;
         for index in offsets[row] as usize..offsets[row + 1] as usize {
             let Some(key) = Self::string_at(keys.as_ref(), index) else {
                 continue;
@@ -289,9 +315,13 @@ impl ToJsonFunction {
                 if let Some(value) = Self::string_at(values.as_ref(), index) {
                     date_format = Some(Self::date_format_to_chrono(value)?);
                 }
+            } else if key.eq_ignore_ascii_case("timestampFormat") {
+                if let Some(value) = Self::string_at(values.as_ref(), index) {
+                    timestamp_format = Some(Self::timestamp_format_to_chrono(value)?);
+                }
             }
         }
-        Ok((ignore_nulls, date_format))
+        Ok((ignore_nulls, date_format, timestamp_format))
     }
 }
 
@@ -389,10 +419,13 @@ impl ScalarUDFImpl for ToJsonFunction {
         let fixed_encoder_options =
             fixed_row_options
                 .as_ref()
-                .map(|(ignore_nulls, date_format)| {
+                .map(|(ignore_nulls, date_format, timestamp_format)| {
                     let mut options = EncoderOptions::default().with_explicit_nulls(!ignore_nulls);
                     if let Some(format) = date_format {
                         options = options.with_date_format(format.clone());
+                    }
+                    if let Some(format) = timestamp_format {
+                        options = options.with_timestamp_format(format.clone());
                     }
                     options
                 });
@@ -409,7 +442,7 @@ impl ScalarUDFImpl for ToJsonFunction {
                 builder.append_null();
                 continue;
             }
-            let (ignore_nulls, date_format) = match &fixed_row_options {
+            let (ignore_nulls, date_format, timestamp_format) = match &fixed_row_options {
                 Some(options) => options.clone(),
                 None => Self::row_options(options_map, row)?,
             };
@@ -420,6 +453,9 @@ impl ScalarUDFImpl for ToJsonFunction {
                 let mut options = EncoderOptions::default().with_explicit_nulls(!ignore_nulls);
                 if let Some(format) = date_format {
                     options = options.with_date_format(format);
+                }
+                if let Some(format) = timestamp_format {
+                    options = options.with_timestamp_format(format);
                 }
                 let mut encoder = make_encoder(&input_field, input.as_ref(), &options)?;
                 encoder.encode(row, &mut buffer);

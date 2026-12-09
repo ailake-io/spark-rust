@@ -27,12 +27,14 @@ The implementation caps each invocation at 1,000,000 rows, 128 MiB of Arrow
 input, 16 MiB per output value, and 64 MiB total output. Nested types are
 limited to depth 64. Map keys currently must be UTF-8 strings because the Arrow
 JSON writer accepts only string map keys; Spark 4.3.0 can stringify other map
-key types. Supported options are currently limited to `ignoreNullFields`;
-date/time formatting, timezone, pretty output, key sorting, variant values,
-and Spark's session-config override are not implemented. As a result, timestamp,
-decimal, binary, and non-string map-key formatting must not be represented as
-full Spark parity yet. Errors are returned when the local bounds or supported
-type requirements are exceeded.
+key types. Supported options include `ignoreNullFields`, `dateFormat` for
+numeric year/month/day and textual month/weekday fields, and `timestampFormat`
+for numeric year/month/day/hour/minute/second/fraction fields. Quoted literals
+are supported. Timezone/era tokens, locale-specific names, pretty output, key
+sorting, variant values, and Spark's session-config override remain unsupported.
+Other timestamp formats, decimal/binary formatting, and non-string map keys
+remain partial. Errors are returned when local bounds or supported type
+requirements are exceeded.
 
 Spark 4.3.0 source references:
 

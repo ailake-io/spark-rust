@@ -3412,47 +3412,82 @@ where
             return Err(RddError::InvalidPartitionCount);
         }
         let parent = self.clone();
+        let materialized = Arc::new(Mutex::<Option<Result<Vec<Vec<(K, V)>>, RddError>>>::new(
+            None,
+        ));
         Ok(Self {
             partition_count: partitions,
             cache_clear: None,
             metadata: RddMetadata::new(),
             compute: Arc::new(move |requested| {
-                let mut sorted = Vec::new();
-                for partition in 0..parent.partition_count {
-                    sorted.extend(parent.compute_partition(partition)?);
+                if requested >= partitions {
+                    return Err(RddError::PartitionOutOfBounds(requested));
                 }
-                sorted.sort_by(|(left, _), (right, _)| {
-                    let ordering = left.cmp(right);
-                    if ascending {
-                        ordering
-                    } else {
-                        ordering.reverse()
+
+                let mut cache = materialized.lock().map_err(|_| RddError::CachePoisoned)?;
+                if cache.is_none() {
+                    let mut sorted = Vec::new();
+                    for partition in 0..parent.partition_count {
+                        match parent.compute_partition(partition) {
+                            Ok(values) => sorted.extend(values),
+                            Err(error) => {
+                                *cache = Some(Err(error));
+                                break;
+                            }
+                        }
                     }
-                });
-                let mut bounds = Vec::new();
-                bounds
-                    .try_reserve_exact(partitions.saturating_add(1))
-                    .map_err(|_| RddError::SampleSizeOverflow)?;
-                bounds.push(0);
-                let length = sorted.len();
-                let mut previous = 0;
-                for partition in 1..partitions {
-                    let mut boundary = (partition * (length / partitions)
-                        + partition.min(length % partitions))
-                    .max(previous);
-                    while boundary > 0
-                        && boundary < length
-                        && sorted[boundary - 1].0 == sorted[boundary].0
-                    {
-                        boundary += 1;
+                    if cache.is_none() {
+                        // `sort_by` is stable, so rows sharing a key retain
+                        // their source partition/row order in this local run.
+                        sorted.sort_by(|(left, _), (right, _)| {
+                            let ordering = left.cmp(right);
+                            if ascending {
+                                ordering
+                            } else {
+                                ordering.reverse()
+                            }
+                        });
+                        let mut bounds = Vec::new();
+                        if bounds
+                            .try_reserve_exact(partitions.saturating_add(1))
+                            .is_err()
+                        {
+                            *cache = Some(Err(RddError::SampleSizeOverflow));
+                        } else {
+                            bounds.push(0);
+                            let length = sorted.len();
+                            let mut previous = 0;
+                            for partition in 1..partitions {
+                                let mut boundary = (partition * (length / partitions)
+                                    + partition.min(length % partitions))
+                                .max(previous);
+                                while boundary > 0
+                                    && boundary < length
+                                    && sorted[boundary - 1].0 == sorted[boundary].0
+                                {
+                                    boundary += 1;
+                                }
+                                bounds.push(boundary);
+                                previous = boundary;
+                            }
+                            bounds.push(length);
+                            let output_partitions = (0..partitions)
+                                .map(|partition| {
+                                    sorted[bounds[partition]..bounds[partition + 1]].to_vec()
+                                })
+                                .collect();
+                            *cache = Some(Ok(output_partitions));
+                        }
                     }
-                    bounds.push(boundary);
-                    previous = boundary;
                 }
-                bounds.push(length);
-                let start = bounds[requested];
-                let end = bounds[requested + 1];
-                Ok(sorted.into_iter().skip(start).take(end - start).collect())
+
+                match cache.as_ref().expect("sort result is cached") {
+                    Ok(sorted_partitions) => sorted_partitions
+                        .get(requested)
+                        .cloned()
+                        .ok_or(RddError::PartitionOutOfBounds(requested)),
+                    Err(error) => Err(error.clone()),
+                }
             }),
         })
     }
@@ -5607,5 +5642,56 @@ mod tests {
             rdd.sort_by_with_partitions(0, |value| *value, true),
             Err(RddError::InvalidPartitionCount)
         ));
+    }
+
+    #[test]
+    fn sort_by_key_honors_partition_count_keeps_ties_stable_and_caches_shuffle() {
+        let computed = Arc::new(AtomicUsize::new(0));
+        let computed_by_partition = Arc::clone(&computed);
+        let rdd = Rdd::parallelize(
+            vec![(2, "a"), (1, "b"), (2, "c"), (1, "d"), (2, "e"), (3, "f")],
+            3,
+        )
+        .expect("RDD creation")
+        .map_partitions_with_index(move |_, values| {
+            computed_by_partition.fetch_add(1, Ordering::SeqCst);
+            values
+        });
+
+        let sorted = rdd
+            .sort_by_key_with_partitions(5, true)
+            .expect("positive output partition count")
+            .collect_partitions()
+            .expect("sorted partitions");
+
+        assert_eq!(computed.load(Ordering::SeqCst), 3);
+        assert_eq!(sorted.len(), 5);
+        assert!(sorted.iter().any(Vec::is_empty));
+        for key in [1, 2, 3] {
+            assert_eq!(
+                sorted
+                    .iter()
+                    .filter(|partition| partition.iter().any(|(candidate, _)| *candidate == key))
+                    .count(),
+                1,
+                "equal key {key} must stay in one partition"
+            );
+        }
+        assert_eq!(
+            sorted.into_iter().flatten().collect::<Vec<_>>(),
+            vec![(1, "b"), (1, "d"), (2, "a"), (2, "c"), (2, "e"), (3, "f")]
+        );
+    }
+
+    #[test]
+    fn sort_by_key_keeps_requested_partitions_for_empty_input() {
+        let rdd = Rdd::<(i32, &str)>::parallelize(Vec::new(), 2).expect("RDD creation");
+        let sorted = rdd
+            .sort_by_key_with_partitions(4, false)
+            .expect("positive output partition count")
+            .collect_partitions()
+            .expect("sorted empty partitions");
+
+        assert_eq!(sorted, vec![Vec::new(), Vec::new(), Vec::new(), Vec::new()]);
     }
 }
