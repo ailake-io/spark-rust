@@ -890,11 +890,29 @@ where
         K: Ord,
         F: Fn(&T) -> K + Send + Sync + 'static,
     {
+        self.sort_by_with_partitions(self.partition_count, key, ascending)
+            .expect("the existing partition count is valid")
+    }
+
+    /// Variante de `sort_by` que corresponde ao argumento opcional
+    /// `numPartitions` de PySpark. Mantém chaves iguais na mesma partição.
+    pub fn sort_by_with_partitions<K, F>(
+        &self,
+        partition_count: usize,
+        key: F,
+        ascending: bool,
+    ) -> Result<Rdd<T>, RddError>
+    where
+        K: Ord,
+        F: Fn(&T) -> K + Send + Sync + 'static,
+    {
+        if partition_count == 0 {
+            return Err(RddError::InvalidPartitionCount);
+        }
         let parent = self.clone();
-        let partition_count = self.partition_count;
         let materialized = Arc::new(Mutex::<Option<Result<Vec<Vec<T>>, RddError>>>::new(None));
         let key = Arc::new(key);
-        Rdd {
+        Ok(Rdd {
             partition_count,
             cache_clear: None,
             metadata: RddMetadata::new(),
@@ -961,7 +979,7 @@ where
                     Err(error) => Err(error.clone()),
                 }
             }),
-        }
+        })
     }
 
     /// Retorna uma linhagem que mantém os resultados computados em memória,
@@ -5555,5 +5573,25 @@ mod tests {
             flattened.iter().map(|value| value.0).collect::<Vec<_>>(),
             vec![0, 1, 1, 1, 2, 3]
         );
+    }
+
+    #[test]
+    fn sort_by_with_partitions_honors_requested_partition_count() {
+        let rdd = Rdd::parallelize(vec![5, 1, 4, 2, 3], 3).expect("RDD creation");
+        let sorted = rdd
+            .sort_by_with_partitions(2, |value| *value, true)
+            .expect("positive partition count")
+            .collect_partitions()
+            .expect("sorted partitions");
+
+        assert_eq!(sorted.len(), 2);
+        assert_eq!(
+            sorted.into_iter().flatten().collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5]
+        );
+        assert!(matches!(
+            rdd.sort_by_with_partitions(0, |value| *value, true),
+            Err(RddError::InvalidPartitionCount)
+        ));
     }
 }

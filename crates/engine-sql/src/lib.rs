@@ -15,6 +15,8 @@ mod byte_lengths;
 mod cardinality;
 mod collect_aggregates;
 mod conv;
+mod decode;
+mod encode;
 mod find_in_set;
 mod first_last;
 mod format_number;
@@ -15511,6 +15513,10 @@ pub struct SparkSessionOptions {
     pub legacy_size_of_null: bool,
     /// Forces `lpad`/`rpad` to return STRING for Spark legacy compatibility.
     pub legacy_lpad_rpad_always_return_string: bool,
+    /// Accept JDK charset aliases in Spark SQL encode/decode.
+    pub legacy_java_charsets: bool,
+    /// Replace malformed/unmappable charset data instead of raising an error.
+    pub legacy_coding_error_action: bool,
     /// Fuso horário IANA/offset, equivalente a `spark.sql.session.timeZone`.
     /// Por padrão, detectado de `TZ` ou `/etc/localtime`, como o timezone local
     /// do Spark. `None` deixa o timezone sem definir no backend.
@@ -15527,6 +15533,8 @@ impl Default for SparkSessionOptions {
             ansi_enabled: true,
             legacy_size_of_null: true,
             legacy_lpad_rpad_always_return_string: false,
+            legacy_java_charsets: false,
+            legacy_coding_error_action: false,
             time_zone: local_time_zone(),
             timestamp_nanos_types_enabled: false,
             timestamp_type_ntz: false,
@@ -16321,6 +16329,8 @@ pub struct NativeSession {
     transpose_max_values: Arc<AtomicUsize>,
     legacy_size_of_null: Arc<AtomicBool>,
     legacy_lpad_rpad_always_return_string: Arc<AtomicBool>,
+    legacy_java_charsets: Arc<AtomicBool>,
+    legacy_coding_error_action: Arc<AtomicBool>,
 }
 
 fn split_spark_text_lines(contents: &str) -> Vec<&str> {
@@ -16356,6 +16366,23 @@ fn register_pad_functions(context: &SessionContext, legacy_always_string: bool) 
     }
 }
 
+fn register_charset_functions(
+    context: &SessionContext,
+    legacy_java_charsets: bool,
+    legacy_coding_error_action: bool,
+) {
+    context.deregister_udf("encode");
+    context.register_udf(ScalarUDF::new_from_impl(encode::SparkEncodeFunction::new(
+        legacy_java_charsets,
+        legacy_coding_error_action,
+    )));
+    context.deregister_udf("decode");
+    context.register_udf(ScalarUDF::new_from_impl(decode::SparkDecodeFunction::new(
+        legacy_java_charsets,
+        legacy_coding_error_action,
+    )));
+}
+
 impl NativeSession {
     pub fn new() -> Self {
         Self::with_options(SparkSessionOptions::default())
@@ -16369,6 +16396,9 @@ impl NativeSession {
         let legacy_lpad_rpad_always_return_string = Arc::new(AtomicBool::new(
             options.legacy_lpad_rpad_always_return_string,
         ));
+        let legacy_java_charsets = Arc::new(AtomicBool::new(options.legacy_java_charsets));
+        let legacy_coding_error_action =
+            Arc::new(AtomicBool::new(options.legacy_coding_error_action));
         let pivot_max_values = Arc::new(AtomicUsize::new(10_000));
         let transpose_max_values = Arc::new(AtomicUsize::new(500));
         let session_timezone = options.time_zone.clone();
@@ -16392,6 +16422,12 @@ impl NativeSession {
             .with_analyzer_rule(Arc::new(SparkGroupingIdRule))
             .build();
         let context = SessionContext::new_with_state(state);
+        // Spark 4.0+ uses strict charset defaults for encode/decode.
+        register_charset_functions(
+            &context,
+            options.legacy_java_charsets,
+            options.legacy_coding_error_action,
+        );
         // Spark's sign and log1p are DOUBLE-valued and accept numeric inputs.
         // Replace backend providers so SQL and Connect use identical semantics.
         for name in ["sign", "log1p"] {
@@ -16911,6 +16947,8 @@ impl NativeSession {
             transpose_max_values,
             legacy_size_of_null,
             legacy_lpad_rpad_always_return_string,
+            legacy_java_charsets,
+            legacy_coding_error_action,
         }
     }
 
@@ -16972,6 +17010,16 @@ impl NativeSession {
                     .load(Ordering::Relaxed)
                     .to_string(),
             ),
+            "spark.sql.legacy.javaCharsets" => Some(
+                self.legacy_java_charsets
+                    .load(Ordering::Relaxed)
+                    .to_string(),
+            ),
+            "spark.sql.legacy.codingErrorAction" => Some(
+                self.legacy_coding_error_action
+                    .load(Ordering::Relaxed)
+                    .to_string(),
+            ),
             "spark.sql.session.timeZone" => state
                 .config()
                 .options()
@@ -17003,6 +17051,29 @@ impl NativeSession {
 
     /// Atualiza configurações Spark que o executor nativo implementa.
     pub fn set_spark_config(&self, key: &str, value: &str) -> Result<()> {
+        if key == "spark.sql.legacy.javaCharsets" || key == "spark.sql.legacy.codingErrorAction" {
+            let enabled = match value.to_ascii_lowercase().as_str() {
+                "true" => true,
+                "false" => false,
+                _ => {
+                    return Err(DataFusionError::Configuration(format!(
+                        "Invalid boolean value for {key}: {value}"
+                    )));
+                }
+            };
+            if key == "spark.sql.legacy.javaCharsets" {
+                self.legacy_java_charsets.store(enabled, Ordering::Relaxed);
+            } else {
+                self.legacy_coding_error_action
+                    .store(enabled, Ordering::Relaxed);
+            }
+            register_charset_functions(
+                &self.context,
+                self.legacy_java_charsets.load(Ordering::Relaxed),
+                self.legacy_coding_error_action.load(Ordering::Relaxed),
+            );
+            return Ok(());
+        }
         if key == "spark.sql.legacy.sizeOfNull" {
             let enabled = match value.to_ascii_lowercase().as_str() {
                 "true" => true,

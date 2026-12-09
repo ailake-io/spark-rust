@@ -1322,16 +1322,16 @@ impl ConnectSession {
 
         let query = self.plan_relation(input).await?;
         let input_schema = query.arrow_schema();
-        for name in columns {
+        let case_sensitive = self
+            .sql
+            .get_spark_config("spark.sql.caseSensitive")
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+        let resolved_columns =
+            resolve_approx_quantile_columns(&input_schema, columns, case_sensitive)?;
+        for (name, resolved_name) in columns.iter().zip(&resolved_columns) {
             let field = input_schema
-                .fields()
-                .iter()
-                .find(|field| field.name() == name)
-                .ok_or_else(|| {
-                    ConnectError::UnsupportedPlan(format!(
-                        "approxQuantile column {name} does not exist"
-                    ))
-                })?;
+                .field_with_name(resolved_name)
+                .map_err(ConnectError::Arrow)?;
             if !field.data_type().is_numeric() {
                 return Err(ConnectError::UnsupportedPlan(format!(
                     "approxQuantile column {name} must be numeric, received {:?}",
@@ -1351,8 +1351,8 @@ impl ConnectSession {
         let mut summaries = (0..columns.len())
             .map(|_| SparkQuantileSummary::new(summary_error))
             .collect::<Vec<_>>();
-        if !columns.is_empty() && !probabilities.is_empty() {
-            let projection = query.select(columns.iter().map(|name| {
+        if !resolved_columns.is_empty() && !probabilities.is_empty() {
+            let projection = query.select(resolved_columns.iter().map(|name| {
                 datafusion::logical_expr::expr_fn::cast(col(name), ArrowDataType::Float64)
                     .alias(name)
             }))?;
@@ -1387,7 +1387,7 @@ impl ConnectSession {
             ArrowDataType::List(Arc::new(Field::new("item", ArrowDataType::Float64, true)));
         let schema = Arc::new(Schema::new(vec![Field::new(
             "approx_quantile",
-            ArrowDataType::List(Arc::new(Field::new("item", inner_type, false))),
+            ArrowDataType::List(Arc::new(Field::new("item", inner_type, true))),
             false,
         )]));
         let mut outer = ListBuilder::new(ListBuilder::new(Float64Builder::new()));
@@ -4019,6 +4019,78 @@ impl ConnectSession {
     }
 }
 
+fn resolve_approx_quantile_columns(
+    schema: &Schema,
+    columns: &[String],
+    case_sensitive: bool,
+) -> Result<Vec<String>, ConnectError> {
+    let mut resolved = Vec::with_capacity(columns.len());
+    for name in columns {
+        let matches = schema
+            .fields()
+            .iter()
+            .filter(|field| spark_identifier_matches(field.name(), name, case_sensitive))
+            .collect::<Vec<_>>();
+        match matches.as_slice() {
+            [field] => resolved.push(field.name().clone()),
+            [] => {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "approxQuantile column {name} does not exist"
+                )));
+            }
+            _ => {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "approxQuantile column {name} is ambiguous under spark.sql.caseSensitive={case_sensitive}"
+                )));
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+fn spark_identifier_matches(left: &str, right: &str, case_sensitive: bool) -> bool {
+    if case_sensitive {
+        return left == right;
+    }
+    let mut left = left.chars();
+    let mut right = right.chars();
+    loop {
+        match (left.next(), right.next()) {
+            (Some(left), Some(right)) if spark_char_matches_ignore_case(left, right) => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+fn spark_char_matches_ignore_case(left: char, right: char) -> bool {
+    if left == right {
+        return true;
+    }
+    let upper_left = simple_uppercase(left);
+    let upper_right = simple_uppercase(right);
+    upper_left == upper_right || simple_lowercase(upper_left) == simple_lowercase(upper_right)
+}
+
+// Spark's default Catalyst resolver uses Java String.equalsIgnoreCase, which
+// compares Unicode characters via simple case mappings rather than ASCII-only
+// folding. Avoid full-case expansions such as ß -> SS when approximating that
+// Java Character mapping; lowercase's multi-character mappings retain their
+// first scalar, matching the simple mapping used by the JVM.
+fn simple_uppercase(value: char) -> char {
+    let mut mapped = value.to_uppercase();
+    let first = mapped.next().unwrap_or(value);
+    if mapped.next().is_none() {
+        first
+    } else {
+        value
+    }
+}
+
+fn simple_lowercase(value: char) -> char {
+    value.to_lowercase().next().unwrap_or(value)
+}
+
 fn crosstab_string(value: &ScalarValue, remove_backticks: bool) -> Result<String, ConnectError> {
     if value.is_null() {
         return Ok("null".to_owned());
@@ -6321,3 +6393,39 @@ fn connect_expression(
 }
 
 pub mod server;
+
+#[cfg(test)]
+mod approx_quantile_resolver_tests {
+    use super::resolve_approx_quantile_columns;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+
+    #[test]
+    fn case_sensitive_resolution_requires_exact_column_names() {
+        let schema = Schema::new(vec![Field::new("Value", DataType::Int32, false)]);
+        let exact = resolve_approx_quantile_columns(&schema, &["Value".into()], true)
+            .expect("exact case-sensitive name should resolve");
+        assert_eq!(exact, ["Value"]);
+
+        let mismatched = resolve_approx_quantile_columns(&schema, &["value".into()], true)
+            .expect_err("case-mismatched name should not resolve");
+        assert!(mismatched.to_string().contains("does not exist"));
+    }
+
+    #[test]
+    fn unicode_identifiers_use_spark_simple_case_mappings() {
+        let schema = Schema::new(vec![Field::new("Σ", DataType::Int32, false)]);
+        let resolved = resolve_approx_quantile_columns(&schema, &["ς".into()], false)
+            .expect("Greek final sigma should match capital sigma like Java equalsIgnoreCase");
+        assert_eq!(resolved, ["Σ"]);
+
+        let kelvin_schema = Schema::new(vec![Field::new("K", DataType::Int32, false)]);
+        let resolved = resolve_approx_quantile_columns(&kelvin_schema, &["k".into()], false)
+            .expect("Kelvin sign should match K under Unicode case-insensitive resolution");
+        assert_eq!(resolved, ["K"]);
+
+        let sharp_s_schema = Schema::new(vec![Field::new("ß", DataType::Int32, false)]);
+        let not_equal = resolve_approx_quantile_columns(&sharp_s_schema, &["s".into()], false)
+            .expect_err("full uppercase expansion must not create a false identifier match");
+        assert!(not_equal.to_string().contains("does not exist"));
+    }
+}

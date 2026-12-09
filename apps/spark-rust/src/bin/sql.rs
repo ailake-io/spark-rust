@@ -6,6 +6,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ansi_enabled: true,
         legacy_size_of_null: true,
         legacy_lpad_rpad_always_return_string: false,
+        legacy_java_charsets: false,
+        legacy_coding_error_action: false,
         time_zone: Some("UTC".into()),
         timestamp_nanos_types_enabled: false,
         timestamp_type_ntz: false,

@@ -1,5 +1,15 @@
 # Roadmap
 
+## Spark SQL `encode` and `decode`
+
+Native Rust overrides implement Spark 4's canonical charset allowlist for
+`encode` and `decode`, report malformed or unmappable data, and expose the
+`spark.sql.legacy.javaCharsets` and
+`spark.sql.legacy.codingErrorAction` switches through session configuration.
+Focused SQL coverage checks strict defaults, malformed UTF-8, UTF-16 output,
+and the legacy switches. Broader JDK charset edge cases and differential
+testing against Spark 4.3 remain pending. Source: [Spark 4.3 migration guide](https://spark.apache.org/docs/4.3.0/sql-migration-guide.html).
+
 ## Spark SQL `nanvl`
 
 Spark 4.3 `nanvl` accepts FLOAT/DOUBLE values, returns the first argument's
