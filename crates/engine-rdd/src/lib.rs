@@ -2080,7 +2080,11 @@ where
         if count == 0 {
             return Ok(Vec::new());
         }
-        if count > i32::MAX as usize {
+        // Spark 4.3 leaves ten standard deviations of headroom below Int.MaxValue
+        // so the sample-size confidence calculations cannot overflow.
+        let spark_max_sample_size = i32::MAX as usize
+            - (10.0 * f64::from(i32::MAX).sqrt()) as usize;
+        if count > spark_max_sample_size {
             return Err(RddError::SampleSizeOverflow);
         }
         let mut values = self.collect()?;
@@ -5408,5 +5412,16 @@ mod tests {
         assert!(output.join("_SUCCESS").is_file());
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn take_sample_rejects_sizes_above_spark_int_safety_limit_even_for_empty_rdd() {
+        let rdd = Rdd::<i32>::parallelize(Vec::new(), 1).expect("RDD creation");
+        let spark_max = i32::MAX as usize - (10.0 * f64::from(i32::MAX).sqrt()) as usize;
+
+        assert!(matches!(
+            rdd.take_sample(true, spark_max + 1, 0),
+            Err(RddError::SampleSizeOverflow)
+        ));
     }
 }

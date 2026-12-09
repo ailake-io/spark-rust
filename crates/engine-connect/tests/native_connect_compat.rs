@@ -1,7 +1,7 @@
 use datafusion::arrow::array::{
     Array, Int32Array, Int64Array, NullArray, StringArray, TimestampNanosecondArray,
 };
-use engine_connect::{proto, ConnectSession};
+use engine_connect::{ConnectSession, proto};
 
 fn sql_relation(query: &str) -> proto::Relation {
     proto::Relation {
@@ -167,9 +167,11 @@ async fn connect_assert_true_returns_null_and_fails_for_false_or_null() {
             })
             .await
             .expect_err("false or NULL assert_true conditions fail");
-        assert!(error
-            .to_string()
-            .contains("assert_true condition is not true"));
+        assert!(
+            error
+                .to_string()
+                .contains("assert_true condition is not true")
+        );
     }
 }
 
@@ -221,6 +223,80 @@ async fn connect_nvl_returns_first_non_null_value_and_null_when_both_are_null() 
     assert_eq!(values.len(), 3);
     values.sort_unstable();
     assert_eq!(values, [None, Some(5), Some(7)]);
+}
+
+#[tokio::test]
+async fn connect_nvl2_checks_selector_and_coerces_selected_branches() {
+    let session = ConnectSession::new();
+    let plan = project(
+        sql_relation(
+            "SELECT 7 AS selector_value, CAST(NULL AS INT) AS selector_null, CAST(20 AS INT) AS second_branch, CAST(30 AS INT) AS third_branch, CAST(NULL AS INT) AS null_branch, CAST(2 AS SMALLINT) AS small_branch, CAST(3.5 AS DOUBLE) AS double_branch",
+        ),
+        vec![
+            function(
+                "nvl2",
+                vec![
+                    attribute("selector_value"),
+                    attribute("second_branch"),
+                    attribute("third_branch"),
+                ],
+            ),
+            function(
+                "nvl2",
+                vec![
+                    attribute("selector_null"),
+                    attribute("second_branch"),
+                    attribute("third_branch"),
+                ],
+            ),
+            function(
+                "nvl2",
+                vec![
+                    attribute("selector_value"),
+                    attribute("null_branch"),
+                    attribute("third_branch"),
+                ],
+            ),
+            function(
+                "nvl2",
+                vec![
+                    attribute("selector_null"),
+                    attribute("small_branch"),
+                    attribute("double_branch"),
+                ],
+            ),
+        ],
+    );
+
+    let batches = execute(&session, plan).await;
+    let batch = &batches[0];
+    let non_null_selector = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("same-type nvl2 result is INT");
+    assert_eq!(non_null_selector.value(0), 20);
+
+    let null_selector = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("same-type nvl2 result is INT");
+    assert_eq!(null_selector.value(0), 30);
+
+    let selected_null = batch
+        .column(2)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("same-type nvl2 result is INT");
+    assert!(selected_null.is_null(0));
+
+    let coerced = batch
+        .column(3)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Float64Array>()
+        .expect("mixed SMALLINT/DOUBLE branches coerce to DOUBLE");
+    assert_eq!(coerced.value(0), 3.5);
 }
 
 #[tokio::test]
