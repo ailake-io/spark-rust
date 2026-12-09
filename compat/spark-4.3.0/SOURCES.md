@@ -43,9 +43,9 @@ preserva a saída nula de MAP NULL em `explode_outer`. SQL local também reconhe
 colunas MAP a partir do schema de tabelas registradas; múltiplos geradores e
 paridade completa de diagnósticos continuam pendentes.
 - `pyspark_sql_functions: 568 entries, 28 categories`
-- Current status: 166 Connect entries remain behavior-unverified; 12 have
+- Current status: 165 Connect entries remain behavior-unverified; 12 have
   documented partial behavior, 90 are Python API wrapper entries without
-  Connect proof, 11 implementations and 1 alias have focused Connect behavior
+  Connect proof, 12 implementations and 1 alias have focused Connect behavior
   tests, and 288 still require coverage audit. `collect_list` and
   `collect_set` now have partial native Rust aggregate implementations; the
   timestamp epoch constructors have focused SQL tests.

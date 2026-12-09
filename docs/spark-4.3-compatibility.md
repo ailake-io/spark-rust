@@ -88,7 +88,7 @@ e [Rand](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala
 
 `array_contains(array, value)` foi substituído por uma UDF Rust para respeitar a propagação de `NULL` do Spark quando não há correspondência e o array contém algum item nulo. O provider atende SQL local e Connect para arrays Arrow List/LargeList/FixedSizeList, com limites locais de linhas, bytes e elementos varridos; coerções e igualdade de tipos aninhados ainda precisam de comparação diferencial. Veja [array_contains-native.md](array_contains-native.md).
 
-`array_size(array)` tem um teste SQL focal para saída INT, array comum/vazio, elementos NULL e entrada NULL. Esse teste valida os resultados locais cobertos; os demais tipos, diagnósticos e paridade diferencial ainda precisam de auditoria.
+`array_size(array)` tem testes SQL local e Connect para saída INT, array comum/vazio, elementos NULL e entrada NULL. Esses testes validam apenas os resultados cobertos; outros tipos, diagnósticos e paridade diferencial ainda precisam de auditoria.
 
 `array_join(array, delimiter[, nullReplacement])` tem cobertura focal em SQL local e Spark Connect para ignorar NULLs sem substituto, aplicar o texto de substituição e propagar NULL em array, delimiter ou substituto explicitamente nulo. Coerção de tipos, collation e metadados CHAR/VARCHAR ainda estão sob auditoria.
 
