@@ -159,12 +159,24 @@ def write_catalog(
     OUTPUT.mkdir(parents=True, exist_ok=True)
     path = OUTPUT / f"{kind}.csv"
     previous_statuses: dict[tuple[str, str], str] = {}
+    previous_native_overrides: dict[tuple[str, str], str] = {}
     if path.exists():
         with path.open(encoding="utf-8", newline="") as previous:
             for row in csv.DictReader(previous):
-                previous_statuses[(row["category"], row["signature"])] = row[
-                    "implementation_status"
-                ]
+                key = (row["category"], row["signature"])
+                previous_statuses[key] = row["implementation_status"]
+                override = row["datafusion_spark_override"]
+                if override.startswith((
+                    "native_rust",
+                    "native_alias",
+                    "native_connect_generator",
+                    "custom_native_rust",
+                    "Native Rust",
+                )):
+                    # Preserve explicit motor-native registrations. The provider
+                    # inventory below describes DataFusion only and would
+                    # otherwise overwrite this Spark-specific evidence.
+                    previous_native_overrides[key] = override
     statuses: Counter[str] = Counter()
     with path.open("w", encoding="utf-8", newline="") as output:
         writer = csv.writer(output)
@@ -189,6 +201,7 @@ def write_catalog(
                 if kind == "spark_sql_builtin"
                 else "python_api_entry"
             )
+            override = previous_native_overrides.get((category, signature), override)
             status = previous_statuses.get(
                 (category, signature), "coverage_audit_required"
             )

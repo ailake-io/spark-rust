@@ -90,6 +90,10 @@ e [Rand](https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala
 
 `array_size(array)` tem um teste SQL focal para saída INT, array comum/vazio, elementos NULL e entrada NULL. Esse teste valida os resultados locais cobertos; os demais tipos, diagnósticos e paridade diferencial ainda precisam de auditoria.
 
+`array_join(array, delimiter[, nullReplacement])` tem cobertura focal em SQL local e Spark Connect para ignorar NULLs sem substituto, aplicar o texto de substituição e propagar NULL em array, delimiter ou substituto explicitamente nulo. Coerção de tipos, collation e metadados CHAR/VARCHAR ainda estão sob auditoria.
+
+`array_compact(array)` usa uma UDF Rust que remove somente elementos NULL do nível externo, mantendo array NULL e valores nulos em arrays internos. Testes SQL e Connect cobrem esses casos; a UDF aceita Arrow List/LargeList e tem limite local de 8 milhões de elementos de saída. Outros tipos Arrow, coerção e diagnósticos permanecem pendentes.
+
 `DataFrame.observe` usa `CollectMetrics` no Spark Connect. O executor Rust
 preserva as linhas da relação e envia agregações escalares com alias em
 `ExecutePlanResponse.observed_metrics`. O caminho local aceita até 256
