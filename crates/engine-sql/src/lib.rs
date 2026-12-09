@@ -2832,7 +2832,8 @@ impl ScalarUDFImpl for TryToDateFunction {
                 )));
             }
         }
-        invoke_rowwise(
+        let formats_for_year_fix = args.args.get(1).cloned();
+        let result = invoke_rowwise(
             args,
             true,
             |scalar_args, _| {
@@ -2840,7 +2841,113 @@ impl ScalarUDFImpl for TryToDateFunction {
                 Ok(())
             },
             |row_args| self.inner.invoke_with_args(row_args),
-        )
+        )?;
+
+        // Chrono's `%y` uses a 1969–2068 pivot, while Spark datetime pattern
+        // `yy` uses a fixed 2000 base (2000–2099). Correct only the portion
+        // that Chrono places in the 1900s; the parsed fields are otherwise the
+        // same. This adjustment is local to try_to_date and keeps its NULL-on-
+        // invalid-input behavior.
+        adjust_try_to_date_two_digit_years(result, formats_for_year_fix.as_ref())
+    }
+}
+
+fn spark_pattern_has_two_digit_year(pattern: &str) -> bool {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut index = 0;
+    let mut quoted = false;
+    while index < chars.len() {
+        let current = chars[index];
+        if current == '\'' {
+            if chars.get(index + 1) == Some(&'\'') {
+                index += 2;
+            } else {
+                quoted = !quoted;
+                index += 1;
+            }
+            continue;
+        }
+        if quoted || current != 'y' {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while chars.get(index) == Some(&'y') {
+            index += 1;
+        }
+        if index - start == 2 {
+            return true;
+        }
+    }
+    false
+}
+
+fn adjust_try_to_date_two_digit_years(
+    value: ColumnarValue,
+    formats: Option<&ColumnarValue>,
+) -> datafusion::common::Result<ColumnarValue> {
+    use datafusion::arrow::array::{Array, Date32Array};
+    use datafusion::common::ScalarValue;
+
+    let has_two_digit_year = |row: usize| -> datafusion::common::Result<bool> {
+        let Some(format) = formats else {
+            return Ok(false);
+        };
+        let format = match format {
+            ColumnarValue::Scalar(value) => value.clone(),
+            ColumnarValue::Array(array) => ScalarValue::try_from_array(array, row)?,
+        };
+        Ok(match format {
+            ScalarValue::Utf8(Some(value))
+            | ScalarValue::LargeUtf8(Some(value))
+            | ScalarValue::Utf8View(Some(value)) => spark_pattern_has_two_digit_year(&value),
+            _ => false,
+        })
+    };
+
+    let shift_days = |days: i32| -> i32 {
+        use chrono::Datelike;
+        let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("valid epoch date");
+        let Some(date) = epoch.checked_add_signed(chrono::Duration::days(i64::from(days))) else {
+            return days;
+        };
+        if !(1969..=1999).contains(&date.year()) {
+            return days;
+        }
+        let Some(shifted) = date.with_year(date.year() + 100) else {
+            return days;
+        };
+        i32::try_from(shifted.signed_duration_since(epoch).num_days()).unwrap_or(days)
+    };
+
+    match value {
+        ColumnarValue::Scalar(ScalarValue::Date32(Some(days))) if has_two_digit_year(0)? => Ok(
+            ColumnarValue::Scalar(ScalarValue::Date32(Some(shift_days(days)))),
+        ),
+        ColumnarValue::Array(array) => {
+            let dates = array
+                .as_any()
+                .downcast_ref::<Date32Array>()
+                .ok_or_else(|| {
+                    DataFusionError::Internal("try_to_date returned a non-DATE array".into())
+                })?;
+            let mut corrected = Vec::with_capacity(dates.len());
+            for row in 0..dates.len() {
+                let current = if dates.is_null(row) {
+                    None
+                } else {
+                    let days = dates.value(row);
+                    Some(if has_two_digit_year(row)? {
+                        shift_days(days)
+                    } else {
+                        days
+                    })
+                };
+                corrected.push(current);
+            }
+            Ok(ColumnarValue::Array(Arc::new(Date32Array::from(corrected))))
+        }
+        scalar => Ok(scalar),
     }
 }
 

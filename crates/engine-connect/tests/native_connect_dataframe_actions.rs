@@ -1,3 +1,4 @@
+use datafusion::arrow::array::{Array, Float64Array, Int32Array};
 use engine_connect::{proto, ConnectSession};
 
 fn sql_relation(query: &str) -> proto::Relation {
@@ -43,11 +44,87 @@ async fn row_count(query: &str) -> usize {
     batches.iter().map(|batch| batch.num_rows()).sum()
 }
 
+async fn fill_plan(
+    column: &str,
+    value: proto::expression::Literal,
+) -> Vec<datafusion::arrow::record_batch::RecordBatch> {
+    let relation = proto::Relation {
+        common: None,
+        rel_type: Some(proto::relation::RelType::FillNa(Box::new(proto::NaFill {
+            input: Some(Box::new(sql_relation(
+                "SELECT CAST(NULL AS INT) AS number, CAST('NaN' AS DOUBLE) AS value",
+            ))),
+            cols: vec![column.to_owned()],
+            values: vec![value],
+        }))),
+    };
+    ConnectSession::new()
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(proto::Plan {
+                op_type: Some(proto::plan::OpType::Root(relation)),
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("DataFrameNaFunctions.fill should execute")
+}
+
 #[tokio::test]
 async fn dataframe_is_empty_probe_keeps_rows_without_projected_columns() {
     assert_eq!(row_count("SELECT 1 AS value WHERE false").await, 0);
     assert_eq!(
         row_count("SELECT 1 AS value UNION ALL SELECT 2 AS value").await,
         1
+    );
+}
+
+#[tokio::test]
+async fn dataframe_na_fill_handles_typed_nulls_and_nan_in_selected_columns() {
+    let integer_batches = fill_plan(
+        "number",
+        proto::expression::Literal {
+            data_type: None,
+            literal_type: Some(proto::expression::literal::LiteralType::Long(9)),
+        },
+    )
+    .await;
+    let integer_batch = &integer_batches[0];
+    let integer = integer_batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("INT column remains INT");
+    assert_eq!(integer.value(0), 9);
+    assert!(integer_batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .expect("DOUBLE column remains DOUBLE")
+        .value(0)
+        .is_nan());
+
+    let double_batches = fill_plan(
+        "value",
+        proto::expression::Literal {
+            data_type: None,
+            literal_type: Some(proto::expression::literal::LiteralType::Double(0.25)),
+        },
+    )
+    .await;
+    let double_batch = &double_batches[0];
+    assert!(double_batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("unselected INT column remains INT")
+        .is_null(0));
+    assert_eq!(
+        double_batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("DOUBLE column remains DOUBLE")
+            .value(0),
+        0.25
     );
 }

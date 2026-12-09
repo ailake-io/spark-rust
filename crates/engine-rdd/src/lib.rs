@@ -2082,8 +2082,8 @@ where
         }
         // Spark 4.3 leaves ten standard deviations of headroom below Int.MaxValue
         // so the sample-size confidence calculations cannot overflow.
-        let spark_max_sample_size = i32::MAX as usize
-            - (10.0 * f64::from(i32::MAX).sqrt()) as usize;
+        let spark_max_sample_size =
+            i32::MAX as usize - (10.0 * f64::from(i32::MAX).sqrt()) as usize;
         if count > spark_max_sample_size {
             return Err(RddError::SampleSizeOverflow);
         }

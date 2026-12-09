@@ -1,5 +1,13 @@
 # Roadmap
 
+## Spark SQL `try_to_date`
+
+Spark datetime pattern `yy` parses years in the fixed range 2000–2099. Chrono's
+`%y` instead pivots at 1969, so dates from `69` through `99` were returned a
+century too early. The native `try_to_date` path now shifts those parsed Date32
+values forward by 100 years while preserving NULL results for invalid and NULL
+inputs. A focused regression test checks the boundary values `68` and `69`.
+
 ## Spark SQL `nvl`
 
 Spark 4.3 defines `nvl(expr1, expr2)` as the first argument when non-NULL and
