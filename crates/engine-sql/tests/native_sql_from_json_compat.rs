@@ -189,6 +189,34 @@ async fn from_json_decodes_binary_fields_from_base64() {
 }
 
 #[tokio::test]
+async fn from_json_parses_time_fields_at_declared_precision() {
+    let batches = NativeSession::new()
+        .sql("SELECT from_json('{\"default_precision\":\"12:34:56.123456789\",\"nanosecond_precision\":\"12:34:56.123456789\"}', 'struct<default_precision:time,nanosecond_precision:time(9)>') AS parsed")
+        .await
+        .expect("TIME DDL schemas should plan")
+        .collect()
+        .await
+        .expect("JSON time values should materialize natively");
+    let parsed = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the declared STRUCT");
+    let micros = parsed
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Time64MicrosecondArray>()
+        .expect("default TIME precision should use microseconds");
+    let nanos = parsed
+        .column(1)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Time64NanosecondArray>()
+        .expect("TIME(9) should use nanoseconds");
+    assert_eq!(micros.value(0), 45_296_123_456);
+    assert_eq!(nanos.value(0), 45_296_123_456_789);
+}
+
+#[tokio::test]
 async fn from_json_supports_permissive_and_failfast_modes() {
     let batches = NativeSession::new()
         .sql("SELECT from_json('null', 'array<int>') AS value")

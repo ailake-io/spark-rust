@@ -1,6 +1,6 @@
 use datafusion::arrow::array::{
     Array, BinaryArray, Date32Array, Decimal128Array, Int32Array, StringArray, StructArray,
-    TimestampMicrosecondArray,
+    Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
 };
 use engine_connect::{proto, ConnectSession};
 
@@ -123,18 +123,18 @@ async fn connect_from_json_materializes_iso_date_fields() {
 }
 
 #[tokio::test]
-async fn connect_from_json_materializes_binary_decimal_and_timestamp_ntz_fields() {
+async fn connect_from_json_materializes_binary_decimal_time_and_timestamp_ntz_fields() {
     let batches = ConnectSession::new()
         .execute_plan_batches(&proto::ExecutePlanRequest {
             plan: Some(proto::Plan {
                 op_type: Some(proto::plan::OpType::Root(sql_relation(
-                    "SELECT from_json('{\"amount\":12.345,\"created\":\"2024-02-29T12:34:56.123456789\",\"payload\":\"AQID\"}', 'struct<amount:decimal(8,2),created:timestamp_ntz,payload:binary>') AS parsed",
+                    "SELECT from_json('{\"amount\":12.345,\"created\":\"2024-02-29T12:34:56.123456789\",\"payload\":\"AQID\",\"clock6\":\"12:34:56.123456789\",\"clock9\":\"12:34:56.123456789\"}', 'struct<amount:decimal(8,2),created:timestamp_ntz,payload:binary,clock6:time,clock9:time(9)>') AS parsed",
                 ))),
             }),
             ..Default::default()
         })
         .await
-        .expect("Connect should materialize JSON BINARY, DECIMAL and TIMESTAMP_NTZ natively");
+        .expect("Connect should materialize JSON BINARY, DECIMAL, TIME and TIMESTAMP_NTZ natively");
     let parsed = batches[0]
         .column(0)
         .as_any()
@@ -155,9 +155,21 @@ async fn connect_from_json_materializes_binary_decimal_and_timestamp_ntz_fields(
         .as_any()
         .downcast_ref::<BinaryArray>()
         .expect("BINARY fields should use Arrow Binary over Connect");
+    let clock6 = parsed
+        .column(3)
+        .as_any()
+        .downcast_ref::<Time64MicrosecondArray>()
+        .expect("default TIME should use microseconds over Connect");
+    let clock9 = parsed
+        .column(4)
+        .as_any()
+        .downcast_ref::<Time64NanosecondArray>()
+        .expect("TIME(9) should use nanoseconds over Connect");
     assert_eq!(amounts.value(0), 1_235);
     assert_eq!(timestamps.value(0), 1_709_210_096_123_456);
     assert_eq!(payloads.value(0), &[1, 2, 3]);
+    assert_eq!(clock6.value(0), 45_296_123_456);
+    assert_eq!(clock9.value(0), 45_296_123_456_789);
 }
 
 #[tokio::test]

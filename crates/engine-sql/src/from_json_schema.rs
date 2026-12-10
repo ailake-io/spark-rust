@@ -9,7 +9,7 @@ use datafusion::arrow::array::{
     new_empty_array, new_null_array, Array, ArrayRef, BinaryBuilder, BooleanArray, Date32Array,
     Decimal128Array, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, Int8Array,
     LargeStringArray, ListArray, MapArray, StringArray, StringBuilder, StringViewArray,
-    StructArray, TimestampMicrosecondArray,
+    StructArray, Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::datatypes::{DataType, Field, Fields, TimeUnit};
@@ -69,6 +69,7 @@ pub enum JsonSchema {
     Date,
     Binary,
     TimestampNtz,
+    Time { precision: u8 },
     Decimal { precision: u8, scale: u8 },
     String,
     Array(Box<JsonSchema>),
@@ -624,6 +625,22 @@ fn parse_json_timestamp_ntz(value: &str) -> Option<i64> {
         .map(|timestamp| timestamp.and_utc().timestamp_micros())
 }
 
+fn parse_json_time(value: &str, precision: u8) -> Option<i64> {
+    use chrono::Timelike;
+
+    let time = chrono::NaiveTime::parse_from_str(value, "%H:%M:%S%.f").ok()?;
+    let nanoseconds =
+        i64::from(time.num_seconds_from_midnight()) * 1_000_000_000 + i64::from(time.nanosecond());
+    if precision > 6 {
+        let factor = 10_i64.pow(u32::from(9 - precision));
+        Some(nanoseconds / factor * factor)
+    } else {
+        let micros = nanoseconds / 1_000;
+        let factor = 10_i64.pow(u32::from(6 - precision));
+        Some(micros / factor * factor)
+    }
+}
+
 fn json_decimal_unscaled(value: &Value, precision: u8, scale: u8) -> Option<i128> {
     let number = value.as_number()?;
     let decimal = number
@@ -734,6 +751,10 @@ fn value_matches_schema(value: &Value, schema: &JsonSchema) -> bool {
                 .is_ok()
         }),
         JsonSchema::TimestampNtz => value.as_str().and_then(parse_json_timestamp_ntz).is_some(),
+        JsonSchema::Time { precision } => value
+            .as_str()
+            .and_then(|value| parse_json_time(value, *precision))
+            .is_some(),
         JsonSchema::Decimal { precision, scale } => {
             json_decimal_unscaled(value, *precision, *scale).is_some()
         }
@@ -768,6 +789,11 @@ pub fn arrow_data_type(schema: &JsonSchema) -> DataType {
         JsonSchema::Date => DataType::Date32,
         JsonSchema::Binary => DataType::Binary,
         JsonSchema::TimestampNtz => DataType::Timestamp(TimeUnit::Microsecond, None),
+        JsonSchema::Time { precision } => DataType::Time64(if *precision > 6 {
+            TimeUnit::Nanosecond
+        } else {
+            TimeUnit::Microsecond
+        }),
         JsonSchema::Decimal { precision, scale } => {
             DataType::Decimal128(*precision, i8::try_from(*scale).unwrap_or(i8::MAX))
         }
@@ -849,6 +875,12 @@ fn make_arrow_array(data_type: &DataType, values: &[Value]) -> Result<ArrayRef, 
                     .collect::<Vec<_>>(),
             )))
         }
+        DataType::Time64(TimeUnit::Microsecond) => Ok(Arc::new(Time64MicrosecondArray::from(
+            values.iter().map(Value::as_i64).collect::<Vec<_>>(),
+        ))),
+        DataType::Time64(TimeUnit::Nanosecond) => Ok(Arc::new(Time64NanosecondArray::from(
+            values.iter().map(Value::as_i64).collect::<Vec<_>>(),
+        ))),
         DataType::Decimal128(precision, scale) => {
             let decimal_scale = u8::try_from(*scale).map_err(|_| {
                 error("negative decimal scale is not supported by this JSON schema slice")
@@ -1424,6 +1456,10 @@ fn normalize_value(value: &Value, schema: &JsonSchema) -> Option<Value> {
         JsonSchema::Date => value.as_str().map(|text| Value::String(text.to_owned())),
         JsonSchema::Binary => value.as_str().map(|text| Value::String(text.to_owned())),
         JsonSchema::TimestampNtz => value.as_str().map(|text| Value::String(text.to_owned())),
+        JsonSchema::Time { precision } => value
+            .as_str()
+            .and_then(|value| parse_json_time(value, *precision))
+            .map(|value| Value::Number(Number::from(value))),
         JsonSchema::Decimal { precision, scale } => {
             json_decimal_unscaled(value, *precision, *scale).map(|_| value.clone())
         }
@@ -1486,6 +1522,21 @@ impl<'a> DdlParser<'a> {
             "date" => Ok(JsonSchema::Date),
             "binary" => Ok(JsonSchema::Binary),
             "timestamp_ntz" => Ok(JsonSchema::TimestampNtz),
+            "time" => {
+                self.skip_whitespace();
+                let precision = if self.peek_char() == Some('(') {
+                    self.expect_char('(')?;
+                    let precision = self.read_decimal_parameter()?;
+                    self.expect_char(')')?;
+                    precision
+                } else {
+                    6
+                };
+                if precision > 9 {
+                    return Err(self.error("TIME precision must be in the range 0..9"));
+                }
+                Ok(JsonSchema::Time { precision })
+            }
             "decimal" | "numeric" => {
                 self.skip_whitespace();
                 let (precision, scale) = if self.peek_char() == Some('(') {
