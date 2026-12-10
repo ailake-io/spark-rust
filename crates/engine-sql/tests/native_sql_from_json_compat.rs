@@ -130,6 +130,39 @@ async fn from_json_supports_permissive_and_failfast_modes() {
     assert_eq!(ids.value(0), 7);
     assert!(ids.is_null(1));
 
+    let leading_zeros = NativeSession::new()
+        .sql("SELECT from_json('{\"id\":0007}', 'struct<id:int>', map('allowNumericLeadingZeros', 'true')) AS parsed")
+        .await
+        .expect("allowNumericLeadingZeros should plan")
+        .collect()
+        .await
+        .expect("allowNumericLeadingZeros should normalize integer tokens");
+    let parsed = leading_zeros[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the requested STRUCT");
+    let ids = parsed
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("INT schema field");
+    assert_eq!(ids.value(0), 7);
+
+    let strict_leading_zeros = NativeSession::new()
+        .sql("SELECT from_json('{\"id\":0007}', 'struct<id:int>') AS parsed")
+        .await
+        .expect("default strict number parsing should plan")
+        .collect()
+        .await
+        .expect("default strict number parsing should use permissive malformed-row handling");
+    let parsed = strict_leading_zeros[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the requested STRUCT");
+    assert!(parsed.column(0).is_null(0));
+
     let single_quoted = NativeSession::new()
         .sql("SELECT from_json('{''id'': ''Ada''}', 'struct<id:string>') AS parsed")
         .await

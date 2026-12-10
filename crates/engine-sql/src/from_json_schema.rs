@@ -25,6 +25,7 @@ const MAX_INPUT_BYTES: usize = 128 * 1024 * 1024;
 struct JsonParseOptions {
     failfast: bool,
     allow_single_quotes: bool,
+    allow_numeric_leading_zeros: bool,
     corrupt_record_column: String,
 }
 
@@ -33,6 +34,7 @@ impl Default for JsonParseOptions {
         Self {
             failfast: false,
             allow_single_quotes: true,
+            allow_numeric_leading_zeros: false,
             corrupt_record_column: "_corrupt_record".to_owned(),
         }
     }
@@ -138,6 +140,8 @@ fn parse_json_array_with_options(
     } else {
         input.to_owned()
     };
+    let normalized_input =
+        normalize_numeric_leading_zeros(&normalized_input, options.allow_numeric_leading_zeros);
     if options.failfast {
         parse_json_array_failfast(Some(&normalized_input), schema)
     } else {
@@ -242,6 +246,85 @@ fn normalize_single_quoted_json(input: &str) -> String {
             other => output.push(other),
         }
         index += 1;
+    }
+    output
+}
+
+fn normalize_numeric_leading_zeros(input: &str, enabled: bool) -> String {
+    if !enabled {
+        return input.to_owned();
+    }
+    let characters = input.chars().collect::<Vec<_>>();
+    let mut output = String::with_capacity(input.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut index = 0;
+    while index < characters.len() {
+        let current = characters[index];
+        if in_string {
+            output.push(current);
+            if escaped {
+                escaped = false;
+            } else if current == '\\' {
+                escaped = true;
+            } else if current == '"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if current == '"' {
+            in_string = true;
+            output.push(current);
+            index += 1;
+            continue;
+        }
+
+        let number_start = current.is_ascii_digit()
+            || (current == '-' && characters.get(index + 1).is_some_and(char::is_ascii_digit));
+        if !number_start {
+            output.push(current);
+            index += 1;
+            continue;
+        }
+
+        let token_start = index;
+        if characters[index] == '-' {
+            index += 1;
+        }
+        let integer_start = index;
+        while characters.get(index).is_some_and(char::is_ascii_digit) {
+            index += 1;
+        }
+        let integer_end = index;
+        if characters.get(index) == Some(&'.') {
+            index += 1;
+            while characters.get(index).is_some_and(char::is_ascii_digit) {
+                index += 1;
+            }
+        }
+        if matches!(characters.get(index), Some('e' | 'E')) {
+            index += 1;
+            if matches!(characters.get(index), Some('+' | '-')) {
+                index += 1;
+            }
+            while characters.get(index).is_some_and(char::is_ascii_digit) {
+                index += 1;
+            }
+        }
+
+        if integer_end - integer_start > 1 && characters[integer_start] == '0' {
+            if characters[token_start] == '-' {
+                output.push('-');
+            }
+            let significant_start = (integer_start..integer_end)
+                .find(|position| characters[*position] != '0')
+                .unwrap_or(integer_end - 1);
+            output.extend(characters[significant_start..integer_end].iter());
+            output.extend(characters[integer_end..index].iter());
+        } else {
+            output.extend(characters[token_start..index].iter());
+        }
     }
     output
 }
@@ -634,6 +717,16 @@ impl FromJsonFunction {
                     }
                 } else if key.eq_ignore_ascii_case("columnNameOfCorruptRecord") {
                     parse_options.corrupt_record_column = value.to_owned();
+                } else if key.eq_ignore_ascii_case("allowNumericLeadingZeros") {
+                    if value.eq_ignore_ascii_case("true") {
+                        parse_options.allow_numeric_leading_zeros = true;
+                    } else if value.eq_ignore_ascii_case("false") {
+                        parse_options.allow_numeric_leading_zeros = false;
+                    } else {
+                        return Err(DataFusionError::Execution(format!(
+                            "from_json option allowNumericLeadingZeros must be true or false, got {value:?}"
+                        )));
+                    }
                 } else if key.eq_ignore_ascii_case("multiLine")
                     || key.eq_ignore_ascii_case("encoding")
                 {

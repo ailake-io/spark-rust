@@ -195,9 +195,26 @@ async fn connect_unresolved_function_from_json_accepts_option_maps() {
             options,
         ],
     );
+    let numeric_leading_zeros = function(
+        "from_json",
+        vec![
+            string_literal("{\"id\":0007}"),
+            string_literal("struct<id:int>"),
+            function(
+                "map",
+                vec![
+                    string_literal("allowNumericLeadingZeros"),
+                    string_literal("true"),
+                ],
+            ),
+        ],
+    );
     let batches = ConnectSession::new()
         .execute_plan_batches(&proto::ExecutePlanRequest {
-            plan: Some(project_plan(sql_relation("SELECT 1"), vec![from_json])),
+            plan: Some(project_plan(
+                sql_relation("SELECT 1"),
+                vec![from_json, numeric_leading_zeros],
+            )),
             ..Default::default()
         })
         .await
@@ -219,4 +236,16 @@ async fn connect_unresolved_function_from_json_accepts_option_maps() {
         .expect("configured corrupt-record field should be STRING");
     assert_eq!(name.value(0), "kept");
     assert_eq!(corrupt.value(0), "{\"id\":\"bad\",\"name\":\"kept\"}");
+
+    let numeric = batches[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the requested numeric STRUCT");
+    let id = numeric
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("INT schema field");
+    assert_eq!(id.value(0), 7);
 }
