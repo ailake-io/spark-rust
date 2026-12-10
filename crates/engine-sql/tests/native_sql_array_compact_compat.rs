@@ -1,6 +1,9 @@
-use datafusion::arrow::array::{Array, Int32Array, ListArray};
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::array::{Array, Int32Array, LargeListArray, ListArray};
+use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::arrow::record_batch::RecordBatch;
 use engine_sql::NativeSession;
+use std::sync::Arc;
 
 #[tokio::test]
 async fn array_compact_removes_only_outer_null_elements() {
@@ -53,4 +56,56 @@ async fn array_compact_removes_only_outer_null_elements() {
     assert_eq!(nested_values.len(), 2);
     assert_eq!(nested_values.value_length(0), 2);
     assert!(nested_values.value(0).is_null(1));
+}
+
+#[tokio::test]
+async fn array_compact_preserves_large_list_type_and_null_arrays() {
+    let item_field = Arc::new(Field::new("item", DataType::Int32, true));
+    let values = Arc::new(Int32Array::from(vec![Some(1), None, Some(3), None]));
+    let input = LargeListArray::try_new(
+        Arc::clone(&item_field),
+        OffsetBuffer::new(ScalarBuffer::from(vec![0_i64, 3, 3, 4])),
+        values,
+        Some(NullBuffer::from(vec![true, false, true])),
+    )
+    .expect("LargeListArray input should be valid");
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "items",
+        input.data_type().clone(),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(input)])
+        .expect("LargeList batch should be valid");
+
+    let session = NativeSession::new();
+    session
+        .register_batch("large_list_input", batch)
+        .expect("register LargeList input");
+    let batches = session
+        .sql("SELECT array_compact(items) AS compacted FROM large_list_input")
+        .await
+        .expect("array_compact should plan for LargeList")
+        .collect()
+        .await
+        .expect("array_compact should execute for LargeList");
+
+    let batch = &batches[0];
+    assert!(matches!(
+        batch.column(0).data_type(),
+        DataType::LargeList(_)
+    ));
+    let output = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<LargeListArray>()
+        .expect("array_compact should preserve LargeList");
+    assert_eq!(output.value_length(0), 2);
+    assert!(output.is_null(1));
+    assert_eq!(output.value_length(2), 0);
+    let values = output
+        .values()
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("LargeList values should remain INT");
+    assert_eq!(values.values(), &[1, 3]);
 }
