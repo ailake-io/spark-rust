@@ -13,7 +13,7 @@ use datafusion::logical_expr::{
 };
 use sqlparser::ast::{
     DataType as SqlDataType, ExactNumberInfo, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArgumentList, FunctionArguments, Ident, ObjectName, TypedString, Value,
+    FunctionArgumentList, FunctionArguments, Ident, ObjectName, TypedString, UnaryOperator, Value,
 };
 use sqlparser::dialect::{Dialect, Precedence, SparkSqlDialect};
 use sqlparser::parser::{Parser, ParserError};
@@ -187,6 +187,19 @@ impl Dialect for SparkDialect {
                 value,
                 uses_odbc_syntax: false,
             })));
+        }
+        // Spark's `!` is `NOT` (same grammar rule); DataFusion cannot plan
+        // sqlparser's `BangNot`.
+        if parser.peek_token_ref().token == Token::ExclamationMark {
+            parser.next_token();
+            return Some(
+                parser
+                    .parse_subexpr(self.prec_value(Precedence::UnaryNot))
+                    .map(|expr| Expr::UnaryOp {
+                        op: UnaryOperator::Not,
+                        expr: Box::new(expr),
+                    }),
+            );
         }
         if parser.peek_token_ref().token != Token::Tilde {
             return None;
