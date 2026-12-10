@@ -102,6 +102,22 @@ fn default_spark_config_value(key: &str) -> Option<String> {
     ConnectSession::new().sql_session().get_spark_config(key)
 }
 
+/// Comandos SQL viram `CommandResult` (executados na análise); consultas não.
+// ponytail: decide pela primeira palavra; um parser completo só se surgir caso ambíguo.
+fn is_sql_command(query: &str) -> bool {
+    let first = query
+        .trim_start()
+        .trim_start_matches('(')
+        .split(|c: char| c.is_whitespace() || c == '(')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    !matches!(
+        first.as_str(),
+        "SELECT" | "WITH" | "VALUES" | "FROM" | "TABLE" | ""
+    )
+}
+
 fn schema_to_connect(schema: &Schema) -> proto::DataType {
     let fields = schema
         .fields()
@@ -605,9 +621,22 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                     },
                 )
             }
-            Some(proto::analyze_plan_request::Analyze::IsLocal(_)) => {
+            Some(proto::analyze_plan_request::Analyze::IsLocal(query)) => {
+                // `Dataset.isLocal`: o plano analisado é `LocalRelation` ou `CommandResult`.
+                let is_local = match query.plan.as_ref().and_then(|plan| plan.op_type.as_ref()) {
+                    Some(proto::plan::OpType::Root(root)) => match root.rel_type.as_ref() {
+                        Some(
+                            proto::relation::RelType::LocalRelation(_)
+                            | proto::relation::RelType::CachedLocalRelation(_)
+                            | proto::relation::RelType::ChunkedCachedLocalRelation(_),
+                        ) => true,
+                        Some(proto::relation::RelType::Sql(sql)) => is_sql_command(&sql.query),
+                        _ => false,
+                    },
+                    _ => false,
+                };
                 proto::analyze_plan_response::Result::IsLocal(
-                    proto::analyze_plan_response::IsLocal { is_local: true },
+                    proto::analyze_plan_response::IsLocal { is_local },
                 )
             }
             Some(proto::analyze_plan_request::Analyze::IsStreaming(_)) => {
@@ -1109,5 +1138,125 @@ mod tests {
         .unwrap()
         .into_inner();
         assert_eq!(response.pairs[0].value.as_deref(), Some("true"));
+    }
+
+    fn sql_plan(query: &str) -> proto::Plan {
+        relation_plan(proto::relation::RelType::Sql(proto::Sql {
+            query: query.into(),
+            ..Default::default()
+        }))
+    }
+
+    fn relation_plan(rel_type: proto::relation::RelType) -> proto::Plan {
+        proto::Plan {
+            op_type: Some(proto::plan::OpType::Root(proto::Relation {
+                common: None,
+                rel_type: Some(rel_type),
+            })),
+        }
+    }
+
+    async fn analyze(
+        server: &SparkConnectServer,
+        analyze: proto::analyze_plan_request::Analyze,
+    ) -> proto::analyze_plan_response::Result {
+        use proto::spark_connect_service_server::SparkConnectService;
+        server
+            .analyze_plan(Request::new(proto::AnalyzePlanRequest {
+                session_id: "analyze-test".into(),
+                analyze: Some(analyze),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .result
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn analyze_schema_tree_string_and_is_local_follow_spark() {
+        use proto::analyze_plan_request::{Analyze, IsLocal, Schema, TreeString};
+        use proto::analyze_plan_response::Result;
+        use proto::data_type::Kind;
+
+        let server = SparkConnectServer::new();
+        let plan = sql_plan("SELECT 14 AS age, CAST(NULL AS STRING) AS name");
+        let Result::Schema(schema) = analyze(
+            &server,
+            Analyze::Schema(Schema {
+                plan: Some(plan.clone()),
+            }),
+        )
+        .await
+        else {
+            panic!("schema response expected");
+        };
+        let Some(Kind::Struct(fields)) = schema.schema.unwrap().kind else {
+            panic!("struct schema expected");
+        };
+        let fields = fields
+            .fields
+            .iter()
+            .map(|field| {
+                (
+                    field.name.as_str(),
+                    matches!(
+                        field.data_type.as_ref().unwrap().kind,
+                        Some(Kind::Integer(_)) | Some(Kind::String(_))
+                    ),
+                    field.nullable,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(fields, [("age", true, false), ("name", true, true)]);
+
+        let Result::TreeString(tree) = analyze(
+            &server,
+            Analyze::TreeString(TreeString {
+                plan: Some(plan.clone()),
+                level: None,
+            }),
+        )
+        .await
+        else {
+            panic!("tree string response expected");
+        };
+        assert_eq!(
+            tree.tree_string,
+            "root\n |-- age: integer (nullable = false)\n |-- name: string (nullable = true)\n"
+        );
+
+        for (plan, expected) in [
+            (plan, false),
+            (
+                relation_plan(proto::relation::RelType::Range(proto::Range {
+                    end: 10,
+                    step: 1,
+                    ..Default::default()
+                })),
+                false,
+            ),
+            (
+                relation_plan(proto::relation::RelType::LocalRelation(
+                    proto::LocalRelation::default(),
+                )),
+                true,
+            ),
+            (sql_plan("SHOW TABLES"), true),
+            (sql_plan("  (SELECT 1)"), false),
+        ] {
+            let Result::IsLocal(local) = analyze(
+                &server,
+                Analyze::IsLocal(IsLocal {
+                    plan: Some(plan.clone()),
+                }),
+            )
+            .await
+            else {
+                panic!("isLocal response expected");
+            };
+            assert_eq!(local.is_local, expected, "{plan:?}");
+        }
     }
 }
