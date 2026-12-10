@@ -432,3 +432,59 @@ async fn merge_into_session_catalog_table_is_unsupported_like_spark() {
         .to_string();
     assert!(error.contains("[TABLE_OR_VIEW_NOT_FOUND]"), "{error}");
 }
+
+fn read_table(name: &str) -> proto::Relation {
+    relation(proto::relation::RelType::Read(proto::Read {
+        read_type: Some(proto::read::ReadType::NamedTable(proto::read::NamedTable {
+            unparsed_identifier: name.into(),
+            options: Default::default(),
+        })),
+        is_streaming: false,
+    }))
+}
+
+#[tokio::test]
+async fn temp_views_and_read_table_follow_spark() {
+    let dir = TempDir::new();
+    let session = ConnectSession::with_catalog(dir.0.join("wh"), None).unwrap();
+    // createOrReplaceTempView / registerTempTable (replace = true).
+    temp_view(&session, "v", "SELECT 1 AS a").await;
+    temp_view(&session, "v", "SELECT 2 AS a").await;
+    // createTempView (replace = false) com a view já existente.
+    let error = session
+        .execute_command(&proto::Command {
+            command_type: Some(proto::command::CommandType::CreateDataframeView(
+                proto::CreateDataFrameViewCommand {
+                    input: Some(sql_relation("SELECT 3 AS a")),
+                    name: "V".into(),
+                    is_global: false,
+                    replace: false,
+                },
+            )),
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("[TEMP_TABLE_OR_VIEW_ALREADY_EXISTS] Cannot create the temporary view `V` because it already exists."),
+        "{error}"
+    );
+    assert_eq!(
+        run(&session, read_table("v")).await.unwrap(),
+        ["| a |", "| 2 |"]
+    );
+
+    save_as_table(&session, "t", "SELECT CAST(7 AS INT) AS b", &[]).await;
+    for name in ["t", "default.t", "spark_catalog.default.t", "`default`.`t`"] {
+        assert_eq!(
+            run(&session, read_table(name)).await.unwrap(),
+            ["| b |", "| 7 |"],
+            "{name}"
+        );
+    }
+    let error = run(&session, read_table("nope")).await.unwrap_err();
+    assert!(
+        error.contains("[TABLE_OR_VIEW_NOT_FOUND] The table or view `nope` cannot be found."),
+        "{error}"
+    );
+}

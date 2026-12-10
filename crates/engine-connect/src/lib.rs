@@ -817,6 +817,20 @@ impl ConnectSession {
                 let query = self.plan_relation(input).await?;
                 if !view.is_global {
                     let key = view.name.to_lowercase();
+                    let exists = self
+                        .temp_views
+                        .lock()
+                        .map_err(|_| {
+                            ConnectError::UnsupportedPlan("temp view lock is poisoned".into())
+                        })?
+                        .contains(&key)
+                        && self.sql.table(&key).await.is_ok();
+                    if exists && !view.replace {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "[TEMP_TABLE_OR_VIEW_ALREADY_EXISTS] Cannot create the temporary view {} because it already exists. Choose a different name, drop or replace the existing view.",
+                            quote_sql_identifier(&view.name)
+                        )));
+                    }
                     let shadows_catalog_table = self
                         .catalog_registered
                         .lock()
@@ -4511,11 +4525,21 @@ impl ConnectSession {
                     self.query_from_cache(cached).await
                 }
                 Some(proto::relation::RelType::Read(read)) => match read.read_type.as_ref() {
-                    Some(proto::read::ReadType::NamedTable(table)) => self
-                        .sql
-                        .table(&table.unparsed_identifier)
-                        .await
-                        .map_err(ConnectError::Sql),
+                    Some(proto::read::ReadType::NamedTable(table)) => {
+                        // `spark.read.table`: view temporária, `db.t` ou `spark_catalog.db.t`.
+                        let name = &table.unparsed_identifier;
+                        let parts = parse_name_parts(name)?;
+                        let candidate = match parts.as_slice() {
+                            [catalog, database, table] if catalog == "spark_catalog" => {
+                                format!("{database}.{table}")
+                            }
+                            _ => name.clone(),
+                        };
+                        match self.sql.table(&candidate).await {
+                            Ok(query) => Ok(query),
+                            Err(_) => Err(Self::catalog_object_not_found(name, None)),
+                        }
+                    }
                     Some(proto::read::ReadType::DataSource(source)) => {
                         let format = source
                             .format
