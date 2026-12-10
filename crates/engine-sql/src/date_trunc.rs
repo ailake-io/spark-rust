@@ -6,13 +6,15 @@
 
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, TimeZone, Timelike};
 use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
-use datafusion::common::types::{NativeType, logical_string};
-use datafusion::common::{DataFusionError, Result, ScalarValue, utils::take_function_args};
+use datafusion::common::types::{logical_date, logical_string, NativeType};
+use datafusion::common::{utils::take_function_args, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::{
     Coercion, ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
-    Signature, TypeSignatureClass, Volatility,
+    Signature, TypeSignature, TypeSignatureClass, Volatility,
 };
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,26 +88,78 @@ impl TruncUnit {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug)]
 pub(crate) struct SparkDateTruncFunction {
     signature: Signature,
+    timestamp_type_ntz: Arc<AtomicBool>,
+    session_timezone: Option<Arc<str>>,
+}
+
+impl PartialEq for SparkDateTruncFunction {
+    fn eq(&self, other: &Self) -> bool {
+        self.signature == other.signature
+            && self.session_timezone == other.session_timezone
+            && Arc::ptr_eq(&self.timestamp_type_ntz, &other.timestamp_type_ntz)
+    }
+}
+
+impl Eq for SparkDateTruncFunction {}
+
+impl Hash for SparkDateTruncFunction {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.signature.hash(state);
+        self.session_timezone.hash(state);
+        (Arc::as_ptr(&self.timestamp_type_ntz) as usize).hash(state);
+    }
 }
 
 impl SparkDateTruncFunction {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(
+        timestamp_type_ntz: Arc<AtomicBool>,
+        session_timezone: Option<String>,
+    ) -> Self {
+        let session_timezone = session_timezone.map(Arc::from);
+        let string_target_timezone = if timestamp_type_ntz.load(Ordering::Relaxed) {
+            None
+        } else {
+            session_timezone.clone()
+        };
         Self {
-            signature: Signature::coercible(
+            signature: Signature::one_of(
                 vec![
-                    Coercion::new_exact(TypeSignatureClass::Native(logical_string())),
-                    Coercion::new_implicit(
-                        TypeSignatureClass::Timestamp,
-                        vec![TypeSignatureClass::Native(logical_string())],
-                        NativeType::Timestamp(TimeUnit::Microsecond, None),
-                    ),
+                    TypeSignature::Coercible(vec![
+                        Coercion::new_exact(TypeSignatureClass::Native(logical_string())),
+                        Coercion::new_implicit(
+                            TypeSignatureClass::Timestamp,
+                            vec![TypeSignatureClass::Native(logical_string())],
+                            NativeType::Timestamp(TimeUnit::Microsecond, string_target_timezone),
+                        ),
+                    ]),
+                    // Spark's timestamp truncation implicitly casts DATE to the
+                    // session's generic TIMESTAMP type. Keep DATE as an exact
+                    // input here so the result can honor timestampType (LTZ/NTZ)
+                    // instead of DataFusion's fixed NTZ coercion target.
+                    TypeSignature::Coercible(vec![
+                        Coercion::new_exact(TypeSignatureClass::Native(logical_string())),
+                        Coercion::new_exact(TypeSignatureClass::Native(logical_date())),
+                    ]),
                 ],
                 Volatility::Immutable,
             ),
+            timestamp_type_ntz,
+            session_timezone,
         }
+    }
+
+    fn date_return_type(&self) -> DataType {
+        DataType::Timestamp(
+            TimeUnit::Microsecond,
+            if self.timestamp_type_ntz.load(Ordering::Relaxed) {
+                None
+            } else {
+                self.session_timezone.clone()
+            },
+        )
     }
 
     fn timestamp_value(
@@ -161,6 +215,35 @@ impl SparkDateTruncFunction {
             TimeUnit::Nanosecond => ScalarValue::TimestampNanosecond(Some(output_raw), timezone),
         })
     }
+
+    fn date_value(
+        &self,
+        days_since_epoch: i64,
+        unit: TruncUnit,
+        session_timezone: Option<&str>,
+    ) -> Result<ScalarValue> {
+        let date = NaiveDate::from_ymd_opt(1970, 1, 1)
+            .and_then(|epoch| epoch.checked_add_signed(Duration::days(days_since_epoch)))
+            .ok_or_else(|| DataFusionError::Execution("date_trunc date out of range".into()))?;
+        let midnight = date
+            .and_hms_opt(0, 0, 0)
+            .ok_or_else(|| DataFusionError::Execution("date_trunc date out of range".into()))?;
+        let truncated = unit.truncate(midnight)?;
+        if self.timestamp_type_ntz.load(Ordering::Relaxed) {
+            Ok(ScalarValue::TimestampMicrosecond(
+                Some(truncated.and_utc().timestamp_micros()),
+                None,
+            ))
+        } else {
+            let timezone_name = session_timezone.unwrap_or("UTC");
+            let timezone = parse_timezone(timezone_name)?;
+            let instant = local_to_instant(truncated, &timezone)?;
+            Ok(ScalarValue::TimestampMicrosecond(
+                Some(instant.timestamp_micros()),
+                self.session_timezone.clone(),
+            ))
+        }
+    }
 }
 
 impl ScalarUDFImpl for SparkDateTruncFunction {
@@ -172,19 +255,29 @@ impl ScalarUDFImpl for SparkDateTruncFunction {
         &self.signature
     }
 
+    fn with_updated_config(&self, config: &datafusion::config::ConfigOptions) -> Option<ScalarUDF> {
+        Some(ScalarUDF::new_from_impl(Self::new(
+            Arc::clone(&self.timestamp_type_ntz),
+            config
+                .execution
+                .time_zone
+                .as_ref()
+                .map(|timezone| timezone.as_str().to_owned()),
+        )))
+    }
+
     fn return_type(&self, args: &[DataType]) -> Result<DataType> {
         if args.len() != 2 {
             return Err(DataFusionError::Plan(
                 "date_trunc expects a unit and a timestamp".into(),
             ));
         }
-        if matches!(&args[1], DataType::Timestamp(_, _)) {
-            Ok(args[1].clone())
-        } else {
-            Err(DataFusionError::Plan(format!(
-                "date_trunc expects a timestamp, got {}",
-                args[1]
-            )))
+        match &args[1] {
+            DataType::Timestamp(_, _) => Ok(args[1].clone()),
+            DataType::Date32 | DataType::Date64 => Ok(self.date_return_type()),
+            other => Err(DataFusionError::Plan(format!(
+                "date_trunc expects a timestamp or date, got {other}"
+            ))),
         }
     }
 
@@ -237,11 +330,20 @@ impl ScalarUDFImpl for SparkDateTruncFunction {
             ));
         }
         let timestamp_type = args.args[1].data_type();
-        let DataType::Timestamp(time_unit, _) = timestamp_type else {
-            return Err(DataFusionError::Plan(format!(
-                "date_trunc expects a timestamp, got {timestamp_type}"
-            )));
+        let date_input = matches!(&timestamp_type, DataType::Date32 | DataType::Date64);
+        let output_type = if date_input {
+            self.date_return_type()
+        } else {
+            timestamp_type.clone()
         };
+        if !matches!(
+            &timestamp_type,
+            DataType::Timestamp(_, _) | DataType::Date32 | DataType::Date64
+        ) {
+            return Err(DataFusionError::Plan(format!(
+                "date_trunc expects a timestamp or date, got {timestamp_type}"
+            )));
+        }
         let scalar = args
             .args
             .iter()
@@ -253,7 +355,7 @@ impl ScalarUDFImpl for SparkDateTruncFunction {
         };
         let units = args.args[0].to_array(rows)?;
         let values = args.args[1].to_array(rows)?;
-        let null_value = ScalarValue::try_from(&timestamp_type)?;
+        let null_value = ScalarValue::try_from(&output_type)?;
         let session_timezone = args
             .config_options
             .execution
@@ -282,19 +384,18 @@ impl ScalarUDFImpl for SparkDateTruncFunction {
                 if value.is_null() {
                     return Ok(null_value.clone());
                 }
-                let result = Self::timestamp_value(&value, unit, session_timezone.as_deref())?;
-                if result.data_type()
-                    != DataType::Timestamp(
-                        time_unit,
-                        match &value {
-                            ScalarValue::TimestampSecond(_, tz)
-                            | ScalarValue::TimestampMillisecond(_, tz)
-                            | ScalarValue::TimestampMicrosecond(_, tz)
-                            | ScalarValue::TimestampNanosecond(_, tz) => tz.clone(),
-                            _ => None,
-                        },
-                    )
-                {
+                let result = match value {
+                    ScalarValue::Date32(Some(days)) => {
+                        self.date_value(i64::from(days), unit, session_timezone.as_deref())?
+                    }
+                    ScalarValue::Date64(Some(milliseconds)) => self.date_value(
+                        milliseconds.div_euclid(86_400_000),
+                        unit,
+                        session_timezone.as_deref(),
+                    )?,
+                    value => Self::timestamp_value(&value, unit, session_timezone.as_deref())?,
+                };
+                if result.data_type() != output_type {
                     return Err(DataFusionError::Internal(
                         "date_trunc returned an unexpected timestamp type".into(),
                     ));
@@ -469,6 +570,12 @@ fn parse_fixed_offset(value: &str) -> Option<chrono::FixedOffset> {
     chrono::FixedOffset::east_opt(sign * (hours * 3600 + minutes * 60))
 }
 
-pub(crate) fn udf() -> ScalarUDF {
-    ScalarUDF::new_from_impl(SparkDateTruncFunction::new())
+pub(crate) fn udf(
+    timestamp_type_ntz: Arc<AtomicBool>,
+    session_timezone: Option<String>,
+) -> ScalarUDF {
+    ScalarUDF::new_from_impl(SparkDateTruncFunction::new(
+        timestamp_type_ntz,
+        session_timezone,
+    ))
 }

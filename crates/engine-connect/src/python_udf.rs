@@ -370,6 +370,8 @@ try:
         else:
             result_array = pa.array([result], type=output_type, from_pandas=True)
     elif eval_type == 101:
+        # SQL_ARROW_BATCHED_UDF uses Arrow for transport, but keeps ordinary
+        # Python UDF call semantics: invoke the callable once per input row.
         results = []
         with contextlib.redirect_stdout(sys.stderr):
             for row_index in range(table.num_rows):

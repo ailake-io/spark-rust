@@ -870,15 +870,13 @@ where
         fraction: f64,
         seed: i64,
     ) -> Result<Self, RddError> {
-        // Spark's BernoulliSampler and PoissonSampler tolerate a 1e-6
-        // floating-point margin around their lower/upper bounds. Fractions
-        // inside that margin are then handled by the sampler's <=0 / >=1
-        // branches. Keep rejecting non-finite values because the Rust Poisson
-        // implementation cannot represent their Commons Math behavior.
-        let below_spark_sampling_tolerance = fraction < -1e-6;
+        // RDD.sample validates fraction >= 0 before constructing a sampler.
+        // BernoulliSampler and PoissonSampler have their own 1e-6 tolerance,
+        // but that tolerance cannot make a negative value valid through this
+        // public RDD API. The upper tolerance applies only to BernoulliSampler.
         let above_spark_bernoulli_tolerance = !with_replacement && fraction > 1.0 + 1e-6;
         if !fraction.is_finite()
-            || below_spark_sampling_tolerance
+            || fraction < 0.0
             || above_spark_bernoulli_tolerance
         {
             return Err(RddError::InvalidSamplingFraction);
@@ -1561,6 +1559,12 @@ where
             .partition_count
             .checked_mul(other.partition_count)
             .ok_or(RddError::PartitionCountOverflow)?;
+        // Spark stores the resulting CartesianRDD partition count in an
+        // `Array[Partition]` indexed by signed Int and rejects products above
+        // Int.MaxValue before constructing its partitions.
+        if partition_count > i32::MAX as usize {
+            return Err(RddError::PartitionCountOverflow);
+        }
         let left = self.clone();
         let right = other.clone();
         let right_partitions = other.partition_count;

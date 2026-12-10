@@ -356,39 +356,59 @@ fn run_worker(
                 "could not start Python mapInBatch worker for {name} using {executable:?}: {error}"
             ))
         })?;
-    {
-        let mut stdin = child.stdin.take().ok_or_else(|| {
-            ConnectError::UnsupportedPlan(format!(
-                "Python mapInBatch worker stdin unavailable for {name}"
-            ))
-        })?;
-        for byte in command {
-            write!(stdin, "{byte:02x}").map_err(|error| {
-                ConnectError::UnsupportedPlan(format!(
-                    "could not send Python mapInBatch command for {name}: {error}"
-                ))
-            })?;
-        }
-        writeln!(stdin).map_err(|error| {
-            ConnectError::UnsupportedPlan(format!(
-                "could not terminate Python mapInBatch command for {name}: {error}"
-            ))
-        })?;
-        write_frame(&mut stdin, input_ipc, name)?;
-        write_frame(&mut stdin, schema_ipc, name)?;
-    }
-    let output = child.wait_with_output().map_err(|error| {
+    let stdin = child.stdin.take().ok_or_else(|| {
         ConnectError::UnsupportedPlan(format!(
-            "could not wait for Python mapInBatch worker {name}: {error}"
+            "Python mapInBatch worker stdin unavailable for {name}"
         ))
     })?;
+    // Send input concurrently with draining stdout/stderr. A worker can fail
+    // before consuming its Arrow frames (for example, on a Python version or
+    // import error). Waiting for all stdin writes first can then return only a
+    // broken-pipe error and hide the Python exception that Spark users need.
+    let (output, input_result) = std::thread::scope(|scope| {
+        let input_writer = scope.spawn(move || -> Result<(), String> {
+            let mut stdin = stdin;
+            for byte in command {
+                write!(stdin, "{byte:02x}").map_err(|error| {
+                    format!("could not send Python mapInBatch command: {error}")
+                })?;
+            }
+            writeln!(stdin).map_err(|error| {
+                format!("could not terminate Python mapInBatch command: {error}")
+            })?;
+            write_frame(&mut stdin, input_ipc, name).map_err(|error| error.to_string())?;
+            write_frame(&mut stdin, schema_ipc, name).map_err(|error| error.to_string())?;
+            Ok(())
+        });
+        let output = child.wait_with_output().map_err(|error| {
+            ConnectError::UnsupportedPlan(format!(
+                "could not wait for Python mapInBatch worker {name}: {error}"
+            ))
+        })?;
+        let input_result = input_writer.join().map_err(|_| {
+            ConnectError::UnsupportedPlan(format!(
+                "Python mapInBatch worker input thread panicked for {name}"
+            ))
+        })?;
+        Ok::<_, ConnectError>((output, input_result))
+    })?;
     if !output.status.success() {
+        let input_detail = input_result
+            .err()
+            .map(|error| format!("; input delivery also failed: {error}"))
+            .unwrap_or_default();
         return Err(ConnectError::UnsupportedPlan(format!(
-            "Python mapInBatch worker {name} failed ({}): {}",
+            "Python mapInBatch worker {name} failed ({}): {}{}",
             output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
+            String::from_utf8_lossy(&output.stderr).trim(),
+            input_detail
         )));
     }
+    input_result.map_err(|error| {
+        ConnectError::UnsupportedPlan(format!(
+            "could not send input to Python mapInBatch worker {name}: {error}"
+        ))
+    })?;
     if output.stdout.len() > MAX_PARTITION_ARROW_BYTES {
         return Err(ConnectError::UnsupportedPlan(format!(
             "Python mapInBatch worker {name} output exceeds local IPC limit of {MAX_PARTITION_ARROW_BYTES} bytes"
@@ -414,4 +434,28 @@ fn write_frame(output: &mut impl Write, bytes: &[u8], name: &str) -> Result<(), 
         ))
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_worker;
+
+    #[test]
+    fn reports_python_worker_startup_error_instead_of_broken_pipe() {
+        // The worker exits immediately on the deliberate version mismatch,
+        // while the Rust side still has a large Arrow frame to send. Preserve
+        // the Python traceback even if the pipe writer observes EPIPE.
+        let error = run_worker(
+            "early_exit",
+            b"invalid cloudpickle payload",
+            "0.0",
+            207,
+            &vec![0; 8 * 1024 * 1024],
+            &[],
+        )
+        .expect_err("deliberate worker version mismatch should fail");
+        let message = error.to_string();
+        assert!(message.contains("Python mapInBatch worker early_exit failed"));
+        assert!(message.contains("Python version mismatch"));
+    }
 }

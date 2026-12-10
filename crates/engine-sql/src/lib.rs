@@ -79,6 +79,7 @@ mod window_rank_types;
 
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::ScalarValue;
+use datafusion::common::config::CsvOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::dataframe::DataFrameWriteOptions;
 use datafusion::datasource::MemTable;
@@ -6067,18 +6068,22 @@ impl ScalarUDFImpl for ConvertTimezoneFunction {
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null
             )
         };
+        let is_source_timestamp = |value: &DataType| match value {
+            DataType::Null
+            | DataType::Date32
+            | DataType::Date64
+            | DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View => true,
+            // Spark's input is TIMESTAMP_NTZ. A timezone-bearing Arrow
+            // timestamp represents LTZ and must not be silently reinterpreted
+            // as a wall-clock timestamp.
+            DataType::Timestamp(_, timezone) => timezone.is_none(),
+            _ => false,
+        };
         if !is_string(target_zone)
             || source_zone.is_some_and(|source| !is_string(source))
-            || !matches!(
-                source_timestamp,
-                DataType::Null
-                    | DataType::Date32
-                    | DataType::Date64
-                    | DataType::Timestamp(_, _)
-                    | DataType::Utf8
-                    | DataType::LargeUtf8
-                    | DataType::Utf8View
-            )
+            || !is_source_timestamp(source_timestamp)
         {
             return Err(DataFusionError::Plan("convert_timezone expects string timezone arguments and a timestamp without timezone".into()));
         }
@@ -6120,7 +6125,11 @@ impl ScalarUDFImpl for ConvertTimezoneFunction {
                 let offset = if row_args.args.len() == 3 { 1 } else { 0 };
                 let source_zone = if offset == 1 {
                     match &row_args.args[0] {
-                        ColumnarValue::Scalar(value) if value.is_null() => session_timezone.clone(),
+                        ColumnarValue::Scalar(value) if value.is_null() => {
+                            return Ok(ColumnarValue::Scalar(
+                                datafusion::common::ScalarValue::TimestampMicrosecond(None, None),
+                            ));
+                        }
                         ColumnarValue::Scalar(value) => scalar_to_string(value)?,
                         ColumnarValue::Array(_) => {
                             return Err(DataFusionError::Internal(
@@ -6159,7 +6168,7 @@ impl ScalarUDFImpl for ConvertTimezoneFunction {
                     ));
                 }
                 let local_source = scalar_to_local_datetime(source_value, &session_timezone)?;
-                let epoch_micros = local_timestamp_micros(&local_source, &source_zone)?;
+                let epoch_micros = convert_timezone_local_to_utc_micros(&local_source, &source_zone)?;
                 let instant =
                     chrono::DateTime::from_timestamp_micros(epoch_micros).ok_or_else(|| {
                         DataFusionError::Execution(
@@ -6184,6 +6193,69 @@ impl ScalarUDFImpl for ConvertTimezoneFunction {
                 ))
             },
         )
+    }
+}
+
+/// Resolve a wall-clock timestamp in a source zone with Java/Spark `atZone`
+/// behavior: overlaps choose the earlier offset and gaps shift forward by the
+/// transition's offset change.
+fn convert_timezone_local_to_utc_micros(
+    local: &chrono::NaiveDateTime,
+    timezone_name: &str,
+) -> datafusion::common::Result<i64> {
+    use chrono::{Offset, TimeZone};
+    use chrono_tz::Tz;
+
+    let timezone_name = timezone_name.trim();
+    if let Some(offset) = parse_fixed_offset(timezone_name) {
+        return offset
+            .from_local_datetime(local)
+            .single()
+            .map(|timestamp| timestamp.timestamp_micros())
+            .ok_or_else(|| {
+                DataFusionError::Execution("invalid timezone offset".into())
+            });
+    }
+    let timezone = timezone_name.parse::<Tz>().map_err(|_| {
+        DataFusionError::Execution(format!("invalid timezone identifier: {timezone_name}"))
+    })?;
+    match timezone.from_local_datetime(local) {
+        chrono::LocalResult::Single(timestamp) => Ok(timestamp.timestamp_micros()),
+        chrono::LocalResult::Ambiguous(earlier, _) => Ok(earlier.timestamp_micros()),
+        chrono::LocalResult::None => {
+            let before_local = local
+                .checked_sub_signed(chrono::TimeDelta::days(1))
+                .ok_or_else(|| DataFusionError::Execution("local timestamp is out of range".into()))?;
+            let after_local = local
+                .checked_add_signed(chrono::TimeDelta::days(1))
+                .ok_or_else(|| DataFusionError::Execution("local timestamp is out of range".into()))?;
+            let before_offset = timezone
+                .from_local_datetime(&before_local)
+                .earliest()
+                .map(|timestamp| timestamp.offset().fix().local_minus_utc())
+                .ok_or_else(|| DataFusionError::Execution("could not resolve timezone before DST gap".into()))?;
+            let after_offset = timezone
+                .from_local_datetime(&after_local)
+                .earliest()
+                .map(|timestamp| timestamp.offset().fix().local_minus_utc())
+                .ok_or_else(|| DataFusionError::Execution("could not resolve timezone after DST gap".into()))?;
+            let gap_seconds = after_offset - before_offset;
+            if gap_seconds <= 0 {
+                return Err(DataFusionError::Execution(
+                    "local timestamp falls in an unresolved timezone gap".into(),
+                ));
+            }
+            let shifted_local = local
+                .checked_add_signed(chrono::TimeDelta::seconds(i64::from(gap_seconds)))
+                .ok_or_else(|| DataFusionError::Execution("shifted timestamp is out of range".into()))?;
+            match timezone.from_local_datetime(&shifted_local) {
+                chrono::LocalResult::Single(timestamp) => Ok(timestamp.timestamp_micros()),
+                chrono::LocalResult::Ambiguous(earlier, _) => Ok(earlier.timestamp_micros()),
+                chrono::LocalResult::None => Err(DataFusionError::Execution(
+                    "could not resolve shifted timestamp after DST gap".into(),
+                )),
+            }
+        }
     }
 }
 
@@ -8842,11 +8914,16 @@ impl ScalarUDFImpl for MakeTimestampFunction {
 
     fn return_type(
         &self,
-        _arg_types: &[datafusion::arrow::datatypes::DataType],
+        arg_types: &[datafusion::arrow::datatypes::DataType],
     ) -> datafusion::common::Result<datafusion::arrow::datatypes::DataType> {
+        // Spark's date/time overload is `MakeTimestampFromDateTime`, whose result is
+        // always TIMESTAMP_LTZ. Only the numeric year/month/day overload follows
+        // spark.sql.timestampType.
+        let timestamp_type_ntz = arg_types.len() > 3
+            && self.timestamp_type_ntz.load(Ordering::Relaxed);
         Ok(datafusion::arrow::datatypes::DataType::Timestamp(
             datafusion::arrow::datatypes::TimeUnit::Microsecond,
-            if self.timestamp_type_ntz.load(Ordering::Relaxed) {
+            if timestamp_type_ntz {
                 None
             } else {
                 self.session_timezone.as_deref().map(Arc::from)
@@ -8899,7 +8976,13 @@ impl ScalarUDFImpl for MakeTimestampFunction {
                 datafusion::common::ScalarValue::Time64Microsecond(Some(0)),
             ));
         }
-        if self.timestamp_type_ntz.load(Ordering::Relaxed) {
+        // `make_timestamp(date[, time[, timezone]])` is always LTZ in Spark 4.3,
+        // even when the session's default timestampType is NTZ. Numeric field
+        // overloads alone follow timestampType.
+        if original_len <= 3 && original_len > 0 {
+            MakeTimestampLtzFunction::new_with_config(self.tolerant, &args.config_options)
+                .invoke_with_args(args)
+        } else if self.timestamp_type_ntz.load(Ordering::Relaxed) {
             if has_timezone {
                 args.args.pop();
             }
@@ -17101,7 +17184,10 @@ impl NativeSession {
             "locate",
         )));
         context.deregister_udf("date_trunc");
-        context.register_udf(date_trunc::udf());
+        context.register_udf(date_trunc::udf(
+            Arc::clone(&timestamp_type_ntz),
+            session_timezone.clone(),
+        ));
         context.register_udf(ScalarUDF::new_from_impl(MonthsBetweenFunction::new()));
         context.register_udf(ScalarUDF::new_from_impl(DateFormatFunction::new()));
         context.register_udf(ScalarUDF::new_from_impl(FromUnixTimeFunction::new()));
@@ -17626,6 +17712,22 @@ impl NativeSession {
                 }
             };
             self.timestamp_type_ntz.store(use_ntz, Ordering::Relaxed);
+            let session_timezone = {
+                let state_ref = self.context.state_ref();
+                let state = state_ref.read();
+                state
+                    .config()
+                    .options()
+                    .execution
+                    .time_zone
+                    .as_ref()
+                    .map(|timezone| timezone.as_str().to_owned())
+            };
+            self.context.deregister_udf("date_trunc");
+            self.context.register_udf(date_trunc::udf(
+                Arc::clone(&self.timestamp_type_ntz),
+                session_timezone,
+            ));
             return Ok(());
         }
         if key == "spark.sql.timestampNanosTypes.enabled" {
@@ -19145,6 +19247,20 @@ impl NativeQuery {
         partition_by: Vec<String>,
         sort_by: Vec<String>,
     ) -> Result<Vec<RecordBatch>> {
+        self.write_to_path_with_options(format, path, partition_by, sort_by, None)
+            .await
+    }
+
+    /// Grava em formato nativo com opções de writer suportadas pelo DataFusion.
+    /// Para CSV, `None` mantém o default do Spark, `header=false`.
+    pub async fn write_to_path_with_options(
+        &self,
+        format: &str,
+        path: &str,
+        partition_by: Vec<String>,
+        sort_by: Vec<String>,
+        csv_options: Option<CsvOptions>,
+    ) -> Result<Vec<RecordBatch>> {
         let text_layout_supported = partition_by.is_empty() && sort_by.is_empty();
         let sort_by = sort_by
             .iter()
@@ -19156,7 +19272,15 @@ impl NativeQuery {
             .with_sort_by(sort_by);
         match format.to_ascii_lowercase().as_str() {
             "parquet" => self.0.clone().write_parquet(path, options, None).await,
-            "csv" => self.0.clone().write_csv(path, options, None).await,
+            "csv" => {
+                let csv_options = csv_options.unwrap_or_else(|| {
+                    CsvOptions::default().with_has_header(false)
+                });
+                self.0
+                    .clone()
+                    .write_csv(path, options, Some(csv_options))
+                    .await
+            }
             "json" => self.0.clone().write_json(path, options, None).await,
             "text" if text_layout_supported => self.write_text(path, "\n").await,
             "text" => Err(DataFusionError::Plan(

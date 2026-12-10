@@ -1087,6 +1087,12 @@ impl ConnectSession {
             )));
         }
 
+        let csv_options = if format == "csv" {
+            Some(csv_writer_options(&write.options)?)
+        } else {
+            None
+        };
+
         let (text_line_sep, text_compression) = if format == "text" {
             for key in write.options.keys() {
                 if !key.eq_ignore_ascii_case("lineSep") && !key.eq_ignore_ascii_case("compression")
@@ -1108,6 +1114,8 @@ impl ConnectSession {
                 .find(|(key, _)| key.eq_ignore_ascii_case("compression"))
                 .map(|(_, value)| value.as_str());
             (line_sep, compression)
+        } else if format == "csv" {
+            ("\n", None)
         } else {
             if !write.options.is_empty() {
                 let mut names = write.options.keys().cloned().collect::<Vec<_>>();
@@ -1232,11 +1240,12 @@ impl ConnectSession {
             }
         } else if format != "orc" {
             query
-                .write_to_path(
+                .write_to_path_with_options(
                     &format,
                     local_path,
                     write.partitioning_columns.clone(),
                     write.sort_column_names.clone(),
+                    csv_options,
                 )
                 .await?;
         }
@@ -3618,11 +3627,11 @@ impl ConnectSession {
                         .input
                         .as_ref()
                         .ok_or_else(|| ConnectError::UnsupportedPlan("Drop has no input".into()))?;
-                    let mut columns = drop.column_names.clone();
+                    let mut expression_columns = Vec::with_capacity(drop.columns.len());
                     for expression in &drop.columns {
                         match expression.expr_type.as_ref() {
                             Some(proto::expression::ExprType::UnresolvedAttribute(attribute)) => {
-                                columns.push(attribute.unparsed_identifier.clone());
+                                expression_columns.push(attribute.unparsed_identifier.clone());
                             }
                             _ => {
                                 return Err(ConnectError::UnsupportedPlan(
@@ -3631,10 +3640,52 @@ impl ConnectSession {
                             }
                         }
                     }
-                    self.plan_relation(input)
-                        .await?
-                        .drop_columns(&columns)
-                        .map_err(ConnectError::Sql)
+                    let query = self.plan_relation(input).await?;
+                    let case_sensitive = self
+                        .sql
+                        .get_spark_config("spark.sql.caseSensitive")
+                        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+                    let schema = query.arrow_schema();
+                    let mut columns = drop
+                        .column_names
+                        .iter()
+                        .flat_map(|name| {
+                            schema
+                                .fields()
+                                .iter()
+                                .filter(|field| {
+                                    spark_identifier_matches(field.name(), name, case_sensitive)
+                                })
+                                .map(|field| field.name().clone())
+                        })
+                        .collect::<std::collections::HashSet<_>>();
+                    for name in expression_columns {
+                        let matches = schema
+                            .fields()
+                            .iter()
+                            .filter(|field| {
+                                spark_identifier_matches(field.name(), &name, case_sensitive)
+                            })
+                            .collect::<Vec<_>>();
+                        match matches.as_slice() {
+                            [field] => {
+                                columns.insert(field.name().clone());
+                            }
+                            [] => {}
+                            _ => {
+                                return Err(ConnectError::UnsupportedPlan(format!(
+                                    "Drop column expression {name:?} is ambiguous under spark.sql.caseSensitive={case_sensitive}"
+                                )));
+                            }
+                        }
+                    }
+                    if columns.is_empty() {
+                        Ok(query)
+                    } else {
+                        query
+                            .drop_columns(&columns.into_iter().collect::<Vec<_>>())
+                            .map_err(ConnectError::Sql)
+                    }
                 }
                 Some(proto::relation::RelType::FillNa(fill)) => {
                     let input = fill.input.as_ref().ok_or_else(|| {
@@ -6020,6 +6071,66 @@ fn parse_option_char(name: &str, value: &str) -> Result<Option<u8>, ConnectError
         )));
     }
     Ok(Some(byte))
+}
+
+fn csv_writer_options(
+    options: &HashMap<String, String>,
+) -> Result<datafusion::common::config::CsvOptions, ConnectError> {
+    const SUPPORTED: &[&str] = &["header", "sep", "delimiter", "quote", "escape", "nullvalue"];
+    let mut normalized = HashMap::with_capacity(options.len());
+    for (name, value) in options {
+        let key = name.to_ascii_lowercase();
+        if normalized.insert(key.clone(), value.as_str()).is_some() {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "CSV writer option {name:?} duplicates another option case-insensitively"
+            )));
+        }
+    }
+    let mut unsupported = normalized
+        .keys()
+        .filter(|name| !SUPPORTED.contains(&name.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    unsupported.sort();
+    if !unsupported.is_empty() {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "native CSV writer does not support options: {}",
+            unsupported.join(", ")
+        )));
+    }
+
+    if let (Some(sep), Some(delimiter)) = (normalized.get("sep"), normalized.get("delimiter")) {
+        if sep != delimiter {
+            return Err(ConnectError::UnsupportedPlan(
+                "CSV writer options sep and delimiter must have the same value when both are set"
+                    .into(),
+            ));
+        }
+    }
+    let separator = normalized
+        .get("sep")
+        .or_else(|| normalized.get("delimiter"))
+        .copied()
+        .unwrap_or(",");
+    let delimiter = parse_option_char("sep", separator)?.ok_or_else(|| {
+        ConnectError::UnsupportedPlan("CSV writer option sep cannot be empty".into())
+    })?;
+    let quote = match normalized.get("quote") {
+        Some(value) => parse_option_char("quote", value)?.unwrap_or(0),
+        None => b'"',
+    };
+    let escape = match normalized.get("escape") {
+        Some(value) => parse_option_char("escape", value)?,
+        None => Some(b'\\'),
+    };
+    let header = option_bool(&normalized, "header")?.unwrap_or(false);
+    let mut writer_options = datafusion::common::config::CsvOptions::default()
+        .with_has_header(header)
+        .with_delimiter(delimiter)
+        .with_quote(quote)
+        .with_escape(escape);
+    writer_options.null_value = normalized.get("nullvalue").map(|value| (*value).to_owned());
+    Ok(writer_options)
 }
 
 fn validate_csv_options(options: &HashMap<String, &str>) -> Result<(), ConnectError> {
