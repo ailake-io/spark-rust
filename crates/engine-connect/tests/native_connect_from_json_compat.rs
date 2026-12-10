@@ -198,7 +198,7 @@ async fn connect_unresolved_function_from_json_accepts_option_maps() {
     let numeric_leading_zeros = function(
         "from_json",
         vec![
-            string_literal("{/*comment*/\"id\":0007}"),
+            string_literal("{/*comment*/id:0007}"),
             string_literal("struct<id:int>"),
             function(
                 "map",
@@ -206,6 +206,8 @@ async fn connect_unresolved_function_from_json_accepts_option_maps() {
                     string_literal("allowNumericLeadingZeros"),
                     string_literal("true"),
                     string_literal("allowComments"),
+                    string_literal("true"),
+                    string_literal("allowUnquotedFieldNames"),
                     string_literal("true"),
                 ],
             ),

@@ -27,6 +27,7 @@ struct JsonParseOptions {
     allow_single_quotes: bool,
     allow_numeric_leading_zeros: bool,
     allow_comments: bool,
+    allow_unquoted_field_names: bool,
     corrupt_record_column: String,
 }
 
@@ -37,6 +38,7 @@ impl Default for JsonParseOptions {
             allow_single_quotes: true,
             allow_numeric_leading_zeros: false,
             allow_comments: false,
+            allow_unquoted_field_names: false,
             corrupt_record_column: "_corrupt_record".to_owned(),
         }
     }
@@ -141,6 +143,11 @@ fn parse_json_array_with_options(
         strip_json_comments(input)
     } else {
         input.to_owned()
+    };
+    let normalized_input = if options.allow_unquoted_field_names {
+        quote_unquoted_json_field_names(&normalized_input)
+    } else {
+        normalized_input
     };
     let normalized_input = if options.allow_single_quotes {
         normalize_single_quoted_json(&normalized_input)
@@ -407,6 +414,97 @@ fn strip_json_comments(input: &str) -> String {
         index += 1;
     }
     output
+}
+
+fn quote_unquoted_json_field_names(input: &str) -> String {
+    let characters = input.chars().collect::<Vec<_>>();
+    let mut output = String::with_capacity(input.len());
+    let mut object_stack = Vec::new();
+    let mut expect_key_stack = Vec::new();
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    let mut escaped = false;
+    let mut index = 0;
+    while index < characters.len() {
+        let current = characters[index];
+        if in_single_quote || in_double_quote {
+            output.push(current);
+            if escaped {
+                escaped = false;
+            } else if current == '\\' {
+                escaped = true;
+            } else if in_single_quote && current == '\'' {
+                in_single_quote = false;
+            } else if in_double_quote && current == '"' {
+                in_double_quote = false;
+            }
+            index += 1;
+            continue;
+        }
+
+        if object_stack.last() == Some(&true)
+            && expect_key_stack.last() == Some(&true)
+            && is_unquoted_field_name_char(current)
+        {
+            let start = index;
+            while characters
+                .get(index)
+                .is_some_and(|character| is_unquoted_field_name_char(*character))
+            {
+                index += 1;
+            }
+            let mut colon = index;
+            while characters
+                .get(colon)
+                .is_some_and(|character| character.is_ascii_whitespace())
+            {
+                colon += 1;
+            }
+            if characters.get(colon) == Some(&':') {
+                output.push('"');
+                output.extend(characters[start..index].iter());
+                output.push('"');
+            } else {
+                output.extend(characters[start..index].iter());
+            }
+            continue;
+        }
+
+        match current {
+            '"' => in_double_quote = true,
+            '\'' => in_single_quote = true,
+            '{' => {
+                object_stack.push(true);
+                expect_key_stack.push(true);
+            }
+            '[' => {
+                object_stack.push(false);
+                expect_key_stack.push(false);
+            }
+            '}' | ']' => {
+                object_stack.pop();
+                expect_key_stack.pop();
+            }
+            ',' if object_stack.last() == Some(&true) => {
+                if let Some(expect_key) = expect_key_stack.last_mut() {
+                    *expect_key = true;
+                }
+            }
+            ':' if object_stack.last() == Some(&true) => {
+                if let Some(expect_key) = expect_key_stack.last_mut() {
+                    *expect_key = false;
+                }
+            }
+            _ => {}
+        }
+        output.push(current);
+        index += 1;
+    }
+    output
+}
+
+fn is_unquoted_field_name_char(character: char) -> bool {
+    character.is_ascii_alphanumeric() || matches!(character, '_' | '$')
 }
 
 fn value_matches_schema(value: &Value, schema: &JsonSchema) -> bool {
@@ -815,6 +913,16 @@ impl FromJsonFunction {
                     } else {
                         return Err(DataFusionError::Execution(format!(
                             "from_json option allowComments must be true or false, got {value:?}"
+                        )));
+                    }
+                } else if key.eq_ignore_ascii_case("allowUnquotedFieldNames") {
+                    if value.eq_ignore_ascii_case("true") {
+                        parse_options.allow_unquoted_field_names = true;
+                    } else if value.eq_ignore_ascii_case("false") {
+                        parse_options.allow_unquoted_field_names = false;
+                    } else {
+                        return Err(DataFusionError::Execution(format!(
+                            "from_json option allowUnquotedFieldNames must be true or false, got {value:?}"
                         )));
                     }
                 } else if key.eq_ignore_ascii_case("multiLine")

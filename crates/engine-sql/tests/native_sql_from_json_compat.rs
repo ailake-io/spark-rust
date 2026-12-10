@@ -188,6 +188,36 @@ async fn from_json_supports_permissive_and_failfast_modes() {
     assert_eq!(ids.value(0), 7);
     assert_eq!(urls.value(0), "https://example.test/a//b");
 
+    let unquoted_fields = NativeSession::new()
+        .sql("SELECT from_json('{id:7, nested:{name:\"Ada\"}}', 'struct<id:int,nested:struct<name:string>>', map('allowUnquotedFieldNames', 'true')) AS parsed")
+        .await
+        .expect("allowUnquotedFieldNames should plan")
+        .collect()
+        .await
+        .expect("allowUnquotedFieldNames should quote nested object keys");
+    let parsed = unquoted_fields[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the requested STRUCT");
+    let ids = parsed
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("INT schema field");
+    let nested = parsed
+        .column(1)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("nested STRUCT schema field");
+    let names = nested
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("nested STRING schema field");
+    assert_eq!(ids.value(0), 7);
+    assert_eq!(names.value(0), "Ada");
+
     let single_quoted = NativeSession::new()
         .sql("SELECT from_json('{''id'': ''Ada''}', 'struct<id:string>') AS parsed")
         .await
@@ -334,7 +364,7 @@ async fn from_json_supports_permissive_and_failfast_modes() {
     );
 
     let unsupported_option = NativeSession::new()
-        .sql("SELECT from_json('[1]', 'array<int>', map('allowUnquotedFieldNames', 'true'))")
+        .sql("SELECT from_json('[1]', 'array<int>', map('allowBackslashEscapingAnyCharacter', 'true'))")
         .await
         .expect("unsupported-option query should plan")
         .collect()
