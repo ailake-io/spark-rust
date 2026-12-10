@@ -1839,6 +1839,129 @@ impl ConnectSession {
         self.plan_relation(&relation).await
     }
 
+    /// `StatFunctions.summary` do Spark 4.3: agregações por coluna numérica ou
+    /// string, valores formatados como `CAST(x AS STRING)`/`ToPrettyString`.
+    async fn spark_summary(
+        &self,
+        query: NativeQuery,
+        statistics: &[String],
+    ) -> Result<NativeQuery, ConnectError> {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+
+        let statistics: Vec<String> = if statistics.is_empty() {
+            ["count", "mean", "stddev", "min", "25%", "50%", "75%", "max"]
+                .map(str::to_owned)
+                .to_vec()
+        } else {
+            statistics.to_vec()
+        };
+        let unrecognized = |statistic: &str| {
+            ConnectError::UnsupportedPlan(format!(
+                "[UNRECOGNIZED_STATISTIC] The statistic '{statistic}' is not recognized. Valid statistics include `count`, `count_distinct`, `approx_count_distinct`, `mean`, `stddev`, `min`, `max`, and percentile values. Percentile must be a numeric value followed by '%', within the range 0% to 100%."
+            ))
+        };
+        let mut percentiles = Vec::new();
+        for statistic in statistics
+            .iter()
+            .filter(|statistic| statistic.ends_with('%'))
+        {
+            let value = statistic
+                .trim_end_matches('%')
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| unrecognized(statistic))?
+                / 100.0;
+            percentiles.push(value);
+        }
+        if percentiles.iter().any(|p| !(0.0..=1.0).contains(p)) {
+            return Err(ConnectError::UnsupportedPlan(
+                "requirement failed: Percentiles must be in the range [0, 1]".into(),
+            ));
+        }
+
+        let schema = query.arrow_schema();
+        let selected = schema
+            .fields()
+            .iter()
+            .filter(|field| {
+                field.data_type().is_numeric()
+                    || matches!(
+                        field.data_type(),
+                        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                    )
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut fields = vec![Field::new("summary", DataType::Utf8, selected.is_empty())];
+        let mut columns: Vec<datafusion::arrow::array::ArrayRef> = Vec::new();
+        columns.push(Arc::new(StringArray::from(statistics.clone())));
+        if !selected.is_empty() {
+            let call = |name: &str, arguments: Vec<Expr>| {
+                self.sql
+                    .call_native_function(name, arguments)
+                    .map_err(ConnectError::Sql)
+            };
+            let mut aggregates = Vec::new();
+            for (column_index, field) in selected.iter().enumerate() {
+                let column = datafusion::prelude::ident(field.name());
+                let casted = if field.data_type().is_numeric() {
+                    column.clone()
+                } else {
+                    datafusion::logical_expr::expr_fn::try_cast(column.clone(), DataType::Float64)
+                };
+                let mut percentile = percentiles.iter();
+                for (statistic_index, statistic) in statistics.iter().enumerate() {
+                    let expression = match statistic.to_ascii_lowercase().as_str() {
+                        "count" => call("count", vec![column.clone()])?,
+                        "count_distinct" => {
+                            datafusion::functions_aggregate::expr_fn::count_distinct(column.clone())
+                        }
+                        "approx_count_distinct" => {
+                            call("approx_count_distinct", vec![column.clone()])?
+                        }
+                        "mean" => call("avg", vec![casted.clone()])?,
+                        "stddev" => call("stddev", vec![casted.clone()])?,
+                        "min" => call("min", vec![column.clone()])?,
+                        "max" => call("max", vec![column.clone()])?,
+                        other if other.ends_with('%') => call(
+                            "percentile_approx",
+                            vec![
+                                casted.clone(),
+                                lit(*percentile.next().expect("parsed percentile")),
+                                // ApproximatePercentile.DEFAULT_PERCENTILE_ACCURACY
+                                lit(10_000_i32),
+                            ],
+                        )?,
+                        _ => return Err(unrecognized(statistic)),
+                    };
+                    aggregates
+                        .push(expression.alias(format!("__s{column_index}_{statistic_index}")));
+                }
+            }
+            let batches = query.aggregate(vec![], aggregates)?.collect().await?;
+            let row = batches
+                .iter()
+                .find(|batch| batch.num_rows() > 0)
+                .ok_or_else(|| ConnectError::UnsupportedPlan("summary produced no rows".into()))?;
+            for (column_index, field) in selected.iter().enumerate() {
+                let values = (0..statistics.len())
+                    .map(|statistic_index| {
+                        let value = row.column(column_index * statistics.len() + statistic_index);
+                        if value.is_null(0) {
+                            Ok(None)
+                        } else {
+                            spark_pretty_string(value, 0).map(Some)
+                        }
+                    })
+                    .collect::<Result<Vec<_>, ConnectError>>()?;
+                fields.push(Field::new(field.name(), DataType::Utf8, true));
+                columns.push(Arc::new(StringArray::from(values)));
+            }
+        }
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?;
+        self.sql.read_batch(batch).map_err(ConnectError::Sql)
+    }
+
     /// Registra as tabelas do catálogo compartilhado nesta sessão quando ele muda.
     async fn sync_catalog_tables(&self) -> Result<(), ConnectError> {
         let poisoned = || ConnectError::UnsupportedPlan("catalog lock is poisoned".into());
@@ -4459,19 +4582,26 @@ impl ConnectSession {
                     let input = describe.input.as_ref().ok_or_else(|| {
                         ConnectError::UnsupportedPlan("StatDescribe has no input".into())
                     })?;
-                    self.plan_relation(input)
-                        .await?
-                        .stat_describe(&describe.cols)
-                        .map_err(ConnectError::Sql)
+                    // `Dataset.describe`: select(cols).summary(count, mean, stddev, min, max).
+                    let mut query = self.plan_relation(input).await?;
+                    if !describe.cols.is_empty() {
+                        query = query.select(
+                            describe
+                                .cols
+                                .iter()
+                                .map(|column| datafusion::prelude::ident(column))
+                                .collect::<Vec<_>>(),
+                        )?;
+                    }
+                    let statistics = ["count", "mean", "stddev", "min", "max"].map(str::to_owned);
+                    self.spark_summary(query, &statistics).await
                 }
                 Some(proto::relation::RelType::Summary(summary)) => {
                     let input = summary.input.as_ref().ok_or_else(|| {
                         ConnectError::UnsupportedPlan("StatSummary has no input".into())
                     })?;
-                    self.plan_relation(input)
-                        .await?
-                        .stat_summary(&summary.statistics)
-                        .map_err(ConnectError::Sql)
+                    let query = self.plan_relation(input).await?;
+                    self.spark_summary(query, &summary.statistics).await
                 }
                 Some(proto::relation::RelType::Crosstab(crosstab)) => {
                     let input = crosstab.input.as_deref().ok_or_else(|| {
