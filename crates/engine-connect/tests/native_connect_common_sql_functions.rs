@@ -318,3 +318,55 @@ async fn lpad_and_rpad_resolve_through_connect() {
     assert_eq!(left.value(1), "abc");
     assert_eq!(right.value(1), "abc");
 }
+
+#[tokio::test]
+async fn regexp_instr_resolves_through_connect_with_spark_positions() {
+    let project = proto::Relation {
+        common: None,
+        rel_type: Some(proto::relation::RelType::Project(Box::new(
+            proto::Project {
+                input: Some(Box::new(sql_relation(
+                    "SELECT '😀ab' AS text, 'ab' AS pattern, '(a)(b)' AS capture_pattern, 'missing' AS absent_pattern",
+                ))),
+                expressions: vec![
+                    function(
+                        "regexp_instr",
+                        vec![attribute("text"), attribute("pattern")],
+                    ),
+                    function(
+                        "regexp_instr",
+                        vec![attribute("text"), attribute("capture_pattern"), integer(1)],
+                    ),
+                    function(
+                        "regexp_instr",
+                        vec![attribute("text"), attribute("absent_pattern")],
+                    ),
+                ],
+            },
+        ))),
+    };
+    let batches = ConnectSession::new()
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(proto::Plan {
+                op_type: Some(proto::plan::OpType::Root(project)),
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("regexp_instr should resolve through Connect");
+
+    let batch = &batches[0];
+    let values = batch
+        .columns()
+        .iter()
+        .map(|column| {
+            assert_eq!(column.data_type(), &DataType::Int32);
+            column
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .expect("regexp_instr returns INT")
+                .value(0)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(values, [2, 2, 0]);
+}
