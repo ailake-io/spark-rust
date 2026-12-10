@@ -1,5 +1,5 @@
 use datafusion::arrow::array::{
-    Array, Date32Array, Decimal128Array, Int32Array, StringArray, StructArray,
+    Array, BinaryArray, Date32Array, Decimal128Array, Int32Array, StringArray, StructArray,
     TimestampMicrosecondArray,
 };
 use engine_connect::{proto, ConnectSession};
@@ -123,18 +123,18 @@ async fn connect_from_json_materializes_iso_date_fields() {
 }
 
 #[tokio::test]
-async fn connect_from_json_materializes_decimal_and_timestamp_ntz_fields() {
+async fn connect_from_json_materializes_binary_decimal_and_timestamp_ntz_fields() {
     let batches = ConnectSession::new()
         .execute_plan_batches(&proto::ExecutePlanRequest {
             plan: Some(proto::Plan {
                 op_type: Some(proto::plan::OpType::Root(sql_relation(
-                    "SELECT from_json('{\"amount\":12.345,\"created\":\"2024-02-29T12:34:56.123456789\"}', 'struct<amount:decimal(8,2),created:timestamp_ntz>') AS parsed",
+                    "SELECT from_json('{\"amount\":12.345,\"created\":\"2024-02-29T12:34:56.123456789\",\"payload\":\"AQID\"}', 'struct<amount:decimal(8,2),created:timestamp_ntz,payload:binary>') AS parsed",
                 ))),
             }),
             ..Default::default()
         })
         .await
-        .expect("Connect should materialize JSON DECIMAL and TIMESTAMP_NTZ natively");
+        .expect("Connect should materialize JSON BINARY, DECIMAL and TIMESTAMP_NTZ natively");
     let parsed = batches[0]
         .column(0)
         .as_any()
@@ -150,8 +150,14 @@ async fn connect_from_json_materializes_decimal_and_timestamp_ntz_fields() {
         .as_any()
         .downcast_ref::<TimestampMicrosecondArray>()
         .expect("TIMESTAMP_NTZ fields should use Arrow microseconds over Connect");
+    let payloads = parsed
+        .column(2)
+        .as_any()
+        .downcast_ref::<BinaryArray>()
+        .expect("BINARY fields should use Arrow Binary over Connect");
     assert_eq!(amounts.value(0), 1_235);
     assert_eq!(timestamps.value(0), 1_709_210_096_123_456);
+    assert_eq!(payloads.value(0), &[1, 2, 3]);
 }
 
 #[tokio::test]

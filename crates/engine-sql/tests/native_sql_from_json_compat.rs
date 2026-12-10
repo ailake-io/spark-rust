@@ -166,6 +166,29 @@ async fn from_json_parses_timestamp_ntz_fields_to_microsecond_precision() {
 }
 
 #[tokio::test]
+async fn from_json_decodes_binary_fields_from_base64() {
+    let batches = NativeSession::new()
+        .sql("SELECT from_json(doc, 'struct<payload:binary>') AS parsed FROM VALUES ('{\"payload\":\"AQID\"}'), ('{\"payload\":\"@@@\"}') AS input(doc)")
+        .await
+        .expect("BINARY DDL schema should plan")
+        .collect()
+        .await
+        .expect("Base64 JSON fields should materialize natively");
+    let parsed = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the declared STRUCT");
+    let payloads = parsed
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::BinaryArray>()
+        .expect("BINARY fields should use Arrow Binary");
+    assert_eq!(payloads.value(0), &[1, 2, 3]);
+    assert!(payloads.is_null(1));
+}
+
+#[tokio::test]
 async fn from_json_supports_permissive_and_failfast_modes() {
     let batches = NativeSession::new()
         .sql("SELECT from_json('null', 'array<int>') AS value")
