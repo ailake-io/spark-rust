@@ -234,6 +234,20 @@ async fn connect_unresolved_function_from_json_accepts_option_maps() {
             string_literal("struct<nan:double,positive:double,negative:double>"),
         ],
     );
+    let unquoted_control_chars = function(
+        "from_json",
+        vec![
+            string_literal("{\"text\":\"a\tb\"}"),
+            string_literal("struct<text:string>"),
+            function(
+                "map",
+                vec![
+                    string_literal("allowUnquotedControlChars"),
+                    string_literal("true"),
+                ],
+            ),
+        ],
+    );
     let batches = ConnectSession::new()
         .execute_plan_batches(&proto::ExecutePlanRequest {
             plan: Some(project_plan(
@@ -243,6 +257,7 @@ async fn connect_unresolved_function_from_json_accepts_option_maps() {
                     numeric_leading_zeros,
                     backslash_escaping,
                     non_numeric_numbers,
+                    unquoted_control_chars,
                 ],
             )),
             ..Default::default()
@@ -314,4 +329,16 @@ async fn connect_unresolved_function_from_json_accepts_option_maps() {
     assert!(nan.value(0).is_nan());
     assert_eq!(positive.value(0), f64::INFINITY);
     assert_eq!(negative.value(0), f64::NEG_INFINITY);
+
+    let control = batches[0]
+        .column(4)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the requested control-character STRUCT");
+    let text = control
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("STRING schema field");
+    assert_eq!(text.value(0), "a\tb");
 }

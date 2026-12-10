@@ -33,6 +33,7 @@ struct JsonParseOptions {
     allow_unquoted_field_names: bool,
     allow_backslash_escaping_any_character: bool,
     allow_non_numeric_numbers: bool,
+    allow_unquoted_control_chars: bool,
     corrupt_record_column: String,
 }
 
@@ -46,6 +47,7 @@ impl Default for JsonParseOptions {
             allow_unquoted_field_names: false,
             allow_backslash_escaping_any_character: false,
             allow_non_numeric_numbers: true,
+            allow_unquoted_control_chars: false,
             corrupt_record_column: "_corrupt_record".to_owned(),
         }
     }
@@ -165,6 +167,8 @@ fn parse_json_array_with_options(
         &normalized_input,
         options.allow_backslash_escaping_any_character,
     );
+    let normalized_input =
+        normalize_unquoted_control_chars(&normalized_input, options.allow_unquoted_control_chars);
     let normalized_input =
         normalize_non_numeric_numbers(&normalized_input, options.allow_non_numeric_numbers);
     let normalized_input =
@@ -632,6 +636,34 @@ fn normalize_backslash_escapes(input: &str, enabled: bool) -> String {
     output
 }
 
+fn normalize_unquoted_control_chars(input: &str, enabled: bool) -> String {
+    if !enabled {
+        return input.to_owned();
+    }
+    let mut output = String::with_capacity(input.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for current in input.chars() {
+        if in_string && !escaped && current <= '\u{001f}' {
+            output.push_str(&format!("\\u{:04x}", current as u32));
+            continue;
+        }
+        output.push(current);
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if current == '\\' {
+                escaped = true;
+            } else if current == '"' {
+                in_string = false;
+            }
+        } else if current == '"' {
+            in_string = true;
+        }
+    }
+    output
+}
+
 fn value_matches_schema(value: &Value, schema: &JsonSchema) -> bool {
     if value.is_null() {
         return true;
@@ -1068,6 +1100,16 @@ impl FromJsonFunction {
                     } else {
                         return Err(DataFusionError::Execution(format!(
                             "from_json option allowNonNumericNumbers must be true or false, got {value:?}"
+                        )));
+                    }
+                } else if key.eq_ignore_ascii_case("allowUnquotedControlChars") {
+                    if value.eq_ignore_ascii_case("true") {
+                        parse_options.allow_unquoted_control_chars = true;
+                    } else if value.eq_ignore_ascii_case("false") {
+                        parse_options.allow_unquoted_control_chars = false;
+                    } else {
+                        return Err(DataFusionError::Execution(format!(
+                            "from_json option allowUnquotedControlChars must be true or false, got {value:?}"
                         )));
                     }
                 } else if key.eq_ignore_ascii_case("multiLine")

@@ -268,6 +268,25 @@ async fn from_json_supports_permissive_and_failfast_modes() {
     assert_eq!(positive_values.value(0), f64::INFINITY);
     assert_eq!(negative_values.value(0), f64::NEG_INFINITY);
 
+    let unquoted_control = NativeSession::new()
+        .sql("SELECT from_json('{\"text\":\"a\tb\"}', 'struct<text:string>', map('allowUnquotedControlChars', 'true')) AS parsed")
+        .await
+        .expect("allowUnquotedControlChars should plan")
+        .collect()
+        .await
+        .expect("allowUnquotedControlChars should escape raw tabs before parsing");
+    let parsed = unquoted_control[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the requested STRUCT");
+    let text = parsed
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("STRING schema field");
+    assert_eq!(text.value(0), "a\tb");
+
     let strict_non_numeric_numbers = NativeSession::new()
         .sql("SELECT from_json('{\"value\":NaN}', 'struct<value:double>', map('allowNonNumericNumbers', 'false')) AS parsed")
         .await
