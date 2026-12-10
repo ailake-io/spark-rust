@@ -906,10 +906,13 @@ impl ConnectSession {
                     ));
                 }
                 Mode::Replace => {
-                    return Err(ConnectError::UnsupportedPlan(
-                        "DataFrameWriterV2 replace has catalog semantics and is not supported for session-memory tables"
-                            .into(),
-                    ));
+                    if self.sql.table(&write.table_name).await.is_err() {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "cannot replace session-memory table {:?} because it does not exist",
+                            write.table_name
+                        )));
+                    }
+                    NativeBatchWriteMode::CreateOrReplace
                 }
                 Mode::Unspecified => {
                     return Err(ConnectError::UnsupportedPlan(
@@ -922,46 +925,7 @@ impl ConnectSession {
             })?;
             let query = self.plan_relation(input).await?;
             let schema = query.arrow_schema();
-            const MAX_TABLE_ROWS: usize = 1_000_000;
-            const MAX_TABLE_ARROW_BYTES: usize = 128 * 1024 * 1024;
-            const MAX_TABLE_BATCHES: usize = 1_000_000;
-            let mut total_rows = 0_usize;
-            let mut total_bytes = 0_usize;
-            let mut total_batches = 0_usize;
-            let mut partitions = Vec::new();
-            for mut stream in query.execute_stream_partitioned().await? {
-                let mut partition = Vec::new();
-                while let Some(batch) = stream.next().await {
-                    let batch = batch?;
-                    total_rows = total_rows.checked_add(batch.num_rows()).ok_or_else(|| {
-                        ConnectError::UnsupportedPlan(
-                            "session-memory table row count overflow".into(),
-                        )
-                    })?;
-                    total_bytes = total_bytes
-                        .checked_add(batch.get_array_memory_size())
-                        .ok_or_else(|| {
-                            ConnectError::UnsupportedPlan(
-                                "session-memory table Arrow byte count overflow".into(),
-                            )
-                        })?;
-                    total_batches = total_batches.checked_add(1).ok_or_else(|| {
-                        ConnectError::UnsupportedPlan(
-                            "session-memory table batch count overflow".into(),
-                        )
-                    })?;
-                    if total_rows > MAX_TABLE_ROWS
-                        || total_bytes > MAX_TABLE_ARROW_BYTES
-                        || total_batches > MAX_TABLE_BATCHES
-                    {
-                        return Err(ConnectError::UnsupportedPlan(format!(
-                            "session-memory table writes support at most {MAX_TABLE_ROWS} rows, {MAX_TABLE_ARROW_BYTES} Arrow bytes, or {MAX_TABLE_BATCHES} batches"
-                        )));
-                    }
-                    partition.push(batch);
-                }
-                partitions.push(partition);
-            }
+            let partitions = collect_memory_table_partitions(&query).await?;
             self.sql
                 .write_table_batches(&write.table_name, schema, partitions, batch_mode)
                 .await?;
@@ -1039,6 +1003,115 @@ impl ConnectSession {
         self.execute_write_operation(&legacy_write).await
     }
 
+    /// `saveAsTable`/`insertInto` sobre tabelas em memória da sessão.
+    async fn execute_save_table(
+        &self,
+        write: &proto::WriteOperation,
+        table: &proto::write_operation::SaveTable,
+    ) -> Result<(), ConnectError> {
+        use proto::write_operation::SaveMode;
+        use proto::write_operation::save_table::TableSaveMethod;
+
+        let name = &table.table_name;
+        validate_global_temp_view_name(name).map_err(|_| {
+            ConnectError::UnsupportedPlan(format!(
+                "native table writes support simple unqualified session-memory identifiers, got {name:?}"
+            ))
+        })?;
+        let has_bucketing = write
+            .bucket_by
+            .as_ref()
+            .is_some_and(|bucket| bucket.num_buckets > 0 || !bucket.bucket_column_names.is_empty());
+        if write.source.is_some()
+            || !write.options.is_empty()
+            || !write.partitioning_columns.is_empty()
+            || !write.sort_column_names.is_empty()
+            || has_bucketing
+            || !write.clustering_columns.is_empty()
+            || write.with_schema_evolution
+        {
+            return Err(ConnectError::UnsupportedPlan(
+                "native session-memory table writes do not support format, options, partitionBy, sortBy, bucketBy, clustering, or schema evolution".into(),
+            ));
+        }
+        let mode = SaveMode::try_from(write.mode).map_err(|_| {
+            ConnectError::UnsupportedPlan(format!("unknown DataFrameWriter save mode {}", write.mode))
+        })?;
+        let method = TableSaveMethod::try_from(table.save_method).map_err(|_| {
+            ConnectError::UnsupportedPlan(format!("unknown table save method {}", table.save_method))
+        })?;
+        let existing_schema = match self.sql.table(name).await {
+            Ok(query) => Some(query.arrow_schema()),
+            Err(_) => None,
+        };
+        let batch_mode = match method {
+            TableSaveMethod::SaveAsTable => match (mode, existing_schema.is_some()) {
+                (SaveMode::Ignore, true) => return Ok(()),
+                (SaveMode::Unspecified | SaveMode::ErrorIfExists, true) => {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "table {name:?} already exists"
+                    )));
+                }
+                (SaveMode::Overwrite, _) => NativeBatchWriteMode::CreateOrReplace,
+                (SaveMode::Append, true) => NativeBatchWriteMode::Append,
+                (_, false) => NativeBatchWriteMode::Create,
+            },
+            TableSaveMethod::InsertInto => {
+                if existing_schema.is_none() {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "cannot insert into table {name:?} because it does not exist"
+                    )));
+                }
+                if mode == SaveMode::Overwrite {
+                    NativeBatchWriteMode::Overwrite
+                } else {
+                    NativeBatchWriteMode::Append
+                }
+            }
+            TableSaveMethod::Unspecified => {
+                return Err(ConnectError::UnsupportedPlan(
+                    "table save method must be specified".into(),
+                ));
+            }
+        };
+        let input = write.input.as_ref().ok_or_else(|| {
+            ConnectError::UnsupportedPlan("WriteOperation has no input relation".into())
+        })?;
+        let query = self.plan_relation(input).await?;
+        let mut schema = query.arrow_schema();
+        let mut partitions = collect_memory_table_partitions(&query).await?;
+        if method == TableSaveMethod::InsertInto {
+            // insertInto resolve colunas por posição: os lotes assumem o schema da tabela.
+            // ponytail: sem casts implícitos do Spark; tipos devem coincidir.
+            let target = existing_schema.expect("checked above");
+            if target.fields().len() != schema.fields().len() {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "cannot insert {} columns into table {name:?} with {} columns",
+                    schema.fields().len(),
+                    target.fields().len()
+                )));
+            }
+            for partition in &mut partitions {
+                for batch in partition.iter_mut() {
+                    *batch = datafusion::arrow::record_batch::RecordBatch::try_new(
+                        target.clone(),
+                        batch.columns().to_vec(),
+                    )
+                    .map_err(|error| {
+                        ConnectError::UnsupportedPlan(format!(
+                            "insertInto {name:?} requires column types matching the table schema: {error}"
+                        ))
+                    })?;
+                }
+            }
+            schema = target;
+        }
+        self.sql
+            .write_table_batches(name, schema, partitions, batch_mode)
+            .await?;
+        Ok(())
+    }
+
     async fn execute_write_operation(
         &self,
         write: &proto::WriteOperation,
@@ -1047,11 +1120,7 @@ impl ConnectSession {
 
         let path = match write.save_type.as_ref() {
             Some(SaveType::Path(path)) => path,
-            Some(SaveType::Table(_)) => {
-                return Err(ConnectError::UnsupportedPlan(
-                    "native DataFrameWriter supports file paths; table writes require a native catalog writer".into(),
-                ));
-            }
+            Some(SaveType::Table(table)) => return self.execute_save_table(write, table).await,
             None => {
                 return Err(ConnectError::UnsupportedPlan(
                     "native DataFrameWriter requires a path destination".into(),
@@ -8428,4 +8497,51 @@ mod approx_quantile_resolver_tests {
             .expect_err("full uppercase expansion must not create a false identifier match");
         assert!(not_equal.to_string().contains("does not exist"));
     }
+}
+
+/// Materializa uma consulta para tabela em memória respeitando os limites locais.
+async fn collect_memory_table_partitions(
+    query: &engine_sql::NativeQuery,
+) -> Result<Vec<Vec<datafusion::arrow::record_batch::RecordBatch>>, ConnectError> {
+    const MAX_TABLE_ROWS: usize = 1_000_000;
+    const MAX_TABLE_ARROW_BYTES: usize = 128 * 1024 * 1024;
+    const MAX_TABLE_BATCHES: usize = 1_000_000;
+    let mut total_rows = 0_usize;
+    let mut total_bytes = 0_usize;
+    let mut total_batches = 0_usize;
+    let mut partitions = Vec::new();
+    for mut stream in query.execute_stream_partitioned().await? {
+        let mut partition = Vec::new();
+        while let Some(batch) = stream.next().await {
+            let batch = batch?;
+            total_rows = total_rows.checked_add(batch.num_rows()).ok_or_else(|| {
+                ConnectError::UnsupportedPlan(
+                    "session-memory table row count overflow".into(),
+                )
+            })?;
+            total_bytes = total_bytes
+                .checked_add(batch.get_array_memory_size())
+                .ok_or_else(|| {
+                    ConnectError::UnsupportedPlan(
+                        "session-memory table Arrow byte count overflow".into(),
+                    )
+                })?;
+            total_batches = total_batches.checked_add(1).ok_or_else(|| {
+                ConnectError::UnsupportedPlan(
+                    "session-memory table batch count overflow".into(),
+                )
+            })?;
+            if total_rows > MAX_TABLE_ROWS
+                || total_bytes > MAX_TABLE_ARROW_BYTES
+                || total_batches > MAX_TABLE_BATCHES
+            {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "session-memory table writes support at most {MAX_TABLE_ROWS} rows, {MAX_TABLE_ARROW_BYTES} Arrow bytes, or {MAX_TABLE_BATCHES} batches"
+                )));
+            }
+            partition.push(batch);
+        }
+        partitions.push(partition);
+    }
+    Ok(partitions)
 }

@@ -137,3 +137,35 @@ async fn writer_v2_create_and_append_enforce_table_existence_and_schema() {
     );
     assert_eq!(values(&session, table).await, [1]);
 }
+
+#[tokio::test]
+async fn writer_v2_replace_requires_existing_session_memory_table() {
+    let session = ConnectSession::new();
+    let table = "writer_v2_memory_replace";
+    let missing = session
+        .execute_command(&write_command(
+            table,
+            "SELECT CAST(1 AS INT) AS value",
+            proto::write_operation_v2::Mode::Replace,
+        ))
+        .await
+        .expect_err("replace of missing table");
+    assert!(missing.to_string().contains("does not exist"), "{missing}");
+
+    for (query, mode) in [
+        (
+            "SELECT CAST(1 AS INT) AS value",
+            proto::write_operation_v2::Mode::Create,
+        ),
+        (
+            "SELECT CAST(4 AS INT) AS value",
+            proto::write_operation_v2::Mode::Replace,
+        ),
+    ] {
+        session
+            .execute_command(&write_command(table, query, mode))
+            .await
+            .expect("write");
+    }
+    assert_eq!(values(&session, table).await, [4]);
+}
