@@ -5006,14 +5006,22 @@ impl ConnectSession {
                             "Unpivot requires at least one value column".into(),
                         ));
                     }
-                    let mut branches = values.into_iter().map(|name| {
+                    // O `Expand` do Spark emite, para cada linha, todas as colunas de
+                    // valor em ordem: ordena a união por (linha de entrada, coluna).
+                    const ROW: &str = "__spark_rust_unpivot_row";
+                    const INDEX: &str = "__spark_rust_unpivot_index";
+                    let numbered = query
+                        .with_column(ROW, datafusion::functions_window::expr_fn::row_number())?;
+                    let mut branches = values.into_iter().enumerate().map(|(index, name)| {
                         let mut projection = ids
                             .iter()
                             .map(|(_, expression)| expression.clone())
                             .collect::<Vec<_>>();
                         projection.push(lit(name.clone()).alias(&unpivot.variable_column_name));
                         projection.push(col(&name).alias(&unpivot.value_column_name));
-                        query.select(projection).map_err(ConnectError::Sql)
+                        projection.push(col(ROW));
+                        projection.push(lit(index as i64).alias(INDEX));
+                        numbered.select(projection).map_err(ConnectError::Sql)
                     });
                     let Some(result) = branches.next() else {
                         unreachable!("validated non-empty unpivot values")
@@ -5022,7 +5030,15 @@ impl ConnectSession {
                     for branch in branches {
                         result_query = result_query.union(&branch?).map_err(ConnectError::Sql)?;
                     }
-                    Ok(result_query)
+                    let output = result_query
+                        .column_names()
+                        .into_iter()
+                        .filter(|name| name != ROW && name != INDEX)
+                        .map(|name| datafusion::prelude::ident(name))
+                        .collect::<Vec<_>>();
+                    Ok(result_query
+                        .sort(vec![col(ROW).sort(true, true), col(INDEX).sort(true, true)])?
+                        .select(output)?)
                 }
                 Some(proto::relation::RelType::Transpose(transpose)) => {
                     let input = transpose.input.as_ref().ok_or_else(|| {
@@ -6164,7 +6180,8 @@ impl ConnectSession {
                         .map(|expression| match expression {
                             Expr::Alias(_) => Ok(expression),
                             expression => {
-                                let name = expression.name_for_alias()?;
+                                let name =
+                                    spark_literal_names(expression.clone())?.name_for_alias()?;
                                 Ok(expression.alias(name))
                             }
                         })
@@ -10763,6 +10780,27 @@ fn spark_type_name_for_tree(data_type: &ArrowDataType) -> Result<String, Connect
         DataType::Time32(_) | DataType::Time64(_) => "time(6)".into(),
         other => arrow_type_to_spark_ddl(other)?,
     })
+}
+
+/// Troca literais por colunas com o texto do Spark para gerar nomes como
+/// `count(1)` em vez de `count(Int32(1))`.
+fn spark_literal_names(expression: Expr) -> Result<Expr, datafusion::error::DataFusionError> {
+    use datafusion::common::tree_node::{Transformed, TreeNode};
+    Ok(expression
+        .transform(|node| match &node {
+            Expr::Literal(value, _) => {
+                let text = value
+                    .to_array()
+                    .ok()
+                    .and_then(|array| spark_pretty_string(&array, 0).ok())
+                    .unwrap_or_else(|| value.to_string());
+                Ok(Transformed::yes(Expr::Column(
+                    datafusion::common::Column::new_unqualified(text),
+                )))
+            }
+            _ => Ok(Transformed::no(node)),
+        })?
+        .data)
 }
 
 /// `DataType.simpleString` do Spark (`int`, `array<int>`, `struct<a:int>`).
