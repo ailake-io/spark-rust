@@ -476,12 +476,12 @@ fn quote_unquoted_json_field_names(input: &str) -> String {
 
         if object_stack.last() == Some(&true)
             && expect_key_stack.last() == Some(&true)
-            && is_unquoted_field_name_char(current)
+            && is_unquoted_field_name_start(current)
         {
             let start = index;
             while characters
                 .get(index)
-                .is_some_and(|character| is_unquoted_field_name_char(*character))
+                .is_some_and(|character| is_unquoted_field_name_part(*character))
             {
                 index += 1;
             }
@@ -535,8 +535,35 @@ fn quote_unquoted_json_field_names(input: &str) -> String {
     output
 }
 
-fn is_unquoted_field_name_char(character: char) -> bool {
-    character.is_ascii_alphanumeric() || matches!(character, '_' | '$')
+fn is_unquoted_field_name_start(character: char) -> bool {
+    use unicode_general_category::GeneralCategory::{
+        ConnectorPunctuation, CurrencySymbol, LetterNumber, LowercaseLetter, ModifierLetter,
+        OtherLetter, TitlecaseLetter, UppercaseLetter,
+    };
+
+    matches!(
+        unicode_general_category::get_general_category(character),
+        UppercaseLetter
+            | LowercaseLetter
+            | TitlecaseLetter
+            | ModifierLetter
+            | OtherLetter
+            | LetterNumber
+            | CurrencySymbol
+            | ConnectorPunctuation
+    ) || matches!(character, '$' | '_')
+}
+
+fn is_unquoted_field_name_part(character: char) -> bool {
+    use unicode_general_category::GeneralCategory::{
+        DecimalNumber, EnclosingMark, Format, NonspacingMark, SpacingMark,
+    };
+
+    is_unquoted_field_name_start(character)
+        || matches!(
+            unicode_general_category::get_general_category(character),
+            DecimalNumber | NonspacingMark | SpacingMark | EnclosingMark | Format
+        )
 }
 
 fn normalize_non_numeric_numbers(input: &str, enabled: bool) -> String {

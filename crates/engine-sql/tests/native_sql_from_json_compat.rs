@@ -320,7 +320,7 @@ async fn from_json_supports_permissive_and_failfast_modes() {
     assert_eq!(urls.value(0), "https://example.test/a//b");
 
     let unquoted_fields = NativeSession::new()
-        .sql("SELECT from_json('{id:7, nested:{name:\"Ada\"}}', 'struct<id:int,nested:struct<name:string>>', map('allowUnquotedFieldNames', 'true')) AS parsed")
+        .sql("SELECT from_json('{id:7, nested:{name:\"Ada\", café:\"oui\"}}', 'struct<id:int,nested:struct<name:string,`café`:string>>', map('allowUnquotedFieldNames', 'true')) AS parsed")
         .await
         .expect("allowUnquotedFieldNames should plan")
         .collect()
@@ -347,6 +347,17 @@ async fn from_json_supports_permissive_and_failfast_modes() {
         .downcast_ref::<StringArray>()
         .expect("nested STRING schema field");
     assert_eq!(ids.value(0), 7);
+    let nested = parsed
+        .column(1)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("nested schema should be preserved");
+    let cafe = nested
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("quoted DDL field name should be preserved");
+    assert_eq!(cafe.value(0), "oui");
     assert_eq!(names.value(0), "Ada");
 
     let backslash_escape = NativeSession::new()
