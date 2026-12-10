@@ -898,6 +898,26 @@ impl ConnectSession {
             Some(proto::command::CommandType::WriteOperationV2(write)) => {
                 self.execute_write_operation_v2(write).await
             }
+            Some(proto::command::CommandType::MergeIntoTableCommand(merge)) => {
+                // Tabelas do catálogo de sessão são V1: o Spark resolve o alvo e o
+                // `SparkStrategies` recusa `MergeIntoTable` com TABLE_OPERATION.
+                let name = match self
+                    .resolve_catalog_object(&merge.target_table_name, None)
+                    .await?
+                {
+                    Some(CatalogObject::Table(table)) => table.quoted_name(),
+                    Some(CatalogObject::TempView(name, _)) => quote_sql_identifier(&name),
+                    None => {
+                        return Err(Self::catalog_object_not_found(
+                            &merge.target_table_name,
+                            None,
+                        ));
+                    }
+                };
+                Err(ConnectError::UnsupportedPlan(format!(
+                    "[UNSUPPORTED_FEATURE.TABLE_OPERATION] The feature is not supported: Table {name} does not support MERGE INTO TABLE. Please check the current catalog and namespace to make sure the qualified table name is expected, and also check the catalog implementation which is configured by \"spark.sql.catalog\"."
+                )))
+            }
             _ => Err(ConnectError::UnsupportedPlan(
                 "native Connect command is not implemented".into(),
             )),

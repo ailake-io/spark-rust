@@ -399,3 +399,36 @@ async fn dropping_temp_view_reveals_table_and_properties_are_listed() {
         "{unsupported}"
     );
 }
+
+#[tokio::test]
+async fn merge_into_session_catalog_table_is_unsupported_like_spark() {
+    let dir = TempDir::new();
+    let session = ConnectSession::with_catalog(dir.0.join("wh"), None).unwrap();
+    save_as_table(&session, "target", "SELECT CAST(1 AS INT) AS id", &[]).await;
+    let merge = |table: &str| proto::Command {
+        command_type: Some(proto::command::CommandType::MergeIntoTableCommand(
+            proto::MergeIntoTableCommand {
+                target_table_name: table.into(),
+                source_table_plan: Some(sql_relation("SELECT 1 AS id")),
+                ..Default::default()
+            },
+        )),
+    };
+    let error = session
+        .execute_command(&merge("target"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(
+            "[UNSUPPORTED_FEATURE.TABLE_OPERATION] The feature is not supported: Table `spark_catalog`.`default`.`target` does not support MERGE INTO TABLE."
+        ),
+        "{error}"
+    );
+    let error = session
+        .execute_command(&merge("nope"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("[TABLE_OR_VIEW_NOT_FOUND]"), "{error}");
+}
