@@ -1,4 +1,5 @@
-//! Spark SQL bitwise syntax the stock `SparkSqlDialect` cannot plan:
+//! Spark SQL syntax the stock `SparkSqlDialect` cannot plan: exponent
+//! literals typed as DOUBLE (not decimals),
 //! `<<`, `>>`, `>>>` (rewritten to `shiftleft`/`shiftright`/
 //! `shiftrightunsigned`) and unary `~` (the native `~` function below).
 //! Precedence follows Spark's grammar: unary `~` binds tighter than `*`,
@@ -11,8 +12,8 @@ use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use sqlparser::ast::{
-    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
-    ObjectName,
+    DataType as SqlDataType, ExactNumberInfo, Expr, Function, FunctionArg, FunctionArgExpr,
+    FunctionArgumentList, FunctionArguments, Ident, ObjectName, TypedString, Value,
 };
 use sqlparser::dialect::{Dialect, Precedence, SparkSqlDialect};
 use sqlparser::parser::{Parser, ParserError};
@@ -23,7 +24,7 @@ use std::sync::Arc;
 /// `SparkSqlDialect` plus Spark's shift operators and unary `~`.
 /// `dialect()` reports `SparkSqlDialect` so sqlparser's dialect checks match.
 #[derive(Debug, Default)]
-pub(crate) struct SparkBitwiseDialect;
+pub(crate) struct SparkDialect;
 
 /// Spark ranks shifts above `&` (23) and below `+`/`-` (30).
 const SHIFT_PRECEDENCE: u8 = 25;
@@ -48,7 +49,7 @@ fn call(name: &str, args: Vec<Expr>) -> Expr {
     })
 }
 
-impl Dialect for SparkBitwiseDialect {
+impl Dialect for SparkDialect {
     fn dialect(&self) -> TypeId {
         TypeId::of::<SparkSqlDialect>()
     }
@@ -122,6 +123,21 @@ impl Dialect for SparkBitwiseDialect {
     }
 
     fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
+        // Spark types exponent literals (`1.0E308`) as DOUBLE, while
+        // `parse_float_as_decimal` would make them (out-of-range) decimals.
+        let exponent = match &parser.peek_token_ref().token {
+            Token::Number(number, false) if number.contains(['e', 'E']) => Some(number.clone()),
+            _ => None,
+        };
+        if let Some(number) = exponent {
+            let value = Value::SingleQuotedString(number).with_empty_span();
+            parser.next_token();
+            return Some(Ok(Expr::TypedString(TypedString {
+                data_type: SqlDataType::Double(ExactNumberInfo::None),
+                value,
+                uses_odbc_syntax: false,
+            })));
+        }
         if parser.peek_token_ref().token != Token::Tilde {
             return None;
         }

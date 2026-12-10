@@ -269,8 +269,10 @@ Operadores bitwise: `&`, `|`, `^` e `~` preservam o tipo integral e os shifts
 (`<<`/`shiftleft`, `>>`/`shiftright`, `>>>`/`shiftrightunsigned`) aceitam
 INT/BIGINT, promovem TINYINT/SMALLINT a INT e mascaram a distância como Java.
 O `SparkSqlDialect` do sqlparser não aceita `<<`/`>>`/`>>>` e o DataFusion não
-planeja `~`; `spark_bitwise.rs` estende o dialeto (precedência do Spark: shifts
-entre `+`/`-` e `&`, `~` acima de `*`) e registra `~` como UDF Rust. O
+planeja `~`; `spark_dialect.rs` estende o dialeto (precedência do Spark: shifts
+entre `+`/`-` e `&`, `~` acima de `*`) e registra `~` como UDF Rust. O mesmo
+dialeto tipa literais com expoente (`1.0E308`, `1e2`) como DOUBLE, como o
+Spark; `parse_float_as_decimal` os transformava em DECIMAL fora de faixa. O
 `selectExpr` do Connect ainda usa o parser padrão. Evidência:
 `crates/engine-sql/tests/native_sql_bitwise_compat.rs`.
 

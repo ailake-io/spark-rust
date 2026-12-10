@@ -13,7 +13,7 @@ use std::ops::ControlFlow;
 /// INT when the value fits in i32. Restrict this rewrite to SELECT queries so
 /// command, DDL, and DML literals keep their parser-specific meaning.
 pub(crate) fn rewrite_integer_literals(sql: &str) -> Option<String> {
-    let mut statements = Parser::parse_sql(&crate::spark_bitwise::SparkBitwiseDialect, sql).ok()?;
+    let mut statements = Parser::parse_sql(&crate::spark_dialect::SparkDialect, sql).ok()?;
     if statements.is_empty()
         || statements.iter().any(|statement| match statement {
             Statement::Query(query) => !is_select_query(&query.body),

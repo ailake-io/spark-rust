@@ -66,7 +66,7 @@ mod sort_within_partitions;
 mod soundex;
 mod space;
 mod spark_avg;
-mod spark_bitwise;
+mod spark_dialect;
 mod spark_timestamp_cast;
 mod spark_typeof;
 mod split;
@@ -17243,7 +17243,7 @@ impl NativeSession {
         context.deregister_udf("getbit");
         context.register_udf(ScalarUDF::new_from_impl(getbit::GetBitFunction::new()));
         context.register_udf(ScalarUDF::new_from_impl(
-            spark_bitwise::BitwiseNotFunction::new(),
+            spark_dialect::BitwiseNotFunction::new(),
         ));
         context.deregister_udf("json_array_length");
         context.register_udf(ScalarUDF::new_from_impl(
@@ -18691,7 +18691,7 @@ impl NativeSession {
         let state = self.context.state();
         let statement =
             datafusion::sql::parser::DFParserBuilder::new(rewritten.as_deref().unwrap_or(&query))
-                .with_dialect(&spark_bitwise::SparkBitwiseDialect)
+                .with_dialect(&spark_dialect::SparkDialect)
                 .with_recursion_limit(state.config().options().sql_parser.recursion_limit.get())
                 .build()?
                 .parse_statements()?;

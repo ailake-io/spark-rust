@@ -43,7 +43,7 @@ pub(crate) fn rewrite_temporal_median_sql_with_columns(
         std::collections::HashSet<String>,
     >,
 ) -> Option<String> {
-    let mut statements = Parser::parse_sql(&crate::spark_bitwise::SparkBitwiseDialect, sql).ok()?;
+    let mut statements = Parser::parse_sql(&crate::spark_dialect::SparkDialect, sql).ok()?;
     let mut columns = TemporalColumnCollector {
         columns: TemporalColumns::default(),
         registered_temporal_columns: registered_temporal_columns
