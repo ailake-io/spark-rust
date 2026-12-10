@@ -924,8 +924,23 @@ impl ConnectSession {
                 ConnectError::UnsupportedPlan("WriteOperationV2 has no input relation".into())
             })?;
             let query = self.plan_relation(input).await?;
-            let schema = query.arrow_schema();
+            let input_schema = query.arrow_schema();
             let partitions = collect_memory_table_partitions(&query).await?;
+            let (schema, partitions) = if batch_mode == NativeBatchWriteMode::Append {
+                let target = self.sql.table(&write.table_name).await?.arrow_schema();
+                (
+                    target.clone(),
+                    conform_to_table_schema(
+                        &write.table_name,
+                        &input_schema,
+                        partitions,
+                        &target,
+                        true,
+                    )?,
+                )
+            } else {
+                as_nullable_table(input_schema, partitions)?
+            };
             self.sql
                 .write_table_batches(&write.table_name, schema, partitions, batch_mode)
                 .await?;
@@ -1078,34 +1093,24 @@ impl ConnectSession {
             ConnectError::UnsupportedPlan("WriteOperation has no input relation".into())
         })?;
         let query = self.plan_relation(input).await?;
-        let mut schema = query.arrow_schema();
-        let mut partitions = collect_memory_table_partitions(&query).await?;
-        if method == TableSaveMethod::InsertInto {
-            // insertInto resolve colunas por posição: os lotes assumem o schema da tabela.
-            // ponytail: sem casts implícitos do Spark; tipos devem coincidir.
-            let target = existing_schema.expect("checked above");
-            if target.fields().len() != schema.fields().len() {
-                return Err(ConnectError::UnsupportedPlan(format!(
-                    "cannot insert {} columns into table {name:?} with {} columns",
-                    schema.fields().len(),
-                    target.fields().len()
-                )));
-            }
-            for partition in &mut partitions {
-                for batch in partition.iter_mut() {
-                    *batch = datafusion::arrow::record_batch::RecordBatch::try_new(
-                        target.clone(),
-                        batch.columns().to_vec(),
-                    )
-                    .map_err(|error| {
-                        ConnectError::UnsupportedPlan(format!(
-                            "insertInto {name:?} requires column types matching the table schema: {error}"
-                        ))
-                    })?;
-                }
-            }
-            schema = target;
-        }
+        let input_schema = query.arrow_schema();
+        let partitions = collect_memory_table_partitions(&query).await?;
+        let (schema, partitions) = match (&existing_schema, batch_mode) {
+            (
+                Some(target),
+                NativeBatchWriteMode::Append | NativeBatchWriteMode::Overwrite,
+            ) => (
+                target.clone(),
+                conform_to_table_schema(
+                    name,
+                    &input_schema,
+                    partitions,
+                    target,
+                    method == TableSaveMethod::SaveAsTable,
+                )?,
+            ),
+            _ => as_nullable_table(input_schema, partitions)?,
+        };
         self.sql
             .write_table_batches(name, schema, partitions, batch_mode)
             .await?;
@@ -8544,4 +8549,144 @@ async fn collect_memory_table_partitions(
         partitions.push(partition);
     }
     Ok(partitions)
+}
+
+type TablePartitions = Vec<Vec<datafusion::arrow::record_batch::RecordBatch>>;
+
+/// Spark cria tabelas com `schema.asNullable`.
+// ponytail: só o nível superior vira nullable; campos aninhados mantêm a nulidade.
+fn as_nullable_table(
+    schema: SchemaRef,
+    partitions: TablePartitions,
+) -> Result<(SchemaRef, TablePartitions), ConnectError> {
+    use datafusion::arrow::datatypes::Schema;
+    let nullable: SchemaRef = std::sync::Arc::new(Schema::new_with_metadata(
+        schema
+            .fields()
+            .iter()
+            .map(|field| field.as_ref().clone().with_nullable(true))
+            .collect::<Vec<_>>(),
+        schema.metadata().clone(),
+    ));
+    let partitions = partitions
+        .into_iter()
+        .map(|partition| {
+            partition
+                .into_iter()
+                .map(|batch| {
+                    datafusion::arrow::record_batch::RecordBatch::try_new(
+                        nullable.clone(),
+                        batch.columns().to_vec(),
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| ConnectError::UnsupportedPlan(error.to_string()))?;
+    Ok((nullable, partitions))
+}
+
+/// Conversões aceitas pela política ANSI de store assignment do Spark.
+fn ansi_store_assignable(
+    from: &datafusion::arrow::datatypes::DataType,
+    to: &datafusion::arrow::datatypes::DataType,
+) -> bool {
+    use datafusion::arrow::datatypes::DataType::*;
+    let numeric = |t: &datafusion::arrow::datatypes::DataType| {
+        t.is_numeric() || matches!(t, Decimal128(..) | Decimal256(..))
+    };
+    let datetime = |t: &datafusion::arrow::datatypes::DataType| {
+        matches!(t, Date32 | Date64 | Timestamp(..))
+    };
+    from == to
+        || matches!(from, Null)
+        || matches!(to, Utf8 | LargeUtf8 | Utf8View)
+        || (numeric(from) && numeric(to))
+        || (datetime(from) && datetime(to))
+        || (matches!(from, Binary | LargeBinary | BinaryView)
+            && matches!(to, Binary | LargeBinary | BinaryView))
+}
+
+/// Ajusta lotes ao schema de uma tabela existente: por nome (`saveAsTable`
+/// append, V2 append) ou por posição (`insertInto`), com casts ANSI que
+/// falham em overflow, como `spark.sql.storeAssignmentPolicy=ANSI`.
+fn conform_to_table_schema(
+    table: &str,
+    input: &SchemaRef,
+    partitions: TablePartitions,
+    target: &SchemaRef,
+    by_name: bool,
+) -> Result<TablePartitions, ConnectError> {
+    use datafusion::arrow::compute::{CastOptions, cast_with_options};
+    if input.fields().len() != target.fields().len() {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "[INSERT_COLUMN_ARITY_MISMATCH] cannot write {} columns to table {table:?} with {} columns",
+            input.fields().len(),
+            target.fields().len()
+        )));
+    }
+    let mut sources = Vec::with_capacity(target.fields().len());
+    for (position, field) in target.fields().iter().enumerate() {
+        let index = if by_name {
+            // spark.sql.caseSensitive=false por padrão.
+            input
+                .fields()
+                .iter()
+                .position(|candidate| candidate.name().eq_ignore_ascii_case(field.name()))
+                .ok_or_else(|| {
+                    ConnectError::UnsupportedPlan(format!(
+                        "[INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_FIND_DATA] cannot find data for column {:?} of table {table:?}",
+                        field.name()
+                    ))
+                })?
+        } else {
+            position
+        };
+        let from = input.field(index).data_type();
+        if !ansi_store_assignable(from, field.data_type()) {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "[INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST] cannot safely cast {:?}: {from} to {}",
+                field.name(),
+                field.data_type()
+            )));
+        }
+        sources.push(index);
+    }
+    let options = CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    partitions
+        .into_iter()
+        .map(|partition| {
+            partition
+                .into_iter()
+                .map(|batch| {
+                    let columns = sources
+                        .iter()
+                        .zip(target.fields())
+                        .map(|(&index, field)| {
+                            let column = batch.column(index);
+                            if column.data_type() == field.data_type() {
+                                Ok(column.clone())
+                            } else {
+                                cast_with_options(column, field.data_type(), &options)
+                            }
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|error| {
+                            ConnectError::UnsupportedPlan(format!(
+                                "[CAST_OVERFLOW_IN_TABLE_INSERT] cannot write to table {table:?}: {error}"
+                            ))
+                        })?;
+                    datafusion::arrow::record_batch::RecordBatch::try_new(target.clone(), columns)
+                        .map_err(|error| {
+                            ConnectError::UnsupportedPlan(format!(
+                                "[NOT_NULL_ASSERT_VIOLATION] cannot write to table {table:?}: {error}"
+                            ))
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .collect()
 }

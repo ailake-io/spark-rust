@@ -173,3 +173,121 @@ async fn table_writes_reject_unsupported_settings() {
         .unwrap_err();
     assert!(err.to_string().contains("unqualified"), "{err}");
 }
+
+async fn query_rows(session: &ConnectSession, query: &str) -> Vec<String> {
+    let batches = session
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(proto::Plan {
+                op_type: Some(proto::plan::OpType::Root(sql_relation(query))),
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("query");
+    datafusion::arrow::util::pretty::pretty_format_batches(&batches)
+        .expect("format")
+        .to_string()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test]
+async fn table_writes_follow_ansi_store_assignment() {
+    let session = ConnectSession::new();
+    let t = "ansi_store_assignment";
+    let write = |q: &'static str, method, mode| {
+        let command = save_table(t, q, method, mode);
+        let session = &session;
+        async move { session.execute_command(&command).await }
+    };
+    write(
+        "SELECT CAST(1 AS INT) AS value",
+        TableSaveMethod::SaveAsTable,
+        SaveMode::ErrorIfExists,
+    )
+    .await
+    .expect("create");
+
+    // BIGINT -> INT dentro do intervalo converte; overflow falha (ANSI).
+    write(
+        "SELECT CAST(2 AS BIGINT) AS x",
+        TableSaveMethod::InsertInto,
+        SaveMode::Append,
+    )
+    .await
+    .expect("bigint fits int");
+    assert_eq!(values(&session, t).await, [1, 2]);
+    let overflow = write(
+        "SELECT CAST(3000000000 AS BIGINT) AS x",
+        TableSaveMethod::InsertInto,
+        SaveMode::Append,
+    )
+    .await
+    .unwrap_err();
+    assert!(overflow.to_string().contains("CAST_OVERFLOW"), "{overflow}");
+
+    // STRING -> INT é proibido na política ANSI.
+    let unsafe_cast = write(
+        "SELECT 'a' AS x",
+        TableSaveMethod::InsertInto,
+        SaveMode::Append,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        unsafe_cast.to_string().contains("CANNOT_SAFELY_CAST"),
+        "{unsafe_cast}"
+    );
+    assert_eq!(values(&session, t).await, [1, 2]);
+}
+
+#[tokio::test]
+async fn save_as_table_append_resolves_by_name_and_creates_nullable_columns() {
+    let session = ConnectSession::new();
+    let t = "save_as_table_by_name";
+    let write = |q: &'static str, mode| {
+        let command = save_table(t, q, TableSaveMethod::SaveAsTable, mode);
+        let session = &session;
+        async move { session.execute_command(&command).await }
+    };
+    // Colunas literais não nulas: a tabela criada deve aceitar NULL depois.
+    write(
+        "SELECT CAST(1 AS INT) AS a, 'x' AS b",
+        SaveMode::ErrorIfExists,
+    )
+    .await
+    .expect("create");
+    write("SELECT 'y' AS B, CAST(2 AS INT) AS A", SaveMode::Append)
+        .await
+        .expect("append by case-insensitive name");
+    write(
+        "SELECT CAST(NULL AS INT) AS a, CAST(NULL AS STRING) AS b",
+        SaveMode::Append,
+    )
+    .await
+    .expect("nullable columns");
+    assert_eq!(
+        query_rows(
+            &session,
+            &format!("SELECT a, b FROM {t} ORDER BY a NULLS LAST")
+        )
+        .await,
+        [
+            "+---+---+",
+            "| a | b |",
+            "+---+---+",
+            "| 1 | x |",
+            "| 2 | y |",
+            "|   |   |",
+            "+---+---+",
+        ]
+    );
+    let missing = write("SELECT CAST(1 AS INT) AS a, 'z' AS c", SaveMode::Append)
+        .await
+        .unwrap_err();
+    assert!(
+        missing.to_string().contains("CANNOT_FIND_DATA"),
+        "{missing}"
+    );
+}
