@@ -105,3 +105,39 @@ async fn calendar_extractors_use_session_timezone_for_ltz_values() {
     assert_int_column(batch, 5, &[Some(366)]);
     assert_int_column(batch, 6, &[Some(4)]);
 }
+
+#[tokio::test]
+async fn weekday_uses_monday_zero_and_dayname_returns_spark_abbreviations() {
+    let batches = NativeSession::new()
+        .sql(
+            "SELECT \
+                weekday(DATE '2024-01-01') AS monday, \
+                weekday(DATE '2024-01-07') AS sunday, \
+                dayname(DATE '2024-01-01') AS monday_name, \
+                dayname(DATE '2024-01-07') AS sunday_name, \
+                weekday(CAST(NULL AS DATE)) AS null_weekday, \
+                dayname(CAST(NULL AS DATE)) AS null_dayname",
+        )
+        .await
+        .expect("weekday/dayname query should plan")
+        .collect()
+        .await
+        .expect("weekday/dayname query should execute");
+    let batch = &batches[0];
+    assert_int_column(batch, 0, &[Some(0)]);
+    assert_int_column(batch, 1, &[Some(6)]);
+    let monday_name = batch
+        .column(2)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::StringArray>()
+        .expect("dayname should return STRING");
+    let sunday_name = batch
+        .column(3)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::StringArray>()
+        .expect("dayname should return STRING");
+    assert_eq!(monday_name.value(0), "Mon");
+    assert_eq!(sunday_name.value(0), "Sun");
+    assert_int_column(batch, 4, &[None]);
+    assert!(batch.column(5).is_null(0));
+}

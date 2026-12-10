@@ -1,0 +1,49 @@
+use datafusion::arrow::array::{Array, BooleanArray};
+use datafusion::arrow::datatypes::DataType;
+use engine_sql::NativeSession;
+
+#[tokio::test]
+async fn array_contains_matches_spark_null_empty_and_nan_semantics() {
+    let batches = NativeSession::new()
+        .sql(
+            "SELECT \
+                array_contains(array(CAST(NULL AS INT)), 1) AS null_only_no_match, \
+                array_contains(array(CAST(NULL AS INT)), CAST(NULL AS INT)) AS null_needle, \
+                array_contains(array(CAST(1 AS INT), CAST(NULL AS INT)), 1) AS match_before_null, \
+                array_contains(array(CAST(1 AS INT), CAST(NULL AS INT)), 2) AS no_match_with_null, \
+                array_contains(array(CAST(1 AS INT)), 2) AS ordinary_no_match, \
+                array_contains(CAST(NULL AS ARRAY<INT>), 1) AS null_array, \
+                array_contains(CAST(array() AS ARRAY<INT>), 1) AS empty_array, \
+                array_contains(array(CAST('NaN' AS DOUBLE)), CAST('NaN' AS DOUBLE)) AS nan_matches",
+        )
+        .await
+        .expect("array_contains compatibility query should plan")
+        .collect()
+        .await
+        .expect("array_contains compatibility query should execute");
+
+    let batch = &batches[0];
+    assert_eq!(batch.num_columns(), 8);
+    for column in batch.columns() {
+        assert_eq!(column.data_type(), &DataType::Boolean);
+    }
+    let values = batch
+        .columns()
+        .iter()
+        .map(|column| {
+            column
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .expect("array_contains returns BOOLEAN")
+        })
+        .collect::<Vec<_>>();
+
+    assert!(values[0].is_null(0));
+    assert!(values[1].is_null(0));
+    assert_eq!(values[2].value(0), true);
+    assert!(values[3].is_null(0));
+    assert_eq!(values[4].value(0), false);
+    assert!(values[5].is_null(0));
+    assert_eq!(values[6].value(0), false);
+    assert_eq!(values[7].value(0), true);
+}

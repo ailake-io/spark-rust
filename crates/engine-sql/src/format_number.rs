@@ -145,6 +145,10 @@ impl ScalarUDFImpl for FormatNumberFunction {
                     }
                     _ => None,
                 }
+            } else if pattern.is_empty() {
+                // Spark's DecimalFormat treats an empty pattern as its default
+                // integer format with grouping and HALF_EVEN rounding.
+                format_scale(numbers.value(i), 0)
             } else if pattern.len() <= MAX_PATTERN {
                 format_pattern(numbers.value(i), pattern)
             } else {

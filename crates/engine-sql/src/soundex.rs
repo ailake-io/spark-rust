@@ -3,6 +3,7 @@
 use datafusion::arrow::array::{
     Array, ArrayRef, LargeStringArray, LargeStringBuilder, StringArray, StringBuilder,
 };
+use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::logical_expr::{
@@ -36,6 +37,7 @@ impl ScalarUDFImpl for SoundexFunction {
         match argument_types {
             [DataType::Utf8] => Ok(DataType::Utf8),
             [DataType::LargeUtf8] => Ok(DataType::LargeUtf8),
+            [DataType::Utf8View] => Ok(DataType::Utf8),
             [DataType::Null] => Ok(DataType::Utf8),
             [other] => Err(DataFusionError::Plan(format!(
                 "soundex expects STRING, got {other}"
@@ -72,13 +74,18 @@ impl ScalarUDFImpl for SoundexFunction {
         let input_type = argument.data_type();
         let output_type = self.return_type(&[input_type.clone()])?;
         let input = argument.clone().into_array(args.number_rows)?;
+        let input = if input_type == DataType::Utf8View {
+            cast(&input, &DataType::Utf8)?
+        } else {
+            input
+        };
         if input_type == DataType::Null {
             return Ok(ColumnarValue::Array(
                 datafusion::arrow::array::new_null_array(&output_type, args.number_rows),
             ));
         }
         let output: ArrayRef = match input_type {
-            DataType::Utf8 => {
+            DataType::Utf8 | DataType::Utf8View => {
                 let input = input
                     .as_any()
                     .downcast_ref::<StringArray>()

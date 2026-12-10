@@ -23,18 +23,31 @@ fn attribute(name: &str) -> proto::Expression {
     }
 }
 
-fn datediff(end: &str, start: &str) -> proto::Expression {
+fn date_function(name: &str, end: &str, start: &str) -> proto::Expression {
     proto::Expression {
         common: None,
         expr_type: Some(proto::expression::ExprType::UnresolvedFunction(
             proto::expression::UnresolvedFunction {
-                function_name: "datediff".to_owned(),
+                function_name: name.to_owned(),
                 arguments: vec![attribute(end), attribute(start)],
                 is_distinct: false,
                 is_user_defined_function: false,
                 is_internal: None,
             },
         )),
+    }
+}
+
+fn alias(expression: proto::Expression, name: &str) -> proto::Expression {
+    proto::Expression {
+        common: None,
+        expr_type: Some(proto::expression::ExprType::Alias(Box::new(
+            proto::expression::Alias {
+                expr: Some(Box::new(expression)),
+                name: vec![name.to_owned()],
+                metadata: None,
+            },
+        ))),
     }
 }
 
@@ -55,12 +68,34 @@ async fn connect_datediff_matches_sql_date_and_timestamp_semantics() {
                 proto::Project {
                     input: Some(Box::new(input)),
                     expressions: vec![
-                        datediff("end_date", "start_date"),
-                        datediff("start_date", "end_date"),
-                        datediff("end_timestamp", "start_timestamp"),
-                        datediff("end_date", "start_timestamp"),
-                        datediff("null_date", "start_date"),
-                        datediff("end_date", "null_date"),
+                        alias(
+                            date_function("date_diff", "end_date", "start_date"),
+                            "date_diff_forward",
+                        ),
+                        alias(
+                            date_function("datediff", "end_date", "start_date"),
+                            "forward",
+                        ),
+                        alias(
+                            date_function("datediff", "start_date", "end_date"),
+                            "reverse",
+                        ),
+                        alias(
+                            date_function("datediff", "end_timestamp", "start_timestamp"),
+                            "timestamp_days",
+                        ),
+                        alias(
+                            date_function("datediff", "end_date", "start_timestamp"),
+                            "mixed_days",
+                        ),
+                        alias(
+                            date_function("datediff", "null_date", "start_date"),
+                            "null_end",
+                        ),
+                        alias(
+                            date_function("datediff", "end_date", "null_date"),
+                            "null_start",
+                        ),
                     ],
                 },
             ))),
@@ -88,9 +123,10 @@ async fn connect_datediff_matches_sql_date_and_timestamp_semantics() {
         .collect::<Vec<_>>();
 
     assert_eq!(values[0].value(0), 2);
-    assert_eq!(values[1].value(0), -2);
-    assert_eq!(values[2].value(0), 2);
+    assert_eq!(values[1].value(0), 2);
+    assert_eq!(values[2].value(0), -2);
     assert_eq!(values[3].value(0), 2);
-    assert!(values[4].is_null(0));
+    assert_eq!(values[4].value(0), 2);
     assert!(values[5].is_null(0));
+    assert!(values[6].is_null(0));
 }

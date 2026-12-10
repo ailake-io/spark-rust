@@ -71,6 +71,10 @@ fn mode_expression() -> proto::Expression {
     )
 }
 
+fn mode_expression_with_default_tie_policy() -> proto::Expression {
+    alias(function("mode", vec![attribute("value")]), "most_frequent")
+}
+
 async fn execute(relation: proto::Relation) -> Vec<datafusion::arrow::record_batch::RecordBatch> {
     ConnectSession::new()
         .execute_plan_batches(&proto::ExecutePlanRequest {
@@ -169,4 +173,36 @@ async fn connect_mode_returns_null_for_empty_global_aggregate() {
         .downcast_ref::<Int32Array>()
         .expect("mode should preserve INT input type");
     assert!(values.is_null(0));
+}
+
+#[tokio::test]
+async fn connect_mode_without_deterministic_argument_returns_a_tied_mode() {
+    let input = sql_relation(
+        "SELECT * FROM VALUES \
+            (CAST(1 AS INT)), (CAST(2 AS INT)), (CAST(1 AS INT)), \
+            (CAST(2 AS INT)), (CAST(NULL AS INT)) AS t(value)",
+    );
+    let relation = proto::Relation {
+        common: None,
+        rel_type: Some(proto::relation::RelType::Aggregate(Box::new(
+            proto::Aggregate {
+                input: Some(Box::new(input)),
+                group_type: proto::aggregate::GroupType::Groupby as i32,
+                aggregate_expressions: vec![mode_expression_with_default_tie_policy()],
+                ..Default::default()
+            },
+        ))),
+    };
+    let batches = execute(relation).await;
+    assert_eq!(
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+        1
+    );
+    let values = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("mode should preserve INT input type when deterministic is omitted");
+    assert!(!values.is_null(0), "NULL inputs should be ignored");
+    assert!(matches!(values.value(0), 1 | 2));
 }

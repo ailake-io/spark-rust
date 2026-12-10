@@ -18,6 +18,7 @@ mod cardinality;
 mod collect_aggregates;
 mod conv;
 mod count_distinct;
+mod date_trunc;
 mod decode;
 mod encode;
 mod exists_lambda_rewrite;
@@ -30,6 +31,7 @@ mod ifnull;
 mod json_structural;
 mod left_right;
 mod levenshtein;
+mod like;
 mod luhn_check;
 mod map_extractors;
 mod map_from_arrays;
@@ -7062,13 +7064,33 @@ impl ScalarUDFImpl for SparkTimeEpochFunction {
                         ScalarValue::Time64Microsecond(Some(millis * 1_000))
                     }
                     SparkTimeEpochOperation::FromSeconds => {
-                        let seconds = scalar_to_f64(value)?;
-                        if !seconds.is_finite() || !(0.0..86_400.0).contains(&seconds) {
-                            return Err(DataFusionError::Execution(
-                                "time_from_seconds value must be within one day".into(),
-                            ));
-                        }
-                        let micros = (seconds * 1_000_000.0).trunc() as i64;
+                        let micros = match value {
+                            ScalarValue::Decimal32(Some(value), _, scale) => {
+                                let nanos = decimal_seconds_to_nanos(&value.to_string(), *scale)?;
+                                validate_time_nanos(nanos)? / 1_000
+                            }
+                            ScalarValue::Decimal64(Some(value), _, scale) => {
+                                let nanos = decimal_seconds_to_nanos(&value.to_string(), *scale)?;
+                                validate_time_nanos(nanos)? / 1_000
+                            }
+                            ScalarValue::Decimal128(Some(value), _, scale) => {
+                                let nanos = decimal_seconds_to_nanos(&value.to_string(), *scale)?;
+                                validate_time_nanos(nanos)? / 1_000
+                            }
+                            ScalarValue::Decimal256(Some(value), _, scale) => {
+                                let nanos = decimal_seconds_to_nanos(&value.to_string(), *scale)?;
+                                validate_time_nanos(nanos)? / 1_000
+                            }
+                            _ => {
+                                let seconds = scalar_to_f64(value)?;
+                                if !seconds.is_finite() || !(0.0..86_400.0).contains(&seconds) {
+                                    return Err(DataFusionError::Execution(
+                                        "time_from_seconds value must be within one day".into(),
+                                    ));
+                                }
+                                (seconds * 1_000_000.0).trunc() as i64
+                            }
+                        };
                         ScalarValue::Time64Microsecond(Some(micros))
                     }
                     SparkTimeEpochOperation::ToMicros
@@ -7091,6 +7113,58 @@ impl ScalarUDFImpl for SparkTimeEpochFunction {
             },
         )
     }
+}
+
+fn validate_time_nanos(nanos: i64) -> datafusion::common::Result<i64> {
+    if !(0..86_400_000_000_000).contains(&nanos) {
+        return Err(DataFusionError::Execution(
+            "time_from_seconds value must be within one day".into(),
+        ));
+    }
+    Ok(nanos)
+}
+
+/// Preserve the exact Spark decimal path for `time_from_seconds`: Spark scales a
+/// DECIMAL by nanoseconds per second and requires an integral nanosecond result.
+/// The TIME(6) result then drops any remaining sub-microsecond fraction.
+fn decimal_seconds_to_nanos(raw: &str, scale: i8) -> datafusion::common::Result<i64> {
+    let overflow = || DataFusionError::Execution("time_from_seconds overflow".into());
+    let negative = raw.starts_with('-');
+    let digits = raw.trim_start_matches(['-', '+']);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(DataFusionError::Execution(
+            "time_from_seconds received an invalid decimal value".into(),
+        ));
+    }
+    if digits.bytes().all(|byte| byte == b'0') {
+        return Ok(0);
+    }
+
+    let shift = 9_i16 - i16::from(scale);
+    let scaled_digits = if shift >= 0 {
+        let mut scaled = String::with_capacity(digits.len() + shift as usize);
+        scaled.push_str(digits);
+        scaled.extend(std::iter::repeat_n('0', shift as usize));
+        scaled
+    } else {
+        let drop_digits = (-shift) as usize;
+        if drop_digits >= digits.len()
+            || digits[digits.len() - drop_digits..]
+                .bytes()
+                .any(|byte| byte != b'0')
+        {
+            return Err(DataFusionError::Execution(
+                "time_from_seconds decimal has sub-nanosecond precision".into(),
+            ));
+        }
+        digits[..digits.len() - drop_digits].to_string()
+    };
+    let signed = if negative {
+        format!("-{scaled_digits}")
+    } else {
+        scaled_digits
+    };
+    signed.parse::<i64>().map_err(|_| overflow())
 }
 
 fn scalar_time_to_micros(
@@ -12265,6 +12339,21 @@ impl AnalyzerRule for SparkRegexOperatorRule {
         let plan = plan.transform_up_with_subqueries(|plan| {
             plan.map_expressions(|expression| {
                 expression.transform_up(|expression| {
+                    if let Expr::Like(like) = &expression {
+                        let escape = like.escape_char.unwrap_or('\\');
+                        let expression =
+                            ScalarUDF::new_from_impl(like::LikeFunction::new()).call(vec![
+                                like.expr.as_ref().clone(),
+                                like.pattern.as_ref().clone(),
+                                lit(escape.to_string()),
+                                lit(like.case_insensitive),
+                            ]);
+                        return Ok(Transformed::yes(if like.negated {
+                            !expression
+                        } else {
+                            expression
+                        }));
+                    }
                     let Expr::BinaryExpr(binary) = expression else {
                         return Ok(Transformed::no(expression));
                     };
@@ -16681,6 +16770,7 @@ impl NativeSession {
         )
         .build();
         let context = SessionContext::new_with_state(state);
+        context.register_udf(ScalarUDF::new_from_impl(like::LikeFunction::new()));
         // Spark's add_months accepts numeric month literals via INT coercion;
         // DataFusion's provider requires an exact Int32 second argument.
         context.deregister_udf("add_months");
@@ -16951,6 +17041,8 @@ impl NativeSession {
         context.register_udf(ScalarUDF::new_from_impl(SearchPositionFunction::new(
             "locate",
         )));
+        context.deregister_udf("date_trunc");
+        context.register_udf(date_trunc::udf());
         context.register_udf(ScalarUDF::new_from_impl(MonthsBetweenFunction::new()));
         context.register_udf(ScalarUDF::new_from_impl(DateFormatFunction::new()));
         context.register_udf(ScalarUDF::new_from_impl(FromUnixTimeFunction::new()));

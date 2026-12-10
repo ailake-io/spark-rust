@@ -1,0 +1,474 @@
+//! Native Spark-compatible timestamp truncation.
+//!
+//! Calendar boundaries are computed in the configured session timezone for
+//! LTZ timestamps, then converted back to the input timestamp's instant and
+//! unit. NTZ timestamps are truncated as local wall-clock values.
+
+use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, TimeZone, Timelike};
+use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
+use datafusion::common::types::{NativeType, logical_string};
+use datafusion::common::{DataFusionError, Result, ScalarValue, utils::take_function_args};
+use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
+use datafusion::logical_expr::{
+    Coercion, ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+    Signature, TypeSignatureClass, Volatility,
+};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TruncUnit {
+    Year,
+    Quarter,
+    Month,
+    Week,
+    Day,
+    Hour,
+    Minute,
+    Second,
+    Millisecond,
+    Microsecond,
+}
+
+impl TruncUnit {
+    fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "year" | "yyyy" | "yy" => Ok(Self::Year),
+            "quarter" => Ok(Self::Quarter),
+            "month" | "mm" | "mon" => Ok(Self::Month),
+            "week" => Ok(Self::Week),
+            "day" | "dd" => Ok(Self::Day),
+            "hour" => Ok(Self::Hour),
+            "minute" => Ok(Self::Minute),
+            "second" => Ok(Self::Second),
+            "millisecond" => Ok(Self::Millisecond),
+            "microsecond" => Ok(Self::Microsecond),
+            _ => Err(DataFusionError::Execution(format!(
+                "unsupported date_trunc unit: {value}"
+            ))),
+        }
+    }
+
+    fn truncate(self, value: NaiveDateTime) -> Result<NaiveDateTime> {
+        let date = value.date();
+        let boundary = match self {
+            Self::Year => NaiveDate::from_ymd_opt(date.year(), 1, 1),
+            Self::Quarter => {
+                let first_month = ((date.month0() / 3) * 3) + 1;
+                NaiveDate::from_ymd_opt(date.year(), first_month, 1)
+            }
+            Self::Month => NaiveDate::from_ymd_opt(date.year(), date.month(), 1),
+            Self::Week => {
+                let monday = date - Duration::days(date.weekday().num_days_from_monday() as i64);
+                NaiveDate::from_ymd_opt(monday.year(), monday.month(), monday.day())
+            }
+            Self::Day => Some(date),
+            Self::Hour | Self::Minute | Self::Second | Self::Millisecond | Self::Microsecond => {
+                Some(date)
+            }
+        }
+        .ok_or_else(|| DataFusionError::Execution("date_trunc boundary out of range".into()))?;
+        let midnight = boundary
+            .and_hms_opt(0, 0, 0)
+            .ok_or_else(|| DataFusionError::Execution("date_trunc boundary out of range".into()))?;
+        let truncated = match self {
+            Self::Year | Self::Quarter | Self::Month | Self::Week | Self::Day => Some(midnight),
+            Self::Hour => value
+                .with_minute(0)
+                .and_then(|v| v.with_second(0))
+                .and_then(|v| v.with_nanosecond(0)),
+            Self::Minute => value.with_second(0).and_then(|v| v.with_nanosecond(0)),
+            Self::Second => value.with_nanosecond(0),
+            Self::Millisecond => {
+                value.with_nanosecond((value.nanosecond() / 1_000_000) * 1_000_000)
+            }
+            Self::Microsecond => value.with_nanosecond((value.nanosecond() / 1_000) * 1_000),
+        }
+        .ok_or_else(|| DataFusionError::Execution("date_trunc boundary out of range".into()))?;
+        Ok(truncated)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SparkDateTruncFunction {
+    signature: Signature,
+}
+
+impl SparkDateTruncFunction {
+    pub(crate) fn new() -> Self {
+        Self {
+            signature: Signature::coercible(
+                vec![
+                    Coercion::new_exact(TypeSignatureClass::Native(logical_string())),
+                    Coercion::new_implicit(
+                        TypeSignatureClass::Timestamp,
+                        vec![TypeSignatureClass::Native(logical_string())],
+                        NativeType::Timestamp(TimeUnit::Microsecond, None),
+                    ),
+                ],
+                Volatility::Immutable,
+            ),
+        }
+    }
+
+    fn timestamp_value(
+        value: &ScalarValue,
+        unit: TruncUnit,
+        session_timezone: Option<&str>,
+    ) -> Result<ScalarValue> {
+        let (raw, time_unit, timezone) = match value {
+            ScalarValue::TimestampSecond(Some(value), timezone) => {
+                (*value, TimeUnit::Second, timezone.clone())
+            }
+            ScalarValue::TimestampMillisecond(Some(value), timezone) => {
+                (*value, TimeUnit::Millisecond, timezone.clone())
+            }
+            ScalarValue::TimestampMicrosecond(Some(value), timezone) => {
+                (*value, TimeUnit::Microsecond, timezone.clone())
+            }
+            ScalarValue::TimestampNanosecond(Some(value), timezone) => {
+                (*value, TimeUnit::Nanosecond, timezone.clone())
+            }
+            _ => {
+                return Err(DataFusionError::Execution(format!(
+                    "date_trunc expects a non-null timestamp value, got {}",
+                    value.data_type()
+                )));
+            }
+        };
+
+        let naive_utc = timestamp_as_naive(raw, time_unit)?;
+        let truncated = if timezone.is_some() {
+            let timezone = parse_timezone(session_timezone.unwrap_or("UTC"))?;
+            let instant = timestamp_as_utc(raw, time_unit)?;
+            let local = match &timezone {
+                ParsedTimezone::Fixed(offset) => instant.with_timezone(offset).naive_local(),
+                ParsedTimezone::Iana(timezone) => instant.with_timezone(timezone).naive_local(),
+            };
+            unit.truncate(local)?
+        } else {
+            unit.truncate(naive_utc)?
+        };
+
+        let output = if timezone.is_some() {
+            let timezone = parse_timezone(session_timezone.unwrap_or("UTC"))?;
+            local_to_instant(truncated, &timezone)?
+        } else {
+            truncated.and_utc()
+        };
+        let output_raw = instant_to_unit(output, time_unit)?;
+        Ok(match time_unit {
+            TimeUnit::Second => ScalarValue::TimestampSecond(Some(output_raw), timezone),
+            TimeUnit::Millisecond => ScalarValue::TimestampMillisecond(Some(output_raw), timezone),
+            TimeUnit::Microsecond => ScalarValue::TimestampMicrosecond(Some(output_raw), timezone),
+            TimeUnit::Nanosecond => ScalarValue::TimestampNanosecond(Some(output_raw), timezone),
+        })
+    }
+}
+
+impl ScalarUDFImpl for SparkDateTruncFunction {
+    fn name(&self) -> &str {
+        "date_trunc"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, args: &[DataType]) -> Result<DataType> {
+        if args.len() != 2 {
+            return Err(DataFusionError::Plan(
+                "date_trunc expects a unit and a timestamp".into(),
+            ));
+        }
+        if matches!(&args[1], DataType::Timestamp(_, _)) {
+            Ok(args[1].clone())
+        } else {
+            Err(DataFusionError::Plan(format!(
+                "date_trunc expects a timestamp, got {}",
+                args[1]
+            )))
+        }
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<Arc<Field>> {
+        if args.arg_fields.len() != 2 {
+            return Err(DataFusionError::Plan(
+                "date_trunc expects a unit and a timestamp".into(),
+            ));
+        }
+        let data_type = self.return_type(&[
+            args.arg_fields[0].data_type().clone(),
+            args.arg_fields[1].data_type().clone(),
+        ])?;
+        Ok(Arc::new(Field::new(
+            "date_trunc",
+            data_type,
+            args.arg_fields.iter().any(|field| field.is_nullable()),
+        )))
+    }
+
+    fn simplify(&self, args: Vec<Expr>, _info: &SimplifyContext) -> Result<ExprSimplifyResult> {
+        let function_args: [Expr; 2] = take_function_args(self.name(), args.clone())?;
+        let unit = &function_args[0];
+        match unit.as_literal() {
+            Some(ScalarValue::Utf8(Some(value)))
+            | Some(ScalarValue::LargeUtf8(Some(value)))
+            | Some(ScalarValue::Utf8View(Some(value))) => {
+                TruncUnit::parse(value)?;
+            }
+            Some(value) if value.is_null() => {}
+            _ => {
+                return Err(DataFusionError::Plan(
+                    "first argument of date_trunc must be a string literal".into(),
+                ));
+            }
+        }
+        Ok(ExprSimplifyResult::Original(args))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        if args.args.len() != 2 {
+            return Err(DataFusionError::Execution(
+                "date_trunc expects two arguments".into(),
+            ));
+        }
+        let unit = match &args.args[0] {
+            ColumnarValue::Scalar(value) => match value {
+                ScalarValue::Utf8(Some(value))
+                | ScalarValue::LargeUtf8(Some(value))
+                | ScalarValue::Utf8View(Some(value)) => Some(TruncUnit::parse(value)?),
+                value if value.is_null() => None,
+                _ => {
+                    return Err(DataFusionError::Plan(
+                        "first argument of date_trunc must be a string literal".into(),
+                    ));
+                }
+            },
+            ColumnarValue::Array(_) => {
+                return Err(DataFusionError::Plan(
+                    "first argument of date_trunc must be a scalar string literal".into(),
+                ));
+            }
+        };
+        let timestamp_type = args.args[1].data_type();
+        let DataType::Timestamp(time_unit, _) = timestamp_type else {
+            return Err(DataFusionError::Plan(format!(
+                "date_trunc expects a timestamp, got {timestamp_type}"
+            )));
+        };
+        let scalar = args
+            .args
+            .iter()
+            .all(|value| matches!(value, ColumnarValue::Scalar(_)));
+        let rows = if scalar {
+            args.number_rows.max(1)
+        } else {
+            args.number_rows
+        };
+        let values = args.args[1].to_array(rows)?;
+        let null_value = ScalarValue::try_from(&timestamp_type)?;
+        let session_timezone = args
+            .config_options
+            .execution
+            .time_zone
+            .as_ref()
+            .map(|value| value.as_str().to_owned());
+        let output = (0..rows)
+            .map(|row| {
+                let value = ScalarValue::try_from_array(&values, row)?;
+                if value.is_null() || unit.is_none() {
+                    return Ok(null_value.clone());
+                }
+                let Some(unit) = unit else {
+                    return Ok(value);
+                };
+                let result = Self::timestamp_value(&value, unit, session_timezone.as_deref())?;
+                if result.data_type()
+                    != DataType::Timestamp(
+                        time_unit,
+                        match &value {
+                            ScalarValue::TimestampSecond(_, tz)
+                            | ScalarValue::TimestampMillisecond(_, tz)
+                            | ScalarValue::TimestampMicrosecond(_, tz)
+                            | ScalarValue::TimestampNanosecond(_, tz) => tz.clone(),
+                            _ => None,
+                        },
+                    )
+                {
+                    return Err(DataFusionError::Internal(
+                        "date_trunc returned an unexpected timestamp type".into(),
+                    ));
+                }
+                Ok(result)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let output = ScalarValue::iter_to_array(output)?;
+        if scalar {
+            Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
+                &output, 0,
+            )?))
+        } else {
+            Ok(ColumnarValue::Array(output))
+        }
+    }
+}
+
+fn timestamp_as_naive(raw: i64, unit: TimeUnit) -> Result<NaiveDateTime> {
+    let timestamp = timestamp_as_utc(raw, unit)?;
+    Ok(timestamp.naive_utc())
+}
+
+fn timestamp_as_utc(raw: i64, unit: TimeUnit) -> Result<chrono::DateTime<chrono::Utc>> {
+    let (seconds, nanos) = match unit {
+        TimeUnit::Second => (raw, 0),
+        TimeUnit::Millisecond => (
+            raw.div_euclid(1_000),
+            raw.rem_euclid(1_000) as u32 * 1_000_000,
+        ),
+        TimeUnit::Microsecond => (
+            raw.div_euclid(1_000_000),
+            raw.rem_euclid(1_000_000) as u32 * 1_000,
+        ),
+        TimeUnit::Nanosecond => (
+            raw.div_euclid(1_000_000_000),
+            raw.rem_euclid(1_000_000_000) as u32,
+        ),
+    };
+    chrono::DateTime::from_timestamp(seconds, nanos)
+        .ok_or_else(|| DataFusionError::Execution("date_trunc timestamp out of range".into()))
+}
+
+fn instant_to_unit(value: chrono::DateTime<chrono::Utc>, unit: TimeUnit) -> Result<i64> {
+    let seconds = value.timestamp() as i128;
+    let nanos = value.timestamp_subsec_nanos() as i128;
+    let raw = match unit {
+        TimeUnit::Second => seconds,
+        TimeUnit::Millisecond => seconds * 1_000 + nanos / 1_000_000,
+        TimeUnit::Microsecond => seconds * 1_000_000 + nanos / 1_000,
+        TimeUnit::Nanosecond => seconds * 1_000_000_000 + nanos,
+    };
+    i64::try_from(raw)
+        .map_err(|_| DataFusionError::Execution("date_trunc result out of range".into()))
+}
+
+#[derive(Clone, Copy)]
+enum ParsedTimezone {
+    Fixed(chrono::FixedOffset),
+    Iana(chrono_tz::Tz),
+}
+
+fn parse_timezone(value: &str) -> Result<ParsedTimezone> {
+    if let Some(offset) = parse_fixed_offset(value) {
+        return Ok(ParsedTimezone::Fixed(offset));
+    }
+    value
+        .parse::<chrono_tz::Tz>()
+        .map(ParsedTimezone::Iana)
+        .map_err(|_| DataFusionError::Execution(format!("invalid timezone identifier: {value}")))
+}
+
+fn local_to_instant(
+    local: NaiveDateTime,
+    timezone: &ParsedTimezone,
+) -> Result<chrono::DateTime<chrono::Utc>> {
+    match timezone {
+        ParsedTimezone::Fixed(offset) => offset
+            .from_local_datetime(&local)
+            .single()
+            .map(|value| value.with_timezone(&chrono::Utc))
+            .ok_or_else(|| DataFusionError::Execution("invalid fixed timezone offset".into())),
+        ParsedTimezone::Iana(timezone) => match timezone.from_local_datetime(&local) {
+            chrono::LocalResult::Single(value) => Ok(value.with_timezone(&chrono::Utc)),
+            chrono::LocalResult::Ambiguous(first, _) => Ok(first.with_timezone(&chrono::Utc)),
+            chrono::LocalResult::None => {
+                // Spark resolves a local time in a DST gap by shifting it forward by
+                // the gap length (ZoneRules' earlier-offset policy). Locate the first
+                // valid local second after this boundary, then resolve that instant.
+                // Exponential search keeps even historical date-line transitions cheap.
+                let mut high = 1_i64;
+                let mut valid = None;
+                while high <= 172_800 {
+                    let candidate = local
+                        .checked_add_signed(Duration::seconds(high))
+                        .ok_or_else(|| {
+                            DataFusionError::Execution("date_trunc boundary out of range".into())
+                        })?;
+                    if matches!(
+                        timezone.from_local_datetime(&candidate),
+                        chrono::LocalResult::Single(_)
+                    ) {
+                        valid = Some(candidate);
+                        break;
+                    }
+                    high *= 2;
+                }
+                let mut upper = valid.ok_or_else(|| {
+                    DataFusionError::Execution(
+                        "could not resolve date_trunc daylight-saving gap".into(),
+                    )
+                })?;
+                let mut low = 0_i64;
+                let mut high = upper.signed_duration_since(local).num_seconds();
+                while low + 1 < high {
+                    let middle = low + (high - low) / 2;
+                    let candidate = local
+                        .checked_add_signed(Duration::seconds(middle))
+                        .ok_or_else(|| {
+                            DataFusionError::Execution("date_trunc boundary out of range".into())
+                        })?;
+                    if matches!(
+                        timezone.from_local_datetime(&candidate),
+                        chrono::LocalResult::Single(_)
+                    ) {
+                        high = middle;
+                        upper = candidate;
+                    } else {
+                        low = middle;
+                    }
+                }
+                let resolved = timezone
+                    .from_local_datetime(&upper)
+                    .single()
+                    .ok_or_else(|| {
+                        DataFusionError::Execution(
+                            "could not resolve date_trunc daylight-saving gap".into(),
+                        )
+                    })?;
+                Ok(resolved.with_timezone(&chrono::Utc))
+            }
+        },
+    }
+}
+
+fn parse_fixed_offset(value: &str) -> Option<chrono::FixedOffset> {
+    let value = value
+        .strip_prefix("UTC")
+        .or_else(|| value.strip_prefix("GMT"))
+        .unwrap_or(value);
+    if value.eq_ignore_ascii_case("Z") || value.is_empty() {
+        return chrono::FixedOffset::east_opt(0);
+    }
+    let (sign, digits) = match value.as_bytes().first().copied()? {
+        b'+' => (1, &value[1..]),
+        b'-' => (-1, &value[1..]),
+        _ => return None,
+    };
+    let digits = digits.replace(':', "");
+    if digits.len() != 2 && digits.len() != 4 {
+        return None;
+    }
+    let hours = digits.get(..2)?.parse::<i32>().ok()?;
+    let minutes = if digits.len() == 4 {
+        digits.get(2..)?.parse::<i32>().ok()?
+    } else {
+        0
+    };
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    chrono::FixedOffset::east_opt(sign * (hours * 3600 + minutes * 60))
+}
+
+pub(crate) fn udf() -> ScalarUDF {
+    ScalarUDF::new_from_impl(SparkDateTruncFunction::new())
+}

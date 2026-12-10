@@ -102,22 +102,19 @@ impl ScalarUDFImpl for IfNullFunction {
                 args.args.len()
             )));
         };
-        let first_type = first.data_type();
-        let second_type = second.data_type();
-        let output_type = Self::common_type(&[first_type.clone(), second_type.clone()])?;
-        if first_type != output_type || second_type != output_type {
-            return Err(DataFusionError::Internal(format!(
-                "ifnull arguments were not coerced to common type {output_type}"
-            )));
-        }
+        let output_type = Self::common_type(&[first.data_type(), second.data_type()])?;
 
         let scalar = args
             .args
             .iter()
             .all(|argument| matches!(argument, ColumnarValue::Scalar(_)));
         let rows = if scalar { 1 } else { args.number_rows };
-        let first = first.clone().into_array(rows)?;
-        let second = second.clone().into_array(rows)?;
+        // Connect expressions can reach the UDF without DataFusion having
+        // materialized the casts requested by `coerce_types`. Apply the
+        // Catalyst common type here as well so runtime values and the declared
+        // result schema agree for cases such as INT + DOUBLE.
+        let first = first.cast_to(&output_type, None)?.into_array(rows)?;
+        let second = second.cast_to(&output_type, None)?.into_array(rows)?;
         let mask = BooleanArray::from((0..rows).map(|row| first.is_valid(row)).collect::<Vec<_>>());
         let first_array: &dyn Array = first.as_ref();
         let second_array: &dyn Array = second.as_ref();

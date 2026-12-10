@@ -6365,18 +6365,24 @@ fn connect_expression(
                 }
                 let has_else = args.len() % 2 == 1;
                 let pair_end = if has_else { args.len() - 1 } else { args.len() };
-                let mut builder =
-                    datafusion::logical_expr::expr_fn::when(args[0].clone(), args[1].clone());
-                for index in (2..pair_end).step_by(2) {
-                    builder = builder.when(args[index].clone(), args[index + 1].clone());
-                }
-                return if has_else {
-                    builder
-                        .otherwise(args[pair_end].clone())
-                        .map_err(ConnectError::Sql)
-                } else {
-                    builder.end().map_err(ConnectError::Sql)
-                };
+                let when_then_expr = (0..pair_end)
+                    .step_by(2)
+                    .map(|index| {
+                        (
+                            Box::new(args[index].clone()),
+                            Box::new(args[index + 1].clone()),
+                        )
+                    })
+                    .collect();
+                let else_expr = has_else.then(|| Box::new(args[pair_end].clone()));
+                // Construct the logical CASE directly so DataFusion's analyzer
+                // can choose the Spark common result type and insert casts after
+                // it resolves the branch expressions against the input schema.
+                return Ok(Expr::Case(datafusion::logical_expr::expr::Case::new(
+                    None,
+                    when_then_expr,
+                    else_expr,
+                )));
             }
             if function.is_distinct {
                 if name == "count" && !args.is_empty() {
@@ -6443,6 +6449,45 @@ fn connect_expression(
                     args[1].clone(),
                     args.get(2).cloned(),
                 ));
+            }
+            if name == "like" && (args.len() == 2 || args.len() == 3) {
+                let escape = match args.get(2) {
+                    None => '\\',
+                    Some(Expr::Literal(value, _)) => {
+                        let mut characters =
+                            value.try_as_str().flatten().unwrap_or_default().chars();
+                        let Some(escape) = characters.next() else {
+                            return Err(ConnectError::UnsupportedPlan(
+                                "like escapeChar must be a non-null, single-character string literal"
+                                    .into(),
+                            ));
+                        };
+                        if characters.next().is_some() {
+                            return Err(ConnectError::UnsupportedPlan(
+                                "like escapeChar must be a non-null, single-character string literal"
+                                    .into(),
+                            ));
+                        }
+                        escape
+                    }
+                    Some(_) => {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "like escapeChar must be a non-null, single-character string literal"
+                                .into(),
+                        ));
+                    }
+                };
+                return session
+                    .call_native_function(
+                        "spark_like",
+                        vec![
+                            args[0].clone(),
+                            args[1].clone(),
+                            lit(escape.to_string()),
+                            lit(false),
+                        ],
+                    )
+                    .map_err(ConnectError::Sql);
             }
             if name == "ilike" && (args.len() == 2 || args.len() == 3) {
                 let input = args[0].clone();
