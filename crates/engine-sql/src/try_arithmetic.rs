@@ -2,10 +2,12 @@
 //!
 //! The functions use checked scalar arithmetic and turn arithmetic failures
 //! (including divide-by-zero) into SQL NULL, matching Catalyst's TRY eval
-//! mode. This initial implementation covers signed integer and floating
-//! inputs. `try_divide` also accepts DECIMAL and converts it to DOUBLE as
-//! Spark does; interval and date/timestamp coercions still need parity work.
+//! mode. Integer and floating arithmetic preserve Spark's native types;
+//! decimal arithmetic uses Spark's result precision/scale and NULL-on-overflow
+//! behavior. `try_divide` converts numeric inputs to DOUBLE. Interval and
+//! date/timestamp coercions still need parity work.
 
+use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive};
 use datafusion::arrow::array::{new_empty_array, Array, ArrayRef};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field};
@@ -13,6 +15,7 @@ use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
+use std::str::FromStr;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -70,9 +73,24 @@ impl TryArithmeticFunction {
                 types.len()
             )));
         };
+        if self.kind != ArithmeticKind::Divide
+            && (*left == DataType::Null || *right == DataType::Null)
+            && (is_decimal(left) || is_decimal(right))
+        {
+            return Ok(if *left == DataType::Null {
+                right.clone()
+            } else {
+                left.clone()
+            });
+        }
+
+        let has_decimal = is_decimal(left) || is_decimal(right);
         let supported = if self.kind == ArithmeticKind::Divide {
             (is_supported_numeric(left) || is_supported_decimal(left))
                 && (is_supported_numeric(right) || is_supported_decimal(right))
+        } else if has_decimal {
+            (is_supported_numeric(left) || is_decimal(left))
+                && (is_supported_numeric(right) || is_decimal(right))
         } else {
             is_supported_numeric(left) && is_supported_numeric(right)
         };
@@ -81,6 +99,18 @@ impl TryArithmeticFunction {
                 "{} does not support argument types {left} and {right} in the current native implementation",
                 self.kind.name()
             )));
+        }
+        if has_decimal && self.kind != ArithmeticKind::Divide {
+            if matches!(left, DataType::Float32 | DataType::Float64)
+                || matches!(right, DataType::Float32 | DataType::Float64)
+            {
+                return Ok(DataType::Float64);
+            }
+            if let (Some((p1, s1)), Some((p2, s2))) =
+                (decimal_operand(left), decimal_operand(right))
+            {
+                return Ok(spark_decimal_result_type(self.kind, p1, s1, p2, s2));
+            }
         }
         if self.kind == ArithmeticKind::Divide {
             if left == &DataType::Null && right == &DataType::Null {
@@ -160,6 +190,17 @@ impl ScalarUDFImpl for TryArithmeticFunction {
         };
         let left = cast(&args.args[0].to_array(rows)?, &compute_type)?;
         let right = cast(&args.args[1].to_array(rows)?, &compute_type)?;
+        if let DataType::Decimal128(precision, scale) = compute_type {
+            return invoke_decimal_arithmetic(
+                self.kind,
+                left,
+                right,
+                precision,
+                scale,
+                output_type,
+                scalar_result,
+            );
+        }
         let mut output = Vec::with_capacity(rows);
 
         for row in 0..rows {
@@ -236,6 +277,126 @@ fn is_supported_decimal(data_type: &DataType) -> bool {
             | DataType::Decimal128(..)
             | DataType::Decimal256(..)
     )
+}
+
+fn is_decimal(data_type: &DataType) -> bool {
+    is_supported_decimal(data_type)
+}
+
+fn decimal_operand(data_type: &DataType) -> Option<(u8, i8)> {
+    match data_type {
+        DataType::Decimal32(p, s)
+        | DataType::Decimal64(p, s)
+        | DataType::Decimal128(p, s)
+        | DataType::Decimal256(p, s) => Some((*p, *s)),
+        DataType::Int8 => Some((3, 0)),
+        DataType::Int16 => Some((5, 0)),
+        DataType::Int32 => Some((10, 0)),
+        DataType::Int64 => Some((20, 0)),
+        _ => None,
+    }
+}
+
+fn spark_decimal_result_type(kind: ArithmeticKind, p1: u8, s1: i8, p2: u8, s2: i8) -> DataType {
+    let scale = s1.max(s2);
+    let integral1 = i32::from(p1) - i32::from(s1);
+    let integral2 = i32::from(p2) - i32::from(s2);
+    let (precision, scale) = match kind {
+        ArithmeticKind::Add | ArithmeticKind::Subtract => (
+            i32::from(scale) + integral1.max(integral2) + 1,
+            i32::from(scale),
+        ),
+        ArithmeticKind::Multiply => (
+            i32::from(p1) + i32::from(p2) + 1,
+            i32::from(s1) + i32::from(s2),
+        ),
+        ArithmeticKind::Mod => (
+            integral1.min(integral2) + i32::from(scale),
+            i32::from(scale),
+        ),
+        ArithmeticKind::Divide => unreachable!("try_divide has a DOUBLE result"),
+    };
+    let scale = if precision > 38 {
+        let integral_digits = precision - scale;
+        let min_scale = if scale < 0 { scale } else { scale.min(6) };
+        (38 - integral_digits).max(min_scale)
+    } else {
+        scale
+    };
+    DataType::Decimal128(
+        precision.clamp(1, 38) as u8,
+        scale.clamp(i32::from(i8::MIN), i32::from(i8::MAX)) as i8,
+    )
+}
+
+fn invoke_decimal_arithmetic(
+    kind: ArithmeticKind,
+    left: ArrayRef,
+    right: ArrayRef,
+    precision: u8,
+    scale: i8,
+    output_type: DataType,
+    scalar_result: bool,
+) -> Result<ColumnarValue> {
+    use datafusion::arrow::array::Decimal128Array;
+
+    let left = left
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .ok_or_else(|| {
+            DataFusionError::Internal("decimal try arithmetic expected DECIMAL128".into())
+        })?;
+    let right = right
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .ok_or_else(|| {
+            DataFusionError::Internal("decimal try arithmetic expected DECIMAL128".into())
+        })?;
+    let mut output = Vec::with_capacity(left.len());
+    for row in 0..left.len() {
+        if left.is_null(row) || right.is_null(row) {
+            output.push(ScalarValue::try_new_null(&output_type)?);
+            continue;
+        }
+        let lhs = decimal_value(left.value(row), scale)?;
+        let rhs = decimal_value(right.value(row), scale)?;
+        let result = match kind {
+            ArithmeticKind::Add => lhs + rhs,
+            ArithmeticKind::Subtract => lhs - rhs,
+            ArithmeticKind::Multiply => lhs * rhs,
+            ArithmeticKind::Mod if rhs == BigDecimal::from(0) => {
+                output.push(ScalarValue::try_new_null(&output_type)?);
+                continue;
+            }
+            ArithmeticKind::Mod => lhs % rhs,
+            ArithmeticKind::Divide => unreachable!("try_divide uses floating-point arithmetic"),
+        }
+        .with_scale_round(i64::from(scale), RoundingMode::HalfUp);
+        let (coefficient, _) = result.as_bigint_and_exponent();
+        if coefficient.to_str_radix(10).trim_start_matches('-').len() > usize::from(precision) {
+            output.push(ScalarValue::try_new_null(&output_type)?);
+            continue;
+        }
+        let Some(value) = coefficient.to_i128() else {
+            output.push(ScalarValue::try_new_null(&output_type)?);
+            continue;
+        };
+        output.push(ScalarValue::Decimal128(Some(value), precision, scale));
+    }
+    let array = ScalarValue::iter_to_array(output.into_iter())?;
+    if scalar_result {
+        Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
+            &array, 0,
+        )?))
+    } else {
+        Ok(ColumnarValue::Array(array))
+    }
+}
+
+fn decimal_value(coefficient: i128, scale: i8) -> Result<BigDecimal> {
+    BigDecimal::from_str(&format!("{coefficient}e{}", -i64::from(scale))).map_err(|error| {
+        DataFusionError::Internal(format!("invalid decimal try arithmetic value: {error}"))
+    })
 }
 
 fn is_zero(value: &ScalarValue) -> bool {
