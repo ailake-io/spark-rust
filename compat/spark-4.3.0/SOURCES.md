@@ -6,7 +6,7 @@ The provider inventory includes 99 custom providers from `datafusion-spark` 56.0
 
 - `datafusion-spark 56.0.0: 99 custom function providers registered; runtime semantics still require audit`
 - `spark_sql_builtin: 573 entries, 24 categories` (refreshed from the pinned Spark docs)
-- Current SQL status: 97 implementations await behavior audit, 123 have documented partial behavior, 89 generic DataFusion providers, 65 `datafusion-spark` providers, 12 native implementations, and 1 alias have no Spark parity evidence; 175 require coverage audit; 9 entries use `native_behavior_tested` and 2 use `native_alias_behavior_tested`, while partial entries may also have focused subset tests. `exists` and `forall` now have focused SQL tests for NULL logic, empty arrays and lambda forms. `concat_ws`, `contains`, `length`, `left`, `right`, `startswith`, trim/btrim, cardinality/size, aggregate/reduce, greatest/least, reverse and substring/substr have focused SQL coverage for the behaviors listed in their catalog rows. `bit_length`, `octet_length`, `replace`, `map_entries`, `map_keys`/`map_values`, `first`/`last`, `mode(col[, deterministic])`, `regexp_instr`, `regexp_replace`, `instr`, `overlay`, `try_add`, `grouping_id`, `mode() WITHIN GROUP`, `map_contains_key`, `date_from_unix_date`, `from_unixtime`, `regexp_extract`/`regexp_extract_all`, `str_to_map`, `map_filter`, `map_zip_with`, `transform_values`, `zip_with`, `transform_keys`, `to_date`, `try_divide`, `conv` and calendar extraction now have focused subset tests; their catalog rows spell out the remaining gaps. No count here claims full Spark differential parity.
+- Current SQL status: 96 implementations await behavior audit, 124 have documented partial behavior, 89 generic DataFusion providers, 65 `datafusion-spark` providers, 12 native implementations, and 1 alias have no Spark parity evidence; 175 require coverage audit; 9 entries use `native_behavior_tested` and 2 use `native_alias_behavior_tested`, while partial entries may also have focused subset tests. `exists` and `forall` now have focused SQL tests for NULL logic, empty arrays and lambda forms. `concat_ws`, `contains`, `length`, `left`, `right`, `startswith`, trim/btrim, cardinality/size, aggregate/reduce, greatest/least, reverse and substring/substr have focused SQL coverage for the behaviors listed in their catalog rows. `bit_length`, `octet_length`, `replace`, `map_entries`, `map_keys`/`map_values`, `first`/`last`, `mode(col[, deterministic])`, `regexp_instr`, `regexp_replace`, `instr`, `overlay`, `try_add`, `grouping_id`, `mode() WITHIN GROUP`, `map_contains_key`, `date_from_unix_date`, `from_unixtime`, `regexp_extract`/`regexp_extract_all`, `str_to_map`, `map_filter`, `map_zip_with`, `transform_values`, `zip_with`, `transform_keys`, `to_date`, `try_divide`, `conv`, calendar extraction and `weekofyear` now have focused subset tests; their catalog rows spell out the remaining gaps. No count here claims full Spark differential parity.
 - `  Aggregate Functions: 93`
 - `  Window Functions: 10`
 - `  Array Functions: 25`
@@ -43,9 +43,9 @@ preserva a saída nula de MAP NULL em `explode_outer`. SQL local também reconhe
 colunas MAP a partir do schema de tabelas registradas; múltiplos geradores e
 paridade completa de diagnósticos continuam pendentes.
 - `pyspark_sql_functions: 568 entries, 28 categories`
-- Current status: 123 Connect entries remain behavior-unverified; 30 have
+- Current status: 122 Connect entries remain behavior-unverified; 30 have
   documented partial behavior, 83 are Python API wrapper entries without
-  Connect proof, 51 functions and 1 alias are classified
+  Connect proof, 52 functions and 1 alias are classified
   `connect_native_behavior_tested`; partial entries may also have focused
   subset tests. 280 still require coverage audit. `exists` and `forall` now have focused
   Connect element/index lambda and NULL behavior coverage. `concat_ws` has a

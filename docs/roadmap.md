@@ -83,6 +83,13 @@ both names as returning the number of days from start to end. The local test
 uses the session's default timezone; non-UTC timestamp coercion still merits
 differential coverage.
 
+## Spark SQL `weekofyear`
+
+The native Rust implementation returns the ISO week number as Spark `INT`.
+Focused SQL coverage checks the documented ISO year-boundary cases, NULL, and
+a `TIMESTAMP_LTZ` whose local date crosses an ISO week boundary in the session
+timezone. String coercion and broader differential coverage remain pending.
+
 1. **Núcleo local:** plano lógico, avaliação tipada, filtros, projeções,
    limites, ordenação, distinct, equi-joins e agregações. Estado: executor
    local inicial; ampliar tipos, operadores e semântica Spark.
