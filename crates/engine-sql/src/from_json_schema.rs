@@ -2,11 +2,12 @@
 //! implementation. This module intentionally does not infer schemas; callers
 //! must supply a constant Spark DDL schema.
 
+use bigdecimal::{BigDecimal, RoundingMode};
 use chrono::NaiveDate;
 use datafusion::arrow::array::{
-    new_empty_array, new_null_array, Array, ArrayRef, BooleanArray, Date32Array, Float32Array,
-    Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, LargeStringArray, ListArray,
-    MapArray, StringArray, StringBuilder, StringViewArray, StructArray,
+    new_empty_array, new_null_array, Array, ArrayRef, BooleanArray, Date32Array, Decimal128Array,
+    Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, LargeStringArray,
+    ListArray, MapArray, StringArray, StringBuilder, StringViewArray, StructArray,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::datatypes::{DataType, Field, Fields};
@@ -64,6 +65,7 @@ pub enum JsonSchema {
     Float,
     Double,
     Date,
+    Decimal { precision: u8, scale: u8 },
     String,
     Array(Box<JsonSchema>),
     Map(Box<JsonSchema>),
@@ -611,6 +613,25 @@ fn parse_json_date(value: &str) -> Option<i32> {
     i32::try_from(date.signed_duration_since(epoch).num_days()).ok()
 }
 
+fn json_decimal_unscaled(value: &Value, precision: u8, scale: u8) -> Option<i128> {
+    let number = value.as_number()?;
+    let decimal = number
+        .to_string()
+        .parse::<BigDecimal>()
+        .ok()?
+        .with_scale_round(i64::from(scale), RoundingMode::HalfUp);
+    let (coefficient, exponent) = decimal.as_bigint_and_exponent();
+    if exponent != i64::from(scale) {
+        return None;
+    }
+    let coefficient_text = coefficient.to_string();
+    let digits = coefficient_text.trim_start_matches('-').len();
+    if digits > usize::from(precision) {
+        return None;
+    }
+    coefficient_text.parse::<i128>().ok()
+}
+
 fn normalize_backslash_escapes(input: &str, enabled: bool) -> String {
     if !enabled {
         return input.to_owned();
@@ -696,6 +717,9 @@ fn value_matches_schema(value: &Value, schema: &JsonSchema) -> bool {
         JsonSchema::Long => value.as_i64().is_some(),
         JsonSchema::Float | JsonSchema::Double => json_number_as_f64(value).is_some(),
         JsonSchema::Date => value.as_str().and_then(parse_json_date).is_some(),
+        JsonSchema::Decimal { precision, scale } => {
+            json_decimal_unscaled(value, *precision, *scale).is_some()
+        }
         JsonSchema::String => value.is_string(),
         JsonSchema::Array(element) => value
             .as_array()
@@ -725,6 +749,9 @@ pub fn arrow_data_type(schema: &JsonSchema) -> DataType {
         JsonSchema::Float => DataType::Float32,
         JsonSchema::Double => DataType::Float64,
         JsonSchema::Date => DataType::Date32,
+        JsonSchema::Decimal { precision, scale } => {
+            DataType::Decimal128(*precision, i8::try_from(*scale).unwrap_or(i8::MAX))
+        }
         JsonSchema::String => DataType::Utf8,
         JsonSchema::Array(element) => DataType::List(Arc::new(Field::new(
             "element",
@@ -795,6 +822,20 @@ fn make_arrow_array(data_type: &DataType, values: &[Value]) -> Result<ArrayRef, 
                 .map(|value| value.as_str().and_then(parse_json_date))
                 .collect::<Vec<_>>(),
         ))),
+        DataType::Decimal128(precision, scale) => {
+            let decimal_scale = u8::try_from(*scale).map_err(|_| {
+                error("negative decimal scale is not supported by this JSON schema slice")
+            })?;
+            let decimal_precision = *precision;
+            let values = values
+                .iter()
+                .map(|value| json_decimal_unscaled(value, decimal_precision, decimal_scale))
+                .collect::<Vec<_>>();
+            let array = Decimal128Array::from(values)
+                .with_precision_and_scale(decimal_precision, *scale)
+                .map_err(|error| error.to_string())?;
+            Ok(Arc::new(array))
+        }
         DataType::Utf8 => {
             let mut builder = StringBuilder::new();
             for value in values {
@@ -1340,6 +1381,9 @@ fn normalize_value(value: &Value, schema: &JsonSchema) -> Option<Value> {
             }
         }
         JsonSchema::Date => value.as_str().map(|text| Value::String(text.to_owned())),
+        JsonSchema::Decimal { precision, scale } => {
+            json_decimal_unscaled(value, *precision, *scale).map(|_| value.clone())
+        }
         JsonSchema::String => value.as_str().map(|text| Value::String(text.to_owned())),
         JsonSchema::Array(element_schema) => {
             let elements = value.as_array()?;
@@ -1397,6 +1441,30 @@ impl<'a> DdlParser<'a> {
             "float" => Ok(JsonSchema::Float),
             "double" => Ok(JsonSchema::Double),
             "date" => Ok(JsonSchema::Date),
+            "decimal" | "numeric" => {
+                self.skip_whitespace();
+                let (precision, scale) = if self.peek_char() == Some('(') {
+                    self.expect_char('(')?;
+                    let precision = self.read_decimal_parameter()?;
+                    self.skip_whitespace();
+                    let scale = if self.peek_char() == Some(',') {
+                        self.expect_char(',')?;
+                        self.read_decimal_parameter()?
+                    } else {
+                        0
+                    };
+                    self.expect_char(')')?;
+                    (precision, scale)
+                } else {
+                    (10, 0)
+                };
+                if precision == 0 || precision > 38 || scale > precision {
+                    return Err(
+                        self.error("DECIMAL precision must be 1..38 and scale 0..precision")
+                    );
+                }
+                Ok(JsonSchema::Decimal { precision, scale })
+            }
             "string" | "varchar" | "char" => {
                 if matches!(name.as_str(), "varchar" | "char") {
                     self.skip_whitespace();
@@ -1489,6 +1557,23 @@ impl<'a> DdlParser<'a> {
             return Err(self.error("expected a schema type or identifier"));
         }
         Ok(self.input[start..self.offset].to_owned())
+    }
+
+    fn read_decimal_parameter(&mut self) -> Result<u8, SchemaError> {
+        self.skip_whitespace();
+        let start = self.offset;
+        while self
+            .peek_char()
+            .is_some_and(|character| character.is_ascii_digit())
+        {
+            self.offset += 1;
+        }
+        if self.offset == start {
+            return Err(self.error("DECIMAL precision and scale must be integers"));
+        }
+        self.input[start..self.offset]
+            .parse::<u8>()
+            .map_err(|_| self.error("DECIMAL precision and scale exceed supported bounds"))
     }
 
     fn expect_char(&mut self, expected: char) -> Result<(), SchemaError> {

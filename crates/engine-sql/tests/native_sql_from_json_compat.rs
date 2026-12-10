@@ -113,6 +113,30 @@ async fn from_json_parses_iso_dates_into_date32_fields() {
 }
 
 #[tokio::test]
+async fn from_json_parses_decimal_fields_without_binary_float_loss() {
+    let batches = NativeSession::new()
+        .sql("SELECT from_json('{\"amount\":123.4567}', 'struct<amount:decimal(8,2)>') AS parsed")
+        .await
+        .expect("DECIMAL DDL schema should plan")
+        .collect()
+        .await
+        .expect("JSON decimal tokens should materialize natively");
+    let parsed = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the declared STRUCT");
+    let amounts = parsed
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Decimal128Array>()
+        .expect("DECIMAL fields should use Arrow Decimal128");
+    assert_eq!(amounts.value(0), 12_346);
+    assert_eq!(amounts.precision(), 8);
+    assert_eq!(amounts.scale(), 2);
+}
+
+#[tokio::test]
 async fn from_json_supports_permissive_and_failfast_modes() {
     let batches = NativeSession::new()
         .sql("SELECT from_json('null', 'array<int>') AS value")
