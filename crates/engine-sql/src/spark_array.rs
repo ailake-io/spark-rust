@@ -1,0 +1,64 @@
+//! Spark `array(...)` element coercion. DataFusion's type union widens
+//! DECIMAL with FLOAT/DOUBLE to DECIMAL, which cannot hold NaN or large
+//! doubles; Spark's `findWiderTypeForTwo` picks DOUBLE instead.
+
+use datafusion::arrow::datatypes::{DataType, FieldRef};
+use datafusion::common::Result;
+use datafusion::logical_expr::{
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
+};
+use datafusion_spark::function::array::spark_array::SparkArray;
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SparkArrayFunction {
+    inner: SparkArray,
+}
+
+impl SparkArrayFunction {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: SparkArray::new(),
+        }
+    }
+}
+
+impl ScalarUDFImpl for SparkArrayFunction {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn signature(&self) -> &Signature {
+        self.inner.signature()
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        self.inner.return_type(arg_types)
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        self.inner.return_field_from_args(args)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        self.inner.invoke_with_args(args)
+    }
+
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        let has_float = arg_types.iter().any(DataType::is_floating);
+        let has_decimal = arg_types
+            .iter()
+            .any(|t| matches!(t, DataType::Decimal128(..) | DataType::Decimal256(..)));
+        if !(has_float && has_decimal) {
+            return self.inner.coerce_types(arg_types);
+        }
+        let widened = arg_types
+            .iter()
+            .map(|data_type| match data_type {
+                DataType::Decimal128(..) | DataType::Decimal256(..) => DataType::Float64,
+                other if other.is_floating() => DataType::Float64,
+                other => other.clone(),
+            })
+            .collect::<Vec<_>>();
+        self.inner.coerce_types(&widened)
+    }
+}

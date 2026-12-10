@@ -65,6 +65,7 @@ mod schema_of_json;
 mod sort_within_partitions;
 mod soundex;
 mod space;
+mod spark_array;
 mod spark_avg;
 mod spark_dialect;
 mod spark_timestamp_cast;
@@ -17244,6 +17245,9 @@ impl NativeSession {
         context.register_udf(ScalarUDF::new_from_impl(getbit::GetBitFunction::new()));
         context.register_udf(ScalarUDF::new_from_impl(
             spark_dialect::BitwiseNotFunction::new(),
+        ));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_array::SparkArrayFunction::new(),
         ));
         context.deregister_udf("json_array_length");
         context.register_udf(ScalarUDF::new_from_impl(

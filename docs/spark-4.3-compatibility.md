@@ -273,7 +273,12 @@ planeja `~`; `spark_dialect.rs` estende o dialeto (precedência do Spark: shifts
 entre `+`/`-` e `&`, `~` acima de `*`) e registra `~` como UDF Rust. O mesmo
 dialeto tipa literais com expoente (`1.0E308`, `1e2`) como DOUBLE, como o
 Spark; `parse_float_as_decimal` os transformava em DECIMAL fora de faixa. O
-`selectExpr` do Connect ainda usa o parser padrão. Evidência:
+`selectExpr` do Connect ainda usa o parser padrão.
+
+`array(...)` com elementos DECIMAL e FLOAT/DOUBLE usa DOUBLE como tipo comum,
+como o `findWiderTypeForTwo` do Spark; a união de tipos do DataFusion escolhia
+DECIMAL e falhava com NaN (`spark_array.rs`). Outras funções com tipo comum
+(`coalesce`, `greatest`, `CASE`, `IN`) ainda não receberam essa regra. Evidência:
 `crates/engine-sql/tests/native_sql_bitwise_compat.rs`.
 
 `length` passou no teste SQL para contar code points Unicode de STRING, preservando espaços finais, e bytes de BINARY, incluindo zeros internos/finais, com NULL e entradas vazias. Coerções e comparação diferencial ampla ainda faltam; essa contagem segue a definição do [Spark SQL 4.3.0](https://spark.apache.org/docs/4.3.0/sql-ref-functions-builtin.html). Evidência: `crates/engine-sql/tests/native_sql_length_compat.rs`.
