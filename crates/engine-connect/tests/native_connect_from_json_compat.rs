@@ -11,6 +11,49 @@ fn sql_relation(query: &str) -> proto::Relation {
     }
 }
 
+fn string_literal(value: &str) -> proto::Expression {
+    proto::Expression {
+        common: None,
+        expr_type: Some(proto::expression::ExprType::Literal(
+            proto::expression::Literal {
+                data_type: None,
+                literal_type: Some(proto::expression::literal::LiteralType::String(
+                    value.to_owned(),
+                )),
+            },
+        )),
+    }
+}
+
+fn function(name: &str, arguments: Vec<proto::Expression>) -> proto::Expression {
+    proto::Expression {
+        common: None,
+        expr_type: Some(proto::expression::ExprType::UnresolvedFunction(
+            proto::expression::UnresolvedFunction {
+                function_name: name.to_owned(),
+                arguments,
+                is_distinct: false,
+                is_user_defined_function: false,
+                is_internal: None,
+            },
+        )),
+    }
+}
+
+fn project_plan(input: proto::Relation, expressions: Vec<proto::Expression>) -> proto::Plan {
+    proto::Plan {
+        op_type: Some(proto::plan::OpType::Root(proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Project(Box::new(
+                proto::Project {
+                    input: Some(Box::new(input)),
+                    expressions,
+                },
+            ))),
+        })),
+    }
+}
+
 #[tokio::test]
 async fn connect_executes_native_from_json_structs_nulls_and_corrupt_rows() {
     let relation = sql_relation(
@@ -131,4 +174,43 @@ async fn connect_from_json_supports_spark_permissive_and_failfast_modes() {
         .downcast_ref::<StringArray>()
         .expect("corrupt record field should be STRING");
     assert_eq!(raw_json.value(0), "{bad");
+}
+
+#[tokio::test]
+async fn connect_unresolved_function_from_json_accepts_option_maps() {
+    let options = function(
+        "map",
+        vec![
+            string_literal("mode"),
+            string_literal("PERMISSIVE"),
+            string_literal("columnNameOfCorruptRecord"),
+            string_literal("raw"),
+        ],
+    );
+    let from_json = function(
+        "from_json",
+        vec![
+            string_literal("{broken"),
+            string_literal("struct<id:int,raw:string>"),
+            options,
+        ],
+    );
+    let batches = ConnectSession::new()
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(project_plan(sql_relation("SELECT 1"), vec![from_json])),
+            ..Default::default()
+        })
+        .await
+        .expect("Connect UnresolvedFunction should pass Spark from_json option maps");
+    let parsed = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the requested STRUCT");
+    let corrupt = parsed
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("configured corrupt-record field should be STRING");
+    assert_eq!(corrupt.value(0), "{broken");
 }
