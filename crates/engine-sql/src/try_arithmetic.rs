@@ -92,6 +92,18 @@ impl TryArithmeticFunction {
         {
             return Ok(left.clone());
         }
+        if self.kind == ArithmeticKind::Multiply {
+            if is_supported_interval(left)
+                && (is_supported_numeric(right) || is_supported_decimal(right))
+            {
+                return Ok(left.clone());
+            }
+            if is_supported_interval(right)
+                && (is_supported_numeric(left) || is_supported_decimal(left))
+            {
+                return Ok(right.clone());
+            }
+        }
 
         let has_decimal = is_decimal(left) || is_decimal(right);
         let supported = if self.kind == ArithmeticKind::Divide {
@@ -99,6 +111,13 @@ impl TryArithmeticFunction {
                 || is_supported_decimal(left)
                 || is_supported_interval(left))
                 && (is_supported_numeric(right) || is_supported_decimal(right))
+        } else if self.kind == ArithmeticKind::Multiply
+            && (is_supported_interval(left) || is_supported_interval(right))
+        {
+            (is_supported_interval(left)
+                && (is_supported_numeric(right) || is_supported_decimal(right)))
+                || (is_supported_interval(right)
+                    && (is_supported_numeric(left) || is_supported_decimal(left)))
         } else if matches!(self.kind, ArithmeticKind::Add | ArithmeticKind::Subtract)
             && (*left == DataType::Null || *right == DataType::Null)
         {
@@ -201,6 +220,19 @@ impl ScalarUDFImpl for TryArithmeticFunction {
 
         if self.kind == ArithmeticKind::Divide && is_supported_interval(&types[0]) {
             return invoke_interval_divide(
+                args.args[0].to_array(rows)?,
+                args.args[1].to_array(rows)?,
+                &types[0],
+                &types[1],
+                output_type,
+                scalar_result,
+            );
+        }
+
+        if self.kind == ArithmeticKind::Multiply
+            && (is_supported_interval(&types[0]) || is_supported_interval(&types[1]))
+        {
+            return invoke_interval_multiply(
                 args.args[0].to_array(rows)?,
                 args.args[1].to_array(rows)?,
                 &types[0],
@@ -505,6 +537,155 @@ fn invoke_interval_divide(
     } else {
         Ok(ColumnarValue::Array(array))
     }
+}
+
+fn invoke_interval_multiply(
+    left: ArrayRef,
+    right: ArrayRef,
+    left_type: &DataType,
+    right_type: &DataType,
+    output_type: DataType,
+    scalar_result: bool,
+) -> Result<ColumnarValue> {
+    let (interval_array, interval_type, multiplier_array, multiplier_type) =
+        if is_supported_interval(left_type) {
+            (&left, left_type, &right, right_type)
+        } else {
+            (&right, right_type, &left, left_type)
+        };
+    let mut output = Vec::with_capacity(interval_array.len());
+    for row in 0..interval_array.len() {
+        if interval_array.is_null(row) || multiplier_array.is_null(row) {
+            output.push(ScalarValue::try_new_null(&output_type)?);
+            continue;
+        }
+        let interval = ScalarValue::try_from_array(interval_array, row)?;
+        let multiplier = ScalarValue::try_from_array(multiplier_array, row)?;
+        let result = match (interval_type, interval) {
+            (
+                DataType::Interval(IntervalUnit::YearMonth),
+                ScalarValue::IntervalYearMonth(Some(months)),
+            ) => round_interval_multiplication(i64::from(months), &multiplier, multiplier_type)
+                .and_then(|value| i32::try_from(value).ok())
+                .map(|months| ScalarValue::IntervalYearMonth(Some(months))),
+            (
+                DataType::Interval(IntervalUnit::DayTime),
+                ScalarValue::IntervalDayTime(Some(interval)),
+            ) => {
+                let (days, millis) = IntervalDayTimeType::to_parts(interval);
+                let total_millis = i64::from(days) * 86_400_000 + i64::from(millis);
+                round_interval_multiplication(total_millis, &multiplier, multiplier_type).and_then(
+                    |value| {
+                        let days = i32::try_from(value.div_euclid(86_400_000)).ok()?;
+                        let millis = i32::try_from(value.rem_euclid(86_400_000)).ok()?;
+                        Some(ScalarValue::IntervalDayTime(Some(
+                            IntervalDayTimeType::make_value(days, millis),
+                        )))
+                    },
+                )
+            }
+            (
+                DataType::Interval(IntervalUnit::MonthDayNano),
+                ScalarValue::IntervalMonthDayNano(Some(interval)),
+            ) => {
+                let (months, days, nanos) =
+                    datafusion::arrow::datatypes::IntervalMonthDayNanoType::to_parts(interval);
+                multiply_calendar_interval(months, days, nanos, &multiplier).map(
+                    |(months, days, nanos)| {
+                        ScalarValue::IntervalMonthDayNano(Some(
+                            datafusion::arrow::datatypes::IntervalMonthDayNanoType::make_value(
+                                months, days, nanos,
+                            ),
+                        ))
+                    },
+                )
+            }
+            _ => None,
+        };
+        output.push(result.unwrap_or(ScalarValue::try_new_null(&output_type)?));
+    }
+    let array = ScalarValue::iter_to_array(output.into_iter())?;
+    if scalar_result {
+        Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
+            &array, 0,
+        )?))
+    } else {
+        Ok(ColumnarValue::Array(array))
+    }
+}
+
+fn round_interval_multiplication(
+    interval: i64,
+    multiplier: &ScalarValue,
+    multiplier_type: &DataType,
+) -> Option<i64> {
+    if is_decimal(multiplier_type) {
+        let (precision, scale) = decimal_operand(multiplier_type)?;
+        let decimal = multiplier
+            .cast_to(&DataType::Decimal128(precision, scale))
+            .ok()?;
+        let ScalarValue::Decimal128(Some(coefficient), _, _) = decimal else {
+            return None;
+        };
+        let multiplier = decimal_value(coefficient, scale).ok()?;
+        let product =
+            (BigDecimal::from(interval) * multiplier).with_scale_round(0, RoundingMode::HalfUp);
+        return product.to_i64();
+    }
+
+    match multiplier {
+        ScalarValue::Int8(Some(value)) => interval.checked_mul(i64::from(*value)),
+        ScalarValue::Int16(Some(value)) => interval.checked_mul(i64::from(*value)),
+        ScalarValue::Int32(Some(value)) => interval.checked_mul(i64::from(*value)),
+        ScalarValue::Int64(Some(value)) => interval.checked_mul(*value),
+        ScalarValue::Float32(Some(value)) => {
+            round_float_interval_multiplication(interval, f64::from(*value))
+        }
+        ScalarValue::Float64(Some(value)) => round_float_interval_multiplication(interval, *value),
+        _ => None,
+    }
+}
+
+fn round_float_interval_multiplication(interval: i64, multiplier: f64) -> Option<i64> {
+    if !multiplier.is_finite() {
+        return None;
+    }
+    let product = (interval as f64 * multiplier).round();
+    if !product.is_finite() || product < i64::MIN as f64 || product >= -(i64::MIN as f64) {
+        return None;
+    }
+    Some(product as i64)
+}
+
+fn multiply_calendar_interval(
+    months: i32,
+    days: i32,
+    nanos: i64,
+    multiplier: &ScalarValue,
+) -> Option<(i32, i32, i64)> {
+    let multiplier = numeric_scalar_to_f64(multiplier)?;
+    if !multiplier.is_finite() {
+        return None;
+    }
+    let months = (f64::from(months) * multiplier).trunc();
+    let days_with_fraction = f64::from(days) * multiplier;
+    let days = days_with_fraction.trunc();
+    let fractional_day_micros = (days_with_fraction - days) * 86_400_000_000.0;
+    let micros = (nanos as f64 / 1_000.0 * multiplier + fractional_day_micros).round();
+    if !months.is_finite()
+        || !days.is_finite()
+        || !micros.is_finite()
+        || months < i32::MIN as f64
+        || months > i32::MAX as f64
+        || days < i32::MIN as f64
+        || days > i32::MAX as f64
+        || micros < i64::MIN as f64
+        || micros >= -(i64::MIN as f64)
+    {
+        return None;
+    }
+    let nanos = (micros as i64).checked_mul(1_000)?;
+    Some((months as i32, days as i32, nanos))
 }
 
 /// Spark's legacy calendar interval divides each component as a floating

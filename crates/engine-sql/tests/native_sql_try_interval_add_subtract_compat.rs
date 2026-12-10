@@ -77,3 +77,50 @@ async fn try_add_and_subtract_support_spark_intervals_and_null_on_overflow() {
     );
     assert!(batch.column(4).is_null(0));
 }
+
+#[tokio::test]
+async fn try_multiply_supports_spark_intervals_with_numeric_operands() {
+    let batches = NativeSession::new()
+        .sql(
+            "SELECT \
+                try_multiply(INTERVAL '2' YEAR, 3) AS interval_first, \
+                try_multiply(3, INTERVAL '2' YEAR) AS interval_second, \
+                try_multiply(INTERVAL '1' DAY, CAST(0.5 AS DOUBLE)) AS fractional_day, \
+                try_multiply(spark_interval_year_month(2147483647), 2) AS overflowed",
+        )
+        .await
+        .expect("interval try_multiply SQL should plan")
+        .collect()
+        .await
+        .expect("interval try_multiply SQL should execute");
+
+    let batch = &batches[0];
+    let interval_first = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<IntervalMonthDayNanoArray>()
+        .expect("calendar interval result should preserve the interval type");
+    let interval_second = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<IntervalMonthDayNanoArray>()
+        .expect("calendar interval result should preserve the interval type");
+    let fractional_day = batch
+        .column(2)
+        .as_any()
+        .downcast_ref::<IntervalMonthDayNanoArray>()
+        .expect("calendar interval result should preserve the interval type");
+    assert_eq!(
+        datafusion::arrow::datatypes::IntervalMonthDayNanoType::to_parts(interval_first.value(0)),
+        (72, 0, 0)
+    );
+    assert_eq!(
+        datafusion::arrow::datatypes::IntervalMonthDayNanoType::to_parts(interval_second.value(0)),
+        (72, 0, 0)
+    );
+    assert_eq!(
+        datafusion::arrow::datatypes::IntervalMonthDayNanoType::to_parts(fractional_day.value(0)),
+        (0, 0, 43_200_000_000_000)
+    );
+    assert!(batch.column(3).is_null(0));
+}
