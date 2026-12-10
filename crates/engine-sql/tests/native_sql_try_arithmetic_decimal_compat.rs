@@ -12,6 +12,7 @@ async fn try_arithmetic_preserves_spark_decimal_types_and_values() {
                 try_multiply(CAST(1.20 AS DECIMAL(5, 2)), CAST(2.00 AS DECIMAL(5, 2))) AS multiplied, \
                 try_mod(CAST(5.50 AS DECIMAL(5, 2)), CAST(2.00 AS DECIMAL(5, 2))) AS remainder, \
                 try_add(CAST(1 AS INT), CAST(2.50 AS DECIMAL(5, 2))) AS mixed, \
+                try_mod(CAST('99999999999999999999999999999999999999' AS DECIMAL(38, 0)), CAST(2 AS INT)) AS large_remainder, \
                 try_add(CAST('99999999999999999999999999999999999999' AS DECIMAL(38, 0)), \
                         CAST('99999999999999999999999999999999999999' AS DECIMAL(38, 0))) AS overflow",
         )
@@ -28,7 +29,8 @@ async fn try_arithmetic_preserves_spark_decimal_types_and_values() {
         (2, DataType::Decimal128(11, 4)),
         (3, DataType::Decimal128(5, 2)),
         (4, DataType::Decimal128(13, 2)),
-        (5, DataType::Decimal128(38, 0)),
+        (5, DataType::Decimal128(10, 0)),
+        (6, DataType::Decimal128(38, 0)),
     ] {
         assert_eq!(batch.column(column).data_type(), &expected_type);
     }
@@ -44,5 +46,6 @@ async fn try_arithmetic_preserves_spark_decimal_types_and_values() {
     assert_eq!(value(2).value(0), 24_000);
     assert_eq!(value(3).value(0), 150);
     assert_eq!(value(4).value(0), 350);
-    assert!(value(5).is_null(0));
+    assert_eq!(value(5).value(0), 1);
+    assert!(value(6).is_null(0));
 }

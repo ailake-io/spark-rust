@@ -181,6 +181,20 @@ impl ScalarUDFImpl for TryArithmeticFunction {
             return Ok(ColumnarValue::Array(new_empty_array(&output_type)));
         }
 
+        if let DataType::Decimal128(precision, scale) = &output_type {
+            return invoke_decimal_arithmetic(
+                self.kind,
+                args.args[0].to_array(rows)?,
+                args.args[1].to_array(rows)?,
+                &types[0],
+                &types[1],
+                *precision,
+                *scale,
+                output_type,
+                scalar_result,
+            );
+        }
+
         let compute_type = if self.kind == ArithmeticKind::Divide {
             DataType::Float64
         } else if types[0] == DataType::Null {
@@ -190,17 +204,6 @@ impl ScalarUDFImpl for TryArithmeticFunction {
         };
         let left = cast(&args.args[0].to_array(rows)?, &compute_type)?;
         let right = cast(&args.args[1].to_array(rows)?, &compute_type)?;
-        if let DataType::Decimal128(precision, scale) = compute_type {
-            return invoke_decimal_arithmetic(
-                self.kind,
-                left,
-                right,
-                precision,
-                scale,
-                output_type,
-                scalar_result,
-            );
-        }
         let mut output = Vec::with_capacity(rows);
 
         for row in 0..rows {
@@ -333,6 +336,8 @@ fn invoke_decimal_arithmetic(
     kind: ArithmeticKind,
     left: ArrayRef,
     right: ArrayRef,
+    left_type: &DataType,
+    right_type: &DataType,
     precision: u8,
     scale: i8,
     output_type: DataType,
@@ -340,6 +345,10 @@ fn invoke_decimal_arithmetic(
 ) -> Result<ColumnarValue> {
     use datafusion::arrow::array::Decimal128Array;
 
+    let (left_precision, left_scale) = decimal_operand(left_type).unwrap_or((precision, scale));
+    let (right_precision, right_scale) = decimal_operand(right_type).unwrap_or((precision, scale));
+    let left = cast(&left, &DataType::Decimal128(left_precision, left_scale))?;
+    let right = cast(&right, &DataType::Decimal128(right_precision, right_scale))?;
     let left = left
         .as_any()
         .downcast_ref::<Decimal128Array>()
@@ -358,8 +367,8 @@ fn invoke_decimal_arithmetic(
             output.push(ScalarValue::try_new_null(&output_type)?);
             continue;
         }
-        let lhs = decimal_value(left.value(row), scale)?;
-        let rhs = decimal_value(right.value(row), scale)?;
+        let lhs = decimal_value(left.value(row), left_scale)?;
+        let rhs = decimal_value(right.value(row), right_scale)?;
         let result = match kind {
             ArithmeticKind::Add => lhs + rhs,
             ArithmeticKind::Subtract => lhs - rhs,
