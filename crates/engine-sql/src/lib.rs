@@ -67,6 +67,7 @@ mod soundex;
 mod space;
 mod spark_array;
 mod spark_avg;
+mod spark_decimal_double;
 mod spark_dialect;
 mod spark_timestamp_cast;
 mod spark_typeof;
@@ -17016,6 +17017,15 @@ impl NativeSession {
                 .with_config(config)
                 .with_default_features()
                 .with_spark_features()
+                // Regras base do DataFusion, com a promoção DECIMAL/DOUBLE do
+                // Spark antes do `TypeCoercion`.
+                .with_analyzer_rules(vec![
+                    Arc::new(
+                        datafusion::optimizer::analyzer::resolve_grouping_function::ResolveGroupingFunction::new(),
+                    ),
+                    Arc::new(spark_decimal_double::SparkDecimalDoubleRule),
+                    Arc::new(datafusion::optimizer::analyzer::type_coercion::TypeCoercion::new()),
+                ])
                 .with_analyzer_rule(Arc::new(any_value::AnyValueConstantOptionRule))
                 .with_analyzer_rule(Arc::new(NormalizeDistinctMapsRule))
                 .with_analyzer_rule(Arc::new(count_distinct::SparkCountDistinctRule))
