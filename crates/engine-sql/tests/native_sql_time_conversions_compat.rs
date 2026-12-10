@@ -1,6 +1,10 @@
-use datafusion::arrow::array::{Array, Decimal128Array, Int64Array, Time64MicrosecondArray};
-use datafusion::arrow::datatypes::{DataType, TimeUnit};
+use datafusion::arrow::array::{
+    Array, Decimal128Array, Int64Array, Time64MicrosecondArray, Time64NanosecondArray,
+};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use datafusion::arrow::record_batch::RecordBatch;
 use engine_sql::NativeSession;
+use std::sync::Arc;
 
 #[tokio::test]
 async fn time_from_converters_cover_units_and_last_microsecond_of_day() {
@@ -98,6 +102,98 @@ async fn time_to_converters_cover_units_fractional_truncation_and_day_end() {
         })
         .collect::<Vec<_>>();
     assert_eq!(seconds_values, [0, 52_200_500_000, 86_399_999_999]);
+}
+
+#[tokio::test]
+async fn time_to_converters_truncate_time_nanos_and_propagate_nulls() {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "time_value",
+        DataType::Time64(TimeUnit::Nanosecond),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![Arc::new(Time64NanosecondArray::from(vec![
+            Some(1_234_567_899),
+            Some(86_399_999_999_999),
+            None,
+        ]))],
+    )
+    .expect("TIME(9) Arrow batch should be valid");
+    let session = NativeSession::new();
+    session
+        .register_batch("time_nanos_input", batch)
+        .expect("TIME(9) input should register");
+    let batches = session
+        .sql(
+            "SELECT time_to_micros(time_value) AS micros, \
+                    time_to_millis(time_value) AS millis, \
+                    time_to_seconds(time_value) AS seconds \
+             FROM time_nanos_input ORDER BY micros NULLS LAST",
+        )
+        .await
+        .expect("TIME(9) conversion query should plan")
+        .collect()
+        .await
+        .expect("TIME(9) conversions should truncate to their result precision");
+
+    let output = &batches[0];
+    let micros = output
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("time_to_micros returns BIGINT");
+    let millis = output
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("time_to_millis returns BIGINT");
+    let seconds = output
+        .column(2)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .expect("time_to_seconds returns DECIMAL(14, 6)");
+    assert_eq!(micros.value(0), 1_234_567);
+    assert_eq!(millis.value(0), 1_234);
+    assert_eq!(seconds.value(0), 1_234_567);
+    assert_eq!(micros.value(1), 86_399_999_999);
+    assert_eq!(millis.value(1), 86_399_999);
+    assert_eq!(seconds.value(1), 86_399_999_999);
+    assert!(micros.is_null(2));
+    assert!(millis.is_null(2));
+    assert!(seconds.is_null(2));
+}
+
+#[tokio::test]
+async fn time_to_converters_reject_time_values_at_or_after_next_day() {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "time_value",
+        DataType::Time64(TimeUnit::Nanosecond),
+        false,
+    )]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![Arc::new(Time64NanosecondArray::from(vec![Some(
+            86_400_000_000_000,
+        )]))],
+    )
+    .expect("raw Arrow batch can carry an invalid TIME value for validation");
+    let session = NativeSession::new();
+    session
+        .register_batch("invalid_time_nanos_input", batch)
+        .expect("invalid TIME input should register");
+
+    for function in ["time_to_micros", "time_to_millis", "time_to_seconds"] {
+        let result = session
+            .sql(&format!(
+                "SELECT {function}(time_value) FROM invalid_time_nanos_input"
+            ))
+            .await
+            .expect("invalid TIME query should plan")
+            .collect()
+            .await;
+        assert!(result.is_err(), "{function} must reject a value at 24:00");
+    }
 }
 
 #[tokio::test]

@@ -1,6 +1,10 @@
-use datafusion::arrow::array::{Array, Decimal128Array, Int64Array, Time64MicrosecondArray};
-use datafusion::arrow::datatypes::{DataType, TimeUnit};
+use datafusion::arrow::array::{
+    Array, Decimal128Array, Int64Array, Time64MicrosecondArray, Time64NanosecondArray,
+};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use datafusion::arrow::record_batch::RecordBatch;
 use engine_connect::{ConnectSession, proto};
+use std::sync::Arc;
 
 fn sql_relation(query: &str) -> proto::Relation {
     proto::Relation {
@@ -210,6 +214,105 @@ async fn connect_time_epoch_converters_propagate_nulls() {
 
     for column in batches[0].columns() {
         assert!(column.is_null(0));
+    }
+}
+
+#[tokio::test]
+async fn connect_time_to_converters_truncate_time_nanos_and_propagate_nulls() {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "time_value",
+        DataType::Time64(TimeUnit::Nanosecond),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![Arc::new(Time64NanosecondArray::from(vec![
+            Some(1_234_567_899),
+            Some(86_399_999_999_999),
+            None,
+        ]))],
+    )
+    .expect("TIME(9) Arrow batch should be valid");
+    let session = ConnectSession::new();
+    session
+        .register_batch("time_nanos_connect_input", batch)
+        .expect("TIME(9) input should register");
+    let input = sql_relation("SELECT * FROM time_nanos_connect_input");
+    let expressions = [
+        alias(function("time_to_micros", "time_value"), "micros"),
+        alias(function("time_to_millis", "time_value"), "millis"),
+        alias(function("time_to_seconds", "time_value"), "seconds"),
+    ];
+    let batches = session
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(project(input, expressions.to_vec())),
+            ..Default::default()
+        })
+        .await
+        .expect("Connect should resolve TIME(9) conversions");
+
+    let output = &batches[0];
+    let micros = output
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("time_to_micros returns BIGINT");
+    let millis = output
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("time_to_millis returns BIGINT");
+    let seconds = output
+        .column(2)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .expect("time_to_seconds returns DECIMAL(14, 6)");
+    assert_eq!(micros.value(0), 1_234_567);
+    assert_eq!(millis.value(0), 1_234);
+    assert_eq!(seconds.value(0), 1_234_567);
+    assert_eq!(micros.value(1), 86_399_999_999);
+    assert_eq!(millis.value(1), 86_399_999);
+    assert_eq!(seconds.value(1), 86_399_999_999);
+    assert!(micros.is_null(2));
+    assert!(millis.is_null(2));
+    assert!(seconds.is_null(2));
+}
+
+#[tokio::test]
+async fn connect_time_to_converters_reject_time_values_at_or_after_next_day() {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "time_value",
+        DataType::Time64(TimeUnit::Nanosecond),
+        false,
+    )]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![Arc::new(Time64NanosecondArray::from(vec![Some(
+            86_400_000_000_000,
+        )]))],
+    )
+    .expect("raw Arrow batch can carry an invalid TIME value for validation");
+    let session = ConnectSession::new();
+    session
+        .register_batch("invalid_time_nanos_connect_input", batch)
+        .expect("invalid TIME input should register");
+    let input = sql_relation("SELECT * FROM invalid_time_nanos_connect_input");
+
+    for function_name in ["time_to_micros", "time_to_millis", "time_to_seconds"] {
+        let plan = project(
+            input.clone(),
+            vec![alias(function(function_name, "time_value"), "converted")],
+        );
+        let result = session
+            .execute_plan_batches(&proto::ExecutePlanRequest {
+                plan: Some(plan),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            result.is_err(),
+            "{function_name} must reject a value at 24:00"
+        );
     }
 }
 
