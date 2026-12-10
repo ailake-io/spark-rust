@@ -92,6 +92,7 @@ pub fn parse_spark_json_schema(ddl: &str) -> Result<JsonSchema, SchemaError> {
 /// replaced by JSON null. Malformed input in PERMISSIVE mode yields a struct
 /// with all schema fields set to null; malformed top-level arrays/maps yield
 /// `None`. This deliberately omits corrupt-record columns and FAILFAST mode.
+#[cfg(test)]
 pub fn parse_json_value(input: Option<&str>, schema: &JsonSchema) -> Option<Value> {
     let input = input?;
     let value = match serde_json::from_str::<Value>(input) {
@@ -102,20 +103,6 @@ pub fn parse_json_value(input: Option<&str>, schema: &JsonSchema) -> Option<Valu
         return None;
     }
     normalize_value(&value, schema).or_else(|| permissive_corrupt_value(schema))
-}
-
-/// Parses one JSON input to a one-row Arrow array with the requested DDL type.
-///
-/// This is the value-materialization half of the initial native `from_json`
-/// slice. It supports struct, array, string-keyed map and the scalar types
-/// accepted by [`parse_spark_json_schema`]. It uses permissive field handling:
-/// missing or ill-typed struct fields/array elements/map values become NULL.
-pub fn parse_json_array(input: Option<&str>, schema: &JsonSchema) -> Result<ArrayRef, String> {
-    let data_type = arrow_data_type(schema);
-    let Some(value) = parse_json_value(input, schema) else {
-        return Ok(new_null_array(&data_type, 1));
-    };
-    make_arrow_array(&data_type, &[value])
 }
 
 fn parse_json_array_failfast(input: Option<&str>, schema: &JsonSchema) -> Result<ArrayRef, String> {
@@ -155,7 +142,30 @@ fn parse_json_array_with_options(
         parse_json_array_failfast(Some(&normalized_input), schema)
     } else {
         match serde_json::from_str::<Value>(&normalized_input) {
-            Ok(_) => parse_json_array(Some(&normalized_input), schema),
+            Ok(value) if value.is_null() => Ok(new_null_array(&arrow_data_type(schema), 1)),
+            Ok(value) => {
+                let has_type_error = !value_matches_schema(&value, schema);
+                let Some(mut normalized) = normalize_value(&value, schema) else {
+                    let corrupt = permissive_corrupt_value_with_record(
+                        schema,
+                        &options.corrupt_record_column,
+                        input,
+                    );
+                    return match corrupt {
+                        Some(value) => make_arrow_array(&arrow_data_type(schema), &[value]),
+                        None => Ok(new_null_array(&arrow_data_type(schema), 1)),
+                    };
+                };
+                if has_type_error {
+                    add_corrupt_record(
+                        &mut normalized,
+                        schema,
+                        &options.corrupt_record_column,
+                        input,
+                    );
+                }
+                make_arrow_array(&arrow_data_type(schema), &[normalized])
+            }
             Err(_) => {
                 let value = permissive_corrupt_value_with_record(
                     schema,
@@ -771,19 +781,30 @@ fn permissive_corrupt_value_with_record(
     input: &str,
 ) -> Option<Value> {
     let mut value = permissive_corrupt_value(schema)?;
+    add_corrupt_record(&mut value, schema, corrupt_record_column, input);
+    Some(value)
+}
+
+fn add_corrupt_record(
+    value: &mut Value,
+    schema: &JsonSchema,
+    corrupt_record_column: &str,
+    input: &str,
+) {
     let JsonSchema::Struct(fields) = schema else {
-        return Some(value);
+        return;
     };
     if fields
         .iter()
         .any(|field| field.name == corrupt_record_column && field.schema == JsonSchema::String)
     {
-        value.as_object_mut()?.insert(
-            corrupt_record_column.to_owned(),
-            Value::String(input.to_owned()),
-        );
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                corrupt_record_column.to_owned(),
+                Value::String(input.to_owned()),
+            );
+        }
     }
-    Some(value)
 }
 
 fn normalize_value(value: &Value, schema: &JsonSchema) -> Option<Value> {

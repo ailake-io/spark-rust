@@ -187,6 +187,35 @@ async fn from_json_supports_permissive_and_failfast_modes() {
         .expect("custom corrupt record field should be STRING");
     assert_eq!(corrupt_records.value(0), "{bad");
 
+    let type_corrupt = NativeSession::new()
+        .sql("SELECT from_json('{\"id\":\"bad\",\"name\":\"kept\"}', 'struct<id:int,name:string,raw_json:string>', map('columnNameOfCorruptRecord', 'raw_json')) AS parsed")
+        .await
+        .expect("corrupt type conversion should plan")
+        .collect()
+        .await
+        .expect("PERMISSIVE mode should retain valid fields and original malformed row");
+    let parsed = type_corrupt[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the requested STRUCT");
+    let names = parsed
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("STRING schema field");
+    let corrupt_records = parsed
+        .column(2)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("corrupt record field should be STRING");
+    assert!(parsed.column(0).is_null(0));
+    assert_eq!(names.value(0), "kept");
+    assert_eq!(
+        corrupt_records.value(0),
+        "{\"id\":\"bad\",\"name\":\"kept\"}"
+    );
+
     let strict_quotes = NativeSession::new()
         .sql("SELECT from_json('{''id'': ''Ada''}', 'struct<id:string>', map('allowSingleQuotes', 'false')) AS parsed")
         .await

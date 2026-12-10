@@ -190,8 +190,8 @@ async fn connect_unresolved_function_from_json_accepts_option_maps() {
     let from_json = function(
         "from_json",
         vec![
-            string_literal("{broken"),
-            string_literal("struct<id:int,raw:string>"),
+            string_literal("{\"id\":\"bad\",\"name\":\"kept\"}"),
+            string_literal("struct<id:int,name:string,raw:string>"),
             options,
         ],
     );
@@ -207,10 +207,16 @@ async fn connect_unresolved_function_from_json_accepts_option_maps() {
         .as_any()
         .downcast_ref::<StructArray>()
         .expect("from_json should preserve the requested STRUCT");
-    let corrupt = parsed
+    let name = parsed
         .column(1)
         .as_any()
         .downcast_ref::<StringArray>()
+        .expect("valid STRING fields should be preserved");
+    let corrupt = parsed
+        .column(2)
+        .as_any()
+        .downcast_ref::<StringArray>()
         .expect("configured corrupt-record field should be STRING");
-    assert_eq!(corrupt.value(0), "{broken");
+    assert_eq!(name.value(0), "kept");
+    assert_eq!(corrupt.value(0), "{\"id\":\"bad\",\"name\":\"kept\"}");
 }
