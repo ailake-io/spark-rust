@@ -355,5 +355,15 @@ tabelas gerenciadas do banco `default` ficam em `<warehouse>/<tabela>`.
 `<warehouse>/<db>.db` e são persistidos no modo `hive`. Views temporárias
 ocultam tabelas de mesmo nome do banco atual.
 
-Ainda faltam a API `spark.catalog.*` (relação Connect `Catalog`), tabelas com
-`bucketBy`/`clusterBy`, `DESCRIBE`/`ALTER TABLE` e transformações de partição V2.
+A API `spark.catalog.*` (relação Connect `Catalog`) cobre `currentDatabase`,
+`setCurrentDatabase`, `listDatabases`/`getDatabase`/`databaseExists`,
+`listTables`/`getTable`/`tableExists`, `listColumns`, `dropTempView`,
+`dropTable`, `createDatabase`/`dropDatabase`, `refreshTable`, `truncateTable`,
+`getTableProperties` e `currentCatalog`/`setCurrentCatalog`/`listCatalogs`
+(só `spark_catalog`), com as linhas e erros do `SparkConnectPlanner`
+(`native_connect_catalog_api.rs`).
+
+Ainda faltam `listFunctions`/`getFunction`/`functionExists`, `listPartitions`,
+`listViews`, `getCreateTableString`, `analyzeTable`, as operações de cache do
+catálogo, tabelas com `bucketBy`/`clusterBy`, `DESCRIBE`/`ALTER TABLE` e
+transformações de partição V2.
