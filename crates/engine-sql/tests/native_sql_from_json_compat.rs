@@ -218,6 +218,25 @@ async fn from_json_supports_permissive_and_failfast_modes() {
     assert_eq!(ids.value(0), 7);
     assert_eq!(names.value(0), "Ada");
 
+    let backslash_escape = NativeSession::new()
+        .sql("SELECT from_json('{\"text\":\"a\\q\"}', 'struct<text:string>', map('allowBackslashEscapingAnyCharacter', 'true')) AS parsed")
+        .await
+        .expect("allowBackslashEscapingAnyCharacter should plan")
+        .collect()
+        .await
+        .expect("allowBackslashEscapingAnyCharacter should accept unknown escapes");
+    let parsed = backslash_escape[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the requested STRUCT");
+    let text = parsed
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("STRING schema field");
+    assert_eq!(text.value(0), "aq");
+
     let single_quoted = NativeSession::new()
         .sql("SELECT from_json('{''id'': ''Ada''}', 'struct<id:string>') AS parsed")
         .await
@@ -364,7 +383,7 @@ async fn from_json_supports_permissive_and_failfast_modes() {
     );
 
     let unsupported_option = NativeSession::new()
-        .sql("SELECT from_json('[1]', 'array<int>', map('allowBackslashEscapingAnyCharacter', 'true'))")
+        .sql("SELECT from_json('[1]', 'array<int>', map('allowNonNumericNumbers', 'true'))")
         .await
         .expect("unsupported-option query should plan")
         .collect()

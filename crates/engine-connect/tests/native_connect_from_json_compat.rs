@@ -213,11 +213,25 @@ async fn connect_unresolved_function_from_json_accepts_option_maps() {
             ),
         ],
     );
+    let backslash_escaping = function(
+        "from_json",
+        vec![
+            string_literal("{\"text\":\"a\\q\"}"),
+            string_literal("struct<text:string>"),
+            function(
+                "map",
+                vec![
+                    string_literal("allowBackslashEscapingAnyCharacter"),
+                    string_literal("true"),
+                ],
+            ),
+        ],
+    );
     let batches = ConnectSession::new()
         .execute_plan_batches(&proto::ExecutePlanRequest {
             plan: Some(project_plan(
                 sql_relation("SELECT 1"),
-                vec![from_json, numeric_leading_zeros],
+                vec![from_json, numeric_leading_zeros, backslash_escaping],
             )),
             ..Default::default()
         })
@@ -252,4 +266,16 @@ async fn connect_unresolved_function_from_json_accepts_option_maps() {
         .downcast_ref::<Int32Array>()
         .expect("INT schema field");
     assert_eq!(id.value(0), 7);
+
+    let escaped = batches[0]
+        .column(2)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the requested escaped STRING STRUCT");
+    let text = escaped
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("STRING schema field");
+    assert_eq!(text.value(0), "aq");
 }

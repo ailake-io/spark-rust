@@ -28,6 +28,7 @@ struct JsonParseOptions {
     allow_numeric_leading_zeros: bool,
     allow_comments: bool,
     allow_unquoted_field_names: bool,
+    allow_backslash_escaping_any_character: bool,
     corrupt_record_column: String,
 }
 
@@ -39,6 +40,7 @@ impl Default for JsonParseOptions {
             allow_numeric_leading_zeros: false,
             allow_comments: false,
             allow_unquoted_field_names: false,
+            allow_backslash_escaping_any_character: false,
             corrupt_record_column: "_corrupt_record".to_owned(),
         }
     }
@@ -154,6 +156,10 @@ fn parse_json_array_with_options(
     } else {
         normalized_input
     };
+    let normalized_input = normalize_backslash_escapes(
+        &normalized_input,
+        options.allow_backslash_escaping_any_character,
+    );
     let normalized_input =
         normalize_numeric_leading_zeros(&normalized_input, options.allow_numeric_leading_zeros);
     if options.failfast {
@@ -505,6 +511,45 @@ fn quote_unquoted_json_field_names(input: &str) -> String {
 
 fn is_unquoted_field_name_char(character: char) -> bool {
     character.is_ascii_alphanumeric() || matches!(character, '_' | '$')
+}
+
+fn normalize_backslash_escapes(input: &str, enabled: bool) -> String {
+    if !enabled {
+        return input.to_owned();
+    }
+    let characters = input.chars().collect::<Vec<_>>();
+    let mut output = String::with_capacity(input.len());
+    let mut in_string = false;
+    let mut index = 0;
+    while index < characters.len() {
+        let current = characters[index];
+        if !in_string {
+            output.push(current);
+            if current == '"' {
+                in_string = true;
+            }
+            index += 1;
+            continue;
+        }
+        if current == '\\' && index + 1 < characters.len() {
+            let escaped = characters[index + 1];
+            if matches!(
+                escaped,
+                '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u'
+            ) {
+                output.push(current);
+            }
+            output.push(escaped);
+            index += 2;
+            continue;
+        }
+        output.push(current);
+        if current == '"' {
+            in_string = false;
+        }
+        index += 1;
+    }
+    output
 }
 
 fn value_matches_schema(value: &Value, schema: &JsonSchema) -> bool {
@@ -923,6 +968,16 @@ impl FromJsonFunction {
                     } else {
                         return Err(DataFusionError::Execution(format!(
                             "from_json option allowUnquotedFieldNames must be true or false, got {value:?}"
+                        )));
+                    }
+                } else if key.eq_ignore_ascii_case("allowBackslashEscapingAnyCharacter") {
+                    if value.eq_ignore_ascii_case("true") {
+                        parse_options.allow_backslash_escaping_any_character = true;
+                    } else if value.eq_ignore_ascii_case("false") {
+                        parse_options.allow_backslash_escaping_any_character = false;
+                    } else {
+                        return Err(DataFusionError::Execution(format!(
+                            "from_json option allowBackslashEscapingAnyCharacter must be true or false, got {value:?}"
                         )));
                     }
                 } else if key.eq_ignore_ascii_case("multiLine")
