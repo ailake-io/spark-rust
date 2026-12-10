@@ -50,6 +50,8 @@ mod overlay;
 mod pad;
 mod parse_url;
 mod percentile;
+mod percentile_interval_rewrite;
+mod percentile_within_group;
 mod quote;
 mod randstr;
 mod repeat;
@@ -60,6 +62,7 @@ mod sort_within_partitions;
 mod soundex;
 mod space;
 mod spark_typeof;
+mod spark_timestamp_cast;
 mod split;
 mod sql_generator;
 mod str_to_map;
@@ -17315,6 +17318,20 @@ impl NativeSession {
         context.register_udaf(AggregateUDF::new_from_impl(
             percentile::SparkPercentileFunction::new(),
         ));
+        context.deregister_udaf("percentile_cont");
+        context.register_udaf(AggregateUDF::new_from_impl(
+            percentile_within_group::SparkPercentileWithinGroup::continuous(),
+        ));
+        context.deregister_udaf("percentile_disc");
+        context.register_udaf(AggregateUDF::new_from_impl(
+            percentile_within_group::SparkPercentileWithinGroup::discrete(),
+        ));
+        context.register_udf(ScalarUDF::new_from_impl(
+            percentile_interval_rewrite::SparkIntervalLiteralTypeFunction::year_month(),
+        ));
+        context.register_udf(ScalarUDF::new_from_impl(
+            percentile_interval_rewrite::SparkIntervalLiteralTypeFunction::day_time(),
+        ));
         for name in ["approx_percentile", "percentile_approx"] {
             context.deregister_udaf(name);
             context.register_udaf(AggregateUDF::new_from_impl(
@@ -18329,6 +18346,7 @@ impl NativeSession {
         // comandos Spark específicos estão implementados nativamente.
         let query =
             exists_lambda_rewrite::rewrite_exists_lambda(query).unwrap_or_else(|| query.into());
+        let query = spark_timestamp_cast::normalize_bare_timestamp_casts(&query).unwrap_or(query);
         let mut registered_map_columns = std::collections::HashMap::new();
         let mut registered_temporal_columns = std::collections::HashMap::new();
         for table_name in sql_generator::referenced_table_names(&query) {
@@ -18387,6 +18405,8 @@ impl NativeSession {
             &registered_temporal_columns,
         )
         .unwrap_or(query);
+        let query = percentile_interval_rewrite::rewrite_percentile_interval_literals(&query)
+            .unwrap_or(query);
         let query = spark_typeof::rewrite_integer_literals(&query).unwrap_or(query);
         let rewritten = sql_generator::rewrite_select_generators(&query, registered_map_columns);
         let dataframe = self

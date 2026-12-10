@@ -41,10 +41,32 @@ enum PairSide<L, R> {
 
 impl HashPartitioner {
     pub fn new(partitions: usize) -> Result<Self, RddError> {
-        if partitions == 0 {
+        if partitions == 0 || partitions > i32::MAX as usize {
             return Err(RddError::InvalidPartitionCount);
         }
         Ok(Self { partitions })
+    }
+
+    /// Returns the Spark partition for an IEEE-754 Float key. Rust's f32 does
+    /// not implement Hash, so this explicit method uses Java Float.hashCode.
+    pub fn get_partition_f32(&self, key: f32) -> usize {
+        let hash = if key.is_nan() {
+            0x7fc0_0000_u32 as i32
+        } else {
+            key.to_bits() as i32
+        };
+        partition_from_hash(hash, self.partitions)
+    }
+
+    /// Returns the Spark partition for an IEEE-754 Double key. Rust's f64 does
+    /// not implement Hash, so this explicit method uses Java Double.hashCode.
+    pub fn get_partition_f64(&self, key: f64) -> usize {
+        let bits = if key.is_nan() {
+            0x7ff8_0000_0000_0000_u64
+        } else {
+            key.to_bits()
+        };
+        partition_from_hash((bits ^ (bits >> 32)) as i32, self.partitions)
     }
 }
 
@@ -72,27 +94,89 @@ struct OrderedHeapEntry<K, T> {
     key: K,
     ordinal: usize,
     value: T,
+    ascending: bool,
 }
 
-impl<K: Ord, T> PartialEq for OrderedHeapEntry<K, T> {
+impl<K: PartialOrd + 'static, T> PartialEq for OrderedHeapEntry<K, T> {
     fn eq(&self, other: &Self) -> bool {
-        self.key == other.key && self.ordinal == other.ordinal
+        spark_order(&self.key, &other.key).is_eq() && self.ordinal == other.ordinal
     }
 }
 
-impl<K: Ord, T> Eq for OrderedHeapEntry<K, T> {}
+impl<K: PartialOrd + 'static, T> Eq for OrderedHeapEntry<K, T> {}
 
-impl<K: Ord, T> PartialOrd for OrderedHeapEntry<K, T> {
+impl<K: PartialOrd + 'static, T> PartialOrd for OrderedHeapEntry<K, T> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl<K: Ord, T> Ord for OrderedHeapEntry<K, T> {
+impl<K: PartialOrd + 'static, T> Ord for OrderedHeapEntry<K, T> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.key
-            .cmp(&other.key)
+        let key_order = spark_order(&self.key, &other.key);
+        let key_order = if self.ascending {
+            key_order
+        } else {
+            key_order.reverse()
+        };
+        key_order
             .then_with(|| self.ordinal.cmp(&other.ordinal))
+    }
+}
+
+/// Spark's numeric ordering puts all NaNs after finite values and infinities,
+/// and distinguishes negative zero from positive zero. Rust's `f32`/`f64` do
+/// not implement `Ord`, so the generic sorting APIs use `PartialOrd` and
+/// specialize their comparison for floating-point keys.
+fn spark_order<T: PartialOrd + 'static>(left: &T, right: &T) -> std::cmp::Ordering {
+    use std::any::Any;
+
+    if let (Some(left), Some(right)) = (
+        (left as &dyn Any).downcast_ref::<f64>(),
+        (right as &dyn Any).downcast_ref::<f64>(),
+    ) {
+        return spark_float_order(*left, *right);
+    }
+    if let (Some(left), Some(right)) = (
+        (left as &dyn Any).downcast_ref::<f32>(),
+        (right as &dyn Any).downcast_ref::<f32>(),
+    ) {
+        return spark_float_order(*left, *right);
+    }
+    left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal)
+}
+
+fn spark_float_order<T: SparkFloat>(left: T, right: T) -> std::cmp::Ordering {
+    match (left.is_nan(), right.is_nan()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        (false, false) => left.total_cmp(&right),
+    }
+}
+
+trait SparkFloat: Copy {
+    fn is_nan(self) -> bool;
+    fn total_cmp(&self, other: &Self) -> std::cmp::Ordering;
+}
+
+impl SparkFloat for f32 {
+    fn is_nan(self) -> bool {
+        f32::is_nan(self)
+    }
+
+    fn total_cmp(&self, other: &Self) -> std::cmp::Ordering {
+        f32::total_cmp(self, other)
+    }
+}
+
+impl SparkFloat for f64 {
+    fn is_nan(self) -> bool {
+        f64::is_nan(self)
+    }
+
+    fn total_cmp(&self, other: &Self) -> std::cmp::Ordering {
+        f64::total_cmp(self, other)
     }
 }
 
@@ -662,7 +746,10 @@ where
 {
     /// Divide os valores em partições contíguas e mantém a fonte em memória.
     pub fn parallelize(values: Vec<T>, partitions: usize) -> Result<Self, RddError> {
-        if partitions == 0 {
+        // Spark's public RDD APIs represent partition counts as signed 32-bit
+        // integers. Reject out-of-range requests before allocating one Vec per
+        // partition, which could otherwise attempt an enormous allocation.
+        if partitions == 0 || partitions > i32::MAX as usize {
             return Err(RddError::InvalidPartitionCount);
         }
 
@@ -848,7 +935,10 @@ where
             return Err(RddError::InvalidSplitWeights);
         }
         let total = weights.iter().sum::<f64>();
-        if !total.is_finite() || total <= 0.0 {
+        // Spark sums finite weights using f64 arithmetic. Large finite inputs
+        // can therefore overflow the sum to +Infinity; Spark accepts that
+        // result and the normalized cumulative boundaries collapse to zero.
+        if total.is_nan() || total <= 0.0 {
             return Err(RddError::InvalidSplitWeights);
         }
 
@@ -887,7 +977,7 @@ where
     /// A avaliação e o sort global continuam lazy até uma partição ser lida.
     pub fn sort_by<K, F>(&self, key: F, ascending: bool) -> Rdd<T>
     where
-        K: Ord,
+        K: PartialOrd + 'static,
         F: Fn(&T) -> K + Send + Sync + 'static,
     {
         self.sort_by_with_partitions(self.partition_count, key, ascending)
@@ -903,7 +993,7 @@ where
         ascending: bool,
     ) -> Result<Rdd<T>, RddError>
     where
-        K: Ord,
+        K: PartialOrd + 'static,
         F: Fn(&T) -> K + Send + Sync + 'static,
     {
         if partition_count == 0 {
@@ -935,7 +1025,7 @@ where
                     }
                     if cache.is_none() {
                         values.sort_by(|left, right| {
-                            let ordering = left.0.cmp(&right.0);
+                            let ordering = spark_order(&left.0, &right.0);
                             if ascending {
                                 ordering
                             } else {
@@ -952,7 +1042,11 @@ where
                             .max(previous);
                             while boundary > 0
                                 && boundary < length
-                                && values[boundary - 1].0 == values[boundary].0
+                                && spark_order(
+                                    &values[boundary - 1].0,
+                                    &values[boundary].0,
+                                )
+                                .is_eq()
                             {
                                 boundary += 1;
                             }
@@ -2045,30 +2139,37 @@ where
     /// Retorna os menores elementos em ordem crescente usando memória O(count).
     pub fn take_ordered(&self, count: usize) -> Result<Vec<T>, RddError>
     where
-        T: Ord,
+        T: PartialOrd + 'static,
     {
-        use std::cmp::Reverse;
         use std::collections::BinaryHeap;
 
         if count == 0 {
             return Ok(Vec::new());
         }
-        let mut smallest = BinaryHeap::<Reverse<T>>::with_capacity(count);
+        let mut smallest = BinaryHeap::<OrderedHeapEntry<T, T>>::with_capacity(count);
+        let mut ordinal = 0usize;
         for partition in 0..self.partition_count {
             for value in self.compute_partition(partition)? {
+                let entry = OrderedHeapEntry {
+                    key: value.clone(),
+                    ordinal,
+                    value,
+                    ascending: true,
+                };
+                ordinal = ordinal.saturating_add(1);
                 if smallest.len() < count {
-                    smallest.push(Reverse(value));
-                } else if smallest.peek().is_some_and(|current| value < current.0) {
+                    smallest.push(entry);
+                } else if smallest.peek().is_some_and(|current| entry.cmp(current).is_lt()) {
                     smallest.pop();
-                    smallest.push(Reverse(value));
+                    smallest.push(entry);
                 }
             }
         }
         let mut output = smallest
             .into_iter()
-            .map(|Reverse(value)| value)
+            .map(|entry| entry.value)
             .collect::<Vec<_>>();
-        output.sort();
+        output.sort_by(|left, right| spark_order(left, right));
         Ok(output)
     }
 
@@ -2077,7 +2178,20 @@ where
     /// máximo `count` elementos, como a variante PySpark com argumento `key`.
     pub fn take_ordered_by<K, F>(&self, count: usize, key: F) -> Result<Vec<T>, RddError>
     where
-        K: Ord,
+        K: PartialOrd + 'static,
+        F: Fn(&T) -> K,
+    {
+        self.take_ordered_by_direction(count, key, true)
+    }
+
+    fn take_ordered_by_direction<K, F>(
+        &self,
+        count: usize,
+        key: F,
+        ascending: bool,
+    ) -> Result<Vec<T>, RddError>
+    where
+        K: PartialOrd + 'static,
         F: Fn(&T) -> K,
     {
         use std::collections::BinaryHeap;
@@ -2093,6 +2207,7 @@ where
                     key: key(&value),
                     ordinal,
                     value,
+                    ascending,
                 };
                 ordinal = ordinal.saturating_add(1);
                 if smallest.len() < count {
@@ -2181,21 +2296,19 @@ where
     /// Retorna os maiores elementos em ordem decrescente usando memória O(count).
     pub fn top(&self, count: usize) -> Result<Vec<T>, RddError>
     where
-        T: Ord,
+        T: PartialOrd + 'static,
     {
-        let mut output = self.take_ordered(count)?;
-        output.reverse();
-        Ok(output)
+        self.take_ordered_by_direction(count, Clone::clone, false)
     }
 
     /// Retorna os `count` elementos com as maiores chaves, em ordem
     /// decrescente, como a variante PySpark `top(num, key=...)`.
     pub fn top_by<K, F>(&self, count: usize, key: F) -> Result<Vec<T>, RddError>
     where
-        K: Ord,
+        K: PartialOrd + 'static,
         F: Fn(&T) -> K,
     {
-        self.take_ordered_by(count, |value| std::cmp::Reverse(key(value)))
+        self.take_ordered_by_direction(count, key, false)
     }
 
     pub fn is_empty(&self) -> Result<bool, RddError> {
@@ -3400,108 +3513,6 @@ where
             )
     }
 
-    /// Ordenação global por chave, mantendo o número de partições.
-    pub fn sort_by_key(&self, ascending: bool) -> Self
-    where
-        K: Ord,
-    {
-        self.sort_by_key_with_partitions(self.partition_count, ascending)
-            .expect("an RDD always has at least one partition")
-    }
-
-    /// Ordena por chave e divide a saída em faixas sem separar chaves iguais.
-    pub fn sort_by_key_with_partitions(
-        &self,
-        partitions: usize,
-        ascending: bool,
-    ) -> Result<Self, RddError>
-    where
-        K: Ord,
-    {
-        if partitions == 0 {
-            return Err(RddError::InvalidPartitionCount);
-        }
-        let parent = self.clone();
-        let materialized = Arc::new(Mutex::<Option<Result<Vec<Vec<(K, V)>>, RddError>>>::new(
-            None,
-        ));
-        Ok(Self {
-            partition_count: partitions,
-            cache_clear: None,
-            metadata: RddMetadata::new(),
-            compute: Arc::new(move |requested| {
-                if requested >= partitions {
-                    return Err(RddError::PartitionOutOfBounds(requested));
-                }
-
-                let mut cache = materialized.lock().map_err(|_| RddError::CachePoisoned)?;
-                if cache.is_none() {
-                    let mut sorted = Vec::new();
-                    for partition in 0..parent.partition_count {
-                        match parent.compute_partition(partition) {
-                            Ok(values) => sorted.extend(values),
-                            Err(error) => {
-                                *cache = Some(Err(error));
-                                break;
-                            }
-                        }
-                    }
-                    if cache.is_none() {
-                        // `sort_by` is stable, so rows sharing a key retain
-                        // their source partition/row order in this local run.
-                        sorted.sort_by(|(left, _), (right, _)| {
-                            let ordering = left.cmp(right);
-                            if ascending {
-                                ordering
-                            } else {
-                                ordering.reverse()
-                            }
-                        });
-                        let mut bounds = Vec::new();
-                        if bounds
-                            .try_reserve_exact(partitions.saturating_add(1))
-                            .is_err()
-                        {
-                            *cache = Some(Err(RddError::SampleSizeOverflow));
-                        } else {
-                            bounds.push(0);
-                            let length = sorted.len();
-                            let mut previous = 0;
-                            for partition in 1..partitions {
-                                let mut boundary = (partition * (length / partitions)
-                                    + partition.min(length % partitions))
-                                .max(previous);
-                                while boundary > 0
-                                    && boundary < length
-                                    && sorted[boundary - 1].0 == sorted[boundary].0
-                                {
-                                    boundary += 1;
-                                }
-                                bounds.push(boundary);
-                                previous = boundary;
-                            }
-                            bounds.push(length);
-                            let output_partitions = (0..partitions)
-                                .map(|partition| {
-                                    sorted[bounds[partition]..bounds[partition + 1]].to_vec()
-                                })
-                                .collect();
-                            *cache = Some(Ok(output_partitions));
-                        }
-                    }
-                }
-
-                match cache.as_ref().expect("sort result is cached") {
-                    Ok(sorted_partitions) => sorted_partitions
-                        .get(requested)
-                        .cloned()
-                        .ok_or(RddError::PartitionOutOfBounds(requested)),
-                    Err(error) => Err(error.clone()),
-                }
-            }),
-        })
-    }
-
     /// Busca todos os valores associados à chave no driver Rust local.
     pub fn lookup(&self, key: &K) -> Result<Vec<V>, RddError> {
         let mut output = Vec::new();
@@ -3815,6 +3826,184 @@ where
 
 impl<K, V> Rdd<(K, V)>
 where
+    K: Clone + PartialOrd + Send + Sync + 'static,
+    V: Clone + Send + Sync + 'static,
+{
+    /// Ordenação global por chave, mantendo o número de partições.
+    pub fn sort_by_key(&self, ascending: bool) -> Self {
+        self.sort_by_key_with_partitions(self.partition_count, ascending)
+            .expect("an RDD always has at least one partition")
+    }
+
+    /// Ordena por chave e divide a saída em faixas sem separar chaves iguais.
+    pub fn sort_by_key_with_partitions(
+        &self,
+        partitions: usize,
+        ascending: bool,
+    ) -> Result<Self, RddError> {
+        if partitions == 0 {
+            return Err(RddError::InvalidPartitionCount);
+        }
+        let parent = self.clone();
+        let materialized = Arc::new(Mutex::<Option<Result<Vec<Vec<(K, V)>>, RddError>>>::new(
+            None,
+        ));
+        Ok(Self {
+            partition_count: partitions,
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+            compute: Arc::new(move |requested| {
+                if requested >= partitions {
+                    return Err(RddError::PartitionOutOfBounds(requested));
+                }
+
+                let mut cache = materialized.lock().map_err(|_| RddError::CachePoisoned)?;
+                if cache.is_none() {
+                    let mut sorted = Vec::new();
+                    for partition in 0..parent.partition_count {
+                        match parent.compute_partition(partition) {
+                            Ok(values) => sorted.extend(values),
+                            Err(error) => {
+                                *cache = Some(Err(error));
+                                break;
+                            }
+                        }
+                    }
+                    if cache.is_none() {
+                        sorted.sort_by(|(left, _), (right, _)| {
+                            let ordering = spark_order(left, right);
+                            if ascending {
+                                ordering
+                            } else {
+                                ordering.reverse()
+                            }
+                        });
+                        let mut bounds = Vec::new();
+                        if bounds
+                            .try_reserve_exact(partitions.saturating_add(1))
+                            .is_err()
+                        {
+                            *cache = Some(Err(RddError::SampleSizeOverflow));
+                        } else {
+                            bounds.push(0);
+                            let length = sorted.len();
+                            let mut previous = 0;
+                            for partition in 1..partitions {
+                                let mut boundary = (partition * (length / partitions)
+                                    + partition.min(length % partitions))
+                                .max(previous);
+                                while boundary > 0
+                                    && boundary < length
+                                    && spark_order(
+                                        &sorted[boundary - 1].0,
+                                        &sorted[boundary].0,
+                                    )
+                                    .is_eq()
+                                {
+                                    boundary += 1;
+                                }
+                                bounds.push(boundary);
+                                previous = boundary;
+                            }
+                            bounds.push(length);
+                            let output_partitions = (0..partitions)
+                                .map(|partition| {
+                                    sorted[bounds[partition]..bounds[partition + 1]].to_vec()
+                                })
+                                .collect();
+                            *cache = Some(Ok(output_partitions));
+                        }
+                    }
+                }
+
+                match cache.as_ref().expect("sort result is cached") {
+                    Ok(sorted_partitions) => sorted_partitions
+                        .get(requested)
+                        .cloned()
+                        .ok_or(RddError::PartitionOutOfBounds(requested)),
+                    Err(error) => Err(error.clone()),
+                }
+            }),
+        })
+    }
+}
+
+impl<V> Rdd<(f32, V)>
+where
+    V: Clone + Send + Sync + 'static,
+{
+    /// Spark-compatible partitioning for Float keys. This explicit API is
+    /// needed because Rust f32 does not implement Hash or Eq.
+    pub fn partition_by_spark_hash(
+        &self,
+        partitions: usize,
+    ) -> Result<Self, RddError> {
+        let hash_partitioner = HashPartitioner::new(partitions)?;
+        partition_pairs_by_spark_hash(self, partitions, move |key| {
+            hash_partitioner.get_partition_f32(*key)
+        })
+    }
+}
+
+impl<V> Rdd<(f64, V)>
+where
+    V: Clone + Send + Sync + 'static,
+{
+    /// Spark-compatible partitioning for Double keys. This explicit API is
+    /// needed because Rust f64 does not implement Hash or Eq.
+    pub fn partition_by_spark_hash(
+        &self,
+        partitions: usize,
+    ) -> Result<Self, RddError> {
+        let hash_partitioner = HashPartitioner::new(partitions)?;
+        partition_pairs_by_spark_hash(self, partitions, move |key| {
+            hash_partitioner.get_partition_f64(*key)
+        })
+    }
+}
+
+fn partition_pairs_by_spark_hash<K, V, F>(
+    rdd: &Rdd<(K, V)>,
+    partitions: usize,
+    partition_for_key: F,
+) -> Result<Rdd<(K, V)>, RddError>
+where
+    K: Clone + Send + Sync + 'static,
+    V: Clone + Send + Sync + 'static,
+    F: Fn(&K) -> usize + Send + Sync + 'static,
+{
+    let parent = rdd.clone();
+    let partition_for_key = Arc::new(partition_for_key);
+    Ok(Rdd {
+        partition_count: partitions,
+        cache_clear: None,
+        metadata: RddMetadata::new(),
+        compute: Arc::new(move |requested| {
+            if requested >= partitions {
+                return Err(RddError::PartitionOutOfBounds(requested));
+            }
+            let mut output = Vec::new();
+            for source in 0..parent.partition_count {
+                for (key, value) in parent.compute_partition(source)? {
+                    let target = partition_for_key(&key);
+                    if target >= partitions {
+                        return Err(RddError::InvalidPartitionIndex {
+                            partition: target,
+                            partition_count: partitions,
+                        });
+                    }
+                    if target == requested {
+                        output.push((key, value));
+                    }
+                }
+            }
+            Ok(output)
+        }),
+    })
+}
+
+impl<K, V> Rdd<(K, V)>
+where
     K: HadoopWritable,
     V: HadoopWritable,
 {
@@ -3951,6 +4140,10 @@ fn partition_index<T: std::hash::Hash + 'static>(value: &T, partition_count: usi
         value.hash(&mut hasher);
         hasher.finish() as i32
     });
+    partition_from_hash(hash_code, partition_count)
+}
+
+fn partition_from_hash(hash_code: i32, partition_count: usize) -> usize {
     let modulus = partition_count as u128;
     let remainder = (i64::from(hash_code).unsigned_abs() as u128) % modulus;
     if hash_code < 0 && remainder != 0 {
@@ -3967,6 +4160,9 @@ fn spark_java_hash_code<T: 'static>(value: &T) -> Option<i32> {
     use std::any::Any;
 
     let value = value as &dyn Any;
+    if let Some(hash) = spark_tuple2_hash_code(value) {
+        return Some(hash);
+    }
     macro_rules! int_hash {
         ($($ty:ty),* $(,)?) => {
             $(if let Some(value) = value.downcast_ref::<$ty>() {
@@ -4026,6 +4222,61 @@ fn spark_java_hash_code<T: 'static>(value: &T) -> Option<i32> {
         return Some(value.map_or(0, java_string_hash));
     }
     None
+}
+
+/// Scala 2.13 Tuple2 hashes supported scalar pairs with MurmurHash3 product
+/// hashing: seed, "Tuple2".hashCode, then each element's universal hash.
+/// Keep this list explicit; unknown/nested values retain the Rust fallback.
+fn spark_tuple2_hash_code(value: &dyn std::any::Any) -> Option<i32> {
+    macro_rules! tuple_hashes {
+        ($(($left:ty, $right:ty)),* $(,)?) => {
+            $(
+                if let Some((left, right)) = value.downcast_ref::<($left, $right)>() {
+                    return Some(scala_tuple2_hash(
+                        spark_java_hash_code(left)?,
+                        spark_java_hash_code(right)?,
+                    ));
+                }
+            )*
+        };
+    }
+
+    tuple_hashes!(
+        (i32, i32), (i32, i64), (i64, i32), (i64, i64),
+        (i32, String), (String, i32), (i64, String), (String, i64),
+        (String, String), (i32, &'static str), (&'static str, i32),
+        (i64, &'static str), (&'static str, i64), (&'static str, &'static str),
+        (bool, i32), (i32, bool), (bool, String), (String, bool),
+        (char, i32), (i32, char), (char, String), (String, char)
+    );
+    None
+}
+
+fn scala_tuple2_hash(left_hash: i32, right_hash: i32) -> i32 {
+    let mut hash = 0xcafebabe_u32 as i32;
+    hash = scala_murmur_mix(hash, java_string_hash("Tuple2"));
+    hash = scala_murmur_mix(hash, left_hash);
+    hash = scala_murmur_mix(hash, right_hash);
+    scala_murmur_finalize(hash, 2)
+}
+
+fn scala_murmur_mix(hash: i32, data: i32) -> i32 {
+    let mut key = (data as u32).wrapping_mul(0xcc9e2d51);
+    key = key.rotate_left(15).wrapping_mul(0x1b873593);
+    (hash ^ key as i32)
+        .rotate_left(13)
+        .wrapping_mul(5)
+        .wrapping_add(0xe6546b64_u32 as i32)
+}
+
+fn scala_murmur_finalize(hash: i32, length: i32) -> i32 {
+    let mut hash = (hash ^ length) as u32;
+    hash ^= hash >> 16;
+    hash = hash.wrapping_mul(0x85ebca6b);
+    hash ^= hash >> 13;
+    hash = hash.wrapping_mul(0xc2b2ae35);
+    hash ^= hash >> 16;
+    hash as i32
 }
 
 fn java_string_hash(value: &str) -> i32 {
@@ -5882,7 +6133,7 @@ mod tests {
         let rdd = Rdd::parallelize(vec!["input".to_owned()], 1).expect("RDD creation");
         let error = rdd
             .pipe_with_env(
-                "printf 'command detail' >&2; exit 7",
+                "cat >/dev/null; printf 'command detail' >&2; exit 7",
                 Default::default(),
                 true,
             )

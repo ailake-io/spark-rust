@@ -4867,20 +4867,15 @@ fn align_union_by_name_values(
         ArrowDataType::Struct(right_fields),
     ) = (left_type, right_type)
     else {
-        let common_type = if left_type == right_type {
-            left_type.clone()
-        } else if left_type == &ArrowDataType::Null {
-            right_type.clone()
-        } else if right_type == &ArrowDataType::Null {
-            left_type.clone()
-        } else {
-            datafusion::logical_expr::binary::type_union_coercion(left_type, right_type)
-                .ok_or_else(|| {
-                    ConnectError::UnsupportedPlan(format!(
-                        "UNION BY NAME cannot coerce nested field types {left_type} and {right_type}"
-                    ))
-                })?
-        };
+        let common_type = spark_set_operation_common_type(left_type, right_type)
+            .or_else(|| {
+                datafusion::logical_expr::binary::type_union_coercion(left_type, right_type)
+            })
+            .ok_or_else(|| {
+                ConnectError::UnsupportedPlan(format!(
+                    "UNION BY NAME cannot coerce nested field types {left_type} and {right_type}"
+                ))
+            })?;
         let left_expression = if left_type == &common_type {
             left_expression
         } else {
@@ -5083,18 +5078,8 @@ fn coerce_set_operation_common_types(
         .map(|(left, right)| {
             let left_type = left.data_type();
             let right_type = right.data_type();
-            let common_type = if is_spark_numeric_setop_type(left_type)
-                && is_spark_numeric_setop_type(right_type)
-            {
-                datafusion::logical_expr::binary::type_union_coercion(left_type, right_type)
-            } else if left_type == &ArrowDataType::Null && right_type != &ArrowDataType::Null {
-                Some(right_type.clone())
-            } else if right_type == &ArrowDataType::Null && left_type != &ArrowDataType::Null {
-                Some(left_type.clone())
-            } else {
-                None
-            };
-            common_type.filter(|common_type| common_type != left_type || common_type != right_type)
+            spark_set_operation_common_type(left_type, right_type)
+                .filter(|common_type| common_type != left_type || common_type != right_type)
         })
         .collect::<Vec<_>>();
     if !common_types.iter().any(Option::is_some) {
@@ -5139,6 +5124,35 @@ fn coerce_set_operation_common_types(
         left.select(left_projection)?,
         right.select(right_projection)?,
     ))
+}
+
+fn spark_set_operation_common_type(
+    left_type: &ArrowDataType,
+    right_type: &ArrowDataType,
+) -> Option<ArrowDataType> {
+    if left_type == right_type {
+        Some(left_type.clone())
+    } else if is_spark_numeric_setop_type(left_type) && is_spark_numeric_setop_type(right_type) {
+        datafusion::logical_expr::binary::type_union_coercion(left_type, right_type)
+    } else if matches!(left_type, ArrowDataType::Date32)
+        && matches!(right_type, ArrowDataType::Timestamp(_, _))
+    {
+        Some(right_type.clone())
+    } else if matches!(right_type, ArrowDataType::Date32)
+        && matches!(left_type, ArrowDataType::Timestamp(_, _))
+    {
+        Some(left_type.clone())
+    } else if matches!(left_type, ArrowDataType::Timestamp(_, _))
+        && matches!(right_type, ArrowDataType::Timestamp(_, _))
+    {
+        datafusion::logical_expr::binary::type_union_coercion(left_type, right_type)
+    } else if left_type == &ArrowDataType::Null {
+        Some(right_type.clone())
+    } else if right_type == &ArrowDataType::Null {
+        Some(left_type.clone())
+    } else {
+        None
+    }
 }
 
 fn is_spark_numeric_setop_type(data_type: &ArrowDataType) -> bool {
@@ -7776,9 +7790,9 @@ fn connect_expression(
                     "inline Java/Scala UDFs require the postponed JVM bridge".into(),
                 ));
             };
-            if !matches!(python.eval_type, 100 | 101 | 200) {
+            if !matches!(python.eval_type, 100 | 101 | 200 | 202) {
                 return Err(ConnectError::UnsupportedPlan(format!(
-                    "Python UDF eval_type {} is not supported by the local worker; SQL_BATCHED_UDF (100), SQL_ARROW_BATCHED_UDF (101), and SQL_SCALAR_PANDAS_UDF (200) are supported for bounded local batches",
+                    "Python UDF eval_type {} is not supported by the local worker; SQL_BATCHED_UDF (100), SQL_ARROW_BATCHED_UDF (101), SQL_SCALAR_PANDAS_UDF (200), and SQL_GROUPED_AGG_PANDAS_UDF (202) are supported for bounded local batches",
                     python.eval_type
                 )));
             }
@@ -7800,6 +7814,28 @@ fn connect_expression(
                 .iter()
                 .map(|argument| connect_expression(argument, session))
                 .collect::<Result<Vec<_>, _>>()?;
+            if python.eval_type == 202 {
+                let udf = Arc::new(datafusion::logical_expr::AggregateUDF::new_from_impl(
+                    python_udf::GroupedPandasUdf::new(
+                        function.function_name.clone(),
+                        python.command.clone(),
+                        output_type,
+                        python.python_ver.clone(),
+                        arguments.len(),
+                        function.deterministic,
+                    ),
+                ));
+                return Ok(Expr::AggregateFunction(
+                    datafusion::logical_expr::expr::AggregateFunction::new_udf(
+                        udf,
+                        arguments,
+                        false,
+                        None,
+                        Vec::new(),
+                        None,
+                    ),
+                ));
+            }
             let udf = Arc::new(datafusion::logical_expr::ScalarUDF::new_from_impl(
                 python_udf::PythonUdfFunction::new(
                     function.function_name.clone(),
@@ -7924,6 +7960,94 @@ fn connect_window_expression(
             }
             Expr::WindowFunction(Box::new(window_function))
         }
+        Some(proto::expression::ExprType::UnresolvedFunction(unresolved))
+            if matches!(
+                unresolved
+                    .function_name
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(&unresolved.function_name)
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "lead" | "lag" | "nth_value"
+            ) =>
+        {
+            let name = unresolved
+                .function_name
+                .rsplit('.')
+                .next()
+                .unwrap_or(&unresolved.function_name)
+                .to_ascii_lowercase();
+            let (udf, argument_count, ignore_nulls_index) = match name.as_str() {
+                "lead" | "lag" if (1..=4).contains(&unresolved.arguments.len()) => (
+                    if name == "lead" {
+                        datafusion::functions_window::lead_lag::lead_udwf()
+                    } else {
+                        datafusion::functions_window::lead_lag::lag_udwf()
+                    },
+                    unresolved.arguments.len().min(3),
+                    (unresolved.arguments.len() == 4).then_some(3),
+                ),
+                "nth_value" if (2..=3).contains(&unresolved.arguments.len()) => (
+                    datafusion::functions_window::nth_value::nth_value_udwf(),
+                    2,
+                    (unresolved.arguments.len() == 3).then_some(2),
+                ),
+                "lead" | "lag" => {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "{name} expects a value and optional offset, default, and ignoreNulls"
+                    )));
+                }
+                "nth_value" => {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "nth_value expects a value, positive offset, and optional ignoreNulls Boolean"
+                            .into(),
+                    ));
+                }
+                _ => unreachable!(),
+            };
+            let arguments = unresolved
+                .arguments
+                .iter()
+                .take(argument_count)
+                .map(|argument| connect_expression(argument, session))
+                .collect::<Result<Vec<_>, _>>()?;
+            if name == "nth_value" {
+                let offset = match &arguments[1] {
+                    Expr::Literal(value, _) => value
+                        .cast_to(&ArrowDataType::Int64)
+                        .map_err(ConnectError::Sql)?,
+                    other => {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "nth_value offset must be a positive integer literal, got {other}"
+                        )));
+                    }
+                };
+                if !matches!(offset, ScalarValue::Int64(Some(value)) if value > 0) {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "nth_value offset must be greater than zero".into(),
+                    ));
+                }
+            }
+            let mut window_function =
+                datafusion::logical_expr::expr::WindowFunction::new(udf, arguments);
+            if let Some(index) = ignore_nulls_index {
+                let ignore_nulls = match connect_expression(&unresolved.arguments[index], session)? {
+                    Expr::Literal(ScalarValue::Boolean(Some(value)), _) => value,
+                    other => {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "{name} ignoreNulls must be a non-NULL Boolean literal, got {other}"
+                        )));
+                    }
+                };
+                window_function.params.null_treatment = Some(if ignore_nulls {
+                    datafusion::logical_expr::expr::NullTreatment::IgnoreNulls
+                } else {
+                    datafusion::logical_expr::expr::NullTreatment::RespectNulls
+                });
+            }
+            Expr::WindowFunction(Box::new(window_function))
+        }
         _ => connect_expression(function, session)?,
     };
     let mut function = match function {
@@ -7952,6 +8076,9 @@ fn connect_window_expression(
         function_name.as_str(),
         "first_value"
             | "last_value"
+            | "lead"
+            | "lag"
+            | "nth_value"
             | "row_number"
             | "rank"
             | "dense_rank"

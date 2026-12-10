@@ -1,10 +1,10 @@
-//! Small local Python worker for Spark Connect scalar Python UDFs.
+//! Local Python workers for Spark Connect scalar and grouped-aggregate UDFs.
 //!
 //! This path is intentionally distinct from the JVM bridge. It executes the
 //! cloudpickled Python callable supplied by Spark Connect in a local CPython
-//! subprocess. The first implementation supports Spark's row-at-a-time
-//! `SQL_BATCHED_UDF` eval type and primitive or nested JSON-compatible SQL values,
-//! including decimal, binary, date, interval, and bounded UTC/NTZ timestamp values.
+//! subprocess. The workers support Spark's row-at-a-time `SQL_BATCHED_UDF`,
+//! Arrow-batched and scalar Pandas UDFs, and grouped-aggregate Pandas UDFs with
+//! bounded local Arrow state.
 
 use datafusion::arrow::array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, FixedSizeListArray,
@@ -19,8 +19,10 @@ use datafusion::arrow::datatypes::{
 use datafusion::arrow::ipc::{reader::StreamReader, writer::StreamWriter};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
+use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{
-    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+    Accumulator, AggregateUDFImpl, ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs,
+    ScalarUDFImpl, Signature, TypeSignature, Volatility, utils::format_state_name,
 };
 use serde_json::{Number, Value};
 use std::io::{Cursor, Write};
@@ -213,7 +215,7 @@ except ImportError as error:
 try:
     import pyarrow as pa
 except ImportError as error:
-    raise RuntimeError("PyArrow is required for Spark Connect Arrow/Pandas UDFs (eval types 101 and 200); install pyarrow in the configured Python worker environment") from error
+    raise RuntimeError("PyArrow is required for Spark Connect Arrow/Pandas UDFs (eval types 101, 200, and 202); install pyarrow in the configured Python worker environment") from error
 
 command_hex = sys.stdin.buffer.readline().rstrip(b"\n")
 function, _return_type = cloudpickle.loads(bytes.fromhex(command_hex.decode("ascii")))
@@ -320,19 +322,53 @@ def normalize_output(value, data_type, depth=0):
 
 try:
     output_type = output_schema.field(0).type
-    if eval_type == 200:
+    if eval_type in (200, 202):
         try:
             import pandas as pd
         except ImportError as error:
-            raise RuntimeError("pandas is required for Spark Connect SQL_SCALAR_PANDAS_UDF (eval type 200); install pandas in the configured Python worker environment") from error
+            raise RuntimeError("pandas is required for Spark Connect Pandas UDF eval type 200 or 202; install pandas in the configured Python worker environment") from error
+
+        def arrow_column_to_pandas(column):
+            if column.null_count:
+                data_type = column.type
+                if pa.types.is_int8(data_type):
+                    pandas_dtype = pd.Int8Dtype()
+                elif pa.types.is_int16(data_type):
+                    pandas_dtype = pd.Int16Dtype()
+                elif pa.types.is_int32(data_type):
+                    pandas_dtype = pd.Int32Dtype()
+                elif pa.types.is_int64(data_type):
+                    pandas_dtype = pd.Int64Dtype()
+                elif pa.types.is_float32(data_type):
+                    pandas_dtype = pd.Float32Dtype()
+                elif pa.types.is_float64(data_type):
+                    pandas_dtype = pd.Float64Dtype()
+                elif pa.types.is_boolean(data_type):
+                    pandas_dtype = pd.BooleanDtype()
+                elif pa.types.is_string(data_type) or pa.types.is_large_string(data_type):
+                    pandas_dtype = pd.StringDtype()
+                else:
+                    pandas_dtype = None
+                if pandas_dtype is not None:
+                    frame = pa.Table.from_arrays([column], names=["value"]).to_pandas(
+                        types_mapper=lambda arrow_type: pandas_dtype
+                        if arrow_type == data_type
+                        else None
+                    )
+                    return frame["value"]
+            return column.to_pandas()
+
         with contextlib.redirect_stdout(sys.stderr):
-            arguments = [column.to_pandas() for column in table.columns]
+            arguments = [arrow_column_to_pandas(column) for column in table.columns]
             result = function(*arguments)
-        if not isinstance(result, pd.Series):
-            raise TypeError(f"SQL_SCALAR_PANDAS_UDF must return pandas.Series, got {type(result).__name__}")
-        if len(result) != table.num_rows:
-            raise ValueError(f"SQL_SCALAR_PANDAS_UDF returned {len(result)} rows for {table.num_rows} input rows")
-        result_array = pa.Array.from_pandas(result, type=output_type)
+        if eval_type == 200:
+            if not isinstance(result, pd.Series):
+                raise TypeError(f"SQL_SCALAR_PANDAS_UDF must return pandas.Series, got {type(result).__name__}")
+            if len(result) != table.num_rows:
+                raise ValueError(f"SQL_SCALAR_PANDAS_UDF returned {len(result)} rows for {table.num_rows} input rows")
+            result_array = pa.Array.from_pandas(result, type=output_type)
+        else:
+            result_array = pa.array([result], type=output_type, from_pandas=True)
     elif eval_type == 101:
         results = []
         with contextlib.redirect_stdout(sys.stderr):
@@ -362,6 +398,285 @@ const MAX_PYTHON_UDF_BATCH_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PYTHON_UDF_BATCH_ROWS: usize = 10_000;
 const MAX_NESTED_SCHEMA_DEPTH: usize = 64;
 const MAX_NESTED_CONTAINER_ITEMS: usize = 1_000_000;
+
+/// Grouped-aggregate Pandas UDF created from Spark Connect eval_type=202.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct GroupedPandasUdf {
+    name: String,
+    command: Vec<u8>,
+    output_type: DataType,
+    python_version: String,
+    input_count: usize,
+    signature: Signature,
+}
+
+impl GroupedPandasUdf {
+    pub(crate) fn new(
+        name: String,
+        command: Vec<u8>,
+        output_type: DataType,
+        python_version: String,
+        input_count: usize,
+        deterministic: bool,
+    ) -> Self {
+        Self {
+            name,
+            command,
+            output_type,
+            python_version,
+            input_count,
+            signature: Signature::new(
+                TypeSignature::Any(input_count),
+                if deterministic {
+                    Volatility::Immutable
+                } else {
+                    Volatility::Volatile
+                },
+            ),
+        }
+    }
+}
+
+impl AggregateUDFImpl for GroupedPandasUdf {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, argument_types: &[DataType]) -> Result<DataType> {
+        if argument_types.len() != self.input_count || self.input_count == 0 {
+            return Err(DataFusionError::Plan(format!(
+                "SQL_GROUPED_AGG_PANDAS_UDF {} expects {} input columns, got {}",
+                self.name,
+                self.input_count,
+                argument_types.len()
+            )));
+        }
+        if !is_arrow_batch_compatible(&self.output_type)
+            || argument_types
+                .iter()
+                .any(|data_type| !is_arrow_batch_compatible(data_type))
+        {
+            return Err(DataFusionError::Plan(format!(
+                "SQL_GROUPED_AGG_PANDAS_UDF {} supports primitive Arrow types, nested lists/structs, and maps with simple scalar keys only",
+                self.name
+            )));
+        }
+        if !year_month_legacy_enabled()
+            && (contains_year_month_interval(&self.output_type, 0)
+                || argument_types
+                    .iter()
+                    .any(|data_type| contains_year_month_interval(data_type, 0)))
+        {
+            return Err(DataFusionError::Plan(format!(
+                "SQL_GROUPED_AGG_PANDAS_UDF {} with YearMonthIntervalType requires PYSPARK_YM_INTERVAL_LEGACY=1",
+                self.name
+            )));
+        }
+        Ok(self.output_type.clone())
+    }
+
+    fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<Arc<Field>>> {
+        Ok(vec![Arc::new(Field::new(
+            format_state_name(args.name, "python_group_rows"),
+            DataType::Binary,
+            false,
+        ))])
+    }
+
+    fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        self.return_type(
+            &args
+                .expr_fields
+                .iter()
+                .map(|field| field.data_type().clone())
+                .collect::<Vec<_>>(),
+        )?;
+        Ok(Box::new(GroupedPandasAccumulator {
+            name: self.name.clone(),
+            command: self.command.clone(),
+            python_version: self.python_version.clone(),
+            output_type: self.output_type.clone(),
+            argument_types: args
+                .expr_fields
+                .iter()
+                .map(|field| field.data_type().clone())
+                .collect(),
+            columns: vec![Vec::new(); self.input_count],
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct GroupedPandasAccumulator {
+    name: String,
+    command: Vec<u8>,
+    python_version: String,
+    output_type: DataType,
+    argument_types: Vec<DataType>,
+    columns: Vec<Vec<ScalarValue>>,
+}
+
+impl GroupedPandasAccumulator {
+    fn arrays(&self) -> Result<Vec<ArrayRef>> {
+        self.argument_types
+            .iter()
+            .zip(&self.columns)
+            .map(|(data_type, values)| {
+                if values.is_empty() {
+                    Ok(datafusion::arrow::array::new_empty_array(data_type))
+                } else {
+                    array_from_scalars(data_type, values.clone())
+                }
+            })
+            .collect()
+    }
+
+    fn encoded_state(&self) -> Result<Vec<u8>> {
+        let arrays = self.arrays()?;
+        let fields = self
+            .argument_types
+            .iter()
+            .enumerate()
+            .map(|(index, data_type)| Field::new(format!("arg_{index}"), data_type.clone(), true))
+            .collect::<Vec<_>>();
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(fields));
+        let row_count = self.columns.first().map_or(0, Vec::len);
+        let options = RecordBatchOptions::new().with_row_count(Some(row_count));
+        let batch = RecordBatch::try_new_with_options(schema, arrays, &options)?;
+        let bytes = arrow_batch_stream(&batch)?;
+        if bytes.len() > MAX_PYTHON_UDF_BATCH_BYTES {
+            return Err(DataFusionError::Execution(format!(
+                "SQL_GROUPED_AGG_PANDAS_UDF {} aggregate state exceeds local limit of {MAX_PYTHON_UDF_BATCH_BYTES} bytes",
+                self.name
+            )));
+        }
+        Ok(bytes)
+    }
+
+    fn merge_state_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        let mut reader = StreamReader::try_new(Cursor::new(bytes), None)?;
+        let expected_fields = self
+            .argument_types
+            .iter()
+            .enumerate()
+            .map(|(index, data_type)| Field::new(format!("arg_{index}"), data_type.clone(), true))
+            .collect::<Vec<_>>();
+        let expected_schema = datafusion::arrow::datatypes::Schema::new(expected_fields);
+        if reader.schema().as_ref() != &expected_schema {
+            return Err(DataFusionError::Execution(
+                "SQL_GROUPED_AGG_PANDAS_UDF state schema does not match its input schema".into(),
+            ));
+        }
+        for batch in &mut reader {
+            let batch = batch?;
+            if batch.num_columns() != self.columns.len() {
+                return Err(DataFusionError::Execution(
+                    "SQL_GROUPED_AGG_PANDAS_UDF state has an invalid column count".into(),
+                ));
+            }
+            let current_rows = self.columns.first().map_or(0, Vec::len);
+            if current_rows.saturating_add(batch.num_rows()) > MAX_PYTHON_UDF_BATCH_ROWS {
+                return Err(DataFusionError::Execution(format!(
+                    "SQL_GROUPED_AGG_PANDAS_UDF {} merged group exceeds local limit of {MAX_PYTHON_UDF_BATCH_ROWS} rows",
+                    self.name
+                )));
+            }
+            for row in 0..batch.num_rows() {
+                for (index, values) in self.columns.iter_mut().enumerate() {
+                    values.push(ScalarValue::try_from_array(batch.column(index), row)?);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Accumulator for GroupedPandasAccumulator {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        if values.len() != self.columns.len() {
+            return Err(DataFusionError::Execution(format!(
+                "SQL_GROUPED_AGG_PANDAS_UDF {} expected {} input arrays, got {}",
+                self.name,
+                self.columns.len(),
+                values.len()
+            )));
+        }
+        let row_count = values.first().map_or(0, |array| array.len());
+        if values.iter().any(|array| array.len() != row_count) {
+            return Err(DataFusionError::Execution(
+                "SQL_GROUPED_AGG_PANDAS_UDF received input arrays with different lengths".into(),
+            ));
+        }
+        let current_rows = self.columns.first().map_or(0, Vec::len);
+        if current_rows.saturating_add(row_count) > MAX_PYTHON_UDF_BATCH_ROWS {
+            return Err(DataFusionError::Execution(format!(
+                "SQL_GROUPED_AGG_PANDAS_UDF {} group exceeds local limit of {MAX_PYTHON_UDF_BATCH_ROWS} rows",
+                self.name
+            )));
+        }
+        for (index, array) in values.iter().enumerate() {
+            for row in 0..row_count {
+                self.columns[index].push(ScalarValue::try_from_array(array, row)?);
+            }
+        }
+        Ok(())
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        let arrays = self.arrays()?;
+        let output = run_grouped_pandas_aggregate(
+            &self.name,
+            &self.command,
+            &self.python_version,
+            &self.output_type,
+            &arrays,
+        )?;
+        ScalarValue::try_from_array(&output, 0)
+    }
+
+    fn size(&self) -> usize {
+        std::mem::size_of_val(self)
+            + self
+                .columns
+                .iter()
+                .map(|values| values.capacity() * std::mem::size_of::<ScalarValue>())
+                .sum::<usize>()
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        Ok(vec![ScalarValue::Binary(Some(self.encoded_state()?))])
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        if states.len() != 1 {
+            return Err(DataFusionError::Execution(format!(
+                "SQL_GROUPED_AGG_PANDAS_UDF state requires one BINARY column, got {}",
+                states.len()
+            )));
+        }
+        let Some(state) = states.first() else {
+            return Err(DataFusionError::Execution(
+                "SQL_GROUPED_AGG_PANDAS_UDF state is missing".into(),
+            ));
+        };
+        let state = state
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .ok_or_else(|| {
+                DataFusionError::Execution("SQL_GROUPED_AGG_PANDAS_UDF state must be BINARY".into())
+            })?;
+        for row in 0..state.len() {
+            if !state.is_null(row) {
+                self.merge_state_bytes(state.value(row))?;
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Dynamic scalar UDF created from a Spark Connect `PythonUDF` expression.
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -754,6 +1069,81 @@ fn run_arrow_python_batches(
     datafusion::arrow::compute::concat(&array_refs).map_err(Into::into)
 }
 
+fn run_grouped_pandas_aggregate(
+    name: &str,
+    cloudpickled_command: &[u8],
+    python_version: &str,
+    output_type: &DataType,
+    input_arrays: &[ArrayRef],
+) -> Result<ArrayRef> {
+    let fields = input_arrays
+        .iter()
+        .enumerate()
+        .map(|(index, array)| Field::new(format!("arg_{index}"), array.data_type().clone(), true))
+        .collect::<Vec<_>>();
+    let input_schema = Arc::new(datafusion::arrow::datatypes::Schema::new(fields));
+    let row_count = input_arrays.first().map_or(0, |array| array.len());
+    if row_count > MAX_PYTHON_UDF_BATCH_ROWS {
+        return Err(DataFusionError::Execution(format!(
+            "SQL_GROUPED_AGG_PANDAS_UDF {name} group has {row_count} rows; local limit is {MAX_PYTHON_UDF_BATCH_ROWS}"
+        )));
+    }
+    if input_arrays.iter().any(|array| array.len() != row_count) {
+        return Err(DataFusionError::Execution(
+            "SQL_GROUPED_AGG_PANDAS_UDF received input arrays with different lengths".into(),
+        ));
+    }
+    let options = RecordBatchOptions::new().with_row_count(Some(row_count));
+    let input_batch =
+        RecordBatch::try_new_with_options(input_schema, input_arrays.to_vec(), &options)?;
+    let input_ipc = arrow_batch_stream(&input_batch)?;
+    if input_ipc.len() > MAX_PYTHON_UDF_BATCH_BYTES {
+        return Err(DataFusionError::Execution(format!(
+            "SQL_GROUPED_AGG_PANDAS_UDF {name} input group is {} bytes; local limit is {MAX_PYTHON_UDF_BATCH_BYTES}",
+            input_ipc.len()
+        )));
+    }
+    let output_schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![Field::new(
+        name,
+        output_type.clone(),
+        true,
+    )]));
+    let output_schema_ipc = arrow_schema_stream(output_schema.as_ref())?;
+    let output_ipc = run_arrow_python_worker(
+        name,
+        cloudpickled_command,
+        python_version,
+        202,
+        &input_ipc,
+        &output_schema_ipc,
+    )?;
+    let mut reader = StreamReader::try_new(Cursor::new(output_ipc), None)?;
+    if reader.schema().as_ref() != output_schema.as_ref() {
+        return Err(DataFusionError::Execution(format!(
+            "SQL_GROUPED_AGG_PANDAS_UDF {name} returned an Arrow schema that does not match declared output type {output_type}"
+        )));
+    }
+    let batch = reader.next().transpose()?.ok_or_else(|| {
+        DataFusionError::Execution(format!(
+            "SQL_GROUPED_AGG_PANDAS_UDF {name} returned no Arrow output row"
+        ))
+    })?;
+    if batch.num_columns() != 1 || batch.num_rows() != 1 {
+        return Err(DataFusionError::Execution(format!(
+            "SQL_GROUPED_AGG_PANDAS_UDF {name} must return exactly one scalar, got {} rows and {} columns",
+            batch.num_rows(),
+            batch.num_columns()
+        )));
+    }
+    if let Some(extra) = reader.next() {
+        extra?;
+        return Err(DataFusionError::Execution(format!(
+            "SQL_GROUPED_AGG_PANDAS_UDF {name} returned more than one Arrow batch"
+        )));
+    }
+    Ok(batch.column(0).clone())
+}
+
 fn arrow_batch_stream(batch: &RecordBatch) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     {
@@ -781,10 +1171,10 @@ fn run_arrow_python_worker(
     input_ipc: &[u8],
     output_schema_ipc: &[u8],
 ) -> Result<Vec<u8>> {
-    let eval_name = if eval_type == 200 {
-        "SQL_SCALAR_PANDAS_UDF"
-    } else {
-        "SQL_ARROW_BATCHED_UDF"
+    let eval_name = match eval_type {
+        200 => "SQL_SCALAR_PANDAS_UDF",
+        202 => "SQL_GROUPED_AGG_PANDAS_UDF",
+        _ => "SQL_ARROW_BATCHED_UDF",
     };
     fn write_frame(stdin: &mut impl Write, bytes: &[u8], name: &str) -> Result<()> {
         let length = u64::try_from(bytes.len()).map_err(|_| {
@@ -2379,7 +2769,14 @@ fn json_to_decimal(value: &Value, precision: u8, scale: i8) -> Result<Option<i12
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_PYTHON_UDF_BATCH_BYTES, json_to_decimal, validate_python_command_size};
+    use super::{
+        GroupedPandasAccumulator, MAX_PYTHON_UDF_BATCH_BYTES, json_to_decimal,
+        validate_python_command_size,
+    };
+    use datafusion::arrow::array::{Array, Int64Array};
+    use datafusion::arrow::datatypes::DataType;
+    use datafusion::common::ScalarValue;
+    use datafusion::logical_expr::Accumulator;
 
     #[test]
     fn row_python_udf_rejects_commands_over_local_batch_limit() {
@@ -2407,5 +2804,42 @@ mod tests {
         let error = json_to_decimal(&decimal("9.995"), 3, 2)
             .expect_err("rounding into a fourth significant digit must exceed precision");
         assert!(error.to_string().contains("exceeds declared precision"));
+    }
+
+    #[test]
+    fn grouped_pandas_accumulator_round_trips_partial_arrow_state() {
+        let mut partial = GroupedPandasAccumulator {
+            name: "grouped_sum".into(),
+            command: Vec::new(),
+            python_version: "3.12".into(),
+            output_type: DataType::Int64,
+            argument_types: vec![DataType::Int64],
+            columns: vec![vec![ScalarValue::Int64(Some(4)), ScalarValue::Int64(None)]],
+        };
+        let state = partial.state().expect("partial state should serialize");
+        let state_array = ScalarValue::iter_to_array(state).expect("state should be binary");
+
+        let mut final_accumulator = GroupedPandasAccumulator {
+            name: "grouped_sum".into(),
+            command: Vec::new(),
+            python_version: "3.12".into(),
+            output_type: DataType::Int64,
+            argument_types: vec![DataType::Int64],
+            columns: vec![Vec::new()],
+        };
+        final_accumulator
+            .merge_batch(&[state_array])
+            .expect("final accumulator should merge partial state");
+
+        let merged = final_accumulator
+            .arrays()
+            .expect("merged inputs should form Arrow arrays");
+        let values = merged[0]
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("input type should remain BIGINT");
+        assert_eq!(values.len(), 2);
+        assert_eq!(values.value(0), 4);
+        assert!(values.is_null(1));
     }
 }

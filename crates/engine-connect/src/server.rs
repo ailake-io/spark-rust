@@ -96,6 +96,12 @@ fn connect_status(error: ConnectError) -> Status {
     }
 }
 
+fn default_spark_config_value(key: &str) -> Option<String> {
+    // Resolve defaults through a fresh native session so UNSET stays aligned
+    // with the engine's actual defaults as they evolve.
+    ConnectSession::new().sql_session().get_spark_config(key)
+}
+
 fn schema_to_connect(schema: &Schema) -> proto::DataType {
     let fields = schema
         .fields()
@@ -818,33 +824,31 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
             }
             proto::config_request::operation::OpType::Unset(unset) => {
                 for key in unset.keys {
-                    if key == "spark.sql.ansi.enabled" {
-                        session
-                            .connect
-                            .sql_session()
-                            .set_spark_config(&key, "true")
-                            .map_err(|error| Status::invalid_argument(error.to_string()))?;
-                        session
-                            .configs
-                            .write()
-                            .map_err(|_| Status::internal("config lock is poisoned"))?
-                            .insert(key, "true".into());
-                    } else if key == "spark.sql.legacy.lpadRpadAlwaysReturnString" {
-                        session
-                            .connect
-                            .sql_session()
-                            .set_spark_config(&key, "false")
-                            .map_err(|error| Status::invalid_argument(error.to_string()))?;
-                        session
-                            .configs
-                            .write()
-                            .map_err(|_| Status::internal("config lock is poisoned"))?
-                            .insert(key, "false".into());
-                    } else {
+                    let modifiable = matches!(
+                        key.as_str(),
+                        "spark.sql.ansi.enabled"
+                            | "spark.sql.caseSensitive"
+                            | "spark.sql.session.timeZone"
+                            | "spark.sql.legacy.lpadRpadAlwaysReturnString"
+                    );
+                    let Some(default_value) = modifiable
+                        .then(|| default_spark_config_value(&key))
+                        .flatten()
+                    else {
                         return Err(Status::unimplemented(format!(
                             "unsetting config {key} is not implemented"
                         )));
-                    }
+                    };
+                    session
+                        .connect
+                        .sql_session()
+                        .set_spark_config(&key, &default_value)
+                        .map_err(|error| Status::invalid_argument(error.to_string()))?;
+                    session
+                        .configs
+                        .write()
+                        .map_err(|_| Status::internal("config lock is poisoned"))?
+                        .insert(key, default_value);
                 }
             }
             proto::config_request::operation::OpType::IsModifiable(is_modifiable) => {
@@ -852,6 +856,7 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                     let modifiable = matches!(
                         key.as_str(),
                         "spark.sql.ansi.enabled"
+                            | "spark.sql.caseSensitive"
                             | "spark.sql.session.timeZone"
                             | "spark.sql.legacy.lpadRpadAlwaysReturnString"
                     );
@@ -1007,5 +1012,102 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
             operation_statuses: Vec::new(),
             extensions: Vec::new(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SparkConnectServer, default_spark_config_value, proto};
+    use std::collections::HashMap;
+    use tonic::Request;
+
+    fn config_request(operation: proto::config_request::operation::OpType) -> proto::ConfigRequest {
+        proto::ConfigRequest {
+            session_id: "unset-test".into(),
+            client_observed_server_side_session_id: None,
+            user_context: None,
+            operation: Some(proto::config_request::Operation {
+                op_type: Some(operation),
+            }),
+            client_type: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn unset_restores_modifiable_native_spark_config_defaults() {
+        use proto::config_request::operation::OpType;
+
+        let server = SparkConnectServer::new();
+        let keys = [
+            "spark.sql.ansi.enabled",
+            "spark.sql.caseSensitive",
+            "spark.sql.session.timeZone",
+            "spark.sql.legacy.lpadRpadAlwaysReturnString",
+        ];
+        let defaults = keys
+            .iter()
+            .map(|key| (key.to_string(), default_spark_config_value(key).unwrap()))
+            .collect::<HashMap<_, _>>();
+
+        let set = proto::config_request::Set {
+            pairs: keys
+                .iter()
+                .map(|key| proto::KeyValue {
+                    key: key.to_string(),
+                    value: Some(
+                        match *key {
+                            "spark.sql.ansi.enabled" => "false",
+                            "spark.sql.caseSensitive" => "true",
+                            "spark.sql.session.timeZone" => "America/Los_Angeles",
+                            _ => "true",
+                        }
+                        .to_string(),
+                    ),
+                })
+                .collect(),
+            silent: None,
+        };
+        proto::spark_connect_service_server::SparkConnectService::config(
+            &server,
+            Request::new(config_request(OpType::Set(set))),
+        )
+        .await
+        .unwrap();
+
+        let unset = proto::config_request::Unset {
+            keys: keys.iter().map(|key| key.to_string()).collect(),
+        };
+        proto::spark_connect_service_server::SparkConnectService::config(
+            &server,
+            Request::new(config_request(OpType::Unset(unset))),
+        )
+        .await
+        .unwrap();
+
+        let get = proto::config_request::Get {
+            keys: keys.iter().map(|key| key.to_string()).collect(),
+        };
+        let response = proto::spark_connect_service_server::SparkConnectService::config(
+            &server,
+            Request::new(config_request(OpType::Get(get))),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        for pair in response.pairs {
+            assert_eq!(pair.value.as_ref(), defaults.get(&pair.key));
+        }
+
+        let modifiable = proto::config_request::IsModifiable {
+            keys: vec!["spark.sql.caseSensitive".into()],
+        };
+        let response = proto::spark_connect_service_server::SparkConnectService::config(
+            &server,
+            Request::new(config_request(OpType::IsModifiable(modifiable))),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(response.pairs[0].value.as_deref(), Some("true"));
     }
 }
