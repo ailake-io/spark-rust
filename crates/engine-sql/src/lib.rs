@@ -45,6 +45,7 @@ mod map_extractors;
 mod map_from_arrays;
 mod map_from_entries;
 mod math_unary;
+mod max_min_by;
 mod median_temporal;
 mod mode;
 mod months_between_rule;
@@ -17053,6 +17054,8 @@ impl NativeSession {
         context.register_udaf(AggregateUDF::new_from_impl(try_avg::TryAvgFunction::new()));
         context.register_udaf(central_moment::skewness());
         context.register_udaf(central_moment::kurtosis());
+        context.register_udaf(max_min_by::max_by());
+        context.register_udaf(max_min_by::min_by());
         // Spark exposes `variance` as an alias of sample variance. DataFusion
         // registers `var`/`var_samp` but omits this Spark SQL name.
         context.deregister_udaf("var");
