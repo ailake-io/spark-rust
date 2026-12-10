@@ -149,6 +149,44 @@ async fn from_json_supports_permissive_and_failfast_modes() {
         .expect("STRING schema field");
     assert_eq!(names.value(0), "Ada");
 
+    let default_corrupt_column = NativeSession::new()
+        .sql("SELECT from_json('{', 'struct<id:int,_corrupt_record:string>') AS parsed")
+        .await
+        .expect("default corrupt-record column should plan")
+        .collect()
+        .await
+        .expect("default corrupt-record column should retain malformed JSON");
+    let parsed = default_corrupt_column[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the requested STRUCT");
+    let corrupt_records = parsed
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("corrupt record field should be STRING");
+    assert_eq!(corrupt_records.value(0), "{");
+
+    let custom_corrupt_column = NativeSession::new()
+        .sql("SELECT from_json('{bad', 'struct<id:int,raw_json:string>', map('columnNameOfCorruptRecord', 'raw_json')) AS parsed")
+        .await
+        .expect("custom corrupt-record column should plan")
+        .collect()
+        .await
+        .expect("custom corrupt-record column should retain malformed JSON");
+    let parsed = custom_corrupt_column[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the requested STRUCT");
+    let corrupt_records = parsed
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("custom corrupt record field should be STRING");
+    assert_eq!(corrupt_records.value(0), "{bad");
+
     let strict_quotes = NativeSession::new()
         .sql("SELECT from_json('{''id'': ''Ada''}', 'struct<id:string>', map('allowSingleQuotes', 'false')) AS parsed")
         .await

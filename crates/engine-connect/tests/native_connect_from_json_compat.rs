@@ -108,4 +108,27 @@ async fn connect_from_json_supports_spark_permissive_and_failfast_modes() {
         .downcast_ref::<StringArray>()
         .expect("STRING schema field");
     assert_eq!(names.value(0), "Ada");
+
+    let corrupt_record = session
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(proto::Plan {
+                op_type: Some(proto::plan::OpType::Root(sql_relation(
+                    "SELECT from_json('{bad', 'struct<id:int,raw_json:string>', map('columnNameOfCorruptRecord', 'raw_json')) AS parsed",
+                ))),
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("Connect should retain the original malformed record in the configured field");
+    let parsed = corrupt_record[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the requested STRUCT");
+    let raw_json = parsed
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("corrupt record field should be STRING");
+    assert_eq!(raw_json.value(0), "{bad");
 }

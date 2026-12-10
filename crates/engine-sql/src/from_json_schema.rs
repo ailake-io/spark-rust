@@ -21,10 +21,11 @@ use std::sync::Arc;
 const MAX_INPUT_ROWS: usize = 1_000_000;
 const MAX_INPUT_BYTES: usize = 128 * 1024 * 1024;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct JsonParseOptions {
     failfast: bool,
     allow_single_quotes: bool,
+    corrupt_record_column: String,
 }
 
 impl Default for JsonParseOptions {
@@ -32,6 +33,7 @@ impl Default for JsonParseOptions {
         Self {
             failfast: false,
             allow_single_quotes: true,
+            corrupt_record_column: "_corrupt_record".to_owned(),
         }
     }
 }
@@ -152,7 +154,20 @@ fn parse_json_array_with_options(
     if options.failfast {
         parse_json_array_failfast(Some(&normalized_input), schema)
     } else {
-        parse_json_array(Some(&normalized_input), schema)
+        match serde_json::from_str::<Value>(&normalized_input) {
+            Ok(_) => parse_json_array(Some(&normalized_input), schema),
+            Err(_) => {
+                let value = permissive_corrupt_value_with_record(
+                    schema,
+                    &options.corrupt_record_column,
+                    input,
+                );
+                match value {
+                    Some(value) => make_arrow_array(&arrow_data_type(schema), &[value]),
+                    None => Ok(new_null_array(&arrow_data_type(schema), 1)),
+                }
+            }
+        }
     }
 }
 
@@ -607,6 +622,8 @@ impl FromJsonFunction {
                             "from_json option allowSingleQuotes must be true or false, got {value:?}"
                         )));
                     }
+                } else if key.eq_ignore_ascii_case("columnNameOfCorruptRecord") {
+                    parse_options.corrupt_record_column = value.to_owned();
                 } else if key.eq_ignore_ascii_case("multiLine")
                     || key.eq_ignore_ascii_case("encoding")
                 {
@@ -746,6 +763,27 @@ fn permissive_corrupt_value(schema: &JsonSchema) -> Option<Value> {
         object.insert(field.name.clone(), Value::Null);
     }
     Some(Value::Object(object))
+}
+
+fn permissive_corrupt_value_with_record(
+    schema: &JsonSchema,
+    corrupt_record_column: &str,
+    input: &str,
+) -> Option<Value> {
+    let mut value = permissive_corrupt_value(schema)?;
+    let JsonSchema::Struct(fields) = schema else {
+        return Some(value);
+    };
+    if fields
+        .iter()
+        .any(|field| field.name == corrupt_record_column && field.schema == JsonSchema::String)
+    {
+        value.as_object_mut()?.insert(
+            corrupt_record_column.to_owned(),
+            Value::String(input.to_owned()),
+        );
+    }
+    Some(value)
 }
 
 fn normalize_value(value: &Value, schema: &JsonSchema) -> Option<Value> {
