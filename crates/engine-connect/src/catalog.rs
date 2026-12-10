@@ -614,6 +614,10 @@ pub(crate) enum CatalogStatement {
     Use {
         name: String,
     },
+    /// `DESCRIBE [TABLE] name` sem `EXTENDED`/`FORMATTED`/coluna/partição.
+    DescribeTable {
+        name: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -834,6 +838,34 @@ pub(crate) fn parse_catalog_statement(sql: &str) -> Option<Result<CatalogStateme
             .identifier()
             .and_then(database_name)
             .map(|name| CatalogStatement::Use { name })
+    } else if {
+        parser.position = 0;
+        parser.any_keyword(&["DESCRIBE", "DESC"])
+    } {
+        parser.keyword("TABLE");
+        // `EXTENDED`/`FORMATTED`, `DESCRIBE FUNCTION|DATABASE|QUERY|...` e
+        // `DESCRIBE t col` ficam com o caminho SQL genérico.
+        const OTHER: &[&str] = &[
+            "EXTENDED",
+            "FORMATTED",
+            "FUNCTION",
+            "DATABASE",
+            "SCHEMA",
+            "NAMESPACE",
+            "QUERY",
+            "CATALOG",
+            "PROCEDURE",
+        ];
+        let start = parser.position;
+        if parser.any_keyword(OTHER) {
+            return None;
+        }
+        parser.position = start;
+        let name = parser.identifier();
+        if !parser.done() {
+            return None;
+        }
+        name.map(|name| CatalogStatement::DescribeTable { name })
     } else {
         return None;
     };

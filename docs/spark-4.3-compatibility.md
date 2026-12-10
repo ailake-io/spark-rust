@@ -403,4 +403,11 @@ relações Connect com a relação `Read` de `spark.table(name)`, como o
 `spark.table("T").cache()` não é visto por `isCached("t")`, e `refreshByPath`
 continua sem suporte.
 
-Ainda faltam `clusterBy`, `DESCRIBE`/`ALTER TABLE` e transformações de partição V2.
+`DESCRIBE [TABLE] nome` segue o `DescribeTableCommand` sem detalhes: linhas
+`col_name`/`data_type` (`simpleString`)/`comment` e o bloco
+`# Partition Information` em tabelas particionadas; funciona também em views
+temporárias. `EXTENDED`/`FORMATTED`, `DESCRIBE t coluna` e partições
+específicas continuam no caminho SQL genérico, e comentários de coluna não são
+guardados.
+
+Ainda faltam `clusterBy`, `ALTER TABLE` e transformações de partição V2.

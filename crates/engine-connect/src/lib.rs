@@ -1263,6 +1263,78 @@ impl ConnectSession {
                     vec![Arc::new(StringArray::from(names))],
                 )?)
             }
+            // `DescribeTableCommand` sem detalhes: `describeSchema` e, se houver,
+            // `describePartitionInfo`; os tipos saem em `simpleString`.
+            CatalogStatement::DescribeTable { name } => {
+                // Views temporárias são procuradas pelo nome sem crases.
+                let name = match name.as_slice() {
+                    [single] => single.clone(),
+                    parts => parts
+                        .iter()
+                        .map(|part| format!("`{}`", part.replace('`', "``")))
+                        .collect::<Vec<_>>()
+                        .join("."),
+                };
+                let relation = self.table_read_relation(&name).await?;
+                let schema = self.plan_relation(&relation).await?.arrow_schema();
+                let partitions = match self.resolve_catalog_object(&name, None).await? {
+                    Some(CatalogObject::Table(table)) => table.partition_columns,
+                    _ => Vec::new(),
+                };
+                let mut rows: Vec<(String, String, Option<String>)> = Vec::new();
+                let describe = |rows: &mut Vec<_>, field: &Field| -> Result<(), ConnectError> {
+                    rows.push((
+                        field.name().clone(),
+                        spark_simple_string(field.data_type())?,
+                        None,
+                    ));
+                    Ok(())
+                };
+                for field in schema.fields() {
+                    describe(&mut rows, field)?;
+                }
+                if !partitions.is_empty() {
+                    rows.push((
+                        "# Partition Information".into(),
+                        String::new(),
+                        Some(String::new()),
+                    ));
+                    rows.push((
+                        "# col_name".into(),
+                        "data_type".into(),
+                        Some("comment".into()),
+                    ));
+                    for column in &partitions {
+                        let field = schema
+                            .fields()
+                            .iter()
+                            .find(|field| field.name().eq_ignore_ascii_case(column))
+                            .ok_or_else(|| {
+                                ConnectError::UnsupportedPlan(format!(
+                                    "partition column {column} is missing from the table schema"
+                                ))
+                            })?;
+                        describe(&mut rows, field)?;
+                    }
+                }
+                let schema = Arc::new(Schema::new(vec![
+                    Field::new("col_name", DataType::Utf8, false),
+                    Field::new("data_type", DataType::Utf8, false),
+                    Field::new("comment", DataType::Utf8, true),
+                ]));
+                Ok(RecordBatch::try_new(
+                    schema,
+                    vec![
+                        Arc::new(StringArray::from_iter_values(
+                            rows.iter().map(|r| r.0.as_str()),
+                        )),
+                        Arc::new(StringArray::from_iter_values(
+                            rows.iter().map(|r| r.1.as_str()),
+                        )),
+                        Arc::new(StringArray::from_iter(rows.iter().map(|r| r.2.as_deref()))),
+                    ],
+                )?)
+            }
             CatalogStatement::ShowTables { database, pattern } => {
                 let database = match database {
                     Some(database) => database,

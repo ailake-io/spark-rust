@@ -757,3 +757,39 @@ async fn cache_table_lifecycle() {
     let missing = catalog(&session, cache("nope")).await.unwrap_err();
     assert!(missing.contains("TABLE_OR_VIEW_NOT_FOUND"), "{missing}");
 }
+
+#[tokio::test]
+async fn describe_table_lists_columns_and_partitions() {
+    let dir = TempDir::new();
+    let session = ConnectSession::with_catalog(dir.0.join("wh"), None).unwrap();
+    save_as_table(
+        &session,
+        "parts",
+        "SELECT * FROM VALUES (1, 'x', 10) AS t(v, b, a)",
+        &["a"],
+    )
+    .await;
+    temp_view(&session, "tv", "SELECT 1L AS id").await;
+    assert_eq!(
+        run(&session, sql_relation("DESCRIBE TABLE parts"))
+            .await
+            .unwrap(),
+        [
+            "| col_name | data_type | comment |",
+            "| v | int | |",
+            "| b | string | |",
+            "| a | int | |",
+            "| # Partition Information | | |",
+            "| # col_name | data_type | comment |",
+            "| a | int | |",
+        ]
+    );
+    assert_eq!(
+        run(&session, sql_relation("desc tv")).await.unwrap(),
+        ["| col_name | data_type | comment |", "| id | bigint | |"]
+    );
+    let missing = run(&session, sql_relation("DESCRIBE nope"))
+        .await
+        .unwrap_err();
+    assert!(missing.contains("TABLE_OR_VIEW_NOT_FOUND"), "{missing}");
+}
