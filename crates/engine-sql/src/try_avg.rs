@@ -44,17 +44,10 @@ impl AggregateUDFImpl for TryAvgFunction {
     }
 
     fn return_type(&self, args: &[DataType]) -> Result<DataType> {
-        if let [
-            DataType::Decimal32(precision, scale)
-            | DataType::Decimal64(precision, scale)
-            | DataType::Decimal128(precision, scale)
-            | DataType::Decimal256(precision, scale),
-        ] = args
-        {
-            return Ok(DataType::Decimal128(
-                SPARK_MAX_DECIMAL_PRECISION.min(precision.saturating_add(4)),
-                38_i8.min(scale.saturating_add(4)),
-            ));
+        if let [ty] = args {
+            if let Some((precision, scale)) = crate::spark_avg::decimal_parts(ty) {
+                return Ok(crate::spark_avg::decimal_avg_type(precision, scale));
+            }
         }
         self.inner.return_type(args)
     }
@@ -72,29 +65,21 @@ impl AggregateUDFImpl for TryAvgFunction {
     }
 
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
+        if let Some((precision, scale)) = args
+            .input_fields
+            .first()
+            .and_then(|f| crate::spark_avg::decimal_parts(f.data_type()))
+        {
+            return Ok(crate::spark_avg::decimal_state_fields(
+                args.name, precision, scale,
+            ));
+        }
         let mut fields = vec![Arc::new(Field::new(
             format!("{}_decimal_overflow", args.name),
             DataType::Boolean,
             false,
         ))];
-        if let Some((_, scale)) = decimal_parts(args.input_fields.first().map(|f| f.data_type())) {
-            fields.push(Arc::new(Field::new(
-                format!("{}_decimal_sum", args.name),
-                DataType::Utf8,
-                false,
-            )));
-            let mut inner_fields = self.inner.state_fields(StateFieldsArgs {
-                name: args.name,
-                input_fields: args.input_fields,
-                return_field: args.return_field,
-                ordering_fields: args.ordering_fields,
-                is_distinct: args.is_distinct,
-            })?;
-            fields.append(&mut inner_fields);
-            let _ = scale;
-        } else {
-            fields.extend(self.inner.state_fields(args)?);
-        }
+        fields.extend(self.inner.state_fields(args)?);
         Ok(fields)
     }
 
@@ -105,8 +90,16 @@ impl AggregateUDFImpl for TryAvgFunction {
             .ok_or_else(|| DataFusionError::Plan("try_avg requires an input".into()))?
             .data_type()
             .clone();
-        let decimal = decimal_parts(Some(&input_type));
+        let decimal = crate::spark_avg::decimal_parts(&input_type);
         let return_type = self.return_type(std::slice::from_ref(&input_type))?;
+        if let Some((precision, scale)) = decimal {
+            return Ok(Box::new(crate::spark_avg::DecimalAvgAccumulator::new(
+                precision,
+                scale,
+                return_type,
+                true,
+            )));
+        }
         let inner = self.inner.accumulator(args)?;
         Ok(Box::new(TryAvgAccumulator {
             inner,
@@ -282,16 +275,6 @@ impl TryAvgAccumulator {
         let (coefficient, _) = scaled_sum.as_bigint_and_exponent();
         let digits = coefficient.to_str_radix(10).trim_start_matches('-').len();
         self.decimal_overflow |= digits > usize::from(sum_precision);
-    }
-}
-
-fn decimal_parts(data_type: Option<&DataType>) -> Option<(u8, i8)> {
-    match data_type? {
-        DataType::Decimal32(precision, scale)
-        | DataType::Decimal64(precision, scale)
-        | DataType::Decimal128(precision, scale)
-        | DataType::Decimal256(precision, scale) => Some((*precision, *scale)),
-        _ => None,
     }
 }
 

@@ -121,3 +121,32 @@ async fn try_avg_preserves_spark_types_and_returns_null_on_decimal_overflow() {
     );
     assert!(overflow[0].column(0).is_null(0));
 }
+
+#[tokio::test]
+async fn avg_caps_decimal_output_precision_at_spark_limit() {
+    let batches = NativeSession::new()
+        .sql(
+            "SELECT avg(value) AS average FROM VALUES \
+                (CAST('1000000000000000000000000000000000' AS DECIMAL(38, 0))) \
+             AS t(value)",
+        )
+        .await
+        .expect("avg decimal(38, 0) should plan")
+        .collect()
+        .await
+        .expect("average value fits Spark's decimal(38, 4) output");
+
+    assert_eq!(
+        batches[0].column(0).data_type(),
+        &DataType::Decimal128(38, 4)
+    );
+    assert_eq!(
+        batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .expect("avg(DECIMAL(38, 0)) returns DECIMAL(38, 4)")
+            .value(0),
+        10_000_000_000_000_000_000_000_000_000_000_000_000
+    );
+}

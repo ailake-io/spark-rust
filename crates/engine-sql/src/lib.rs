@@ -65,8 +65,9 @@ mod schema_of_json;
 mod sort_within_partitions;
 mod soundex;
 mod space;
-mod spark_typeof;
+mod spark_avg;
 mod spark_timestamp_cast;
+mod spark_typeof;
 mod split;
 mod sql_generator;
 mod str_to_map;
@@ -17022,9 +17023,9 @@ impl NativeSession {
         // Restore DataFusion's decimal-aware accumulator for AVG/MEAN.
         context.deregister_udaf("avg");
         context.deregister_udaf("mean");
-        context.register_udaf(AggregateUDF::new_from_impl(
-            datafusion::functions_aggregate::average::Avg::new(),
-        ));
+        context.register_udaf(
+            AggregateUDF::new_from_impl(spark_avg::SparkAvgFunction::new()).with_aliases(["mean"]),
+        );
         context.deregister_udaf("try_avg");
         context.register_udaf(AggregateUDF::new_from_impl(
             try_avg::TryAvgFunction::new(),
