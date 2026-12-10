@@ -1,7 +1,17 @@
 use datafusion::arrow::array::{Array, Float64Array, Int32Array, Int64Array};
 use datafusion::arrow::datatypes::DataType;
-use engine_connect::{proto, ConnectSession};
+use engine_connect::{ConnectSession, proto};
 use std::collections::HashMap;
+
+#[derive(Debug, PartialEq)]
+struct GroupAggregateResult {
+    count: i64,
+    sum: Option<i64>,
+    avg: Option<f64>,
+    min: Option<i32>,
+    max: Option<i32>,
+    stats: [Option<f64>; 8],
+}
 
 fn sql_relation(query: &str) -> proto::Relation {
     proto::Relation {
@@ -32,6 +42,21 @@ fn aggregate_function(name: &str, column: &str) -> proto::Expression {
             proto::expression::UnresolvedFunction {
                 function_name: name.to_owned(),
                 arguments: vec![attribute(column)],
+                is_distinct: false,
+                is_user_defined_function: false,
+                is_internal: None,
+            },
+        )),
+    }
+}
+
+fn pair_aggregate_function(name: &str, left: &str, right: &str) -> proto::Expression {
+    proto::Expression {
+        common: None,
+        expr_type: Some(proto::expression::ExprType::UnresolvedFunction(
+            proto::expression::UnresolvedFunction {
+                function_name: name.to_owned(),
+                arguments: vec![attribute(left), attribute(right)],
                 is_distinct: false,
                 is_user_defined_function: false,
                 is_internal: None,
@@ -78,13 +103,13 @@ fn grouped_aggregate_plan(
 #[tokio::test]
 async fn grouped_agg_supports_multiple_nullable_keys_and_builtin_aggregates() {
     let input = sql_relation(
-        "SELECT CAST(1 AS INT) AS region, CAST(10 AS INT) AS team, CAST(2 AS INT) AS value \
-         UNION ALL SELECT CAST(1 AS INT), CAST(10 AS INT), CAST(3 AS INT) \
-         UNION ALL SELECT CAST(1 AS INT), CAST(10 AS INT), CAST(NULL AS INT) \
-         UNION ALL SELECT CAST(1 AS INT), CAST(11 AS INT), CAST(4 AS INT) \
-         UNION ALL SELECT CAST(NULL AS INT), CAST(10 AS INT), CAST(8 AS INT) \
-         UNION ALL SELECT CAST(NULL AS INT), CAST(10 AS INT), CAST(NULL AS INT) \
-         UNION ALL SELECT CAST(NULL AS INT), CAST(NULL AS INT), CAST(NULL AS INT)",
+        "SELECT CAST(1 AS INT) AS region, CAST(10 AS INT) AS team, CAST(2 AS INT) AS value, CAST(4 AS INT) AS dependent \
+         UNION ALL SELECT CAST(1 AS INT), CAST(10 AS INT), CAST(3 AS INT), CAST(6 AS INT) \
+         UNION ALL SELECT CAST(1 AS INT), CAST(10 AS INT), CAST(NULL AS INT), CAST(NULL AS INT) \
+         UNION ALL SELECT CAST(1 AS INT), CAST(11 AS INT), CAST(4 AS INT), CAST(8 AS INT) \
+         UNION ALL SELECT CAST(NULL AS INT), CAST(10 AS INT), CAST(8 AS INT), CAST(16 AS INT) \
+         UNION ALL SELECT CAST(NULL AS INT), CAST(10 AS INT), CAST(NULL AS INT), CAST(NULL AS INT) \
+         UNION ALL SELECT CAST(NULL AS INT), CAST(NULL AS INT), CAST(NULL AS INT), CAST(NULL AS INT)",
     );
     let plan = grouped_aggregate_plan(
         input,
@@ -108,6 +133,18 @@ async fn grouped_agg_supports_multiple_nullable_keys_and_builtin_aggregates() {
             alias(
                 aggregate_function("var_pop", "value"),
                 "population_variance",
+            ),
+            alias(
+                pair_aggregate_function("corr", "value", "dependent"),
+                "correlation",
+            ),
+            alias(
+                pair_aggregate_function("covar_samp", "value", "dependent"),
+                "sample_covariance",
+            ),
+            alias(
+                pair_aggregate_function("covar_pop", "value", "dependent"),
+                "population_covariance",
             ),
         ],
     );
@@ -144,7 +181,10 @@ async fn grouped_agg_supports_multiple_nullable_keys_and_builtin_aggregates() {
                 "population_stddev",
                 "sample_stddev_alias",
                 "sample_variance",
-                "population_variance"
+                "population_variance",
+                "correlation",
+                "sample_covariance",
+                "population_covariance"
             ]
         );
         assert_eq!(batch.column(0).data_type(), &DataType::Int32);
@@ -159,6 +199,9 @@ async fn grouped_agg_supports_multiple_nullable_keys_and_builtin_aggregates() {
         assert_eq!(batch.column(9).data_type(), &DataType::Float64);
         assert_eq!(batch.column(10).data_type(), &DataType::Float64);
         assert_eq!(batch.column(11).data_type(), &DataType::Float64);
+        assert_eq!(batch.column(12).data_type(), &DataType::Float64);
+        assert_eq!(batch.column(13).data_type(), &DataType::Float64);
+        assert_eq!(batch.column(14).data_type(), &DataType::Float64);
 
         let region = batch
             .column(0)
@@ -220,6 +263,21 @@ async fn grouped_agg_supports_multiple_nullable_keys_and_builtin_aggregates() {
             .as_any()
             .downcast_ref::<Float64Array>()
             .expect("var_pop(INT) should return DOUBLE");
+        let correlation = batch
+            .column(12)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("corr(INT, INT) should return DOUBLE");
+        let sample_covariance = batch
+            .column(13)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("covar_samp should return DOUBLE");
+        let population_covariance = batch
+            .column(14)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("covar_pop should return DOUBLE");
 
         for row in 0..batch.num_rows() {
             groups.insert(
@@ -227,70 +285,98 @@ async fn grouped_agg_supports_multiple_nullable_keys_and_builtin_aggregates() {
                     (!region.is_null(row)).then(|| region.value(row)),
                     (!team.is_null(row)).then(|| team.value(row)),
                 ),
-                (
-                    count.value(row),
-                    (!sum.is_null(row)).then(|| sum.value(row)),
-                    (!avg.is_null(row)).then(|| avg.value(row)),
-                    (!min.is_null(row)).then(|| min.value(row)),
-                    (!max.is_null(row)).then(|| max.value(row)),
-                    (!sample_stddev.is_null(row)).then(|| sample_stddev.value(row)),
-                    (!population_stddev.is_null(row)).then(|| population_stddev.value(row)),
-                    (!sample_stddev_alias.is_null(row)).then(|| sample_stddev_alias.value(row)),
-                    (!sample_variance.is_null(row)).then(|| sample_variance.value(row)),
-                    (!population_variance.is_null(row)).then(|| population_variance.value(row)),
-                ),
+                GroupAggregateResult {
+                    count: count.value(row),
+                    sum: (!sum.is_null(row)).then(|| sum.value(row)),
+                    avg: (!avg.is_null(row)).then(|| avg.value(row)),
+                    min: (!min.is_null(row)).then(|| min.value(row)),
+                    max: (!max.is_null(row)).then(|| max.value(row)),
+                    stats: [
+                        (!sample_stddev.is_null(row)).then(|| sample_stddev.value(row)),
+                        (!population_stddev.is_null(row)).then(|| population_stddev.value(row)),
+                        (!sample_stddev_alias.is_null(row)).then(|| sample_stddev_alias.value(row)),
+                        (!sample_variance.is_null(row)).then(|| sample_variance.value(row)),
+                        (!population_variance.is_null(row)).then(|| population_variance.value(row)),
+                        (!correlation.is_null(row)).then(|| correlation.value(row)),
+                        (!sample_covariance.is_null(row)).then(|| sample_covariance.value(row)),
+                        (!population_covariance.is_null(row))
+                            .then(|| population_covariance.value(row)),
+                    ],
+                },
             );
         }
     }
 
     assert_eq!(
         groups.get(&(Some(1), Some(10))),
-        Some(&(
-            2,
-            Some(5),
-            Some(2.5),
-            Some(2),
-            Some(3),
-            Some(0.7071067811865476),
-            Some(0.5),
-            Some(0.7071067811865476),
-            Some(0.5),
-            Some(0.25),
-        ))
+        Some(&GroupAggregateResult {
+            count: 2,
+            sum: Some(5),
+            avg: Some(2.5),
+            min: Some(2),
+            max: Some(3),
+            stats: [
+                Some(0.7071067811865476),
+                Some(0.5),
+                Some(0.7071067811865476),
+                Some(0.5),
+                Some(0.25),
+                Some(1.0),
+                Some(1.0),
+                Some(0.5),
+            ],
+        })
     );
     assert_eq!(
         groups.get(&(Some(1), Some(11))),
-        Some(&(
-            1,
-            Some(4),
-            Some(4.0),
-            Some(4),
-            Some(4),
-            None,
-            Some(0.0),
-            None,
-            None,
-            Some(0.0),
-        ))
+        Some(&GroupAggregateResult {
+            count: 1,
+            sum: Some(4),
+            avg: Some(4.0),
+            min: Some(4),
+            max: Some(4),
+            stats: [
+                None,
+                Some(0.0),
+                None,
+                None,
+                Some(0.0),
+                None,
+                None,
+                Some(0.0)
+            ],
+        })
     );
     assert_eq!(
         groups.get(&(None, Some(10))),
-        Some(&(
-            1,
-            Some(8),
-            Some(8.0),
-            Some(8),
-            Some(8),
-            None,
-            Some(0.0),
-            None,
-            None,
-            Some(0.0),
-        ))
+        Some(&GroupAggregateResult {
+            count: 1,
+            sum: Some(8),
+            avg: Some(8.0),
+            min: Some(8),
+            max: Some(8),
+            stats: [
+                None,
+                Some(0.0),
+                None,
+                None,
+                Some(0.0),
+                None,
+                None,
+                Some(0.0)
+            ],
+        })
     );
     assert_eq!(
         groups.get(&(None, None)),
-        Some(&(0, None, None, None, None, None, None, None, None, None))
+        Some(&GroupAggregateResult {
+            count: 0,
+            sum: None,
+            avg: None,
+            min: None,
+            max: None,
+            stats: [None; 8],
+        })
     );
 }
 
