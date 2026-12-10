@@ -86,12 +86,23 @@ impl TryArithmeticFunction {
             });
         }
 
+        if matches!(self.kind, ArithmeticKind::Add | ArithmeticKind::Subtract)
+            && left == right
+            && is_supported_interval(left)
+        {
+            return Ok(left.clone());
+        }
+
         let has_decimal = is_decimal(left) || is_decimal(right);
         let supported = if self.kind == ArithmeticKind::Divide {
             (is_supported_numeric(left)
                 || is_supported_decimal(left)
                 || is_supported_interval(left))
                 && (is_supported_numeric(right) || is_supported_decimal(right))
+        } else if matches!(self.kind, ArithmeticKind::Add | ArithmeticKind::Subtract)
+            && (*left == DataType::Null || *right == DataType::Null)
+        {
+            is_supported_interval(if *left == DataType::Null { right } else { left })
         } else if has_decimal {
             (is_supported_numeric(left) || is_decimal(left))
                 && (is_supported_numeric(right) || is_decimal(right))
