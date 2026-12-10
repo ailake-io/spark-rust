@@ -1,6 +1,6 @@
 use datafusion::arrow::array::{Array, Float64Array, Int32Array, Int64Array};
 use datafusion::arrow::datatypes::DataType;
-use engine_connect::{ConnectSession, proto};
+use engine_connect::{proto, ConnectSession};
 use std::collections::HashMap;
 
 fn sql_relation(query: &str) -> proto::Relation {
@@ -93,6 +93,22 @@ async fn grouped_agg_supports_multiple_nullable_keys_and_builtin_aggregates() {
             alias(aggregate_function("count", "value"), "value_count"),
             alias(aggregate_function("sum", "value"), "value_sum"),
             alias(aggregate_function("avg", "value"), "value_avg"),
+            alias(aggregate_function("min", "value"), "value_min"),
+            alias(aggregate_function("max", "value"), "value_max"),
+            alias(aggregate_function("stddev", "value"), "sample_stddev"),
+            alias(
+                aggregate_function("stddev_pop", "value"),
+                "population_stddev",
+            ),
+            alias(
+                aggregate_function("stddev_samp", "value"),
+                "sample_stddev_alias",
+            ),
+            alias(aggregate_function("var_samp", "value"), "sample_variance"),
+            alias(
+                aggregate_function("var_pop", "value"),
+                "population_variance",
+            ),
         ],
     );
     let batches = ConnectSession::new()
@@ -116,13 +132,33 @@ async fn grouped_agg_supports_multiple_nullable_keys_and_builtin_aggregates() {
                 .iter()
                 .map(|field| field.name().as_str())
                 .collect::<Vec<_>>(),
-            ["region", "team", "value_count", "value_sum", "value_avg"]
+            [
+                "region",
+                "team",
+                "value_count",
+                "value_sum",
+                "value_avg",
+                "value_min",
+                "value_max",
+                "sample_stddev",
+                "population_stddev",
+                "sample_stddev_alias",
+                "sample_variance",
+                "population_variance"
+            ]
         );
         assert_eq!(batch.column(0).data_type(), &DataType::Int32);
         assert_eq!(batch.column(1).data_type(), &DataType::Int32);
         assert_eq!(batch.column(2).data_type(), &DataType::Int64);
         assert_eq!(batch.column(3).data_type(), &DataType::Int64);
         assert_eq!(batch.column(4).data_type(), &DataType::Float64);
+        assert_eq!(batch.column(5).data_type(), &DataType::Int32);
+        assert_eq!(batch.column(6).data_type(), &DataType::Int32);
+        assert_eq!(batch.column(7).data_type(), &DataType::Float64);
+        assert_eq!(batch.column(8).data_type(), &DataType::Float64);
+        assert_eq!(batch.column(9).data_type(), &DataType::Float64);
+        assert_eq!(batch.column(10).data_type(), &DataType::Float64);
+        assert_eq!(batch.column(11).data_type(), &DataType::Float64);
 
         let region = batch
             .column(0)
@@ -149,6 +185,41 @@ async fn grouped_agg_supports_multiple_nullable_keys_and_builtin_aggregates() {
             .as_any()
             .downcast_ref::<Float64Array>()
             .expect("avg(INT) should return DOUBLE");
+        let min = batch
+            .column(5)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .expect("min(INT) should preserve INT");
+        let max = batch
+            .column(6)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .expect("max(INT) should preserve INT");
+        let sample_stddev = batch
+            .column(7)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("stddev(INT) should return DOUBLE");
+        let population_stddev = batch
+            .column(8)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("stddev_pop(INT) should return DOUBLE");
+        let sample_stddev_alias = batch
+            .column(9)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("stddev_samp(INT) should return DOUBLE");
+        let sample_variance = batch
+            .column(10)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("var_samp(INT) should return DOUBLE");
+        let population_variance = batch
+            .column(11)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("var_pop(INT) should return DOUBLE");
 
         for row in 0..batch.num_rows() {
             groups.insert(
@@ -160,6 +231,13 @@ async fn grouped_agg_supports_multiple_nullable_keys_and_builtin_aggregates() {
                     count.value(row),
                     (!sum.is_null(row)).then(|| sum.value(row)),
                     (!avg.is_null(row)).then(|| avg.value(row)),
+                    (!min.is_null(row)).then(|| min.value(row)),
+                    (!max.is_null(row)).then(|| max.value(row)),
+                    (!sample_stddev.is_null(row)).then(|| sample_stddev.value(row)),
+                    (!population_stddev.is_null(row)).then(|| population_stddev.value(row)),
+                    (!sample_stddev_alias.is_null(row)).then(|| sample_stddev_alias.value(row)),
+                    (!sample_variance.is_null(row)).then(|| sample_variance.value(row)),
+                    (!population_variance.is_null(row)).then(|| population_variance.value(row)),
                 ),
             );
         }
@@ -167,17 +245,53 @@ async fn grouped_agg_supports_multiple_nullable_keys_and_builtin_aggregates() {
 
     assert_eq!(
         groups.get(&(Some(1), Some(10))),
-        Some(&(2, Some(5), Some(2.5)))
+        Some(&(
+            2,
+            Some(5),
+            Some(2.5),
+            Some(2),
+            Some(3),
+            Some(0.7071067811865476),
+            Some(0.5),
+            Some(0.7071067811865476),
+            Some(0.5),
+            Some(0.25),
+        ))
     );
     assert_eq!(
         groups.get(&(Some(1), Some(11))),
-        Some(&(1, Some(4), Some(4.0)))
+        Some(&(
+            1,
+            Some(4),
+            Some(4.0),
+            Some(4),
+            Some(4),
+            None,
+            Some(0.0),
+            None,
+            None,
+            Some(0.0),
+        ))
     );
     assert_eq!(
         groups.get(&(None, Some(10))),
-        Some(&(1, Some(8), Some(8.0)))
+        Some(&(
+            1,
+            Some(8),
+            Some(8.0),
+            Some(8),
+            Some(8),
+            None,
+            Some(0.0),
+            None,
+            None,
+            Some(0.0),
+        ))
     );
-    assert_eq!(groups.get(&(None, None)), Some(&(0, None, None)));
+    assert_eq!(
+        groups.get(&(None, None)),
+        Some(&(0, None, None, None, None, None, None, None, None, None))
+    );
 }
 
 #[tokio::test]
