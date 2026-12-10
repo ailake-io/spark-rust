@@ -1,5 +1,5 @@
 use datafusion::arrow::array::{Array, Int64Array};
-use engine_connect::{ConnectSession, proto};
+use engine_connect::{proto, ConnectSession};
 
 fn sql_relation(query: &str) -> proto::Relation {
     proto::Relation {
@@ -48,7 +48,9 @@ async fn connect_array_position_matches_spark_positions_nulls_and_nan() {
             CAST(3 AS INT) AS after_null, CAST(NULL AS INT) AS null_value, \
             array(CAST(1.0 AS DOUBLE), CAST('NaN' AS DOUBLE)) AS floating, \
             CAST('NaN' AS DOUBLE) AS nan_value, \
-            CAST(NULL AS ARRAY<INT>) AS null_array",
+            CAST(NULL AS ARRAY<INT>) AS null_array, \
+            CAST(array() AS ARRAY<INT>) AS empty_array, \
+            array(CAST(NULL AS INT)) AS all_null_array",
     );
     let plan = proto::Plan {
         op_type: Some(proto::plan::OpType::Root(proto::Relation {
@@ -63,6 +65,8 @@ async fn connect_array_position_matches_spark_positions_nulls_and_nan() {
                         array_position("with_null", "null_value"),
                         array_position("floating", "nan_value"),
                         array_position("null_array", "found"),
+                        array_position("empty_array", "found"),
+                        array_position("all_null_array", "missing_value"),
                     ],
                 },
             ))),
@@ -95,4 +99,6 @@ async fn connect_array_position_matches_spark_positions_nulls_and_nan() {
     assert!(values[3].is_null(0));
     assert_eq!(values[4].value(0), 2);
     assert!(values[5].is_null(0));
+    assert_eq!(values[6].value(0), 0);
+    assert_eq!(values[7].value(0), 0);
 }

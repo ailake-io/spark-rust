@@ -9,6 +9,7 @@ async fn array_repeat_matches_spark_count_and_null_semantics() {
                 array_repeat(CAST(7 AS INT), 3) AS repeated, \
                 array_repeat(CAST(7 AS INT), 0) AS zero_count, \
                 array_repeat(CAST(7 AS INT), -2) AS negative_count, \
+                array_repeat(CAST(7 AS INT), CAST(2 AS BIGINT)) AS widened_count, \
                 array_repeat(CAST(NULL AS INT), 2) AS null_element, \
                 array_repeat(CAST(7 AS INT), CAST(NULL AS INT)) AS null_count",
         )
@@ -41,7 +42,14 @@ async fn array_repeat_matches_spark_count_and_null_semantics() {
     assert_eq!(lists[1].value_length(0), 0);
     assert_eq!(lists[2].value_length(0), 0);
     assert_eq!(lists[3].value_length(0), 2);
-    assert!(lists[3].values().is_null(0));
-    assert!(lists[3].values().is_null(1));
-    assert!(lists[4].is_null(0));
+    let widened_values = lists[3]
+        .values()
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    assert_eq!(widened_values.values(), &[7, 7]);
+    assert_eq!(lists[4].value_length(0), 2);
+    assert!(lists[4].values().is_null(0));
+    assert!(lists[4].values().is_null(1));
+    assert!(lists[5].is_null(0));
 }

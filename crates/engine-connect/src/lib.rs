@@ -9056,7 +9056,7 @@ fn connect_expression(
             if name == "map_concat" && !args.is_empty() {
                 return Ok(map_concat(args));
             }
-            if matches!(name.as_str(), "map" | "create_map") && !args.is_empty() {
+            if matches!(name.as_str(), "map" | "create_map") {
                 return Ok(spark_map(args));
             }
             if name == "regexp_extract_all" && (args.len() == 2 || args.len() == 3) {

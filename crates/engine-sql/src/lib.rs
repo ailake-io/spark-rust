@@ -11,6 +11,7 @@ mod array_extrema;
 mod array_indices;
 mod array_intersect;
 mod array_join;
+mod array_position_rewrite;
 mod array_repeat;
 mod array_union;
 mod bround;
@@ -23,6 +24,7 @@ mod count_distinct;
 mod date_trunc;
 mod decode;
 mod encode;
+mod empty_map_rewrite;
 mod exists_lambda_rewrite;
 mod find_in_set;
 mod first_last;
@@ -11619,7 +11621,13 @@ struct SparkMapFunction {
 impl SparkMapFunction {
     fn new() -> Self {
         Self {
-            signature: Signature::variadic_any(Volatility::Immutable),
+            signature: Signature::one_of(
+                vec![
+                    datafusion::logical_expr::TypeSignature::Nullary,
+                    datafusion::logical_expr::TypeSignature::VariadicAny,
+                ],
+                Volatility::Immutable,
+            ),
         }
     }
 }
@@ -11639,9 +11647,19 @@ impl ScalarUDFImpl for SparkMapFunction {
     ) -> Result<datafusion::arrow::datatypes::DataType> {
         use datafusion::arrow::datatypes::{DataType, Field, Fields};
 
-        if argument_types.len() < 2 || argument_types.len() % 2 != 0 {
+        if !argument_types.is_empty() && argument_types.len() % 2 != 0 {
             return Err(DataFusionError::Plan(
-                "map requires a non-empty sequence of key/value pairs".into(),
+                "map requires an even number of key/value arguments".into(),
+            ));
+        }
+        if argument_types.is_empty() {
+            let fields = Fields::from(vec![
+                Field::new("key", DataType::Null, false),
+                Field::new("value", DataType::Null, true),
+            ]);
+            return Ok(DataType::Map(
+                std::sync::Arc::new(Field::new("entries", DataType::Struct(fields), false)),
+                false,
             ));
         }
         let key_types = argument_types
@@ -11687,9 +11705,9 @@ impl ScalarUDFImpl for SparkMapFunction {
         use datafusion::common::config::MapKeyDedupPolicy;
         use datafusion::logical_expr::ColumnarValue;
 
-        if args.args.len() < 2 || args.args.len() % 2 != 0 {
+        if args.args.len() % 2 != 0 {
             return Err(DataFusionError::Plan(
-                "map requires a non-empty sequence of key/value pairs".into(),
+                "map requires an even number of key/value arguments".into(),
             ));
         }
         let raw_arrays = args
@@ -12830,6 +12848,7 @@ struct SparkSortArrayFunction {
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct SparkArrayPositionFunction {
     signature: Signature,
+    function_name: &'static str,
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -13638,19 +13657,20 @@ impl ScalarUDFImpl for SparkFlattenFunction {
 }
 
 impl SparkArrayPositionFunction {
-    fn new() -> Self {
+    fn new(function_name: &'static str) -> Self {
         Self {
             signature: Signature::one_of(
                 vec![datafusion::logical_expr::TypeSignature::Any(2)],
                 Volatility::Immutable,
             ),
+            function_name,
         }
     }
 }
 
 impl ScalarUDFImpl for SparkArrayPositionFunction {
     fn name(&self) -> &str {
-        "array_position"
+        self.function_name
     }
 
     fn signature(&self) -> &Signature {
@@ -13664,12 +13684,16 @@ impl ScalarUDFImpl for SparkArrayPositionFunction {
         use datafusion::arrow::datatypes::DataType;
         use datafusion::common::utils::take_function_args;
 
-        let [array, element] = take_function_args(self.name(), arg_types)?;
+        let [array, element] = take_function_args("array_position", arg_types)?;
         let (element_type, large) = match array {
             DataType::List(field) => (field.data_type().clone(), false),
             DataType::LargeList(field) => (field.data_type().clone(), true),
             DataType::FixedSizeList(field, _) => (field.data_type().clone(), false),
-            DataType::Null => (element.clone(), false),
+            DataType::Null => {
+                return Err(DataFusionError::Plan(
+                    "array_position expects an array as its first argument, got NULL".into(),
+                ));
+            }
             other => {
                 return Err(DataFusionError::Plan(format!(
                     "array_position expects an array, got {other}"
@@ -13716,13 +13740,17 @@ impl ScalarUDFImpl for SparkArrayPositionFunction {
                 "array_position requires exactly two arguments".into(),
             ));
         };
+        if array.data_type() == &DataType::Null {
+            return Err(DataFusionError::Plan(
+                "array_position expects an array as its first argument, got NULL".into(),
+            ));
+        }
         let nullable = array.is_nullable()
-            || array.data_type() == &DataType::Null
             || element.is_nullable()
             || element.data_type() == &DataType::Null;
         Ok(std::sync::Arc::new(
             datafusion::arrow::datatypes::Field::new(
-                self.name(),
+                "array_position",
                 datafusion::arrow::datatypes::DataType::Int64,
                 nullable,
             ),
@@ -13740,7 +13768,7 @@ impl ScalarUDFImpl for SparkArrayPositionFunction {
             .iter()
             .all(|value| matches!(value, ColumnarValue::Scalar(_)));
         let row_count = if scalar_result { 1 } else { args.number_rows };
-        let [array, element] = take_function_args(self.name(), args.args)?;
+        let [array, element] = take_function_args("array_position", args.args)?;
         let array = array.to_array(row_count)?;
         let element = element.to_array(row_count)?;
         let mut result = Vec::with_capacity(row_count);
@@ -17372,7 +17400,14 @@ impl NativeSession {
         context.register_udf(ScalarUDF::new_from_impl(SparkArrayAppendFunction::new()));
         context.register_udf(ScalarUDF::new_from_impl(SparkArrayPrependFunction::new()));
         context.register_udf(ScalarUDF::new_from_impl(SparkArrayInsertFunction::new()));
-        context.register_udf(ScalarUDF::new_from_impl(SparkArrayPositionFunction::new()));
+        context.deregister_udf("array_position");
+        context.register_udf(ScalarUDF::new_from_impl(SparkArrayPositionFunction::new(
+            "array_position",
+        )));
+        context.deregister_udf("spark_array_position");
+        context.register_udf(ScalarUDF::new_from_impl(SparkArrayPositionFunction::new(
+            "spark_array_position",
+        )));
         context.register_udf(ScalarUDF::new_from_impl(SparkFlattenFunction::new()));
         context.register_udf(ScalarUDF::new_from_impl(SparkSequenceFunction::new(
             Arc::clone(&timestamp_nanos_types_enabled),
@@ -18484,6 +18519,9 @@ impl NativeSession {
         // comandos Spark específicos estão implementados nativamente.
         let query =
             exists_lambda_rewrite::rewrite_exists_lambda(query).unwrap_or_else(|| query.into());
+        let query = empty_map_rewrite::rewrite_empty_map_calls(&query).unwrap_or(query);
+        let query =
+            array_position_rewrite::rewrite_array_position_calls(&query).unwrap_or(query);
         let query = spark_timestamp_cast::normalize_bare_timestamp_casts(&query).unwrap_or(query);
         let mut registered_map_columns = std::collections::HashMap::new();
         let mut registered_temporal_columns = std::collections::HashMap::new();

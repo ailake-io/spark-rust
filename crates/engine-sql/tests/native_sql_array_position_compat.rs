@@ -65,3 +65,68 @@ async fn array_position_matches_spark_nan_equality() {
         .expect("array_position returns LONG");
     assert_eq!(result.value(0), 1);
 }
+
+#[tokio::test]
+async fn array_position_handles_empty_all_null_and_null_search_values() {
+    let batches = NativeSession::new()
+        .sql(
+            "SELECT \
+                array_position(CAST(array() AS ARRAY<INT>), 1) AS empty_array, \
+                array_position(array(CAST(NULL AS INT)), 1) AS all_null_missing, \
+                array_position(array(CAST(NULL AS INT)), CAST(NULL AS INT)) AS null_search, \
+                array_position(array(CAST('NaN' AS DOUBLE), 1.0), 1.0) AS after_nan",
+        )
+        .await
+        .expect("array_position edge cases should plan")
+        .collect()
+        .await
+        .expect("array_position edge cases should execute");
+
+    let batch = &batches[0];
+    let values = batch
+        .columns()
+        .iter()
+        .map(|column| {
+            column
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("array_position returns LONG")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(values[0].value(0), 0);
+    assert_eq!(values[1].value(0), 0);
+    assert!(values[2].is_null(0));
+    assert_eq!(values[3].value(0), 2);
+}
+
+#[tokio::test]
+async fn array_position_sql_rejects_untyped_null_as_array_argument() {
+    let result = match NativeSession::new()
+        .sql("SELECT array_position(NULL, 1)")
+        .await
+    {
+        Ok(frame) => frame.collect().await.map(|_| ()),
+        Err(error) => Err(error),
+    };
+
+    assert!(
+        result.is_err(),
+        "Spark requires an ARRAY as argument one; got {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn spark_array_position_alias_rejects_untyped_null_as_array_argument() {
+    let result = match NativeSession::new()
+        .sql("SELECT spark_array_position(NULL, 1)")
+        .await
+    {
+        Ok(frame) => frame.collect().await.map(|_| ()),
+        Err(error) => Err(error),
+    };
+
+    assert!(
+        result.is_err(),
+        "the native UDF must reject NULL as argument one; got {result:?}"
+    );
+}
