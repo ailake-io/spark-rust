@@ -1394,6 +1394,27 @@ impl ConnectSession {
         }
     }
 
+    /// Relação de `spark.table(name)`; falha como o Spark se o nome não existe.
+    async fn table_read_relation(&self, table_name: &str) -> Result<proto::Relation, ConnectError> {
+        if self
+            .resolve_catalog_object(table_name, None)
+            .await?
+            .is_none()
+        {
+            return Err(Self::catalog_object_not_found(table_name, None));
+        }
+        Ok(proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Read(proto::Read {
+                read_type: Some(proto::read::ReadType::NamedTable(proto::read::NamedTable {
+                    unparsed_identifier: table_name.to_owned(),
+                    options: Default::default(),
+                })),
+                is_streaming: false,
+            })),
+        })
+    }
+
     fn is_builtin_function(name: &str) -> bool {
         let name = name.to_lowercase();
         spark_builtin_functions::SPARK_BUILTIN_FUNCTIONS
@@ -1916,6 +1937,30 @@ impl ConnectSession {
                     objects.extend(self.resolve_catalog_object(names.value(row), None).await?);
                 }
                 tables_batch(objects)?
+            }
+            // `CacheManager` do Spark guarda o plano de `spark.table(name)`; aqui
+            // o cache é indexado pela relação Connect `Read` equivalente.
+            CatType::IsCached(request) => {
+                let relation = self.table_read_relation(&request.table_name).await?;
+                boolean_value(self.get_storage_level(&relation)?.use_memory)?
+            }
+            CatType::CacheTable(request) => {
+                let relation = self.table_read_relation(&request.table_name).await?;
+                self.persist_relation(&relation, request.storage_level.as_ref())
+                    .await?;
+                empty()
+            }
+            CatType::UncacheTable(request) => {
+                let relation = self.table_read_relation(&request.table_name).await?;
+                self.unpersist_relation(&relation)?;
+                empty()
+            }
+            CatType::ClearCache(_) => {
+                self.cached_relations
+                    .write()
+                    .map_err(|_| ConnectError::UnsupportedPlan("cache lock is poisoned".into()))?
+                    .clear();
+                empty()
             }
             CatType::GetCreateTableString(request) => {
                 let table = match self

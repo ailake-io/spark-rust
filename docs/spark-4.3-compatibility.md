@@ -396,4 +396,11 @@ relação vazia do planner.
 de tabela ainda não é guardado no catálogo, e o cabeçalho
 `spark_catalog.db.t` não foi comparado com uma execução real do Spark.
 
-Ainda faltam as operações de cache do catálogo, `clusterBy`, `DESCRIBE`/`ALTER TABLE` e transformações de partição V2.
+`isCached`/`cacheTable`/`uncacheTable`/`clearCache` usam o cache local de
+relações Connect com a relação `Read` de `spark.table(name)`, como o
+`CacheManager` guarda o plano da tabela; tabela inexistente falha com
+`TABLE_OR_VIEW_NOT_FOUND`. O casamento é pela relação exata, então
+`spark.table("T").cache()` não é visto por `isCached("t")`, e `refreshByPath`
+continua sem suporte.
+
+Ainda faltam `clusterBy`, `DESCRIBE`/`ALTER TABLE` e transformações de partição V2.

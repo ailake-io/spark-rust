@@ -391,7 +391,7 @@ async fn dropping_temp_view_reveals_table_and_properties_are_listed() {
         .await,
         ["| key | value |"]
     );
-    let unsupported = catalog(&session, CatType::CacheTable(Default::default()))
+    let unsupported = catalog(&session, CatType::RefreshByPath(Default::default()))
         .await
         .unwrap_err();
     assert!(
@@ -704,4 +704,56 @@ async fn get_create_table_string_follows_show_create_table() {
         .await
         .unwrap_err();
     assert!(view.contains("ON_TEMPORARY_VIEW"), "{view}");
+}
+
+#[tokio::test]
+async fn cache_table_lifecycle() {
+    let dir = TempDir::new();
+    let session = ConnectSession::with_catalog(dir.0.join("wh"), None).unwrap();
+    save_as_table(&session, "t", "SELECT 1 AS v", &[]).await;
+    let is_cached = |name: &str| {
+        CatType::IsCached(proto::IsCached {
+            table_name: name.to_owned(),
+        })
+    };
+    let cache = |name: &str| {
+        CatType::CacheTable(proto::CacheTable {
+            table_name: name.to_owned(),
+            storage_level: None,
+        })
+    };
+    assert_eq!(
+        ok(&session, is_cached("t")).await,
+        ["| value |", "| false |"]
+    );
+    assert_eq!(ok(&session, cache("t")).await, ["| value |"]);
+    assert_eq!(
+        ok(&session, is_cached("t")).await,
+        ["| value |", "| true |"]
+    );
+    assert_eq!(
+        run(&session, sql_relation("SELECT * FROM t"))
+            .await
+            .unwrap(),
+        ["| v |", "| 1 |"]
+    );
+    ok(
+        &session,
+        CatType::UncacheTable(proto::UncacheTable {
+            table_name: "t".into(),
+        }),
+    )
+    .await;
+    assert_eq!(
+        ok(&session, is_cached("t")).await,
+        ["| value |", "| false |"]
+    );
+    ok(&session, cache("t")).await;
+    ok(&session, CatType::ClearCache(Default::default())).await;
+    assert_eq!(
+        ok(&session, is_cached("t")).await,
+        ["| value |", "| false |"]
+    );
+    let missing = catalog(&session, cache("nope")).await.unwrap_err();
+    assert!(missing.contains("TABLE_OR_VIEW_NOT_FOUND"), "{missing}");
 }
