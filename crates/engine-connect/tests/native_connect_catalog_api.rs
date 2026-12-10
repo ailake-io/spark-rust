@@ -630,4 +630,17 @@ async fn list_views_and_partitions() {
     );
     let missing = catalog(&session, partitions("nope")).await.unwrap_err();
     assert!(missing.contains("TABLE_OR_VIEW_NOT_FOUND"), "{missing}");
+
+    let analyze = |name: &str| {
+        CatType::AnalyzeTable(proto::AnalyzeTable {
+            table_name: name.to_owned(),
+            no_scan: true,
+        })
+    };
+    assert_eq!(ok(&session, analyze("parts")).await, ["| value |"]);
+    let view = catalog(&session, analyze("v_one")).await.unwrap_err();
+    assert!(
+        view.contains("'Catalog.analyzeTable' expects a table"),
+        "{view}"
+    );
 }

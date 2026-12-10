@@ -385,5 +385,8 @@ registra partições) e falha como o Spark em tabela sem partição
 (`INVALID_PARTITION_OPERATION.PARTITION_SCHEMA_IS_EMPTY`) ou em view
 (`EXPECT_TABLE_NOT_VIEW`).
 
-Ainda faltam `getCreateTableString`, `analyzeTable`, as operações de cache do
+`analyzeTable` só valida a tabela (o motor não usa estatísticas) e devolve a
+relação vazia do planner.
+
+Ainda faltam `getCreateTableString`, as operações de cache do
 catálogo, `clusterBy`, `DESCRIBE`/`ALTER TABLE` e transformações de partição V2.

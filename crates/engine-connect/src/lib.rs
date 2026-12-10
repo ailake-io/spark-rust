@@ -1379,6 +1379,21 @@ impl ConnectSession {
             .map(CatalogObject::Table))
     }
 
+    /// `UnresolvedTable` do Spark: views falham com `EXPECT_TABLE_NOT_VIEW`.
+    async fn resolve_table_only(
+        &self,
+        table_name: &str,
+        command: &str,
+    ) -> Result<catalog::CatalogTable, ConnectError> {
+        match self.resolve_catalog_object(table_name, None).await? {
+            Some(CatalogObject::Table(table)) => Ok(table),
+            Some(CatalogObject::TempView(..)) => Err(ConnectError::UnsupportedPlan(format!(
+                "[EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE] '{command}' expects a table. `{table_name}` is a view."
+            ))),
+            None => Err(Self::catalog_object_not_found(table_name, None)),
+        }
+    }
+
     fn is_builtin_function(name: &str) -> bool {
         let name = name.to_lowercase();
         spark_builtin_functions::SPARK_BUILTIN_FUNCTIONS
@@ -1902,22 +1917,17 @@ impl ConnectSession {
                 }
                 tables_batch(objects)?
             }
+            // O motor não usa estatísticas de tabela: só valida o alvo como o
+            // `UnresolvedTable` do Spark e devolve `emptyLocalRelation`.
+            CatType::AnalyzeTable(request) => {
+                self.resolve_table_only(&request.table_name, "Catalog.analyzeTable")
+                    .await?;
+                empty()
+            }
             CatType::ListPartitions(request) => {
-                let table = match self
-                    .resolve_catalog_object(&request.table_name, None)
-                    .await?
-                {
-                    Some(CatalogObject::Table(table)) => table,
-                    Some(CatalogObject::TempView(..)) => {
-                        return Err(ConnectError::UnsupportedPlan(format!(
-                            "[EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE] 'Catalog.listPartitions' expects a table. `{}` is a view.",
-                            request.table_name
-                        )));
-                    }
-                    None => {
-                        return Err(Self::catalog_object_not_found(&request.table_name, None));
-                    }
-                };
+                let table = self
+                    .resolve_table_only(&request.table_name, "Catalog.listPartitions")
+                    .await?;
                 if table.partition_columns.is_empty() {
                     return Err(ConnectError::UnsupportedPlan(format!(
                         "[INVALID_PARTITION_OPERATION.PARTITION_SCHEMA_IS_EMPTY] The partition command is invalid. Table {} is not partitioned.",
