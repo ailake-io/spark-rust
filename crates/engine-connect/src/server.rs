@@ -561,7 +561,7 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                 })?;
                 let tree_string = session
                     .connect
-                    .analyze_plan_tree_string(plan)
+                    .analyze_plan_tree_string(plan, query.level)
                     .await
                     .map_err(connect_status)?;
                 proto::analyze_plan_response::Result::TreeString(

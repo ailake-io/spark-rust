@@ -2919,13 +2919,26 @@ impl ConnectSession {
         Ok(self.query_for_plan(plan).await?.arrow_schema())
     }
 
-    /// Retorna uma representação nativa do plano lógico para `treeString()`.
+    /// `AnalyzePlan.TreeString` (`printSchema`): `StructType.treeString(level)` do Spark.
     pub async fn analyze_plan_tree_string(
         &self,
         plan: &proto::Plan,
+        level: Option<i32>,
     ) -> Result<String, ConnectError> {
-        let query = self.query_for_plan(plan).await?;
-        let tree = query.logical_plan().display_indent_schema().to_string();
+        let schema = self.query_for_plan(plan).await?.arrow_schema();
+        let depth = level.filter(|level| *level > 0).unwrap_or(i32::MAX);
+        let mut tree = String::from("root\n");
+        for field in schema.fields() {
+            spark_tree_field(
+                &mut tree,
+                " |",
+                field.name(),
+                field.data_type(),
+                Some(field.is_nullable()),
+                "nullable",
+                depth,
+            )?;
+        }
         Ok(tree)
     }
 
@@ -7049,94 +7062,294 @@ fn format_show_string(
     truncate: i32,
     vertical: bool,
 ) -> Result<String, ConnectError> {
-    let mut rows: Vec<Vec<String>> = Vec::new();
-    for batch in batches {
+    // `Dataset.getRows`: nomes escapados, células via `ToPrettyString` e truncadas.
+    let mut rows: Vec<Vec<String>> = vec![
+        schema
+            .fields()
+            .iter()
+            .map(|field| escape_meta_characters(field.name()))
+            .collect(),
+    ];
+    'batches: for batch in batches {
         for row_index in 0..batch.num_rows() {
-            if rows.len() >= max_rows.saturating_add(1) {
-                break;
+            if rows.len() > max_rows.saturating_add(1) {
+                break 'batches;
             }
             let mut row = Vec::with_capacity(batch.num_columns());
             for column in batch.columns() {
-                row.push(
-                    ScalarValue::try_from_array(column, row_index)
-                        .map_err(ConnectError::Sql)?
-                        .to_string(),
-                );
+                let text = escape_meta_characters(&spark_pretty_string(column, row_index)?);
+                // ponytail: conta chars, não unidades UTF-16 como o Java (difere só fora do BMP).
+                let length = text.chars().count();
+                let text = if truncate > 0 && length > truncate as usize {
+                    if truncate < 4 {
+                        text.chars().take(truncate as usize).collect()
+                    } else {
+                        let mut prefix: String = text.chars().take(truncate as usize - 3).collect();
+                        prefix.push_str("...");
+                        prefix
+                    }
+                } else {
+                    text
+                };
+                row.push(text);
             }
             rows.push(row);
         }
     }
-    let truncated_rows = rows.len() > max_rows;
-    rows.truncate(max_rows);
-    let fields = schema.fields();
-    let names: Vec<String> = fields.iter().map(|field| field.name().clone()).collect();
-    let display_value = |value: &str| {
-        if truncate > 0 && value.chars().count() > truncate as usize {
-            let mut prefix: String = value.chars().take(truncate as usize).collect();
-            prefix.push_str("...");
-            prefix
-        } else {
-            value.to_owned()
-        }
-    };
-    if vertical {
-        let mut output = String::new();
-        for (row_index, row) in rows.iter().enumerate() {
-            if row_index > 0 {
-                output.push('\n');
-            }
-            output.push_str(&format!("-RECORD {row_index}-----"));
-            for (name, value) in names.iter().zip(row) {
-                output.push_str(&format!("\n {name} | {}", display_value(value)));
-            }
-        }
-        if truncated_rows {
-            output.push_str(&format!("\nonly showing top {max_rows} rows"));
-        }
-        return Ok(output);
-    }
+    let has_more_data = rows.len() - 1 > max_rows;
+    rows.truncate(max_rows + 1);
 
-    let shown: Vec<Vec<String>> = rows
-        .iter()
-        .map(|row| row.iter().map(|value| display_value(value)).collect())
-        .collect();
-    let mut widths: Vec<usize> = names.iter().map(|name| name.chars().count()).collect();
-    for row in &shown {
-        for (index, value) in row.iter().enumerate() {
-            widths[index] = widths[index].max(value.chars().count());
+    // `Dataset.showString`.
+    const MINIMUM_COLUMN_WIDTH: usize = 3;
+    let pad = |cell: &str, width: usize, left: bool| {
+        let spaces = " ".repeat(width.saturating_sub(string_half_width(cell)));
+        if left {
+            format!("{spaces}{cell}")
+        } else {
+            format!("{cell}{spaces}")
+        }
+    };
+    let mut output = String::new();
+    if !vertical {
+        let mut widths = vec![MINIMUM_COLUMN_WIDTH; schema.fields().len()];
+        for row in &rows {
+            for (index, cell) in row.iter().enumerate() {
+                widths[index] = widths[index].max(string_half_width(cell));
+            }
+        }
+        let separator = format!(
+            "+{}+\n",
+            widths
+                .iter()
+                .map(|width| "-".repeat(*width))
+                .collect::<Vec<_>>()
+                .join("+")
+        );
+        let render = |row: &Vec<String>| {
+            let cells = row
+                .iter()
+                .zip(&widths)
+                .map(|(cell, width)| pad(cell, *width, truncate > 0))
+                .collect::<Vec<_>>();
+            format!("|{}|\n", cells.join("|"))
+        };
+        output.push_str(&separator);
+        output.push_str(&render(&rows[0]));
+        output.push_str(&separator);
+        for row in &rows[1..] {
+            output.push_str(&render(row));
+        }
+        output.push_str(&separator);
+    } else {
+        let names = &rows[0];
+        let name_width = names.iter().fold(MINIMUM_COLUMN_WIDTH, |width, name| {
+            width.max(string_half_width(name))
+        });
+        let data_width = rows[1..].iter().fold(MINIMUM_COLUMN_WIDTH, |width, row| {
+            width.max(
+                row.iter()
+                    .map(|cell| string_half_width(cell))
+                    .max()
+                    .unwrap_or(0),
+            )
+        });
+        for (index, row) in rows[1..].iter().enumerate() {
+            let header = format!("-RECORD {index}");
+            let fill = (name_width + data_width + 5).saturating_sub(header.chars().count());
+            output.push_str(&header);
+            output.push_str(&"-".repeat(fill));
+            output.push('\n');
+            for (name, cell) in names.iter().zip(row) {
+                output.push_str(&format!(
+                    " {} | {} \n",
+                    pad(name, name_width, false),
+                    pad(cell, data_width, false)
+                ));
+            }
         }
     }
-    let border = format!(
-        "+{}+",
-        widths
-            .iter()
-            .map(|width| "-".repeat(width + 2))
-            .collect::<Vec<_>>()
-            .join("+")
-    );
-    let right_align = truncate > 0;
-    let render_row = |cells: &[String]| {
-        let rendered = cells
-            .iter()
-            .zip(&widths)
-            .map(|(cell, width)| {
-                if right_align {
-                    format!(" {:>width$} ", cell)
-                } else {
-                    format!(" {:<width$} ", cell)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("|");
-        format!("|{rendered}|")
-    };
-    let mut lines = vec![border.clone(), render_row(&names), border.clone()];
-    lines.extend(shown.iter().map(|row| render_row(row)));
-    lines.push(border);
-    if truncated_rows {
-        lines.push(format!("only showing top {max_rows} rows"));
+    if vertical && rows.len() == 1 {
+        output.push_str("(0 rows)");
+    } else if has_more_data {
+        let noun = if max_rows == 1 { "row" } else { "rows" };
+        output.push_str(&format!("only showing top {max_rows} {noun}"));
     }
-    Ok(lines.join("\n"))
+    Ok(output)
+}
+
+/// `SchemaUtils.escapeMetaCharacters`.
+fn escape_meta_characters(text: &str) -> String {
+    text.replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t")
+        .replace('\u{000C}', "\\f")
+        .replace('\u{0008}', "\\b")
+        .replace('\u{000B}', "\\v")
+        .replace('\u{0007}', "\\a")
+}
+
+/// `Utils.stringHalfWidth`: caracteres de largura total contam 2.
+fn string_half_width(text: &str) -> usize {
+    text.chars()
+        .map(|character| {
+            let code = character as u32;
+            let full_width = matches!(
+                code,
+                0x1100..=0x115F
+                    | 0x2E80..=0xA4CF
+                    | 0xAC00..=0xD7A3
+                    | 0xF900..=0xFAFF
+                    | 0xFE10..=0xFE19
+                    | 0xFE30..=0xFE6F
+                    | 0xFF00..=0xFF60
+                    | 0xFFE0..=0xFFE6
+            );
+            if full_width { 2 } else { 1 }
+        })
+        .sum()
+}
+
+/// `ToPrettyString` do Spark: `CAST(x AS STRING)` com `NULL`, binário em hex e
+/// coleções no estilo `[1, 2]`, `{1, a}`, `{a -> 1}`.
+fn spark_pretty_string(
+    array: &datafusion::arrow::array::ArrayRef,
+    row: usize,
+) -> Result<String, ConnectError> {
+    use ArrowDataType as DataType;
+    use datafusion::arrow::array::{Array, AsArray};
+    use datafusion::arrow::datatypes::{Float32Type, Float64Type};
+    use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
+
+    if array.is_null(row) {
+        return Ok("NULL".into());
+    }
+    let join = |values: &datafusion::arrow::array::ArrayRef| -> Result<String, ConnectError> {
+        Ok((0..values.len())
+            .map(|index| spark_pretty_string(values, index))
+            .collect::<Result<Vec<_>, _>>()?
+            .join(", "))
+    };
+    let trim_fraction = |text: String| -> String {
+        match text.rsplit_once('.') {
+            Some((whole, fraction)) if fraction.chars().all(|c| c.is_ascii_digit()) => {
+                let fraction = fraction.trim_end_matches('0');
+                if fraction.is_empty() {
+                    whole.to_owned()
+                } else {
+                    format!("{whole}.{fraction}")
+                }
+            }
+            _ => text,
+        }
+    };
+    let options = FormatOptions::default()
+        .with_null("NULL")
+        .with_date_format(Some("%Y-%m-%d"))
+        .with_timestamp_format(Some("%Y-%m-%d %H:%M:%S%.9f"))
+        .with_timestamp_tz_format(Some("%Y-%m-%d %H:%M:%S%.9f"))
+        .with_time_format(Some("%H:%M:%S%.9f"));
+    Ok(match array.data_type() {
+        DataType::Float32 => {
+            let value = array.as_primitive::<Float32Type>().value(row);
+            java_floating_string(f64::from(value), &format!("{value:e}"))
+        }
+        DataType::Float64 => {
+            let value = array.as_primitive::<Float64Type>().value(row);
+            java_floating_string(value, &format!("{value:e}"))
+        }
+        DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView
+        | DataType::FixedSizeBinary(_) => {
+            let bytes: &[u8] = match array.data_type() {
+                DataType::Binary => array.as_binary::<i32>().value(row),
+                DataType::LargeBinary => array.as_binary::<i64>().value(row),
+                DataType::BinaryView => array.as_binary_view().value(row),
+                _ => array.as_fixed_size_binary().value(row),
+            };
+            let hex = bytes
+                .iter()
+                .map(|byte| format!("{byte:02X}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("[{hex}]")
+        }
+        DataType::List(_) => format!("[{}]", join(&array.as_list::<i32>().value(row))?),
+        DataType::LargeList(_) => format!("[{}]", join(&array.as_list::<i64>().value(row))?),
+        DataType::FixedSizeList(_, _) => {
+            format!("[{}]", join(&array.as_fixed_size_list().value(row))?)
+        }
+        DataType::Struct(_) => {
+            let fields = array
+                .as_struct()
+                .columns()
+                .iter()
+                .map(|column| spark_pretty_string(column, row))
+                .collect::<Result<Vec<_>, _>>()?;
+            format!("{{{}}}", fields.join(", "))
+        }
+        DataType::Map(_, _) => {
+            let entries = array.as_map().value(row);
+            let pairs = (0..entries.len())
+                .map(|index| {
+                    Ok(format!(
+                        "{} -> {}",
+                        spark_pretty_string(entries.column(0), index)?,
+                        spark_pretty_string(entries.column(1), index)?
+                    ))
+                })
+                .collect::<Result<Vec<_>, ConnectError>>()?;
+            format!("{{{}}}", pairs.join(", "))
+        }
+        DataType::Timestamp(_, _) | DataType::Time32(_) | DataType::Time64(_) => trim_fraction(
+            ArrayFormatter::try_new(array.as_ref(), &options)?
+                .value(row)
+                .to_string(),
+        ),
+        _ => ArrayFormatter::try_new(array.as_ref(), &options)?
+            .value(row)
+            .to_string(),
+    })
+}
+
+/// `Double.toString`/`Float.toString` do Java a partir dos dígitos mínimos (`{:e}`).
+fn java_floating_string(value: f64, scientific: &str) -> String {
+    if value.is_nan() {
+        return "NaN".into();
+    }
+    if value.is_infinite() {
+        return if value > 0.0 { "Infinity" } else { "-Infinity" }.into();
+    }
+    if value == 0.0 {
+        return if value.is_sign_negative() {
+            "-0.0"
+        } else {
+            "0.0"
+        }
+        .into();
+    }
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((scientific, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let negative = mantissa.starts_with('-');
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let sign = if negative { "-" } else { "" };
+    let magnitude = value.abs();
+    if (1e-3..1e7).contains(&magnitude) {
+        let point = exponent + 1;
+        let text = if point <= 0 {
+            format!("0.{}{digits}", "0".repeat((-point) as usize))
+        } else if point as usize >= digits.len() {
+            format!("{digits}{}.0", "0".repeat(point as usize - digits.len()))
+        } else {
+            let (whole, fraction) = digits.split_at(point as usize);
+            format!("{whole}.{fraction}")
+        };
+        format!("{sign}{text}")
+    } else {
+        let (first, rest) = digits.split_at(1);
+        let rest = if rest.is_empty() { "0" } else { rest };
+        format!("{sign}{first}.{rest}E{exponent}")
+    }
 }
 
 fn na_fill_compatible(value: &ScalarValue, target: &ArrowDataType) -> bool {
@@ -10284,6 +10497,106 @@ fn catalog_string(fields: &datafusion::arrow::datatypes::Fields) -> Result<Strin
         })
         .collect::<Result<Vec<_>, ConnectError>>()?;
     Ok(format!("struct<{}>", fields.join(",")))
+}
+
+/// `StructField`/`ArrayType`/`MapType.buildFormattedString` do Spark.
+fn spark_tree_field(
+    out: &mut String,
+    prefix: &str,
+    name: &str,
+    data_type: &ArrowDataType,
+    nullable: Option<bool>,
+    nullable_label: &str,
+    depth: i32,
+) -> Result<(), ConnectError> {
+    use ArrowDataType as DataType;
+    if depth <= 0 {
+        return Ok(());
+    }
+    let escaped = escape_meta_characters(name);
+    out.push_str(&format!(
+        "{prefix}-- {escaped}: {}",
+        spark_type_name_for_tree(data_type)?
+    ));
+    if let Some(nullable) = nullable {
+        out.push_str(&format!(" ({nullable_label} = {nullable})"));
+    }
+    out.push('\n');
+    let child = format!("{prefix}    |");
+    match data_type {
+        DataType::Struct(fields) => {
+            for field in fields {
+                spark_tree_field(
+                    out,
+                    &child,
+                    field.name(),
+                    field.data_type(),
+                    Some(field.is_nullable()),
+                    "nullable",
+                    depth - 1,
+                )?;
+            }
+        }
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::ListView(field)
+        | DataType::FixedSizeList(field, _) => {
+            spark_tree_field(
+                out,
+                &child,
+                "element",
+                field.data_type(),
+                Some(field.is_nullable()),
+                "containsNull",
+                depth - 1,
+            )?;
+        }
+        DataType::Map(entries, _) => {
+            if let DataType::Struct(fields) = entries.data_type() {
+                if fields.len() == 2 {
+                    spark_tree_field(
+                        out,
+                        &child,
+                        "key",
+                        fields[0].data_type(),
+                        None,
+                        "",
+                        depth - 1,
+                    )?;
+                    spark_tree_field(
+                        out,
+                        &child,
+                        "value",
+                        fields[1].data_type(),
+                        Some(fields[1].is_nullable()),
+                        "valueContainsNull",
+                        depth - 1,
+                    )?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// `DataType.typeName` do Spark (`integer`, `long`, `array`...).
+fn spark_type_name_for_tree(data_type: &ArrowDataType) -> Result<String, ConnectError> {
+    use ArrowDataType as DataType;
+    Ok(match data_type {
+        DataType::Int8 => "byte".into(),
+        DataType::Int16 => "short".into(),
+        DataType::Int32 => "integer".into(),
+        DataType::Int64 => "long".into(),
+        DataType::List(_)
+        | DataType::LargeList(_)
+        | DataType::ListView(_)
+        | DataType::FixedSizeList(_, _) => "array".into(),
+        DataType::Map(_, _) => "map".into(),
+        DataType::Struct(_) => "struct".into(),
+        DataType::Time32(_) | DataType::Time64(_) => "time(6)".into(),
+        other => arrow_type_to_spark_ddl(other)?,
+    })
 }
 
 /// `DataType.simpleString` do Spark (`int`, `array<int>`, `struct<a:int>`).
