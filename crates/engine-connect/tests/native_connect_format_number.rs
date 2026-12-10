@@ -154,7 +154,7 @@ async fn connect_format_number_matches_spark_binary_float_and_special_values() {
             CAST(2.685 AS DOUBLE) AS binary_above_tie, \
             CAST(1.005 AS DOUBLE) AS binary_tie_below, \
             CAST(-0.001 AS DOUBLE) AS negative_rounds_to_zero, \
-            CAST(-0.0 AS DOUBLE) AS negative_zero, \
+            CAST('-0.0' AS DOUBLE) AS negative_zero, \
             CAST('-0.001' AS DECIMAL(5, 3)) AS negative_decimal_zero, \
             CAST('NaN' AS DOUBLE) AS nan, \
             CAST('Infinity' AS DOUBLE) AS positive_infinity, \

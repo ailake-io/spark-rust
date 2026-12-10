@@ -52,7 +52,7 @@ async fn boolean_aggregate_aliases_follow_spark_null_semantics() {
 async fn positive_sign_and_log1p_keep_spark_types_and_ieee_values() {
     let session = NativeSession::new();
     let batches = session
-        .sql("SELECT positive(CAST(7 AS BIGINT)) AS positive_value, positive(CAST(NULL AS BIGINT)) AS null_positive, sign(-3) AS negative_sign, sign(CAST(-0.0 AS DOUBLE)) AS negative_zero_sign, log1p(CAST(0.5 AS DOUBLE)) AS log_value, log1p(CAST(-2.0 AS DOUBLE)) AS invalid_log")
+        .sql("SELECT positive(CAST(7 AS BIGINT)) AS positive_value, positive(CAST(NULL AS BIGINT)) AS null_positive, sign(-3) AS negative_sign, sign(CAST('-0.0' AS DOUBLE)) AS negative_zero_sign, log1p(CAST(0.5 AS DOUBLE)) AS log_value, log1p(CAST(-2.0 AS DOUBLE)) AS invalid_log")
         .await
         .expect("math functions should plan")
         .collect()

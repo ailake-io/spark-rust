@@ -105,7 +105,7 @@ async fn mode_counts_signed_zeroes_as_the_same_float_key() {
         .sql(
             "SELECT mode(value, true) AS mode_value \
              FROM VALUES \
-                (CAST(-0.0 AS DOUBLE)), (CAST(0.0 AS DOUBLE)), \
+                (CAST('-0.0' AS DOUBLE)), (CAST(0.0 AS DOUBLE)), \
                 (CAST(5.0 AS DOUBLE)), (CAST(5.0 AS DOUBLE)) AS t(value)",
         )
         .await

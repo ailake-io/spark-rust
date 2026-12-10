@@ -47,7 +47,7 @@ async fn connect_executes_zero_null_functions_with_spark_types_and_signed_zero()
             rel_type: Some(proto::relation::RelType::Project(Box::new(
                 proto::Project {
                     input: Some(Box::new(sql_relation(
-                        "SELECT CAST(0 AS INT) AS i, CAST(-0.0 AS DOUBLE) AS d, CAST(NULL AS INT) AS n",
+                        "SELECT CAST(0 AS INT) AS i, CAST('-0.0' AS DOUBLE) AS d, CAST(NULL AS INT) AS n",
                     ))),
                     expressions: vec![
                         function("nullifzero", "i"),
