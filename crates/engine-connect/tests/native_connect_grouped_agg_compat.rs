@@ -381,7 +381,7 @@ async fn grouped_agg_supports_multiple_nullable_keys_and_builtin_aggregates() {
 }
 
 #[tokio::test]
-async fn connect_variance_alias_matches_var_samp() {
+async fn connect_variance_and_std_aliases_match_sample_aggregates() {
     let input = sql_relation(
         "SELECT CAST(1 AS INT) AS value \
          UNION ALL SELECT CAST(3 AS INT) \
@@ -390,7 +390,10 @@ async fn connect_variance_alias_matches_var_samp() {
     let plan = grouped_aggregate_plan(
         input,
         vec![],
-        vec![alias(aggregate_function("variance", "value"), "variance")],
+        vec![
+            alias(aggregate_function("variance", "value"), "variance"),
+            alias(aggregate_function("std", "value"), "std"),
+        ],
     );
     let batches = ConnectSession::new()
         .execute_plan_batches(&proto::ExecutePlanRequest {
@@ -400,15 +403,24 @@ async fn connect_variance_alias_matches_var_samp() {
         .await
         .expect("variance should resolve through Connect");
 
-    let result = &batches[0].column(0);
-    assert_eq!(result.data_type(), &DataType::Float64);
+    let variance = &batches[0].column(0);
+    let std = &batches[0].column(1);
+    assert_eq!(variance.data_type(), &DataType::Float64);
+    assert_eq!(std.data_type(), &DataType::Float64);
     assert_eq!(
-        result
+        variance
             .as_any()
             .downcast_ref::<Float64Array>()
             .expect("variance returns DOUBLE")
             .value(0),
         2.0
+    );
+    assert_eq!(
+        std.as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("std returns DOUBLE")
+            .value(0),
+        2.0_f64.sqrt()
     );
 }
 

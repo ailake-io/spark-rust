@@ -17033,6 +17033,14 @@ impl NativeSession {
             )
             .with_aliases(["variance"]),
         );
+        // Spark also exposes `std` as a sample-standard-deviation alias.
+        context.deregister_udaf("stddev");
+        context.register_udaf(
+            AggregateUDF::new_from_impl(
+                datafusion::functions_aggregate::stddev::Stddev::new(),
+            )
+            .with_aliases(["std"]),
+        );
         context.register_udf(ScalarUDF::new_from_impl(like::LikeFunction::new()));
         // Spark concat supports string/numeric, binary and array inputs; the
         // backend's generic concat coercion rewrites ARRAY values to STRING.
