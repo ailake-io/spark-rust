@@ -6133,6 +6133,18 @@ impl ConnectSession {
                                 .map_err(ConnectError::Sql);
                         }
                     };
+                    // O DataFusion qualifica as colunas antes de nomear (`count(t.age)`);
+                    // o Spark usa o nome da expressão como escrita (`count(age)`).
+                    let aggregates = aggregates
+                        .into_iter()
+                        .map(|expression| match expression {
+                            Expr::Alias(_) => Ok(expression),
+                            expression => {
+                                let name = expression.name_for_alias()?;
+                                Ok(expression.alias(name))
+                            }
+                        })
+                        .collect::<Result<Vec<_>, datafusion::error::DataFusionError>>()?;
                     query
                         .aggregate(groups, aggregates)
                         .map_err(ConnectError::Sql)
