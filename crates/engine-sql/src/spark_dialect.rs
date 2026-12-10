@@ -29,6 +29,44 @@ pub(crate) struct SparkDialect;
 /// Spark ranks shifts above `&` (23) and below `+`/`-` (30).
 const SHIFT_PRECEDENCE: u8 = 25;
 
+/// Spark numeric literal suffixes (`1Y`, `1S`, `2.0D`, `1.5F`, `1.5BD`). The
+/// tokenizer splits them into a number and an adjacent word, which would
+/// otherwise parse as an alias. `L` is handled by the tokenizer itself.
+fn suffixed_literal(parser: &mut Parser) -> Option<Expr> {
+    let [number, word] = parser.peek_tokens_ref::<2>();
+    let (Token::Number(digits, false), Token::Word(suffix)) = (&number.token, &word.token) else {
+        return None;
+    };
+    if suffix.quote_style.is_some() || number.span.end != word.span.start {
+        return None;
+    }
+    let integral = !digits.contains(['.', 'e', 'E']);
+    let data_type = match suffix.value.to_ascii_uppercase().as_str() {
+        "Y" if integral => SqlDataType::TinyInt(None),
+        "S" if integral => SqlDataType::SmallInt(None),
+        "D" => SqlDataType::Double(ExactNumberInfo::None),
+        "F" => SqlDataType::Real,
+        "BD" if !digits.contains(['e', 'E']) => {
+            // Spark keeps the literal's BigDecimal precision and scale.
+            let scale = digits
+                .split_once('.')
+                .map_or(0, |(_, fraction)| fraction.len());
+            let significant = digits.replace('.', "").trim_start_matches('0').len().max(1);
+            let precision = significant.max(scale) as u64;
+            SqlDataType::Decimal(ExactNumberInfo::PrecisionAndScale(precision, scale as i64))
+        }
+        _ => return None,
+    };
+    let value = Value::SingleQuotedString(digits.clone()).with_empty_span();
+    parser.next_token();
+    parser.next_token();
+    Some(Expr::TypedString(TypedString {
+        data_type,
+        value,
+        uses_odbc_syntax: false,
+    }))
+}
+
 fn call(name: &str, args: Vec<Expr>) -> Expr {
     Expr::Function(Function {
         name: ObjectName::from(vec![Ident::with_quote('`', name)]),
@@ -123,6 +161,9 @@ impl Dialect for SparkDialect {
     }
 
     fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
+        if let Some(literal) = suffixed_literal(parser) {
+            return Some(Ok(literal));
+        }
         // Spark types exponent literals (`1.0E308`) as DOUBLE, while
         // `parse_float_as_decimal` would make them (out-of-range) decimals.
         let exponent = match &parser.peek_token_ref().token {
