@@ -1,6 +1,8 @@
-use datafusion::arrow::array::{Float64Array, Int32Array, Int64Array, StringArray};
+use datafusion::arrow::array::{
+    Decimal128Array, Float64Array, Int32Array, Int64Array, StringArray,
+};
 use datafusion::arrow::datatypes::DataType;
-use engine_connect::{proto, ConnectSession};
+use engine_connect::{ConnectSession, proto};
 
 fn sql_relation(query: &str) -> proto::Relation {
     proto::Relation {
@@ -86,10 +88,7 @@ async fn common_pyspark_sql_functions_resolve_through_connect_expressions() {
                     function("log1p", vec![attribute("fraction")]),
                     function("lcase", vec![attribute("text_value")]),
                     function("ucase", vec![attribute("text_value")]),
-                    function(
-                        "printf",
-                        vec![string("%04d"), attribute("fallback")],
-                    ),
+                    function("printf", vec![string("%04d"), attribute("fallback")]),
                 ],
             },
         ))),
@@ -184,4 +183,53 @@ async fn common_pyspark_sql_functions_resolve_through_connect_expressions() {
     assert_eq!(lower.value(0), "äbc");
     assert_eq!(upper.value(0), "ÄBC");
     assert_eq!(formatted.value(0), "0007");
+}
+
+#[tokio::test]
+async fn bround_resolves_and_preserves_spark_types_through_connect() {
+    let project = proto::Relation {
+        common: None,
+        rel_type: Some(proto::relation::RelType::Project(Box::new(
+            proto::Project {
+                input: Some(Box::new(sql_relation(
+                    "SELECT CAST(2.5 AS DOUBLE) AS floating, CAST(2.345 AS DECIMAL(5, 3)) AS decimal_value",
+                ))),
+                expressions: vec![
+                    function("bround", vec![attribute("floating"), integer(0)]),
+                    function("bround", vec![attribute("decimal_value"), integer(2)]),
+                ],
+            },
+        ))),
+    };
+    let batches = ConnectSession::new()
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(proto::Plan {
+                op_type: Some(proto::plan::OpType::Root(project)),
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("bround should resolve through Connect");
+
+    let batch = &batches[0];
+    assert_eq!(batch.column(0).data_type(), &DataType::Float64);
+    assert_eq!(batch.column(1).data_type(), &DataType::Decimal128(5, 2));
+    assert_eq!(
+        batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("bround(DOUBLE) should return DOUBLE")
+            .value(0),
+        2.0
+    );
+    assert_eq!(
+        batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .expect("bround(DECIMAL) should preserve Spark decimal output")
+            .value(0),
+        234
+    );
 }
