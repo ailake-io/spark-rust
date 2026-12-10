@@ -100,3 +100,61 @@ async fn any_value_supports_cumulative_window_with_ignore_nulls() {
     assert_eq!(&actual[..3], &[None, Some(5), Some(5)]);
     assert!(matches!(actual[3], Some(5 | 7)));
 }
+
+#[tokio::test]
+async fn any_value_recomputes_sliding_range_frames_with_ignore_nulls() {
+    let batches = NativeSession::new()
+        .sql(
+            "SELECT k, any_value(v, true) OVER ( \
+                ORDER BY k RANGE BETWEEN 1 PRECEDING AND CURRENT ROW \
+             ) AS ignore_nulls_value, \
+             any_value(v, false) OVER ( \
+                ORDER BY k RANGE BETWEEN 1 PRECEDING AND CURRENT ROW \
+             ) AS respect_nulls_value \
+             FROM VALUES \
+                (1, CAST(NULL AS INT)), \
+                (2, 5), \
+                (3, CAST(NULL AS INT)), \
+                (4, 7), \
+                (5, CAST(NULL AS INT)) AS t(k, v) \
+             ORDER BY k",
+        )
+        .await
+        .expect("any_value sliding RANGE query should plan")
+        .collect()
+        .await
+        .expect("any_value sliding RANGE query should execute");
+
+    let actual = batches
+        .iter()
+        .flat_map(|batch| {
+            let ignore_nulls = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .expect("window any_value should preserve INT");
+            let respect_nulls = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .expect("window any_value should preserve INT");
+            (0..ignore_nulls.len())
+                .map(|row| {
+                    (
+                        (!ignore_nulls.is_null(row)).then(|| ignore_nulls.value(row)),
+                        (!respect_nulls.is_null(row)).then(|| respect_nulls.value(row)),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        actual.iter().map(|row| row.0).collect::<Vec<_>>(),
+        [None, Some(5), Some(5), Some(7), Some(7)]
+    );
+    assert_eq!(actual[0].1, None);
+    assert!(matches!(actual[1].1, None | Some(5)));
+    assert!(matches!(actual[2].1, None | Some(5)));
+    assert!(matches!(actual[3].1, None | Some(7)));
+    assert!(matches!(actual[4].1, None | Some(7)));
+}
