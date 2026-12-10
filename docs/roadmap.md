@@ -90,6 +90,29 @@ Focused SQL coverage checks the documented ISO year-boundary cases, NULL, and
 a `TIMESTAMP_LTZ` whose local date crosses an ISO week boundary in the session
 timezone. String coercion and broader differential coverage remain pending.
 
+## Spark SQL `any_value`
+
+The native Rust aggregate implements Spark's optional constant BOOLEAN
+`isIgnoreNull` argument, preserves the value type, respects NULLs by default,
+and skips them when the flag is true. SQL and Connect tests cover omitted/true/
+false options, NULL-only groups, invalid types, nonconstant options and output
+types. Its chosen value is intentionally nondeterministic; broader distributed
+and Spark differential coverage remains pending.
+
+## Spark SQL `grouping(col)`
+
+Focused SQL `GROUPING SETS` and Connect `CUBE` tests verify the grouping bits,
+INT output and composition with `grouping_id`. DataFusion's Rust analyzer
+resolves the function; other grouping constructs and exact error parity remain
+under audit.
+
+## Spark SQL regex helpers
+
+`regexp_count` and `regexp_substr` have focused SQL and Connect coverage for
+Unicode, NULLs, empty/no matches, lookahead/zero-width patterns, return types
+and invalid regex errors. Both currently use Rust `fancy-regex`; parity across
+the full Java `Pattern` dialect still needs differential testing.
+
 1. **Núcleo local:** plano lógico, avaliação tipada, filtros, projeções,
    limites, ordenação, distinct, equi-joins e agregações. Estado: executor
    local inicial; ampliar tipos, operadores e semântica Spark.

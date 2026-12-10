@@ -1,6 +1,7 @@
 //! Sessão SQL local baseada em DataFusion e Arrow, sem runtime JVM.
 
 mod add_months;
+mod any_value;
 mod array_compact;
 mod array_contains;
 mod array_distinct;
@@ -16669,6 +16670,7 @@ impl NativeSession {
                 .with_config(config)
                 .with_default_features()
                 .with_spark_features()
+                .with_analyzer_rule(Arc::new(any_value::AnyValueConstantOptionRule))
                 .with_analyzer_rule(Arc::new(NormalizeDistinctMapsRule))
                 .with_analyzer_rule(Arc::new(count_distinct::SparkCountDistinctRule))
                 .with_analyzer_rule(Arc::new(SparkRegexOperatorRule))
@@ -17127,6 +17129,10 @@ impl NativeSession {
             )));
         }
         context.register_udaf(AggregateUDF::new_from_impl(CountIfFunction::new()));
+        context.deregister_udaf("any_value");
+        context.register_udaf(AggregateUDF::new_from_impl(
+            any_value::AnyValueFunction::new(),
+        ));
         context.deregister_udaf("collect_list");
         context.register_udaf(AggregateUDF::new_from_impl(
             collect_aggregates::CollectAggregateFunction::list(),
