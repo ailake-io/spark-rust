@@ -116,6 +116,9 @@ impl AggregateUDFImpl for SparkPercentileFunction {
             .clone();
         let value_field = Arc::new(Field::new("item", value_type, false));
         let count_field = Arc::new(Field::new("item", DataType::UInt64, false));
+        // The percentage argument is widened to Float64 when it is captured in
+        // the accumulator state, independent of the input value type.
+        let percentage_field = Arc::new(Field::new("item", DataType::Float64, false));
         Ok(vec![
             Arc::new(Field::new(
                 format!("{}_values", args.name),
@@ -129,7 +132,7 @@ impl AggregateUDFImpl for SparkPercentileFunction {
             )),
             Arc::new(Field::new(
                 format!("{}_percentages", args.name),
-                DataType::List(value_field),
+                DataType::List(percentage_field),
                 true,
             )),
         ])

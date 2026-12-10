@@ -40,18 +40,19 @@ mod map_from_arrays;
 mod map_from_entries;
 mod math_unary;
 mod mode;
-mod percentile;
 mod null_predicates;
 mod orc_reader;
 mod orc_writer;
 mod overlay;
 mod pad;
 mod parse_url;
+mod percentile;
 mod quote;
 mod randstr;
 mod repeat;
 mod replace;
 mod reverse;
+mod schema_of_json;
 mod sort_within_partitions;
 mod soundex;
 mod space;
@@ -16929,6 +16930,10 @@ impl NativeSession {
         context.deregister_udf("from_json");
         context.register_udf(ScalarUDF::new_from_impl(
             from_json_schema::FromJsonFunction::new(),
+        ));
+        context.deregister_udf("schema_of_json");
+        context.register_udf(ScalarUDF::new_from_impl(
+            schema_of_json::SchemaOfJsonFunction::new(),
         ));
         // Spark's distance threshold returns -1 only when the distance exceeds it.
         context.deregister_udf("levenshtein");

@@ -51,3 +51,14 @@ async fn array_contains_matches_spark_null_empty_and_nan_semantics() {
     assert_eq!(values[8].value(0), false);
     assert_eq!(values[9].value(0), true);
 }
+
+#[tokio::test]
+async fn array_contains_rejects_lossy_numeric_string_coercion() {
+    assert!(
+        NativeSession::new()
+            .sql("SELECT array_contains(array(1), '1')")
+            .await
+            .is_err(),
+        "Spark does not implicitly coerce STRING to an array's numeric element type"
+    );
+}

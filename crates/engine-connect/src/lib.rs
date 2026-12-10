@@ -2317,6 +2317,149 @@ impl ConnectSession {
             .map_err(ConnectError::Sql)
     }
 
+    async fn repartition_by_id(
+        &self,
+        query: NativeQuery,
+        partition_id: &proto::Expression,
+        partition_count: usize,
+    ) -> Result<NativeQuery, ConnectError> {
+        const MAX_LOCAL_REPARTITION_PARTITIONS: usize = 4_096;
+        const MAX_LOCAL_REPARTITION_ROWS: usize = 5_000_000;
+        const MAX_LOCAL_REPARTITION_BYTES: usize = 128 * 1024 * 1024;
+        const MAX_LOCAL_REPARTITION_BATCHES: usize = 1_000_000;
+
+        if partition_count == 0 || partition_count > MAX_LOCAL_REPARTITION_PARTITIONS {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "local ID repartition supports 1..={MAX_LOCAL_REPARTITION_PARTITIONS} partitions"
+            )));
+        }
+
+        let schema = query.arrow_schema();
+        let mut projection = schema
+            .fields()
+            .iter()
+            .map(|field| col(field.name()).alias(field.name()))
+            .collect::<Vec<_>>();
+        let mut hidden_name = "__spark_repartition_id".to_owned();
+        while schema
+            .fields()
+            .iter()
+            .any(|field| field.name() == &hidden_name)
+        {
+            hidden_name.push('_');
+        }
+        projection.push(connect_expression(partition_id, &self.sql)?.alias(&hidden_name));
+        let projected = query
+            .select(projection)
+            .map_err(ConnectError::Sql)?
+            .limit(0, Some(MAX_LOCAL_REPARTITION_ROWS + 1))
+            .map_err(ConnectError::Sql)?;
+        let projected_schema = projected.arrow_schema();
+        let id_type = projected_schema.field(schema.fields().len()).data_type();
+        if !matches!(
+            id_type,
+            ArrowDataType::Int8
+                | ArrowDataType::Int16
+                | ArrowDataType::Int32
+                | ArrowDataType::Int64
+        ) {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "repartitionById requires an integral partition ID, got {id_type}"
+            )));
+        }
+
+        let mut output_partitions = vec![Vec::<RecordBatch>::new(); partition_count];
+        let mut total_rows = 0_usize;
+        let mut total_bytes = 0_usize;
+        let mut total_batches = 0_usize;
+        for batch in projected.collect_partitioned().await?.into_iter().flatten() {
+            total_rows = total_rows.checked_add(batch.num_rows()).ok_or_else(|| {
+                ConnectError::UnsupportedPlan("local ID repartition row count overflow".into())
+            })?;
+            if total_rows > MAX_LOCAL_REPARTITION_ROWS {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "local ID repartition supports at most {MAX_LOCAL_REPARTITION_ROWS} rows"
+                )));
+            }
+            total_bytes = total_bytes
+                .checked_add(batch.get_array_memory_size())
+                .ok_or_else(|| {
+                    ConnectError::UnsupportedPlan("local ID repartition byte count overflow".into())
+                })?;
+            if total_bytes > MAX_LOCAL_REPARTITION_BYTES {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "local ID repartition supports at most {MAX_LOCAL_REPARTITION_BYTES} bytes of Arrow arrays"
+                )));
+            }
+            let mut selected_rows = HashMap::<usize, Vec<u32>>::new();
+            selected_rows
+                .try_reserve(batch.num_rows().min(partition_count))
+                .map_err(|error| {
+                    ConnectError::UnsupportedPlan(format!(
+                        "cannot allocate local ID repartition groups: {error}"
+                    ))
+                })?;
+            let id_column = batch.column(schema.fields().len());
+            for row in 0..batch.num_rows() {
+                let value =
+                    ScalarValue::try_from_array(id_column, row).map_err(ConnectError::Sql)?;
+                let partition_id = match value {
+                    ScalarValue::Int8(None)
+                    | ScalarValue::Int16(None)
+                    | ScalarValue::Int32(None)
+                    | ScalarValue::Int64(None) => 0,
+                    ScalarValue::Int8(Some(value)) => i64::from(value),
+                    ScalarValue::Int16(Some(value)) => i64::from(value),
+                    ScalarValue::Int32(Some(value)) => i64::from(value),
+                    ScalarValue::Int64(Some(value)) => value,
+                    _ => {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "repartitionById requires a signed integral partition ID".into(),
+                        ));
+                    }
+                };
+                let partition = partition_id.rem_euclid(partition_count as i64) as usize;
+                let indices = selected_rows.entry(partition).or_default();
+                indices.try_reserve(1).map_err(|error| {
+                    ConnectError::UnsupportedPlan(format!(
+                        "cannot allocate local ID repartition indices: {error}"
+                    ))
+                })?;
+                indices.push(u32::try_from(row).map_err(|_| {
+                    ConnectError::UnsupportedPlan(
+                        "ID repartition input batch exceeds Arrow index range".into(),
+                    )
+                })?);
+            }
+
+            for (partition, selected) in selected_rows {
+                total_batches = total_batches.checked_add(1).ok_or_else(|| {
+                    ConnectError::UnsupportedPlan(
+                        "local ID repartition batch count overflow".into(),
+                    )
+                })?;
+                if total_batches > MAX_LOCAL_REPARTITION_BATCHES {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "local ID repartition supports at most {MAX_LOCAL_REPARTITION_BATCHES} output batches"
+                    )));
+                }
+                let indices = UInt32Array::from(selected);
+                let columns = batch
+                    .columns()
+                    .iter()
+                    .take(schema.fields().len())
+                    .map(|column| datafusion::arrow::compute::take(column.as_ref(), &indices, None))
+                    .collect::<Result<Vec<_>, _>>()?;
+                output_partitions[partition]
+                    .push(RecordBatch::try_new(Arc::clone(&schema), columns)?);
+            }
+        }
+
+        self.sql
+            .read_batches(schema, output_partitions)
+            .map_err(ConnectError::Sql)
+    }
+
     async fn repartition_by_range(
         &self,
         query: NativeQuery,
@@ -2435,6 +2578,7 @@ impl ConnectSession {
 
         let mut boundaries = Vec::with_capacity(output_count + 1);
         boundaries.push(0_usize);
+        let mut has_trailing_tie_boundary = false;
         for partition in 1..output_count {
             let numerator = total_rows.saturating_mul(partition);
             let target = numerator.saturating_add(output_count - 1) / output_count;
@@ -2451,16 +2595,31 @@ impl ConnectSession {
             {
                 boundary += 1;
             }
+            if boundary == total_rows && boundary > target {
+                has_trailing_tie_boundary = true;
+            }
             boundaries.push(boundary);
         }
         boundaries.push(total_rows);
+        boundaries.dedup();
+        if has_trailing_tie_boundary {
+            // RangePartitioner retains one upper partition when a selected
+            // bound is the maximum key; equal maximum keys route below it.
+            boundaries.push(total_rows);
+        }
+        if boundaries.len() == 1 {
+            // Spark's RangePartitioner still exposes one partition for an empty
+            // input, even though it has no range bounds.
+            boundaries.push(total_rows);
+        }
+        let effective_partition_count = boundaries.len() - 1;
 
-        let mut output_partitions = vec![Vec::<RecordBatch>::new(); output_count];
+        let mut output_partitions = vec![Vec::<RecordBatch>::new(); effective_partition_count];
         let mut output_batches = 0_usize;
         for (batch_index, batch) in sorted_batches.iter().enumerate() {
             let batch_start = batch_starts[batch_index];
             let batch_end = batch_starts[batch_index + 1];
-            for partition in 0..output_count {
+            for partition in 0..effective_partition_count {
                 let start = batch_start.max(boundaries[partition]);
                 let end = batch_end.min(boundaries[partition + 1]);
                 if start >= end {
@@ -2899,7 +3058,37 @@ impl ConnectSession {
                             Some(proto::expression::ExprType::SortOrder(_))
                         )
                     });
-                    if has_range_order {
+                    let direct_partition_id =
+                        repartition
+                            .partition_exprs
+                            .first()
+                            .and_then(|expression| match expression.expr_type.as_ref() {
+                                Some(proto::expression::ExprType::DirectShufflePartitionId(
+                                    marker,
+                                )) => marker.child.as_deref(),
+                                _ => None,
+                            });
+                    if let Some(partition_id) = direct_partition_id {
+                        if repartition.partition_exprs.len() != 1 {
+                            return Err(ConnectError::UnsupportedPlan(
+                                "repartitionById requires exactly one partition ID expression"
+                                    .into(),
+                            ));
+                        }
+                        let partitions = repartition.num_partitions.unwrap_or(200) as usize;
+                        let query = self.plan_relation(input).await?;
+                        self.repartition_by_id(query, partition_id, partitions)
+                            .await
+                    } else if repartition.partition_exprs.iter().any(|expression| {
+                        matches!(
+                            expression.expr_type.as_ref(),
+                            Some(proto::expression::ExprType::DirectShufflePartitionId(_))
+                        )
+                    }) {
+                        Err(ConnectError::UnsupportedPlan(
+                            "repartitionById requires exactly one partition ID expression".into(),
+                        ))
+                    } else if has_range_order {
                         if repartition.partition_exprs.iter().any(|expression| {
                             !matches!(
                                 expression.expr_type.as_ref(),
