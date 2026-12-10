@@ -68,6 +68,7 @@ mod space;
 mod spark_array;
 mod spark_avg;
 mod spark_decimal_double;
+mod spark_constants;
 mod spark_dialect;
 mod spark_timestamp_cast;
 mod spark_typeof;
@@ -17259,6 +17260,9 @@ impl NativeSession {
         context.register_udf(ScalarUDF::new_from_impl(
             spark_array::SparkArrayFunction::new(),
         ));
+        for function in spark_constants::functions() {
+            context.register_udf(function);
+        }
         context.deregister_udf("json_array_length");
         context.register_udf(ScalarUDF::new_from_impl(
             json_structural::JsonContainerFunction::array_length(),
