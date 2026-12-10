@@ -1,11 +1,11 @@
 //! Small, explicit JSON schema and value normalizer for a native `from_json`
-//! implementation. This module intentionally does not infer schemas or apply
-//! JSON reader options; callers must supply a constant Spark DDL schema.
+//! implementation. This module intentionally does not infer schemas; callers
+//! must supply a constant Spark DDL schema.
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
-    Int64Array, LargeStringArray, ListArray, MapArray, StringArray, StringBuilder, StringViewArray,
-    StructArray, new_empty_array, new_null_array,
+    new_empty_array, new_null_array, Array, ArrayRef, BooleanArray, Float32Array, Float64Array,
+    Int16Array, Int32Array, Int64Array, Int8Array, LargeStringArray, ListArray, MapArray,
+    StringArray, StringBuilder, StringViewArray, StructArray,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::datatypes::{DataType, Field, Fields};
@@ -20,6 +20,21 @@ use std::sync::Arc;
 
 const MAX_INPUT_ROWS: usize = 1_000_000;
 const MAX_INPUT_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct JsonParseOptions {
+    failfast: bool,
+    allow_single_quotes: bool,
+}
+
+impl Default for JsonParseOptions {
+    fn default() -> Self {
+        Self {
+            failfast: false,
+            allow_single_quotes: true,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JsonSchema {
@@ -99,6 +114,147 @@ pub fn parse_json_array(input: Option<&str>, schema: &JsonSchema) -> Result<Arra
         return Ok(new_null_array(&data_type, 1));
     };
     make_arrow_array(&data_type, &[value])
+}
+
+fn parse_json_array_failfast(input: Option<&str>, schema: &JsonSchema) -> Result<ArrayRef, String> {
+    let Some(input) = input else {
+        return Ok(new_null_array(&arrow_data_type(schema), 1));
+    };
+    let value = serde_json::from_str::<Value>(input)
+        .map_err(|error| format!("from_json FAILFAST mode: malformed JSON record: {error}"))?;
+    if value.is_null() {
+        return Ok(new_null_array(&arrow_data_type(schema), 1));
+    }
+    if !value_matches_schema(&value, schema) {
+        return Err(
+            "from_json FAILFAST mode: JSON record does not match the supplied schema".into(),
+        );
+    }
+    let normalized = normalize_value(&value, schema).ok_or_else(|| {
+        "from_json FAILFAST mode: JSON record does not match the supplied schema".to_owned()
+    })?;
+    make_arrow_array(&arrow_data_type(schema), &[normalized])
+}
+
+fn parse_json_array_with_options(
+    input: Option<&str>,
+    schema: &JsonSchema,
+    options: JsonParseOptions,
+) -> Result<ArrayRef, String> {
+    let Some(input) = input else {
+        return Ok(new_null_array(&arrow_data_type(schema), 1));
+    };
+    let normalized_input = if options.allow_single_quotes {
+        normalize_single_quoted_json(input)
+    } else {
+        input.to_owned()
+    };
+    if options.failfast {
+        parse_json_array_failfast(Some(&normalized_input), schema)
+    } else {
+        parse_json_array(Some(&normalized_input), schema)
+    }
+}
+
+fn normalize_single_quoted_json(input: &str) -> String {
+    let characters = input.chars().collect::<Vec<_>>();
+    let mut output = String::with_capacity(input.len());
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    let mut index = 0;
+    while index < characters.len() {
+        let current = characters[index];
+        if in_single_quote {
+            match current {
+                '\\' if index + 1 < characters.len() => {
+                    let escaped = characters[index + 1];
+                    if escaped == '\'' {
+                        output.push('\'');
+                    } else if escaped == '"' {
+                        output.push_str("\\\"");
+                    } else {
+                        output.push('\\');
+                        output.push(escaped);
+                    }
+                    index += 2;
+                }
+                '"' => {
+                    output.push_str("\\\"");
+                    index += 1;
+                }
+                '\'' => {
+                    output.push('"');
+                    in_single_quote = false;
+                    index += 1;
+                }
+                other => {
+                    output.push(other);
+                    index += 1;
+                }
+            }
+            continue;
+        }
+        if in_double_quote {
+            output.push(current);
+            if current == '\\' && index + 1 < characters.len() {
+                index += 1;
+                output.push(characters[index]);
+            } else if current == '"' {
+                in_double_quote = false;
+            }
+            index += 1;
+            continue;
+        }
+        match current {
+            '"' => {
+                output.push(current);
+                in_double_quote = true;
+            }
+            '\'' => {
+                output.push('"');
+                in_single_quote = true;
+            }
+            other => output.push(other),
+        }
+        index += 1;
+    }
+    output
+}
+
+fn value_matches_schema(value: &Value, schema: &JsonSchema) -> bool {
+    if value.is_null() {
+        return true;
+    }
+    match schema {
+        JsonSchema::Boolean => value.is_boolean(),
+        JsonSchema::Byte => value
+            .as_i64()
+            .is_some_and(|number| i8::try_from(number).is_ok()),
+        JsonSchema::Short => value
+            .as_i64()
+            .is_some_and(|number| i16::try_from(number).is_ok()),
+        JsonSchema::Int => value
+            .as_i64()
+            .is_some_and(|number| i32::try_from(number).is_ok()),
+        JsonSchema::Long => value.as_i64().is_some(),
+        JsonSchema::Float | JsonSchema::Double => value.as_f64().is_some(),
+        JsonSchema::String => value.is_string(),
+        JsonSchema::Array(element) => value
+            .as_array()
+            .is_some_and(|items| items.iter().all(|item| value_matches_schema(item, element))),
+        JsonSchema::Map(value_schema) => value.as_object().is_some_and(|items| {
+            items
+                .values()
+                .all(|item| value_matches_schema(item, value_schema))
+        }),
+        JsonSchema::Struct(fields) => value.as_object().is_some_and(|object| {
+            fields.iter().all(|field| {
+                object
+                    .get(&field.name)
+                    .is_none_or(|item| value_matches_schema(item, &field.schema))
+            })
+        }),
+    }
 }
 
 pub fn arrow_data_type(schema: &JsonSchema) -> DataType {
@@ -290,9 +446,10 @@ fn make_arrow_array(data_type: &DataType, values: &[Value]) -> Result<ArrayRef, 
 
 /// Native `from_json` scalar UDF for a constant DDL schema.
 ///
-/// The first slice supports struct/array/map schemas and primitive bool,
-/// signed integer, float/double and string fields. The optional options map is
-/// accepted only when NULL or empty; nonempty options are rejected explicitly.
+/// The native slice supports struct/array/map schemas and primitive bool,
+/// signed integer, float/double and string fields. Its option map supports
+/// Spark's PERMISSIVE and FAILFAST modes and its default single-quote
+/// handling; other JSON parser options are rejected until implemented.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct FromJsonFunction {
     signature: Signature,
@@ -398,21 +555,71 @@ impl FromJsonFunction {
         }
     }
 
-    fn reject_nonempty_options(options: &ColumnarValue, rows: usize) -> Result<()> {
+    fn parse_options(options: &ColumnarValue, rows: usize) -> Result<Vec<JsonParseOptions>> {
+        let mut modes = vec![JsonParseOptions::default(); rows];
         if options.data_type() == DataType::Null {
-            return Ok(());
+            return Ok(modes);
         }
         let array = options.clone().into_array(rows)?;
         let options = array
             .as_any()
             .downcast_ref::<MapArray>()
             .ok_or_else(|| DataFusionError::Internal("from_json options must be a map".into()))?;
-        if (0..rows).any(|row| !options.is_null(row) && options.value_length(row) > 0) {
-            return Err(DataFusionError::Execution(
-                "from_json options are not supported in this native slice; pass NULL or an empty map".into(),
-            ));
+        for (row, parse_options) in modes.iter_mut().enumerate() {
+            if options.is_null(row) || options.value_length(row) == 0 {
+                continue;
+            }
+            let entries = options.value(row);
+            let keys = entries.column(0);
+            let values = entries.column(1);
+            for index in 0..entries.len() {
+                let key = Self::string_at(keys.as_ref(), index).ok_or_else(|| {
+                    DataFusionError::Execution(
+                        "from_json option names must be non-null strings".into(),
+                    )
+                })?;
+                let value = Self::string_at(values.as_ref(), index).ok_or_else(|| {
+                    DataFusionError::Execution(format!(
+                        "from_json option {key:?} must have a non-null string value"
+                    ))
+                })?;
+                if key.eq_ignore_ascii_case("mode") {
+                    if value.eq_ignore_ascii_case("PERMISSIVE") {
+                        parse_options.failfast = false;
+                    } else if value.eq_ignore_ascii_case("FAILFAST") {
+                        parse_options.failfast = true;
+                    } else if value.eq_ignore_ascii_case("DROPMALFORMED") {
+                        return Err(DataFusionError::Execution(
+                            "from_json does not support DROPMALFORMED mode".into(),
+                        ));
+                    } else {
+                        return Err(DataFusionError::Execution(format!(
+                            "from_json mode must be PERMISSIVE or FAILFAST, got {value:?}"
+                        )));
+                    }
+                } else if key.eq_ignore_ascii_case("allowSingleQuotes") {
+                    if value.eq_ignore_ascii_case("true") {
+                        parse_options.allow_single_quotes = true;
+                    } else if value.eq_ignore_ascii_case("false") {
+                        parse_options.allow_single_quotes = false;
+                    } else {
+                        return Err(DataFusionError::Execution(format!(
+                            "from_json option allowSingleQuotes must be true or false, got {value:?}"
+                        )));
+                    }
+                } else if key.eq_ignore_ascii_case("multiLine")
+                    || key.eq_ignore_ascii_case("encoding")
+                {
+                    // Spark documents both options as ignored by JSON built-in
+                    // functions, even though the file reader consumes them.
+                } else {
+                    return Err(DataFusionError::Execution(format!(
+                        "from_json option {key:?} is not supported by this native slice"
+                    )));
+                }
+            }
         }
-        Ok(())
+        Ok(modes)
     }
 }
 
@@ -484,9 +691,11 @@ impl ScalarUDFImpl for FromJsonFunction {
             return Ok(ColumnarValue::Array(new_empty_array(&output_type)));
         }
 
-        if args.args.len() == 3 {
-            Self::reject_nonempty_options(&args.args[2], rows)?;
-        }
+        let parse_options = if args.args.len() == 3 {
+            Self::parse_options(&args.args[2], rows)?
+        } else {
+            vec![JsonParseOptions::default(); rows]
+        };
         let input = args.args[0].clone().into_array(rows)?;
         if input.get_array_memory_size() > MAX_INPUT_BYTES {
             return Err(DataFusionError::Execution(format!(
@@ -496,9 +705,10 @@ impl ScalarUDFImpl for FromJsonFunction {
 
         let mut rows_out = Vec::with_capacity(rows);
         let mut output_bytes = 0_usize;
-        for row in 0..rows {
+        for (row, parse_options) in parse_options.into_iter().enumerate() {
             let value = Self::string_at(input.as_ref(), row);
-            let parsed = parse_json_array(value, &schema).map_err(DataFusionError::Execution)?;
+            let parsed = parse_json_array_with_options(value, &schema, parse_options)
+                .map_err(DataFusionError::Execution)?;
             output_bytes = output_bytes.saturating_add(parsed.get_array_memory_size());
             if output_bytes > MAX_INPUT_BYTES {
                 return Err(DataFusionError::Execution(format!(
@@ -767,7 +977,7 @@ impl<'a> DdlParser<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{JsonSchema, parse_json_value, parse_spark_json_schema};
+    use super::{parse_json_value, parse_spark_json_schema, JsonSchema};
     use serde_json::json;
 
     #[test]

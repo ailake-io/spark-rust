@@ -1,5 +1,5 @@
 use datafusion::arrow::array::{Array, Int32Array, StringArray, StructArray};
-use engine_connect::{ConnectSession, proto};
+use engine_connect::{proto, ConnectSession};
 
 fn sql_relation(query: &str) -> proto::Relation {
     proto::Relation {
@@ -48,4 +48,64 @@ async fn connect_executes_native_from_json_structs_nulls_and_corrupt_rows() {
     assert_eq!(names.value(0), "five");
     assert!(ids.is_null(1) && names.is_null(1));
     assert!(parsed.is_null(2));
+}
+
+#[tokio::test]
+async fn connect_from_json_supports_spark_permissive_and_failfast_modes() {
+    let session = ConnectSession::new();
+    let permissive = session
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(proto::Plan {
+                op_type: Some(proto::plan::OpType::Root(sql_relation(
+                    "SELECT from_json('{', 'struct<id:int>', map('mode', 'PERMISSIVE')) AS parsed",
+                ))),
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("Connect PERMISSIVE mode should keep malformed rows");
+    let parsed = permissive[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the requested STRUCT schema");
+    assert!(parsed.column(0).is_null(0));
+
+    let failfast = session
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(proto::Plan {
+                op_type: Some(proto::plan::OpType::Root(sql_relation(
+                    "SELECT from_json('{', 'struct<id:int>', map('mode', 'FAILFAST')) AS parsed",
+                ))),
+            }),
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        failfast.is_err(),
+        "Connect FAILFAST mode must reject bad JSON"
+    );
+
+    let single_quotes = session
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(proto::Plan {
+                op_type: Some(proto::plan::OpType::Root(sql_relation(
+                    "SELECT from_json('{''id'': ''Ada''}', 'struct<id:string>') AS parsed",
+                ))),
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("Connect from_json should match Spark's default single-quote support");
+    let parsed = single_quotes[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the requested STRUCT");
+    let names = parsed
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("STRING schema field");
+    assert_eq!(names.value(0), "Ada");
 }

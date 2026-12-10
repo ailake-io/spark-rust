@@ -86,7 +86,7 @@ async fn from_json_parses_constant_struct_schema_with_nested_values_permissively
 }
 
 #[tokio::test]
-async fn from_json_returns_null_for_null_top_level_and_rejects_nonempty_options() {
+async fn from_json_supports_permissive_and_failfast_modes() {
     let batches = NativeSession::new()
         .sql("SELECT from_json('null', 'array<int>') AS value")
         .await
@@ -96,14 +96,126 @@ async fn from_json_returns_null_for_null_top_level_and_rejects_nonempty_options(
         .expect("top-level NULL JSON should execute");
     assert!(batches[0].column(0).is_null(0));
 
-    let result = NativeSession::new()
-        .sql("SELECT from_json(doc, 'array<int>', map('mode', 'FAILFAST')) FROM VALUES ('[1]') AS input(doc)")
+    let permissive = NativeSession::new()
+        .sql("SELECT from_json('{', 'struct<id:int>', map('MoDe', 'permissive')) AS parsed")
         .await
-        .expect("nonempty options should reach execution")
+        .expect("PERMISSIVE mode should plan")
+        .collect()
+        .await
+        .expect("PERMISSIVE mode should retain malformed rows as NULL fields");
+    let parsed = permissive[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("PERMISSIVE mode returns the requested STRUCT");
+    assert!(parsed.column(0).is_null(0));
+
+    let per_row_modes = NativeSession::new()
+        .sql("SELECT from_json(doc, 'struct<id:int>', map('mode', mode)) AS parsed FROM VALUES ('{\"id\":7}', 'FAILFAST'), ('{', 'PERMISSIVE') AS input(doc, mode)")
+        .await
+        .expect("row-wise parser options should plan")
+        .collect()
+        .await
+        .expect("each row should use its own Spark parse mode");
+    let parsed = per_row_modes[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the requested STRUCT");
+    let ids = parsed
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("INT schema field");
+    assert_eq!(ids.value(0), 7);
+    assert!(ids.is_null(1));
+
+    let single_quoted = NativeSession::new()
+        .sql("SELECT from_json('{''id'': ''Ada''}', 'struct<id:string>') AS parsed")
+        .await
+        .expect("Spark's default allowSingleQuotes option should plan")
+        .collect()
+        .await
+        .expect("Spark's default allowSingleQuotes option should parse");
+    let parsed = single_quoted[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the requested STRUCT");
+    let names = parsed
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("STRING schema field");
+    assert_eq!(names.value(0), "Ada");
+
+    let strict_quotes = NativeSession::new()
+        .sql("SELECT from_json('{''id'': ''Ada''}', 'struct<id:string>', map('allowSingleQuotes', 'false')) AS parsed")
+        .await
+        .expect("disabling allowSingleQuotes should plan")
+        .collect()
+        .await
+        .expect("PERMISSIVE mode should null a disallowed single-quoted record");
+    let parsed = strict_quotes[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the requested STRUCT");
+    assert!(parsed.column(0).is_null(0));
+
+    let ignored_line_options = NativeSession::new()
+        .sql("SELECT from_json('{\"id\":7}', 'struct<id:int>', map('multiLine', 'true', 'encoding', 'UTF-16')) AS parsed")
+        .await
+        .expect("JSON built-in functions should plan ignored file-reader options")
+        .collect()
+        .await
+        .expect("Spark JSON built-in functions ignore multiLine and encoding");
+    let parsed = ignored_line_options[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the requested STRUCT");
+    let ids = parsed
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("INT schema field");
+    assert_eq!(ids.value(0), 7);
+
+    for input in ["'{'", "'{\"id\":\"bad\"}'"] {
+        let result = NativeSession::new()
+            .sql(&format!(
+                "SELECT from_json({input}, 'struct<id:int>', map('mode', 'FAILFAST'))"
+            ))
+            .await
+            .expect("FAILFAST mode should plan")
+            .collect()
+            .await;
+        assert!(
+            result.is_err(),
+            "FAILFAST mode must reject malformed records"
+        );
+    }
+
+    let drop_malformed = NativeSession::new()
+        .sql("SELECT from_json('[1]', 'array<int>', map('mode', 'DROPMALFORMED'))")
+        .await
+        .expect("DROPMALFORMED query should plan")
         .collect()
         .await;
     assert!(
-        result.is_err(),
-        "nonempty options need explicit unsupported error"
+        drop_malformed.is_err(),
+        "Spark JSON built-in functions reject DROPMALFORMED mode"
+    );
+
+    let unsupported_option = NativeSession::new()
+        .sql("SELECT from_json('[1]', 'array<int>', map('allowComments', 'true'))")
+        .await
+        .expect("unsupported-option query should plan")
+        .collect()
+        .await;
+    assert!(
+        unsupported_option.is_err(),
+        "unsupported options must not be ignored"
     );
 }
