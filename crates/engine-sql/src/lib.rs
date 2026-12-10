@@ -17,6 +17,7 @@ mod array_repeat;
 mod array_union;
 mod bround;
 mod byte_lengths;
+mod central_moment;
 mod cardinality;
 mod collect_aggregates;
 mod concat;
@@ -17050,6 +17051,8 @@ impl NativeSession {
         );
         context.deregister_udaf("try_avg");
         context.register_udaf(AggregateUDF::new_from_impl(try_avg::TryAvgFunction::new()));
+        context.register_udaf(central_moment::skewness());
+        context.register_udaf(central_moment::kurtosis());
         // Spark exposes `variance` as an alias of sample variance. DataFusion
         // registers `var`/`var_samp` but omits this Spark SQL name.
         context.deregister_udaf("var");
