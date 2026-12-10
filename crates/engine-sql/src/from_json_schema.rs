@@ -216,6 +216,12 @@ fn parse_json_array_with_options(
     }
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn parse_json_array(input: Option<&str>, schema: &JsonSchema) -> Result<ArrayRef, String> {
+    parse_json_array_with_options(input, schema, JsonParseOptions::default())
+}
+
 fn normalize_single_quoted_json(input: &str) -> String {
     let characters = input.chars().collect::<Vec<_>>();
     let mut output = String::with_capacity(input.len());
@@ -1522,7 +1528,9 @@ impl<'a> DdlParser<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_json_value, parse_spark_json_schema, JsonSchema};
+    use super::{
+        normalize_unquoted_control_chars, parse_json_value, parse_spark_json_schema, JsonSchema,
+    };
     use serde_json::json;
 
     #[test]
@@ -1599,5 +1607,16 @@ mod tests {
         assert!(parse_spark_json_schema("struct<a:timestamp>").is_err());
         assert!(parse_spark_json_schema("map<int,string>").is_err());
         assert!(parse_spark_json_schema("array<string> extra").is_err());
+    }
+
+    #[test]
+    fn allow_unquoted_control_chars_accepts_all_ascii_controls_inside_strings() {
+        let controls = (0_u8..=31).map(char::from).collect::<String>();
+        let input = format!(r#"{{"text":"a{controls}b"}}"#);
+        let normalized = normalize_unquoted_control_chars(&input, true);
+        let parsed: serde_json::Value = serde_json::from_str(&normalized)
+            .expect("all raw ASCII controls should be escaped inside JSON strings");
+        assert_eq!(parsed["text"], format!("a{controls}b"));
+        assert_eq!(normalize_unquoted_control_chars(&input, false), input);
     }
 }
