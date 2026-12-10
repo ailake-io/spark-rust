@@ -13,8 +13,9 @@ use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
     Volatility,
 };
+use fancy_regex::Regex;
 use std::sync::Arc;
-use url::{ParseError, Url};
+use url::Url;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Mode {
@@ -164,11 +165,16 @@ fn extract(
     value: &str,
     part: &str,
     key: Option<&str>,
-) -> std::result::Result<Option<String>, ParseError> {
+) -> std::result::Result<Option<String>, String> {
+    // Spark's three-argument evaluator only extracts a value for QUERY; for
+    // any other part it returns NULL before evaluating the URL components.
+    if key.is_some() && !part.eq_ignore_ascii_case("QUERY") {
+        return Ok(None);
+    }
     // Spark delegates to its URL evaluator, which parses an absolute URL.
     // Do not resolve relative references against a synthetic base: that would
     // accept inputs rejected by Spark's URL constructor.
-    let parsed = Url::parse(value)?;
+    let parsed = Url::parse(value).map_err(|error| error.to_string())?;
     let component = match part.to_ascii_uppercase().as_str() {
         "AUTHORITY" => {
             let authority = parsed.authority();
@@ -182,10 +188,10 @@ fn extract(
         "PATH" => return Ok(Some(path_part(value, &parsed))),
         "PROTOCOL" => parsed.scheme().to_owned(),
         "QUERY" => {
-            return Ok(match key {
-                Some(key) => query_value(parsed.query(), key).map(str::to_owned),
-                None => parsed.query().map(str::to_owned),
-            });
+            return match key {
+                Some(key) => query_value(parsed.query(), key),
+                None => Ok(parsed.query().map(str::to_owned)),
+            };
         }
         "REF" => return Ok(parsed.fragment().map(str::to_owned)),
         "USERINFO" => {
@@ -202,14 +208,19 @@ fn extract(
     Ok(Some(component))
 }
 
-fn query_value<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
-    query.and_then(|query| {
-        query
-            .split('&')
-            .filter_map(|pair| pair.split_once('='))
-            .find(|(query_key, _)| *query_key == key)
-            .map(|(_, value)| value)
-    })
+fn query_value(query: Option<&str>, key: &str) -> std::result::Result<Option<String>, String> {
+    let Some(query) = query else {
+        return Ok(None);
+    };
+    // Spark 4.3 compiles the supplied key directly into `(&|^){key}=([^&]*)`
+    // and extracts capture group 2. Preserve that regex behavior: callers may
+    // intentionally use a pattern such as `a.` to match several query keys.
+    let pattern = Regex::new(&format!(r"(&|^){key}=([^&]*)"))
+        .map_err(|error| format!("invalid parse_url query key pattern: {error}"))?;
+    let captures = pattern
+        .captures(query)
+        .map_err(|error| format!("parse_url query key matching failed: {error}"))?;
+    Ok(captures.and_then(|captures| captures.get(2).map(|value| value.as_str().to_owned())))
 }
 
 fn path_part(value: &str, parsed: &Url) -> String {

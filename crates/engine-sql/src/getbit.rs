@@ -31,6 +31,20 @@ impl ScalarUDFImpl for GetBitFunction {
         &self.signature
     }
 
+    fn coerce_types(&self, argument_types: &[DataType]) -> Result<Vec<DataType>> {
+        let [value_type, position_type] = argument_types else {
+            return Err(DataFusionError::Plan(format!(
+                "getbit requires exactly 2 arguments, got {}",
+                argument_types.len()
+            )));
+        };
+        self.return_type(argument_types)?;
+        // Keep the source position type through planning. Spark 4.3's ANSI
+        // coercion rejects fractional-to-integral casts, while legacy mode
+        // allows numeric positions and truncates them to INT at evaluation.
+        Ok(vec![value_type.clone(), position_type.clone()])
+    }
+
     fn return_type(&self, argument_types: &[DataType]) -> Result<DataType> {
         let [value_type, position_type] = argument_types else {
             return Err(DataFusionError::Plan(format!(
@@ -46,12 +60,9 @@ impl ScalarUDFImpl for GetBitFunction {
                 "getbit expects an integral value, got {value_type}"
             )));
         }
-        if !matches!(
-            position_type,
-            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Null
-        ) {
+        if !is_numeric_position_type(position_type) {
             return Err(DataFusionError::Plan(format!(
-                "getbit expects an INT position, got {position_type}"
+                "getbit expects a numeric position coercible to INT, got {position_type}"
             )));
         }
         Ok(DataType::Int8)
@@ -85,6 +96,14 @@ impl ScalarUDFImpl for GetBitFunction {
         };
         let input_types = [value.data_type(), position.data_type()];
         self.return_type(&input_types)?;
+        if args.config_options.execution.enable_ansi_mode
+            && !is_integral_position_type(&input_types[1])
+        {
+            return Err(DataFusionError::Execution(format!(
+                "getbit expects an integral position in ANSI mode, got {}",
+                input_types[1]
+            )));
+        }
         let bit_width = match input_types[0] {
             DataType::Int8 => 8,
             DataType::Int16 => 16,
@@ -140,4 +159,24 @@ impl ScalarUDFImpl for GetBitFunction {
             Ok(ColumnarValue::Array(result))
         }
     }
+}
+
+fn is_integral_position_type(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 | DataType::Null
+    )
+}
+
+fn is_numeric_position_type(data_type: &DataType) -> bool {
+    is_integral_position_type(data_type)
+        || matches!(
+            data_type,
+            DataType::Float32
+                | DataType::Float64
+                | DataType::Decimal32(_, _)
+                | DataType::Decimal64(_, _)
+                | DataType::Decimal128(_, _)
+                | DataType::Decimal256(_, _)
+        )
 }

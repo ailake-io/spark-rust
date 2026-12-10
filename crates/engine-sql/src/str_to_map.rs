@@ -240,6 +240,9 @@ fn regex_split_first(input: &str, regex: &Regex) -> Result<(String, Option<Strin
             DataFusionError::Execution(format!("regex delimiter execution failed: {error}"))
         })?;
         if matched.start() == 0 && matched.end() == 0 {
+            // Java String.split ignores only a zero-width match at the start.
+            // A later zero-width match is still a separator (for example,
+            // splitting "abc" on "" with limit 2 yields ["a", "bc"]).
             continue;
         }
         return Ok((

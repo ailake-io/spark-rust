@@ -27,7 +27,7 @@ const MAX_ARROW_BYTES: usize = 128 * 1024 * 1024;
 const MAX_GROUPS: usize = 4_096;
 
 const PYTHON_COGROUP_MAP_SCRIPT: &str = r#"
-import contextlib, inspect, io, struct, sys
+import contextlib, inspect, io, os, struct, sys
 
 expected, eval_type, max_bytes = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 actual = f"{sys.version_info.major}.{sys.version_info.minor}"
@@ -52,7 +52,15 @@ def read_frame():
     return payload
 
 command = bytes.fromhex(sys.stdin.buffer.readline().rstrip(b"\n").decode("ascii"))
-loaded = cloudpickle.loads(command)
+saved_stdout_fd = os.dup(1)
+os.dup2(2, 1)
+try:
+    with contextlib.redirect_stdout(sys.stderr):
+        loaded = cloudpickle.loads(command)
+finally:
+    sys.stdout.flush()
+    os.dup2(saved_stdout_fd, 1)
+    os.close(saved_stdout_fd)
 function = loaded[0] if isinstance(loaded, tuple) else loaded
 left_ipc, right_ipc, key_ipc, schema_ipc = (read_frame() for _ in range(4))
 if sys.stdin.buffer.read(1): raise RuntimeError("unexpected trailing bytes in cogroup input")
@@ -102,21 +110,27 @@ def normalize_arrow(table):
 
 output = io.BytesIO()
 output_bytes = 0
-with contextlib.redirect_stdout(sys.stderr):
-    with pa.ipc.new_stream(output, output_schema) as writer:
-        result = function(key, left_input, right_input) if arity >= 3 else function(left_input, right_input)
-        if eval_type == 206:
-            batch = normalize(result)
-            output_bytes += batch.nbytes
-            if output_bytes > max_bytes: raise RuntimeError(f"cogroup output exceeds local limit of {max_bytes} bytes")
-            writer.write_batch(batch)
-        elif eval_type == 210:
-            table = normalize_arrow(result)
-            output_bytes += table.nbytes
-            if output_bytes > max_bytes: raise RuntimeError(f"cogroup output exceeds local limit of {max_bytes} bytes")
-            writer.write_table(table)
-        else:
-            raise RuntimeError(f"unsupported cogroup eval type {eval_type}")
+saved_stdout_fd = os.dup(1)
+os.dup2(2, 1)
+try:
+    with contextlib.redirect_stdout(sys.stderr):
+        with pa.ipc.new_stream(output, output_schema) as writer:
+            result = function(key, left_input, right_input) if arity >= 3 else function(left_input, right_input)
+            if eval_type == 206:
+                batch = normalize(result)
+                output_bytes += batch.nbytes
+                if output_bytes > max_bytes: raise RuntimeError(f"cogroup output exceeds local limit of {max_bytes} bytes")
+                writer.write_batch(batch)
+            elif eval_type == 210:
+                table = normalize_arrow(result)
+                output_bytes += table.nbytes
+                if output_bytes > max_bytes: raise RuntimeError(f"cogroup output exceeds local limit of {max_bytes} bytes")
+                writer.write_table(table)
+            else:
+                raise RuntimeError(f"unsupported cogroup eval type {eval_type}")
+finally:
+    os.dup2(saved_stdout_fd, 1)
+    os.close(saved_stdout_fd)
 sys.stdout.buffer.write(output.getvalue())
 "#;
 

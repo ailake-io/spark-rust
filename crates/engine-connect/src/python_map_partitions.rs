@@ -25,6 +25,7 @@ const MAX_RELATION_BATCHES: usize = 100_000;
 const PYTHON_MAP_PARTITIONS_SCRIPT: &str = r#"
 import contextlib
 import io
+import os
 import struct
 import sys
 from collections.abc import Iterator
@@ -62,7 +63,15 @@ def read_frame(stream):
     return payload
 
 command = bytes.fromhex(sys.stdin.buffer.readline().rstrip(b"\n").decode("ascii"))
-loaded = cloudpickle.loads(command)
+saved_stdout_fd = os.dup(1)
+os.dup2(2, 1)
+try:
+    with contextlib.redirect_stdout(sys.stderr):
+        loaded = cloudpickle.loads(command)
+finally:
+    sys.stdout.flush()
+    os.dup2(saved_stdout_fd, 1)
+    os.close(saved_stdout_fd)
 function = loaded[0] if isinstance(loaded, tuple) else loaded
 input_ipc = read_frame(sys.stdin.buffer)
 schema_ipc = read_frame(sys.stdin.buffer)
@@ -78,34 +87,40 @@ def input_batches():
         else:
             yield batch
 
-with contextlib.redirect_stdout(sys.stderr):
-    result = function(input_batches())
-    if not isinstance(result, Iterator):
-        raise TypeError("mapInArrow/mapInPandas function must return an iterator")
-    output = io.BytesIO()
-    output_bytes = 0
-    with pa.ipc.new_stream(output, output_schema) as writer:
-        for item in result:
-            if eval_type == 205:
-                if not isinstance(item, pd.DataFrame):
-                    raise TypeError(f"mapInPandas iterator returned {type(item).__name__}; expected pandas.DataFrame")
-                batch = pa.RecordBatch.from_pandas(item, schema=output_schema, preserve_index=False)
-                # `from_pandas` attaches a pandas metadata blob even when the
-                # declared Spark schema has no metadata. Return the schema
-                # declared by Connect, including its metadata, on the batch.
-                batch = batch.replace_schema_metadata(output_schema.metadata)
-            else:
-                if not isinstance(item, pa.RecordBatch):
-                    raise TypeError(f"mapInArrow iterator returned {type(item).__name__}; expected pyarrow.RecordBatch")
-                batch = item
-            if not batch.schema.equals(output_schema, check_metadata=True):
-                raise TypeError(f"mapInBatch returned schema {batch.schema}; expected {output_schema}")
-            output_bytes += batch.nbytes
-            if output_bytes > max_bytes:
-                raise RuntimeError(f"mapInBatch output exceeds local limit of {max_bytes} bytes")
-            writer.write_batch(batch)
-            if output.tell() > max_bytes:
-                raise RuntimeError(f"mapInBatch output exceeds local limit of {max_bytes} bytes")
+saved_stdout_fd = os.dup(1)
+os.dup2(2, 1)
+try:
+    with contextlib.redirect_stdout(sys.stderr):
+        result = function(input_batches())
+        if not isinstance(result, Iterator):
+            raise TypeError("mapInArrow/mapInPandas function must return an iterator")
+        output = io.BytesIO()
+        output_bytes = 0
+        with pa.ipc.new_stream(output, output_schema) as writer:
+            for item in result:
+                if eval_type == 205:
+                    if not isinstance(item, pd.DataFrame):
+                        raise TypeError(f"mapInPandas iterator returned {type(item).__name__}; expected pandas.DataFrame")
+                    batch = pa.RecordBatch.from_pandas(item, schema=output_schema, preserve_index=False)
+                    # `from_pandas` attaches a pandas metadata blob even when the
+                    # declared Spark schema has no metadata. Return the schema
+                    # declared by Connect, including its metadata, on the batch.
+                    batch = batch.replace_schema_metadata(output_schema.metadata)
+                else:
+                    if not isinstance(item, pa.RecordBatch):
+                        raise TypeError(f"mapInArrow iterator returned {type(item).__name__}; expected pyarrow.RecordBatch")
+                    batch = item
+                if not batch.schema.equals(output_schema, check_metadata=True):
+                    raise TypeError(f"mapInBatch returned schema {batch.schema}; expected {output_schema}")
+                output_bytes += batch.nbytes
+                if output_bytes > max_bytes:
+                    raise RuntimeError(f"mapInBatch output exceeds local limit of {max_bytes} bytes")
+                writer.write_batch(batch)
+                if output.tell() > max_bytes:
+                    raise RuntimeError(f"mapInBatch output exceeds local limit of {max_bytes} bytes")
+finally:
+    os.dup2(saved_stdout_fd, 1)
+    os.close(saved_stdout_fd)
 sys.stdout.buffer.write(output.getvalue())
 "#;
 

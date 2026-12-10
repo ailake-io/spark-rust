@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 engine-sql = { path = "../engine-sql" }
 datafusion.workspace = true
+datafusion-functions-window-common.workspace = true
 arrow-json.workspace = true
 prost = "0.14.6"
 prost-types = "0.14.6"

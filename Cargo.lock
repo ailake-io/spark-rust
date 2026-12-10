@@ -1823,6 +1823,7 @@ version = "0.1.0"
 dependencies = [
  "arrow-json 60.2.0",
  "datafusion",
+ "datafusion-functions-window-common",
  "engine-sql",
  "fancy-regex",
  "half",

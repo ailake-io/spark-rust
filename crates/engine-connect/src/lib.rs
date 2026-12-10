@@ -13,6 +13,7 @@ mod python_cogroup_map;
 mod python_group_map;
 mod python_map_partitions;
 mod python_udf;
+mod spark_first_last;
 mod spark_quantile;
 
 use datafusion::arrow::array::{
@@ -682,7 +683,14 @@ impl ConnectSession {
             .plan
             .as_ref()
             .ok_or_else(|| ConnectError::UnsupportedPlan("request has no plan".into()))?;
-        Ok(self.query_for_plan(plan).await?.collect().await?)
+        let query = self.query_for_plan(plan).await?;
+        let schema = query.arrow_schema();
+        let batches = query.collect().await?;
+        if batches.is_empty() {
+            Ok(vec![RecordBatch::new_empty(schema)])
+        } else {
+            Ok(batches)
+        }
     }
 
     /// Executa um plano como JSON lines por partição, para adapters locais de
@@ -2894,6 +2902,24 @@ impl ConnectSession {
                         ConnectError::UnsupportedPlan("Sample has no input".into())
                     })?;
                     let query = self.plan_relation(input).await?;
+                    let query = if sample.deterministic_order {
+                        let order = query
+                            .column_names()
+                            .into_iter()
+                            .map(|name| {
+                                Expr::Column(datafusion::common::Column::new_unqualified(name))
+                                    .sort(true, true)
+                            })
+                            .collect::<Vec<_>>();
+                        if order.is_empty() {
+                            return Err(ConnectError::UnsupportedPlan(
+                                "deterministic Sample requires at least one sortable column".into(),
+                            ));
+                        }
+                        query.sort(order).map_err(ConnectError::Sql)?
+                    } else {
+                        query
+                    };
                     let schema = query.arrow_schema();
                     let batches = query.collect_partitioned().await?;
                     let sampled = sample_arrow_batches(&schema, batches, sample)?;
@@ -3518,6 +3544,7 @@ impl ConnectSession {
                                 expression,
                                 &self.sql,
                                 &input_field_names,
+                                &input_schema,
                             )?),
                         }
                     }
@@ -3816,6 +3843,11 @@ impl ConnectSession {
                         let field = schema
                             .field_with_name(&name)
                             .expect("resolved NAReplace field must exist");
+                        let column = || {
+                            Expr::Column(datafusion::common::Column::new_unqualified(
+                                name.clone(),
+                            ))
+                        };
                         let mut builder: Option<
                             datafusion::logical_expr::conditional_expressions::CaseBuilder,
                         > = None;
@@ -3835,10 +3867,38 @@ impl ConnectSession {
                             {
                                 continue;
                             }
+                            let new_value = new_value
+                                .cast_to(field.data_type())
+                                .map_err(ConnectError::Sql)?;
                             let condition = if old_value.is_null() {
-                                col(&name).is_null()
+                                column().is_null()
+                            } else if matches!(
+                                &old_value,
+                                ScalarValue::Int8(_)
+                                    | ScalarValue::Int16(_)
+                                    | ScalarValue::Int32(_)
+                                    | ScalarValue::Int64(_)
+                                    | ScalarValue::UInt8(_)
+                                    | ScalarValue::UInt16(_)
+                                    | ScalarValue::UInt32(_)
+                                    | ScalarValue::UInt64(_)
+                                    | ScalarValue::Float16(_)
+                                    | ScalarValue::Float32(_)
+                                    | ScalarValue::Float64(_)
+                            ) {
+                                // Spark normalizes numeric replacement keys to DOUBLE before
+                                // comparing, so values beyond f64's exact integer range can
+                                // intentionally collide with adjacent integer values.
+                                let old_value = old_value
+                                    .cast_to(&ArrowDataType::Float64)
+                                    .map_err(ConnectError::Sql)?;
+                                let input_value = datafusion::logical_expr::expr_fn::cast(
+                                    column(),
+                                    ArrowDataType::Float64,
+                                );
+                                input_value.eq(lit(old_value))
                             } else {
-                                col(&name).eq(lit(old_value))
+                                column().eq(lit(old_value))
                             };
                             builder = Some(match builder.take() {
                                 Some(mut current) => current.when(condition, lit(new_value)),
@@ -3850,7 +3910,7 @@ impl ConnectSession {
                         }
                         if let Some(mut builder) = builder {
                             let expression =
-                                builder.otherwise(col(&name)).map_err(ConnectError::Sql)?;
+                                builder.otherwise(column()).map_err(ConnectError::Sql)?;
                             query = query
                                 .with_column(&name, expression)
                                 .map_err(ConnectError::Sql)?;
@@ -3907,6 +3967,31 @@ impl ConnectSession {
                         ConnectError::UnsupportedPlan("Deduplicate has no input".into())
                     })?;
                     let query = self.plan_relation(input).await?;
+                    // Connect distinguishes dropDuplicates() (all columns) from
+                    // dropDuplicates([]) (an explicit, empty key set). An empty
+                    // key set is a global aggregate of First(value) expressions,
+                    // which yields one row even for an empty input.
+                    if deduplicate.column_names.is_empty()
+                        && deduplicate.all_columns_as_keys != Some(true)
+                    {
+                        let fields = query.arrow_schema();
+                        let aggregates = fields
+                            .fields()
+                            .iter()
+                            .map(|field| {
+                                aggregate_functions::first_value(
+                                    Expr::Column(datafusion::common::Column::new_unqualified(
+                                        field.name().clone(),
+                                    )),
+                                    vec![],
+                                )
+                                .alias(field.name())
+                            })
+                            .collect();
+                        return query
+                            .aggregate(vec![], aggregates)
+                            .map_err(ConnectError::Sql);
+                    }
                     let case_sensitive = self
                         .sql
                         .get_spark_config("spark.sql.caseSensitive")
@@ -3980,16 +4065,26 @@ impl ConnectSession {
                             .sql
                             .get_spark_config("spark.sql.caseSensitive")
                             .is_some_and(|value| value.eq_ignore_ascii_case("true"));
-                        let (left, right) =
-                            align_union_by_name(&left, &right, case_sensitive, allow_missing)?;
+                        let (left, right) = align_union_by_name(
+                            &self.sql,
+                            &left,
+                            &right,
+                            case_sensitive,
+                            allow_missing,
+                        )?;
+                        let (left, right) = coerce_set_operation_common_types(left, right)?;
                         return if all {
                             left.union(&right).map_err(ConnectError::Sql)
                         } else {
                             left.union_distinct(&right).map_err(ConnectError::Sql)
                         };
                     }
+                    let (left, right) = coerce_set_operation_common_types(left, right)?;
                     match set_op.set_op_type {
-                        1 if all => left.intersect(&right).map_err(ConnectError::Sql),
+                        1 if all => {
+                            set_operation_all(&self.sql, left, right, SetOperationAll::Intersect)
+                                .await
+                        }
                         1 => left.intersect_distinct(&right).map_err(ConnectError::Sql),
                         2 if by_name && all => {
                             left.union_by_name(&right).map_err(ConnectError::Sql)
@@ -3999,7 +4094,9 @@ impl ConnectSession {
                             .map_err(ConnectError::Sql),
                         2 if all => left.union(&right).map_err(ConnectError::Sql),
                         2 => left.union_distinct(&right).map_err(ConnectError::Sql),
-                        3 if all => left.except(&right).map_err(ConnectError::Sql),
+                        3 if all => {
+                            set_operation_all(&self.sql, left, right, SetOperationAll::Except).await
+                        }
                         3 => left.except_distinct(&right).map_err(ConnectError::Sql),
                         kind => Err(ConnectError::UnsupportedPlan(format!(
                             "set operation type {kind} is not supported"
@@ -4228,52 +4325,187 @@ impl ConnectSession {
                             .map_err(ConnectError::Sql);
                     }
 
+                    let case_sensitive = self
+                        .sql
+                        .get_spark_config("spark.sql.caseSensitive")
+                        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+                    let left_schema = left.arrow_schema();
+                    let right_schema = right.arrow_schema();
+                    let left_keys = resolve_connect_columns(
+                        &left_schema,
+                        &join.using_columns,
+                        case_sensitive,
+                        "join",
+                    )?;
+                    let right_keys = resolve_connect_columns(
+                        &right_schema,
+                        &join.using_columns,
+                        case_sensitive,
+                        "join",
+                    )?;
+
                     // DataFusion's DataFrame::join retains both key columns for
                     // its key-list API. Spark Connect `using_columns` exposes a
                     // single key, followed by the left and right non-key columns.
                     let left_names = left.column_names();
                     let right_names = right.column_names();
+                    let key_common_types = left_keys
+                        .iter()
+                        .zip(&right_keys)
+                        .map(|(left_key, right_key)| {
+                            let left_type = left_schema
+                                .field_with_name(left_key)
+                                .map_err(|error| ConnectError::UnsupportedPlan(error.to_string()))?
+                                .data_type();
+                            let right_type = right_schema
+                                .field_with_name(right_key)
+                                .map_err(|error| ConnectError::UnsupportedPlan(error.to_string()))?
+                                .data_type();
+                            Ok(if left_type == right_type {
+                                Some(left_type.clone())
+                            } else if is_spark_numeric_setop_type(left_type)
+                                && is_spark_numeric_setop_type(right_type)
+                            {
+                                datafusion::logical_expr::binary::type_union_coercion(
+                                    left_type, right_type,
+                                )
+                            } else {
+                                None
+                            })
+                        })
+                        .collect::<Result<Vec<_>, ConnectError>>()?;
+                    let mut occupied_names = left_names
+                        .iter()
+                        .chain(&right_names)
+                        .cloned()
+                        .collect::<std::collections::HashSet<_>>();
+                    let join_key_names = (0..left_keys.len())
+                        .map(|index| {
+                            let base = format!("__spark_connect_join_key_{index}");
+                            let mut candidate = base.clone();
+                            let mut suffix = 0usize;
+                            while !occupied_names.insert(candidate.clone()) {
+                                suffix += 1;
+                                candidate = format!("{base}_{suffix}");
+                            }
+                            candidate
+                        })
+                        .collect::<Vec<_>>();
+                    let left_join_projection = left_names
+                        .iter()
+                        .map(|name| {
+                            let key_index = left_keys.iter().position(|key| key == name);
+                            let mut expression = Expr::Column(
+                                datafusion::common::Column::new_unqualified(name.clone()),
+                            );
+                            if let Some(index) = key_index {
+                                if let Some(data_type) = &key_common_types[index] {
+                                    expression = datafusion::logical_expr::expr_fn::cast(
+                                        expression,
+                                        data_type.clone(),
+                                    );
+                                }
+                                expression.alias(join_key_names[index].clone())
+                            } else {
+                                expression.alias(name.clone())
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    let right_join_projection = right_names
+                        .iter()
+                        .map(|name| {
+                            let key_index = right_keys.iter().position(|key| key == name);
+                            let mut expression = Expr::Column(
+                                datafusion::common::Column::new_unqualified(name.clone()),
+                            );
+                            if let Some(index) = key_index {
+                                if let Some(data_type) = &key_common_types[index] {
+                                    expression = datafusion::logical_expr::expr_fn::cast(
+                                        expression,
+                                        data_type.clone(),
+                                    );
+                                }
+                                expression.alias(join_key_names[index].clone())
+                            } else {
+                                expression.alias(name.clone())
+                            }
+                        })
+                        .collect::<Vec<_>>();
                     const LEFT_JOIN_ALIAS: &str = "__spark_connect_join_left";
                     const RIGHT_JOIN_ALIAS: &str = "__spark_connect_join_right";
-                    let left_for_join = left.alias(LEFT_JOIN_ALIAS)?;
-                    let right_for_join = right.alias(RIGHT_JOIN_ALIAS)?;
+                    let left_for_join = left
+                        .select(left_join_projection)
+                        .map_err(ConnectError::Sql)?
+                        .alias(LEFT_JOIN_ALIAS)?;
+                    let right_for_join = right
+                        .select(right_join_projection)
+                        .map_err(ConnectError::Sql)?
+                        .alias(RIGHT_JOIN_ALIAS)?;
+                    let left_key_refs = join_key_names
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>();
+                    let right_key_refs = join_key_names
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>();
                     let joined = left_for_join.join_using(
                         &right_for_join,
                         join_type,
-                        &columns,
-                        &columns,
+                        &left_key_refs,
+                        &right_key_refs,
                         condition,
                     )?;
-                    let using_names: std::collections::HashSet<&str> =
-                        columns.iter().copied().collect();
+                    let qualified_column = |relation: &str, name: &str| {
+                        Expr::Column(datafusion::common::Column::new(
+                            Some(relation),
+                            name.to_owned(),
+                        ))
+                    };
+                    let left_using_names = left_keys
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<std::collections::HashSet<_>>();
+                    let right_using_names = right_keys
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<std::collections::HashSet<_>>();
                     let left_only_join = matches!(join.join_type, 5 | 6);
                     let mut projection =
-                        Vec::with_capacity(columns.len() + left_names.len() + right_names.len());
-                    for name in &columns {
-                        let left_key = col(format!("{LEFT_JOIN_ALIAS}.{name}"));
-                        let right_key = col(format!("{RIGHT_JOIN_ALIAS}.{name}"));
+                        Vec::with_capacity(left_keys.len() + left_names.len() + right_names.len());
+                    for (index, (left_name, _right_name)) in
+                        left_keys.iter().zip(&right_keys).enumerate()
+                    {
+                        let join_key_name = &join_key_names[index];
+                        let left_key = qualified_column(LEFT_JOIN_ALIAS, join_key_name);
+                        let right_key = qualified_column(RIGHT_JOIN_ALIAS, join_key_name);
                         let output_key = match join.join_type {
                             2 => scalar_functions::coalesce(vec![left_key, right_key]),
                             4 => right_key,
                             _ => left_key,
                         };
-                        projection.push(output_key.alias((*name).to_owned()));
+                        let output_name = left_schema
+                            .field_with_name(left_name)
+                            .map_err(|error| ConnectError::UnsupportedPlan(error.to_string()))?
+                            .name()
+                            .clone();
+                        projection.push(output_key.alias(output_name));
                     }
                     projection.extend(
                         left_names
                             .iter()
-                            .filter(|name| !using_names.contains(name.as_str()))
+                            .filter(|name| !left_using_names.contains(name.as_str()))
                             .map(|name| {
-                                col(format!("{LEFT_JOIN_ALIAS}.{name}")).alias(name.clone())
+                                qualified_column(LEFT_JOIN_ALIAS, name).alias(name.clone())
                             }),
                     );
                     if !left_only_join {
                         projection.extend(
                             right_names
                                 .iter()
-                                .filter(|name| !using_names.contains(name.as_str()))
+                                .filter(|name| !right_using_names.contains(name.as_str()))
                                 .map(|name| {
-                                    col(format!("{RIGHT_JOIN_ALIAS}.{name}")).alias(name.clone())
+                                    qualified_column(RIGHT_JOIN_ALIAS, name).alias(name.clone())
                                 }),
                         );
                     }
@@ -4490,6 +4722,7 @@ fn resolve_connect_columns(
 }
 
 fn align_union_by_name(
+    session: &NativeSession,
     left: &NativeQuery,
     right: &NativeQuery,
     case_sensitive: bool,
@@ -4570,24 +4803,487 @@ fn align_union_by_name(
         ));
     }
 
-    let project = |is_left: bool| {
-        output_columns
-            .iter()
-            .map(|(output_name, left_name, right_name, data_type)| {
-                let source_name = if is_left { left_name } else { right_name };
-                let expression = match source_name {
-                    Some(name) => col(name),
-                    None => datafusion::logical_expr::expr_fn::cast(
-                        lit(ScalarValue::Null),
-                        data_type.clone(),
-                    ),
-                };
-                expression.alias(output_name.clone())
-            })
-            .collect::<Vec<_>>()
+    let mut left_projection = Vec::with_capacity(output_columns.len());
+    let mut right_projection = Vec::with_capacity(output_columns.len());
+    for (output_name, left_name, right_name, data_type) in output_columns {
+        let (left_expression, right_expression) = match (left_name, right_name) {
+            (Some(left_name), Some(right_name)) => {
+                let left_field = left_schema.field_with_name(&left_name)?;
+                let right_field = right_schema.field_with_name(&right_name)?;
+                let left_expression = Expr::Column(
+                    datafusion::common::Column::new_unqualified(left_name),
+                );
+                let right_expression = Expr::Column(
+                    datafusion::common::Column::new_unqualified(right_name),
+                );
+                let (left_expression, right_expression, _) = align_union_by_name_values(
+                    session,
+                    left_expression,
+                    right_expression,
+                    left_field.data_type(),
+                    right_field.data_type(),
+                    case_sensitive,
+                    allow_missing,
+                )?;
+                (left_expression, right_expression)
+            }
+            (Some(left_name), None) => (
+                Expr::Column(datafusion::common::Column::new_unqualified(left_name)),
+                datafusion::logical_expr::expr_fn::cast(
+                    lit(ScalarValue::Null),
+                    data_type.clone(),
+                ),
+            ),
+            (None, Some(right_name)) => (
+                datafusion::logical_expr::expr_fn::cast(
+                    lit(ScalarValue::Null),
+                    data_type,
+                ),
+                Expr::Column(datafusion::common::Column::new_unqualified(right_name)),
+            ),
+            (None, None) => unreachable!("union output field must have a source"),
+        };
+        left_projection.push(left_expression.alias(output_name.clone()));
+        right_projection.push(right_expression.alias(output_name));
+    }
+
+    Ok((
+        left.select(left_projection)?,
+        right.select(right_projection)?,
+    ))
+}
+
+fn align_union_by_name_values(
+    session: &NativeSession,
+    left_expression: Expr,
+    right_expression: Expr,
+    left_type: &ArrowDataType,
+    right_type: &ArrowDataType,
+    case_sensitive: bool,
+    allow_missing: bool,
+) -> Result<(Expr, Expr, ArrowDataType), ConnectError> {
+    let (
+        ArrowDataType::Struct(left_fields),
+        ArrowDataType::Struct(right_fields),
+    ) = (left_type, right_type)
+    else {
+        let common_type = if left_type == right_type {
+            left_type.clone()
+        } else if left_type == &ArrowDataType::Null {
+            right_type.clone()
+        } else if right_type == &ArrowDataType::Null {
+            left_type.clone()
+        } else {
+            datafusion::logical_expr::binary::type_union_coercion(left_type, right_type)
+                .ok_or_else(|| {
+                    ConnectError::UnsupportedPlan(format!(
+                        "UNION BY NAME cannot coerce nested field types {left_type} and {right_type}"
+                    ))
+                })?
+        };
+        let left_expression = if left_type == &common_type {
+            left_expression
+        } else {
+            datafusion::logical_expr::expr_fn::cast(left_expression, common_type.clone())
+        };
+        let right_expression = if right_type == &common_type {
+            right_expression
+        } else {
+            datafusion::logical_expr::expr_fn::cast(right_expression, common_type.clone())
+        };
+        return Ok((left_expression, right_expression, common_type));
     };
 
-    Ok((left.select(project(true))?, right.select(project(false))?))
+    let left_fields = left_fields.iter().collect::<Vec<_>>();
+    let right_fields = right_fields.iter().collect::<Vec<_>>();
+    let mut aligned_fields = Vec::<(String, Option<usize>, Option<usize>)>::new();
+    let mut right_used = std::collections::HashSet::new();
+
+    for (left_index, left_field) in left_fields.iter().enumerate() {
+        let matches = right_fields
+            .iter()
+            .enumerate()
+            .filter(|(_, right_field)| {
+                spark_identifier_matches(left_field.name(), right_field.name(), case_sensitive)
+            })
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        match matches.as_slice() {
+            [right_index] => {
+                if !right_used.insert(*right_index) {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "UNION BY NAME cannot resolve ambiguous nested field {:?}",
+                        left_field.name()
+                    )));
+                }
+                aligned_fields.push((
+                    left_field.name().clone(),
+                    Some(left_index),
+                    Some(*right_index),
+                ));
+            }
+            [] if allow_missing => aligned_fields.push((
+                left_field.name().clone(),
+                Some(left_index),
+                None,
+            )),
+            [] => {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "UNION BY NAME requires matching nested struct fields; missing {:?}",
+                    left_field.name()
+                )));
+            }
+            _ => {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "UNION BY NAME cannot resolve ambiguous nested field {:?}",
+                    left_field.name()
+                )));
+            }
+        }
+    }
+
+    for (right_index, right_field) in right_fields.iter().enumerate() {
+        if right_used.contains(&right_index) {
+            continue;
+        }
+        if !allow_missing {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "UNION BY NAME requires matching nested struct fields; extra {:?}",
+                right_field.name()
+            )));
+        }
+        aligned_fields.push((right_field.name().clone(), None, Some(right_index)));
+    }
+
+    let mut output_fields = Vec::with_capacity(aligned_fields.len());
+    let mut left_named_args = Vec::with_capacity(aligned_fields.len() * 2);
+    let mut right_named_args = Vec::with_capacity(aligned_fields.len() * 2);
+    for (name, left_index, right_index) in aligned_fields {
+        let left_field = left_index.map(|index| left_fields[index]);
+        let right_field = right_index.map(|index| right_fields[index]);
+        let (left_value, right_value, common_type, nullable) = match (left_field, right_field) {
+            (Some(left_field), Some(right_field)) => {
+                let left_value = session
+                    .call_native_function(
+                        "get_field",
+                        vec![left_expression.clone(), lit(left_field.name().clone())],
+                    )
+                    .map_err(ConnectError::Sql)?;
+                let right_value = session
+                    .call_native_function(
+                        "get_field",
+                        vec![right_expression.clone(), lit(right_field.name().clone())],
+                    )
+                    .map_err(ConnectError::Sql)?;
+                let (left_value, right_value, common_type) = align_union_by_name_values(
+                    session,
+                    left_value,
+                    right_value,
+                    left_field.data_type(),
+                    right_field.data_type(),
+                    case_sensitive,
+                    allow_missing,
+                )?;
+                (
+                    left_value,
+                    right_value,
+                    common_type,
+                    left_field.is_nullable() || right_field.is_nullable(),
+                )
+            }
+            (Some(left_field), None) => {
+                let left_value = session
+                    .call_native_function(
+                        "get_field",
+                        vec![left_expression.clone(), lit(left_field.name().clone())],
+                    )
+                    .map_err(ConnectError::Sql)?;
+                let right_value = datafusion::logical_expr::expr_fn::cast(
+                    lit(ScalarValue::Null),
+                    left_field.data_type().clone(),
+                );
+                (
+                    left_value,
+                    right_value,
+                    left_field.data_type().clone(),
+                    true,
+                )
+            }
+            (None, Some(right_field)) => {
+                let left_value = datafusion::logical_expr::expr_fn::cast(
+                    lit(ScalarValue::Null),
+                    right_field.data_type().clone(),
+                );
+                let right_value = session
+                    .call_native_function(
+                        "get_field",
+                        vec![right_expression.clone(), lit(right_field.name().clone())],
+                    )
+                    .map_err(ConnectError::Sql)?;
+                (
+                    left_value,
+                    right_value,
+                    right_field.data_type().clone(),
+                    true,
+                )
+            }
+            (None, None) => unreachable!("aligned nested field must have a source"),
+        };
+        output_fields.push(Field::new(name.clone(), common_type.clone(), nullable));
+        left_named_args.push(lit(name.clone()));
+        left_named_args.push(left_value);
+        right_named_args.push(lit(name));
+        right_named_args.push(right_value);
+    }
+
+    let output_type = ArrowDataType::Struct(output_fields.into());
+    let left_struct = session
+        .call_native_function("named_struct", left_named_args)
+        .map_err(ConnectError::Sql)?;
+    let right_struct = session
+        .call_native_function("named_struct", right_named_args)
+        .map_err(ConnectError::Sql)?;
+    let typed_null = || {
+        datafusion::logical_expr::expr_fn::cast(lit(ScalarValue::Null), output_type.clone())
+    };
+    let left_struct = datafusion::logical_expr::expr_fn::when(
+        left_expression.clone().is_null(),
+        typed_null(),
+    )
+    .otherwise(left_struct)
+    .map_err(ConnectError::Sql)?;
+    let right_struct = datafusion::logical_expr::expr_fn::when(
+        right_expression.clone().is_null(),
+        typed_null(),
+    )
+    .otherwise(right_struct)
+    .map_err(ConnectError::Sql)?;
+    let left_struct = datafusion::logical_expr::expr_fn::cast(left_struct, output_type.clone());
+    let right_struct = datafusion::logical_expr::expr_fn::cast(right_struct, output_type.clone());
+    Ok((left_struct, right_struct, output_type))
+}
+
+/// Spark widens set-operation columns to their common type before applying
+/// UNION, INTERSECT, or EXCEPT. DataFusion's set-operation logical nodes can
+/// infer loose output types, but INTERSECT/EXCEPT need normalized inputs too.
+fn coerce_set_operation_common_types(
+    left: NativeQuery,
+    right: NativeQuery,
+) -> Result<(NativeQuery, NativeQuery), ConnectError> {
+    let left_schema = left.arrow_schema();
+    let right_schema = right.arrow_schema();
+    if left_schema.fields().len() != right_schema.fields().len() {
+        return Ok((left, right));
+    }
+
+    let common_types = left_schema
+        .fields()
+        .iter()
+        .zip(right_schema.fields())
+        .map(|(left, right)| {
+            let left_type = left.data_type();
+            let right_type = right.data_type();
+            let common_type = if is_spark_numeric_setop_type(left_type)
+                && is_spark_numeric_setop_type(right_type)
+            {
+                datafusion::logical_expr::binary::type_union_coercion(left_type, right_type)
+            } else if left_type == &ArrowDataType::Null && right_type != &ArrowDataType::Null {
+                Some(right_type.clone())
+            } else if right_type == &ArrowDataType::Null && left_type != &ArrowDataType::Null {
+                Some(left_type.clone())
+            } else {
+                None
+            };
+            common_type.filter(|common_type| common_type != left_type || common_type != right_type)
+        })
+        .collect::<Vec<_>>();
+    if !common_types.iter().any(Option::is_some) {
+        return Ok((left, right));
+    }
+
+    let left_projection = left_schema
+        .fields()
+        .iter()
+        .zip(&common_types)
+        .map(|(field, common_type)| {
+            let expression = Expr::Column(datafusion::common::Column::new_unqualified(
+                field.name().clone(),
+            ));
+            let expression = common_type
+                .as_ref()
+                .map_or(expression.clone(), |data_type| {
+                    datafusion::logical_expr::expr_fn::cast(expression, data_type.clone())
+                });
+            expression.alias(field.name())
+        })
+        .collect::<Vec<_>>();
+    let right_projection = right_schema
+        .fields()
+        .iter()
+        .zip(left_schema.fields())
+        .zip(&common_types)
+        .map(|((right_field, left_field), common_type)| {
+            let expression = Expr::Column(datafusion::common::Column::new_unqualified(
+                right_field.name().clone(),
+            ));
+            let expression = common_type
+                .as_ref()
+                .map_or(expression.clone(), |data_type| {
+                    datafusion::logical_expr::expr_fn::cast(expression, data_type.clone())
+                });
+            expression.alias(left_field.name())
+        })
+        .collect::<Vec<_>>();
+
+    Ok((
+        left.select(left_projection)?,
+        right.select(right_projection)?,
+    ))
+}
+
+fn is_spark_numeric_setop_type(data_type: &ArrowDataType) -> bool {
+    matches!(
+        data_type,
+        ArrowDataType::Int8
+            | ArrowDataType::Int16
+            | ArrowDataType::Int32
+            | ArrowDataType::Int64
+            | ArrowDataType::Float32
+            | ArrowDataType::Float64
+            | ArrowDataType::Decimal128(_, _)
+    )
+}
+
+#[derive(Clone, Copy)]
+enum SetOperationAll {
+    Intersect,
+    Except,
+}
+
+/// DataFusion's current ALL implementations do not match Spark's multiset
+/// multiplicities for duplicate rows, including nullable keys. Materialize the two local
+/// inputs, compute multiset counts with NULLs treated as equal, and emit the
+/// appropriate number of original left-side rows.
+async fn set_operation_all(
+    session: &NativeSession,
+    left: NativeQuery,
+    right: NativeQuery,
+    operation: SetOperationAll,
+) -> Result<NativeQuery, ConnectError> {
+    use datafusion::arrow::array::UInt32Array;
+    use datafusion::arrow::compute::take;
+
+    let schema = left.arrow_schema();
+    let right_schema = right.arrow_schema();
+    if schema.fields().len() != right_schema.fields().len() {
+        return Err(ConnectError::UnsupportedPlan(
+            "set operation inputs must have the same number of columns".into(),
+        ));
+    }
+    for (left_field, right_field) in schema.fields().iter().zip(right_schema.fields()) {
+        if left_field.data_type() != right_field.data_type() {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "set operation common type coercion is unsupported for {} and {}",
+                left_field.data_type(),
+                right_field.data_type()
+            )));
+        }
+    }
+    let left_partitions = left.collect_partitioned().await?;
+    let right_partitions = right.collect_partitioned().await?;
+    let mut left_counts = HashMap::<Vec<ScalarValue>, usize>::new();
+    let mut right_counts = HashMap::<Vec<ScalarValue>, usize>::new();
+
+    for batch in left_partitions.iter().flatten() {
+        for row in 0..batch.num_rows() {
+            let key = set_operation_row_key(batch, row)?;
+            let count = left_counts.entry(key).or_default();
+            *count = count.checked_add(1).ok_or_else(|| {
+                ConnectError::UnsupportedPlan("set-operation row count overflow".into())
+            })?;
+        }
+    }
+    for batch in right_partitions.iter().flatten() {
+        for row in 0..batch.num_rows() {
+            let key = set_operation_row_key(batch, row)?;
+            let count = right_counts.entry(key).or_default();
+            *count = count.checked_add(1).ok_or_else(|| {
+                ConnectError::UnsupportedPlan("set-operation row count overflow".into())
+            })?;
+        }
+    }
+
+    let mut remaining = left_counts
+        .into_iter()
+        .filter_map(|(key, left_count)| {
+            let right_count = right_counts.get(&key).copied().unwrap_or(0);
+            let output_count = match operation {
+                SetOperationAll::Intersect => left_count.min(right_count),
+                SetOperationAll::Except => left_count.saturating_sub(right_count),
+            };
+            (output_count > 0).then_some((key, output_count))
+        })
+        .collect::<HashMap<_, _>>();
+
+    let mut output_partitions = Vec::with_capacity(left_partitions.len());
+    for partition in left_partitions {
+        let mut output_batches = Vec::new();
+        for batch in partition {
+            let mut selected_rows = Vec::new();
+            for row in 0..batch.num_rows() {
+                let key = set_operation_row_key(&batch, row)?;
+                if let Some(count) = remaining.get_mut(&key) {
+                    if *count > 0 {
+                        selected_rows.push(u32::try_from(row).map_err(|_| {
+                            ConnectError::UnsupportedPlan(
+                                "set-operation batch exceeds Arrow index range".into(),
+                            )
+                        })?);
+                        *count -= 1;
+                    }
+                }
+            }
+            if selected_rows.is_empty() {
+                continue;
+            }
+            let indices = UInt32Array::from(selected_rows);
+            let columns = batch
+                .columns()
+                .iter()
+                .map(|column| take(column.as_ref(), &indices, None))
+                .collect::<Result<Vec<_>, _>>()?;
+            output_batches.push(RecordBatch::try_new(Arc::clone(&schema), columns)?);
+        }
+        output_partitions.push(output_batches);
+    }
+
+    session
+        .read_batches(schema, output_partitions)
+        .map_err(ConnectError::Sql)
+}
+
+fn set_operation_row_key(
+    batch: &RecordBatch,
+    row: usize,
+) -> Result<Vec<ScalarValue>, ConnectError> {
+    batch
+        .columns()
+        .iter()
+        .map(|column| {
+            let value = ScalarValue::try_from_array(column, row).map_err(ConnectError::from)?;
+            Ok(canonicalize_set_operation_value(value))
+        })
+        .collect()
+}
+
+fn canonicalize_set_operation_value(value: ScalarValue) -> ScalarValue {
+    match value {
+        ScalarValue::Float32(Some(value)) if value.is_nan() => ScalarValue::Float32(Some(f32::NAN)),
+        ScalarValue::Float32(Some(value)) if value == 0.0 => ScalarValue::Float32(Some(0.0)),
+        ScalarValue::Float64(Some(value)) if value.is_nan() => ScalarValue::Float64(Some(f64::NAN)),
+        ScalarValue::Float64(Some(value)) if value == 0.0 => ScalarValue::Float64(Some(0.0)),
+        value => value,
+    }
 }
 
 fn spark_identifier_matches(left: &str, right: &str, case_sensitive: bool) -> bool {
@@ -4750,6 +5446,9 @@ fn format_show_string(
 }
 
 fn na_fill_compatible(value: &ScalarValue, target: &ArrowDataType) -> bool {
+    if value.is_null() {
+        return true;
+    }
     match value {
         ScalarValue::Boolean(_) => matches!(target, ArrowDataType::Boolean),
         ScalarValue::Utf8(_) | ScalarValue::LargeUtf8(_) => matches!(
@@ -5894,18 +6593,16 @@ fn sample_arrow_batches(
     let mut java_rng = JavaRandom::new(seed);
     let mut output = Vec::with_capacity(partitions.len());
     for (partition_index, batches) in partitions.into_iter().enumerate() {
-        // Spark's randomSplit uses seed + partition index; ordinary sample derives
-        // a distinct partition seed from java.util.Random(seed).
-        let partition_seed = if sample.deterministic_order {
-            seed.wrapping_add(partition_index as i64)
-        } else {
+        // Spark SQL SampleExec seeds BernoulliCellSampler with seed + partition
+        // index. With replacement it uses PartitionwiseSampledRDD, which assigns
+        // per-partition seeds from java.util.Random(seed).
+        let partition_seed = if with_replacement {
             java_rng.next_long()
+        } else {
+            seed.wrapping_add(partition_index as i64)
         };
         let mut rng = SparkXorShiftRandom::new(partition_seed);
         let fraction = upper - lower;
-        let mut bernoulli_gap =
-            (!with_replacement && !sample.deterministic_order && fraction > 0.0 && fraction <= 0.4)
-                .then(|| GapSampling::new(fraction, &mut rng));
         let mut poisson_gap = (with_replacement && fraction > 0.0 && fraction <= 0.4)
             .then(|| GapSamplingReplacement::new(fraction, &mut rng));
         let mut output_partition = Vec::with_capacity(batches.len());
@@ -5918,17 +6615,11 @@ fn sample_arrow_batches(
                     } else {
                         poisson_sample_count(&mut rng, fraction)?
                     }
-                } else if sample.deterministic_order {
-                    let value = rng.next_double();
-                    usize::from(value >= lower && value < upper)
                 } else if fraction <= 0.0 {
                     0
-                } else if fraction >= 1.0 {
-                    1
-                } else if let Some(gap) = bernoulli_gap.as_mut() {
-                    gap.sample(&mut rng)
                 } else {
-                    usize::from(rng.next_double() <= fraction)
+                    let value = rng.next_double();
+                    usize::from(value >= lower && value < upper)
                 };
                 if copies == 0 {
                     continue;
@@ -6098,39 +6789,6 @@ fn scala_finalize_hash(hash: i32, length: i32) -> i32 {
     value ^= (value as u32 >> 13) as i32;
     value = value.wrapping_mul(0xc2b2ae35_u32 as i32);
     value ^ (value as u32 >> 16) as i32
-}
-
-struct GapSampling {
-    fraction: f64,
-    count_for_dropping: usize,
-}
-
-impl GapSampling {
-    fn new(fraction: f64, rng: &mut SparkXorShiftRandom) -> Self {
-        let mut sampling = Self {
-            fraction,
-            count_for_dropping: 0,
-        };
-        sampling.advance(rng);
-        sampling
-    }
-
-    fn sample(&mut self, rng: &mut SparkXorShiftRandom) -> usize {
-        if self.count_for_dropping > 0 {
-            self.count_for_dropping -= 1;
-            0
-        } else {
-            self.advance(rng);
-            1
-        }
-    }
-
-    fn advance(&mut self, rng: &mut SparkXorShiftRandom) {
-        let epsilon = 5e-11;
-        let value = rng.next_double().max(epsilon);
-        let logarithm = (-self.fraction).ln_1p();
-        self.count_for_dropping = (value.ln() / logarithm).floor() as usize;
-    }
 }
 
 struct GapSamplingReplacement {
@@ -6587,6 +7245,7 @@ fn connect_project_expression(
     expression: &proto::Expression,
     session: &NativeSession,
     input_columns: &[String],
+    input_schema: &SchemaRef,
 ) -> Result<Expr, ConnectError> {
     let Some(expr_type) = expression.expr_type.as_ref() else {
         return Err(ConnectError::UnsupportedPlan(
@@ -6602,6 +7261,12 @@ fn connect_project_expression(
             .name
             .last()
             .ok_or_else(|| ConnectError::UnsupportedPlan("Alias has no output name".into()))?;
+        if let Some(proto::expression::ExprType::Window(window)) = child.expr_type.as_ref() {
+            return Ok(
+                connect_window_expression(window, session, Some(input_schema.as_ref()))?
+                    .alias(name),
+            );
+        }
         if let Some(value) = connect_to_json_struct_star(child, session, input_columns)? {
             let metadata = connect_metadata_to_field(alias.metadata.as_deref())?;
             return if let Some(metadata) = metadata {
@@ -6615,6 +7280,8 @@ fn connect_project_expression(
         }
     } else if let Some(value) = connect_to_json_struct_star(expression, session, input_columns)? {
         return Ok(value);
+    } else if let proto::expression::ExprType::Window(window) = expr_type {
+        return connect_window_expression(window, session, Some(input_schema.as_ref()));
     }
     connect_expression(expression, session)
 }
@@ -6717,6 +7384,9 @@ fn connect_expression(
         }
         Some(proto::expression::ExprType::Literal(literal)) => {
             Ok(lit(connect_literal_scalar(literal)?))
+        }
+        Some(proto::expression::ExprType::Window(window)) => {
+            connect_window_expression(window, session, None)
         }
         Some(proto::expression::ExprType::UnresolvedNamedLambdaVariable(variable)) => {
             let name = variable.name_parts.last().ok_or_else(|| {
@@ -7151,6 +7821,331 @@ fn connect_expression(
         None => Err(ConnectError::UnsupportedPlan(
             "expression type is unset".into(),
         )),
+    }
+}
+
+fn connect_window_expression(
+    window: &proto::expression::Window,
+    session: &NativeSession,
+    input_schema: Option<&Schema>,
+) -> Result<Expr, ConnectError> {
+    let function = window
+        .window_function
+        .as_deref()
+        .ok_or_else(|| ConnectError::UnsupportedPlan("Window has no function".into()))?;
+    let function = match function.expr_type.as_ref() {
+        Some(proto::expression::ExprType::UnresolvedFunction(unresolved))
+            if matches!(
+                unresolved
+                    .function_name
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(&unresolved.function_name)
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "row_number" | "rank" | "dense_rank" | "percent_rank" | "cume_dist" | "ntile"
+            ) =>
+        {
+            let name = unresolved
+                .function_name
+                .rsplit('.')
+                .next()
+                .unwrap_or(&unresolved.function_name)
+                .to_ascii_lowercase();
+            let expected_arguments = usize::from(name == "ntile");
+            if unresolved.arguments.len() != expected_arguments {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "{name} expects {expected_arguments} arguments"
+                )));
+            }
+            let udf = match name.as_str() {
+                "row_number" => datafusion::functions_window::row_number::row_number_udwf(),
+                "rank" => datafusion::functions_window::rank::rank_udwf(),
+                "dense_rank" => datafusion::functions_window::rank::dense_rank_udwf(),
+                "percent_rank" => datafusion::functions_window::rank::percent_rank_udwf(),
+                "cume_dist" => datafusion::functions_window::cume_dist::cume_dist_udwf(),
+                "ntile" => datafusion::functions_window::ntile::ntile_udwf(),
+                _ => unreachable!(),
+            };
+            let args = unresolved
+                .arguments
+                .iter()
+                .map(|argument| connect_expression(argument, session))
+                .collect::<Result<Vec<_>, _>>()?;
+            Expr::WindowFunction(Box::new(
+                datafusion::logical_expr::expr::WindowFunction::new(udf, args),
+            ))
+        }
+        Some(proto::expression::ExprType::UnresolvedFunction(unresolved))
+            if matches!(
+                unresolved
+                    .function_name
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(&unresolved.function_name)
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "first_value" | "last_value"
+            ) =>
+        {
+            let name = unresolved
+                .function_name
+                .rsplit('.')
+                .next()
+                .unwrap_or(&unresolved.function_name)
+                .to_ascii_lowercase();
+            if unresolved.arguments.is_empty() || unresolved.arguments.len() > 2 {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "{name} expects one value and an optional ignoreNulls Boolean"
+                )));
+            }
+            let value = connect_expression(&unresolved.arguments[0], session)?;
+            let udf = match name.as_str() {
+                "first_value" => spark_first_last::first_value_udwf(),
+                "last_value" => spark_first_last::last_value_udwf(),
+                _ => unreachable!(),
+            };
+            let mut window_function =
+                datafusion::logical_expr::expr::WindowFunction::new(udf, vec![value]);
+            if unresolved.arguments.len() == 2 {
+                let ignore_nulls = match connect_expression(&unresolved.arguments[1], session)? {
+                    Expr::Literal(ScalarValue::Boolean(Some(value)), _) => value,
+                    other => {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "{name} ignoreNulls must be a non-NULL Boolean literal, got {other}"
+                        )));
+                    }
+                };
+                window_function.params.null_treatment = Some(if ignore_nulls {
+                    datafusion::logical_expr::expr::NullTreatment::IgnoreNulls
+                } else {
+                    datafusion::logical_expr::expr::NullTreatment::RespectNulls
+                });
+            }
+            Expr::WindowFunction(Box::new(window_function))
+        }
+        _ => connect_expression(function, session)?,
+    };
+    let mut function = match function {
+        Expr::WindowFunction(function) => *function,
+        Expr::AggregateFunction(function) => {
+            let params = function.params;
+            let mut window_function =
+                datafusion::logical_expr::expr::WindowFunction::new(function.func, params.args);
+            window_function.params.filter = params.filter;
+            window_function.params.null_treatment = params.null_treatment;
+            window_function.params.distinct = params.distinct;
+            window_function
+        }
+        _ => {
+            return Err(ConnectError::UnsupportedPlan(
+                "Connect Window requires a native window function".into(),
+            ));
+        }
+    };
+    let function_name = function.fun.name().to_ascii_lowercase();
+    let spark_int_rank = matches!(
+        function_name.as_str(),
+        "row_number" | "rank" | "dense_rank" | "ntile"
+    );
+    if !matches!(
+        function_name.as_str(),
+        "first_value"
+            | "last_value"
+            | "row_number"
+            | "rank"
+            | "dense_rank"
+            | "percent_rank"
+            | "cume_dist"
+            | "ntile"
+    ) {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "Connect Window function {} is not supported natively",
+            function.fun.name()
+        )));
+    }
+
+    function.params.partition_by = window
+        .partition_spec
+        .iter()
+        .map(|expression| connect_expression(expression, session))
+        .collect::<Result<Vec<_>, _>>()?;
+    function.params.order_by = window
+        .order_spec
+        .iter()
+        .map(|order| connect_sort_order(order, session))
+        .collect::<Result<Vec<_>, _>>()?;
+    let range_order_type = if input_schema.is_some()
+        && window.order_spec.len() == 1
+        && window.frame_spec.as_deref().is_some_and(|frame| {
+            proto::expression::window::window_frame::FrameType::try_from(frame.frame_type)
+                .ok()
+                == Some(proto::expression::window::window_frame::FrameType::Range)
+                && [&frame.lower, &frame.upper].into_iter().any(|boundary| {
+                    boundary.as_ref().is_some_and(|boundary| {
+                        matches!(
+                            boundary.boundary,
+                            Some(proto::expression::window::window_frame::frame_boundary::Boundary::Value(_))
+                        )
+                    })
+                })
+        })
+    {
+        let order = function
+            .params
+            .order_by
+            .first()
+            .ok_or_else(|| ConnectError::UnsupportedPlan("RANGE frame has no ORDER BY expression".into()))?;
+        let datafusion_schema = datafusion::common::DFSchema::try_from(input_schema.unwrap().clone())
+            .map_err(|error| ConnectError::UnsupportedPlan(error.to_string()))?;
+        Some(
+            datafusion::logical_expr::ExprSchemable::get_type(
+                order.expr.as_ref(),
+                &datafusion_schema,
+            )
+            .map_err(ConnectError::Sql)?,
+        )
+    } else {
+        None
+    };
+
+    function.params.window_frame = match window.frame_spec.as_deref() {
+        Some(frame) => {
+            connect_window_frame(frame, window.order_spec.len(), range_order_type, session)?
+        }
+        None => datafusion::logical_expr::WindowFrame::new(
+            (!function.params.order_by.is_empty()).then_some(false),
+        ),
+    };
+    let expression = Expr::WindowFunction(Box::new(function));
+    if spark_int_rank {
+        Ok(datafusion::logical_expr::expr_fn::cast(
+            expression,
+            ArrowDataType::Int32,
+        ))
+    } else {
+        Ok(expression)
+    }
+}
+
+fn connect_window_frame(
+    frame: &proto::expression::window::WindowFrame,
+    order_by_count: usize,
+    range_order_type: Option<ArrowDataType>,
+    session: &NativeSession,
+) -> Result<datafusion::logical_expr::WindowFrame, ConnectError> {
+    use datafusion::logical_expr::{WindowFrame, WindowFrameBound, WindowFrameUnits};
+    use proto::expression::window::window_frame::{FrameType, frame_boundary::Boundary};
+
+    let units = match FrameType::try_from(frame.frame_type).ok() {
+        Some(FrameType::Row) => WindowFrameUnits::Rows,
+        Some(FrameType::Range) => WindowFrameUnits::Range,
+        _ => {
+            return Err(ConnectError::UnsupportedPlan(
+                "Connect window frame type is not supported".into(),
+            ));
+        }
+    };
+    let lower = frame.lower.as_deref().ok_or_else(|| {
+        ConnectError::UnsupportedPlan("Window frame has no lower boundary".into())
+    })?;
+    let upper = frame.upper.as_deref().ok_or_else(|| {
+        ConnectError::UnsupportedPlan("Window frame has no upper boundary".into())
+    })?;
+    let has_range_offset = matches!(units, WindowFrameUnits::Range)
+        && [&lower.boundary, &upper.boundary]
+            .into_iter()
+            .any(|boundary| matches!(boundary, Some(Boundary::Value(_))));
+    if has_range_offset && order_by_count != 1 {
+        return Err(ConnectError::UnsupportedPlan(
+            "RANGE frame offsets require exactly one ORDER BY expression".into(),
+        ));
+    }
+
+    let boundary = |boundary: &proto::expression::window::window_frame::FrameBoundary,
+                    is_lower: bool|
+     -> Result<WindowFrameBound, ConnectError> {
+        match boundary.boundary.as_ref() {
+            Some(Boundary::CurrentRow(true)) => Ok(WindowFrameBound::CurrentRow),
+            Some(Boundary::CurrentRow(false)) => Err(ConnectError::UnsupportedPlan(
+                "Window current-row boundary must be true".into(),
+            )),
+            Some(Boundary::Unbounded(true)) => Ok(if is_lower {
+                WindowFrameBound::Preceding(datafusion::common::ScalarValue::UInt64(None))
+            } else {
+                WindowFrameBound::Following(datafusion::common::ScalarValue::UInt64(None))
+            }),
+            Some(Boundary::Unbounded(false)) => Err(ConnectError::UnsupportedPlan(
+                "Window unbounded boundary must be true".into(),
+            )),
+            Some(Boundary::Value(expression)) => {
+                let expression = connect_expression(expression, session)?;
+                let offset = connect_window_frame_offset(&expression).ok_or_else(|| {
+                    ConnectError::UnsupportedPlan(
+                        "ROWS/RANGE frame offsets must be constant signed integers".into(),
+                    )
+                })?;
+                if offset == 0 {
+                    return Ok(WindowFrameBound::CurrentRow);
+                }
+                let magnitude = offset.unsigned_abs();
+                let magnitude = if matches!(units, WindowFrameUnits::Range) {
+                    let magnitude = i64::try_from(magnitude).map_err(|_| {
+                        ConnectError::UnsupportedPlan(
+                            "RANGE frame offset exceeds the supported signed integer range".into(),
+                        )
+                    })?;
+                    let magnitude = datafusion::common::ScalarValue::Int64(Some(magnitude));
+                    match range_order_type.as_ref() {
+                        Some(data_type) if data_type.is_numeric() => {
+                            magnitude.cast_to(data_type).map_err(ConnectError::Sql)?
+                        }
+                        Some(data_type) => {
+                            return Err(ConnectError::UnsupportedPlan(format!(
+                                "numeric RANGE offsets require a numeric ORDER BY expression, got {data_type}"
+                            )));
+                        }
+                        None => magnitude,
+                    }
+                } else {
+                    datafusion::common::ScalarValue::UInt64(Some(magnitude))
+                };
+                Ok(if offset < 0 {
+                    WindowFrameBound::Preceding(magnitude)
+                } else {
+                    WindowFrameBound::Following(magnitude)
+                })
+            }
+            None => Err(ConnectError::UnsupportedPlan(
+                "Window frame boundary is unset".into(),
+            )),
+        }
+    };
+
+    Ok(WindowFrame::new_bounds(
+        units,
+        boundary(lower, true)?,
+        boundary(upper, false)?,
+    ))
+}
+
+fn connect_window_frame_offset(expression: &Expr) -> Option<i64> {
+    use datafusion::common::ScalarValue;
+
+    match expression {
+        Expr::Literal(value, _) => match value {
+            ScalarValue::Int8(Some(value)) => Some(i64::from(*value)),
+            ScalarValue::Int16(Some(value)) => Some(i64::from(*value)),
+            ScalarValue::Int32(Some(value)) => Some(i64::from(*value)),
+            ScalarValue::Int64(Some(value)) => Some(*value),
+            ScalarValue::UInt8(Some(value)) => Some(i64::from(*value)),
+            ScalarValue::UInt16(Some(value)) => Some(i64::from(*value)),
+            ScalarValue::UInt32(Some(value)) => Some(i64::from(*value)),
+            ScalarValue::UInt64(Some(value)) => i64::try_from(*value).ok(),
+            _ => None,
+        },
+        Expr::Negative(expression) => connect_window_frame_offset(expression)?.checked_neg(),
+        _ => None,
     }
 }
 

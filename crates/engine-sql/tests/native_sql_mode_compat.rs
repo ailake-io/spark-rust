@@ -1,4 +1,4 @@
-use datafusion::arrow::array::{Array, Int32Array, StringArray};
+use datafusion::arrow::array::{Array, Float64Array, Int32Array, StringArray};
 use engine_sql::NativeSession;
 
 #[tokio::test]
@@ -97,4 +97,53 @@ async fn deterministic_mode_uses_spark_binary_string_order_for_ties() {
         .downcast_ref::<StringArray>()
         .expect("mode should preserve the input STRING type");
     assert_eq!(value.value(0), "a");
+}
+
+#[tokio::test]
+async fn mode_counts_signed_zeroes_as_the_same_float_key() {
+    let batches = NativeSession::new()
+        .sql(
+            "SELECT mode(value, true) AS mode_value \
+             FROM VALUES \
+                (CAST(-0.0 AS DOUBLE)), (CAST(0.0 AS DOUBLE)), \
+                (CAST(5.0 AS DOUBLE)), (CAST(5.0 AS DOUBLE)) AS t(value)",
+        )
+        .await
+        .expect("floating mode SQL should plan")
+        .collect()
+        .await
+        .expect("floating mode SQL should execute");
+
+    let value = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .expect("mode should preserve the input DOUBLE type");
+    assert_eq!(value.value(0), 0.0);
+    assert!(!value.value(0).is_sign_negative());
+}
+
+#[tokio::test]
+async fn mode_uses_spark_order_when_nan_ties_with_a_number() {
+    let batches = NativeSession::new()
+        .sql(
+            "SELECT mode(value, true) AS mode_value \
+             FROM VALUES \
+                (CAST('NaN' AS DOUBLE)), (CAST('NaN' AS DOUBLE)), \
+                (CAST(5.0 AS DOUBLE)), (CAST(5.0 AS DOUBLE)) AS t(value)",
+        )
+        .await
+        .expect("NaN mode SQL should plan")
+        .collect()
+        .await
+        .expect("NaN mode SQL should execute");
+
+    let value = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .expect("mode should preserve the input DOUBLE type");
+    // Spark considers NaN greater than finite numbers; deterministic mode picks
+    // the lowest tied value, so 5.0 wins over NaN.
+    assert_eq!(value.value(0), 5.0);
 }

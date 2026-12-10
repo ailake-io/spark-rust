@@ -1,4 +1,4 @@
-use engine_connect::{proto, ConnectSession};
+use engine_connect::{ConnectSession, proto};
 use std::process::Command;
 
 fn sql_relation(query: &str) -> proto::Relation {
@@ -66,6 +66,22 @@ fn cloudpickled_function(expression: &str) -> Vec<u8> {
     assert!(
         output.status.success(),
         "could not serialize callback: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+fn cloudpickled_stdout_noisy_function() -> Vec<u8> {
+    let output = Command::new(python_executable())
+        .args([
+            "-c",
+            "import cloudpickle,os,sys\ndef build():\n os.write(1,b'unpickle noise')\n def f(key,left,right):\n  os.write(1,b'callback noise')\n  table=__import__('pyarrow').table\n  return table({'value':[sum(left.column('value').to_pylist())+sum(right.column('value').to_pylist())]})\n return f\nclass Factory:\n def __reduce__(self): return (build,())\nsys.stdout.buffer.write(cloudpickle.dumps((Factory(),None)))",
+        ])
+        .output()
+        .expect("Python should serialize the noisy test callback");
+    assert!(
+        output.status.success(),
+        "could not serialize noisy Python callback: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     output.stdout
@@ -189,4 +205,58 @@ async fn cogroup_apply_in_arrow_handles_null_and_unmatched_keys() {
         })
         .collect::<Vec<_>>();
     assert_eq!(values, [16, 23, 39]);
+}
+
+#[tokio::test]
+async fn cogroup_apply_in_arrow_routes_native_stdout_to_stderr() {
+    let map = proto::CoGroupMap {
+        input: Some(Box::new(sql_relation("SELECT 1 AS k, 10 AS value"))),
+        input_grouping_expressions: vec![attribute("k")],
+        other: Some(Box::new(sql_relation("SELECT 1 AS k, 20 AS value"))),
+        other_grouping_expressions: vec![attribute("k")],
+        func: Some(proto::CommonInlineUserDefinedFunction {
+            function_name: "cogroup_arrow_stdout".into(),
+            deterministic: true,
+            arguments: Vec::new(),
+            is_distinct: false,
+            function: Some(
+                proto::common_inline_user_defined_function::Function::PythonUdf(proto::PythonUdf {
+                    output_type: Some(output_schema()),
+                    eval_type: 210,
+                    command: cloudpickled_stdout_noisy_function(),
+                    python_ver: python_version(),
+                    additional_includes: Vec::new(),
+                }),
+            ),
+        }),
+        ..Default::default()
+    };
+    let plan = proto::Plan {
+        op_type: Some(proto::plan::OpType::Root(proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::CoGroupMap(Box::new(map))),
+        })),
+    };
+    let batches = ConnectSession::new()
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(plan),
+            ..Default::default()
+        })
+        .await
+        .expect("native stdout writes should not corrupt the cogroup Arrow IPC response");
+    let values = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                .expect("long output")
+                .values()
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(values, [30]);
 }

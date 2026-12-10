@@ -147,6 +147,7 @@ struct ModeAccumulator {
 
 impl ModeAccumulator {
     fn add(&mut self, value: ScalarValue, count: u64) -> Result<()> {
+        let value = normalize_mode_key(value)?;
         if value.is_null() {
             return Ok(());
         }
@@ -169,6 +170,26 @@ impl ModeAccumulator {
         }
         self.deterministic = Some(value);
         Ok(())
+    }
+}
+
+/// Spark normalizes floating point values before using them as mode frequency
+/// keys: signed zeroes share a bucket and all NaN payloads share a bucket.
+/// ScalarValue's Hash/Eq intentionally uses the raw floating point bits, so do
+/// this normalization at the aggregate boundary.
+fn normalize_mode_key(value: ScalarValue) -> Result<ScalarValue> {
+    let value = value.normalize();
+    match value {
+        ScalarValue::Float16(Some(value)) if value.is_nan() => {
+            ScalarValue::Float32(Some(f32::NAN)).cast_to(&DataType::Float16)
+        }
+        ScalarValue::Float32(Some(value)) if value.is_nan() => {
+            Ok(ScalarValue::Float32(Some(f32::NAN)))
+        }
+        ScalarValue::Float64(Some(value)) if value.is_nan() => {
+            Ok(ScalarValue::Float64(Some(f64::NAN)))
+        }
+        value => Ok(value),
     }
 }
 
@@ -327,5 +348,25 @@ fn compare_values(a: &ScalarValue, b: &ScalarValue) -> Option<Ordering> {
             Some(a.is_nan().cmp(&b.is_nan()))
         }
         _ => a.partial_cmp(b),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_mode_key;
+    use datafusion::common::ScalarValue;
+
+    #[test]
+    fn mode_key_canonicalizes_distinct_nan_payloads() {
+        let first = normalize_mode_key(ScalarValue::Float64(Some(f64::from_bits(
+            0x7ff8_0000_0000_0001,
+        ))))
+        .expect("first NaN should normalize");
+        let second = normalize_mode_key(ScalarValue::Float64(Some(f64::from_bits(
+            0x7ff8_0000_0000_0010,
+        ))))
+        .expect("second NaN should normalize");
+
+        assert_eq!(first, second);
     }
 }

@@ -2,8 +2,9 @@
 //!
 //! String patterns support a deliberately small DecimalFormat subset: one
 //! positive section made from `0`, `#`, `,` and `.`; comma groups by three,
-//! `0` requires a digit and `#` is optional. Quoting, localized symbols,
-//! percent/currency, scientific notation and negative subpatterns are not
+//! `0` requires a digit and `#` is optional. A single trailing percent symbol
+//! applies DecimalFormat's x100 multiplier. Quoting, localized symbols,
+//! currency, scientific notation and negative subpatterns are not
 //! implemented. Both scale and pattern lengths are bounded to protect the
 //! local engine from pathological allocations.
 
@@ -348,6 +349,18 @@ fn format_pattern_with_sign(
     pattern: &str,
     preserve_negative_zero: bool,
 ) -> Option<String> {
+    if let Some(pattern_without_percent) = pattern.strip_suffix('%') {
+        if pattern_without_percent.contains('%') || pattern_without_percent.is_empty() {
+            return None;
+        }
+        let scaled_value = multiply_decimal_by_100(value)?;
+        return format_pattern_with_sign(
+            &scaled_value,
+            pattern_without_percent,
+            preserve_negative_zero,
+        )
+        .map(|formatted| format!("{formatted}%"));
+    }
     if pattern.is_empty()
         || !pattern
             .bytes()
@@ -395,6 +408,45 @@ fn format_pattern_with_sign(
         },
         fraction
     ))
+}
+
+fn multiply_decimal_by_100(value: &str) -> Option<String> {
+    if value.len() > MAX_INPUT {
+        return None;
+    }
+    let (sign, value) = value
+        .strip_prefix('-')
+        .map(|value| ("-", value))
+        .unwrap_or(("", value));
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    if whole.is_empty()
+        || !whole.bytes().all(|byte| byte.is_ascii_digit())
+        || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let digits = format!("{whole}{fraction}");
+    let decimal_position = whole.len() + 2;
+    let leading_zeros = digits.bytes().take_while(|byte| *byte == b'0').count();
+    let digits = &digits[leading_zeros..];
+    let decimal_position = decimal_position as isize - leading_zeros as isize;
+    let expanded = if digits.is_empty() {
+        "0".to_owned()
+    } else if decimal_position <= 0 {
+        format!("0.{}{}", "0".repeat((-decimal_position) as usize), digits)
+    } else if decimal_position as usize >= digits.len() {
+        format!(
+            "{digits}{}",
+            "0".repeat(decimal_position as usize - digits.len())
+        )
+    } else {
+        format!(
+            "{}.{}",
+            &digits[..decimal_position as usize],
+            &digits[decimal_position as usize..]
+        )
+    };
+    Some(format!("{sign}{expanded}"))
 }
 
 fn format_float(value: f64, integer_scale: bool, pattern: &str) -> Option<String> {

@@ -1,4 +1,4 @@
-use datafusion::arrow::array::{Array, TimestampMicrosecondArray};
+use datafusion::arrow::array::{Array, StringArray, TimestampMicrosecondArray};
 use datafusion::arrow::array::{
     TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
 };
@@ -17,6 +17,22 @@ fn timestamp_input() -> RecordBatch {
         .with_timezone("UTC");
     RecordBatch::try_new(schema, vec![Arc::new(instants)])
         .expect("timestamp input batch should be valid")
+}
+
+fn dynamic_unit_input() -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("unit", DataType::Utf8, true),
+        Field::new(
+            "instant",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        ),
+    ]));
+    let units = StringArray::from(vec![Some("YEAR"), Some("MONTH"), Some("FORTNIGHT"), None]);
+    let instants =
+        TimestampMicrosecondArray::from(vec![1_425_547_925_123_456; 4]).with_timezone("UTC");
+    RecordBatch::try_new(schema, vec![Arc::new(units), Arc::new(instants)])
+        .expect("dynamic date_trunc input batch should be valid")
 }
 
 fn sao_paulo_dst_gap_input() -> RecordBatch {
@@ -293,4 +309,66 @@ async fn date_trunc_propagates_null_unit() {
         .expect("date_trunc should preserve the timestamp type");
     assert!(values.is_null(0));
     assert!(values.is_null(1));
+}
+
+#[tokio::test]
+async fn date_trunc_returns_null_for_unsupported_unit() {
+    let session = NativeSession::new();
+    session
+        .register_batch("date_trunc_invalid_unit_input", timestamp_input())
+        .expect("register timestamp input");
+    let batches = session
+        .sql("SELECT date_trunc('FORTNIGHT', instant) AS truncated FROM date_trunc_invalid_unit_input")
+        .await
+        .expect("unsupported date_trunc unit should plan like Spark");
+    let batches = batches
+        .collect()
+        .await
+        .expect("unsupported date_trunc unit should return NULL");
+
+    let batch = &batches[0];
+    assert_eq!(
+        batch.column(0).data_type(),
+        &DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
+    );
+    let values = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<TimestampMicrosecondArray>()
+        .expect("date_trunc should preserve the timestamp type");
+    assert!(values.is_null(0));
+    assert!(values.is_null(1));
+}
+
+#[tokio::test]
+async fn date_trunc_evaluates_unit_expression_per_row() {
+    let session = NativeSession::with_options(SparkSessionOptions {
+        time_zone: Some("Asia/Tokyo".into()),
+        ..SparkSessionOptions::default()
+    });
+    session
+        .register_batch("date_trunc_dynamic_input", dynamic_unit_input())
+        .expect("register dynamic unit input");
+    let batches = session
+        .sql("SELECT date_trunc(unit, instant) AS truncated FROM date_trunc_dynamic_input")
+        .await
+        .expect("dynamic date_trunc unit should plan")
+        .collect()
+        .await
+        .expect("dynamic date_trunc unit should execute row by row");
+
+    let batch = &batches[0];
+    assert_eq!(
+        batch.column(0).data_type(),
+        &DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
+    );
+    let values = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<TimestampMicrosecondArray>()
+        .expect("date_trunc should preserve timestamp precision and timezone");
+    assert_eq!(values.value(0), 1_420_038_000_000_000); // YEAR
+    assert_eq!(values.value(1), 1_425_135_600_000_000); // MONTH
+    assert!(values.is_null(2), "unsupported dynamic units return NULL");
+    assert!(values.is_null(3), "a NULL dynamic unit returns NULL");
 }

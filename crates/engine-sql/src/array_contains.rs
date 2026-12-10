@@ -22,7 +22,7 @@ pub(crate) struct ArrayContainsFunction {
 impl ArrayContainsFunction {
     pub(crate) fn new() -> Self {
         Self {
-            signature: Signature::array_and_element(Volatility::Immutable),
+            signature: Signature::user_defined(Volatility::Immutable),
         }
     }
 }
@@ -34,6 +34,64 @@ impl ScalarUDFImpl for ArrayContainsFunction {
 
     fn signature(&self) -> &Signature {
         &self.signature
+    }
+
+    fn coerce_types(&self, argument_types: &[DataType]) -> Result<Vec<DataType>> {
+        let [array_type, needle_type] = argument_types else {
+            return Err(DataFusionError::Plan(format!(
+                "array_contains expects two arguments, got {}",
+                argument_types.len()
+            )));
+        };
+        let element_type = match array_type {
+            DataType::List(field)
+            | DataType::LargeList(field)
+            | DataType::FixedSizeList(field, _) => field.data_type(),
+            DataType::Null => {
+                return Err(DataFusionError::Plan(
+                    "array_contains requires an ARRAY as its first argument".into(),
+                ));
+            }
+            other => {
+                return Err(DataFusionError::Plan(format!(
+                    "array_contains expects an ARRAY, got {other}"
+                )));
+            }
+        };
+        if needle_type == &DataType::Null {
+            return Err(DataFusionError::Plan(
+                "array_contains does not accept an untyped NULL value; cast NULL to the array element type".into(),
+            ));
+        }
+        if (is_string_type(element_type) || is_string_type(needle_type))
+            && element_type != needle_type
+        {
+            return Err(DataFusionError::Plan(format!(
+                "array_contains arguments have incompatible element types {element_type} and {needle_type}"
+            )));
+        }
+        let common_type = datafusion::logical_expr::type_coercion::binary::type_union_resolution(
+            &[element_type.clone(), needle_type.clone()],
+        )
+        .ok_or_else(|| {
+            DataFusionError::Plan(format!(
+                "array_contains arguments have incompatible element types {element_type} and {needle_type}"
+            ))
+        })?;
+        let coerced_array = match array_type {
+            DataType::List(field) => DataType::List(Arc::new(
+                field.as_ref().clone().with_data_type(common_type.clone()),
+            )),
+            DataType::LargeList(field) => DataType::LargeList(Arc::new(
+                field.as_ref().clone().with_data_type(common_type.clone()),
+            )),
+            DataType::FixedSizeList(field, width) => DataType::FixedSizeList(
+                Arc::new(field.as_ref().clone().with_data_type(common_type.clone())),
+                *width,
+            ),
+            _ => unreachable!("array_type validated above"),
+        };
+        Ok(vec![coerced_array, common_type])
     }
 
     fn return_type(&self, argument_types: &[DataType]) -> Result<DataType> {
@@ -175,4 +233,11 @@ impl ScalarUDFImpl for ArrayContainsFunction {
             Ok(ColumnarValue::Array(output))
         }
     }
+}
+
+fn is_string_type(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    )
 }

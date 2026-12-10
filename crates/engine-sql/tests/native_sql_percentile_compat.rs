@@ -185,3 +185,23 @@ async fn percentile_rejects_percentages_outside_zero_to_one() {
         .expect_err("percentages above 1.0 should be rejected");
     assert!(error.to_string().contains("0.0 and 1.0"));
 }
+
+#[tokio::test]
+async fn percentile_extreme_opposite_sign_interpolation_matches_spark_overflow() {
+    let batches = NativeSession::new()
+        .sql(
+            "SELECT percentile(value, 0.5) AS p50 \
+             FROM (VALUES (-1.0E308), (1.0E308)) AS input(value)",
+        )
+        .await
+        .expect("extreme percentile query should plan")
+        .collect()
+        .await
+        .expect("Spark-compatible interpolation should execute");
+    let median = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .expect("percentile should return DOUBLE");
+    assert_eq!(median.value(0), f64::INFINITY);
+}

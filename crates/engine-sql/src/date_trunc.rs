@@ -30,21 +30,19 @@ enum TruncUnit {
 }
 
 impl TruncUnit {
-    fn parse(value: &str) -> Result<Self> {
+    fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "year" | "yyyy" | "yy" => Ok(Self::Year),
-            "quarter" => Ok(Self::Quarter),
-            "month" | "mm" | "mon" => Ok(Self::Month),
-            "week" => Ok(Self::Week),
-            "day" | "dd" => Ok(Self::Day),
-            "hour" => Ok(Self::Hour),
-            "minute" => Ok(Self::Minute),
-            "second" => Ok(Self::Second),
-            "millisecond" => Ok(Self::Millisecond),
-            "microsecond" => Ok(Self::Microsecond),
-            _ => Err(DataFusionError::Execution(format!(
-                "unsupported date_trunc unit: {value}"
-            ))),
+            "year" | "yyyy" | "yy" => Some(Self::Year),
+            "quarter" => Some(Self::Quarter),
+            "month" | "mm" | "mon" => Some(Self::Month),
+            "week" => Some(Self::Week),
+            "day" | "dd" => Some(Self::Day),
+            "hour" => Some(Self::Hour),
+            "minute" => Some(Self::Minute),
+            "second" => Some(Self::Second),
+            "millisecond" => Some(Self::Millisecond),
+            "microsecond" => Some(Self::Microsecond),
+            _ => None,
         }
     }
 
@@ -203,7 +201,9 @@ impl ScalarUDFImpl for SparkDateTruncFunction {
         Ok(Arc::new(Field::new(
             "date_trunc",
             data_type,
-            args.arg_fields.iter().any(|field| field.is_nullable()),
+            // Unsupported units evaluate to NULL even when both input fields are
+            // declared non-nullable.
+            true,
         )))
     }
 
@@ -211,15 +211,19 @@ impl ScalarUDFImpl for SparkDateTruncFunction {
         let function_args: [Expr; 2] = take_function_args(self.name(), args.clone())?;
         let unit = &function_args[0];
         match unit.as_literal() {
-            Some(ScalarValue::Utf8(Some(value)))
-            | Some(ScalarValue::LargeUtf8(Some(value)))
-            | Some(ScalarValue::Utf8View(Some(value))) => {
-                TruncUnit::parse(value)?;
+            Some(ScalarValue::Utf8(Some(_value)))
+            | Some(ScalarValue::LargeUtf8(Some(_value)))
+            | Some(ScalarValue::Utf8View(Some(_value))) => {
+                // Spark SQL returns NULL for an unsupported truncation unit.
+                // Keep the expression valid so evaluation can produce NULL.
             }
             Some(value) if value.is_null() => {}
+            // Spark accepts a string expression here, so the format may vary by
+            // row. Evaluation handles invalid values by returning NULL.
+            None => {}
             _ => {
                 return Err(DataFusionError::Plan(
-                    "first argument of date_trunc must be a string literal".into(),
+                    "first argument of date_trunc must be a string expression".into(),
                 ));
             }
         }
@@ -232,24 +236,6 @@ impl ScalarUDFImpl for SparkDateTruncFunction {
                 "date_trunc expects two arguments".into(),
             ));
         }
-        let unit = match &args.args[0] {
-            ColumnarValue::Scalar(value) => match value {
-                ScalarValue::Utf8(Some(value))
-                | ScalarValue::LargeUtf8(Some(value))
-                | ScalarValue::Utf8View(Some(value)) => Some(TruncUnit::parse(value)?),
-                value if value.is_null() => None,
-                _ => {
-                    return Err(DataFusionError::Plan(
-                        "first argument of date_trunc must be a string literal".into(),
-                    ));
-                }
-            },
-            ColumnarValue::Array(_) => {
-                return Err(DataFusionError::Plan(
-                    "first argument of date_trunc must be a scalar string literal".into(),
-                ));
-            }
-        };
         let timestamp_type = args.args[1].data_type();
         let DataType::Timestamp(time_unit, _) = timestamp_type else {
             return Err(DataFusionError::Plan(format!(
@@ -265,6 +251,7 @@ impl ScalarUDFImpl for SparkDateTruncFunction {
         } else {
             args.number_rows
         };
+        let units = args.args[0].to_array(rows)?;
         let values = args.args[1].to_array(rows)?;
         let null_value = ScalarValue::try_from(&timestamp_type)?;
         let session_timezone = args
@@ -275,13 +262,26 @@ impl ScalarUDFImpl for SparkDateTruncFunction {
             .map(|value| value.as_str().to_owned());
         let output = (0..rows)
             .map(|row| {
+                let unit_value = ScalarValue::try_from_array(&units, row)?;
+                let unit = match unit_value {
+                    ScalarValue::Utf8(Some(value))
+                    | ScalarValue::LargeUtf8(Some(value))
+                    | ScalarValue::Utf8View(Some(value)) => TruncUnit::parse(&value),
+                    value if value.is_null() => None,
+                    value => {
+                        return Err(DataFusionError::Execution(format!(
+                            "date_trunc unit must be a string, got {}",
+                            value.data_type()
+                        )));
+                    }
+                };
                 let value = ScalarValue::try_from_array(&values, row)?;
-                if value.is_null() || unit.is_none() {
+                let Some(unit) = unit else {
+                    return Ok(null_value.clone());
+                };
+                if value.is_null() {
                     return Ok(null_value.clone());
                 }
-                let Some(unit) = unit else {
-                    return Ok(value);
-                };
                 let result = Self::timestamp_value(&value, unit, session_timezone.as_deref())?;
                 if result.data_type()
                     != DataType::Timestamp(

@@ -18,9 +18,6 @@ pub(crate) fn referenced_table_names(sql: &str) -> Vec<String> {
     };
     let mut collector = TableNameCollector::default();
     let _ = statements.visit(&mut collector);
-    if !collector.has_generator {
-        return Vec::new();
-    }
     collector.tables.into_iter().collect()
 }
 

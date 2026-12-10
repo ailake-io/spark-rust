@@ -1,4 +1,4 @@
-use datafusion::arrow::array::{Array, Int32Array, Int64Array, StringArray};
+use datafusion::arrow::array::{Array, Int32Array, StringArray};
 use engine_sql::NativeSession;
 
 #[tokio::test]
@@ -27,7 +27,7 @@ async fn explode_map_generates_aligned_key_value_columns() {
     let values = batch
         .column(1)
         .as_any()
-        .downcast_ref::<Int64Array>()
+        .downcast_ref::<Int32Array>()
         .expect("map value output");
     assert_eq!(keys.value(0), "a");
     assert_eq!(values.value(0), 1);
@@ -145,7 +145,7 @@ async fn posexplode_map_generates_zero_based_positions_and_aligned_key_value_col
     let values = batch
         .column(2)
         .as_any()
-        .downcast_ref::<Int64Array>()
+        .downcast_ref::<Int32Array>()
         .expect("map posexplode values");
     assert_eq!(positions.value(0), 0);
     assert_eq!(positions.value(1), 1);
@@ -224,7 +224,7 @@ async fn map_generators_resolve_map_columns_from_registered_tables() {
     let keys = explode[0]
         .column(0)
         .as_any()
-        .downcast_ref::<Int64Array>()
+        .downcast_ref::<Int32Array>()
         .expect("registered map key output");
     assert_eq!(keys.value(0), 10);
     assert_eq!(keys.value(1), 20);

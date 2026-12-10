@@ -2,7 +2,7 @@
 
 use sqlparser::ast::{
     CastKind, DataType, Expr, Fetch, LimitClause, Query, SetExpr, Statement, UnaryOperator, Value,
-    VisitMut, VisitorMut,
+    VisitMut, VisitorMut, WindowFrameBound, WindowFrameUnits, WindowType,
 };
 use sqlparser::dialect::SparkSqlDialect;
 use sqlparser::parser::Parser;
@@ -58,6 +58,8 @@ struct SparkIntegerLiteralRewriter {
     /// A direct numeric ORDER BY expression can be a positional ordinal.
     order_by_ordinals: Vec<bool>,
     signed_min_depth: usize,
+    /// Interval fields carry numeric tokens whose SQL type is not Spark INT.
+    interval_depth: usize,
 }
 
 impl VisitorMut for SparkIntegerLiteralRewriter {
@@ -95,6 +97,14 @@ impl VisitorMut for SparkIntegerLiteralRewriter {
     }
 
     fn pre_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Self::Break> {
+        set_range_offset_literal_type(expression, true);
+        if matches!(expression, Expr::Interval(_)) {
+            self.interval_depth += 1;
+            return ControlFlow::Continue(());
+        }
+        if self.interval_depth > 0 {
+            return ControlFlow::Continue(());
+        }
         if !self.order_by_ordinals.last().copied().unwrap_or(false)
             && is_int_min_literal(expression)
         {
@@ -104,6 +114,14 @@ impl VisitorMut for SparkIntegerLiteralRewriter {
     }
 
     fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Self::Break> {
+        set_range_offset_literal_type(expression, false);
+        if matches!(expression, Expr::Interval(_)) {
+            self.interval_depth -= 1;
+            return ControlFlow::Continue(());
+        }
+        if self.interval_depth > 0 {
+            return ControlFlow::Continue(());
+        }
         if self.order_by_ordinals.last().copied().unwrap_or(false) {
             return ControlFlow::Continue(());
         }
@@ -130,6 +148,50 @@ impl VisitorMut for SparkIntegerLiteralRewriter {
             }
         }
         ControlFlow::Continue(())
+    }
+}
+
+/// RANGE frame offsets participate in arithmetic with the ORDER BY key. Keep
+/// their original integral literal type so DataFusion can coerce the offset to
+/// that key's type during window analysis instead of inserting `CAST(... AS
+/// INT)`, which is not valid syntax in a frame boundary.
+fn set_range_offset_literal_type(expression: &mut Expr, long_suffix: bool) {
+    let Expr::Function(function) = expression else {
+        return;
+    };
+    let Some(WindowType::WindowSpec(window)) = &mut function.over else {
+        return;
+    };
+    let Some(frame) = &mut window.window_frame else {
+        return;
+    };
+    if frame.units != WindowFrameUnits::Range {
+        return;
+    }
+
+    let mark_bound = |bound: &mut WindowFrameBound| {
+        let expression = match bound {
+            WindowFrameBound::Preceding(Some(expression))
+            | WindowFrameBound::Following(Some(expression)) => expression.as_mut(),
+            _ => return,
+        };
+        mark_integer_literal_long(expression, long_suffix);
+    };
+    mark_bound(&mut frame.start_bound);
+    if let Some(end_bound) = &mut frame.end_bound {
+        mark_bound(end_bound);
+    }
+}
+
+fn mark_integer_literal_long(expression: &mut Expr, long_suffix: bool) {
+    match expression {
+        Expr::Value(value) => {
+            if let Value::Number(_, is_long) = &mut value.value {
+                *is_long = long_suffix;
+            }
+        }
+        Expr::UnaryOp { expr, .. } => mark_integer_literal_long(expr, long_suffix),
+        _ => {}
     }
 }
 

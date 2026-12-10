@@ -86,7 +86,8 @@ impl ScalarUDFImpl for CardinalityFunction {
         Ok(Arc::new(Field::new(
             self.name(),
             self.return_type(&[input.data_type().clone()])?,
-            input.is_nullable() || input.data_type() == &DataType::Null,
+            (input.is_nullable() || input.data_type() == &DataType::Null)
+                && !self.legacy_size_of_null.load(Ordering::Relaxed),
         )))
     }
 

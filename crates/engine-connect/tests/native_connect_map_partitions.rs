@@ -1,4 +1,4 @@
-use engine_connect::{proto, ConnectSession};
+use engine_connect::{ConnectSession, proto};
 use std::process::Command;
 
 fn sql_relation(query: &str) -> proto::Relation {
@@ -64,9 +64,25 @@ fn cloudpickled_function(expression: &str) -> Vec<u8> {
     output.stdout
 }
 
+fn cloudpickled_stdout_noisy_function() -> Vec<u8> {
+    let output = Command::new(python_executable())
+        .args([
+            "-c",
+            "import cloudpickle,os,sys\ndef build():\n os.write(1,b'unpickle noise')\n def f(batches):\n  os.write(1,b'callback noise')\n  return iter(batches)\n return f\nclass Factory:\n def __reduce__(self): return (build,())\nsys.stdout.buffer.write(cloudpickle.dumps((Factory(),None)))",
+        ])
+        .output()
+        .expect("Python should serialize the noisy test callback");
+    assert!(
+        output.status.success(),
+        "could not serialize noisy Python callback: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
 fn map_partitions_plan(eval_type: i32, command: Vec<u8>) -> proto::Plan {
     let map = proto::MapPartitions {
-        input: Some(Box::new(sql_relation("SELECT 1 AS value"))),
+        input: Some(Box::new(sql_relation("SELECT CAST(1 AS BIGINT) AS value"))),
         func: Some(proto::CommonInlineUserDefinedFunction {
             function_name: "map_identity".to_owned(),
             deterministic: true,
@@ -104,6 +120,34 @@ async fn map_in_arrow_executes_callback_and_returns_batches() {
         })
         .await
         .expect("mapInArrow callback should execute in the local Python worker");
+    let values = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                .expect("long output column")
+                .values()
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(values, [1]);
+}
+
+#[tokio::test]
+async fn map_in_arrow_routes_native_stdout_to_stderr() {
+    let session = ConnectSession::new();
+    let plan = map_partitions_plan(207, cloudpickled_stdout_noisy_function());
+    let batches = session
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(plan),
+            ..Default::default()
+        })
+        .await
+        .expect("native writes to stdout should not corrupt the Arrow IPC response");
     let values = batches
         .iter()
         .flat_map(|batch| {

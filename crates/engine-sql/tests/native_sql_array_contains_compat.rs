@@ -62,3 +62,14 @@ async fn array_contains_rejects_lossy_numeric_string_coercion() {
         "Spark does not implicitly coerce STRING to an array's numeric element type"
     );
 }
+
+#[tokio::test]
+async fn array_contains_rejects_untyped_null_value() {
+    assert!(
+        NativeSession::new()
+            .sql("SELECT array_contains(array(1), NULL)")
+            .await
+            .is_err(),
+        "Spark requires a typed NULL value for array_contains"
+    );
+}

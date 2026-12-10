@@ -74,10 +74,31 @@ The selected Python environment must include `cloudpickle`, because Spark
 Connect sends `cloudpickle.dumps((func, output_type))`. Struct-valued inputs or
 outputs also import `pyspark.sql.Row`; install a compatible PySpark package for
 those cases. Eval types 101 and 200 require PyArrow, and eval type 200 also
-requires pandas. Install worker dependencies with
-`python -m pip install -r crates/engine-connect/python-requirements.txt` in the
-Python environment selected for the worker. Keep `SPARK_RUST_PYTHON_EXECUTABLE`
-set to that environment's interpreter when it differs from `python3`.
+requires pandas. The repository provides a project-local virtual environment
+setup that installs the declared worker dependencies without changing the
+system Python:
+
+```sh
+./tools/setup_connect_python.sh [python-interpreter]
+```
+
+The script creates `.venv/connect-worker-MAJOR.MINOR` for the selected
+interpreter, installs `crates/engine-connect/python-requirements.txt`, and prints
+the interpreter path. Use that path for tests and keep the worker version
+matched to the PySpark client:
+
+```sh
+SPARK_RUST_PYTHON_EXECUTABLE="$PWD/.venv/connect-worker-3.14/bin/python" \
+  cargo test -p engine-connect --test native_connect_python_udf
+```
+
+Replace `3.14` with the version printed by the setup script. The equivalent
+manual setup is `python -m venv .venv/connect-worker-MAJOR.MINOR` followed by
+`<venv>/bin/python -m pip install -r crates/engine-connect/python-requirements.txt`.
+
+All local workers redirect Python stdout and native writes to file descriptor
+1 to stderr while importing dependencies, deserializing `cloudpickle`, and
+running callbacks. This keeps diagnostics out of JSON and Arrow IPC responses.
 
 Eval type 100 transports supported values as JSON. Eval type 101 transports
 Arrow IPC batches and requires `pyarrow`; it calls the Python function once per

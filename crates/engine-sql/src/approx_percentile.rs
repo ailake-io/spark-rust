@@ -3,8 +3,8 @@
 //! The aggregate implementation uses Spark's Greenwald–Khanna quantile
 //! summary. The local accumulator keeps bounded raw input values in its state
 //! so DataFusion can merge partial groups; each final query compresses those
-//! values with the requested accuracy. This MVP is intentionally limited to
-//! numeric Arrow inputs and one million non-NULL values per group.
+//! values with the requested accuracy. It supports numeric, ANSI interval, and
+//! TIME Arrow inputs and one million non-NULL values per group.
 
 use std::mem::size_of_val;
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{
-    Accumulator, AggregateUDFImpl, Signature, TypeSignature, Volatility,
+    Accumulator, AggregateUDFImpl, Expr, Signature, TypeSignature, Volatility,
 };
 
 const MAX_VALUES_PER_GROUP: usize = 1_000_000;
@@ -75,6 +75,33 @@ impl AggregateUDFImpl for SparkApproxPercentileFunction {
         )))
     }
 
+    fn simplify(
+        &self,
+    ) -> Option<datafusion::logical_expr::function::AggregateFunctionSimplification> {
+        Some(Box::new(|function, _info| {
+            let arguments = &function.params.args;
+            if arguments.len() < 2 || arguments.len() > 3 {
+                return Err(DataFusionError::Plan(
+                    "approximate percentile expects two or three arguments".into(),
+                ));
+            }
+            if !is_foldable(&arguments[1]) {
+                return Err(DataFusionError::Plan(
+                    "approximate percentile percentage must be foldable".into(),
+                ));
+            }
+            if arguments
+                .get(2)
+                .is_some_and(|accuracy| !is_foldable(accuracy))
+            {
+                return Err(DataFusionError::Plan(
+                    "approximate percentile accuracy must be foldable".into(),
+                ));
+            }
+            Ok(Expr::AggregateFunction(function))
+        }))
+    }
+
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
         let values_field = Arc::new(Field::new("item", DataType::Float64, false));
         let percentages_field = Arc::new(Field::new("item", DataType::Float64, false));
@@ -94,6 +121,11 @@ impl AggregateUDFImpl for SparkApproxPercentileFunction {
                 DataType::UInt64,
                 false,
             )),
+            Arc::new(Field::new(
+                format!("{}_interval_basis", args.name),
+                DataType::UInt8,
+                false,
+            )),
         ])
     }
 
@@ -103,7 +135,33 @@ impl AggregateUDFImpl for SparkApproxPercentileFunction {
             values: Vec::new(),
             percentages: None,
             accuracy: DEFAULT_ACCURACY,
+            interval_basis: None,
         }))
+    }
+}
+
+fn is_foldable(expression: &Expr) -> bool {
+    match expression {
+        Expr::Literal(_, _) => true,
+        Expr::Alias(alias) => is_foldable(&alias.expr),
+        Expr::Cast(cast) => is_foldable(&cast.expr),
+        Expr::TryCast(cast) => is_foldable(&cast.expr),
+        Expr::BinaryExpr(binary) => is_foldable(&binary.left) && is_foldable(&binary.right),
+        Expr::Not(inner)
+        | Expr::IsNotNull(inner)
+        | Expr::IsNull(inner)
+        | Expr::IsTrue(inner)
+        | Expr::IsFalse(inner)
+        | Expr::IsUnknown(inner)
+        | Expr::IsNotTrue(inner)
+        | Expr::IsNotFalse(inner)
+        | Expr::IsNotUnknown(inner)
+        | Expr::Negative(inner) => is_foldable(inner),
+        Expr::ScalarFunction(function) => {
+            function.func.signature().volatility == Volatility::Immutable
+                && function.args.iter().all(is_foldable)
+        }
+        _ => false,
     }
 }
 
@@ -112,9 +170,9 @@ fn validate_types(
     percentile_type: &DataType,
     accuracy_type: Option<&DataType>,
 ) -> Result<()> {
-    if !is_numeric(value_type) {
+    if !is_supported_value(value_type) {
         return Err(DataFusionError::Plan(format!(
-            "approximate percentile requires a numeric input, got {value_type}"
+            "approximate percentile requires a numeric, ANSI interval, or TIME input, got {value_type}"
         )));
     }
     let valid_percentile = if let DataType::List(field) = percentile_type {
@@ -139,7 +197,7 @@ fn validate_types(
 
 fn result_type(value_type: &DataType, percentile_type: &DataType) -> DataType {
     if matches!(percentile_type, DataType::List(_)) {
-        DataType::List(Arc::new(Field::new("item", value_type.clone(), true)))
+        DataType::List(Arc::new(Field::new("item", value_type.clone(), false)))
     } else {
         value_type.clone()
     }
@@ -166,6 +224,18 @@ fn is_numeric(data_type: &DataType) -> bool {
     )
 }
 
+fn is_supported_value(data_type: &DataType) -> bool {
+    is_numeric(data_type)
+        || matches!(data_type, DataType::Interval(_))
+        || matches!(
+            data_type,
+            DataType::Time32(datafusion::arrow::datatypes::TimeUnit::Second)
+                | DataType::Time32(datafusion::arrow::datatypes::TimeUnit::Millisecond)
+                | DataType::Time64(datafusion::arrow::datatypes::TimeUnit::Microsecond)
+                | DataType::Time64(datafusion::arrow::datatypes::TimeUnit::Nanosecond)
+        )
+}
+
 fn is_integral(data_type: &DataType) -> bool {
     matches!(
         data_type,
@@ -186,9 +256,49 @@ struct ApproxPercentileAccumulator {
     values: Vec<f64>,
     percentages: Option<Vec<f64>>,
     accuracy: u64,
+    interval_basis: Option<IntervalBasis>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IntervalBasis {
+    YearMonth,
+    DayTime,
 }
 
 impl ApproxPercentileAccumulator {
+    fn observe_interval_basis(&mut self, value: &ScalarValue) -> Result<()> {
+        let candidate = match value {
+            ScalarValue::IntervalYearMonth(Some(_)) => Some(IntervalBasis::YearMonth),
+            ScalarValue::IntervalDayTime(Some(_)) => Some(IntervalBasis::DayTime),
+            ScalarValue::IntervalMonthDayNano(Some(value)) => {
+                if value.months != 0 && (value.days != 0 || value.nanoseconds != 0) {
+                    return Err(DataFusionError::Execution(
+                        "approximate percentile does not accept mixed year-month/day-time intervals"
+                            .into(),
+                    ));
+                }
+                if value.months != 0 {
+                    Some(IntervalBasis::YearMonth)
+                } else if value.days != 0 || value.nanoseconds != 0 {
+                    Some(IntervalBasis::DayTime)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(candidate) = candidate {
+            if self.interval_basis.is_some_and(|basis| basis != candidate) {
+                return Err(DataFusionError::Execution(
+                    "approximate percentile does not accept mixed year-month/day-time intervals"
+                        .into(),
+                ));
+            }
+            self.interval_basis = Some(candidate);
+        }
+        Ok(())
+    }
+
     fn set_parameters(&mut self, percentages: Vec<f64>, accuracy: u64) -> Result<()> {
         if percentages
             .iter()
@@ -237,13 +347,13 @@ impl ApproxPercentileAccumulator {
         let results = summary.query(percentages);
         let scalars = results
             .into_iter()
-            .map(|value| ScalarValue::Float64(Some(value)).cast_to(element_type(&self.return_type)))
+            .map(|value| result_value(value, element_type(&self.return_type), self.interval_basis))
             .collect::<Result<Vec<_>>>()?;
         if matches!(self.return_type, DataType::List(_)) {
             Ok(ScalarValue::List(ScalarValue::new_list(
                 &scalars,
                 element_type(&self.return_type),
-                true,
+                false,
             )))
         } else {
             scalars
@@ -273,7 +383,47 @@ fn element_type(data_type: &DataType) -> &DataType {
     }
 }
 
-fn numeric_value(value: ScalarValue) -> Result<f64> {
+fn numeric_value(value: ScalarValue, interval_basis: Option<IntervalBasis>) -> Result<f64> {
+    match value {
+        ScalarValue::Time32Second(Some(value)) | ScalarValue::Time32Millisecond(Some(value)) => {
+            return Ok(f64::from(value));
+        }
+        ScalarValue::Time64Microsecond(Some(value)) => return Ok(value as f64),
+        ScalarValue::Time64Nanosecond(Some(value)) => return Ok(value as f64),
+        ScalarValue::IntervalYearMonth(Some(value)) => return Ok(f64::from(value)),
+        ScalarValue::IntervalDayTime(Some(value)) => {
+            return Ok(f64::from(value.days) * 86_400_000.0 + f64::from(value.milliseconds));
+        }
+        ScalarValue::IntervalMonthDayNano(Some(value)) => {
+            return match interval_basis {
+                Some(IntervalBasis::YearMonth) if value.days == 0 && value.nanoseconds == 0 => {
+                    Ok(f64::from(value.months))
+                }
+                Some(IntervalBasis::DayTime) if value.months == 0 => {
+                    Ok(f64::from(value.days) * 86_400_000_000_000.0 + value.nanoseconds as f64)
+                }
+                None if value.months == 0 => {
+                    Ok(f64::from(value.days) * 86_400_000_000_000.0 + value.nanoseconds as f64)
+                }
+                _ => Err(DataFusionError::Execution(
+                    "approximate percentile interval values must use one ANSI interval family"
+                        .into(),
+                )),
+            };
+        }
+        ScalarValue::Time32Second(None)
+        | ScalarValue::Time32Millisecond(None)
+        | ScalarValue::Time64Microsecond(None)
+        | ScalarValue::Time64Nanosecond(None) => {
+            return Err(DataFusionError::Execution(
+                "approximate percentile value must not be NULL".into(),
+            ));
+        }
+        other => return numeric_cast_value(other),
+    }
+}
+
+fn numeric_cast_value(value: ScalarValue) -> Result<f64> {
     match value.cast_to(&DataType::Float64)? {
         ScalarValue::Float64(Some(value)) => Ok(value),
         ScalarValue::Float64(None) => Err(DataFusionError::Execution(
@@ -285,6 +435,66 @@ fn numeric_value(value: ScalarValue) -> Result<f64> {
     }
 }
 
+fn result_value(
+    value: f64,
+    data_type: &DataType,
+    interval_basis: Option<IntervalBasis>,
+) -> Result<ScalarValue> {
+    Ok(match data_type {
+        DataType::Time32(datafusion::arrow::datatypes::TimeUnit::Second) => {
+            ScalarValue::Time32Second(Some(value as i32))
+        }
+        DataType::Time32(datafusion::arrow::datatypes::TimeUnit::Millisecond) => {
+            ScalarValue::Time32Millisecond(Some(value as i32))
+        }
+        DataType::Time64(datafusion::arrow::datatypes::TimeUnit::Microsecond) => {
+            ScalarValue::Time64Microsecond(Some(value as i64))
+        }
+        DataType::Time64(datafusion::arrow::datatypes::TimeUnit::Nanosecond) => {
+            ScalarValue::Time64Nanosecond(Some(value as i64))
+        }
+        DataType::Interval(datafusion::arrow::datatypes::IntervalUnit::YearMonth) => {
+            ScalarValue::IntervalYearMonth(Some(value as i32))
+        }
+        DataType::Interval(datafusion::arrow::datatypes::IntervalUnit::DayTime) => {
+            let total_millis = value as i64;
+            let days = total_millis / 86_400_000;
+            let millis = total_millis % 86_400_000;
+            ScalarValue::IntervalDayTime(Some(
+                datafusion::arrow::datatypes::IntervalDayTimeType::make_value(
+                    days as i32,
+                    millis as i32,
+                ),
+            ))
+        }
+        DataType::Interval(datafusion::arrow::datatypes::IntervalUnit::MonthDayNano) => {
+            match interval_basis.unwrap_or(IntervalBasis::YearMonth) {
+                IntervalBasis::YearMonth => ScalarValue::IntervalMonthDayNano(Some(
+                    datafusion::arrow::datatypes::IntervalMonthDayNanoType::make_value(
+                        value as i32,
+                        0,
+                        0,
+                    ),
+                )),
+                IntervalBasis::DayTime => {
+                    let total_nanos = value as i128;
+                    let day_nanos = 86_400_000_000_000_i128;
+                    let days = total_nanos / day_nanos;
+                    let nanos = total_nanos % day_nanos;
+                    ScalarValue::IntervalMonthDayNano(Some(
+                        datafusion::arrow::datatypes::IntervalMonthDayNanoType::make_value(
+                            0,
+                            days as i32,
+                            nanos as i64,
+                        ),
+                    ))
+                }
+            }
+        }
+        _ => ScalarValue::Float64(Some(value)).cast_to(data_type)?,
+    })
+}
+
 fn accuracy_value(value: ScalarValue) -> Result<u64> {
     macro_rules! positive_or_error {
         ($value:expr) => {{
@@ -292,6 +502,12 @@ fn accuracy_value(value: ScalarValue) -> Result<u64> {
             if value <= 0 {
                 return Err(DataFusionError::Execution(format!(
                     "approximate percentile accuracy must be positive, got {value}"
+                )));
+            }
+            if value > i32::MAX as _ {
+                return Err(DataFusionError::Execution(format!(
+                    "approximate percentile accuracy must not exceed {}, got {value}",
+                    i32::MAX
                 )));
             }
             value as u64
@@ -304,8 +520,16 @@ fn accuracy_value(value: ScalarValue) -> Result<u64> {
         ScalarValue::Int64(Some(value)) => Ok(positive_or_error!(value)),
         ScalarValue::UInt8(Some(value)) => Ok(value as u64),
         ScalarValue::UInt16(Some(value)) => Ok(value as u64),
-        ScalarValue::UInt32(Some(value)) => Ok(value as u64),
-        ScalarValue::UInt64(Some(value)) => Ok(value),
+        ScalarValue::UInt32(Some(value)) if value <= i32::MAX as u32 => Ok(value as u64),
+        ScalarValue::UInt64(Some(value)) if value <= i32::MAX as u64 => Ok(value),
+        ScalarValue::UInt32(Some(value)) => Err(DataFusionError::Execution(format!(
+            "approximate percentile accuracy must not exceed {}, got {value}",
+            i32::MAX
+        ))),
+        ScalarValue::UInt64(Some(value)) => Err(DataFusionError::Execution(format!(
+            "approximate percentile accuracy must not exceed {}, got {value}",
+            i32::MAX
+        ))),
         ScalarValue::Null => Err(DataFusionError::Execution(
             "approximate percentile accuracy must not be NULL".into(),
         )),
@@ -325,7 +549,7 @@ fn percentages_from_value(value: ScalarValue) -> Result<Vec<f64>> {
             }
             let values = array.value(0);
             (0..values.len())
-                .map(|index| numeric_value(ScalarValue::try_from_array(&values, index)?))
+                .map(|index| numeric_value(ScalarValue::try_from_array(&values, index)?, None))
                 .collect()
         }
         ScalarValue::LargeList(array) => {
@@ -336,13 +560,13 @@ fn percentages_from_value(value: ScalarValue) -> Result<Vec<f64>> {
             }
             let values = array.value(0);
             (0..values.len())
-                .map(|index| numeric_value(ScalarValue::try_from_array(&values, index)?))
+                .map(|index| numeric_value(ScalarValue::try_from_array(&values, index)?, None))
                 .collect()
         }
         ScalarValue::Null => Err(DataFusionError::Execution(
             "approximate percentile must not be NULL".into(),
         )),
-        scalar => Ok(vec![numeric_value(scalar)?]),
+        scalar => Ok(vec![numeric_value(scalar, None)?]),
     }
 }
 
@@ -365,7 +589,8 @@ impl Accumulator for ApproxPercentileAccumulator {
             self.set_parameters(percentages, accuracy)?;
             let value = ScalarValue::try_from_array(&arrays[0], row)?;
             if !value.is_null() {
-                self.set_values([numeric_value(value)?])?;
+                self.observe_interval_basis(&value)?;
+                self.set_values([numeric_value(value, self.interval_basis)?])?;
             }
         }
         Ok(())
@@ -409,13 +634,18 @@ impl Accumulator for ApproxPercentileAccumulator {
             ScalarValue::List(ScalarValue::new_list(&values, &DataType::Float64, false)),
             percentages,
             ScalarValue::UInt64(Some(self.accuracy)),
+            ScalarValue::UInt8(Some(match self.interval_basis {
+                None => 0,
+                Some(IntervalBasis::YearMonth) => 1,
+                Some(IntervalBasis::DayTime) => 2,
+            })),
         ])
     }
 
     fn merge_batch(&mut self, arrays: &[datafusion::arrow::array::ArrayRef]) -> Result<()> {
-        let [values, percentages, accuracies] = arrays else {
+        let [values, percentages, accuracies, interval_bases] = arrays else {
             return Err(DataFusionError::Internal(
-                "approximate percentile merge expects values, percentages, and accuracy state"
+                "approximate percentile merge expects values, percentages, accuracy, and interval basis state"
                     .into(),
             ));
         };
@@ -431,11 +661,35 @@ impl Accumulator for ApproxPercentileAccumulator {
                 )
             })?;
         for row in 0..values.len() {
+            if !interval_bases.is_null(row) {
+                let basis = match ScalarValue::try_from_array(interval_bases, row)? {
+                    ScalarValue::UInt8(Some(1)) => Some(IntervalBasis::YearMonth),
+                    ScalarValue::UInt8(Some(2)) => Some(IntervalBasis::DayTime),
+                    ScalarValue::UInt8(Some(0)) => None,
+                    other => {
+                        return Err(DataFusionError::Internal(format!(
+                            "invalid approximate percentile interval basis state {other:?}"
+                        )));
+                    }
+                };
+                if let Some(basis) = basis {
+                    if self
+                        .interval_basis
+                        .is_some_and(|existing| existing != basis)
+                    {
+                        return Err(DataFusionError::Execution(
+                            "approximate percentile does not accept mixed year-month/day-time intervals"
+                                .into(),
+                        ));
+                    }
+                    self.interval_basis = Some(basis);
+                }
+            }
             if !percentages.is_null(row) {
                 let row_percentages = percentages.value(row);
                 let parsed = (0..row_percentages.len())
                     .map(|index| {
-                        numeric_value(ScalarValue::try_from_array(&row_percentages, index)?)
+                        numeric_value(ScalarValue::try_from_array(&row_percentages, index)?, None)
                     })
                     .collect::<Result<Vec<_>>>()?;
                 let accuracy = accuracy_value(ScalarValue::try_from_array(accuracies, row)?)?;
@@ -446,7 +700,7 @@ impl Accumulator for ApproxPercentileAccumulator {
             }
             let row_values = values.value(row);
             let parsed = (0..row_values.len())
-                .map(|index| numeric_value(ScalarValue::try_from_array(&row_values, index)?))
+                .map(|index| numeric_value(ScalarValue::try_from_array(&row_values, index)?, None))
                 .collect::<Result<Vec<_>>>()?;
             self.set_values(parsed)?;
         }

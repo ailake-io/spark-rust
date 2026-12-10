@@ -118,3 +118,24 @@ async fn element_at_missing_map_key_returns_null_in_ansi_mode() {
         .expect("missing map key is NULL in ANSI mode");
     assert!(batches[0].column(0).is_null(0));
 }
+
+#[tokio::test]
+async fn element_at_widens_map_keys_before_lookup_instead_of_narrowing_lookup_key() {
+    for ansi in ["false", "true"] {
+        let session = NativeSession::new();
+        session
+            .set_spark_config("spark.sql.ansi.enabled", ansi)
+            .expect("set ANSI mode");
+        let batches = session
+            .sql(
+                "SELECT element_at(map(CAST(44 AS TINYINT), 'value'), CAST(300 AS INT)) AS missing",
+            )
+            .await
+            .expect("wider map-key lookup should plan");
+        let batches = batches
+            .collect()
+            .await
+            .expect("missing wide key should return NULL in either ANSI mode");
+        assert!(batches[0].column(0).is_null(0));
+    }
+}

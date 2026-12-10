@@ -28,6 +28,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 const PYTHON_UDF_SCRIPT: &str = r#"
+import atexit
 import contextlib
 import decimal
 import datetime
@@ -36,6 +37,27 @@ import math
 import os
 import sys
 from datetime import timedelta
+
+_original_stdout = sys.stdout
+_original_dunder_stdout = sys.__stdout__
+_saved_stdout_fd = os.dup(1)
+def restore_worker_stdout():
+    global _saved_stdout_fd
+    if _saved_stdout_fd is None:
+        return
+    saved_fd = _saved_stdout_fd
+    os.dup2(saved_fd, 1)
+    _saved_stdout_fd = None
+    try:
+        os.close(saved_fd)
+    finally:
+        sys.stdout = _original_stdout
+        sys.__stdout__ = _original_dunder_stdout
+
+atexit.register(restore_worker_stdout)
+os.dup2(2, 1)
+sys.stdout = sys.stderr
+sys.__stdout__ = sys.stderr
 
 expected = sys.argv[1]
 max_output_bytes = int(sys.argv[2])
@@ -128,6 +150,10 @@ def encode(value):
         return {"__spark_float__": "nan" if math.isnan(value) else ("inf" if value > 0 else "-inf")}
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
+    if hasattr(value, "asDict"):
+        value = value.asDict(recursive=False)
+        if not isinstance(value, dict):
+            raise TypeError("Python UDF Row.asDict() must return a mapping")
     if isinstance(value, (list, tuple)):
         return [encode(item) for item in value]
     if isinstance(value, dict):
@@ -141,14 +167,38 @@ with contextlib.redirect_stdout(sys.stderr):
 output = json.dumps(results, separators=(",", ":"), allow_nan=False).encode("utf-8")
 if len(output) > max_output_bytes:
     raise RuntimeError(f"Python UDF output batch exceeds local limit of {max_output_bytes} bytes")
+restore_worker_stdout()
 sys.stdout.buffer.write(output + b"\n")
 "#;
 
 const PYTHON_ARROW_UDF_SCRIPT: &str = r#"
+import atexit
 import contextlib
 import io
+import os
 import struct
 import sys
+
+_original_stdout = sys.stdout
+_original_dunder_stdout = sys.__stdout__
+_saved_stdout_fd = os.dup(1)
+def restore_worker_stdout():
+    global _saved_stdout_fd
+    if _saved_stdout_fd is None:
+        return
+    saved_fd = _saved_stdout_fd
+    os.dup2(saved_fd, 1)
+    _saved_stdout_fd = None
+    try:
+        os.close(saved_fd)
+    finally:
+        sys.stdout = _original_stdout
+        sys.__stdout__ = _original_dunder_stdout
+
+atexit.register(restore_worker_stdout)
+os.dup2(2, 1)
+sys.stdout = sys.stderr
+sys.__stdout__ = sys.stderr
 
 expected = sys.argv[1]
 max_bytes = int(sys.argv[2])
@@ -304,6 +354,7 @@ with pa.ipc.new_stream(output, output_schema) as writer:
 output_bytes = output.getvalue()
 if len(output_bytes) > max_bytes:
     raise RuntimeError(f"Python UDF Arrow output batch exceeds local limit of {max_bytes} bytes")
+restore_worker_stdout()
 sys.stdout.buffer.write(output_bytes)
 "#;
 

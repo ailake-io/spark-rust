@@ -25,6 +25,7 @@ mod encode;
 mod exists_lambda_rewrite;
 mod find_in_set;
 mod first_last;
+mod first_last_window;
 mod format_number;
 mod from_json_schema;
 mod get_json_object;
@@ -39,7 +40,9 @@ mod map_extractors;
 mod map_from_arrays;
 mod map_from_entries;
 mod math_unary;
+mod median_temporal;
 mod mode;
+mod months_between_rule;
 mod null_predicates;
 mod orc_reader;
 mod orc_writer;
@@ -69,6 +72,7 @@ mod trunc_null;
 mod try_arithmetic;
 mod uniform;
 mod url_codec;
+mod window_rank_types;
 
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::ScalarValue;
@@ -5310,11 +5314,9 @@ impl ScalarUDFImpl for MonthsBetweenFunction {
                 let mut result = month_delta as f64;
                 if first.day() != second.day() && !(first_last_day && second_last_day) {
                     let first_seconds = first.day() as f64 * 86_400.0
-                        + first.time().num_seconds_from_midnight() as f64
-                        + first.nanosecond() as f64 / 1_000_000_000.0;
+                        + first.time().num_seconds_from_midnight() as f64;
                     let second_seconds = second.day() as f64 * 86_400.0
-                        + second.time().num_seconds_from_midnight() as f64
-                        + second.nanosecond() as f64 / 1_000_000_000.0;
+                        + second.time().num_seconds_from_midnight() as f64;
                     result += (first_seconds - second_seconds) / (31.0 * 86_400.0);
                 }
                 if round_off {
@@ -13917,9 +13919,9 @@ impl ScalarUDFImpl for SparkElementAtFunction {
                 }
                 Ok(vec![container.clone(), DataType::Int64])
             }
-            DataType::Map(entries, _) => {
-                let key_type = match entries.data_type() {
-                    DataType::Struct(fields) if fields.len() == 2 => fields[0].data_type().clone(),
+            DataType::Map(entries, sorted) => {
+                let fields = match entries.data_type() {
+                    DataType::Struct(fields) if fields.len() == 2 => fields,
                     other => {
                         return Err(DataFusionError::Plan(format!(
                             "{} expected MAP entries as a key/value struct, got {other}",
@@ -13927,7 +13929,29 @@ impl ScalarUDFImpl for SparkElementAtFunction {
                         )));
                     }
                 };
-                Ok(vec![container.clone(), key_type])
+                let key_type =
+                    datafusion::logical_expr::type_coercion::binary::type_union_resolution(&[
+                        fields[0].data_type().clone(),
+                        extraction.clone(),
+                    ])
+                    .ok_or_else(|| {
+                        DataFusionError::Plan(format!(
+                            "{} map key type {} has no common type with lookup key {}",
+                            self.name(),
+                            fields[0].data_type(),
+                            extraction
+                        ))
+                    })?;
+                let key_field = std::sync::Arc::new(
+                    fields[0].as_ref().clone().with_data_type(key_type.clone()),
+                );
+                let entries = std::sync::Arc::new(entries.as_ref().clone().with_data_type(
+                    DataType::Struct(datafusion::arrow::datatypes::Fields::from(vec![
+                        key_field,
+                        std::sync::Arc::clone(&fields[1]),
+                    ])),
+                ));
+                Ok(vec![DataType::Map(entries, *sorted), key_type])
             }
             DataType::Null => Ok(vec![DataType::Null, extraction.clone()]),
             other => Err(DataFusionError::Plan(format!(
@@ -16683,6 +16707,7 @@ pub struct NativeSession {
     timestamp_type_ntz: Arc<AtomicBool>,
     pivot_max_values: Arc<AtomicUsize>,
     transpose_max_values: Arc<AtomicUsize>,
+    legacy_size_of_null_config: Arc<AtomicBool>,
     legacy_size_of_null: Arc<AtomicBool>,
     legacy_lpad_rpad_always_return_string: Arc<AtomicBool>,
     legacy_java_charsets: Arc<AtomicBool>,
@@ -16749,7 +16774,13 @@ impl NativeSession {
         let timestamp_nanos_types_enabled =
             Arc::new(AtomicBool::new(options.timestamp_nanos_types_enabled));
         let timestamp_type_ntz = Arc::new(AtomicBool::new(options.timestamp_type_ntz));
-        let legacy_size_of_null = Arc::new(AtomicBool::new(options.legacy_size_of_null));
+        let legacy_size_of_null_config = Arc::new(AtomicBool::new(options.legacy_size_of_null));
+        // The effective Spark behavior is enabled only when legacy mode is on
+        // and ANSI mode is off. Keep this shared state available during schema
+        // derivation as well as execution.
+        let legacy_size_of_null = Arc::new(AtomicBool::new(
+            options.legacy_size_of_null && !options.ansi_enabled,
+        ));
         let legacy_lpad_rpad_always_return_string = Arc::new(AtomicBool::new(
             options.legacy_lpad_rpad_always_return_string,
         ));
@@ -16761,6 +16792,7 @@ impl NativeSession {
         let session_timezone = options.time_zone.clone();
         let mut config = SessionConfig::new()
             .set_str("datafusion.sql_parser.dialect", "Spark")
+            .set_str("datafusion.sql_parser.default_null_ordering", "nulls_min")
             .set_bool(
                 "datafusion.execution.enable_ansi_mode",
                 options.ansi_enabled,
@@ -16780,7 +16812,9 @@ impl NativeSession {
                 .with_analyzer_rule(Arc::new(SparkClockAliasesRule))
                 .with_analyzer_rule(Arc::new(SparkArraysZipNamesRule))
                 .with_analyzer_rule(Arc::new(SparkGroupingIdRule))
-                .with_analyzer_rule(Arc::new(trunc_null::TruncNullFormatRule)),
+                .with_analyzer_rule(Arc::new(trunc_null::TruncNullFormatRule))
+                .with_analyzer_rule(Arc::new(first_last_window::SparkFirstLastWindowNullsRule))
+                .with_analyzer_rule(Arc::new(window_rank_types::SparkWindowRankTypesRule)),
         )
         .build();
         let context = SessionContext::new_with_state(state);
@@ -17274,6 +17308,9 @@ impl NativeSession {
         ));
         context.deregister_udaf("mode");
         context.register_udaf(AggregateUDF::new_from_impl(mode::ModeFunction::new()));
+        context.register_udaf(AggregateUDF::new_from_impl(
+            median_temporal::SparkTemporalMedianFunction::new(),
+        ));
         context.deregister_udaf("percentile");
         context.register_udaf(AggregateUDF::new_from_impl(
             percentile::SparkPercentileFunction::new(),
@@ -17371,6 +17408,7 @@ impl NativeSession {
             timestamp_type_ntz,
             pivot_max_values,
             transpose_max_values,
+            legacy_size_of_null_config,
             legacy_size_of_null,
             legacy_lpad_rpad_always_return_string,
             legacy_java_charsets,
@@ -17431,9 +17469,11 @@ impl NativeSession {
                     .enable_ansi_mode
                     .to_string(),
             ),
-            "spark.sql.legacy.sizeOfNull" => {
-                Some(self.legacy_size_of_null.load(Ordering::Relaxed).to_string())
-            }
+            "spark.sql.legacy.sizeOfNull" => Some(
+                self.legacy_size_of_null_config
+                    .load(Ordering::Relaxed)
+                    .to_string(),
+            ),
             "spark.sql.legacy.lpadRpadAlwaysReturnString" => Some(
                 self.legacy_lpad_rpad_always_return_string
                     .load(Ordering::Relaxed)
@@ -17533,7 +17573,14 @@ impl NativeSession {
                     )));
                 }
             };
-            self.legacy_size_of_null.store(enabled, Ordering::Relaxed);
+            self.legacy_size_of_null_config
+                .store(enabled, Ordering::Relaxed);
+            let state_ref = self.context.state_ref();
+            let state = state_ref.read();
+            self.legacy_size_of_null.store(
+                enabled && !state.config().options().execution.enable_ansi_mode,
+                Ordering::Relaxed,
+            );
             return Ok(());
         }
         if key == "spark.sql.legacy.lpadRpadAlwaysReturnString" {
@@ -17627,6 +17674,13 @@ impl NativeSession {
         let state_ref = self.context.state_ref();
         let mut state = state_ref.write();
         state.config_mut().options_mut().set(backend_key, value)?;
+        if key == "spark.sql.ansi.enabled" {
+            let ansi_enabled = state.config().options().execution.enable_ansi_mode;
+            self.legacy_size_of_null.store(
+                self.legacy_size_of_null_config.load(Ordering::Relaxed) && !ansi_enabled,
+                Ordering::Relaxed,
+            );
+        }
         Ok(())
     }
 
@@ -18275,12 +18329,35 @@ impl NativeSession {
         // comandos Spark específicos estão implementados nativamente.
         let query =
             exists_lambda_rewrite::rewrite_exists_lambda(query).unwrap_or_else(|| query.into());
-        let query = spark_typeof::rewrite_integer_literals(&query).unwrap_or(query);
         let mut registered_map_columns = std::collections::HashMap::new();
+        let mut registered_temporal_columns = std::collections::HashMap::new();
         for table_name in sql_generator::referenced_table_names(&query) {
             let Ok(provider) = self.context.table_provider(table_name.as_str()).await else {
                 continue;
             };
+            let temporal_columns = provider
+                .schema()
+                .fields()
+                .iter()
+                .filter(|field| {
+                    matches!(
+                        field.data_type(),
+                        DataType::Interval(_) | DataType::Time32(_) | DataType::Time64(_)
+                    )
+                })
+                .map(|field| field.name().to_ascii_lowercase())
+                .collect::<std::collections::HashSet<_>>();
+            let normalized_name = table_name.to_ascii_lowercase();
+            registered_temporal_columns
+                .entry(normalized_name.clone())
+                .or_insert_with(std::collections::HashSet::new)
+                .extend(temporal_columns.iter().cloned());
+            if let Some(simple_name) = normalized_name.rsplit('.').next() {
+                registered_temporal_columns
+                    .entry(simple_name.to_string())
+                    .or_insert_with(std::collections::HashSet::new)
+                    .extend(temporal_columns);
+            }
             let map_columns = provider
                 .schema()
                 .fields()
@@ -18305,9 +18382,29 @@ impl NativeSession {
                     .extend(map_columns);
             }
         }
+        let query = median_temporal::rewrite_temporal_median_sql_with_columns(
+            &query,
+            &registered_temporal_columns,
+        )
+        .unwrap_or(query);
+        let query = spark_typeof::rewrite_integer_literals(&query).unwrap_or(query);
         let rewritten = sql_generator::rewrite_select_generators(&query, registered_map_columns);
-        self.context
+        let dataframe = self
+            .context
             .sql_with_options(rewritten.as_deref().unwrap_or(&query), SQLOptions::new())
+            .await?;
+        // SQL window extraction can run after the normal analyzer rules. Apply
+        // the Spark rank output-type rewrite once more to the final SQL plan.
+        let state = self.context.state();
+        let plan = first_last_window::SparkFirstLastWindowNullsRule
+            .analyze(dataframe.logical_plan().clone(), state.config_options())?;
+        let plan =
+            months_between_rule::SparkMonthsBetweenRule.analyze(plan, state.config_options())?;
+        let plan = median_temporal::rewrite_temporal_median(plan)?;
+        let plan =
+            window_rank_types::SparkWindowRankTypesRule.analyze(plan, state.config_options())?;
+        self.context
+            .execute_logical_plan(plan)
             .await
             .map(NativeQuery)
     }

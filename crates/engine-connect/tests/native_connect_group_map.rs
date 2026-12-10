@@ -1,4 +1,4 @@
-use engine_connect::{proto, ConnectSession};
+use engine_connect::{ConnectSession, proto};
 use std::process::Command;
 
 fn sql_relation(query: &str) -> proto::Relation {
@@ -76,6 +76,22 @@ fn cloudpickled_function(expression: &str) -> Vec<u8> {
     output.stdout
 }
 
+fn cloudpickled_stdout_noisy_group_function() -> Vec<u8> {
+    let output = Command::new(python_executable())
+        .args([
+            "-c",
+            "import cloudpickle,os,sys\ndef build():\n os.write(1,b'unpickle noise')\n def f(key,pdf):\n  os.write(1,b'callback noise')\n  return __import__('pandas').DataFrame({'value':[int(pdf['value'].sum())]})\n return f\nclass Factory:\n def __reduce__(self): return (build,())\nsys.stdout.buffer.write(cloudpickle.dumps((Factory(),None)))",
+        ])
+        .output()
+        .expect("Python should serialize the noisy grouped callback");
+    assert!(
+        output.status.success(),
+        "could not serialize grouped callback: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
 #[tokio::test]
 async fn grouped_apply_in_pandas_executes_callback_for_null_and_non_null_keys() {
     let session = ConnectSession::new();
@@ -129,6 +145,114 @@ async fn grouped_apply_in_pandas_executes_callback_for_null_and_non_null_keys() 
         })
         .collect::<Vec<_>>();
     assert_eq!(values, [1, 2]);
+}
+
+#[tokio::test]
+async fn grouped_apply_in_pandas_protocol_isolated_from_native_stdout() {
+    let map = proto::GroupMap {
+        input: Some(Box::new(sql_relation("SELECT 1 AS k, 5 AS value"))),
+        grouping_expressions: vec![attribute("k")],
+        func: Some(proto::CommonInlineUserDefinedFunction {
+            function_name: "stdout_noisy_group_function".into(),
+            deterministic: true,
+            arguments: Vec::new(),
+            is_distinct: false,
+            function: Some(
+                proto::common_inline_user_defined_function::Function::PythonUdf(proto::PythonUdf {
+                    output_type: Some(output_schema()),
+                    eval_type: 201,
+                    command: cloudpickled_stdout_noisy_group_function(),
+                    python_ver: python_version(),
+                    additional_includes: Vec::new(),
+                }),
+            ),
+        }),
+        ..Default::default()
+    };
+    let plan = proto::Plan {
+        op_type: Some(proto::plan::OpType::Root(proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::GroupMap(Box::new(map))),
+        })),
+    };
+    let batches = ConnectSession::new()
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(plan),
+            ..Default::default()
+        })
+        .await
+        .expect("native stdout from unpickling/callback should not corrupt grouped Arrow output");
+    let values = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                .expect("long output column")
+                .values()
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(values, [5]);
+}
+
+#[tokio::test]
+async fn grouped_apply_in_pandas_passes_numpy_typed_keys() {
+    let map = proto::GroupMap {
+        input: Some(Box::new(sql_relation(
+            "SELECT CAST(4 AS INT) AS k, 10 AS value",
+        ))),
+        grouping_expressions: vec![attribute("k")],
+        func: Some(proto::CommonInlineUserDefinedFunction {
+            function_name: "numpy_group_key".into(),
+            deterministic: true,
+            arguments: Vec::new(),
+            is_distinct: false,
+            function: Some(
+                proto::common_inline_user_defined_function::Function::PythonUdf(proto::PythonUdf {
+                    output_type: Some(output_schema()),
+                    eval_type: 201,
+                    command: cloudpickled_function(
+                        "lambda key, pdf: __import__('pandas').DataFrame({'value': [int(isinstance(key[0], __import__('numpy').int32))]})",
+                    ),
+                    python_ver: python_version(),
+                    additional_includes: Vec::new(),
+                }),
+            ),
+        }),
+        ..Default::default()
+    };
+    let plan = proto::Plan {
+        op_type: Some(proto::plan::OpType::Root(proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::GroupMap(Box::new(map))),
+        })),
+    };
+    let batches = ConnectSession::new()
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(plan),
+            ..Default::default()
+        })
+        .await
+        .expect("group key should use Spark's NumPy scalar representation");
+    let values = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                .expect("long output column")
+                .values()
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(values, [1]);
 }
 
 fn grouped_arrow_plan(eval_type: i32, callback: &str) -> proto::Plan {

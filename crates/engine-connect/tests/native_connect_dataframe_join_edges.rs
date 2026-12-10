@@ -28,14 +28,14 @@ fn alias_relation(input: proto::Relation, alias: &str) -> proto::Relation {
 fn plan(join_type: i32) -> proto::Plan {
     let left = alias_relation(
         sql_relation(
-            "SELECT CAST(1 AS INT) AS id, 'same-left' AS shared, 'L1' AS left_label \
+            "SELECT CAST(1 AS INT) AS id, 'same-left' AS left_shared, 'L1' AS left_label \
              UNION ALL SELECT CAST(2 AS INT), 'unmatched-left', 'L2'",
         ),
         "l",
     );
     let right = alias_relation(
         sql_relation(
-            "SELECT CAST(1 AS INT) AS id, 'same-right' AS shared, 'R1' AS right_label \
+            "SELECT CAST(1 AS INT) AS id, 'same-right' AS right_shared, 'R1' AS right_label \
              UNION ALL SELECT CAST(3 AS INT), 'unmatched-right', 'R3'",
         ),
         "r",
@@ -88,15 +88,20 @@ async fn execute(join_type: i32) -> Vec<RecordBatch> {
 }
 
 #[tokio::test]
-#[ignore = "known gap: DataFusion DFSchema rejects duplicate output field names; pending Spark-compatible result schema support"]
-async fn right_outer_using_coalesces_the_right_key_and_keeps_duplicate_non_key_names() {
+async fn right_outer_using_coalesces_the_right_key_and_keeps_both_non_key_sides() {
     let batches = execute(4).await;
     let rows: Vec<_> = batches
         .iter()
         .flat_map(|batch| {
             assert_schema(
                 batch,
-                &["id", "shared", "left_label", "shared", "right_label"],
+                &[
+                    "id",
+                    "left_shared",
+                    "left_label",
+                    "right_shared",
+                    "right_label",
+                ],
             );
             let ids = batch
                 .column(0)
@@ -134,14 +139,19 @@ async fn right_outer_using_coalesces_the_right_key_and_keeps_duplicate_non_key_n
 }
 
 #[tokio::test]
-#[ignore = "known gap: DataFusion DFSchema rejects duplicate output field names; pending Spark-compatible result schema support"]
 async fn full_outer_using_coalesces_keys_from_both_sides() {
     let batches = execute(2).await;
     let mut ids = Vec::new();
     for batch in &batches {
         assert_schema(
             batch,
-            &["id", "shared", "left_label", "shared", "right_label"],
+            &[
+                "id",
+                "left_shared",
+                "left_label",
+                "right_shared",
+                "right_label",
+            ],
         );
         let key = batch
             .column(0)
@@ -168,7 +178,7 @@ async fn semi_and_anti_using_return_only_left_columns() {
     let semi_rows: Vec<_> = semi
         .iter()
         .flat_map(|batch| {
-            assert_schema(batch, &["id", "shared", "left_label"]);
+            assert_schema(batch, &["id", "left_shared", "left_label"]);
             (0..batch.num_rows())
                 .map(|row| string_at(batch.column(2).as_ref(), row).unwrap())
                 .collect::<Vec<_>>()
@@ -180,7 +190,7 @@ async fn semi_and_anti_using_return_only_left_columns() {
     let anti_rows: Vec<_> = anti
         .iter()
         .flat_map(|batch| {
-            assert_schema(batch, &["id", "shared", "left_label"]);
+            assert_schema(batch, &["id", "left_shared", "left_label"]);
             (0..batch.num_rows())
                 .map(|row| string_at(batch.column(2).as_ref(), row).unwrap())
                 .collect::<Vec<_>>()

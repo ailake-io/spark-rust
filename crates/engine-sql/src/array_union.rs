@@ -1,7 +1,7 @@
 //! Spark-compatible schema wrapper for DataFusion's native array_union.
 
 use datafusion::arrow::datatypes::{DataType, Field};
-use datafusion::common::{Result, internal_err};
+use datafusion::common::{DataFusionError, Result};
 use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
@@ -15,11 +15,7 @@ pub(crate) struct ArrayUnionFunction {
 impl ArrayUnionFunction {
     pub(crate) fn new() -> Self {
         Self {
-            signature: Signature::arrays(
-                2,
-                Some(datafusion::common::utils::ListCoercion::FixedSizedListToList),
-                Volatility::Immutable,
-            ),
+            signature: Signature::user_defined(Volatility::Immutable),
         }
     }
 }
@@ -33,50 +29,30 @@ impl ScalarUDFImpl for ArrayUnionFunction {
         &self.signature
     }
 
+    fn coerce_types(&self, argument_types: &[DataType]) -> Result<Vec<DataType>> {
+        let output_type = spark_array_union_type(argument_types)?;
+        Ok(vec![output_type.clone(), output_type])
+    }
+
     fn return_type(&self, argument_types: &[DataType]) -> Result<DataType> {
-        datafusion::functions_nested::set_ops::ArrayUnion::new().return_type(argument_types)
+        spark_array_union_type(argument_types)
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<Arc<Field>> {
         let [left, right] = args.arg_fields else {
-            return internal_err!("array_union requires exactly two arguments");
+            return Err(DataFusionError::Internal(
+                "array_union requires exactly two arguments".into(),
+            ));
         };
         let nullable = left.is_nullable()
             || right.is_nullable()
             || left.data_type() == &DataType::Null
             || right.data_type() == &DataType::Null;
-        let mut field = datafusion::functions_nested::set_ops::ArrayUnion::new()
-            .return_field_from_args(args)?
-            .as_ref()
-            .clone()
-            .with_name(self.name())
-            .with_nullable(nullable);
-
-        // Spark's result can contain a NULL if either input array permits one.
-        // Keep the provider's coerced element type and metadata.
-        let output_type = match (left.data_type(), right.data_type(), field.data_type()) {
-            (DataType::List(left_field), DataType::List(right_field), DataType::List(output)) => {
-                DataType::List(Arc::new(
-                    output
-                        .as_ref()
-                        .clone()
-                        .with_nullable(left_field.is_nullable() || right_field.is_nullable()),
-                ))
-            }
-            (
-                DataType::LargeList(left_field),
-                DataType::LargeList(right_field),
-                DataType::LargeList(output),
-            ) => DataType::LargeList(Arc::new(
-                output
-                    .as_ref()
-                    .clone()
-                    .with_nullable(left_field.is_nullable() || right_field.is_nullable()),
-            )),
-            (_, _, output_type) => output_type.clone(),
-        };
-        field = field.with_data_type(output_type);
-        Ok(Arc::new(field))
+        Ok(Arc::new(Field::new(
+            self.name(),
+            spark_array_union_type(&[left.data_type().clone(), right.data_type().clone()])?,
+            nullable,
+        )))
     }
 
     fn is_strict(&self) -> bool {
@@ -86,4 +62,83 @@ impl ScalarUDFImpl for ArrayUnionFunction {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         datafusion::functions_nested::set_ops::ArrayUnion::new().invoke_with_args(args)
     }
+}
+
+fn spark_array_union_type(argument_types: &[DataType]) -> Result<DataType> {
+    let [left, right] = argument_types else {
+        return Err(DataFusionError::Plan(format!(
+            "array_union requires exactly two arguments, got {}",
+            argument_types.len()
+        )));
+    };
+    let left_element = array_element_type(left)?;
+    let right_element = array_element_type(right)?;
+    let element_type =
+        spark_common_element_type(&left_element, &right_element).ok_or_else(|| {
+            datafusion::common::DataFusionError::Plan(format!(
+                "array_union has incompatible element types {left_element} and {right_element}"
+            ))
+        })?;
+    let contains_null = array_element_nullable(left) || array_element_nullable(right);
+    let field = Arc::new(Field::new_list_field(element_type, contains_null));
+    if matches!(left, DataType::LargeList(_)) || matches!(right, DataType::LargeList(_)) {
+        Ok(DataType::LargeList(field))
+    } else {
+        Ok(DataType::List(field))
+    }
+}
+
+fn array_element_type(data_type: &DataType) -> Result<DataType> {
+    match data_type {
+        DataType::List(field) | DataType::LargeList(field) | DataType::FixedSizeList(field, _) => {
+            Ok(field.data_type().clone())
+        }
+        DataType::Null => Ok(DataType::Null),
+        other => Err(datafusion::common::DataFusionError::Plan(format!(
+            "array_union expects ARRAY arguments, got {other}"
+        ))),
+    }
+}
+
+fn array_element_nullable(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::List(field) | DataType::LargeList(field) | DataType::FixedSizeList(field, _) => {
+            field.is_nullable()
+        }
+        DataType::Null => true,
+        _ => false,
+    }
+}
+
+fn spark_common_element_type(left: &DataType, right: &DataType) -> Option<DataType> {
+    let left_decimal = is_decimal_type(left);
+    let right_decimal = is_decimal_type(right);
+    let left_float = matches!(
+        left,
+        DataType::Float16 | DataType::Float32 | DataType::Float64
+    );
+    let right_float = matches!(
+        right,
+        DataType::Float16 | DataType::Float32 | DataType::Float64
+    );
+    if (left_decimal && right_float) || (right_decimal && left_float) {
+        // Spark widens DECIMAL mixed with FLOAT/DOUBLE to DOUBLE for complex
+        // type merging; DataFusion's generic union resolver retains DECIMAL.
+        Some(DataType::Float64)
+    } else {
+        datafusion::logical_expr::type_coercion::binary::type_union_resolution(&[
+            left.clone(),
+            right.clone(),
+        ])
+    }
+}
+
+fn is_decimal_type(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Decimal32(_, _)
+            | DataType::Decimal64(_, _)
+            | DataType::Decimal128(_, _)
+            | DataType::Decimal256(_, _)
+    )
 }

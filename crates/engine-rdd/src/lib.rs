@@ -1490,9 +1490,11 @@ where
         })
     }
 
-    /// Redistribui todos os elementos em exatamente `partitions` partições.
+    /// Redistribui todos os elementos em exatamente `partitions` partições,
+    /// iniciando uma sequência round-robin seeded separada em cada partição
+    /// de origem, como o shuffle de `RDD.repartition` no Spark.
     pub fn repartition(&self, partitions: usize) -> Result<Self, RddError> {
-        if partitions == 0 {
+        if partitions == 0 || partitions > i32::MAX as usize {
             return Err(RddError::InvalidPartitionCount);
         }
         let parent = self.clone();
@@ -1502,13 +1504,14 @@ where
             metadata: RddMetadata::new(),
             compute: Arc::new(move |requested| {
                 let mut output = Vec::new();
-                let mut index = 0_usize;
                 for partition in 0..parent.partition_count {
+                    let mut rng = SparkXorShiftRandom::new(partition as i64);
+                    let mut position = rng.next_int(partitions);
                     for value in parent.compute_partition(partition)? {
-                        if index % partitions == requested {
+                        position = position.wrapping_add(1);
+                        if position % partitions == requested {
                             output.push(value);
                         }
-                        index = index.checked_add(1).ok_or(RddError::CountOverflow)?;
                     }
                 }
                 Ok(output)
@@ -1546,8 +1549,9 @@ where
     /// redistributed round-robin and the requested partition count is kept,
     /// including when it is larger than the source count.
     ///
-    /// The local round-robin assignment is deterministic and does not model
-    /// Spark's scheduler-dependent shuffle ordering.
+    /// The per-source-partition assignments match Spark's seeded round-robin
+    /// shuffle. The local engine keeps deterministic source iteration order;
+    /// Spark's shuffle output ordering is not guaranteed.
     pub fn coalesce_with_shuffle(
         &self,
         partitions: usize,
@@ -2291,20 +2295,23 @@ where
 
     /// Associa índices globais em ordem de partição e de elemento.
     ///
-    /// Como em Spark, a construção dispara uma contagem de todas as partições
-    /// para calcular os prefixos. A saída ainda reavalia cada partição quando
+    /// Como em Spark, a construção conta somente as partições anteriores à
+    /// última para calcular os prefixos. Com uma única partição, nenhum passe
+    /// de contagem é necessário. A saída reavalia cada partição ao ser
     /// materializada; portanto, a linhagem deve ser determinística entre os
-    /// dois passes.
+    /// passes.
     pub fn zip_with_index(&self) -> Result<Rdd<(T, i64)>, RddError> {
         let parent = self.clone();
-        // Spark runs countByPartition when zipWithIndex is constructed. Count
-        // every partition, including the last, then retain only each prefix.
+        // Spark's countByPartition only needs counts for partitions before the
+        // last one: the last partition's start is the sum of those counts.
         let mut start_indices = Vec::with_capacity(parent.partition_count);
         let mut offset = 0_i64;
         for partition in 0..parent.partition_count {
             start_indices.push(offset);
-            let partition_len = parent.compute_partition(partition)?.len();
-            offset = offset.wrapping_add(partition_len as i64);
+            if partition + 1 < parent.partition_count {
+                let partition_len = parent.compute_partition(partition)?.len();
+                offset = offset.wrapping_add(partition_len as i64);
+            }
         }
         let start_indices = Arc::new(start_indices);
         Ok(Rdd {
@@ -2614,7 +2621,7 @@ where
                             })
                             .sample(fraction)?
                     } else {
-                        usize::from(rng.next_double() < fraction)
+                        usize::from(rng.next_double() <= fraction)
                     };
                     output
                         .try_reserve(copies)
@@ -4382,6 +4389,21 @@ impl SparkXorShiftRandom {
         let low = u64::from(self.next(27));
         ((high << 27) + low) as f64 / (1_u64 << 53) as f64
     }
+
+    fn next_int(&mut self, bound: usize) -> usize {
+        debug_assert!(bound > 0 && bound <= i32::MAX as usize);
+        if bound.is_power_of_two() {
+            return ((bound as u64 * u64::from(self.next(31))) >> 31) as usize;
+        }
+
+        loop {
+            let bits = i64::from(self.next(31));
+            let value = bits % bound as i64;
+            if bits - value + (bound as i64 - 1) <= i64::from(i32::MAX) {
+                return value as usize;
+            }
+        }
+    }
 }
 
 fn spark_hash_seed(seed: i64) -> u64 {
@@ -5412,7 +5434,7 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn zip_with_index_counts_every_partition_when_constructed() {
+    fn zip_with_index_counts_only_preceding_partitions_when_constructed() {
         let computed = Arc::new(AtomicUsize::new(0));
         let computed_by_partition = Arc::clone(&computed);
         let rdd = Rdd::parallelize((0..7).collect::<Vec<_>>(), 3)
@@ -5423,7 +5445,7 @@ mod tests {
             });
 
         let indexed = rdd.zip_with_index().expect("zipWithIndex count job");
-        assert_eq!(computed.load(Ordering::SeqCst), 3);
+        assert_eq!(computed.load(Ordering::SeqCst), 2);
         assert_eq!(
             indexed.collect().expect("indexed values"),
             vec![
@@ -5436,7 +5458,27 @@ mod tests {
                 ((2, 6), 6),
             ]
         );
-        assert_eq!(computed.load(Ordering::SeqCst), 6);
+        assert_eq!(computed.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn zip_with_index_on_single_partition_defers_parent_evaluation() {
+        let computed = Arc::new(AtomicUsize::new(0));
+        let computed_by_partition = Arc::clone(&computed);
+        let rdd = Rdd::parallelize(vec![10, 20, 30], 1)
+            .expect("RDD creation")
+            .map_partitions_with_index(move |partition, values| {
+                computed_by_partition.fetch_add(1, Ordering::SeqCst);
+                values.into_iter().map(|value| (partition, value)).collect()
+            });
+
+        let indexed = rdd.zip_with_index().expect("zipWithIndex");
+        assert_eq!(computed.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            indexed.collect().expect("indexed values"),
+            vec![((0, 10), 0), ((0, 20), 1), ((0, 30), 2)]
+        );
+        assert_eq!(computed.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -5483,6 +5525,27 @@ mod tests {
             .expect("empty RDD")
             .zip_with_unique_id();
         assert!(empty.collect().expect("empty unique IDs").is_empty());
+    }
+
+    #[test]
+    fn repartition_uses_spark_seeded_round_robin_per_source_partition() {
+        let rdd = Rdd::parallelize((0..8).collect::<Vec<_>>(), 2).expect("RDD creation");
+        let expected = vec![vec![1, 3, 5, 7], vec![0, 2, 4, 6]];
+
+        assert_eq!(
+            rdd.repartition(2)
+                .expect("repartition")
+                .collect_partitions()
+                .expect("repartitioned partitions"),
+            expected
+        );
+        assert_eq!(
+            rdd.coalesce_with_shuffle(2, true)
+                .expect("shuffle coalesce")
+                .collect_partitions()
+                .expect("coalesced partitions"),
+            expected
+        );
     }
 
     #[test]

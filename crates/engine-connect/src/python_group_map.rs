@@ -31,12 +31,35 @@ const MAX_GROUP_ROWS: usize = 1_000_000;
 const MAX_GROUP_ARROW_BYTES: usize = 128 * 1024 * 1024;
 
 const PYTHON_GROUP_MAP_SCRIPT: &str = r#"
+import atexit
 import contextlib
 import io
 import inspect
+import os
 import struct
 import sys
 from collections.abc import Iterator
+
+_original_stdout = sys.stdout
+_original_dunder_stdout = sys.__stdout__
+_saved_stdout_fd = os.dup(1)
+def restore_worker_stdout():
+    global _saved_stdout_fd
+    if _saved_stdout_fd is None:
+        return
+    saved_fd = _saved_stdout_fd
+    os.dup2(saved_fd, 1)
+    _saved_stdout_fd = None
+    try:
+        os.close(saved_fd)
+    finally:
+        sys.stdout = _original_stdout
+        sys.__stdout__ = _original_dunder_stdout
+
+atexit.register(restore_worker_stdout)
+os.dup2(2, 1)
+sys.stdout = sys.stderr
+sys.__stdout__ = sys.stderr
 
 expected = sys.argv[1]
 eval_type = int(sys.argv[2])
@@ -56,6 +79,7 @@ is_pandas = eval_type in (201, 216)
 if is_pandas:
     try:
         import pandas as pd
+        import numpy as np
     except ImportError as error:
         raise RuntimeError("pandas is required to execute Spark Connect GroupedData.applyInPandas") from error
 
@@ -88,7 +112,16 @@ key_reader = pa.ipc.open_stream(key_ipc)
 key_batches = list(key_reader)
 key_table = pa.Table.from_batches(key_batches, schema=key_reader.schema)
 if is_pandas:
-    group_key = tuple(column.to_pylist()[0] for column in key_table.columns)
+    def pandas_key_value(column):
+        scalar = column[0]
+        if not scalar.is_valid:
+            return None
+        value = scalar.as_py()
+        try:
+            return np.asarray(value, dtype=column.type.to_pandas_dtype())[()]
+        except (TypeError, ValueError, NotImplementedError):
+            return value
+    group_key = tuple(pandas_key_value(column) for column in key_table.columns)
 else:
     group_key = tuple(column[0] for column in key_table.columns)
 output_schema = pa.ipc.open_stream(schema_ipc).schema
@@ -188,6 +221,7 @@ with contextlib.redirect_stdout(sys.stderr):
                 writer.write_batch(batch)
             if output.tell() > max_bytes:
                 raise RuntimeError(f"grouped map output exceeds local limit of {max_bytes} bytes")
+restore_worker_stdout()
 sys.stdout.buffer.write(output.getvalue())
 "#;
 
