@@ -3,7 +3,6 @@
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{DataType, Expr, TimezoneInfo, VisitMut, VisitorMut};
-use sqlparser::dialect::SparkSqlDialect;
 use sqlparser::parser::Parser;
 
 /// DataFusion interprets an unqualified `TIMESTAMP` cast as nanoseconds.
@@ -11,7 +10,7 @@ use sqlparser::parser::Parser;
 /// precision before DataFusion builds the logical plan. Explicit precision and
 /// timezone spellings are preserved.
 pub(crate) fn normalize_bare_timestamp_casts(sql: &str) -> Option<String> {
-    let mut statements = Parser::parse_sql(&SparkSqlDialect {}, sql).ok()?;
+    let mut statements = Parser::parse_sql(&crate::spark_bitwise::SparkBitwiseDialect, sql).ok()?;
     let mut rewriter = BareTimestampCastRewriter::default();
     let _ = VisitMut::visit(&mut statements, &mut rewriter);
     rewriter.changed.then(|| {

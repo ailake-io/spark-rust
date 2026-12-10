@@ -4,12 +4,11 @@ use sqlparser::ast::{
     Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
     ObjectName, ObjectNamePart, VisitMut, VisitorMut,
 };
-use sqlparser::dialect::SparkSqlDialect;
 use sqlparser::parser::Parser;
 use std::ops::ControlFlow;
 
 pub(crate) fn rewrite_empty_map_calls(sql: &str) -> Option<String> {
-    let mut statements = Parser::parse_sql(&SparkSqlDialect {}, sql).ok()?;
+    let mut statements = Parser::parse_sql(&crate::spark_bitwise::SparkBitwiseDialect, sql).ok()?;
     let mut rewriter = EmptyMapRewriter::default();
     let _ = statements.visit(&mut rewriter);
     rewriter.changed.then(|| {

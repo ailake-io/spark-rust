@@ -265,6 +265,15 @@ Connect `startswith`, `endswith` e `contains` agora chamam os providers registra
 
 `left` e `right` agora usam UDFs Rust próprios, pois o provider DataFusion anterior devolvia parte da string para comprimento negativo, enquanto o Spark retorna string vazia. Os testes cobrem Unicode por code point, comprimento zero/negativo/maior que a entrada, STRING como comprimento, vazios e NULL; Connect cobre Unicode e negativo. A documentação Spark 4.3.0 também define resultado vazio quando o comprimento é menor ou igual a zero. Coerções restantes e serialização do cliente Python seguem parciais. Evidências: `crates/engine-sql/tests/native_sql_left_right_compat.rs` e `crates/engine-connect/tests/native_connect_startswith.rs`.
 
+Operadores bitwise: `&`, `|`, `^` e `~` preservam o tipo integral e os shifts
+(`<<`/`shiftleft`, `>>`/`shiftright`, `>>>`/`shiftrightunsigned`) aceitam
+INT/BIGINT, promovem TINYINT/SMALLINT a INT e mascaram a distância como Java.
+O `SparkSqlDialect` do sqlparser não aceita `<<`/`>>`/`>>>` e o DataFusion não
+planeja `~`; `spark_bitwise.rs` estende o dialeto (precedência do Spark: shifts
+entre `+`/`-` e `&`, `~` acima de `*`) e registra `~` como UDF Rust. O
+`selectExpr` do Connect ainda usa o parser padrão. Evidência:
+`crates/engine-sql/tests/native_sql_bitwise_compat.rs`.
+
 `length` passou no teste SQL para contar code points Unicode de STRING, preservando espaços finais, e bytes de BINARY, incluindo zeros internos/finais, com NULL e entradas vazias. Coerções e comparação diferencial ampla ainda faltam; essa contagem segue a definição do [Spark SQL 4.3.0](https://spark.apache.org/docs/4.3.0/sql-ref-functions-builtin.html). Evidência: `crates/engine-sql/tests/native_sql_length_compat.rs`.
 
 `bit_length` e `octet_length` têm UDFs Rust no SQL e Connect. Testes verificam contagem de bytes UTF-8 e BINARY, tipos Arrow comuns/view/large, valores vazios e NULL, com retorno INT. Coerções implícitas e comparação diferencial ampla seguem pendentes; evidências: `crates/engine-sql/tests/native_sql_byte_length_compat.rs` e `crates/engine-connect/tests/native_connect_byte_length.rs`.

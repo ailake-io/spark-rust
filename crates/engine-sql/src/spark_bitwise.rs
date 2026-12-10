@@ -1,0 +1,237 @@
+//! Spark SQL bitwise syntax the stock `SparkSqlDialect` cannot plan:
+//! `<<`, `>>`, `>>>` (rewritten to `shiftleft`/`shiftright`/
+//! `shiftrightunsigned`) and unary `~` (the native `~` function below).
+//! Precedence follows Spark's grammar: unary `~` binds tighter than `*`,
+//! shifts sit between `+`/`-` and `&`.
+
+use datafusion::arrow::array::{Array, ArrayRef, Int8Array, Int16Array, Int32Array, Int64Array};
+use datafusion::arrow::datatypes::DataType;
+use datafusion::common::{DataFusionError, Result};
+use datafusion::logical_expr::{
+    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+};
+use sqlparser::ast::{
+    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
+    ObjectName,
+};
+use sqlparser::dialect::{Dialect, Precedence, SparkSqlDialect};
+use sqlparser::parser::{Parser, ParserError};
+use sqlparser::tokenizer::Token;
+use std::any::TypeId;
+use std::sync::Arc;
+
+/// `SparkSqlDialect` plus Spark's shift operators and unary `~`.
+/// `dialect()` reports `SparkSqlDialect` so sqlparser's dialect checks match.
+#[derive(Debug, Default)]
+pub(crate) struct SparkBitwiseDialect;
+
+/// Spark ranks shifts above `&` (23) and below `+`/`-` (30).
+const SHIFT_PRECEDENCE: u8 = 25;
+
+fn call(name: &str, args: Vec<Expr>) -> Expr {
+    Expr::Function(Function {
+        name: ObjectName::from(vec![Ident::with_quote('`', name)]),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: None,
+            args: args
+                .into_iter()
+                .map(|arg| FunctionArg::Unnamed(FunctionArgExpr::Expr(arg)))
+                .collect(),
+            clauses: vec![],
+        }),
+        filter: None,
+        null_treatment: None,
+        over: None,
+        within_group: vec![],
+    })
+}
+
+impl Dialect for SparkBitwiseDialect {
+    fn dialect(&self) -> TypeId {
+        TypeId::of::<SparkSqlDialect>()
+    }
+    fn is_delimited_identifier_start(&self, ch: char) -> bool {
+        SparkSqlDialect.is_delimited_identifier_start(ch)
+    }
+    fn identifier_quote_style(&self, identifier: &str) -> Option<char> {
+        SparkSqlDialect.identifier_quote_style(identifier)
+    }
+    fn is_identifier_start(&self, ch: char) -> bool {
+        SparkSqlDialect.is_identifier_start(ch)
+    }
+    fn is_identifier_part(&self, ch: char) -> bool {
+        SparkSqlDialect.is_identifier_part(ch)
+    }
+    fn supports_filter_during_aggregation(&self) -> bool {
+        true
+    }
+    fn supports_group_by_expr(&self) -> bool {
+        true
+    }
+    fn supports_group_by_with_modifier(&self) -> bool {
+        true
+    }
+    fn supports_lambda_functions(&self) -> bool {
+        true
+    }
+    fn supports_select_wildcard_except(&self) -> bool {
+        true
+    }
+    fn supports_struct_literal(&self) -> bool {
+        true
+    }
+    fn supports_nested_comments(&self) -> bool {
+        true
+    }
+    fn supports_create_table_using(&self) -> bool {
+        true
+    }
+    fn supports_long_type_as_bigint(&self) -> bool {
+        true
+    }
+    fn supports_values_as_table_factor(&self) -> bool {
+        true
+    }
+    fn require_interval_qualifier(&self) -> bool {
+        true
+    }
+    fn supports_bang_not_operator(&self) -> bool {
+        true
+    }
+    fn supports_select_item_multi_column_alias(&self) -> bool {
+        true
+    }
+    fn supports_cte_without_as(&self) -> bool {
+        true
+    }
+    fn supports_map_literal_with_angle_brackets(&self) -> bool {
+        true
+    }
+    fn supports_pipe_operator(&self) -> bool {
+        true
+    }
+
+    fn get_next_precedence(&self, parser: &Parser) -> Option<Result<u8, ParserError>> {
+        matches!(
+            parser.peek_token_ref().token,
+            Token::ShiftLeft | Token::ShiftRight
+        )
+        .then_some(Ok(SHIFT_PRECEDENCE))
+    }
+
+    fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
+        if parser.peek_token_ref().token != Token::Tilde {
+            return None;
+        }
+        parser.next_token();
+        Some(
+            parser
+                .parse_subexpr(self.prec_value(Precedence::MulDivModOp))
+                .map(|expr| call("~", vec![expr])),
+        )
+    }
+
+    fn parse_infix(
+        &self,
+        parser: &mut Parser,
+        expr: &Expr,
+        precedence: u8,
+    ) -> Option<Result<Expr, ParserError>> {
+        let name = match parser.peek_token_ref().token {
+            Token::ShiftLeft => "shiftleft",
+            Token::ShiftRight => "shiftright",
+            _ => return SparkSqlDialect.parse_infix(parser, expr, precedence),
+        };
+        parser.next_token();
+        // The tokenizer splits `>>>` into `>>` followed by `>`.
+        let name = if name == "shiftright" && parser.consume_token(&Token::Gt) {
+            "shiftrightunsigned"
+        } else {
+            name
+        };
+        Some(
+            parser
+                .parse_subexpr(precedence)
+                .map(|right| call(name, vec![expr.clone(), right])),
+        )
+    }
+}
+
+/// Spark `~expr` (`BitwiseNot`): integral input, same output type.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct BitwiseNotFunction {
+    signature: Signature,
+}
+
+impl BitwiseNotFunction {
+    pub(crate) fn new() -> Self {
+        Self {
+            signature: Signature::any(1, Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for BitwiseNotFunction {
+    fn name(&self) -> &str {
+        "~"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, argument_types: &[DataType]) -> Result<DataType> {
+        match argument_types {
+            [DataType::Null] => Ok(DataType::Int32),
+            [
+                data_type @ (DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64),
+            ] => Ok(data_type.clone()),
+            other => Err(DataFusionError::Plan(format!(
+                "~ expects one integral argument, got {other:?}"
+            ))),
+        }
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let [value] = args.args.as_slice() else {
+            return Err(DataFusionError::Plan("~ expects one argument".into()));
+        };
+        let rows = args.number_rows;
+        let input = value.to_array(rows)?;
+        let output: ArrayRef = match input.data_type() {
+            DataType::Null => Arc::new(Int32Array::new_null(input.len())),
+            DataType::Int8 => {
+                Arc::new(downcast::<Int8Array>(&input)?.unary::<_, _>(|v| !v) as Int8Array)
+            }
+            DataType::Int16 => {
+                Arc::new(downcast::<Int16Array>(&input)?.unary::<_, _>(|v| !v) as Int16Array)
+            }
+            DataType::Int32 => {
+                Arc::new(downcast::<Int32Array>(&input)?.unary::<_, _>(|v| !v) as Int32Array)
+            }
+            DataType::Int64 => {
+                Arc::new(downcast::<Int64Array>(&input)?.unary::<_, _>(|v| !v) as Int64Array)
+            }
+            other => {
+                return Err(DataFusionError::Plan(format!(
+                    "~ expects an integral argument, got {other}"
+                )));
+            }
+        };
+        Ok(match value {
+            ColumnarValue::Scalar(_) => {
+                ColumnarValue::Scalar(datafusion::common::ScalarValue::try_from_array(&output, 0)?)
+            }
+            ColumnarValue::Array(_) => ColumnarValue::Array(output),
+        })
+    }
+}
+
+fn downcast<T: 'static>(array: &ArrayRef) -> Result<&T> {
+    array
+        .as_any()
+        .downcast_ref::<T>()
+        .ok_or_else(|| DataFusionError::Internal("~ input array type mismatch".into()))
+}

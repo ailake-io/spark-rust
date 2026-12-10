@@ -5,7 +5,6 @@ use sqlparser::ast::{
     FunctionArguments, Ident, ObjectNamePart, Select, SelectItem, SetExpr, Statement, TableFactor,
     VisitMut, VisitorMut,
 };
-use sqlparser::dialect::SparkSqlDialect;
 use sqlparser::parser::Parser;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -13,7 +12,8 @@ use std::ops::ControlFlow;
 /// Rewrites direct SELECT-list `explode` calls to DataFusion's native UNNEST
 /// expressions. Returning `None` preserves the original query byte-for-byte.
 pub(crate) fn referenced_table_names(sql: &str) -> Vec<String> {
-    let Ok(mut statements) = Parser::parse_sql(&SparkSqlDialect {}, sql) else {
+    let Ok(mut statements) = Parser::parse_sql(&crate::spark_bitwise::SparkBitwiseDialect, sql)
+    else {
         return Vec::new();
     };
     let mut collector = TableNameCollector::default();
@@ -25,7 +25,7 @@ pub(crate) fn rewrite_select_generators(
     sql: &str,
     registered_map_columns: HashMap<String, HashSet<String>>,
 ) -> Option<String> {
-    let mut statements = Parser::parse_sql(&SparkSqlDialect {}, sql).ok()?;
+    let mut statements = Parser::parse_sql(&crate::spark_bitwise::SparkBitwiseDialect, sql).ok()?;
     if statements.len() != 1 {
         return None;
     }

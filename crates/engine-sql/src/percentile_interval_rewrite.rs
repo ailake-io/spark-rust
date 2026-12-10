@@ -16,7 +16,6 @@ use sqlparser::ast::{
     FunctionArguments, Ident, ObjectName, ObjectNamePart, Query, Value, Visit, VisitMut, Visitor,
     VisitorMut,
 };
-use sqlparser::dialect::SparkSqlDialect;
 use sqlparser::parser::Parser;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -28,7 +27,7 @@ enum IntervalKind {
 /// Rewrites explicit ANSI interval literals in percentile WITHIN GROUP ordering
 /// expressions before DataFusion turns every interval literal into MonthDayNano.
 pub(crate) fn rewrite_percentile_interval_literals(sql: &str) -> Option<String> {
-    let mut statements = Parser::parse_sql(&SparkSqlDialect {}, sql).ok()?;
+    let mut statements = Parser::parse_sql(&crate::spark_bitwise::SparkBitwiseDialect, sql).ok()?;
     let mut rewriter = PercentileIntervalLiteralRewriter::default();
     let _ = VisitMut::visit(&mut statements, &mut rewriter);
     rewriter.changed.then(|| {

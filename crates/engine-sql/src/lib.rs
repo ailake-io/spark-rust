@@ -66,6 +66,7 @@ mod sort_within_partitions;
 mod soundex;
 mod space;
 mod spark_avg;
+mod spark_bitwise;
 mod spark_timestamp_cast;
 mod spark_typeof;
 mod split;
@@ -17241,6 +17242,9 @@ impl NativeSession {
         ));
         context.deregister_udf("getbit");
         context.register_udf(ScalarUDF::new_from_impl(getbit::GetBitFunction::new()));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_bitwise::BitwiseNotFunction::new(),
+        ));
         context.deregister_udf("json_array_length");
         context.register_udf(ScalarUDF::new_from_impl(
             json_structural::JsonContainerFunction::array_length(),
@@ -18682,10 +18686,23 @@ impl NativeSession {
             .unwrap_or(query);
         let query = spark_typeof::rewrite_integer_literals(&query).unwrap_or(query);
         let rewritten = sql_generator::rewrite_select_generators(&query, registered_map_columns);
-        let dataframe = self
-            .context
-            .sql_with_options(rewritten.as_deref().unwrap_or(&query), SQLOptions::new())
-            .await?;
+        // `SessionState::create_logical_plan` com o dialeto Spark estendido
+        // para `<<`, `>>`, `>>>` e `~`.
+        let state = self.context.state();
+        let statement =
+            datafusion::sql::parser::DFParserBuilder::new(rewritten.as_deref().unwrap_or(&query))
+                .with_dialect(&spark_bitwise::SparkBitwiseDialect)
+                .with_recursion_limit(state.config().options().sql_parser.recursion_limit.get())
+                .build()?
+                .parse_statements()?;
+        let [statement] = Vec::from(statement).try_into().map_err(|_| {
+            DataFusionError::NotImplemented(
+                "The context currently only supports a single SQL statement".into(),
+            )
+        })?;
+        let plan = state.statement_to_plan(statement).await?;
+        SQLOptions::new().verify_plan(&plan)?;
+        let dataframe = self.context.execute_logical_plan(plan).await?;
         // SQL window extraction can run after the normal analyzer rules. Apply
         // the Spark rank output-type rewrite once more to the final SQL plan.
         let state = self.context.state();
