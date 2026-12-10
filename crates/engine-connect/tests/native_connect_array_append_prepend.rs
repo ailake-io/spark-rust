@@ -1,5 +1,5 @@
 use datafusion::arrow::array::{Array, Int32Array, ListArray};
-use engine_connect::{ConnectSession, proto};
+use engine_connect::{proto, ConnectSession};
 
 fn sql_relation(query: &str) -> proto::Relation {
     proto::Relation {
@@ -46,7 +46,7 @@ async fn connect_array_append_and_prepend_preserve_order_and_nulls() {
             rel_type: Some(proto::relation::RelType::Project(Box::new(
                 proto::Project {
                     input: Some(Box::new(sql_relation(
-                        "SELECT array(CAST(1 AS INT), CAST(NULL AS INT)) AS values, CAST(3 AS INT) AS appended, CAST(0 AS INT) AS prepended",
+                        "SELECT array(CAST(1 AS INT), CAST(NULL AS INT)) AS values, CAST(3 AS INT) AS appended, CAST(0 AS INT) AS prepended, CAST(4 AS BIGINT) AS wide_appended, CAST(0 AS BIGINT) AS wide_prepended",
                     ))),
                     expressions: vec![
                         function(
@@ -56,6 +56,20 @@ async fn connect_array_append_and_prepend_preserve_order_and_nulls() {
                         function(
                             "array_prepend",
                             vec![attribute("values"), attribute("prepended")],
+                        ),
+                        function(
+                            "array_append",
+                            vec![
+                                attribute("values"),
+                                attribute("wide_appended"),
+                            ],
+                        ),
+                        function(
+                            "array_prepend",
+                            vec![
+                                attribute("values"),
+                                attribute("wide_prepended"),
+                            ],
                         ),
                     ],
                 },
@@ -97,4 +111,19 @@ async fn connect_array_append_and_prepend_preserve_order_and_nulls() {
     assert_eq!(prepended.len(), 3);
     assert_eq!(prepended.value(0), 0);
     assert!(prepended.is_null(2));
+
+    for (index, expected) in [(2, &[1_i64, 0, 4][..]), (3, &[0_i64, 1, 0][..])] {
+        let array = batch
+            .column(index)
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .unwrap();
+        let values = array.value(0);
+        let values = values
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::Int64Array>()
+            .unwrap();
+        assert_eq!(values.values(), expected);
+        assert_eq!(values.is_null(if index == 2 { 1 } else { 2 }), true);
+    }
 }

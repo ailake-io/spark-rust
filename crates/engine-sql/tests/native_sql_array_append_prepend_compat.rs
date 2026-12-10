@@ -9,7 +9,9 @@ async fn array_append_and_prepend_match_spark_null_and_order_semantics() {
                 array_append(array(CAST(1 AS INT), CAST(NULL AS INT)), CAST(3 AS INT)) AS appended, \
                 array_prepend(array(CAST(1 AS INT), CAST(NULL AS INT)), CAST(0 AS INT)) AS prepended, \
                 array_append(CAST(NULL AS ARRAY<INT>), CAST(3 AS INT)) AS null_append, \
-                array_prepend(array(CAST(1 AS INT)), CAST(NULL AS INT)) AS null_element",
+                array_prepend(array(CAST(1 AS INT)), CAST(NULL AS INT)) AS null_element, \
+                array_append(array(CAST(1 AS INT)), CAST(2 AS BIGINT)) AS widened_append, \
+                array_prepend(array(CAST(1 AS INT)), CAST(0 AS BIGINT)) AS widened_prepend",
         )
         .await
         .expect("array append/prepend should plan")
@@ -60,4 +62,18 @@ async fn array_append_and_prepend_match_spark_null_and_order_semantics() {
             .value(1),
         1
     );
+
+    for (index, expected) in [(4, &[1_i64, 2][..]), (5, &[0_i64, 1][..])] {
+        let array = batch
+            .column(index)
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .unwrap();
+        let values = array.value(0);
+        let values = values
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::Int64Array>()
+            .unwrap();
+        assert_eq!(values.values(), expected);
+    }
 }
