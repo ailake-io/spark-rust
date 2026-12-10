@@ -2,6 +2,7 @@
 
 mod add_months;
 mod any_value;
+mod approx_count_distinct;
 mod approx_percentile;
 mod array_compact;
 mod array_contains;
@@ -17495,6 +17496,10 @@ impl NativeSession {
                 approx_percentile::SparkApproxPercentileFunction::new(name),
             ));
         }
+        context.deregister_udaf("approx_count_distinct");
+        context.register_udaf(AggregateUDF::new_from_impl(
+            approx_count_distinct::ApproxCountDistinctFunction::new(),
+        ));
         context.register_udaf(AggregateUDF::new_from_impl(SparkGroupingIdFunction::new()));
         context.register_udaf(AggregateUDF::new_from_impl(
             SparkVectorAggregateFunction::new(SparkVectorAggregateKind::Average),
@@ -19085,7 +19090,10 @@ impl NativeQuery {
                     "max" if numeric || textual => aggregate_functions::max(col(name)),
                     "count_distinct" if supported => aggregate_functions::count_distinct(col(name)),
                     "approx_count_distinct" if supported => {
-                        aggregate_functions::approx_distinct(col(name))
+                        AggregateUDF::new_from_impl(
+                            approx_count_distinct::ApproxCountDistinctFunction::new(),
+                        )
+                        .call(vec![col(name)])
                     }
                     _ if percentile.is_some() && supported => {
                         let sort = Sort::new(numeric_value, true, true);

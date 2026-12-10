@@ -1,8 +1,9 @@
 //! SQL AST normalization for Spark integral literal types.
 
 use sqlparser::ast::{
-    CastKind, DataType, Expr, Fetch, LimitClause, Query, SetExpr, Statement, UnaryOperator, Value,
-    VisitMut, VisitorMut, WindowFrameBound, WindowFrameUnits, WindowType,
+    CastKind, DataType, Expr, Fetch, FunctionArg, FunctionArgExpr, FunctionArguments, LimitClause,
+    Query, SetExpr, Statement, UnaryOperator, Value, VisitMut, VisitorMut, WindowFrameBound,
+    WindowFrameUnits, WindowType,
 };
 use sqlparser::dialect::SparkSqlDialect;
 use sqlparser::parser::Parser;
@@ -114,6 +115,7 @@ impl VisitorMut for SparkIntegerLiteralRewriter {
     }
 
     fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Self::Break> {
+        restore_bround_scale_literal(expression, &mut self.changed);
         set_range_offset_literal_type(expression, false);
         if matches!(expression, Expr::Interval(_)) {
             self.interval_depth -= 1;
@@ -148,6 +150,36 @@ impl VisitorMut for SparkIntegerLiteralRewriter {
             }
         }
         ControlFlow::Continue(())
+    }
+}
+
+/// Keep `bround`'s decimal scale as a bare literal so its UDF return-field
+/// callback can derive the Spark decimal precision and scale. Other integer
+/// literals still receive Spark's INT typing rewrite.
+fn restore_bround_scale_literal(expression: &mut Expr, changed: &mut bool) {
+    let Expr::Function(function) = expression else {
+        return;
+    };
+    if !function.name.to_string().eq_ignore_ascii_case("bround") {
+        return;
+    }
+    let FunctionArguments::List(arguments) = &mut function.args else {
+        return;
+    };
+    let scale_literal = match arguments.args.get(1) {
+        Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Cast {
+            kind: CastKind::Cast,
+            expr,
+            data_type: DataType::Int(_),
+            ..
+        }))) if matches!(expr.as_ref(), Expr::Value(value) if matches!(value.value, Value::Number(_, false))) => {
+            Some(expr.as_ref().clone())
+        }
+        _ => None,
+    };
+    if let Some(scale_literal) = scale_literal {
+        arguments.args[1] = FunctionArg::Unnamed(FunctionArgExpr::Expr(scale_literal));
+        *changed = true;
     }
 }
 

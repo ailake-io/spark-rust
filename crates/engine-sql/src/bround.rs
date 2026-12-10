@@ -52,25 +52,24 @@ impl ScalarUDFImpl for BRoundFunction {
             .map(|field| field.data_type().clone())
             .collect::<Vec<_>>();
         let (value_type, has_scale) = validate_types(&types)?;
-        let scale_value = if has_scale {
+        let scale = if has_scale {
             match args.scalar_arguments.get(1).copied().flatten() {
-                Some(ScalarValue::Int32(Some(scale))) => Some(*scale),
-                Some(ScalarValue::Int32(None) | ScalarValue::Null) => None,
-                Some(other) => {
-                    return Err(DataFusionError::Plan(format!(
-                        "bround scale must be a constant INT, got {other:?}"
-                    )));
-                }
-                None => {
+                Some(value) => scale_from_scalar(value)?.unwrap_or(0),
+                None if is_decimal(value_type) => {
                     return Err(DataFusionError::Plan(
-                        "bround scale must be a constant INT".into(),
+                        "bround scale must be a constant INT literal when rounding DECIMAL, so its output type can be determined".into(),
                     ));
                 }
+                // DataFusion exposes only bare literal arguments here. A
+                // foldable expression such as `-1` or `CAST(1 AS INT)` is
+                // evaluated as a scalar at execution, but its value is not
+                // available to derive the output type. Non-decimal Spark
+                // numeric types preserve their type for every scale.
+                None => 0,
             }
         } else {
-            Some(0)
+            0
         };
-        let scale = scale_value.unwrap_or(0);
         let data_type = output_type(value_type, scale)?;
         Ok(Arc::new(Field::new(self.name(), data_type, true)))
     }
@@ -89,14 +88,9 @@ impl ScalarUDFImpl for BRoundFunction {
                     "bround scale must be a constant INT".into(),
                 ));
             };
-            match value {
-                ScalarValue::Int32(Some(scale)) => (*scale, false),
-                ScalarValue::Int32(None) | ScalarValue::Null => (0, true),
-                _ => {
-                    return Err(DataFusionError::Execution(
-                        "bround scale must be a non-NULL constant INT".into(),
-                    ));
-                }
+            match scale_from_scalar(value)? {
+                Some(scale) => (scale, false),
+                None => (0, true),
             }
         } else {
             (0, false)
@@ -141,7 +135,7 @@ impl ScalarUDFImpl for BRoundFunction {
 fn validate_types(types: &[DataType]) -> Result<(&DataType, bool)> {
     match types {
         [value] if is_spark_numeric(value) => Ok((value, false)),
-        [value, DataType::Int32] if is_spark_numeric(value) => Ok((value, true)),
+        [value, scale] if is_integer_type(scale) && is_spark_numeric(value) => Ok((value, true)),
         [value, DataType::Null] if is_spark_numeric(value) => Ok((value, true)),
         [value, scale] if is_spark_numeric(value) => Err(DataFusionError::Plan(format!(
             "bround scale must be INT, got {scale}"
@@ -174,6 +168,39 @@ fn is_spark_numeric(data_type: &DataType) -> bool {
     )
 }
 
+fn is_decimal(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Decimal32(_, _) | DataType::Decimal64(_, _) | DataType::Decimal128(_, _)
+    )
+}
+
+fn is_integer_type(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
+    )
+}
+
+fn scale_from_scalar(value: &ScalarValue) -> Result<Option<i32>> {
+    let scale = match value {
+        ScalarValue::Int8(value) => value.map(i32::from),
+        ScalarValue::Int16(value) => value.map(i32::from),
+        ScalarValue::Int32(value) => *value,
+        ScalarValue::Int64(value) => value
+            .map(i32::try_from)
+            .transpose()
+            .map_err(|_| DataFusionError::Plan("bround scale is out of INT range".into()))?,
+        ScalarValue::Null => None,
+        other => {
+            return Err(DataFusionError::Plan(format!(
+                "bround scale must be a constant INT, got {other:?}"
+            )));
+        }
+    };
+    Ok(scale)
+}
+
 fn output_type(input: &DataType, scale: i32) -> Result<DataType> {
     let decimal = |precision: u8, input_scale: i8, constructor: fn(u8, i8) -> DataType| {
         let p = i32::from(precision);
@@ -191,16 +218,7 @@ fn output_type(input: &DataType, scale: i32) -> Result<DataType> {
     };
     Ok(match input {
         DataType::Decimal32(p, s) | DataType::Decimal64(p, s) | DataType::Decimal128(p, s) => {
-            let logical = decimal(*p, *s, DataType::Decimal128);
-            match logical {
-                DataType::Decimal128(precision, scale) if precision <= 9 => {
-                    DataType::Decimal32(precision, scale)
-                }
-                DataType::Decimal128(precision, scale) if precision <= 18 => {
-                    DataType::Decimal64(precision, scale)
-                }
-                other => other,
-            }
+            decimal(*p, *s, DataType::Decimal128)
         }
         DataType::Int8
         | DataType::Int16
@@ -351,6 +369,8 @@ fn round_decimal(
     let rounded = decimal.with_scale_round(i64::from(target_scale), RoundingMode::HalfEven);
     let unscaled = rounded
         .with_scale(i64::from(output_scale))
+        .as_bigint_and_exponent()
+        .0
         .to_string()
         .parse::<i128>()
         .ok();
