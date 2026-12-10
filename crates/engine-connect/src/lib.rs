@@ -9,6 +9,7 @@ pub mod proto {
     tonic::include_proto!("spark.connect");
 }
 
+mod catalog;
 mod python_cogroup_map;
 mod python_group_map;
 mod python_map_partitions;
@@ -239,6 +240,9 @@ pub struct ConnectSession {
     cached_relations: Arc<RwLock<Vec<(proto::Relation, CachedRelation)>>>,
     cached_remote_relations: Arc<RwLock<HashMap<String, CachedRelation>>>,
     checkpoint_directory: Arc<RwLock<Option<PathBuf>>>,
+    catalog: catalog::SharedCatalog,
+    /// Versão do catálogo já registrada e nomes registrados por ele nesta sessão.
+    catalog_registered: Arc<std::sync::Mutex<(u64, std::collections::HashSet<String>)>>,
 }
 
 #[derive(Clone)]
@@ -257,6 +261,8 @@ impl ConnectSession {
             cached_relations: Arc::new(RwLock::new(Vec::new())),
             cached_remote_relations: Arc::new(RwLock::new(HashMap::new())),
             checkpoint_directory: Arc::new(RwLock::new(configured_checkpoint_directory())),
+            catalog: catalog::shared_catalog(),
+            catalog_registered: Arc::default(),
         }
     }
 
@@ -266,7 +272,29 @@ impl ConnectSession {
             cached_relations: Arc::new(RwLock::new(Vec::new())),
             cached_remote_relations: Arc::new(RwLock::new(HashMap::new())),
             checkpoint_directory: Arc::new(RwLock::new(configured_checkpoint_directory())),
+            catalog: catalog::shared_catalog(),
+            catalog_registered: Arc::default(),
         }
+    }
+
+    /// Sessão com catálogo próprio: `warehouse` equivale a `spark.sql.warehouse.dir`;
+    /// `metastore` presente equivale a `spark.sql.catalogImplementation=hive`.
+    pub fn with_catalog(
+        warehouse: PathBuf,
+        metastore: Option<PathBuf>,
+    ) -> Result<Self, ConnectError> {
+        let mut session = Self::new();
+        session.catalog = Arc::new(std::sync::Mutex::new(catalog::SessionCatalog::open(
+            warehouse, metastore,
+        )?));
+        Ok(session)
+    }
+
+    /// Outra sessão (mesmo servidor) que compartilha o catálogo desta.
+    pub fn new_session_sharing_catalog(&self) -> Self {
+        let mut session = Self::new();
+        session.catalog = Arc::clone(&self.catalog);
+        session
     }
 
     pub fn sql_session(&self) -> &NativeSession {
@@ -764,6 +792,7 @@ impl ConnectSession {
     /// preservam o plano lógico como um provider lazy; demais comandos não
     /// relacionais continuam fora desta rota.
     pub async fn execute_command(&self, command: &proto::Command) -> Result<(), ConnectError> {
+        self.sync_catalog_tables().await?;
         match command.command_type.as_ref() {
             Some(proto::command::CommandType::CreateDataframeView(view)) => {
                 if view.name.trim().is_empty() {
@@ -841,6 +870,103 @@ impl ConnectSession {
         }
     }
 
+    /// `DataFrameWriterV2` no catálogo de sessão (`spark_catalog`). As tabelas
+    /// de arquivo são `V1Table`s sem capacidades V2: o Spark 4.3 aceita
+    /// CTAS/RTAS, mas rejeita `append`/`overwrite`/`overwritePartitions`
+    /// no `TableCapabilityCheck`.
+    async fn execute_catalog_write_v2(
+        &self,
+        write: &proto::WriteOperationV2,
+    ) -> Result<(), ConnectError> {
+        use proto::write_operation::SaveMode;
+        use proto::write_operation_v2::Mode;
+
+        let mode = Mode::try_from(write.mode).map_err(|_| {
+            ConnectError::UnsupportedPlan(format!("unknown DataFrameWriterV2 mode {}", write.mode))
+        })?;
+        let (database, name) = catalog::parse_table_identifier(&write.table_name)?;
+        let existing = self.catalog_table(&database, &name)?;
+        let unsupported = |operation: &str| {
+            ConnectError::UnsupportedPlan(format!(
+                "[UNSUPPORTED_FEATURE.TABLE_OPERATION] The feature is not supported: Table `spark_catalog`.`{database}`.`{name}` does not support {operation}. Please check the current catalog and namespace to make sure the qualified table name is expected, and also check the catalog implementation which is configured by \"spark.sql.catalog\"."
+            ))
+        };
+        let not_found = || {
+            ConnectError::UnsupportedPlan(format!(
+                "[TABLE_OR_VIEW_NOT_FOUND] The table or view {} cannot be found. Verify the spelling and correctness of the schema and catalog.",
+                quote_name_parts(&write.table_name)
+            ))
+        };
+        let save_mode = match mode {
+            Mode::Append | Mode::Overwrite | Mode::OverwritePartitions => {
+                if existing.is_none() {
+                    return Err(not_found());
+                }
+                return Err(match mode {
+                    Mode::Append => unsupported("append in batch mode"),
+                    Mode::OverwritePartitions => unsupported("dynamic overwrite in batch mode"),
+                    _ if is_literal_true(write.overwrite_condition.as_ref()) => {
+                        unsupported("truncate in batch mode")
+                    }
+                    _ => unsupported("overwrite by filter in batch mode"),
+                });
+            }
+            Mode::Create => SaveMode::ErrorIfExists,
+            Mode::CreateOrReplace => SaveMode::Overwrite,
+            Mode::Replace => {
+                if existing.is_none() {
+                    return Err(not_found());
+                }
+                SaveMode::Overwrite
+            }
+            Mode::Unspecified => {
+                return Err(ConnectError::UnsupportedPlan(
+                    "DataFrameWriterV2 mode must be specified".into(),
+                ));
+            }
+        };
+        if write.with_schema_evolution {
+            return Err(ConnectError::UnsupportedPlan(
+                "[UNSUPPORTED_FEATURE.SCHEMA_EVOLUTION] withSchemaEvolution is not supported for create/replace table writes".into(),
+            ));
+        }
+        if !write.clustering_columns.is_empty() {
+            return Err(ConnectError::UnsupportedPlan(
+                "clusterBy is not supported by the native table writer yet".into(),
+            ));
+        }
+        let partitioning_columns = write
+            .partitioning_columns
+            .iter()
+            .map(connect_named_column)
+            .collect::<Result<Vec<_>, _>>()?;
+        let legacy = proto::WriteOperation {
+            input: write.input.clone(),
+            source: write.provider.clone(),
+            mode: save_mode as i32,
+            partitioning_columns,
+            options: write.options.clone(),
+            ..Default::default()
+        };
+        self.save_as_table(&legacy, save_mode, &database, &name)
+            .await?;
+        if !write.table_properties.is_empty() {
+            self.update_catalog(|catalog| {
+                let mut table = catalog
+                    .get(&database, &name)
+                    .cloned()
+                    .ok_or_else(not_found)?;
+                table.properties = write
+                    .table_properties
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect();
+                catalog.put(table)
+            })?;
+        }
+        Ok(())
+    }
+
     async fn execute_write_operation_v2(
         &self,
         write: &proto::WriteOperationV2,
@@ -861,90 +987,7 @@ impl ConnectSession {
                     write.table_name
                 )));
             }
-            validate_global_temp_view_name(&write.table_name).map_err(|_| {
-                ConnectError::UnsupportedPlan(format!(
-                    "native DataFrameWriterV2 memory tables require a simple unqualified identifier, got {:?}",
-                    write.table_name
-                ))
-            })?;
-            if write.provider.is_some()
-                || !write.options.is_empty()
-                || !write.table_properties.is_empty()
-                || !write.partitioning_columns.is_empty()
-            {
-                return Err(ConnectError::UnsupportedPlan(
-                    "native session-memory table writes require provider, options, table properties, and partitioning columns to be absent".into(),
-                ));
-            }
-            if !write.clustering_columns.is_empty() || write.with_schema_evolution {
-                return Err(ConnectError::UnsupportedPlan(
-                    "native session-memory table writes do not support clustering or schema evolution"
-                        .into(),
-                ));
-            }
-            if write.overwrite_condition.is_some() {
-                return Err(ConnectError::UnsupportedPlan(
-                    "conditional DataFrameWriterV2 overwrite requires table catalog semantics"
-                        .into(),
-                ));
-            }
-            let mode = Mode::try_from(write.mode).map_err(|_| {
-                ConnectError::UnsupportedPlan(format!(
-                    "unknown DataFrameWriterV2 mode {}",
-                    write.mode
-                ))
-            })?;
-            let batch_mode = match mode {
-                Mode::Create => NativeBatchWriteMode::Create,
-                Mode::Overwrite => NativeBatchWriteMode::Overwrite,
-                Mode::CreateOrReplace => NativeBatchWriteMode::CreateOrReplace,
-                Mode::Append => NativeBatchWriteMode::Append,
-                Mode::OverwritePartitions => {
-                    return Err(ConnectError::UnsupportedPlan(
-                        "DataFrameWriterV2 overwritePartitions requires table partition metadata"
-                            .into(),
-                    ));
-                }
-                Mode::Replace => {
-                    if self.sql.table(&write.table_name).await.is_err() {
-                        return Err(ConnectError::UnsupportedPlan(format!(
-                            "cannot replace session-memory table {:?} because it does not exist",
-                            write.table_name
-                        )));
-                    }
-                    NativeBatchWriteMode::CreateOrReplace
-                }
-                Mode::Unspecified => {
-                    return Err(ConnectError::UnsupportedPlan(
-                        "DataFrameWriterV2 mode must be specified".into(),
-                    ));
-                }
-            };
-            let input = write.input.as_ref().ok_or_else(|| {
-                ConnectError::UnsupportedPlan("WriteOperationV2 has no input relation".into())
-            })?;
-            let query = self.plan_relation(input).await?;
-            let input_schema = query.arrow_schema();
-            let partitions = collect_memory_table_partitions(&query).await?;
-            let (schema, partitions) = if batch_mode == NativeBatchWriteMode::Append {
-                let target = self.sql.table(&write.table_name).await?.arrow_schema();
-                (
-                    target.clone(),
-                    conform_to_table_schema(
-                        &write.table_name,
-                        &input_schema,
-                        partitions,
-                        &target,
-                        true,
-                    )?,
-                )
-            } else {
-                as_nullable_table(input_schema, partitions)?
-            };
-            self.sql
-                .write_table_batches(&write.table_name, schema, partitions, batch_mode)
-                .await?;
-            return Ok(());
+            return Box::pin(self.execute_catalog_write_v2(write)).await;
         }
 
         if !write.table_properties.is_empty() {
@@ -1018,7 +1061,162 @@ impl ConnectSession {
         self.execute_write_operation(&legacy_write).await
     }
 
-    /// `saveAsTable`/`insertInto` sobre tabelas em memória da sessão.
+    /// Registra as tabelas do catálogo compartilhado nesta sessão quando ele muda.
+    async fn sync_catalog_tables(&self) -> Result<(), ConnectError> {
+        let poisoned = || ConnectError::UnsupportedPlan("catalog lock is poisoned".into());
+        let (first_sync, version, tables) = {
+            let catalog = self.catalog.lock().map_err(|_| poisoned())?;
+            let mut registered = self.catalog_registered.lock().map_err(|_| poisoned())?;
+            if registered.0 == catalog.version() {
+                return Ok(());
+            }
+            let first_sync = registered.0 == 0;
+            // Marca antes de registrar para evitar reentrância.
+            registered.0 = catalog.version();
+            (
+                first_sync,
+                catalog.version(),
+                catalog.tables().cloned().collect::<Vec<_>>(),
+            )
+        };
+        if first_sync {
+            // Spark relista os arquivos de uma tabela após cada escrita
+            // (`refreshTable`); o cache de listagem do DataFusion manteria
+            // listas antigas de diretórios já lidos.
+            self.sql
+                .sql("SET datafusion.runtime.list_files_cache_limit = '0'")
+                .await?
+                .collect()
+                .await?;
+        }
+        let previous = self
+            .catalog_registered
+            .lock()
+            .map_err(|_| poisoned())?
+            .1
+            .clone();
+        let mut registered = std::collections::HashSet::new();
+        for table in tables {
+            let query = self.read_catalog_table(&table).await?;
+            let schema = table.database.clone();
+            self.sql
+                .sql(&format!("CREATE SCHEMA IF NOT EXISTS `{schema}`"))
+                .await?
+                .collect()
+                .await?;
+            let qualified = format!("{}.{}", table.database, table.name);
+            self.sql
+                .register_view(&qualified, &query, previous.contains(&qualified))
+                .map_err(ConnectError::Sql)?;
+            registered.insert(qualified);
+            if table.database == catalog::DEFAULT_DATABASE {
+                // Views temporárias têm precedência sobre tabelas do catálogo.
+                let bare = table.name.clone();
+                let ours = previous.contains(&bare);
+                if ours || self.sql.table(&bare).await.is_err() {
+                    self.sql
+                        .register_view(&bare, &query, ours)
+                        .map_err(ConnectError::Sql)?;
+                    registered.insert(bare);
+                }
+            }
+        }
+        let mut state = self.catalog_registered.lock().map_err(|_| poisoned())?;
+        if state.0 == version {
+            state.1 = registered;
+        }
+        Ok(())
+    }
+
+    /// Plano de leitura de uma tabela do catálogo, incluindo colunas de partição Hive.
+    async fn read_catalog_table(
+        &self,
+        table: &catalog::CatalogTable,
+    ) -> Result<NativeQuery, ConnectError> {
+        use datafusion::arrow::datatypes::Fields;
+        use datafusion::common::ScalarValue;
+        use datafusion::prelude::{cast, lit};
+
+        let schema = parse_spark_schema(&table.schema_ddl)?;
+        let data_fields = schema
+            .fields()
+            .iter()
+            .filter(|field| {
+                !table
+                    .partition_columns
+                    .iter()
+                    .any(|column| column.eq_ignore_ascii_case(field.name()))
+            })
+            .cloned()
+            .collect::<Fields>();
+        let data_ddl = schema_fields_to_ddl(&data_fields)?;
+        let options = table
+            .options
+            .iter()
+            .filter(|(key, _)| !key.eq_ignore_ascii_case("path"))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect::<HashMap<_, _>>();
+        let explicit_schema = (table.provider != "text").then_some(data_ddl.as_str());
+        let mut parts = Vec::new();
+        if table.partition_columns.is_empty() {
+            if catalog::has_data_files(&table.location) {
+                parts.push(
+                    self.read_data_source(
+                        &table.provider,
+                        &table.location.to_string_lossy(),
+                        &options,
+                        explicit_schema,
+                    )
+                    .await?,
+                );
+            }
+        } else {
+            for (leaf, values) in
+                catalog::partition_leaves(&table.location, &table.partition_columns)?
+            {
+                if !catalog::has_data_files(&leaf) {
+                    continue;
+                }
+                let query = self
+                    .read_data_source(
+                        &table.provider,
+                        &leaf.to_string_lossy(),
+                        &options,
+                        explicit_schema,
+                    )
+                    .await?;
+                let mut columns = Vec::new();
+                for (column, value) in table.partition_columns.iter().zip(values) {
+                    let field = schema.field_with_name(column)?;
+                    let expression = match value {
+                        Some(value) => cast(lit(value), field.data_type().clone()),
+                        None => lit(ScalarValue::try_from(field.data_type())?),
+                    };
+                    columns.push((field.name().clone(), expression));
+                }
+                parts.push(query.with_columns(columns)?);
+            }
+        }
+        let mut parts = parts.into_iter();
+        let Some(first) = parts.next() else {
+            let relation = proto::Relation {
+                common: None,
+                rel_type: Some(proto::relation::RelType::LocalRelation(
+                    proto::LocalRelation {
+                        data: Some(encode_batches(&schema, &[])?),
+                        schema: None,
+                    },
+                )),
+            };
+            return self.plan_relation(&relation).await;
+        };
+        parts.try_fold(first, |union, next| {
+            union.union(&next).map_err(ConnectError::Sql)
+        })
+    }
+
+    /// `saveAsTable`/`insertInto` (`WriteOperation.SaveTable`) com a semântica do
+    /// `SessionCatalog` V1 do Spark 4.3.
     async fn execute_save_table(
         &self,
         write: &proto::WriteOperation,
@@ -1027,94 +1225,467 @@ impl ConnectSession {
         use proto::write_operation::SaveMode;
         use proto::write_operation::save_table::TableSaveMethod;
 
-        let name = &table.table_name;
-        validate_global_temp_view_name(name).map_err(|_| {
+        let method = TableSaveMethod::try_from(table.save_method).map_err(|_| {
             ConnectError::UnsupportedPlan(format!(
-                "native table writes support simple unqualified session-memory identifiers, got {name:?}"
+                "unknown table save method {}",
+                table.save_method
             ))
         })?;
-        let has_bucketing = write
+        let mode = match SaveMode::try_from(write.mode).map_err(|_| {
+            ConnectError::UnsupportedPlan(format!(
+                "unknown DataFrameWriter save mode {}",
+                write.mode
+            ))
+        })? {
+            SaveMode::Unspecified => SaveMode::ErrorIfExists,
+            mode => mode,
+        };
+        let bucketed = write
             .bucket_by
             .as_ref()
             .is_some_and(|bucket| bucket.num_buckets > 0 || !bucket.bucket_column_names.is_empty());
-        if write.source.is_some()
-            || !write.options.is_empty()
-            || !write.partitioning_columns.is_empty()
-            || !write.sort_column_names.is_empty()
-            || has_bucketing
-            || !write.clustering_columns.is_empty()
-            || write.with_schema_evolution
-        {
+        if method == TableSaveMethod::InsertInto && bucketed {
             return Err(ConnectError::UnsupportedPlan(
-                "native session-memory table writes do not support format, options, partitionBy, sortBy, bucketBy, clustering, or schema evolution".into(),
+                "[_LEGACY_ERROR_TEMP_1312] 'insertInto' does not support bucketBy right now."
+                    .into(),
             ));
         }
-        let mode = SaveMode::try_from(write.mode).map_err(|_| {
-            ConnectError::UnsupportedPlan(format!("unknown DataFrameWriter save mode {}", write.mode))
-        })?;
-        let method = TableSaveMethod::try_from(table.save_method).map_err(|_| {
-            ConnectError::UnsupportedPlan(format!("unknown table save method {}", table.save_method))
-        })?;
-        let existing_schema = match self.sql.table(name).await {
-            Ok(query) => Some(query.arrow_schema()),
-            Err(_) => None,
-        };
-        let batch_mode = match method {
-            TableSaveMethod::SaveAsTable => match (mode, existing_schema.is_some()) {
-                (SaveMode::Ignore, true) => return Ok(()),
-                (SaveMode::Unspecified | SaveMode::ErrorIfExists, true) => {
-                    return Err(ConnectError::UnsupportedPlan(format!(
-                        "table {name:?} already exists"
-                    )));
-                }
-                (SaveMode::Overwrite, _) => NativeBatchWriteMode::CreateOrReplace,
-                (SaveMode::Append, true) => NativeBatchWriteMode::Append,
-                (_, false) => NativeBatchWriteMode::Create,
-            },
+        if !bucketed && !write.sort_column_names.is_empty() {
+            return Err(ConnectError::UnsupportedPlan(
+                "[SORT_BY_WITHOUT_BUCKETING] sortBy must be used together with bucketBy.".into(),
+            ));
+        }
+        if bucketed {
+            return Err(ConnectError::UnsupportedPlan(
+                "bucketed tables (bucketBy) are not supported by the native table writer yet"
+                    .into(),
+            ));
+        }
+        if !write.clustering_columns.is_empty() || write.with_schema_evolution {
+            return Err(ConnectError::UnsupportedPlan(
+                "clusterBy and schema evolution are not supported by the native table writer yet"
+                    .into(),
+            ));
+        }
+        match method {
+            TableSaveMethod::SaveAsTable => {
+                let (database, name) = catalog::parse_table_identifier(&table.table_name)?;
+                self.save_as_table(write, mode, &database, &name).await
+            }
             TableSaveMethod::InsertInto => {
-                if existing_schema.is_none() {
+                if !write.partitioning_columns.is_empty() {
                     return Err(ConnectError::UnsupportedPlan(format!(
-                        "cannot insert into table {name:?} because it does not exist"
+                        "[PARTITION_BY_NOT_ALLOWED_WITH_INSERT_INTO] partitionBy() cannot be used with insertInto(). Partition columns for table {} are determined by the table definition.",
+                        table.table_name
                     )));
                 }
-                if mode == SaveMode::Overwrite {
-                    NativeBatchWriteMode::Overwrite
-                } else {
-                    NativeBatchWriteMode::Append
-                }
+                self.insert_into(write, mode, &table.table_name).await
             }
-            TableSaveMethod::Unspecified => {
-                return Err(ConnectError::UnsupportedPlan(
-                    "table save method must be specified".into(),
-                ));
-            }
+            TableSaveMethod::Unspecified => Err(ConnectError::UnsupportedPlan(
+                "table save method must be specified".into(),
+            )),
+        }
+    }
+
+    fn catalog_table(
+        &self,
+        database: &str,
+        name: &str,
+    ) -> Result<Option<catalog::CatalogTable>, ConnectError> {
+        Ok(self
+            .catalog
+            .lock()
+            .map_err(|_| ConnectError::UnsupportedPlan("catalog lock is poisoned".into()))?
+            .get(database, name)
+            .cloned())
+    }
+
+    fn update_catalog<T>(
+        &self,
+        update: impl FnOnce(&mut catalog::SessionCatalog) -> Result<T, ConnectError>,
+    ) -> Result<T, ConnectError> {
+        let mut catalog = self
+            .catalog
+            .lock()
+            .map_err(|_| ConnectError::UnsupportedPlan("catalog lock is poisoned".into()))?;
+        update(&mut catalog)
+    }
+
+    /// Spark rejeita sobrescrever uma tabela lida pela própria consulta
+    /// (`UNSUPPORTED_OVERWRITE.TABLE`); sem isso os dados seriam apagados antes da leitura.
+    fn ensure_not_reading_table(
+        query: &NativeQuery,
+        table: &catalog::CatalogTable,
+    ) -> Result<(), ConnectError> {
+        use datafusion::common::tree_node::TreeNode;
+        use datafusion::logical_expr::LogicalPlan;
+        let location = table.location.to_string_lossy().into_owned();
+        let reads_target = query.logical_plan().exists(|node| {
+            let LogicalPlan::TableScan(scan) = node else {
+                return Ok(false);
+            };
+            let by_name = scan.table_name.table() == table.name
+                && match scan.table_name.schema() {
+                    Some(schema) => schema == table.database,
+                    None => table.database == catalog::DEFAULT_DATABASE,
+                };
+            // Views são expandidas no plano: compara também os arquivos lidos.
+            let by_files = datafusion::datasource::source_as_provider(&scan.source)
+                .ok()
+                .and_then(|provider| {
+                    provider
+                        .downcast_ref::<datafusion::datasource::listing::ListingTable>()
+                        .map(|listing| {
+                            listing.table_paths().iter().any(|url| {
+                                let path = url.prefix().to_string();
+                                let path = format!("/{}", path.trim_start_matches('/'));
+                                path.trim_end_matches('/') == location.trim_end_matches('/')
+                                    || path.starts_with(&format!(
+                                        "{}/",
+                                        location.trim_end_matches('/')
+                                    ))
+                            })
+                        })
+                })
+                .unwrap_or(false);
+            Ok(by_name || by_files)
+        })?;
+        if reads_target {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "[UNSUPPORTED_OVERWRITE.TABLE] Can't overwrite the target that is also being read from. The target table is {}.",
+                table.quoted_name()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn save_as_table(
+        &self,
+        write: &proto::WriteOperation,
+        mode: proto::write_operation::SaveMode,
+        database: &str,
+        name: &str,
+    ) -> Result<(), ConnectError> {
+        use proto::write_operation::SaveMode;
+
+        let (database_exists, default_location) = {
+            let catalog = self
+                .catalog
+                .lock()
+                .map_err(|_| ConnectError::UnsupportedPlan("catalog lock is poisoned".into()))?;
+            (
+                catalog.database_exists(database),
+                catalog.default_table_path(database, name),
+            )
         };
+        if !database_exists {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "[SCHEMA_NOT_FOUND] The schema `spark_catalog`.`{database}` cannot be found. Verify the spelling and correctness of the schema and catalog."
+            )));
+        }
+        // spark.sql.sources.default
+        let source = write
+            .source
+            .as_deref()
+            .unwrap_or("parquet")
+            .to_ascii_lowercase();
+        if !["parquet", "csv", "json", "text", "orc"].contains(&source.as_str()) {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "native table writer supports parquet, csv, json, text and orc; got {source:?}"
+            )));
+        }
+        let explicit_location = write
+            .options
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("path"))
+            .map(|(_, value)| {
+                let path = PathBuf::from(value.strip_prefix("file://").unwrap_or(value));
+                if path.is_absolute() {
+                    path
+                } else {
+                    std::env::current_dir().unwrap_or_default().join(path)
+                }
+            });
+        let table_name = format!("{database}.{name}");
         let input = write.input.as_ref().ok_or_else(|| {
             ConnectError::UnsupportedPlan("WriteOperation has no input relation".into())
         })?;
+        let existing = self.catalog_table(database, name)?;
+
+        if let Some(existing) = &existing {
+            match mode {
+                SaveMode::Ignore => return Ok(()),
+                SaveMode::ErrorIfExists | SaveMode::Unspecified => {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "[TABLE_OR_VIEW_ALREADY_EXISTS] Cannot create table or view {} because it already exists. Choose a different name, drop or replace the existing object, or add the IF NOT EXISTS clause to tolerate pre-existing objects.",
+                        existing.quoted_name()
+                    )));
+                }
+                SaveMode::Append => {
+                    if existing.provider != source {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "[_LEGACY_ERROR_TEMP_1159] The format of the existing table {table_name} is `{}`. It doesn't match the specified format `{}`.",
+                            file_format_class(&existing.provider),
+                            file_format_class(&source)
+                        )));
+                    }
+                    if let Some(location) = &explicit_location {
+                        if location != &existing.location {
+                            return Err(ConnectError::UnsupportedPlan(format!(
+                                "[_LEGACY_ERROR_TEMP_1160] The location of the existing table `{database}`.`{name}` is `file:{}`. It doesn't match the specified location `file:{}`.",
+                                existing.location.display(),
+                                location.display()
+                            )));
+                        }
+                    }
+                    let query = self.plan_relation(input).await?;
+                    let input_schema = query.arrow_schema();
+                    let target = parse_spark_schema(&existing.schema_ddl)?;
+                    if input_schema.fields().len() != target.fields().len() {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "[_LEGACY_ERROR_TEMP_1161] The column number of the existing table {table_name} ({}) doesn't match the data schema ({}).",
+                            catalog_string(target.fields())?,
+                            catalog_string(input_schema.fields())?
+                        )));
+                    }
+                    for field in target.fields() {
+                        if !input_schema
+                            .fields()
+                            .iter()
+                            .any(|input| input.name().eq_ignore_ascii_case(field.name()))
+                        {
+                            let inputs = input_schema
+                                .fields()
+                                .iter()
+                                .map(|field| field.name().as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            return Err(ConnectError::UnsupportedPlan(format!(
+                                "[_LEGACY_ERROR_TEMP_1162] Cannot resolve '{}' given input columns: [{inputs}].",
+                                field.name()
+                            )));
+                        }
+                    }
+                    let specified = normalize_partition_columns(
+                        &table_name,
+                        target.fields(),
+                        &write.partitioning_columns,
+                    )?;
+                    if specified != existing.partition_columns {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "[_LEGACY_ERROR_TEMP_1163] Specified partitioning does not match that of the existing table {table_name}. Specified partition columns: [{}]. Existing partition columns: [{}].",
+                            specified.join(", "),
+                            existing.partition_columns.join(", ")
+                        )));
+                    }
+                    return self
+                        .append_to_catalog_table(existing, &query, true, false)
+                        .await;
+                }
+                SaveMode::Overwrite => {}
+            }
+        }
+
         let query = self.plan_relation(input).await?;
         let input_schema = query.arrow_schema();
-        let partitions = collect_memory_table_partitions(&query).await?;
-        let (schema, partitions) = match (&existing_schema, batch_mode) {
-            (
-                Some(target),
-                NativeBatchWriteMode::Append | NativeBatchWriteMode::Overwrite,
-            ) => (
-                target.clone(),
-                conform_to_table_schema(
-                    name,
-                    &input_schema,
-                    partitions,
-                    target,
-                    method == TableSaveMethod::SaveAsTable,
-                )?,
-            ),
-            _ => as_nullable_table(input_schema, partitions)?,
+        let partition_columns = normalize_partition_columns(
+            &table_name,
+            input_schema.fields(),
+            &write.partitioning_columns,
+        )?;
+        if !partition_columns.is_empty() && partition_columns.len() == input_schema.fields().len() {
+            return Err(ConnectError::UnsupportedPlan(
+                "[ALL_PARTITION_COLUMNS_NOT_ALLOWED] Cannot use all columns for partition columns."
+                    .into(),
+            ));
+        }
+        if let Some(existing) = &existing {
+            // Overwrite: DROP TABLE seguido de CTAS; gerenciada apaga os dados.
+            Self::ensure_not_reading_table(&query, existing)?;
+            self.update_catalog(|catalog| catalog.remove(database, name))?;
+            if existing.managed && existing.location.exists() {
+                std::fs::remove_dir_all(&existing.location).map_err(|error| {
+                    ConnectError::UnsupportedPlan(format!(
+                        "could not drop managed table data at {}: {error}",
+                        existing.location.display()
+                    ))
+                })?;
+            }
+        }
+        let managed = explicit_location.is_none();
+        let location = explicit_location.unwrap_or(default_location);
+        let non_empty = location.is_dir()
+            && std::fs::read_dir(&location).is_ok_and(|mut entries| entries.next().is_some());
+        if managed && non_empty {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "[LOCATION_ALREADY_EXISTS] Cannot name the managed table as `spark_catalog`.`{database}`.`{name}`, as its associated location 'file:{}' already exists. Please pick a different table name, or remove the existing location first.",
+                location.display()
+            )));
+        }
+        if !managed && non_empty && matches!(mode, SaveMode::ErrorIfExists | SaveMode::Ignore) {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "[_LEGACY_ERROR_TEMP_1241] CREATE-TABLE-AS-SELECT cannot create table with location to a non-empty directory file:{}. To allow overwriting the existing non-empty directory, set 'spark.sql.legacy.allowNonEmptyLocationInCTAS' to true.",
+                location.display()
+            )));
+        }
+        let options = write
+            .options
+            .iter()
+            .filter(|(key, _)| !key.eq_ignore_ascii_case("path"))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect::<HashMap<_, _>>();
+        self.execute_write_operation(&proto::WriteOperation {
+            input: write.input.clone(),
+            source: Some(source.clone()),
+            save_type: Some(proto::write_operation::SaveType::Path(
+                location.to_string_lossy().into_owned(),
+            )),
+            mode: SaveMode::Overwrite as i32,
+            partitioning_columns: partition_columns.clone(),
+            options: options.clone(),
+            ..Default::default()
+        })
+        .await?;
+        // Schema da tabela: colunas de dados e depois as de partição, todas nullable.
+        let mut fields = input_schema
+            .fields()
+            .iter()
+            .filter(|field| !partition_columns.contains(field.name()))
+            .cloned()
+            .collect::<Vec<_>>();
+        for column in &partition_columns {
+            fields.push(Arc::new(input_schema.field_with_name(column)?.clone()));
+        }
+        let fields = fields
+            .into_iter()
+            .map(|field| field.as_ref().clone().with_nullable(true))
+            .collect::<datafusion::arrow::datatypes::Fields>();
+        let table = catalog::CatalogTable {
+            database: database.to_owned(),
+            name: name.to_owned(),
+            provider: source,
+            location,
+            managed,
+            schema_ddl: schema_fields_to_ddl(&fields)?,
+            partition_columns,
+            options: options.into_iter().collect(),
+            properties: Default::default(),
         };
-        self.sql
-            .write_table_batches(name, schema, partitions, batch_mode)
-            .await?;
-        Ok(())
+        self.update_catalog(|catalog| catalog.put(table))
+    }
+
+    async fn insert_into(
+        &self,
+        write: &proto::WriteOperation,
+        mode: proto::write_operation::SaveMode,
+        table_name: &str,
+    ) -> Result<(), ConnectError> {
+        use proto::write_operation::SaveMode;
+
+        let input = write.input.as_ref().ok_or_else(|| {
+            ConnectError::UnsupportedPlan("WriteOperation has no input relation".into())
+        })?;
+        let (database, name) = catalog::parse_table_identifier(table_name)?;
+        let unqualified = !table_name.contains('.');
+        let registered_by_catalog = self
+            .catalog_registered
+            .lock()
+            .map_err(|_| ConnectError::UnsupportedPlan("catalog lock is poisoned".into()))?
+            .1
+            .contains(&name);
+        // Views temporárias e tabelas de sessão resolvem antes do catálogo.
+        if unqualified && !registered_by_catalog {
+            if let Ok(session_table) = self.sql.table(table_name).await {
+                let query = self.plan_relation(input).await?;
+                let target = session_table.arrow_schema();
+                let partitions = collect_memory_table_partitions(&query).await?;
+                let partitions = conform_to_table_schema(
+                    &format!("`{table_name}`"),
+                    &query.arrow_schema(),
+                    partitions,
+                    &target,
+                    false,
+                )?;
+                let batch_mode = if mode == SaveMode::Overwrite {
+                    NativeBatchWriteMode::Overwrite
+                } else {
+                    NativeBatchWriteMode::Append
+                };
+                self.sql
+                    .write_table_batches(table_name, target, partitions, batch_mode)
+                    .await?;
+                return Ok(());
+            }
+        }
+        let Some(table) = self.catalog_table(&database, &name)? else {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "[TABLE_OR_VIEW_NOT_FOUND] The table or view {} cannot be found. Verify the spelling and correctness of the schema and catalog.",
+                quote_name_parts(table_name)
+            )));
+        };
+        let query = self.plan_relation(input).await?;
+        self.append_to_catalog_table(&table, &query, false, mode == SaveMode::Overwrite)
+            .await
+    }
+
+    /// Acrescenta (ou sobrescreve) os dados de uma tabela do catálogo aplicando
+    /// a resolução de colunas e os casts ANSI de store assignment.
+    async fn append_to_catalog_table(
+        &self,
+        table: &catalog::CatalogTable,
+        query: &NativeQuery,
+        by_name: bool,
+        overwrite: bool,
+    ) -> Result<(), ConnectError> {
+        use proto::write_operation::SaveMode;
+
+        if overwrite {
+            Self::ensure_not_reading_table(query, table)?;
+        }
+        let target = parse_spark_schema(&table.schema_ddl)?;
+        let partitions = collect_memory_table_partitions(query).await?;
+        let partitions = conform_to_table_schema(
+            &table.quoted_name(),
+            &query.arrow_schema(),
+            partitions,
+            &target,
+            by_name,
+        )?;
+        let batches = partitions.into_iter().flatten().collect::<Vec<_>>();
+        let relation = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::LocalRelation(
+                proto::LocalRelation {
+                    data: Some(encode_batches(&target, &batches)?),
+                    schema: None,
+                },
+            )),
+        };
+        let exists = table.location.exists();
+        self.execute_write_operation(&proto::WriteOperation {
+            input: Some(relation),
+            source: Some(table.provider.clone()),
+            save_type: Some(proto::write_operation::SaveType::Path(
+                table.location.to_string_lossy().into_owned(),
+            )),
+            mode: if overwrite || !exists {
+                SaveMode::Overwrite
+            } else {
+                SaveMode::Append
+            } as i32,
+            partitioning_columns: table.partition_columns.clone(),
+            options: table
+                .options
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+            ..Default::default()
+        })
+        .await?;
+        self.update_catalog(|catalog| {
+            catalog.touch();
+            Ok(())
+        })
     }
 
     async fn execute_write_operation(
@@ -1125,7 +1696,9 @@ impl ConnectSession {
 
         let path = match write.save_type.as_ref() {
             Some(SaveType::Path(path)) => path,
-            Some(SaveType::Table(table)) => return self.execute_save_table(write, table).await,
+            Some(SaveType::Table(table)) => {
+                return Box::pin(self.execute_save_table(write, table)).await;
+            }
             None => {
                 return Err(ConnectError::UnsupportedPlan(
                     "native DataFrameWriter requires a path destination".into(),
@@ -1817,6 +2390,7 @@ impl ConnectSession {
     }
 
     async fn query_for_plan(&self, plan: &proto::Plan) -> Result<NativeQuery, ConnectError> {
+        self.sync_catalog_tables().await?;
         self.sync_global_temp_views().await?;
         match plan.op_type.as_ref() {
             Some(proto::plan::OpType::Root(root)) => self.plan_relation(root).await,
@@ -4781,6 +5355,7 @@ impl ConnectSession {
     /// Executa uma consulta SQL no motor Rust e entrega um stream Arrow IPC.
     /// A execução permanece lazy até a chamada aqui, assim como uma ação Spark.
     pub async fn execute_sql_arrow_stream(&self, statement: &str) -> Result<Vec<u8>, ConnectError> {
+        self.sync_catalog_tables().await?;
         self.encode_query(self.sql.sql(statement).await?).await
     }
 
@@ -4788,6 +5363,7 @@ impl ConnectSession {
         &self,
         statement: &str,
     ) -> Result<Vec<datafusion::arrow::record_batch::RecordBatch>, ConnectError> {
+        self.sync_catalog_tables().await?;
         Ok(self.sql.sql(statement).await?.collect().await?)
     }
 }
@@ -8520,9 +9096,7 @@ async fn collect_memory_table_partitions(
         while let Some(batch) = stream.next().await {
             let batch = batch?;
             total_rows = total_rows.checked_add(batch.num_rows()).ok_or_else(|| {
-                ConnectError::UnsupportedPlan(
-                    "session-memory table row count overflow".into(),
-                )
+                ConnectError::UnsupportedPlan("session-memory table row count overflow".into())
             })?;
             total_bytes = total_bytes
                 .checked_add(batch.get_array_memory_size())
@@ -8532,9 +9106,7 @@ async fn collect_memory_table_partitions(
                     )
                 })?;
             total_batches = total_batches.checked_add(1).ok_or_else(|| {
-                ConnectError::UnsupportedPlan(
-                    "session-memory table batch count overflow".into(),
-                )
+                ConnectError::UnsupportedPlan("session-memory table batch count overflow".into())
             })?;
             if total_rows > MAX_TABLE_ROWS
                 || total_bytes > MAX_TABLE_ARROW_BYTES
@@ -8553,39 +9125,6 @@ async fn collect_memory_table_partitions(
 
 type TablePartitions = Vec<Vec<datafusion::arrow::record_batch::RecordBatch>>;
 
-/// Spark cria tabelas com `schema.asNullable`.
-// ponytail: só o nível superior vira nullable; campos aninhados mantêm a nulidade.
-fn as_nullable_table(
-    schema: SchemaRef,
-    partitions: TablePartitions,
-) -> Result<(SchemaRef, TablePartitions), ConnectError> {
-    use datafusion::arrow::datatypes::Schema;
-    let nullable: SchemaRef = std::sync::Arc::new(Schema::new_with_metadata(
-        schema
-            .fields()
-            .iter()
-            .map(|field| field.as_ref().clone().with_nullable(true))
-            .collect::<Vec<_>>(),
-        schema.metadata().clone(),
-    ));
-    let partitions = partitions
-        .into_iter()
-        .map(|partition| {
-            partition
-                .into_iter()
-                .map(|batch| {
-                    datafusion::arrow::record_batch::RecordBatch::try_new(
-                        nullable.clone(),
-                        batch.columns().to_vec(),
-                    )
-                })
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| ConnectError::UnsupportedPlan(error.to_string()))?;
-    Ok((nullable, partitions))
-}
-
 /// Conversões aceitas pela política ANSI de store assignment do Spark.
 fn ansi_store_assignable(
     from: &datafusion::arrow::datatypes::DataType,
@@ -8595,9 +9134,8 @@ fn ansi_store_assignable(
     let numeric = |t: &datafusion::arrow::datatypes::DataType| {
         t.is_numeric() || matches!(t, Decimal128(..) | Decimal256(..))
     };
-    let datetime = |t: &datafusion::arrow::datatypes::DataType| {
-        matches!(t, Date32 | Date64 | Timestamp(..))
-    };
+    let datetime =
+        |t: &datafusion::arrow::datatypes::DataType| matches!(t, Date32 | Date64 | Timestamp(..));
     from == to
         || matches!(from, Null)
         || matches!(to, Utf8 | LargeUtf8 | Utf8View)
@@ -8618,39 +9156,79 @@ fn conform_to_table_schema(
     by_name: bool,
 ) -> Result<TablePartitions, ConnectError> {
     use datafusion::arrow::compute::{CastOptions, cast_with_options};
-    if input.fields().len() != target.fields().len() {
+    let quoted = |fields: &datafusion::arrow::datatypes::Fields| {
+        fields
+            .iter()
+            .map(|field| format!("`{}`", field.name()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if !by_name && input.fields().len() != target.fields().len() {
+        let reason = if input.fields().len() > target.fields().len() {
+            ("TOO_MANY_DATA_COLUMNS", "too many data columns")
+        } else {
+            ("NOT_ENOUGH_DATA_COLUMNS", "not enough data columns")
+        };
         return Err(ConnectError::UnsupportedPlan(format!(
-            "[INSERT_COLUMN_ARITY_MISMATCH] cannot write {} columns to table {table:?} with {} columns",
-            input.fields().len(),
-            target.fields().len()
+            "[INSERT_COLUMN_ARITY_MISMATCH.{}] Cannot write to {table}, the reason is {}:\nTable columns: {}.\nData columns: {}.",
+            reason.0,
+            reason.1,
+            quoted(target.fields()),
+            quoted(input.fields())
         )));
     }
     let mut sources = Vec::with_capacity(target.fields().len());
     for (position, field) in target.fields().iter().enumerate() {
         let index = if by_name {
             // spark.sql.caseSensitive=false por padrão.
-            input
+            let matches = input
                 .fields()
                 .iter()
-                .position(|candidate| candidate.name().eq_ignore_ascii_case(field.name()))
-                .ok_or_else(|| {
-                    ConnectError::UnsupportedPlan(format!(
-                        "[INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_FIND_DATA] cannot find data for column {:?} of table {table:?}",
+                .enumerate()
+                .filter(|(_, candidate)| candidate.name().eq_ignore_ascii_case(field.name()))
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>();
+            match matches.as_slice() {
+                [index] => *index,
+                [] => {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "[INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_FIND_DATA] Cannot write incompatible data for the table {table}: Cannot find data for the output column `{}`.",
                         field.name()
-                    ))
-                })?
+                    )));
+                }
+                _ => {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "[INCOMPATIBLE_DATA_FOR_TABLE.AMBIGUOUS_COLUMN_NAME] Cannot write incompatible data for the table {table}: Ambiguous column name in the input data `{}`.",
+                        field.name()
+                    )));
+                }
+            }
         } else {
             position
         };
         let from = input.field(index).data_type();
         if !ansi_store_assignable(from, field.data_type()) {
             return Err(ConnectError::UnsupportedPlan(format!(
-                "[INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST] cannot safely cast {:?}: {from} to {}",
+                "[INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST] Cannot write incompatible data for the table {table}: Cannot safely cast `{}` \"{}\" to \"{}\".",
                 field.name(),
-                field.data_type()
+                spark_type_name(from),
+                spark_type_name(field.data_type())
             )));
         }
         sources.push(index);
+    }
+    if by_name && input.fields().len() > target.fields().len() {
+        let extra = input
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !sources.contains(index))
+            .map(|(_, field)| format!("`{}`", field.name()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "[INCOMPATIBLE_DATA_FOR_TABLE.EXTRA_COLUMNS] Cannot write incompatible data for the table {table}: Cannot write extra columns {extra}."
+        )));
     }
     let options = CastOptions {
         safe: false,
@@ -8668,25 +9246,108 @@ fn conform_to_table_schema(
                         .map(|(&index, field)| {
                             let column = batch.column(index);
                             if column.data_type() == field.data_type() {
-                                Ok(column.clone())
-                            } else {
-                                cast_with_options(column, field.data_type(), &options)
+                                return Ok(column.clone());
                             }
+                            cast_with_options(column, field.data_type(), &options).map_err(|_| {
+                                ConnectError::UnsupportedPlan(format!(
+                                    "[CAST_OVERFLOW_IN_TABLE_INSERT] Fail to assign a value of \"{}\" type to the \"{}\" type column or variable `{}` due to an overflow. Use `try_cast` on the input value to tolerate overflow and return NULL instead.",
+                                    spark_type_name(column.data_type()),
+                                    spark_type_name(field.data_type()),
+                                    field.name()
+                                ))
+                            })
                         })
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(|error| {
-                            ConnectError::UnsupportedPlan(format!(
-                                "[CAST_OVERFLOW_IN_TABLE_INSERT] cannot write to table {table:?}: {error}"
-                            ))
-                        })?;
+                        .collect::<Result<Vec<_>, _>>()?;
                     datafusion::arrow::record_batch::RecordBatch::try_new(target.clone(), columns)
                         .map_err(|error| {
                             ConnectError::UnsupportedPlan(format!(
-                                "[NOT_NULL_ASSERT_VIOLATION] cannot write to table {table:?}: {error}"
+                                "[NOT_NULL_ASSERT_VIOLATION] cannot write to table {table}: {error}"
                             ))
                         })
                 })
                 .collect::<Result<Vec<_>, _>>()
         })
         .collect()
+}
+
+/// Nome do tipo como o Spark imprime em mensagens (`"INT"`, `"STRING"`).
+fn spark_type_name(data_type: &ArrowDataType) -> String {
+    arrow_type_to_spark_ddl(data_type)
+        .map(|name| name.to_ascii_uppercase())
+        .unwrap_or_else(|_| data_type.to_string())
+}
+
+/// `StructType.catalogString`: `struct<a:int,b:string>`.
+fn catalog_string(fields: &datafusion::arrow::datatypes::Fields) -> Result<String, ConnectError> {
+    let fields = fields
+        .iter()
+        .map(|field| {
+            Ok(format!(
+                "{}:{}",
+                field.name(),
+                arrow_type_to_spark_ddl(field.data_type())?.to_ascii_lowercase()
+            ))
+        })
+        .collect::<Result<Vec<_>, ConnectError>>()?;
+    Ok(format!("struct<{}>", fields.join(",")))
+}
+
+/// Classe V1 do Spark para cada provider (`getSimpleName` em mensagens).
+fn file_format_class(provider: &str) -> &str {
+    match provider {
+        "parquet" => "ParquetFileFormat",
+        "csv" => "CSVFileFormat",
+        "json" => "JsonFileFormat",
+        "orc" => "OrcFileFormat",
+        "text" => "TextFileFormat",
+        other => other,
+    }
+}
+
+/// `CatalogUtils.normalizePartCols`: casa nomes sem diferenciar caixa.
+fn normalize_partition_columns(
+    table_name: &str,
+    fields: &datafusion::arrow::datatypes::Fields,
+    columns: &[String],
+) -> Result<Vec<String>, ConnectError> {
+    columns
+        .iter()
+        .map(|column| {
+            fields
+                .iter()
+                .find(|field| field.name().eq_ignore_ascii_case(column))
+                .map(|field| field.name().clone())
+                .ok_or_else(|| {
+                    let defined = fields
+                        .iter()
+                        .map(|field| format!("`{}`", field.name()))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    ConnectError::UnsupportedPlan(format!(
+                        "[COLUMN_NOT_DEFINED_IN_TABLE] partition column `{column}` is not defined in table {table_name}, defined table columns are: {defined}."
+                    ))
+                })
+        })
+        .collect()
+}
+
+/// `overwrite(lit(true))` vira truncate no Spark.
+fn is_literal_true(expression: Option<&proto::Expression>) -> bool {
+    matches!(
+        expression.and_then(|expression| expression.expr_type.as_ref()),
+        Some(proto::expression::ExprType::Literal(
+            proto::expression::Literal {
+                literal_type: Some(proto::expression::literal::LiteralType::Boolean(true)),
+                ..
+            }
+        ))
+    )
+}
+
+/// `toSQLId`: cada parte do nome entre crases.
+fn quote_name_parts(name: &str) -> String {
+    name.split('.')
+        .map(|part| format!("`{}`", part.trim_matches('`')))
+        .collect::<Vec<_>>()
+        .join(".")
 }

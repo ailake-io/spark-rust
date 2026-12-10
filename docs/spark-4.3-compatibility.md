@@ -323,3 +323,29 @@ Os wrappers PySpark `map_contains_key` e `date_from_unix_date` também chegam ao
 `str_to_map` tem teste SQL para delimitadores regex padrão/customizados, segmentos sem valor, vazios e trailing, NULLs, tipo/schema MAP, colisões de chave sob EXCEPTION/LAST_WIN e ANSI ligado/desligado. Paridade do dialeto Java regex e padrões de largura zero ficam pendentes: `crates/engine-sql/tests/native_sql_str_to_map_compat.rs`.
 
 `from_unixtime`, `regexp_extract`, `regexp_extract_all` e `str_to_map` também têm testes Connect server-side para os comportamentos descritos acima. Padrões Java regex, coerções completas e serialização pelo cliente PySpark ainda não foram validados: `crates/engine-connect/tests/native_connect_from_unixtime.rs`, `crates/engine-connect/tests/native_connect_regexp_extract.rs` e `crates/engine-connect/tests/native_connect_str_to_map.rs`.
+
+## Catálogo de sessão e escrita em tabelas
+
+`saveAsTable`, `insertInto` e `writeTo` usam um catálogo compartilhado por todas
+as sessões do servidor, como o `SharedState.externalCatalog` do Spark 4.3.
+`spark.sql.catalogImplementation` vem de `SPARK_RUST_CATALOG_IMPLEMENTATION`
+na partida: `in-memory` (padrão do Spark) guarda os metadados só no processo;
+`hive` os persiste em `metastore_db/spark-rust-catalog.json` (no lugar do Derby,
+sem JVM). O warehouse padrão é `./spark-warehouse` (`SPARK_RUST_WAREHOUSE_DIR`);
+tabelas gerenciadas do banco `default` ficam em `<warehouse>/<tabela>`.
+
+- `saveAsTable` segue `CreateDataSourceTableAsSelectCommand` e
+  `PreprocessTableCreation`: modos, `LOCATION_ALREADY_EXISTS`, opção `path`
+  para tabela externa, validações de append (formato, local, colunas,
+  partições), resolução por nome, casts ANSI de store assignment e schema
+  `asNullable` com colunas de partição no fim.
+- `insertInto` resolve por posição e aplica os mesmos casts.
+- `writeTo` em `spark_catalog` cria `V1Table`s: `create`/`replace`/
+  `createOrReplace` funcionam; `append`/`overwrite`/`overwritePartitions`
+  retornam `UNSUPPORTED_FEATURE.TABLE_OPERATION`, como o `TableCapabilityCheck`.
+- Cada sessão desativa o cache de listagem de arquivos do DataFusion, pois o
+  Spark relista os arquivos após cada escrita.
+
+Ainda faltam bancos além de `default` (`CREATE DATABASE`), tabelas com
+`bucketBy`/`clusterBy`, `DROP TABLE`/`SHOW TABLES`/`DESCRIBE` sobre o catálogo e
+transformações de partição V2.

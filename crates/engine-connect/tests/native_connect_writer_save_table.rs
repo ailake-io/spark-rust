@@ -1,6 +1,54 @@
-use datafusion::arrow::array::Int32Array;
+//! `DataFrameWriter.saveAsTable`/`insertInto` com o catálogo de sessão do
+//! Spark 4.3 (`spark.sql.catalogImplementation` = `in-memory` ou `hive`).
+
+use std::path::{Path, PathBuf};
+
 use engine_connect::{ConnectSession, proto};
 use proto::write_operation::{SaveMode, save_table::TableSaveMethod};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("spark-rust-save-table-{}", uuid()));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+    fn warehouse(&self) -> PathBuf {
+        self.0.join("spark-warehouse")
+    }
+    fn metastore(&self) -> PathBuf {
+        self.0.join("metastore_db")
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn uuid() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn memory_session(dir: &TempDir) -> ConnectSession {
+    ConnectSession::with_catalog(dir.warehouse(), None).unwrap()
+}
+
+fn hive_session(dir: &TempDir) -> ConnectSession {
+    ConnectSession::with_catalog(dir.warehouse(), Some(dir.metastore())).unwrap()
+}
 
 fn sql_relation(query: &str) -> proto::Relation {
     proto::Relation {
@@ -12,11 +60,25 @@ fn sql_relation(query: &str) -> proto::Relation {
     }
 }
 
-fn save_table(table: &str, query: &str, method: TableSaveMethod, mode: SaveMode) -> proto::Command {
+#[derive(Default)]
+struct Write<'a> {
+    format: Option<&'a str>,
+    partition_by: &'a [&'a str],
+    options: &'a [(&'a str, &'a str)],
+}
+
+fn command(
+    table: &str,
+    query: &str,
+    method: TableSaveMethod,
+    mode: SaveMode,
+    settings: Write<'_>,
+) -> proto::Command {
     proto::Command {
         command_type: Some(proto::command::CommandType::WriteOperation(
             proto::WriteOperation {
                 input: Some(sql_relation(query)),
+                source: settings.format.map(str::to_owned),
                 save_type: Some(proto::write_operation::SaveType::Table(
                     proto::write_operation::SaveTable {
                         table_name: table.to_owned(),
@@ -24,157 +86,69 @@ fn save_table(table: &str, query: &str, method: TableSaveMethod, mode: SaveMode)
                     },
                 )),
                 mode: mode as i32,
+                partitioning_columns: settings
+                    .partition_by
+                    .iter()
+                    .map(|column| (*column).to_owned())
+                    .collect(),
+                options: settings
+                    .options
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                    .collect(),
                 ..Default::default()
             },
         )),
     }
 }
 
-async fn values(session: &ConnectSession, table: &str) -> Vec<i32> {
-    let batches = session
-        .execute_plan_batches(&proto::ExecutePlanRequest {
-            plan: Some(proto::Plan {
-                op_type: Some(proto::plan::OpType::Root(sql_relation(&format!(
-                    "SELECT value FROM {table} ORDER BY value"
-                )))),
-            }),
-            ..Default::default()
-        })
-        .await
-        .expect("read table");
-    batches
-        .iter()
-        .flat_map(|batch| {
-            batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .expect("INT column")
-                .values()
-                .to_vec()
-        })
-        .collect()
+async fn save(
+    session: &ConnectSession,
+    table: &str,
+    query: &str,
+    mode: SaveMode,
+) -> Result<(), String> {
+    save_with(session, table, query, mode, Write::default()).await
 }
 
-#[tokio::test]
-async fn save_as_table_follows_spark_save_modes() {
-    let session = ConnectSession::new();
-    let t = "save_as_table_modes";
-    let run = |q: &'static str, mode| {
-        let command = save_table(t, q, TableSaveMethod::SaveAsTable, mode);
-        let session = &session;
-        async move { session.execute_command(&command).await }
-    };
-
-    run("SELECT CAST(1 AS INT) AS value", SaveMode::Unspecified)
-        .await
-        .expect("create");
-    assert_eq!(values(&session, t).await, [1]);
-
-    let err = run("SELECT CAST(9 AS INT) AS value", SaveMode::ErrorIfExists)
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("already exists"), "{err}");
-
-    run("SELECT CAST(9 AS INT) AS value", SaveMode::Ignore)
-        .await
-        .expect("ignore");
-    assert_eq!(values(&session, t).await, [1]);
-
-    run("SELECT CAST(2 AS INT) AS value", SaveMode::Append)
-        .await
-        .expect("append");
-    assert_eq!(values(&session, t).await, [1, 2]);
-
-    run("SELECT CAST(3 AS INT) AS value", SaveMode::Overwrite)
-        .await
-        .expect("overwrite");
-    assert_eq!(values(&session, t).await, [3]);
-
-    // Append em tabela ausente cria a tabela, como no Spark.
+async fn save_with(
+    session: &ConnectSession,
+    table: &str,
+    query: &str,
+    mode: SaveMode,
+    settings: Write<'_>,
+) -> Result<(), String> {
     session
-        .execute_command(&save_table(
-            "save_as_table_append_new",
-            "SELECT CAST(5 AS INT) AS value",
+        .execute_command(&command(
+            table,
+            query,
             TableSaveMethod::SaveAsTable,
-            SaveMode::Append,
+            mode,
+            settings,
         ))
         .await
-        .expect("append creates");
-    assert_eq!(values(&session, "save_as_table_append_new").await, [5]);
+        .map_err(|error| error.to_string())
 }
 
-#[tokio::test]
-async fn insert_into_resolves_by_position_and_requires_table() {
-    let session = ConnectSession::new();
-    let t = "insert_into_target";
-    let insert = |q: &'static str, mode| {
-        let command = save_table(t, q, TableSaveMethod::InsertInto, mode);
-        let session = &session;
-        async move { session.execute_command(&command).await }
-    };
-
-    let err = insert("SELECT CAST(1 AS INT) AS value", SaveMode::Append)
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("does not exist"), "{err}");
-
+async fn insert(
+    session: &ConnectSession,
+    table: &str,
+    query: &str,
+    mode: SaveMode,
+) -> Result<(), String> {
     session
-        .execute_command(&save_table(
-            t,
-            "SELECT CAST(1 AS INT) AS value",
-            TableSaveMethod::SaveAsTable,
-            SaveMode::ErrorIfExists,
+        .execute_command(&command(
+            table,
+            query,
+            TableSaveMethod::InsertInto,
+            mode,
+            Write::default(),
         ))
         .await
-        .expect("create");
-
-    // Nome de coluna diferente: insertInto usa posição.
-    insert("SELECT CAST(2 AS INT) AS other", SaveMode::Append)
-        .await
-        .expect("positional append");
-    assert_eq!(values(&session, t).await, [1, 2]);
-
-    insert("SELECT CAST(7 AS INT) AS other", SaveMode::Overwrite)
-        .await
-        .expect("overwrite");
-    assert_eq!(values(&session, t).await, [7]);
-
-    let err = insert(
-        "SELECT CAST(1 AS INT) AS a, CAST(2 AS INT) AS b",
-        SaveMode::Append,
-    )
-    .await
-    .unwrap_err();
-    assert!(err.to_string().contains("columns"), "{err}");
+        .map_err(|error| error.to_string())
 }
 
-#[tokio::test]
-async fn table_writes_reject_unsupported_settings() {
-    let session = ConnectSession::new();
-    let mut cmd = save_table(
-        "t_opts",
-        "SELECT 1 AS value",
-        TableSaveMethod::SaveAsTable,
-        SaveMode::Overwrite,
-    );
-    if let Some(proto::command::CommandType::WriteOperation(w)) = cmd.command_type.as_mut() {
-        w.partitioning_columns.push("value".into());
-    }
-    assert!(session.execute_command(&cmd).await.is_err());
-    let err = session
-        .execute_command(&save_table(
-            "db.t",
-            "SELECT 1 AS value",
-            TableSaveMethod::SaveAsTable,
-            SaveMode::Overwrite,
-        ))
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("unqualified"), "{err}");
-}
-
-async fn query_rows(session: &ConnectSession, query: &str) -> Vec<String> {
+async fn rows(session: &ConnectSession, query: &str) -> Vec<String> {
     let batches = session
         .execute_plan_batches(&proto::ExecutePlanRequest {
             plan: Some(proto::Plan {
@@ -183,111 +157,553 @@ async fn query_rows(session: &ConnectSession, query: &str) -> Vec<String> {
             ..Default::default()
         })
         .await
-        .expect("query");
+        .unwrap_or_else(|error| panic!("{query}: {error}"));
     datafusion::arrow::util::pretty::pretty_format_batches(&batches)
-        .expect("format")
+        .unwrap()
         .to_string()
         .lines()
-        .map(str::to_owned)
+        .filter(|line| line.starts_with('|'))
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
         .collect()
 }
 
-#[tokio::test]
-async fn table_writes_follow_ansi_store_assignment() {
-    let session = ConnectSession::new();
-    let t = "ansi_store_assignment";
-    let write = |q: &'static str, method, mode| {
-        let command = save_table(t, q, method, mode);
-        let session = &session;
-        async move { session.execute_command(&command).await }
-    };
-    write(
-        "SELECT CAST(1 AS INT) AS value",
-        TableSaveMethod::SaveAsTable,
-        SaveMode::ErrorIfExists,
-    )
-    .await
-    .expect("create");
-
-    // BIGINT -> INT dentro do intervalo converte; overflow falha (ANSI).
-    write(
-        "SELECT CAST(2 AS BIGINT) AS x",
-        TableSaveMethod::InsertInto,
-        SaveMode::Append,
-    )
-    .await
-    .expect("bigint fits int");
-    assert_eq!(values(&session, t).await, [1, 2]);
-    let overflow = write(
-        "SELECT CAST(3000000000 AS BIGINT) AS x",
-        TableSaveMethod::InsertInto,
-        SaveMode::Append,
-    )
-    .await
-    .unwrap_err();
-    assert!(overflow.to_string().contains("CAST_OVERFLOW"), "{overflow}");
-
-    // STRING -> INT é proibido na política ANSI.
-    let unsafe_cast = write(
-        "SELECT 'a' AS x",
-        TableSaveMethod::InsertInto,
-        SaveMode::Append,
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        unsafe_cast.to_string().contains("CANNOT_SAFELY_CAST"),
-        "{unsafe_cast}"
-    );
-    assert_eq!(values(&session, t).await, [1, 2]);
+fn data_files(path: &Path) -> usize {
+    std::fs::read_dir(path)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if entry.path().is_dir() {
+                        data_files(&entry.path())
+                    } else {
+                        usize::from(!name.starts_with('_') && !name.starts_with('.'))
+                    }
+                })
+                .sum()
+        })
+        .unwrap_or(0)
 }
 
 #[tokio::test]
-async fn save_as_table_append_resolves_by_name_and_creates_nullable_columns() {
-    let session = ConnectSession::new();
-    let t = "save_as_table_by_name";
-    let write = |q: &'static str, mode| {
-        let command = save_table(t, q, TableSaveMethod::SaveAsTable, mode);
-        let session = &session;
-        async move { session.execute_command(&command).await }
-    };
-    // Colunas literais não nulas: a tabela criada deve aceitar NULL depois.
-    write(
+async fn save_as_table_creates_managed_parquet_table_in_warehouse() {
+    let dir = TempDir::new();
+    let session = memory_session(&dir);
+    save(
+        &session,
+        "T",
         "SELECT CAST(1 AS INT) AS a, 'x' AS b",
+        SaveMode::Unspecified,
+    )
+    .await
+    .unwrap();
+    // Nome normalizado em minúsculas; local padrão `<warehouse>/<tabela>`.
+    assert!(data_files(&dir.warehouse().join("t")) > 0);
+    let expected = ["| a | b |", "| 1 | x |"];
+    assert_eq!(rows(&session, "SELECT * FROM t").await, expected);
+    assert_eq!(rows(&session, "SELECT * FROM default.t").await, expected);
+
+    let error = save(
+        &session,
+        "t",
+        "SELECT CAST(9 AS INT) AS a, 'z' AS b",
         SaveMode::ErrorIfExists,
     )
     .await
-    .expect("create");
-    write("SELECT 'y' AS B, CAST(2 AS INT) AS A", SaveMode::Append)
-        .await
-        .expect("append by case-insensitive name");
-    write(
-        "SELECT CAST(NULL AS INT) AS a, CAST(NULL AS STRING) AS b",
+    .unwrap_err();
+    assert!(
+        error.contains("[TABLE_OR_VIEW_ALREADY_EXISTS] Cannot create table or view `spark_catalog`.`default`.`t` because it already exists."),
+        "{error}"
+    );
+    save(
+        &session,
+        "t",
+        "SELECT CAST(9 AS INT) AS a, 'z' AS b",
+        SaveMode::Ignore,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows(&session, "SELECT * FROM t").await, expected);
+}
+
+#[tokio::test]
+async fn save_as_table_append_resolves_columns_by_name_like_spark_docs() {
+    let dir = TempDir::new();
+    let session = memory_session(&dir);
+    // Exemplo do scaladoc de saveAsTable.
+    save(
+        &session,
+        "t1",
+        "SELECT CAST(1 AS INT) AS i, CAST(2 AS INT) AS j",
+        SaveMode::Overwrite,
+    )
+    .await
+    .unwrap();
+    save(
+        &session,
+        "t1",
+        "SELECT CAST(3 AS INT) AS j, CAST(4 AS INT) AS i",
         SaveMode::Append,
     )
     .await
-    .expect("nullable columns");
+    .unwrap();
     assert_eq!(
-        query_rows(
+        rows(&session, "SELECT * FROM t1 ORDER BY i").await,
+        ["| i | j |", "| 1 | 2 |", "| 4 | 3 |"]
+    );
+    // Append converte tipos com as regras ANSI e aceita NULL (colunas nullable).
+    save(
+        &session,
+        "t1",
+        "SELECT CAST(NULL AS INT) AS I, CAST(5 AS BIGINT) AS J",
+        SaveMode::Append,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rows(
             &session,
-            &format!("SELECT a, b FROM {t} ORDER BY a NULLS LAST")
+            "SELECT count(*) AS n FROM t1 WHERE i IS NULL AND j = 5"
         )
         .await,
+        ["| n |", "| 1 |"]
+    );
+}
+
+#[tokio::test]
+async fn save_as_table_append_validates_existing_table_like_spark() {
+    let dir = TempDir::new();
+    let session = memory_session(&dir);
+    save(
+        &session,
+        "t",
+        "SELECT CAST(1 AS INT) AS a, CAST(2 AS INT) AS b",
+        SaveMode::Overwrite,
+    )
+    .await
+    .unwrap();
+
+    let format = save_with(
+        &session,
+        "t",
+        "SELECT CAST(1 AS INT) AS a, CAST(2 AS INT) AS b",
+        SaveMode::Append,
+        Write {
+            format: Some("csv"),
+            ..Write::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(format.contains("[_LEGACY_ERROR_TEMP_1159] The format of the existing table default.t is `ParquetFileFormat`. It doesn't match the specified format `CSVFileFormat`."), "{format}");
+
+    let count = save(
+        &session,
+        "t",
+        "SELECT CAST(1 AS INT) AS a",
+        SaveMode::Append,
+    )
+    .await
+    .unwrap_err();
+    assert!(count.contains("[_LEGACY_ERROR_TEMP_1161] The column number of the existing table default.t (struct<a:int,b:int>) doesn't match the data schema (struct<a:int>)."), "{count}");
+
+    let resolve = save(
+        &session,
+        "t",
+        "SELECT CAST(1 AS INT) AS a, CAST(2 AS INT) AS c",
+        SaveMode::Append,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        resolve
+            .contains("[_LEGACY_ERROR_TEMP_1162] Cannot resolve 'b' given input columns: [a, c]."),
+        "{resolve}"
+    );
+
+    let partition = save_with(
+        &session,
+        "t",
+        "SELECT CAST(1 AS INT) AS a, CAST(2 AS INT) AS b",
+        SaveMode::Append,
+        Write {
+            partition_by: &["b"],
+            ..Write::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(partition.contains("[_LEGACY_ERROR_TEMP_1163] Specified partitioning does not match that of the existing table default.t. Specified partition columns: [b]. Existing partition columns: []."), "{partition}");
+
+    let unsafe_cast = save(
+        &session,
+        "t",
+        "SELECT 'x' AS a, CAST(2 AS INT) AS b",
+        SaveMode::Append,
+    )
+    .await
+    .unwrap_err();
+    assert!(unsafe_cast.contains("[INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST] Cannot write incompatible data for the table `spark_catalog`.`default`.`t`: Cannot safely cast `a` \"STRING\" to \"INT\"."), "{unsafe_cast}");
+    assert_eq!(
+        rows(&session, "SELECT * FROM t").await,
+        ["| a | b |", "| 1 | 2 |"]
+    );
+}
+
+#[tokio::test]
+async fn partitioned_tables_store_partition_columns_last() {
+    let dir = TempDir::new();
+    let session = memory_session(&dir);
+    save_with(
+        &session,
+        "events",
+        "SELECT * FROM (VALUES (CAST(1 AS INT), 'a', 'x'), (CAST(2 AS INT), 'b', NULL)) AS v(id, p, label)",
+        SaveMode::ErrorIfExists,
+        Write { partition_by: &["P"], ..Write::default() },
+    )
+    .await
+    .unwrap();
+    assert!(dir.warehouse().join("events/p=a").is_dir());
+    assert_eq!(
+        rows(&session, "SELECT * FROM events ORDER BY id").await,
+        ["| id | label | p |", "| 1 | x | a |", "| 2 | | b |"]
+    );
+    // insertInto usa posição no schema da tabela (partição por último).
+    insert(
+        &session,
+        "events",
+        "SELECT CAST(3 AS INT), 'y', 'c'",
+        SaveMode::Append,
+    )
+    .await
+    .unwrap();
+    save_with(
+        &session,
+        "events",
+        "SELECT 'a' AS p, CAST(4 AS INT) AS id, 'z' AS label",
+        SaveMode::Append,
+        Write {
+            partition_by: &["p"],
+            ..Write::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rows(&session, "SELECT id, p FROM events ORDER BY id").await,
         [
-            "+---+---+",
-            "| a | b |",
-            "+---+---+",
-            "| 1 | x |",
-            "| 2 | y |",
-            "|   |   |",
-            "+---+---+",
+            "| id | p |",
+            "| 1 | a |",
+            "| 2 | b |",
+            "| 3 | c |",
+            "| 4 | a |"
         ]
     );
-    let missing = write("SELECT CAST(1 AS INT) AS a, 'z' AS c", SaveMode::Append)
+    let all = save_with(
+        &session,
+        "all_parts",
+        "SELECT 'a' AS p",
+        SaveMode::ErrorIfExists,
+        Write {
+            partition_by: &["p"],
+            ..Write::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(all.contains("[ALL_PARTITION_COLUMNS_NOT_ALLOWED]"), "{all}");
+}
+
+#[tokio::test]
+async fn insert_into_follows_spark_rules() {
+    let dir = TempDir::new();
+    let session = memory_session(&dir);
+    let missing = insert(&session, "nope", "SELECT 1", SaveMode::Append)
         .await
         .unwrap_err();
     assert!(
-        missing.to_string().contains("CANNOT_FIND_DATA"),
+        missing.contains("[TABLE_OR_VIEW_NOT_FOUND] The table or view `nope` cannot be found."),
         "{missing}"
+    );
+
+    save(
+        &session,
+        "target",
+        "SELECT CAST(1 AS INT) AS value",
+        SaveMode::ErrorIfExists,
+    )
+    .await
+    .unwrap();
+    insert(
+        &session,
+        "target",
+        "SELECT CAST(2 AS BIGINT) AS other",
+        SaveMode::Append,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rows(&session, "SELECT * FROM target ORDER BY value").await,
+        ["| value |", "| 1 |", "| 2 |"]
+    );
+
+    let overflow = insert(
+        &session,
+        "target",
+        "SELECT CAST(3000000000 AS BIGINT)",
+        SaveMode::Append,
+    )
+    .await
+    .unwrap_err();
+    assert!(overflow.contains("[CAST_OVERFLOW_IN_TABLE_INSERT] Fail to assign a value of \"BIGINT\" type to the \"INT\" type column or variable `value` due to an overflow."), "{overflow}");
+    let arity = insert(
+        &session,
+        "target",
+        "SELECT 1 AS a, 2 AS b",
+        SaveMode::Append,
+    )
+    .await
+    .unwrap_err();
+    assert!(arity.contains("[INSERT_COLUMN_ARITY_MISMATCH.TOO_MANY_DATA_COLUMNS] Cannot write to `spark_catalog`.`default`.`target`, the reason is too many data columns:"), "{arity}");
+
+    let mut partitioned = command(
+        "target",
+        "SELECT 1",
+        TableSaveMethod::InsertInto,
+        SaveMode::Append,
+        Write {
+            partition_by: &["value"],
+            ..Write::default()
+        },
+    );
+    let error = session
+        .execute_command(&partitioned)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("[PARTITION_BY_NOT_ALLOWED_WITH_INSERT_INTO]"),
+        "{error}"
+    );
+    if let Some(proto::command::CommandType::WriteOperation(write)) =
+        partitioned.command_type.as_mut()
+    {
+        write.partitioning_columns.clear();
+        write.bucket_by = Some(proto::write_operation::BucketBy {
+            bucket_column_names: vec!["value".into()],
+            num_buckets: 2,
+        });
+    }
+    let error = session
+        .execute_command(&partitioned)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("'insertInto' does not support bucketBy right now."),
+        "{error}"
+    );
+
+    insert(
+        &session,
+        "target",
+        "SELECT CAST(7 AS INT)",
+        SaveMode::Overwrite,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rows(&session, "SELECT * FROM target").await,
+        ["| value |", "| 7 |"]
+    );
+}
+
+#[tokio::test]
+async fn overwrite_rejects_reading_from_the_target_table() {
+    let dir = TempDir::new();
+    let session = memory_session(&dir);
+    save(
+        &session,
+        "t",
+        "SELECT CAST(1 AS INT) AS a",
+        SaveMode::ErrorIfExists,
+    )
+    .await
+    .unwrap();
+    let error = save(
+        &session,
+        "t",
+        "SELECT a + 1 AS a FROM t",
+        SaveMode::Overwrite,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.contains("[UNSUPPORTED_OVERWRITE.TABLE] Can't overwrite the target that is also being read from. The target table is `spark_catalog`.`default`.`t`."), "{error}");
+    let error = insert(
+        &session,
+        "t",
+        "SELECT a FROM default.t",
+        SaveMode::Overwrite,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.contains("UNSUPPORTED_OVERWRITE.TABLE"), "{error}");
+    // Dados preservados.
+    assert_eq!(rows(&session, "SELECT * FROM t").await, ["| a |", "| 1 |"]);
+    save(
+        &session,
+        "t",
+        "SELECT CAST(5 AS INT) AS z",
+        SaveMode::Overwrite,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows(&session, "SELECT * FROM t").await, ["| z |", "| 5 |"]);
+}
+
+#[tokio::test]
+async fn managed_location_and_external_path_follow_spark() {
+    let dir = TempDir::new();
+    let session = memory_session(&dir);
+    std::fs::create_dir_all(dir.warehouse().join("taken")).unwrap();
+    std::fs::write(dir.warehouse().join("taken/file"), "x").unwrap();
+    let error = save(&session, "taken", "SELECT 1 AS a", SaveMode::ErrorIfExists)
+        .await
+        .unwrap_err();
+    assert!(error.contains("[LOCATION_ALREADY_EXISTS] Cannot name the managed table as `spark_catalog`.`default`.`taken`, as its associated location"), "{error}");
+
+    let external = dir.0.join("external");
+    let path = external.to_string_lossy().into_owned();
+    save_with(
+        &session,
+        "ext",
+        "SELECT CAST(1 AS INT) AS a",
+        SaveMode::ErrorIfExists,
+        Write {
+            format: Some("json"),
+            options: &[("path", &path)],
+            ..Write::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(data_files(&external) > 0);
+    assert_eq!(
+        rows(&session, "SELECT * FROM ext").await,
+        ["| a |", "| 1 |"]
+    );
+
+    let error = save_with(
+        &session,
+        "ext2",
+        "SELECT CAST(1 AS INT) AS a",
+        SaveMode::ErrorIfExists,
+        Write {
+            format: Some("json"),
+            options: &[("path", &path)],
+            ..Write::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(error.contains("[_LEGACY_ERROR_TEMP_1241] CREATE-TABLE-AS-SELECT cannot create table with location to a non-empty directory"), "{error}");
+}
+
+#[tokio::test]
+async fn catalog_is_shared_by_sessions_and_persisted_only_with_hive() {
+    let dir = TempDir::new();
+    let first = memory_session(&dir);
+    save(
+        &first,
+        "shared",
+        "SELECT CAST(1 AS INT) AS a",
+        SaveMode::ErrorIfExists,
+    )
+    .await
+    .unwrap();
+    // Outra sessão do mesmo servidor enxerga a tabela (SharedState.externalCatalog).
+    let second = first.new_session_sharing_catalog();
+    assert_eq!(
+        rows(&second, "SELECT * FROM shared").await,
+        ["| a |", "| 1 |"]
+    );
+
+    // in-memory: ao reiniciar, os metadados somem mas os arquivos ficam.
+    let restarted = memory_session(&dir);
+    let error = save(
+        &restarted,
+        "shared",
+        "SELECT CAST(2 AS INT) AS a",
+        SaveMode::ErrorIfExists,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.contains("LOCATION_ALREADY_EXISTS"), "{error}");
+
+    // hive: metadados persistem entre reinícios.
+    let hive_dir = TempDir::new();
+    let hive = hive_session(&hive_dir);
+    save_with(
+        &hive,
+        "kept",
+        "SELECT CAST(1 AS INT) AS a, 'x' AS p",
+        SaveMode::ErrorIfExists,
+        Write {
+            format: Some("csv"),
+            partition_by: &["p"],
+            options: &[("header", "true")],
+        },
+    )
+    .await
+    .unwrap();
+    drop(hive);
+    let reopened = hive_session(&hive_dir);
+    assert_eq!(
+        rows(&reopened, "SELECT * FROM kept").await,
+        ["| a | p |", "| 1 | x |"]
+    );
+    insert(
+        &reopened,
+        "kept",
+        "SELECT CAST(2 AS INT), 'y'",
+        SaveMode::Append,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rows(&reopened, "SELECT * FROM kept ORDER BY a").await,
+        ["| a | p |", "| 1 | x |", "| 2 | y |"]
+    );
+}
+
+#[tokio::test]
+async fn unknown_schema_and_unsupported_settings_are_rejected() {
+    let dir = TempDir::new();
+    let session = memory_session(&dir);
+    let error = save(&session, "db.t", "SELECT 1 AS a", SaveMode::ErrorIfExists)
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("[SCHEMA_NOT_FOUND] The schema `spark_catalog`.`db` cannot be found."),
+        "{error}"
+    );
+    let mut sorted = command(
+        "t",
+        "SELECT 1 AS a",
+        TableSaveMethod::SaveAsTable,
+        SaveMode::ErrorIfExists,
+        Write::default(),
+    );
+    if let Some(proto::command::CommandType::WriteOperation(write)) = sorted.command_type.as_mut() {
+        write.sort_column_names.push("a".into());
+    }
+    let error = session
+        .execute_command(&sorted)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("[SORT_BY_WITHOUT_BUCKETING] sortBy must be used together with bucketBy."),
+        "{error}"
     );
 }
