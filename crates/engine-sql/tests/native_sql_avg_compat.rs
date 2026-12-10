@@ -61,3 +61,63 @@ async fn avg_decimal_grouped_matches_spark_result_type_and_null_semantics() {
     assert!(decimal_averages.is_null(2));
     assert!(decimal_means.is_null(2));
 }
+
+#[tokio::test]
+async fn try_avg_preserves_spark_types_and_returns_null_on_decimal_overflow() {
+    let ordinary = NativeSession::new()
+        .sql(
+            "SELECT try_avg(int_value) AS avg_int, \
+                    try_avg(decimal_value) AS avg_decimal, \
+                    try_avg(CAST(NULL AS INT)) AS avg_null \
+             FROM VALUES \
+                (CAST(2 AS INT), CAST(1.20 AS DECIMAL(5, 2))), \
+                (CAST(4 AS INT), CAST(2.30 AS DECIMAL(5, 2))) \
+             AS t(int_value, decimal_value)",
+        )
+        .await
+        .expect("try_avg should plan")
+        .collect()
+        .await
+        .expect("try_avg should execute");
+    let batch = &ordinary[0];
+    assert_eq!(batch.column(0).data_type(), &DataType::Float64);
+    assert_eq!(batch.column(1).data_type(), &DataType::Decimal128(9, 6));
+    assert_eq!(batch.column(2).data_type(), &DataType::Float64);
+    assert_eq!(
+        batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap()
+            .value(0),
+        3.0
+    );
+    assert_eq!(
+        batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap()
+            .value(0),
+        1_750_000
+    );
+    assert!(batch.column(2).is_null(0));
+
+    let overflow = NativeSession::new()
+        .sql(
+            "SELECT try_avg(value) AS average FROM VALUES \
+                (CAST(99999999999999999999999999999999999999 AS DECIMAL(38, 0))), \
+                (CAST(99999999999999999999999999999999999999 AS DECIMAL(38, 0))) \
+             AS t(value)",
+        )
+        .await
+        .expect("overflowing try_avg should plan")
+        .collect()
+        .await
+        .expect("try_avg should convert decimal overflow to NULL");
+    assert_eq!(
+        overflow[0].column(0).data_type(),
+        &DataType::Decimal128(38, 4)
+    );
+    assert!(overflow[0].column(0).is_null(0));
+}

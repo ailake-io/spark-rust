@@ -77,6 +77,7 @@ mod translate;
 mod trim;
 mod trunc_null;
 mod try_arithmetic;
+mod try_avg;
 mod uniform;
 mod url_codec;
 mod window_rank_types;
@@ -17023,6 +17024,10 @@ impl NativeSession {
         context.deregister_udaf("mean");
         context.register_udaf(AggregateUDF::new_from_impl(
             datafusion::functions_aggregate::average::Avg::new(),
+        ));
+        context.deregister_udaf("try_avg");
+        context.register_udaf(AggregateUDF::new_from_impl(
+            try_avg::TryAvgFunction::new(),
         ));
         // Spark exposes `variance` as an alias of sample variance. DataFusion
         // registers `var`/`var_samp` but omits this Spark SQL name.

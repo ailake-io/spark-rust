@@ -1,6 +1,6 @@
 use datafusion::arrow::array::{Array, Decimal128Array, Float64Array};
 use datafusion::arrow::datatypes::DataType;
-use engine_connect::{proto, ConnectSession};
+use engine_connect::{ConnectSession, proto};
 
 fn sql_relation(query: &str) -> proto::Relation {
     proto::Relation {
@@ -177,6 +177,50 @@ async fn avg_returns_typed_nulls_for_empty_global_aggregation() {
     assert!(avg_int.is_null(0));
     assert!(avg_decimal.is_null(0));
     assert!(avg_null.is_null(0));
+}
+
+#[tokio::test]
+async fn try_avg_preserves_spark_result_types_through_connect() {
+    let input = sql_relation(
+        "SELECT CAST(2 AS INT) AS int_value, CAST(1.20 AS DECIMAL(5, 2)) AS decimal_value \
+         UNION ALL SELECT CAST(4 AS INT), CAST(2.30 AS DECIMAL(5, 2))",
+    );
+    let expressions = vec![
+        alias(function("try_avg", vec![attribute("int_value")]), "avg_int"),
+        alias(
+            function("try_avg", vec![attribute("decimal_value")]),
+            "avg_decimal",
+        ),
+    ];
+    let batches = ConnectSession::new()
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(global_aggregate_plan(input, expressions)),
+            ..Default::default()
+        })
+        .await
+        .expect("try_avg should execute as a native Connect aggregate");
+
+    let batch = &batches[0];
+    assert_eq!(batch.column(0).data_type(), &DataType::Float64);
+    assert_eq!(batch.column(1).data_type(), &DataType::Decimal128(9, 6));
+    assert_eq!(
+        batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap()
+            .value(0),
+        3.0
+    );
+    assert_eq!(
+        batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap()
+            .value(0),
+        1_750_000
+    );
 }
 
 #[tokio::test]
