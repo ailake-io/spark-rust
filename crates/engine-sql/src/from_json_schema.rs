@@ -41,6 +41,7 @@ struct JsonParseOptions {
     corrupt_record_column: String,
     date_format: Option<String>,
     time_format: Option<String>,
+    timestamp_ntz_format: Option<String>,
 }
 
 impl Default for JsonParseOptions {
@@ -57,6 +58,7 @@ impl Default for JsonParseOptions {
             corrupt_record_column: "_corrupt_record".to_owned(),
             date_format: None,
             time_format: None,
+            timestamp_ntz_format: None,
         }
     }
 }
@@ -654,11 +656,15 @@ fn parse_json_date(value: &str, format: Option<&str>) -> Option<i32> {
     i32::try_from(date.signed_duration_since(epoch).num_days()).ok()
 }
 
-fn parse_json_timestamp_ntz(value: &str) -> Option<i64> {
-    ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"]
-        .iter()
-        .find_map(|format| chrono::NaiveDateTime::parse_from_str(value, format).ok())
-        .map(|timestamp| timestamp.and_utc().timestamp_micros())
+fn parse_json_timestamp_ntz(value: &str, format: Option<&str>) -> Option<i64> {
+    let timestamp = if let Some(format) = format {
+        chrono::NaiveDateTime::parse_from_str(value, format).ok()
+    } else {
+        ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"]
+            .iter()
+            .find_map(|format| chrono::NaiveDateTime::parse_from_str(value, format).ok())
+    };
+    timestamp.map(|timestamp| timestamp.and_utc().timestamp_micros())
 }
 
 fn parse_json_time(value: &str, precision: u8, format: Option<&str>) -> Option<i64> {
@@ -789,7 +795,12 @@ fn value_matches_schema(value: &Value, schema: &JsonSchema, options: &JsonParseO
                 .decode(value.as_bytes())
                 .is_ok()
         }),
-        JsonSchema::TimestampNtz => value.as_str().and_then(parse_json_timestamp_ntz).is_some(),
+        JsonSchema::TimestampNtz => value
+            .as_str()
+            .and_then(|value| {
+                parse_json_timestamp_ntz(value, options.timestamp_ntz_format.as_deref())
+            })
+            .is_some(),
         JsonSchema::Time { precision } => value
             .as_str()
             .and_then(|value| parse_json_time(value, *precision, options.time_format.as_deref()))
@@ -908,14 +919,9 @@ fn make_arrow_array(data_type: &DataType, values: &[Value]) -> Result<ArrayRef, 
                 .map(|value| value.as_i64().and_then(|days| i32::try_from(days).ok()))
                 .collect::<Vec<_>>(),
         ))),
-        DataType::Timestamp(TimeUnit::Microsecond, None) => {
-            Ok(Arc::new(TimestampMicrosecondArray::from(
-                values
-                    .iter()
-                    .map(|value| value.as_str().and_then(parse_json_timestamp_ntz))
-                    .collect::<Vec<_>>(),
-            )))
-        }
+        DataType::Timestamp(TimeUnit::Microsecond, None) => Ok(Arc::new(
+            TimestampMicrosecondArray::from(values.iter().map(Value::as_i64).collect::<Vec<_>>()),
+        )),
         DataType::Time64(TimeUnit::Microsecond) => Ok(Arc::new(Time64MicrosecondArray::from(
             values.iter().map(Value::as_i64).collect::<Vec<_>>(),
         ))),
@@ -1249,6 +1255,16 @@ impl FromJsonFunction {
                             },
                         )?,
                     );
+                } else if key.eq_ignore_ascii_case("timestampNTZFormat") {
+                    parse_options.timestamp_ntz_format = Some(
+                        crate::to_json::ToJsonFunction::timestamp_format_to_chrono(value).map_err(
+                            |error| {
+                                DataFusionError::Execution(format!(
+                                    "from_json option timestampNTZFormat is invalid: {error}"
+                                ))
+                            },
+                        )?,
+                    );
                 } else if key.eq_ignore_ascii_case("allowNumericLeadingZeros") {
                     if value.eq_ignore_ascii_case("true") {
                         parse_options.allow_numeric_leading_zeros = true;
@@ -1523,7 +1539,12 @@ fn normalize_value(
             .and_then(|text| parse_json_date(text, options.date_format.as_deref()))
             .map(|days| Value::Number(Number::from(days))),
         JsonSchema::Binary => value.as_str().map(|text| Value::String(text.to_owned())),
-        JsonSchema::TimestampNtz => value.as_str().map(|text| Value::String(text.to_owned())),
+        JsonSchema::TimestampNtz => value
+            .as_str()
+            .and_then(|text| {
+                parse_json_timestamp_ntz(text, options.timestamp_ntz_format.as_deref())
+            })
+            .map(|micros| Value::Number(Number::from(micros))),
         JsonSchema::Time { precision } => value
             .as_str()
             .and_then(|value| parse_json_time(value, *precision, options.time_format.as_deref()))

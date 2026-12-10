@@ -188,6 +188,28 @@ async fn from_json_parses_timestamp_ntz_fields_to_microsecond_precision() {
 }
 
 #[tokio::test]
+async fn from_json_applies_spark_timestamp_ntz_format_option() {
+    let batches = NativeSession::new()
+        .sql("SELECT from_json('{\"created\":\"29/02/2024 12.34.56\"}', 'struct<created:timestamp_ntz>', map('timestampNTZFormat', 'dd/MM/yyyy HH.mm.ss')) AS parsed")
+        .await
+        .expect("timestampNTZFormat option should plan")
+        .collect()
+        .await
+        .expect("timestampNTZFormat should parse matching local timestamp strings");
+    let parsed = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the declared STRUCT");
+    let timestamps = parsed
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::TimestampMicrosecondArray>()
+        .expect("TIMESTAMP_NTZ should use Arrow microsecond timestamps");
+    assert_eq!(timestamps.value(0), 1_709_210_096_000_000);
+}
+
+#[tokio::test]
 async fn from_json_decodes_binary_fields_from_base64() {
     let batches = NativeSession::new()
         .sql("SELECT from_json(doc, 'struct<payload:binary>') AS parsed FROM VALUES ('{\"payload\":\"AQID\"}'), ('{\"payload\":\"@@@\"}') AS input(doc)")

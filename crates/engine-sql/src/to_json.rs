@@ -273,7 +273,7 @@ impl ToJsonFunction {
         Self::format_to_chrono(pattern, "timeFormat")
     }
 
-    fn timestamp_format_to_chrono(pattern: &str) -> Result<String> {
+    pub(crate) fn timestamp_format_to_chrono(pattern: &str) -> Result<String> {
         Self::format_to_chrono(pattern, "timestampFormat")
     }
 

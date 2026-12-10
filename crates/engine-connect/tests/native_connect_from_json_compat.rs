@@ -175,6 +175,32 @@ async fn connect_from_json_applies_time_format_options() {
 }
 
 #[tokio::test]
+async fn connect_from_json_applies_timestamp_ntz_format_options() {
+    let batches = ConnectSession::new()
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(proto::Plan {
+                op_type: Some(proto::plan::OpType::Root(sql_relation(
+                    "SELECT from_json('{\"created\":\"29/02/2024 12.34.56\"}', 'struct<created:timestamp_ntz>', map('timestampNTZFormat', 'dd/MM/yyyy HH.mm.ss')) AS parsed",
+                ))),
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("Connect should apply Spark timestampNTZFormat JSON option");
+    let parsed = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the declared STRUCT over Connect");
+    let timestamps = parsed
+        .column(0)
+        .as_any()
+        .downcast_ref::<TimestampMicrosecondArray>()
+        .expect("TIMESTAMP_NTZ should use Arrow microseconds over Connect");
+    assert_eq!(timestamps.value(0), 1_709_210_096_000_000);
+}
+
+#[tokio::test]
 async fn connect_from_json_materializes_binary_decimal_time_and_timestamp_ntz_fields() {
     let batches = ConnectSession::new()
         .execute_plan_batches(&proto::ExecutePlanRequest {
