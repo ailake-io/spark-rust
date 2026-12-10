@@ -1,5 +1,8 @@
 use datafusion::arrow::array::{Array, StringArray};
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::arrow::record_batch::RecordBatch;
 use engine_sql::NativeSession;
+use std::sync::Arc;
 
 fn string_value(array: &dyn Array, row: usize) -> Option<&str> {
     let values = array
@@ -55,4 +58,27 @@ async fn regexp_replace_position_counts_unicode_code_points_and_propagates_null(
     assert_eq!(string_value(batch.column(0).as_ref(), 0), Some("😀aXZ"));
     assert!(batch.column(1).is_null(0));
     assert!(batch.column(2).is_null(0));
+}
+
+#[tokio::test]
+async fn regexp_replace_scalar_expression_handles_empty_input_batch() {
+    let session = NativeSession::new();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "marker",
+        DataType::Int32,
+        true,
+    )]));
+    session
+        .register_batch("empty_regexp_replace_input", RecordBatch::new_empty(schema))
+        .expect("empty input table should register");
+
+    let batches = session
+        .sql("SELECT regexp_replace('abc', 'b', 'X') AS replaced FROM empty_regexp_replace_input")
+        .await
+        .expect("regexp_replace query should plan")
+        .collect()
+        .await
+        .expect("scalar regexp_replace should evaluate for empty input");
+
+    assert!(batches.iter().all(|batch| batch.num_rows() == 0));
 }

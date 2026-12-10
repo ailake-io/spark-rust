@@ -1,5 +1,8 @@
 use datafusion::arrow::array::{Array, StringArray};
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::arrow::record_batch::RecordBatch;
 use engine_connect::{ConnectSession, proto};
+use std::sync::Arc;
 
 fn sql_relation(query: &str) -> proto::Relation {
     proto::Relation {
@@ -143,4 +146,35 @@ async fn connect_regexp_replace_uses_code_point_position_and_replaces_all_matche
     assert_eq!(strings[1].value(0), "100-[200]-[300]");
     assert!(strings[2].is_null(0));
     assert!(strings[3].is_null(0));
+}
+
+#[tokio::test]
+async fn connect_regexp_replace_scalar_expression_handles_empty_input_batch() {
+    let session = ConnectSession::new();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "marker",
+        DataType::Int32,
+        true,
+    )]));
+    session
+        .register_batch(
+            "empty_regexp_replace_connect_input",
+            RecordBatch::new_empty(schema),
+        )
+        .expect("empty input table should register");
+    let plan = proto::Plan {
+        op_type: Some(proto::plan::OpType::Root(sql_relation(
+            "SELECT regexp_replace('abc', 'b', 'X') AS replaced FROM empty_regexp_replace_connect_input",
+        ))),
+    };
+
+    let batches = session
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(plan),
+            ..Default::default()
+        })
+        .await
+        .expect("Connect scalar regexp_replace should evaluate for empty input");
+
+    assert!(batches.iter().all(|batch| batch.num_rows() == 0));
 }

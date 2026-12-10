@@ -14,7 +14,9 @@ async fn array_contains_matches_spark_null_empty_and_nan_semantics() {
                 array_contains(array(CAST(1 AS INT)), 2) AS ordinary_no_match, \
                 array_contains(CAST(NULL AS ARRAY<INT>), 1) AS null_array, \
                 array_contains(CAST(array() AS ARRAY<INT>), 1) AS empty_array, \
-                array_contains(array(CAST('NaN' AS DOUBLE)), CAST('NaN' AS DOUBLE)) AS nan_matches",
+                array_contains(array(CAST('NaN' AS DOUBLE)), CAST('NaN' AS DOUBLE)) AS nan_matches, \
+                array_contains(array(1), CAST(1.34 AS DOUBLE)) AS widened_non_match, \
+                array_contains(array(1), CAST(1.0 AS DOUBLE)) AS widened_match",
         )
         .await
         .expect("array_contains compatibility query should plan")
@@ -23,7 +25,7 @@ async fn array_contains_matches_spark_null_empty_and_nan_semantics() {
         .expect("array_contains compatibility query should execute");
 
     let batch = &batches[0];
-    assert_eq!(batch.num_columns(), 8);
+    assert_eq!(batch.num_columns(), 10);
     for column in batch.columns() {
         assert_eq!(column.data_type(), &DataType::Boolean);
     }
@@ -46,4 +48,6 @@ async fn array_contains_matches_spark_null_empty_and_nan_semantics() {
     assert!(values[5].is_null(0));
     assert_eq!(values[6].value(0), false);
     assert_eq!(values[7].value(0), true);
+    assert_eq!(values[8].value(0), false);
+    assert_eq!(values[9].value(0), true);
 }

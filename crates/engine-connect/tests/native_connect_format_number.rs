@@ -145,3 +145,74 @@ async fn connect_format_number_supports_integer_and_string_formats() {
         assert_eq!((!values.is_null(0)).then(|| values.value(0)), expected);
     }
 }
+
+#[tokio::test]
+async fn connect_format_number_matches_spark_binary_float_and_special_values() {
+    let input = sql_relation(
+        "SELECT \
+            CAST(2.675 AS DOUBLE) AS binary_below_tie, \
+            CAST(2.685 AS DOUBLE) AS binary_above_tie, \
+            CAST(1.005 AS DOUBLE) AS binary_tie_below, \
+            CAST(-0.001 AS DOUBLE) AS negative_rounds_to_zero, \
+            CAST(-0.0 AS DOUBLE) AS negative_zero, \
+            CAST('-0.001' AS DECIMAL(5, 3)) AS negative_decimal_zero, \
+            CAST('NaN' AS DOUBLE) AS nan, \
+            CAST('Infinity' AS DOUBLE) AS positive_infinity, \
+            CAST('-Infinity' AS DOUBLE) AS negative_infinity",
+    );
+    let numbers = [
+        "binary_below_tie",
+        "binary_above_tie",
+        "binary_tie_below",
+        "negative_rounds_to_zero",
+        "negative_zero",
+        "negative_decimal_zero",
+        "nan",
+        "positive_infinity",
+        "negative_infinity",
+    ];
+    let expressions = numbers
+        .iter()
+        .map(|number| alias(function(number, int_literal(2)), number))
+        .collect();
+    let plan = proto::Plan {
+        op_type: Some(proto::plan::OpType::Root(proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Project(Box::new(
+                proto::Project {
+                    input: Some(Box::new(input)),
+                    expressions,
+                },
+            ))),
+        })),
+    };
+    let batches = ConnectSession::new()
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(plan),
+            ..Default::default()
+        })
+        .await
+        .expect("Connect should format binary floats like Spark DecimalFormat");
+
+    let batch = &batches[0];
+    let expected = [
+        Some("2.67"),
+        Some("2.69"),
+        Some("1.00"),
+        Some("-0.00"),
+        Some("-0.00"),
+        Some("-0.00"),
+        Some("NaN"),
+        Some("∞"),
+        Some("-∞"),
+    ];
+    assert_eq!(batch.num_columns(), expected.len());
+    for (column, expected) in batch.columns().iter().zip(expected) {
+        assert_eq!(column.data_type(), &DataType::Utf8);
+        let values = column
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("format_number should return STRING");
+        assert_eq!((!values.is_null(0)).then(|| values.value(0)), expected);
+    }
+}

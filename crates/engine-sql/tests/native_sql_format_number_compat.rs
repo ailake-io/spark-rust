@@ -46,7 +46,11 @@ async fn format_number_scale_groups_and_rounds_half_even() {
         "1,000.00",
     ];
     for (index, expected) in expected.iter().enumerate() {
-        assert_eq!(string_value(batch, index).value(0), *expected);
+        assert_eq!(
+            string_value(batch, index).value(0),
+            *expected,
+            "format_number case {index}"
+        );
     }
 }
 
@@ -79,7 +83,11 @@ async fn format_number_supports_basic_decimal_patterns() {
         "12,346",
     ];
     for (index, expected) in expected.iter().enumerate() {
-        assert_eq!(string_value(batch, index).value(0), *expected);
+        assert_eq!(
+            string_value(batch, index).value(0),
+            *expected,
+            "format_number case {index}"
+        );
     }
     assert_eq!(
         string_value(batch, 4).value(0),
@@ -111,6 +119,40 @@ async fn format_number_propagates_nulls_and_returns_null_for_unsupported_formats
         assert!(
             string_value(batch, index).is_null(0),
             "column {index} should be NULL"
+        );
+    }
+}
+
+#[tokio::test]
+async fn format_number_matches_decimal_format_for_binary_floats_and_signed_zero() {
+    let batches = NativeSession::new()
+        .sql(
+            "SELECT \
+                format_number(CAST(2.675 AS DOUBLE), 2) AS binary_below_tie, \
+                format_number(CAST(2.685 AS DOUBLE), 2) AS binary_above_tie, \
+                format_number(CAST(1.005 AS DOUBLE), 2) AS binary_tie_below, \
+                format_number(CAST(-0.001 AS DOUBLE), 2) AS negative_rounds_to_zero, \
+                format_number(CAST(-0.0 AS DOUBLE), 2) AS negative_zero, \
+                format_number(CAST('-0.001' AS DECIMAL(5, 3)), 2) AS negative_decimal_zero, \
+                format_number(CAST('NaN' AS DOUBLE), 2) AS nan, \
+                format_number(CAST('Infinity' AS DOUBLE), 2) AS positive_infinity, \
+                format_number(CAST('-Infinity' AS DOUBLE), 2) AS negative_infinity",
+        )
+        .await
+        .expect("format_number float query should plan")
+        .collect()
+        .await
+        .expect("format_number float query should execute");
+
+    let batch = &batches[0];
+    let expected = [
+        "2.67", "2.69", "1.00", "-0.00", "-0.00", "-0.00", "NaN", "∞", "-∞",
+    ];
+    for (index, expected) in expected.iter().enumerate() {
+        assert_eq!(
+            string_value(batch, index).value(0),
+            *expected,
+            "format_number case {index}"
         );
     }
 }

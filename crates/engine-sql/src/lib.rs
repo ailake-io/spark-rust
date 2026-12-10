@@ -10016,9 +10016,17 @@ impl ScalarUDFImpl for RegexpReplaceFunction {
             .args
             .iter()
             .all(|value| matches!(value, ColumnarValue::Scalar(_)));
-        let input = cast(&args.args[0].to_array(args.number_rows)?, &DataType::Utf8)?;
-        let pattern = cast(&args.args[1].to_array(args.number_rows)?, &DataType::Utf8)?;
-        let replacement = cast(&args.args[2].to_array(args.number_rows)?, &DataType::Utf8)?;
+        // Scalar expressions still have one value when evaluated against an
+        // empty input batch. Returning the scalar lets DataFusion broadcast it
+        // to zero output rows without indexing an empty Arrow array.
+        let rows = if scalar_result {
+            args.number_rows.max(1)
+        } else {
+            args.number_rows
+        };
+        let input = cast(&args.args[0].to_array(rows)?, &DataType::Utf8)?;
+        let pattern = cast(&args.args[1].to_array(rows)?, &DataType::Utf8)?;
+        let replacement = cast(&args.args[2].to_array(rows)?, &DataType::Utf8)?;
         let input = input
             .as_any()
             .downcast_ref::<StringArray>()
@@ -10034,7 +10042,7 @@ impl ScalarUDFImpl for RegexpReplaceFunction {
                 DataFusionError::Internal("replacement cast returned wrong type".into())
             })?;
         let positions = if let Some(position) = args.args.get(3) {
-            let array = cast(&position.to_array(args.number_rows)?, &DataType::Int64)?;
+            let array = cast(&position.to_array(rows)?, &DataType::Int64)?;
             array
                 .as_any()
                 .downcast_ref::<Int64Array>()
@@ -10043,11 +10051,11 @@ impl ScalarUDFImpl for RegexpReplaceFunction {
                 })?
                 .clone()
         } else {
-            Int64Array::from(vec![Some(1); args.number_rows])
+            Int64Array::from(vec![Some(1); rows])
         };
         let mut regex_cache = HashMap::<String, fancy_regex::Regex>::new();
         let mut output = StringBuilder::new();
-        for row in 0..args.number_rows {
+        for row in 0..rows {
             if input.is_null(row)
                 || pattern.is_null(row)
                 || replacement.is_null(row)

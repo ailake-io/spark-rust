@@ -51,7 +51,9 @@ async fn connect_array_contains_matches_spark_null_empty_and_nan_semantics() {
             CAST(NULL AS ARRAY<INT>) AS null_array, \
             CAST(array() AS ARRAY<INT>) AS empty_array, \
             array(CAST('NaN' AS DOUBLE)) AS nan_array, \
-            CAST('NaN' AS DOUBLE) AS nan_value",
+            CAST('NaN' AS DOUBLE) AS nan_value, \
+            array(1) AS int_array, CAST(1.34 AS DOUBLE) AS wide_non_match, \
+            CAST(1.0 AS DOUBLE) AS wide_match",
     );
     let plan = proto::Plan {
         op_type: Some(proto::plan::OpType::Root(proto::Relation {
@@ -68,6 +70,8 @@ async fn connect_array_contains_matches_spark_null_empty_and_nan_semantics() {
                         function("null_array", "one"),
                         function("empty_array", "one"),
                         function("nan_array", "nan_value"),
+                        function("int_array", "wide_non_match"),
+                        function("int_array", "wide_match"),
                     ],
                 },
             ))),
@@ -83,7 +87,7 @@ async fn connect_array_contains_matches_spark_null_empty_and_nan_semantics() {
         .expect("Connect should evaluate native array_contains");
 
     let batch = &batches[0];
-    assert_eq!(batch.num_columns(), 8);
+    assert_eq!(batch.num_columns(), 10);
     let values = batch
         .columns()
         .iter()
@@ -104,4 +108,6 @@ async fn connect_array_contains_matches_spark_null_empty_and_nan_semantics() {
     assert!(values[5].is_null(0));
     assert_eq!(values[6].value(0), false);
     assert_eq!(values[7].value(0), true);
+    assert_eq!(values[8].value(0), false);
+    assert_eq!(values[9].value(0), true);
 }

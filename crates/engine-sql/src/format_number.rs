@@ -7,13 +7,14 @@
 //! implemented. Both scale and pattern lengths are bounded to protect the
 //! local engine from pathological allocations.
 
-use datafusion::arrow::array::{Array, ArrayRef, StringArray, StringBuilder};
+use datafusion::arrow::array::{
+    Array, ArrayRef, Float32Array, Float64Array, StringArray, StringBuilder,
+};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::logical_expr::{
-    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
-    Volatility,
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use std::sync::Arc;
 
@@ -28,38 +29,12 @@ pub(crate) struct FormatNumberFunction {
 
 impl FormatNumberFunction {
     pub(crate) fn new() -> Self {
-        let numeric = [
-            DataType::Int8,
-            DataType::Int16,
-            DataType::Int32,
-            DataType::Int64,
-            DataType::UInt8,
-            DataType::UInt16,
-            DataType::UInt32,
-            DataType::UInt64,
-            DataType::Float32,
-            DataType::Float64,
-        ];
-        let mut types = Vec::new();
-        for n in numeric {
-            types.push(TypeSignature::Exact(vec![n.clone(), DataType::Int32]));
-            types.push(TypeSignature::Exact(vec![n.clone(), DataType::Utf8]));
-            types.push(TypeSignature::Exact(vec![n.clone(), DataType::LargeUtf8]));
-            types.push(TypeSignature::Exact(vec![n, DataType::Utf8View]));
-        }
-        for n in [
-            DataType::Decimal32(9, 0),
-            DataType::Decimal64(18, 0),
-            DataType::Decimal128(38, 0),
-            DataType::Decimal256(76, 0),
-        ] {
-            types.push(TypeSignature::Exact(vec![n.clone(), DataType::Int32]));
-            types.push(TypeSignature::Exact(vec![n.clone(), DataType::Utf8]));
-            types.push(TypeSignature::Exact(vec![n.clone(), DataType::LargeUtf8]));
-            types.push(TypeSignature::Exact(vec![n, DataType::Utf8View]));
-        }
         Self {
-            signature: Signature::one_of(types, Volatility::Immutable),
+            // Keep the numeric argument's actual type. An `Exact` signature
+            // with scale-zero DECIMAL alternatives caused DataFusion to
+            // coerce DECIMAL(p, s) values to DOUBLE before invocation, which
+            // changes Spark's BigDecimal rounding at half-way values.
+            signature: Signature::any(2, Volatility::Immutable),
         }
     }
 }
@@ -71,10 +46,48 @@ impl ScalarUDFImpl for FormatNumberFunction {
     fn signature(&self) -> &Signature {
         &self.signature
     }
+    fn coerce_types(&self, args: &[DataType]) -> Result<Vec<DataType>> {
+        if args.len() != 2 {
+            return Err(DataFusionError::Plan(format!(
+                "format_number expects two arguments, got {}",
+                args.len()
+            )));
+        }
+        let number_type = if args[0] == DataType::Null {
+            DataType::Float64
+        } else {
+            args[0].clone()
+        };
+        if !is_numeric(&number_type) {
+            return Err(DataFusionError::Plan(format!(
+                "format_number expects a numeric first argument, got {}",
+                args[0]
+            )));
+        }
+        let format_type = match &args[1] {
+            DataType::Null => DataType::Utf8,
+            DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64 => DataType::Int32,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => args[1].clone(),
+            other => {
+                return Err(DataFusionError::Plan(format!(
+                    "format_number expects an INT or STRING format, got {other}"
+                )));
+            }
+        };
+        Ok(vec![number_type, format_type])
+    }
     fn return_type(&self, args: &[DataType]) -> Result<DataType> {
         if args.len() != 2
-            || !is_numeric(&args[0])
-            || !(args[1] == DataType::Int32
+            || !(is_numeric(&args[0]) || args[0] == DataType::Null)
+            || !(args[1] == DataType::Null
+                || args[1] == DataType::Int32
                 || matches!(
                     args[1],
                     DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
@@ -121,7 +134,8 @@ impl ScalarUDFImpl for FormatNumberFunction {
         } else {
             args.number_rows
         };
-        let numbers = cast(&args.args[0].to_array(rows)?, &DataType::Utf8)?;
+        let number_values = args.args[0].to_array(rows)?;
+        let numbers = cast(&number_values, &DataType::Utf8)?;
         let formats = cast(&args.args[1].to_array(rows)?, &DataType::Utf8)?;
         let numbers = numbers
             .as_any()
@@ -131,6 +145,11 @@ impl ScalarUDFImpl for FormatNumberFunction {
             .as_any()
             .downcast_ref::<StringArray>()
             .ok_or_else(|| DataFusionError::Internal("format_number format cast failed".into()))?;
+        let float_values = match &tys[0] {
+            DataType::Float32 => Some(cast(&number_values, &DataType::Float32)?),
+            DataType::Float64 => Some(cast(&number_values, &DataType::Float64)?),
+            _ => None,
+        };
         let mut out = StringBuilder::with_capacity(rows, rows.saturating_mul(16));
         for i in 0..rows {
             if numbers.is_null(i) || formats.is_null(i) {
@@ -138,7 +157,32 @@ impl ScalarUDFImpl for FormatNumberFunction {
                 continue;
             }
             let pattern = formats.value(i);
-            let result = if tys[1] == DataType::Int32 {
+            let float = match &float_values {
+                Some(values) if tys[0] == DataType::Float32 => {
+                    let values =
+                        values
+                            .as_any()
+                            .downcast_ref::<Float32Array>()
+                            .ok_or_else(|| {
+                                DataFusionError::Internal("format_number FLOAT cast failed".into())
+                            })?;
+                    (!values.is_null(i)).then(|| f64::from(values.value(i)))
+                }
+                Some(values) => {
+                    let values =
+                        values
+                            .as_any()
+                            .downcast_ref::<Float64Array>()
+                            .ok_or_else(|| {
+                                DataFusionError::Internal("format_number DOUBLE cast failed".into())
+                            })?;
+                    (!values.is_null(i)).then(|| values.value(i))
+                }
+                None => None,
+            };
+            let result = if let Some(float) = float {
+                format_float(float, tys[1] == DataType::Int32, pattern)
+            } else if tys[1] == DataType::Int32 {
                 match pattern.parse::<i32>() {
                     Ok(s) if s >= 0 && (s as usize) <= MAX_SCALE => {
                         format_scale(numbers.value(i), s as usize)
@@ -191,7 +235,11 @@ fn is_numeric(t: &DataType) -> bool {
 }
 
 // Decimal text rounding is exact and implements ties-to-even, including negative values.
-fn rounded_parts(value: &str, scale: usize) -> Option<(bool, String, String)> {
+fn rounded_parts(
+    value: &str,
+    scale: usize,
+    preserve_negative_zero: bool,
+) -> Option<(bool, String, String)> {
     if value.len() > MAX_INPUT {
         return None;
     }
@@ -200,6 +248,9 @@ fn rounded_parts(value: &str, scale: usize) -> Option<(bool, String, String)> {
         .map(|s| (true, s))
         .unwrap_or((false, value));
     let raw = raw.strip_prefix('+').unwrap_or(raw);
+    let input_nonzero = raw
+        .bytes()
+        .any(|byte| byte.is_ascii_digit() && byte != b'0');
     let mut p = raw.split('.');
     let whole = p.next()?;
     let frac = p.next().unwrap_or("");
@@ -249,22 +300,26 @@ fn rounded_parts(value: &str, scale: usize) -> Option<(bool, String, String)> {
     }
     let split = digits.len() - scale;
     Some((
-        negative,
+        negative && (input_nonzero || preserve_negative_zero),
         digits[..split].to_owned(),
         digits[split..].to_owned(),
     ))
 }
 
 fn format_scale(value: &str, scale: usize) -> Option<String> {
-    let (neg, whole, frac) = rounded_parts(value, scale)?;
+    format_scale_with_sign(value, scale, false)
+}
+
+fn format_scale_with_sign(
+    value: &str,
+    scale: usize,
+    preserve_negative_zero: bool,
+) -> Option<String> {
+    let (neg, whole, frac) = rounded_parts(value, scale, preserve_negative_zero)?;
     let grouped = group(&whole);
     Some(format!(
         "{}{}{}",
-        if neg && whole.bytes().any(|b| b != b'0') || neg && frac.bytes().any(|b| b != b'0') {
-            "-"
-        } else {
-            ""
-        },
+        if neg { "-" } else { "" },
         grouped,
         if scale > 0 {
             format!(".{frac}")
@@ -285,6 +340,14 @@ fn group(s: &str) -> String {
 }
 
 fn format_pattern(value: &str, pattern: &str) -> Option<String> {
+    format_pattern_with_sign(value, pattern, false)
+}
+
+fn format_pattern_with_sign(
+    value: &str,
+    pattern: &str,
+    preserve_negative_zero: bool,
+) -> Option<String> {
     if pattern.is_empty()
         || !pattern
             .bytes()
@@ -306,7 +369,7 @@ fn format_pattern(value: &str, pattern: &str) -> Option<String> {
     if scale > MAX_SCALE {
         return None;
     }
-    let (neg, mut whole, frac) = rounded_parts(value, scale)?;
+    let (neg, mut whole, frac) = rounded_parts(value, scale, preserve_negative_zero)?;
     let min_int = intpat.chars().filter(|c| *c == '0').count();
     if whole.len() < min_int {
         whole.insert_str(0, &"0".repeat(min_int - whole.len()));
@@ -332,4 +395,87 @@ fn format_pattern(value: &str, pattern: &str) -> Option<String> {
         },
         fraction
     ))
+}
+
+fn format_float(value: f64, integer_scale: bool, pattern: &str) -> Option<String> {
+    if value.is_nan() {
+        return Some("NaN".to_owned());
+    }
+    if value.is_infinite() {
+        return Some(if value.is_sign_negative() {
+            "-∞".to_owned()
+        } else {
+            "∞".to_owned()
+        });
+    }
+    let decimal = exact_f64_decimal(value);
+    let preserve_negative_zero = value.is_sign_negative();
+    if integer_scale {
+        match pattern.parse::<i32>() {
+            Ok(scale) if scale >= 0 && (scale as usize) <= MAX_SCALE => {
+                format_scale_with_sign(&decimal, scale as usize, preserve_negative_zero)
+            }
+            _ => None,
+        }
+    } else if pattern.is_empty() {
+        format_scale_with_sign(&decimal, 0, preserve_negative_zero)
+    } else if pattern.len() <= MAX_PATTERN {
+        format_pattern_with_sign(&decimal, pattern, preserve_negative_zero)
+    } else {
+        None
+    }
+}
+
+/// Convert an IEEE-754 value to its exact finite decimal expansion. `DecimalFormat`
+/// rounds the binary value it receives; formatting Rust's shortest round-tripping
+/// text instead would incorrectly turn values such as 2.675 into decimal ties.
+fn exact_f64_decimal(value: f64) -> String {
+    let bits = value.to_bits();
+    let negative = bits >> 63 != 0;
+    let exponent_bits = ((bits >> 52) & 0x7ff) as i32;
+    let fraction = bits & ((1_u64 << 52) - 1);
+    let (significand, exponent) = if exponent_bits == 0 {
+        (fraction, -1074)
+    } else {
+        ((1_u64 << 52) | fraction, exponent_bits - 1023 - 52)
+    };
+    let mut digits = significand.to_string();
+    let scale;
+    if exponent >= 0 {
+        for _ in 0..exponent {
+            digits = multiply_decimal_digits(&digits, 2);
+        }
+        scale = 0;
+    } else {
+        scale = (-exponent) as usize;
+        for _ in 0..scale {
+            digits = multiply_decimal_digits(&digits, 5);
+        }
+    }
+    if scale > 0 {
+        if digits.len() <= scale {
+            digits.insert_str(0, &"0".repeat(scale + 1 - digits.len()));
+        }
+        digits.insert(digits.len() - scale, '.');
+    }
+    if negative {
+        digits.insert(0, '-');
+    }
+    digits
+}
+
+fn multiply_decimal_digits(digits: &str, factor: u8) -> String {
+    let mut result = Vec::with_capacity(digits.len() + 1);
+    let mut carry = 0_u16;
+    for digit in digits.bytes().rev() {
+        let product = u16::from(digit - b'0') * u16::from(factor) + carry;
+        result.push((product % 10) as u8 + b'0');
+        carry = product / 10;
+    }
+    while carry > 0 {
+        result.push((carry % 10) as u8 + b'0');
+        carry /= 10;
+    }
+    result.reverse();
+    String::from_utf8(result).expect("decimal digit multiplication emits ASCII")
 }
