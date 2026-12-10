@@ -1,5 +1,5 @@
 use datafusion::arrow::array::StringArray;
-use engine_connect::{ConnectSession, proto};
+use engine_connect::{proto, ConnectSession};
 
 fn sql_relation(query: &str) -> proto::Relation {
     proto::Relation {
@@ -67,7 +67,9 @@ fn alias(expression: proto::Expression, name: &str) -> proto::Expression {
 
 #[tokio::test]
 async fn connect_array_join_skips_or_replaces_null_array_members() {
-    let input = sql_relation("SELECT array('hello', CAST(NULL AS STRING), 'world') AS values");
+    let input = sql_relation(
+        "SELECT array('hello', CAST(NULL AS STRING), 'world') AS values, array(1, CAST(NULL AS INT), 2) AS numbers",
+    );
     let plan = proto::Plan {
         op_type: Some(proto::plan::OpType::Root(proto::Relation {
             common: None,
@@ -86,6 +88,14 @@ async fn connect_array_join_skips_or_replaces_null_array_members() {
                                 string_literal(","),
                             ]),
                             "replaced",
+                        ),
+                        alias(
+                            function(vec![
+                                attribute("numbers"),
+                                string_literal(","),
+                                string_literal("null"),
+                            ]),
+                            "numeric_elements",
                         ),
                     ],
                 },
@@ -112,6 +122,12 @@ async fn connect_array_join_skips_or_replaces_null_array_members() {
         .as_any()
         .downcast_ref::<StringArray>()
         .expect("array_join returns STRING");
+    let numeric = batch
+        .column(2)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("array_join casts numeric array members to STRING");
     assert_eq!(skipped.value(0), "hello world");
     assert_eq!(replaced.value(0), "hello , world");
+    assert_eq!(numeric.value(0), "1,null,2");
 }
