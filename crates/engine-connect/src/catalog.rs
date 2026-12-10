@@ -32,6 +32,30 @@ pub(crate) struct CatalogTable {
     pub options: BTreeMap<String, String>,
     /// `TBLPROPERTIES` (`DataFrameWriterV2.tableProperty`).
     pub properties: BTreeMap<String, String>,
+    pub bucket_spec: Option<BucketSpec>,
+}
+
+/// `BucketSpec` do Spark (`bucketBy`/`sortBy`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BucketSpec {
+    pub num_buckets: usize,
+    pub bucket_columns: Vec<String>,
+    pub sort_columns: Vec<String>,
+}
+
+impl std::fmt::Display for BucketSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} buckets, bucket columns: [{}]",
+            self.num_buckets,
+            self.bucket_columns.join(", ")
+        )?;
+        if !self.sort_columns.is_empty() {
+            write!(f, ", sort columns: [{}]", self.sort_columns.join(", "))?;
+        }
+        Ok(())
+    }
 }
 
 impl CatalogTable {
@@ -51,6 +75,11 @@ impl CatalogTable {
             "partitionColumns": self.partition_columns,
             "options": self.options,
             "properties": self.properties,
+            "bucketSpec": self.bucket_spec.as_ref().map(|spec| json!({
+                "numBuckets": spec.num_buckets,
+                "bucketColumns": spec.bucket_columns,
+                "sortColumns": spec.sort_columns,
+            })),
         })
     }
 
@@ -71,6 +100,23 @@ impl CatalogTable {
                 .collect::<Option<_>>()?,
             options: string_map(value.get("options")?)?,
             properties: string_map(value.get("properties")?)?,
+            bucket_spec: match value.get("bucketSpec") {
+                None | Some(Value::Null) => None,
+                Some(spec) => {
+                    let columns = |key: &str| -> Option<Vec<String>> {
+                        spec.get(key)?
+                            .as_array()?
+                            .iter()
+                            .map(|column| column.as_str().map(str::to_owned))
+                            .collect()
+                    };
+                    Some(BucketSpec {
+                        num_buckets: usize::try_from(spec.get("numBuckets")?.as_u64()?).ok()?,
+                        bucket_columns: columns("bucketColumns")?,
+                        sort_columns: columns("sortColumns")?,
+                    })
+                }
+            },
         })
     }
 }
@@ -891,6 +937,11 @@ mod tests {
             partition_columns: vec![],
             options: BTreeMap::from([("k".into(), "v".into())]),
             properties: BTreeMap::from([("owner".into(), "me".into())]),
+            bucket_spec: Some(BucketSpec {
+                num_buckets: 4,
+                bucket_columns: vec!["a".into()],
+                sort_columns: vec![],
+            }),
         };
         let mut catalog = SessionCatalog::open(dir.join("wh"), Some(dir.join("ms"))).unwrap();
         catalog.put(table.clone()).unwrap();

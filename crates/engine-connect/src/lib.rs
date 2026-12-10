@@ -1606,12 +1606,17 @@ impl ConnectSession {
                             request.db_name.as_deref(),
                         )
                     })?;
-                let (schema, partitions) = match &object {
+                let (schema, partitions, buckets) = match &object {
                     CatalogObject::Table(table) => (
                         parse_spark_schema(&table.schema_ddl)?,
                         table.partition_columns.clone(),
+                        table
+                            .bucket_spec
+                            .as_ref()
+                            .map(|spec| spec.bucket_columns.clone())
+                            .unwrap_or_default(),
                     ),
-                    CatalogObject::TempView(_, schema) => (schema.clone(), Vec::new()),
+                    CatalogObject::TempView(_, schema) => (schema.clone(), Vec::new(), Vec::new()),
                 };
                 let fields = schema.fields();
                 let output = Arc::new(Schema::new(vec![
@@ -1643,7 +1648,11 @@ impl ConnectSession {
                                 .iter()
                                 .map(|field| Some(partitions.contains(field.name()))),
                         )),
-                        Arc::new(BooleanArray::from(vec![false; fields.len()])),
+                        Arc::new(BooleanArray::from_iter(
+                            fields
+                                .iter()
+                                .map(|field| Some(buckets.contains(field.name()))),
+                        )),
                         Arc::new(BooleanArray::from(vec![false; fields.len()])),
                     ],
                 )?
@@ -2028,27 +2037,10 @@ impl ConnectSession {
             SaveMode::Unspecified => SaveMode::ErrorIfExists,
             mode => mode,
         };
-        let bucketed = write
-            .bucket_by
-            .as_ref()
-            .is_some_and(|bucket| bucket.num_buckets > 0 || !bucket.bucket_column_names.is_empty());
-        if method == TableSaveMethod::InsertInto && bucketed {
-            return Err(ConnectError::UnsupportedPlan(
-                "[_LEGACY_ERROR_TEMP_1312] 'insertInto' does not support bucketBy right now."
-                    .into(),
-            ));
+        if method == TableSaveMethod::InsertInto {
+            assert_not_bucketed(write, "insertInto")?;
         }
-        if !bucketed && !write.sort_column_names.is_empty() {
-            return Err(ConnectError::UnsupportedPlan(
-                "[SORT_BY_WITHOUT_BUCKETING] sortBy must be used together with bucketBy.".into(),
-            ));
-        }
-        if bucketed {
-            return Err(ConnectError::UnsupportedPlan(
-                "bucketed tables (bucketBy) are not supported by the native table writer yet"
-                    .into(),
-            ));
-        }
+        requested_bucket_spec(write)?;
         if !write.clustering_columns.is_empty() || write.with_schema_evolution {
             return Err(ConnectError::UnsupportedPlan(
                 "clusterBy and schema evolution are not supported by the native table writer yet"
@@ -2267,6 +2259,22 @@ impl ConnectSession {
                             existing.partition_columns.join(", ")
                         )));
                     }
+                    let specified = normalize_bucket_spec(
+                        &table_name,
+                        target.fields(),
+                        requested_bucket_spec(write)?,
+                    )?;
+                    if specified != existing.bucket_spec {
+                        let describe = |spec: &Option<catalog::BucketSpec>| {
+                            spec.as_ref()
+                                .map_or_else(|| "not bucketed".to_owned(), ToString::to_string)
+                        };
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "[_LEGACY_ERROR_TEMP_1164] Specified bucketing does not match that of the existing table {table_name}. Specified bucketing: {}. Existing bucketing: {}.",
+                            describe(&specified),
+                            describe(&existing.bucket_spec)
+                        )));
+                    }
                     return self
                         .append_to_catalog_table(existing, &query, true, false)
                         .await;
@@ -2287,6 +2295,32 @@ impl ConnectSession {
                 "[ALL_PARTITION_COLUMNS_NOT_ALLOWED] Cannot use all columns for partition columns."
                     .into(),
             ));
+        }
+        let bucket_spec = normalize_bucket_spec(
+            &table_name,
+            input_schema.fields(),
+            requested_bucket_spec(write)?,
+        )?;
+        if let Some(spec) = &bucket_spec {
+            let partitions = partition_columns.join(", ");
+            if let Some(column) = spec
+                .bucket_columns
+                .iter()
+                .find(|column| partition_columns.contains(column))
+            {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "[_LEGACY_ERROR_TEMP_1166] Bucketing column '{column}' should not be part of partition columns '{partitions}'."
+                )));
+            }
+            if let Some(column) = spec
+                .sort_columns
+                .iter()
+                .find(|column| partition_columns.contains(column))
+            {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "[_LEGACY_ERROR_TEMP_1167] Bucket sorting column '{column}' should not be part of partition columns '{partitions}'."
+                )));
+            }
         }
         if let Some(existing) = &existing {
             // Overwrite: DROP TABLE seguido de CTAS; gerenciada apaga os dados.
@@ -2323,18 +2357,20 @@ impl ConnectSession {
             .filter(|(key, _)| !key.eq_ignore_ascii_case("path"))
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect::<HashMap<_, _>>();
-        self.execute_write_operation(&proto::WriteOperation {
-            input: write.input.clone(),
-            source: Some(source.clone()),
-            save_type: Some(proto::write_operation::SaveType::Path(
-                location.to_string_lossy().into_owned(),
-            )),
-            mode: SaveMode::Overwrite as i32,
-            partitioning_columns: partition_columns.clone(),
-            options: options.clone(),
-            ..Default::default()
-        })
-        .await?;
+        if bucket_spec.is_none() {
+            self.execute_write_operation(&proto::WriteOperation {
+                input: write.input.clone(),
+                source: Some(source.clone()),
+                save_type: Some(proto::write_operation::SaveType::Path(
+                    location.to_string_lossy().into_owned(),
+                )),
+                mode: SaveMode::Overwrite as i32,
+                partitioning_columns: partition_columns.clone(),
+                options: options.clone(),
+                ..Default::default()
+            })
+            .await?;
+        }
         // Schema da tabela: colunas de dados e depois as de partição, todas nullable.
         let mut fields = input_schema
             .fields()
@@ -2359,7 +2395,17 @@ impl ConnectSession {
             partition_columns,
             options: options.into_iter().collect(),
             properties: Default::default(),
+            bucket_spec,
         };
+        if table.bucket_spec.is_some() {
+            let batches = collect_memory_table_partitions(&query)
+                .await?
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
+            self.write_bucketed_files(&table, input_schema, batches, true)
+                .await?;
+        }
         self.update_catalog(|catalog| catalog.put(table))
     }
 
@@ -2442,6 +2488,14 @@ impl ConnectSession {
             by_name,
         )?;
         let batches = partitions.into_iter().flatten().collect::<Vec<_>>();
+        if table.bucket_spec.is_some() {
+            self.write_bucketed_files(table, target, batches, overwrite)
+                .await?;
+            return self.update_catalog(|catalog| {
+                catalog.touch();
+                Ok(())
+            });
+        }
         let relation = proto::Relation {
             common: None,
             rel_type: Some(proto::relation::RelType::LocalRelation(
@@ -2478,6 +2532,157 @@ impl ConnectSession {
         })
     }
 
+    /// Grava uma tabela com `bucketBy` como o `FileFormatWriter` do Spark: um arquivo
+    /// por bucket (e partição), bucket = `pmod(murmur3(colunas, 42), n)`, linhas
+    /// ordenadas pelas colunas de `sortBy` e o id no nome (`_00003`).
+    async fn write_bucketed_files(
+        &self,
+        table: &catalog::CatalogTable,
+        schema: SchemaRef,
+        batches: Vec<RecordBatch>,
+        overwrite: bool,
+    ) -> Result<(), ConnectError> {
+        use datafusion::arrow::compute::{SortColumn, concat_batches, lexsort_to_indices, take};
+
+        let spec = table
+            .bucket_spec
+            .as_ref()
+            .expect("write_bucketed_files requires a bucketed table");
+        // ponytail: junta tudo em memória; escrita por streaming se tabelas grandes importarem.
+        let batch = concat_batches(&schema, &batches)?;
+        let bucket_indices = spec
+            .bucket_columns
+            .iter()
+            .map(|column| schema.index_of(column))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut rows = std::collections::BTreeMap::<usize, Vec<u32>>::new();
+        for row in 0..batch.num_rows() {
+            let mut hash = 42_i32;
+            for index in &bucket_indices {
+                let value = ScalarValue::try_from_array(batch.column(*index), row)
+                    .map_err(ConnectError::Sql)?;
+                hash = spark_murmur3_hash(&value, hash)?;
+            }
+            let bucket = (hash as i64).rem_euclid(spec.num_buckets as i64) as usize;
+            rows.entry(bucket).or_default().push(row as u32);
+        }
+        if overwrite {
+            catalog::remove_dir_if_exists(&table.location)?;
+        }
+        let io_error = |path: &std::path::Path, error: std::io::Error| {
+            ConnectError::UnsupportedPlan(format!(
+                "bucketed write failed at {}: {error}",
+                path.display()
+            ))
+        };
+        std::fs::create_dir_all(&table.location)
+            .map_err(|error| io_error(&table.location, error))?;
+        let staging = table.location.with_file_name(format!(
+            ".{}-bucket-staging-{}",
+            table.name,
+            uuid::Uuid::new_v4()
+        ));
+        let job = uuid::Uuid::new_v4();
+        let result = async {
+            let mut file_index = 0_usize;
+            for (bucket, selected) in rows {
+                let indices = UInt32Array::from(selected);
+                let columns = batch
+                    .columns()
+                    .iter()
+                    .map(|column| take(column.as_ref(), &indices, None))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut part = RecordBatch::try_new(Arc::clone(&schema), columns)?;
+                if !spec.sort_columns.is_empty() {
+                    let keys = spec
+                        .sort_columns
+                        .iter()
+                        .map(|column| {
+                            Ok(SortColumn {
+                                values: Arc::clone(part.column(schema.index_of(column)?)),
+                                options: None,
+                            })
+                        })
+                        .collect::<Result<Vec<_>, ConnectError>>()?;
+                    let order = lexsort_to_indices(&keys, None)?;
+                    let columns = part
+                        .columns()
+                        .iter()
+                        .map(|column| take(column.as_ref(), &order, None))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    part = RecordBatch::try_new(Arc::clone(&schema), columns)?;
+                }
+                let directory = staging.join(bucket.to_string());
+                Box::pin(
+                    self.execute_write_operation(&proto::WriteOperation {
+                        input: Some(proto::Relation {
+                            common: None,
+                            rel_type: Some(proto::relation::RelType::LocalRelation(
+                                proto::LocalRelation {
+                                    data: Some(encode_batches(&schema, &[part])?),
+                                    schema: None,
+                                },
+                            )),
+                        }),
+                        source: Some(table.provider.clone()),
+                        save_type: Some(proto::write_operation::SaveType::Path(
+                            directory.to_string_lossy().into_owned(),
+                        )),
+                        mode: proto::write_operation::SaveMode::Overwrite as i32,
+                        partitioning_columns: table.partition_columns.clone(),
+                        options: table
+                            .options
+                            .iter()
+                            .map(|(key, value)| (key.clone(), value.clone()))
+                            .collect(),
+                        ..Default::default()
+                    }),
+                )
+                .await?;
+                let mut pending = vec![directory.clone()];
+                while let Some(current) = pending.pop() {
+                    let entries =
+                        std::fs::read_dir(&current).map_err(|error| io_error(&current, error))?;
+                    for entry in entries {
+                        let path = entry.map_err(|error| io_error(&current, error))?.path();
+                        if path.is_dir() {
+                            pending.push(path);
+                            continue;
+                        }
+                        let file_name = path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                        if file_name.starts_with('.') || file_name.starts_with('_') {
+                            continue;
+                        }
+                        let extension = file_name
+                            .split_once('.')
+                            .map_or(String::new(), |(_, rest)| format!(".{rest}"));
+                        let relative = path
+                            .parent()
+                            .and_then(|parent| parent.strip_prefix(&directory).ok())
+                            .unwrap_or(std::path::Path::new(""));
+                        let target_directory = table.location.join(relative);
+                        std::fs::create_dir_all(&target_directory)
+                            .map_err(|error| io_error(&target_directory, error))?;
+                        let target = target_directory.join(format!(
+                            "part-{file_index:05}-{job}_{bucket:05}.c000{extension}"
+                        ));
+                        file_index += 1;
+                        std::fs::rename(&path, &target)
+                            .map_err(|error| io_error(&target, error))?;
+                    }
+                }
+            }
+            Ok::<_, ConnectError>(())
+        }
+        .await;
+        catalog::remove_dir_if_exists(&staging)?;
+        result
+    }
+
     async fn execute_write_operation(
         &self,
         write: &proto::WriteOperation,
@@ -2501,13 +2706,7 @@ impl ConnectSession {
                 "native DataFrameWriter only supports local filesystem paths, got {path:?}"
             )));
         }
-        if let Some(bucket) = write.bucket_by.as_ref() {
-            if bucket.num_buckets > 0 || !bucket.bucket_column_names.is_empty() {
-                return Err(ConnectError::UnsupportedPlan(
-                    "bucketBy output is not supported by the native file writer".into(),
-                ));
-            }
-        }
+        assert_not_bucketed(write, "save")?;
         if !write.clustering_columns.is_empty() || write.with_schema_evolution {
             return Err(ConnectError::UnsupportedPlan(
                 "clustering and schema evolution require a table writer".into(),
@@ -10150,6 +10349,15 @@ fn normalize_partition_columns(
     fields: &datafusion::arrow::datatypes::Fields,
     columns: &[String],
 ) -> Result<Vec<String>, ConnectError> {
+    normalize_columns(table_name, fields, columns, "partition")
+}
+
+fn normalize_columns(
+    table_name: &str,
+    fields: &datafusion::arrow::datatypes::Fields,
+    columns: &[String],
+    column_type: &str,
+) -> Result<Vec<String>, ConnectError> {
     columns
         .iter()
         .map(|column| {
@@ -10164,11 +10372,76 @@ fn normalize_partition_columns(
                         .collect::<Vec<_>>()
                         .join(", ");
                     ConnectError::UnsupportedPlan(format!(
-                        "[COLUMN_NOT_DEFINED_IN_TABLE] partition column `{column}` is not defined in table {table_name}, defined table columns are: {defined}."
+                        "[COLUMN_NOT_DEFINED_IN_TABLE] {column_type} column `{column}` is not defined in table {table_name}, defined table columns are: {defined}."
                     ))
                 })
         })
         .collect()
+}
+
+/// `DataFrameWriter.isBucketed`/`assertNotBucketed` do Spark.
+fn assert_not_bucketed(write: &proto::WriteOperation, operation: &str) -> Result<(), ConnectError> {
+    if write.bucket_by.is_none() && !write.sort_column_names.is_empty() {
+        return Err(ConnectError::UnsupportedPlan(
+            "[SORT_BY_WITHOUT_BUCKETING] sortBy must be used together with bucketBy.".into(),
+        ));
+    }
+    if write.bucket_by.is_some() {
+        return Err(ConnectError::UnsupportedPlan(
+            if write.sort_column_names.is_empty() {
+                format!(
+                    "[_LEGACY_ERROR_TEMP_1312] '{operation}' does not support bucketBy right now."
+                )
+            } else {
+                format!(
+                    "[_LEGACY_ERROR_TEMP_1313] '{operation}' does not support bucketBy and sortBy right now."
+                )
+            },
+        ));
+    }
+    Ok(())
+}
+
+/// `BucketSpec` pedido pelo writer, com a validação de `numBuckets` do Spark.
+fn requested_bucket_spec(
+    write: &proto::WriteOperation,
+) -> Result<Option<catalog::BucketSpec>, ConnectError> {
+    const MAX_BUCKETS: i32 = 100_000; // spark.sql.sources.bucketing.maxBuckets
+    let Some(bucket) = write.bucket_by.as_ref() else {
+        if !write.sort_column_names.is_empty() {
+            return Err(ConnectError::UnsupportedPlan(
+                "[SORT_BY_WITHOUT_BUCKETING] sortBy must be used together with bucketBy.".into(),
+            ));
+        }
+        return Ok(None);
+    };
+    if bucket.num_buckets <= 0 || bucket.num_buckets > MAX_BUCKETS {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "[INVALID_BUCKET_COUNT] Number of buckets should be greater than 0 but less than or equal to bucketing.maxBuckets (`{MAX_BUCKETS}`). Got `{}`.",
+            bucket.num_buckets
+        )));
+    }
+    Ok(Some(catalog::BucketSpec {
+        num_buckets: bucket.num_buckets as usize,
+        bucket_columns: bucket.bucket_column_names.clone(),
+        sort_columns: write.sort_column_names.clone(),
+    }))
+}
+
+/// `CatalogUtils.normalizeBucketSpec`: nomes resolvidos sem diferenciar maiúsculas.
+fn normalize_bucket_spec(
+    table_name: &str,
+    fields: &datafusion::arrow::datatypes::Fields,
+    spec: Option<catalog::BucketSpec>,
+) -> Result<Option<catalog::BucketSpec>, ConnectError> {
+    let Some(spec) = spec else {
+        return Ok(None);
+    };
+    Ok(Some(catalog::BucketSpec {
+        num_buckets: spec.num_buckets,
+        bucket_columns: normalize_columns(table_name, fields, &spec.bucket_columns, "bucket")?,
+        sort_columns: normalize_columns(table_name, fields, &spec.sort_columns, "sort")?,
+    }))
 }
 
 /// Identificador SQL entre crases (dialeto Spark do parser).

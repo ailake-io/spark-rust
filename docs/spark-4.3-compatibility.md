@@ -363,7 +363,13 @@ A API `spark.catalog.*` (relação Connect `Catalog`) cobre `currentDatabase`,
 (só `spark_catalog`), com as linhas e erros do `SparkConnectPlanner`
 (`native_connect_catalog_api.rs`).
 
+Tabelas com `bucketBy`/`sortBy` gravam um arquivo por bucket como o Spark
+(`pmod(murmur3(colunas, 42), n)`, sufixo `_NNNNN` no nome, linhas ordenadas
+pelo `sortBy`), guardam o `BucketSpec` no catálogo e exigem o mesmo spec no
+append; `insertInto` grava nos buckets da tabela. A leitura não usa poda de
+buckets nem joins por bucket. `MERGE INTO` (`DataFrame.mergeInto`) falha como
+em tabelas V1 do Spark (`UNSUPPORTED_FEATURE.TABLE_OPERATION`).
+
 Ainda faltam `listFunctions`/`getFunction`/`functionExists`, `listPartitions`,
 `listViews`, `getCreateTableString`, `analyzeTable`, as operações de cache do
-catálogo, tabelas com `bucketBy`/`clusterBy`, `DESCRIBE`/`ALTER TABLE` e
-transformações de partição V2.
+catálogo, `clusterBy`, `DESCRIBE`/`ALTER TABLE` e transformações de partição V2.

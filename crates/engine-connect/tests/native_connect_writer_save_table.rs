@@ -707,3 +707,202 @@ async fn unknown_schema_and_unsupported_settings_are_rejected() {
         "{error}"
     );
 }
+
+fn bucketed_command(
+    table: &str,
+    query: &str,
+    mode: SaveMode,
+    partition_by: &[&str],
+    buckets: (i32, &[&str], &[&str]),
+) -> proto::Command {
+    let mut command = command(
+        table,
+        query,
+        TableSaveMethod::SaveAsTable,
+        mode,
+        Write {
+            partition_by,
+            ..Write::default()
+        },
+    );
+    if let Some(proto::command::CommandType::WriteOperation(write)) = command.command_type.as_mut()
+    {
+        write.bucket_by = Some(proto::write_operation::BucketBy {
+            bucket_column_names: buckets.1.iter().map(|c| (*c).to_owned()).collect(),
+            num_buckets: buckets.0,
+        });
+        write.sort_column_names = buckets.2.iter().map(|c| (*c).to_owned()).collect();
+    }
+    command
+}
+
+/// Nomes dos arquivos de dados (recursivo), relativos à tabela e ordenados.
+fn bucket_files(root: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                pending.push(path);
+            } else if !name.starts_with('.') && !name.starts_with('_') {
+                let bucket = name.split('_').nth(1).unwrap().split('.').next().unwrap();
+                let relative = dir.strip_prefix(root).unwrap().to_string_lossy();
+                found.push(format!("{relative}/{bucket}"));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[tokio::test]
+async fn bucket_by_writes_one_file_per_spark_murmur3_bucket() {
+    let dir = TempDir::new();
+    let session = hive_session(&dir);
+    // Spark: hash(1) = -559580957, hash(2) = 1765031574, hash(3) = -1823081949;
+    // pmod(_, 4) = 3, 2, 3.
+    session
+        .execute_command(&bucketed_command(
+            "b",
+            "SELECT * FROM VALUES (CAST(3 AS INT), 'c', 'x'), (1, 'a', 'x'), (2, 'b', 'y') AS t(id, v, p)",
+            SaveMode::ErrorIfExists,
+            &["p"],
+            (4, &["ID"], &["v"]),
+        ))
+        .await
+        .unwrap();
+    let location = dir.warehouse().join("b");
+    assert_eq!(bucket_files(&location), ["p=x/00003", "p=y/00002"]);
+    assert_eq!(
+        rows(&session, "SELECT * FROM b ORDER BY id").await,
+        [
+            "| id | v | p |",
+            "| 1 | a | x |",
+            "| 2 | b | y |",
+            "| 3 | c | x |"
+        ]
+    );
+    // sortBy: dentro do bucket as linhas ficam ordenadas por `v`.
+    assert_eq!(
+        rows(&session, "SELECT id FROM b WHERE p = 'x'").await,
+        ["| id |", "| 1 |", "| 3 |"]
+    );
+
+    // Append exige o mesmo BucketSpec; insertInto grava nos buckets da tabela.
+    let error = save_with(
+        &session,
+        "b",
+        "SELECT 9 AS id, 'z' AS v, 'x' AS p",
+        SaveMode::Append,
+        Write {
+            partition_by: &["p"],
+            ..Write::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.contains("[_LEGACY_ERROR_TEMP_1164] Specified bucketing does not match that of the existing table default.b. Specified bucketing: not bucketed. Existing bucketing: 4 buckets, bucket columns: [id], sort columns: [v]."),
+        "{error}"
+    );
+    insert(&session, "b", "SELECT 2, 'd', 'x'", SaveMode::Append)
+        .await
+        .unwrap();
+    assert_eq!(
+        bucket_files(&location),
+        ["p=x/00002", "p=x/00003", "p=y/00002"]
+    );
+
+    // O BucketSpec persiste no metastore hive.
+    let reopened = hive_session(&dir);
+    reopened
+        .execute_command(&bucketed_command(
+            "b",
+            "SELECT 3 AS id, 'e' AS v, 'y' AS p",
+            SaveMode::Append,
+            &["p"],
+            (4, &["id"], &["v"]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        rows(&reopened, "SELECT count(*) AS n FROM b").await,
+        ["| n |", "| 5 |"]
+    );
+}
+
+#[tokio::test]
+async fn bucket_by_validation_follows_spark() {
+    let dir = TempDir::new();
+    let session = memory_session(&dir);
+    let error = |command: proto::Command| {
+        let session = &session;
+        async move {
+            session
+                .execute_command(&command)
+                .await
+                .unwrap_err()
+                .to_string()
+        }
+    };
+    let message = error(bucketed_command(
+        "t",
+        "SELECT 1 AS a",
+        SaveMode::ErrorIfExists,
+        &[],
+        (0, &["a"], &[]),
+    ))
+    .await;
+    assert!(message.contains("[INVALID_BUCKET_COUNT] Number of buckets should be greater than 0 but less than or equal to bucketing.maxBuckets (`100000`). Got `0`."), "{message}");
+    let message = error(bucketed_command(
+        "t",
+        "SELECT 1 AS a",
+        SaveMode::ErrorIfExists,
+        &[],
+        (2, &["nope"], &[]),
+    ))
+    .await;
+    assert!(message.contains("[COLUMN_NOT_DEFINED_IN_TABLE] bucket column `nope` is not defined in table default.t, defined table columns are: `a`."), "{message}");
+    let message = error(bucketed_command(
+        "t",
+        "SELECT 1 AS a, 2 AS p",
+        SaveMode::ErrorIfExists,
+        &["p"],
+        (2, &["p"], &[]),
+    ))
+    .await;
+    assert!(message.contains("[_LEGACY_ERROR_TEMP_1166] Bucketing column 'p' should not be part of partition columns 'p'."), "{message}");
+    let message = error(bucketed_command(
+        "t",
+        "SELECT 1 AS a, 2 AS p",
+        SaveMode::ErrorIfExists,
+        &["p"],
+        (2, &["a"], &["p"]),
+    ))
+    .await;
+    assert!(message.contains("[_LEGACY_ERROR_TEMP_1167] Bucket sorting column 'p' should not be part of partition columns 'p'."), "{message}");
+
+    let mut path_write = bucketed_command(
+        "t",
+        "SELECT 1 AS a",
+        SaveMode::ErrorIfExists,
+        &[],
+        (2, &["a"], &["a"]),
+    );
+    if let Some(proto::command::CommandType::WriteOperation(write)) =
+        path_write.command_type.as_mut()
+    {
+        write.save_type = Some(proto::write_operation::SaveType::Path(
+            dir.0.join("out").to_string_lossy().into_owned(),
+        ));
+    }
+    let message = error(path_write).await;
+    assert!(
+        message.contains(
+            "[_LEGACY_ERROR_TEMP_1313] 'save' does not support bucketBy and sortBy right now."
+        ),
+        "{message}"
+    );
+}
