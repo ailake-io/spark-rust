@@ -4,13 +4,15 @@
 //! (including divide-by-zero) into SQL NULL, matching Catalyst's TRY eval
 //! mode. Integer and floating arithmetic preserve Spark's native types;
 //! decimal arithmetic uses Spark's result precision/scale and NULL-on-overflow
-//! behavior. `try_divide` converts numeric inputs to DOUBLE. Interval and
-//! date/timestamp coercions still need parity work.
+//! behavior. `try_divide` converts numeric inputs to DOUBLE and supports
+//! year-month, day-time, and calendar intervals; day-time values are limited
+//! by Arrow's millisecond storage precision. Date/timestamp coercions still
+//! need parity work.
 
 use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive};
 use datafusion::arrow::array::{new_empty_array, Array, ArrayRef};
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{DataType, Field};
+use datafusion::arrow::datatypes::{DataType, Field, IntervalDayTimeType, IntervalUnit};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
@@ -86,7 +88,9 @@ impl TryArithmeticFunction {
 
         let has_decimal = is_decimal(left) || is_decimal(right);
         let supported = if self.kind == ArithmeticKind::Divide {
-            (is_supported_numeric(left) || is_supported_decimal(left))
+            (is_supported_numeric(left)
+                || is_supported_decimal(left)
+                || is_supported_interval(left))
                 && (is_supported_numeric(right) || is_supported_decimal(right))
         } else if has_decimal {
             (is_supported_numeric(left) || is_decimal(left))
@@ -113,6 +117,9 @@ impl TryArithmeticFunction {
             }
         }
         if self.kind == ArithmeticKind::Divide {
+            if is_supported_interval(left) {
+                return Ok(left.clone());
+            }
             if left == &DataType::Null && right == &DataType::Null {
                 return Ok(DataType::Null);
             }
@@ -179,6 +186,17 @@ impl ScalarUDFImpl for TryArithmeticFunction {
         };
         if rows == 0 {
             return Ok(ColumnarValue::Array(new_empty_array(&output_type)));
+        }
+
+        if self.kind == ArithmeticKind::Divide && is_supported_interval(&types[0]) {
+            return invoke_interval_divide(
+                args.args[0].to_array(rows)?,
+                args.args[1].to_array(rows)?,
+                &types[0],
+                &types[1],
+                output_type,
+                scalar_result,
+            );
         }
 
         if let DataType::Decimal128(precision, scale) = &output_type {
@@ -279,6 +297,15 @@ fn is_supported_decimal(data_type: &DataType) -> bool {
             | DataType::Decimal64(..)
             | DataType::Decimal128(..)
             | DataType::Decimal256(..)
+    )
+}
+
+fn is_supported_interval(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Interval(
+            IntervalUnit::YearMonth | IntervalUnit::DayTime | IntervalUnit::MonthDayNano
+        )
     )
 }
 
@@ -400,6 +427,183 @@ fn invoke_decimal_arithmetic(
     } else {
         Ok(ColumnarValue::Array(array))
     }
+}
+
+fn invoke_interval_divide(
+    left: ArrayRef,
+    right: ArrayRef,
+    left_type: &DataType,
+    right_type: &DataType,
+    output_type: DataType,
+    scalar_result: bool,
+) -> Result<ColumnarValue> {
+    let mut output = Vec::with_capacity(left.len());
+    for row in 0..left.len() {
+        if left.is_null(row) || right.is_null(row) {
+            output.push(ScalarValue::try_new_null(&output_type)?);
+            continue;
+        }
+        let interval = ScalarValue::try_from_array(&left, row)?;
+        let divisor = ScalarValue::try_from_array(&right, row)?;
+        let result = match (left_type, interval) {
+            (
+                DataType::Interval(IntervalUnit::YearMonth),
+                ScalarValue::IntervalYearMonth(Some(months)),
+            ) => round_interval_division(i64::from(months), &divisor, right_type)
+                .and_then(|value| i32::try_from(value).ok())
+                .map(|months| ScalarValue::IntervalYearMonth(Some(months))),
+            (
+                DataType::Interval(IntervalUnit::DayTime),
+                ScalarValue::IntervalDayTime(Some(interval)),
+            ) => {
+                let (days, millis) = IntervalDayTimeType::to_parts(interval);
+                let total_millis = i64::from(days) * 86_400_000 + i64::from(millis);
+                round_interval_division(total_millis, &divisor, right_type).and_then(|value| {
+                    let days = i32::try_from(value.div_euclid(86_400_000)).ok()?;
+                    let millis = i32::try_from(value.rem_euclid(86_400_000)).ok()?;
+                    Some(ScalarValue::IntervalDayTime(Some(
+                        IntervalDayTimeType::make_value(days, millis),
+                    )))
+                })
+            }
+            (
+                DataType::Interval(IntervalUnit::MonthDayNano),
+                ScalarValue::IntervalMonthDayNano(Some(interval)),
+            ) => {
+                let (months, days, nanos) =
+                    datafusion::arrow::datatypes::IntervalMonthDayNanoType::to_parts(interval);
+                divide_calendar_interval(months, days, nanos, &divisor).map(
+                    |(months, days, nanos)| {
+                        ScalarValue::IntervalMonthDayNano(Some(
+                            datafusion::arrow::datatypes::IntervalMonthDayNanoType::make_value(
+                                months, days, nanos,
+                            ),
+                        ))
+                    },
+                )
+            }
+            _ => None,
+        };
+        output.push(result.unwrap_or(ScalarValue::try_new_null(&output_type)?));
+    }
+    let array = ScalarValue::iter_to_array(output.into_iter())?;
+    if scalar_result {
+        Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
+            &array, 0,
+        )?))
+    } else {
+        Ok(ColumnarValue::Array(array))
+    }
+}
+
+/// Spark's legacy calendar interval divides each component as a floating
+/// point number, carries fractional days into the time component, and rounds
+/// the final time value to microseconds.
+fn divide_calendar_interval(
+    months: i32,
+    days: i32,
+    nanos: i64,
+    divisor: &ScalarValue,
+) -> Option<(i32, i32, i64)> {
+    let divisor = numeric_scalar_to_f64(divisor)?;
+    if divisor == 0.0 || !divisor.is_finite() {
+        return None;
+    }
+    let months = (f64::from(months) / divisor).trunc();
+    let days_with_fraction = f64::from(days) / divisor;
+    let days = days_with_fraction.trunc();
+    let fractional_day_micros = (days_with_fraction - days) * 86_400_000_000.0;
+    let micros = (nanos as f64 / 1_000.0 / divisor + fractional_day_micros).round();
+    if !months.is_finite()
+        || !days.is_finite()
+        || !micros.is_finite()
+        || months < i32::MIN as f64
+        || months > i32::MAX as f64
+        || days < i32::MIN as f64
+        || days > i32::MAX as f64
+        || micros < i64::MIN as f64
+        || micros >= -(i64::MIN as f64)
+    {
+        return None;
+    }
+    let nanos = (micros as i64).checked_mul(1_000)?;
+    Some((months as i32, days as i32, nanos))
+}
+
+fn numeric_scalar_to_f64(value: &ScalarValue) -> Option<f64> {
+    match value.cast_to(&DataType::Float64).ok()? {
+        ScalarValue::Float64(value) => value,
+        _ => None,
+    }
+}
+
+/// Spark rounds interval division to the nearest unit with HALF_UP semantics.
+/// Day-time interval values use milliseconds in Arrow's storage type.
+fn round_interval_division(
+    interval: i64,
+    divisor: &ScalarValue,
+    divisor_type: &DataType,
+) -> Option<i64> {
+    if is_decimal(divisor_type) {
+        let (precision, scale) = decimal_operand(divisor_type)?;
+        let decimal = divisor
+            .cast_to(&DataType::Decimal128(precision, scale))
+            .ok()?;
+        let ScalarValue::Decimal128(Some(coefficient), _, _) = decimal else {
+            return None;
+        };
+        let divisor = decimal_value(coefficient, scale).ok()?;
+        if divisor == BigDecimal::from(0) {
+            return None;
+        }
+        let quotient =
+            (BigDecimal::from(interval) / divisor).with_scale_round(0, RoundingMode::HalfUp);
+        return quotient.to_i64();
+    }
+
+    match divisor {
+        ScalarValue::Int8(Some(value)) => round_integral_division(interval, i64::from(*value)),
+        ScalarValue::Int16(Some(value)) => round_integral_division(interval, i64::from(*value)),
+        ScalarValue::Int32(Some(value)) => round_integral_division(interval, i64::from(*value)),
+        ScalarValue::Int64(Some(value)) => round_integral_division(interval, *value),
+        ScalarValue::Float32(Some(value)) => {
+            round_float_interval_division(interval, f64::from(*value))
+        }
+        ScalarValue::Float64(Some(value)) => round_float_interval_division(interval, *value),
+        _ => None,
+    }
+}
+
+fn round_integral_division(dividend: i64, divisor: i64) -> Option<i64> {
+    if divisor == 0 {
+        return None;
+    }
+    let numerator = i128::from(dividend);
+    let denominator = i128::from(divisor);
+    let quotient = numerator / denominator;
+    let remainder = numerator % denominator;
+    let rounded = if remainder.abs() * 2 >= denominator.abs() {
+        quotient
+            + if (numerator < 0) == (denominator < 0) {
+                1
+            } else {
+                -1
+            }
+    } else {
+        quotient
+    };
+    i64::try_from(rounded).ok()
+}
+
+fn round_float_interval_division(dividend: i64, divisor: f64) -> Option<i64> {
+    if divisor == 0.0 || !divisor.is_finite() {
+        return None;
+    }
+    let quotient = (dividend as f64 / divisor).round();
+    if !quotient.is_finite() || quotient < i64::MIN as f64 || quotient >= -(i64::MIN as f64) {
+        return None;
+    }
+    Some(quotient as i64)
 }
 
 fn decimal_value(coefficient: i128, scale: i8) -> Result<BigDecimal> {
