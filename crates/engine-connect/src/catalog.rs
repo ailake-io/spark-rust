@@ -952,3 +952,45 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+/// Nomes de partição (`a=1/b=x`) como `SHOW PARTITIONS`: diretórios
+/// `coluna=valor` aninhados na ordem das colunas de partição da tabela.
+/// ponytail: lê o layout do disco, pois o catálogo não registra partições;
+/// trocar por registro no catálogo se `ALTER TABLE ADD PARTITION` chegar.
+pub(crate) fn partition_names(table: &CatalogTable) -> Result<Vec<String>, ConnectError> {
+    let mut names = Vec::new();
+    let mut stack = vec![(table.location.clone(), 0usize, String::new())];
+    while let Some((dir, depth, prefix)) = stack.pop() {
+        if depth == table.partition_columns.len() {
+            names.push(prefix);
+            continue;
+        }
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "could not list {}: {error}",
+                    dir.display()
+                )));
+            }
+        };
+        let column = &table.partition_columns[depth];
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let matches = name
+                .split_once('=')
+                .is_some_and(|(key, _)| key.eq_ignore_ascii_case(column));
+            if matches && entry.path().is_dir() {
+                let path = if prefix.is_empty() {
+                    name
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                stack.push((entry.path(), depth + 1, path));
+            }
+        }
+    }
+    names.sort();
+    Ok(names)
+}

@@ -378,6 +378,12 @@ Spark (sem catálogo/namespace, `isTemporary = true`), mas `description` e
 `getFunction` ausente falha com `UNRESOLVED_ROUTINE`. UDFs Python registradas
 ainda não aparecem.
 
-Ainda faltam `listPartitions`,
-`listViews`, `getCreateTableString`, `analyzeTable`, as operações de cache do
+`listViews` segue `SHOW VIEWS`, mas como não há views persistentes só lista
+as temporárias (`tableType = TEMPORARY`). `listPartitions` devolve os nomes
+`col=valor/...` lidos do layout de diretórios da tabela (o catálogo não
+registra partições) e falha como o Spark em tabela sem partição
+(`INVALID_PARTITION_OPERATION.PARTITION_SCHEMA_IS_EMPTY`) ou em view
+(`EXPECT_TABLE_NOT_VIEW`).
+
+Ainda faltam `getCreateTableString`, `analyzeTable`, as operações de cache do
 catálogo, `clusterBy`, `DESCRIBE`/`ALTER TABLE` e transformações de partição V2.

@@ -1873,6 +1873,65 @@ impl ConnectSession {
                     ],
                 )?
             }
+            // `SHOW VIEWS`: o catálogo nativo não tem views persistentes, então
+            // só as views temporárias aparecem (`tableType = TEMPORARY`).
+            CatType::ListViews(request) => {
+                let database = match &request.db_name {
+                    Some(database) => catalog::parse_table_identifier(database, "")?.1,
+                    None => self.current_database()?,
+                };
+                let shown = self
+                    .execute_catalog_statement(catalog::CatalogStatement::ShowTables {
+                        database: Some(database),
+                        pattern: request.pattern.clone(),
+                    })
+                    .await?;
+                let names = shown
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .expect("SHOW TABLES tableName column");
+                let temporary = shown
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<BooleanArray>()
+                    .expect("SHOW TABLES isTemporary column");
+                let mut objects = Vec::new();
+                for row in (0..shown.num_rows()).filter(|row| temporary.value(*row)) {
+                    objects.extend(self.resolve_catalog_object(names.value(row), None).await?);
+                }
+                tables_batch(objects)?
+            }
+            CatType::ListPartitions(request) => {
+                let table = match self
+                    .resolve_catalog_object(&request.table_name, None)
+                    .await?
+                {
+                    Some(CatalogObject::Table(table)) => table,
+                    Some(CatalogObject::TempView(..)) => {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "[EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE] 'Catalog.listPartitions' expects a table. `{}` is a view.",
+                            request.table_name
+                        )));
+                    }
+                    None => {
+                        return Err(Self::catalog_object_not_found(&request.table_name, None));
+                    }
+                };
+                if table.partition_columns.is_empty() {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "[INVALID_PARTITION_OPERATION.PARTITION_SCHEMA_IS_EMPTY] The partition command is invalid. Table {} is not partitioned.",
+                        table.quoted_name()
+                    )));
+                }
+                let names = catalog::partition_names(&table)?;
+                let schema = Arc::new(Schema::new(vec![Field::new(
+                    "partition",
+                    DataType::Utf8,
+                    true,
+                )]));
+                RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(names))])?
+            }
             // Só há funções builtin: sem funções persistentes nem temporárias
             // no catálogo nativo. `makeFunction` do Spark as devolve sem
             // catálogo/namespace e com `isTemporary = true`; `description`

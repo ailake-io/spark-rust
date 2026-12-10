@@ -391,7 +391,7 @@ async fn dropping_temp_view_reveals_table_and_properties_are_listed() {
         .await,
         ["| key | value |"]
     );
-    let unsupported = catalog(&session, CatType::ListViews(Default::default()))
+    let unsupported = catalog(&session, CatType::GetCreateTableString(Default::default()))
         .await
         .unwrap_err();
     assert!(
@@ -568,4 +568,66 @@ async fn builtin_functions() {
     .await
     .unwrap_err();
     assert!(bad_db.contains("[SCHEMA_NOT_FOUND]"), "{bad_db}");
+}
+
+#[tokio::test]
+async fn list_views_and_partitions() {
+    let dir = TempDir::new();
+    let session = ConnectSession::with_catalog(dir.0.join("wh"), None).unwrap();
+    save_as_table(
+        &session,
+        "parts",
+        "SELECT * FROM VALUES (1, 'x', 10), (2, 'y', 10), (3, 'x', 20) AS t(v, b, a)",
+        &["a", "b"],
+    )
+    .await;
+    save_as_table(&session, "flat", "SELECT 1 AS v", &[]).await;
+    temp_view(&session, "v_one", "SELECT 1 AS v").await;
+    temp_view(&session, "w_two", "SELECT 2 AS v").await;
+
+    let views = |db: Option<&str>, pattern: Option<&str>| {
+        CatType::ListViews(proto::ListViews {
+            db_name: db.map(str::to_owned),
+            pattern: pattern.map(str::to_owned),
+        })
+    };
+    assert_eq!(
+        ok(&session, views(None, None)).await,
+        [
+            "| name | catalog | namespace | description | tableType | isTemporary |",
+            "| v_one | | [] | | TEMPORARY | true |",
+            "| w_two | | [] | | TEMPORARY | true |",
+        ]
+    );
+    assert_eq!(
+        ok(&session, views(Some("default"), Some("v*"))).await[1..],
+        ["| v_one | | [] | | TEMPORARY | true |"]
+    );
+
+    let partitions = |name: &str| {
+        CatType::ListPartitions(proto::ListPartitions {
+            table_name: name.to_owned(),
+        })
+    };
+    assert_eq!(
+        ok(&session, partitions("parts")).await,
+        [
+            "| partition |",
+            "| a=10/b=x |",
+            "| a=10/b=y |",
+            "| a=20/b=x |",
+        ]
+    );
+    let flat = catalog(&session, partitions("flat")).await.unwrap_err();
+    assert!(
+        flat.contains("[INVALID_PARTITION_OPERATION.PARTITION_SCHEMA_IS_EMPTY]"),
+        "{flat}"
+    );
+    let view = catalog(&session, partitions("v_one")).await.unwrap_err();
+    assert!(
+        view.contains("[EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE]"),
+        "{view}"
+    );
+    let missing = catalog(&session, partitions("nope")).await.unwrap_err();
+    assert!(missing.contains("TABLE_OR_VIEW_NOT_FOUND"), "{missing}");
 }
