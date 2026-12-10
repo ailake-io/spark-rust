@@ -1,6 +1,6 @@
 use datafusion::arrow::array::{Array, Int64Array, StringArray};
 use datafusion::arrow::datatypes::DataType;
-use engine_connect::{proto, ConnectSession};
+use engine_connect::{ConnectSession, proto};
 use std::fs;
 use std::path::PathBuf;
 
@@ -117,7 +117,9 @@ async fn connect_json_reader_rejects_semantics_outside_the_native_subset() {
         })
         .await
         .expect_err("unsupported Jackson parser options must be rejected");
-    assert!(error
-        .to_string()
-        .contains("does not implement option allowcomments"));
+    assert!(
+        error
+            .to_string()
+            .contains("does not implement option allowcomments")
+    );
 }

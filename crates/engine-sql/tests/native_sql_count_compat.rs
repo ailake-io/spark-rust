@@ -23,10 +23,12 @@ async fn count_matches_spark_row_null_and_multi_expression_semantics() {
         .expect("Spark count forms should execute");
 
     let batch = &batches[0];
-    assert!(batch
-        .columns()
-        .iter()
-        .all(|column| column.data_type() == &DataType::Int64));
+    assert!(
+        batch
+            .columns()
+            .iter()
+            .all(|column| column.data_type() == &DataType::Int64)
+    );
     let counts = batch
         .columns()
         .iter()

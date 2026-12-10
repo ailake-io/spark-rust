@@ -1,4 +1,4 @@
-use engine_connect::{proto, ConnectSession};
+use engine_connect::{ConnectSession, proto};
 use std::collections::HashMap;
 
 fn sql_relation(query: &str) -> proto::Relation {

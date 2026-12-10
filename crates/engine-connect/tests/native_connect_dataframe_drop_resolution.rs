@@ -1,7 +1,7 @@
 use datafusion::arrow::array::Int32Array;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
-use engine_connect::{proto, ConnectSession};
+use engine_connect::{ConnectSession, proto};
 use std::sync::Arc;
 
 fn sql_relation(query: &str) -> proto::Relation {

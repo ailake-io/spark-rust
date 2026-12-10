@@ -386,9 +386,5 @@ fn exact_quantile(sorted_values: &[f64], percentile: f64) -> f64 {
 }
 
 fn scale_for_range(range: f64) -> f64 {
-    if range == 0.0 {
-        0.0
-    } else {
-        1.0 / range
-    }
+    if range == 0.0 { 0.0 } else { 1.0 / range }
 }

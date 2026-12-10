@@ -2,7 +2,7 @@ use datafusion::arrow::array::{
     Array, BinaryArray, Date32Array, Decimal128Array, Int32Array, StringArray, StructArray,
     Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
 };
-use engine_connect::{proto, ConnectSession};
+use engine_connect::{ConnectSession, proto};
 
 fn sql_relation(query: &str) -> proto::Relation {
     proto::Relation {

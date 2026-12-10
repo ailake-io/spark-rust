@@ -88,19 +88,53 @@ pub enum RandomForestError {
 impl fmt::Display for RandomForestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidNumTrees(value) => write!(f, "numTrees must be between 1 and {MAX_LOCAL_FOREST_TREES}, got {value}"),
-            Self::InvalidFeatureSubsetStrategy(value) => write!(f, "unsupported featureSubsetStrategy {value:?}; use auto, all, onethird, sqrt, log2, or a fraction in (0, 1]"),
-            Self::InvalidSubsamplingRate(value) => write!(f, "subsamplingRate must be finite and in (0, 1], got {value}"),
+            Self::InvalidNumTrees(value) => write!(
+                f,
+                "numTrees must be between 1 and {MAX_LOCAL_FOREST_TREES}, got {value}"
+            ),
+            Self::InvalidFeatureSubsetStrategy(value) => write!(
+                f,
+                "unsupported featureSubsetStrategy {value:?}; use auto, all, onethird, sqrt, log2, or a fraction in (0, 1]"
+            ),
+            Self::InvalidSubsamplingRate(value) => write!(
+                f,
+                "subsamplingRate must be finite and in (0, 1], got {value}"
+            ),
             Self::EmptyInput => write!(f, "RandomForestClassifier requires at least one row"),
-            Self::LabelCountMismatch { samples, labels } => write!(f, "received {samples} feature rows but {labels} labels"),
-            Self::InvalidLabel { sample, label } => write!(f, "label in row {sample} must be finite, got {label}"),
-            Self::DimensionMismatch { sample, expected, actual } => write!(f, "feature vector {sample} has {actual} dimensions, expected {expected}"),
-            Self::NonFiniteFeature { sample, feature } => write!(f, "feature {feature} in training row {sample} is not finite"),
-            Self::LocalInputTooLarge => write!(f, "local random-forest training exceeds configured row/cell limits"),
+            Self::LabelCountMismatch { samples, labels } => {
+                write!(f, "received {samples} feature rows but {labels} labels")
+            }
+            Self::InvalidLabel { sample, label } => {
+                write!(f, "label in row {sample} must be finite, got {label}")
+            }
+            Self::DimensionMismatch {
+                sample,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "feature vector {sample} has {actual} dimensions, expected {expected}"
+            ),
+            Self::NonFiniteFeature { sample, feature } => write!(
+                f,
+                "feature {feature} in training row {sample} is not finite"
+            ),
+            Self::LocalInputTooLarge => write!(
+                f,
+                "local random-forest training exceeds configured row/cell limits"
+            ),
             Self::NoClasses => write!(f, "RandomForestClassifier received no label classes"),
-            Self::TooManyClasses(value) => write!(f, "local RandomForestClassifier supports at most 1024 classes, got {value}"),
-            Self::PredictionDimensionMismatch { expected, actual } => write!(f, "prediction vector has {actual} dimensions, expected {expected}"),
-            Self::NonFinitePredictionFeature(feature) => write!(f, "prediction feature {feature} is not finite"),
+            Self::TooManyClasses(value) => write!(
+                f,
+                "local RandomForestClassifier supports at most 1024 classes, got {value}"
+            ),
+            Self::PredictionDimensionMismatch { expected, actual } => write!(
+                f,
+                "prediction vector has {actual} dimensions, expected {expected}"
+            ),
+            Self::NonFinitePredictionFeature(feature) => {
+                write!(f, "prediction feature {feature} is not finite")
+            }
             Self::DecisionTree(error) => write!(f, "decision tree training failed: {error}"),
         }
     }

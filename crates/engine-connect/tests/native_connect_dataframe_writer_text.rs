@@ -1,4 +1,4 @@
-use engine_connect::{proto, ConnectSession};
+use engine_connect::{ConnectSession, proto};
 use std::collections::HashMap;
 
 fn sql_relation(query: &str) -> proto::Relation {
@@ -110,9 +110,11 @@ async fn dataframe_writer_text_matches_spark_line_bytes_nulls_gzip_append_and_sc
         .expect("append adds another compressed text part");
     let parts = part_files(&compressed_path);
     assert_eq!(parts.len(), 2, "append preserves old part and adds one");
-    assert!(parts
-        .iter()
-        .all(|part| { std::fs::read(part).is_ok_and(|bytes| bytes.starts_with(&[0x1f, 0x8b])) }));
+    assert!(
+        parts.iter().all(|part| {
+            std::fs::read(part).is_ok_and(|bytes| bytes.starts_with(&[0x1f, 0x8b]))
+        })
+    );
     assert!(path.join("_SUCCESS").is_file());
 
     let empty_line_sep = session

@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use crate::{hashing_tf::murmur3_hash, HashingTerm, MlVector, SparseVector, VectorError};
+use crate::{HashingTerm, MlVector, SparseVector, VectorError, hashing_tf::murmur3_hash};
 
 /// One value from an input column supported by Spark's FeatureHasher.
 #[derive(Clone, Copy, Debug, PartialEq)]

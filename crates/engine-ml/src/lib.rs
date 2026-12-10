@@ -58,7 +58,7 @@ mod vector_indexer;
 mod vector_size_hint;
 mod vector_slicer;
 mod word2vec;
-pub use als::{ALSError, ALSModel, Rating, Recommendation, ALS};
+pub use als::{ALS, ALSError, ALSModel, Rating, Recommendation};
 pub use binarizer::{Binarizer, BinarizerError};
 pub use binary_classification_evaluator::{
     BinaryClassificationEvaluatorError, BinaryClassificationMetrics,
@@ -77,7 +77,7 @@ pub use clustering_evaluator::{
     MAX_CLUSTER_FEATURE_CELLS, MAX_LOCAL_CLUSTERING_ROWS, MAX_SILHOUETTE_OPERATIONS,
 };
 pub use count_vectorizer::{CountVectorizer, CountVectorizerError, CountVectorizerModel};
-pub use dct::{DCTError, DCT};
+pub use dct::{DCT, DCTError};
 pub use decision_tree::{
     DecisionTreeClassificationModel, DecisionTreeClassifier, DecisionTreeError,
     DecisionTreeImpurity, DecisionTreeRegressionModel, DecisionTreeRegressor, MAX_LOCAL_TREE_CELLS,
@@ -91,8 +91,8 @@ pub use gaussian_mixture::{
     GaussianMixtureModel, MAX_LOCAL_GMM_CELLS, MAX_LOCAL_GMM_DIMENSIONS, MAX_LOCAL_GMM_ITERATIONS,
     MAX_LOCAL_GMM_ROWS,
 };
-pub use hashing_tf::{murmur3_hash, HashingTF, HashingTFError, HashingTerm};
-pub use idf::{IDFError, IDFModel, IDF};
+pub use hashing_tf::{HashingTF, HashingTFError, HashingTerm, murmur3_hash};
+pub use idf::{IDF, IDFError, IDFModel};
 pub use imputer::{ImputationStrategy, Imputer, ImputerError, ImputerModel};
 pub use index_to_string::{IndexToString, IndexToStringError};
 pub use interaction::{Interaction, InteractionError, InteractionInput};
@@ -109,19 +109,20 @@ pub use normalizer::{Normalizer, NormalizerError};
 pub use one_hot_encoder::{
     OneHotEncoder, OneHotEncoderError, OneHotEncoderHandleInvalid, OneHotEncoderModel,
 };
-pub use pca::{PCAError, PCAModel, PCA};
+pub use pca::{PCA, PCAError, PCAModel};
 pub use polynomial_expansion::{PolynomialExpansion, PolynomialExpansionError};
 pub use prefix_span::{
-    FrequentSequence, PrefixSpan, PrefixSpanError, PrefixSpanModel, MAX_LOCAL_FREQUENT_PATTERNS,
-    MAX_LOCAL_INPUT_ITEMS, MAX_LOCAL_RECURSIVE_POSITIONS, MAX_LOCAL_SEARCH_STEPS,
+    FrequentSequence, MAX_LOCAL_FREQUENT_PATTERNS, MAX_LOCAL_INPUT_ITEMS,
+    MAX_LOCAL_RECURSIVE_POSITIONS, MAX_LOCAL_SEARCH_STEPS, PrefixSpan, PrefixSpanError,
+    PrefixSpanModel,
 };
 pub use quantile_discretizer::{
     QuantileDiscretizer, QuantileDiscretizerError, QuantileDiscretizerHandleInvalid,
     QuantileDiscretizerModel,
 };
 pub use random_forest::{
+    MAX_LOCAL_FOREST_TOTAL_CELLS, MAX_LOCAL_FOREST_TREE_CELLS, MAX_LOCAL_FOREST_TREES,
     RandomForestClassificationModel, RandomForestClassifier, RandomForestError,
-    MAX_LOCAL_FOREST_TOTAL_CELLS, MAX_LOCAL_FOREST_TREES, MAX_LOCAL_FOREST_TREE_CELLS,
 };
 pub use ranking_evaluator::{RankingEvaluatorError, RankingMetrics, RankingQuery};
 pub use regex_tokenizer::{RegexTokenizer, RegexTokenizerError};

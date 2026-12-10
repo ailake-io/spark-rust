@@ -1,5 +1,5 @@
 use datafusion::arrow::array::StringArray;
-use engine_connect::{proto, ConnectSession};
+use engine_connect::{ConnectSession, proto};
 use std::fs;
 use std::path::PathBuf;
 

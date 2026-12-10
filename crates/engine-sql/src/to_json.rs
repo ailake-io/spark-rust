@@ -5,7 +5,7 @@
 
 use datafusion::arrow::array::{Array, ArrayRef, MapArray, StringArray, StringBuilder};
 use datafusion::arrow::datatypes::{DataType, Field};
-use datafusion::arrow::json::writer::{make_encoder, EncoderOptions};
+use datafusion::arrow::json::writer::{EncoderOptions, make_encoder};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,

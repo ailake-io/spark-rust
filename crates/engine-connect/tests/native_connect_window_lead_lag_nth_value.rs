@@ -1,5 +1,5 @@
 use datafusion::arrow::array::{Array, Int32Array};
-use engine_connect::{proto, ConnectSession};
+use engine_connect::{ConnectSession, proto};
 
 fn attribute(name: &str) -> proto::Expression {
     proto::Expression {
@@ -99,7 +99,7 @@ fn window_alias(
 }
 
 fn full_rows_frame() -> proto::expression::window::WindowFrame {
-    use proto::expression::window::window_frame::{frame_boundary, FrameBoundary, FrameType};
+    use proto::expression::window::window_frame::{FrameBoundary, FrameType, frame_boundary};
     proto::expression::window::WindowFrame {
         frame_type: FrameType::Row as i32,
         lower: Some(Box::new(FrameBoundary {
@@ -356,8 +356,10 @@ async fn connect_window_nth_value_rejects_non_positive_offsets() {
             })
             .await
             .expect_err("Spark nth_value offsets are one-based and must be positive");
-        assert!(error
-            .to_string()
-            .contains("nth_value offset must be greater than zero"));
+        assert!(
+            error
+                .to_string()
+                .contains("nth_value offset must be greater than zero")
+        );
     }
 }

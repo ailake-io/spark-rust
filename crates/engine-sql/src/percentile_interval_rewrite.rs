@@ -400,14 +400,16 @@ impl ScalarUDFImpl for SparkIntervalLiteralTypeFunction {
 
     fn return_type(&self, argument_types: &[DataType]) -> Result<DataType> {
         match argument_types {
-            [DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64] => Ok(self.return_type.clone()),
+            [
+                DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64,
+            ] => Ok(self.return_type.clone()),
             [other] => Err(DataFusionError::Plan(format!(
                 "{} requires integer interval units, got {other}",
                 self.name

@@ -88,17 +88,23 @@ impl fmt::Display for ClusteringEvaluatorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyInput => write!(f, "clustering evaluation requires at least one row"),
-            Self::FeatureDimensionMismatch { row, expected, actual } => write!(
+            Self::FeatureDimensionMismatch {
+                row,
+                expected,
+                actual,
+            } => write!(
                 f,
                 "feature vector at row {row} has dimension {actual}; expected {expected}"
             ),
             Self::WeightLengthMismatch { rows, weights } => {
-                write!(f, "row count ({rows}) differs from weight count ({weights})")
+                write!(
+                    f,
+                    "row count ({rows}) differs from weight count ({weights})"
+                )
             }
-            Self::InvalidWeight { row } => write!(
-                f,
-                "weight at row {row} must be finite and non-negative"
-            ),
+            Self::InvalidWeight { row } => {
+                write!(f, "weight at row {row} must be finite and non-negative")
+            }
             Self::InvalidDistanceMeasure(value) => write!(
                 f,
                 "unsupported clustering distance measure {value:?}; expected squaredEuclidean or cosine"

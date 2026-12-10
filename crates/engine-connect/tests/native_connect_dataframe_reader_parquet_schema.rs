@@ -1,7 +1,7 @@
 use datafusion::arrow::array::{Int32Array, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
-use engine_connect::{proto, ConnectSession};
+use engine_connect::{ConnectSession, proto};
 use engine_sql::NativeSession;
 use std::fs;
 use std::path::PathBuf;
@@ -108,7 +108,9 @@ async fn connect_parquet_reader_rejects_unsupported_options() {
     let result = ConnectSession::new().execute_plan_batches(&request).await;
     let _ = fs::remove_dir_all(path);
     let error = result.expect_err("unsupported parquet options must be explicit errors");
-    assert!(error
-        .to_string()
-        .contains("Parquet reader options are not implemented"));
+    assert!(
+        error
+            .to_string()
+            .contains("Parquet reader options are not implemented")
+    );
 }

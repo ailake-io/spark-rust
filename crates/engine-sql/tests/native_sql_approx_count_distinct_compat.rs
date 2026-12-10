@@ -19,10 +19,12 @@ async fn approx_count_distinct_matches_spark_small_cardinality_and_null_rules() 
 
     let batch = &batches[0];
     assert_eq!(batch.num_rows(), 1);
-    assert!(batch
-        .columns()
-        .iter()
-        .all(|column| column.data_type() == &DataType::Int64));
+    assert!(
+        batch
+            .columns()
+            .iter()
+            .all(|column| column.data_type() == &DataType::Int64)
+    );
     for (column, expected) in [(0, 3), (1, 3), (2, 0)] {
         let actual = batch
             .column(column)

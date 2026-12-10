@@ -6,10 +6,10 @@ use base64::Engine as _;
 use bigdecimal::{BigDecimal, RoundingMode};
 use chrono::NaiveDate;
 use datafusion::arrow::array::{
-    new_empty_array, new_null_array, Array, ArrayRef, BinaryBuilder, BooleanArray, Date32Array,
-    Decimal128Array, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, Int8Array,
-    LargeStringArray, ListArray, MapArray, StringArray, StringBuilder, StringViewArray,
-    StructArray, Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
+    Array, ArrayRef, BinaryBuilder, BooleanArray, Date32Array, Decimal128Array, Float32Array,
+    Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeStringArray, ListArray,
+    MapArray, StringArray, StringBuilder, StringViewArray, StructArray, Time64MicrosecondArray,
+    Time64NanosecondArray, TimestampMicrosecondArray, new_empty_array, new_null_array,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::datatypes::{DataType, Field, Fields, TimeUnit};
@@ -1819,7 +1819,7 @@ impl<'a> DdlParser<'a> {
 #[cfg(test)]
 mod tests {
     use super::{
-        normalize_unquoted_control_chars, parse_json_value, parse_spark_json_schema, JsonSchema,
+        JsonSchema, normalize_unquoted_control_chars, parse_json_value, parse_spark_json_schema,
     };
     use serde_json::json;
 

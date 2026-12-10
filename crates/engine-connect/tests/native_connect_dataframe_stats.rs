@@ -2,7 +2,7 @@ use datafusion::arrow::array::{Array, Float64Array, Int32Array, ListArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::record_batch::RecordBatch;
-use engine_connect::{proto, ConnectSession};
+use engine_connect::{ConnectSession, proto};
 use std::sync::Arc;
 
 fn sql_relation(query: &str) -> proto::Relation {

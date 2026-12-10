@@ -1,5 +1,5 @@
 use datafusion::arrow::array::{Array, Int32Array, ListArray, StringArray};
-use engine_connect::{proto, ConnectSession};
+use engine_connect::{ConnectSession, proto};
 
 #[tokio::test]
 async fn connect_concat_preserves_array_type_and_spark_null_behavior() {

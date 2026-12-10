@@ -10,7 +10,7 @@
 //! need parity work.
 
 use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive};
-use datafusion::arrow::array::{new_empty_array, Array, ArrayRef};
+use datafusion::arrow::array::{Array, ArrayRef, new_empty_array};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, IntervalDayTimeType, IntervalUnit};
 use datafusion::common::{DataFusionError, Result, ScalarValue};

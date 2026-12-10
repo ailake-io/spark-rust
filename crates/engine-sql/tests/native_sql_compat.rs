@@ -102,9 +102,11 @@ async fn local_sql_outer_generators_preserve_null_and_empty_arrays() {
         batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
         2
     );
-    assert!(batches
-        .iter()
-        .all(|batch| { (0..batch.num_rows()).all(|row| batch.column(0).is_null(row)) }));
+    assert!(
+        batches
+            .iter()
+            .all(|batch| { (0..batch.num_rows()).all(|row| batch.column(0).is_null(row)) })
+    );
 
     let batches = session
         .sql("SELECT posexplode_outer(values) FROM (SELECT CAST(NULL AS ARRAY<INT>) AS values UNION ALL SELECT array() AS values)")

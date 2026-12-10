@@ -6,16 +6,16 @@
 
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, TimeZone, Timelike};
 use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
-use datafusion::common::types::{logical_date, logical_string, NativeType};
-use datafusion::common::{utils::take_function_args, DataFusionError, Result, ScalarValue};
+use datafusion::common::types::{NativeType, logical_date, logical_string};
+use datafusion::common::{DataFusionError, Result, ScalarValue, utils::take_function_args};
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::{
     Coercion, ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
     Signature, TypeSignature, TypeSignatureClass, Volatility,
 };
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TruncUnit {

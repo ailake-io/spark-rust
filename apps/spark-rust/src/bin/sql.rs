@@ -1,4 +1,4 @@
-use engine_sql::{col, lit, NativeSession, SparkSessionOptions};
+use engine_sql::{NativeSession, SparkSessionOptions, col, lit};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {

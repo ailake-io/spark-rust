@@ -18,14 +18,14 @@ mod array_union;
 mod bround;
 mod byte_lengths;
 mod cardinality;
-mod concat;
 mod collect_aggregates;
+mod concat;
 mod conv;
 mod count_distinct;
 mod date_trunc;
 mod decode;
-mod encode;
 mod empty_map_rewrite;
+mod encode;
 mod exists_lambda_rewrite;
 mod find_in_set;
 mod first_last;
@@ -6183,7 +6183,8 @@ impl ScalarUDFImpl for ConvertTimezoneFunction {
                     ));
                 }
                 let local_source = scalar_to_local_datetime(source_value, &session_timezone)?;
-                let epoch_micros = convert_timezone_local_to_utc_micros(&local_source, &source_zone)?;
+                let epoch_micros =
+                    convert_timezone_local_to_utc_micros(&local_source, &source_zone)?;
                 let instant =
                     chrono::DateTime::from_timestamp_micros(epoch_micros).ok_or_else(|| {
                         DataFusionError::Execution(
@@ -6227,9 +6228,7 @@ fn convert_timezone_local_to_utc_micros(
             .from_local_datetime(local)
             .single()
             .map(|timestamp| timestamp.timestamp_micros())
-            .ok_or_else(|| {
-                DataFusionError::Execution("invalid timezone offset".into())
-            });
+            .ok_or_else(|| DataFusionError::Execution("invalid timezone offset".into()));
     }
     let timezone = timezone_name.parse::<Tz>().map_err(|_| {
         DataFusionError::Execution(format!("invalid timezone identifier: {timezone_name}"))
@@ -6240,20 +6239,28 @@ fn convert_timezone_local_to_utc_micros(
         chrono::LocalResult::None => {
             let before_local = local
                 .checked_sub_signed(chrono::TimeDelta::days(1))
-                .ok_or_else(|| DataFusionError::Execution("local timestamp is out of range".into()))?;
+                .ok_or_else(|| {
+                    DataFusionError::Execution("local timestamp is out of range".into())
+                })?;
             let after_local = local
                 .checked_add_signed(chrono::TimeDelta::days(1))
-                .ok_or_else(|| DataFusionError::Execution("local timestamp is out of range".into()))?;
+                .ok_or_else(|| {
+                    DataFusionError::Execution("local timestamp is out of range".into())
+                })?;
             let before_offset = timezone
                 .from_local_datetime(&before_local)
                 .earliest()
                 .map(|timestamp| timestamp.offset().fix().local_minus_utc())
-                .ok_or_else(|| DataFusionError::Execution("could not resolve timezone before DST gap".into()))?;
+                .ok_or_else(|| {
+                    DataFusionError::Execution("could not resolve timezone before DST gap".into())
+                })?;
             let after_offset = timezone
                 .from_local_datetime(&after_local)
                 .earliest()
                 .map(|timestamp| timestamp.offset().fix().local_minus_utc())
-                .ok_or_else(|| DataFusionError::Execution("could not resolve timezone after DST gap".into()))?;
+                .ok_or_else(|| {
+                    DataFusionError::Execution("could not resolve timezone after DST gap".into())
+                })?;
             let gap_seconds = after_offset - before_offset;
             if gap_seconds <= 0 {
                 return Err(DataFusionError::Execution(
@@ -6262,7 +6269,9 @@ fn convert_timezone_local_to_utc_micros(
             }
             let shifted_local = local
                 .checked_add_signed(chrono::TimeDelta::seconds(i64::from(gap_seconds)))
-                .ok_or_else(|| DataFusionError::Execution("shifted timestamp is out of range".into()))?;
+                .ok_or_else(|| {
+                    DataFusionError::Execution("shifted timestamp is out of range".into())
+                })?;
             match timezone.from_local_datetime(&shifted_local) {
                 chrono::LocalResult::Single(timestamp) => Ok(timestamp.timestamp_micros()),
                 chrono::LocalResult::Ambiguous(earlier, _) => Ok(earlier.timestamp_micros()),
@@ -8934,8 +8943,8 @@ impl ScalarUDFImpl for MakeTimestampFunction {
         // Spark's date/time overload is `MakeTimestampFromDateTime`, whose result is
         // always TIMESTAMP_LTZ. Only the numeric year/month/day overload follows
         // spark.sql.timestampType.
-        let timestamp_type_ntz = arg_types.len() > 3
-            && self.timestamp_type_ntz.load(Ordering::Relaxed);
+        let timestamp_type_ntz =
+            arg_types.len() > 3 && self.timestamp_type_ntz.load(Ordering::Relaxed);
         Ok(datafusion::arrow::datatypes::DataType::Timestamp(
             datafusion::arrow::datatypes::TimeUnit::Microsecond,
             if timestamp_type_ntz {
@@ -13748,9 +13757,8 @@ impl ScalarUDFImpl for SparkArrayPositionFunction {
                 "array_position expects an array as its first argument, got NULL".into(),
             ));
         }
-        let nullable = array.is_nullable()
-            || element.is_nullable()
-            || element.data_type() == &DataType::Null;
+        let nullable =
+            array.is_nullable() || element.is_nullable() || element.data_type() == &DataType::Null;
         Ok(std::sync::Arc::new(
             datafusion::arrow::datatypes::Field::new(
                 "array_position",
@@ -17028,9 +17036,7 @@ impl NativeSession {
             AggregateUDF::new_from_impl(spark_avg::SparkAvgFunction::new()).with_aliases(["mean"]),
         );
         context.deregister_udaf("try_avg");
-        context.register_udaf(AggregateUDF::new_from_impl(
-            try_avg::TryAvgFunction::new(),
-        ));
+        context.register_udaf(AggregateUDF::new_from_impl(try_avg::TryAvgFunction::new()));
         // Spark exposes `variance` as an alias of sample variance. DataFusion
         // registers `var`/`var_samp` but omits this Spark SQL name.
         context.deregister_udaf("var");
@@ -17043,10 +17049,8 @@ impl NativeSession {
         // Spark also exposes `std` as a sample-standard-deviation alias.
         context.deregister_udaf("stddev");
         context.register_udaf(
-            AggregateUDF::new_from_impl(
-                datafusion::functions_aggregate::stddev::Stddev::new(),
-            )
-            .with_aliases(["std"]),
+            AggregateUDF::new_from_impl(datafusion::functions_aggregate::stddev::Stddev::new())
+                .with_aliases(["std"]),
         );
         context.register_udf(ScalarUDF::new_from_impl(like::LikeFunction::new()));
         // Spark concat supports string/numeric, binary and array inputs; the
@@ -18614,8 +18618,7 @@ impl NativeSession {
         let query =
             exists_lambda_rewrite::rewrite_exists_lambda(query).unwrap_or_else(|| query.into());
         let query = empty_map_rewrite::rewrite_empty_map_calls(&query).unwrap_or(query);
-        let query =
-            array_position_rewrite::rewrite_array_position_calls(&query).unwrap_or(query);
+        let query = array_position_rewrite::rewrite_array_position_calls(&query).unwrap_or(query);
         let query = spark_timestamp_cast::normalize_bare_timestamp_casts(&query).unwrap_or(query);
         let mut registered_map_columns = std::collections::HashMap::new();
         let mut registered_temporal_columns = std::collections::HashMap::new();
@@ -19178,12 +19181,10 @@ impl NativeQuery {
                     "min" if numeric || textual => aggregate_functions::min(col(name)),
                     "max" if numeric || textual => aggregate_functions::max(col(name)),
                     "count_distinct" if supported => aggregate_functions::count_distinct(col(name)),
-                    "approx_count_distinct" if supported => {
-                        AggregateUDF::new_from_impl(
-                            approx_count_distinct::ApproxCountDistinctFunction::new(),
-                        )
-                        .call(vec![col(name)])
-                    }
+                    "approx_count_distinct" if supported => AggregateUDF::new_from_impl(
+                        approx_count_distinct::ApproxCountDistinctFunction::new(),
+                    )
+                    .call(vec![col(name)]),
                     _ if percentile.is_some() && supported => {
                         let sort = Sort::new(numeric_value, true, true);
                         aggregate_functions::approx_percentile_cont(
@@ -19445,9 +19446,8 @@ impl NativeQuery {
         match format.to_ascii_lowercase().as_str() {
             "parquet" => self.0.clone().write_parquet(path, options, None).await,
             "csv" => {
-                let csv_options = csv_options.unwrap_or_else(|| {
-                    CsvOptions::default().with_has_header(false)
-                });
+                let csv_options =
+                    csv_options.unwrap_or_else(|| CsvOptions::default().with_has_header(false));
                 self.0
                     .clone()
                     .write_csv(path, options, Some(csv_options))

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use datafusion::arrow::array::{Array, Int32Array, StringViewArray};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::ScalarValue;
-use engine_connect::{proto, ConnectSession};
+use engine_connect::{ConnectSession, proto};
 
 fn sql_relation(query: &str) -> proto::Relation {
     proto::Relation {

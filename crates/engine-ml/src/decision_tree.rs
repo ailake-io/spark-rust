@@ -119,10 +119,15 @@ impl fmt::Display for DecisionTreeError {
                 write!(f, "minInstancesPerNode must be greater than zero")
             }
             Self::InvalidMinInfoGain(value) => {
-                write!(f, "minInfoGain must be finite and non-negative, got {value}")
+                write!(
+                    f,
+                    "minInfoGain must be finite and non-negative, got {value}"
+                )
             }
             Self::NoClasses => write!(f, "DecisionTreeClassifier received no label classes"),
-            Self::ModelTaskMismatch => write!(f, "decision-tree model node does not match its task"),
+            Self::ModelTaskMismatch => {
+                write!(f, "decision-tree model node does not match its task")
+            }
             Self::TooManyClasses(value) => write!(
                 f,
                 "DecisionTreeClassifier received {value} classes; local limit is {MAX_LOCAL_TREE_CLASSES}"
@@ -147,7 +152,10 @@ impl fmt::Display for DecisionTreeError {
                 write!(f, "prediction feature {feature} is not finite")
             }
             Self::NonFiniteRegressionResult => {
-                write!(f, "DecisionTreeRegressor produced a non-finite local result")
+                write!(
+                    f,
+                    "DecisionTreeRegressor produced a non-finite local result"
+                )
             }
         }
     }
@@ -542,7 +550,7 @@ impl DecisionTreeClassificationModel {
             match node {
                 TreeNode::Leaf { probabilities, .. } => return Ok(probabilities.clone()),
                 TreeNode::RegressionLeaf { .. } => {
-                    return Err(DecisionTreeError::ModelTaskMismatch)
+                    return Err(DecisionTreeError::ModelTaskMismatch);
                 }
                 TreeNode::Split {
                     feature,
@@ -581,7 +589,7 @@ impl DecisionTreeClassificationModel {
                     return Ok(counts.iter().map(|&count| count as f64).collect());
                 }
                 TreeNode::RegressionLeaf { .. } => {
-                    return Err(DecisionTreeError::ModelTaskMismatch)
+                    return Err(DecisionTreeError::ModelTaskMismatch);
                 }
                 TreeNode::Split {
                     feature,
@@ -1050,11 +1058,7 @@ fn probabilities(counts: &[usize]) -> Vec<f64> {
 }
 
 fn canonical_zero(value: f64) -> f64 {
-    if value == 0.0 {
-        0.0
-    } else {
-        value
-    }
+    if value == 0.0 { 0.0 } else { value }
 }
 
 fn midpoint(lower: f64, upper: f64) -> f64 {
@@ -1064,11 +1068,7 @@ fn midpoint(lower: f64, upper: f64) -> f64 {
     } else {
         lower * 0.5 + upper * 0.5
     };
-    if value >= upper {
-        lower
-    } else {
-        value
-    }
+    if value >= upper { lower } else { value }
 }
 
 fn vector_size(vector: &MlVector) -> usize {

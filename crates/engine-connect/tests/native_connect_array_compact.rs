@@ -1,5 +1,5 @@
 use datafusion::arrow::array::{Array, ListArray};
-use engine_connect::{proto, ConnectSession};
+use engine_connect::{ConnectSession, proto};
 
 fn sql_relation(query: &str) -> proto::Relation {
     proto::Relation {
@@ -75,12 +75,14 @@ async fn connect_array_compact_removes_null_elements_and_preserves_null_array() 
     assert_eq!(output.len(), 2);
     assert!(!output.is_null(0));
     assert!(!output.is_null(1));
-    assert!(batch
-        .column(1)
-        .as_any()
-        .downcast_ref::<ListArray>()
-        .expect("array_compact returns ARRAY")
-        .is_null(0));
+    assert!(
+        batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .expect("array_compact returns ARRAY")
+            .is_null(0)
+    );
     let nested = batch
         .column(2)
         .as_any()

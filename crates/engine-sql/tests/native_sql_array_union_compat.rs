@@ -35,12 +35,14 @@ async fn array_union_preserves_first_occurrence_order_and_nulls() {
     assert!(values.is_null(1));
     assert_eq!(values.value(2), 2);
     assert_eq!(values.value(3), 3);
-    assert!(batch
-        .column(1)
-        .as_any()
-        .downcast_ref::<ListArray>()
-        .expect("array_union returns ARRAY")
-        .is_null(0));
+    assert!(
+        batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .expect("array_union returns ARRAY")
+            .is_null(0)
+    );
 }
 
 #[tokio::test]

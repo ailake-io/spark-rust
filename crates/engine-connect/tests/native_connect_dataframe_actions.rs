@@ -1,5 +1,5 @@
 use datafusion::arrow::array::{Array, Float64Array, Int32Array};
-use engine_connect::{proto, ConnectSession};
+use engine_connect::{ConnectSession, proto};
 
 fn sql_relation(query: &str) -> proto::Relation {
     proto::Relation {
@@ -209,13 +209,15 @@ async fn dataframe_na_fill_handles_typed_nulls_and_nan_in_selected_columns() {
         .downcast_ref::<Int32Array>()
         .expect("INT column remains INT");
     assert_eq!(integer.value(0), 9);
-    assert!(integer_batch
-        .column(1)
-        .as_any()
-        .downcast_ref::<Float64Array>()
-        .expect("DOUBLE column remains DOUBLE")
-        .value(0)
-        .is_nan());
+    assert!(
+        integer_batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("DOUBLE column remains DOUBLE")
+            .value(0)
+            .is_nan()
+    );
 
     let double_batches = fill_plan(
         "value",
@@ -226,12 +228,14 @@ async fn dataframe_na_fill_handles_typed_nulls_and_nan_in_selected_columns() {
     )
     .await;
     let double_batch = &double_batches[0];
-    assert!(double_batch
-        .column(0)
-        .as_any()
-        .downcast_ref::<Int32Array>()
-        .expect("unselected INT column remains INT")
-        .is_null(0));
+    assert!(
+        double_batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .expect("unselected INT column remains INT")
+            .is_null(0)
+    );
     assert_eq!(
         double_batch
             .column(1)

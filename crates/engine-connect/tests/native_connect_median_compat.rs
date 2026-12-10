@@ -1,6 +1,6 @@
 use datafusion::arrow::array::{Array, Decimal128Array, Float64Array};
 use datafusion::arrow::datatypes::DataType;
-use engine_connect::{proto, ConnectSession};
+use engine_connect::{ConnectSession, proto};
 
 fn sql_relation(query: &str) -> proto::Relation {
     proto::Relation {

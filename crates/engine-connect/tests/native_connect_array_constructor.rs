@@ -1,5 +1,5 @@
 use datafusion::arrow::array::{Array, Float64Array, Int32Array, Int64Array, ListArray};
-use engine_connect::{proto, ConnectSession};
+use engine_connect::{ConnectSession, proto};
 
 fn sql_relation(query: &str) -> proto::Relation {
     proto::Relation {

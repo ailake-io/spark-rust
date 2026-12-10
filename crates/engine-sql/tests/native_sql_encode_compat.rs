@@ -21,9 +21,11 @@ async fn encode_uses_spark_4_strict_charset_semantics() {
         .collect()
         .await
         .expect_err("non-canonical aliases must fail by default");
-    assert!(error
-        .to_string()
-        .contains("INVALID_PARAMETER_VALUE.CHARSET"));
+    assert!(
+        error
+            .to_string()
+            .contains("INVALID_PARAMETER_VALUE.CHARSET")
+    );
 
     let batches = session
         .sql("SELECT encode('', 'UTF-16') AS empty, encode('A', 'UTF-16') AS non_empty")
@@ -62,9 +64,11 @@ async fn encode_uses_spark_4_strict_charset_semantics() {
         .collect()
         .await
         .expect_err("non-canonical aliases must fail by default");
-    assert!(error
-        .to_string()
-        .contains("INVALID_PARAMETER_VALUE.CHARSET"));
+    assert!(
+        error
+            .to_string()
+            .contains("INVALID_PARAMETER_VALUE.CHARSET")
+    );
 
     session
         .set_spark_config("spark.sql.legacy.codingErrorAction", "true")

@@ -47,7 +47,9 @@ async fn date_format_ntz_preserves_java_datetime_fields_and_rejects_zone_fields(
         .collect()
         .await
         .expect_err("NTZ does not carry a timezone for XXX formatting");
-    assert!(error
-        .to_string()
-        .contains("requires a timestamp with timezone"));
+    assert!(
+        error
+            .to_string()
+            .contains("requires a timestamp with timezone")
+    );
 }

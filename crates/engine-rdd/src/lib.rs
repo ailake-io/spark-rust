@@ -119,8 +119,7 @@ impl<K: PartialOrd + 'static, T> Ord for OrderedHeapEntry<K, T> {
         } else {
             key_order.reverse()
         };
-        key_order
-            .then_with(|| self.ordinal.cmp(&other.ordinal))
+        key_order.then_with(|| self.ordinal.cmp(&other.ordinal))
     }
 }
 
@@ -875,10 +874,7 @@ where
         // but that tolerance cannot make a negative value valid through this
         // public RDD API. The upper tolerance applies only to BernoulliSampler.
         let above_spark_bernoulli_tolerance = !with_replacement && fraction > 1.0 + 1e-6;
-        if !fraction.is_finite()
-            || fraction < 0.0
-            || above_spark_bernoulli_tolerance
-        {
+        if !fraction.is_finite() || fraction < 0.0 || above_spark_bernoulli_tolerance {
             return Err(RddError::InvalidSamplingFraction);
         }
         let parent = self.clone();
@@ -1040,11 +1036,7 @@ where
                             .max(previous);
                             while boundary > 0
                                 && boundary < length
-                                && spark_order(
-                                    &values[boundary - 1].0,
-                                    &values[boundary].0,
-                                )
-                                .is_eq()
+                                && spark_order(&values[boundary - 1].0, &values[boundary].0).is_eq()
                             {
                                 boundary += 1;
                             }
@@ -2163,7 +2155,10 @@ where
                 ordinal = ordinal.saturating_add(1);
                 if smallest.len() < count {
                     smallest.push(entry);
-                } else if smallest.peek().is_some_and(|current| entry.cmp(current).is_lt()) {
+                } else if smallest
+                    .peek()
+                    .is_some_and(|current| entry.cmp(current).is_lt())
+                {
                     smallest.pop();
                     smallest.push(entry);
                 }
@@ -3898,11 +3893,8 @@ where
                                 .max(previous);
                                 while boundary > 0
                                     && boundary < length
-                                    && spark_order(
-                                        &sorted[boundary - 1].0,
-                                        &sorted[boundary].0,
-                                    )
-                                    .is_eq()
+                                    && spark_order(&sorted[boundary - 1].0, &sorted[boundary].0)
+                                        .is_eq()
                                 {
                                     boundary += 1;
                                 }
@@ -3938,10 +3930,7 @@ where
 {
     /// Spark-compatible partitioning for Float keys. This explicit API is
     /// needed because Rust f32 does not implement Hash or Eq.
-    pub fn partition_by_spark_hash(
-        &self,
-        partitions: usize,
-    ) -> Result<Self, RddError> {
+    pub fn partition_by_spark_hash(&self, partitions: usize) -> Result<Self, RddError> {
         let hash_partitioner = HashPartitioner::new(partitions)?;
         partition_pairs_by_spark_hash(self, partitions, move |key| {
             hash_partitioner.get_partition_f32(*key)
@@ -3955,10 +3944,7 @@ where
 {
     /// Spark-compatible partitioning for Double keys. This explicit API is
     /// needed because Rust f64 does not implement Hash or Eq.
-    pub fn partition_by_spark_hash(
-        &self,
-        partitions: usize,
-    ) -> Result<Self, RddError> {
+    pub fn partition_by_spark_hash(&self, partitions: usize) -> Result<Self, RddError> {
         let hash_partitioner = HashPartitioner::new(partitions)?;
         partition_pairs_by_spark_hash(self, partitions, move |key| {
             hash_partitioner.get_partition_f64(*key)
@@ -4247,12 +4233,28 @@ fn spark_tuple2_hash_code(value: &dyn std::any::Any) -> Option<i32> {
     }
 
     tuple_hashes!(
-        (i32, i32), (i32, i64), (i64, i32), (i64, i64),
-        (i32, String), (String, i32), (i64, String), (String, i64),
-        (String, String), (i32, &'static str), (&'static str, i32),
-        (i64, &'static str), (&'static str, i64), (&'static str, &'static str),
-        (bool, i32), (i32, bool), (bool, String), (String, bool),
-        (char, i32), (i32, char), (char, String), (String, char)
+        (i32, i32),
+        (i32, i64),
+        (i64, i32),
+        (i64, i64),
+        (i32, String),
+        (String, i32),
+        (i64, String),
+        (String, i64),
+        (String, String),
+        (i32, &'static str),
+        (&'static str, i32),
+        (i64, &'static str),
+        (&'static str, i64),
+        (&'static str, &'static str),
+        (bool, i32),
+        (i32, bool),
+        (bool, String),
+        (String, bool),
+        (char, i32),
+        (i32, char),
+        (char, String),
+        (String, char)
     );
     None
 }

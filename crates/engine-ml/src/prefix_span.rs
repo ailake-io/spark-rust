@@ -73,14 +73,12 @@ impl fmt::Display for PrefixSpanError {
             Self::InvalidMinSupport(value) => {
                 write!(f, "minSupport must be in [0, 1], got {value}")
             }
-            Self::InvalidMaxPatternLength(value) => write!(
-                f,
-                "maxPatternLength must be greater than zero, got {value}"
-            ),
-            Self::InvalidMaxLocalProjDbSize(value) => write!(
-                f,
-                "maxLocalProjDBSize must be nonnegative, got {value}"
-            ),
+            Self::InvalidMaxPatternLength(value) => {
+                write!(f, "maxPatternLength must be greater than zero, got {value}")
+            }
+            Self::InvalidMaxLocalProjDbSize(value) => {
+                write!(f, "maxLocalProjDBSize must be nonnegative, got {value}")
+            }
             Self::LocalInputTooLarge(value) => write!(
                 f,
                 "local PrefixSpan input has {value} items; limit is {MAX_LOCAL_INPUT_ITEMS}"

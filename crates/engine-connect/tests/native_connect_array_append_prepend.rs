@@ -1,5 +1,5 @@
 use datafusion::arrow::array::{Array, Int32Array, ListArray};
-use engine_connect::{proto, ConnectSession};
+use engine_connect::{ConnectSession, proto};
 
 fn sql_relation(query: &str) -> proto::Relation {
     proto::Relation {
@@ -59,17 +59,11 @@ async fn connect_array_append_and_prepend_preserve_order_and_nulls() {
                         ),
                         function(
                             "array_append",
-                            vec![
-                                attribute("values"),
-                                attribute("wide_appended"),
-                            ],
+                            vec![attribute("values"), attribute("wide_appended")],
                         ),
                         function(
                             "array_prepend",
-                            vec![
-                                attribute("values"),
-                                attribute("wide_prepended"),
-                            ],
+                            vec![attribute("values"), attribute("wide_prepended")],
                         ),
                     ],
                 },

@@ -1,6 +1,6 @@
 use datafusion::arrow::array::Int64Array;
 use datafusion::arrow::datatypes::DataType;
-use engine_connect::{proto, ConnectSession};
+use engine_connect::{ConnectSession, proto};
 
 fn sql_relation(query: &str) -> proto::Relation {
     proto::Relation {
@@ -88,10 +88,12 @@ async fn connect_count_multiple_arguments_requires_every_value_non_null() {
 
     let batch = &batches[0];
     assert_eq!(batch.num_rows(), 1);
-    assert!(batch
-        .columns()
-        .iter()
-        .all(|column| column.data_type() == &DataType::Int64));
+    assert!(
+        batch
+            .columns()
+            .iter()
+            .all(|column| column.data_type() == &DataType::Int64)
+    );
     let counts = batch
         .columns()
         .iter()

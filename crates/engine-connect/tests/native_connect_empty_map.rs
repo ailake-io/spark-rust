@@ -1,6 +1,6 @@
 use datafusion::arrow::array::{Array, MapArray};
 use datafusion::arrow::datatypes::DataType;
-use engine_connect::{proto, ConnectSession};
+use engine_connect::{ConnectSession, proto};
 
 fn empty_map_function(name: &str) -> proto::Expression {
     proto::Expression {

@@ -1,6 +1,6 @@
 use datafusion::arrow::array::{Array, Decimal128Array};
 use datafusion::arrow::datatypes::DataType;
-use engine_connect::{proto, ConnectSession};
+use engine_connect::{ConnectSession, proto};
 
 #[tokio::test]
 async fn connect_avg_preserves_precision_for_large_decimals() {
