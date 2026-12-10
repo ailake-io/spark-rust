@@ -1,5 +1,5 @@
 use datafusion::arrow::array::{
-    Decimal128Array, Float64Array, Int32Array, Int64Array, StringArray,
+    Array, Decimal128Array, Float64Array, Int32Array, Int64Array, StringArray,
 };
 use datafusion::arrow::datatypes::DataType;
 use engine_connect::{ConnectSession, proto};
@@ -232,4 +232,46 @@ async fn bround_resolves_and_preserves_spark_types_through_connect() {
             .value(0),
         234
     );
+}
+
+#[tokio::test]
+async fn repeat_resolves_through_connect_and_propagates_nulls() {
+    let project = proto::Relation {
+        common: None,
+        rel_type: Some(proto::relation::RelType::Project(Box::new(
+            proto::Project {
+                input: Some(Box::new(sql_relation(
+                    "SELECT text, count FROM VALUES \
+                        ('é', CAST(2 AS INT)), \
+                        ('x', CAST(-1 AS INT)), \
+                        (CAST(NULL AS STRING), CAST(1 AS INT)), \
+                        ('x', CAST(NULL AS INT)) \
+                     AS input(text, count)",
+                ))),
+                expressions: vec![function(
+                    "repeat",
+                    vec![attribute("text"), attribute("count")],
+                )],
+            },
+        ))),
+    };
+    let batches = ConnectSession::new()
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(proto::Plan {
+                op_type: Some(proto::plan::OpType::Root(project)),
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("repeat should resolve through Connect");
+
+    let output = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("repeat returns STRING");
+    assert_eq!(output.value(0), "éé");
+    assert_eq!(output.value(1), "");
+    assert!(output.is_null(2));
+    assert!(output.is_null(3));
 }
