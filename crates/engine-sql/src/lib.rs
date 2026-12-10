@@ -16992,6 +16992,7 @@ impl NativeSession {
         let session_timezone = options.time_zone.clone();
         let mut config = SessionConfig::new()
             .set_str("datafusion.sql_parser.dialect", "Spark")
+            .set_bool("datafusion.sql_parser.parse_float_as_decimal", true)
             .set_str("datafusion.sql_parser.default_null_ordering", "nulls_min")
             .set_bool(
                 "datafusion.execution.enable_ansi_mode",

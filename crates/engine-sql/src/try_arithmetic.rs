@@ -3,8 +3,8 @@
 //! The functions use checked scalar arithmetic and turn arithmetic failures
 //! (including divide-by-zero) into SQL NULL, matching Catalyst's TRY eval
 //! mode. This initial implementation covers signed integer and floating
-//! inputs; decimal precision rules, ANSI intervals, and date/timestamp
-//! coercions still need dedicated parity work.
+//! inputs. `try_divide` also accepts DECIMAL and converts it to DOUBLE as
+//! Spark does; interval and date/timestamp coercions still need parity work.
 
 use datafusion::arrow::array::{new_empty_array, Array, ArrayRef};
 use datafusion::arrow::compute::cast;
@@ -70,9 +70,15 @@ impl TryArithmeticFunction {
                 types.len()
             )));
         };
-        if !is_supported_numeric(left) || !is_supported_numeric(right) {
+        let supported = if self.kind == ArithmeticKind::Divide {
+            (is_supported_numeric(left) || is_supported_decimal(left))
+                && (is_supported_numeric(right) || is_supported_decimal(right))
+        } else {
+            is_supported_numeric(left) && is_supported_numeric(right)
+        };
+        if !supported {
             return Err(DataFusionError::Plan(format!(
-                "{} accepts signed integer and floating-point arguments in the current native implementation, got {left} and {right}",
+                "{} does not support argument types {left} and {right} in the current native implementation",
                 self.kind.name()
             )));
         }
@@ -219,6 +225,16 @@ fn is_supported_numeric(data_type: &DataType) -> bool {
             | DataType::Int64
             | DataType::Float32
             | DataType::Float64
+    )
+}
+
+fn is_supported_decimal(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Decimal32(..)
+            | DataType::Decimal64(..)
+            | DataType::Decimal128(..)
+            | DataType::Decimal256(..)
     )
 }
 

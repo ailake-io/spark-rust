@@ -1,4 +1,4 @@
-use datafusion::arrow::array::{Array, Date32Array, Int32Array, Int64Array, StringArray};
+use datafusion::arrow::array::{Array, Date32Array, Int32Array, StringArray};
 use datafusion::arrow::datatypes::DataType;
 use engine_sql::NativeSession;
 
@@ -55,7 +55,7 @@ async fn local_sql_explode_and_posexplode_expand_rows() {
     let values = values[0]
         .column(0)
         .as_any()
-        .downcast_ref::<Int64Array>()
+        .downcast_ref::<Int32Array>()
         .expect("integer output");
     assert_eq!(values.values(), &[10, 20]);
 
@@ -82,7 +82,7 @@ async fn local_sql_explode_and_posexplode_expand_rows() {
     let col = batch
         .column(1)
         .as_any()
-        .downcast_ref::<Int64Array>()
+        .downcast_ref::<Int32Array>()
         .expect("value output");
     assert_eq!(pos.values(), &[0, 1]);
     assert_eq!(col.values(), &[10, 20]);
@@ -149,7 +149,7 @@ async fn local_sql_map_explode_expands_key_and_value_columns() {
     let values = batches[0]
         .column(1)
         .as_any()
-        .downcast_ref::<Int64Array>()
+        .downcast_ref::<Int32Array>()
         .expect("map value output");
     assert_eq!(values.value(0), 1);
 }
