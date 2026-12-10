@@ -1316,6 +1316,459 @@ impl ConnectSession {
         }
     }
 
+    /// Resolve um nome de `spark.catalog.*`: view temporária primeiro, depois o catálogo.
+    async fn resolve_catalog_object(
+        &self,
+        table_name: &str,
+        database: Option<&str>,
+    ) -> Result<Option<CatalogObject>, ConnectError> {
+        if database.is_none() && !table_name.contains('.') {
+            let key = table_name.to_lowercase();
+            let temporary = self
+                .temp_views
+                .lock()
+                .map_err(|_| ConnectError::UnsupportedPlan("temp view lock is poisoned".into()))?
+                .contains(&key);
+            if temporary {
+                if let Ok(query) = self.sql.table(&key).await {
+                    return Ok(Some(CatalogObject::TempView(key, query.arrow_schema())));
+                }
+            }
+        }
+        let (database, name) = match database {
+            Some(database) => (database.to_lowercase(), table_name.to_lowercase()),
+            None => catalog::parse_table_identifier(table_name, &self.current_database()?)?,
+        };
+        Ok(self.catalog_table(&database, &name)?.map(CatalogObject::Table))
+    }
+
+    fn catalog_object_not_found(table_name: &str, database: Option<&str>) -> ConnectError {
+        let name = match database {
+            Some(database) => format!("`spark_catalog`.`{database}`.`{table_name}`"),
+            None => quote_name_parts(table_name),
+        };
+        ConnectError::UnsupportedPlan(format!(
+            "[TABLE_OR_VIEW_NOT_FOUND] The table or view {name} cannot be found. Verify the spelling and correctness of the schema and catalog."
+        ))
+    }
+
+    fn catalog_database_row(&self, name: &str) -> Result<Option<CatalogDatabaseRow>, ConnectError> {
+        let catalog = self
+            .catalog
+            .lock()
+            .map_err(|_| ConnectError::UnsupportedPlan("catalog lock is poisoned".into()))?;
+        if !catalog.database_exists(name) {
+            return Ok(None);
+        }
+        let description = if name == catalog::DEFAULT_DATABASE {
+            // `SharedState` cria o banco padrão com esta descrição.
+            Some("default database".to_owned())
+        } else {
+            catalog.database_description(name)
+        };
+        Ok(Some(CatalogDatabaseRow {
+            name: name.to_owned(),
+            description,
+            location: format!("file:{}", catalog.database_location(name).display()),
+        }))
+    }
+
+    /// Relação Connect `Catalog` (`spark.catalog.*`), como o `SparkConnectPlanner`.
+    async fn plan_catalog(&self, request: &proto::Catalog) -> Result<NativeQuery, ConnectError> {
+        use datafusion::arrow::array::{BooleanArray, ListBuilder, StringArray, StringBuilder};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use proto::catalog::CatType;
+
+        let string_value = |value: Option<String>| -> Result<RecordBatch, ConnectError> {
+            let schema = Arc::new(Schema::new(vec![Field::new("value", DataType::Utf8, true)]));
+            Ok(RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(vec![value]))])?)
+        };
+        let boolean_value = |value: bool| -> Result<RecordBatch, ConnectError> {
+            let schema = Arc::new(Schema::new(vec![Field::new("value", DataType::Boolean, false)]));
+            Ok(RecordBatch::try_new(schema, vec![Arc::new(BooleanArray::from(vec![value]))])?)
+        };
+        // `emptyLocalRelation` do planner.
+        let empty = || {
+            RecordBatch::new_empty(Arc::new(Schema::new(vec![Field::new(
+                "value",
+                DataType::Utf8,
+                false,
+            )])))
+        };
+        let databases_batch = |rows: Vec<CatalogDatabaseRow>| -> Result<RecordBatch, ConnectError> {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("name", DataType::Utf8, true),
+                Field::new("catalog", DataType::Utf8, true),
+                Field::new("description", DataType::Utf8, true),
+                Field::new("locationUri", DataType::Utf8, true),
+            ]));
+            Ok(RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.name.as_str()))),
+                    Arc::new(StringArray::from(vec![Some("spark_catalog"); rows.len()])),
+                    Arc::new(StringArray::from_iter(rows.iter().map(|row| row.description.as_deref()))),
+                    Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.location.as_str()))),
+                ],
+            )?)
+        };
+        let tables_batch = |objects: Vec<CatalogObject>| -> Result<RecordBatch, ConnectError> {
+            let mut names = Vec::new();
+            let mut catalogs = Vec::new();
+            let mut namespaces = ListBuilder::new(StringBuilder::new());
+            let mut types = Vec::new();
+            let mut temporary = Vec::new();
+            for object in &objects {
+                match object {
+                    CatalogObject::Table(table) => {
+                        names.push(table.name.clone());
+                        catalogs.push(Some("spark_catalog"));
+                        namespaces.values().append_value(&table.database);
+                        namespaces.append(true);
+                        types.push(if table.managed { "MANAGED" } else { "EXTERNAL" });
+                        temporary.push(false);
+                    }
+                    CatalogObject::TempView(name, _) => {
+                        names.push(name.clone());
+                        catalogs.push(None);
+                        namespaces.append(true);
+                        types.push("TEMPORARY");
+                        temporary.push(true);
+                    }
+                }
+            }
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("name", DataType::Utf8, true),
+                Field::new("catalog", DataType::Utf8, true),
+                Field::new(
+                    "namespace",
+                    DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+                    true,
+                ),
+                Field::new("description", DataType::Utf8, true),
+                Field::new("tableType", DataType::Utf8, true),
+                Field::new("isTemporary", DataType::Boolean, false),
+            ]));
+            Ok(RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(StringArray::from(names)),
+                    Arc::new(StringArray::from(catalogs)),
+                    Arc::new(namespaces.finish()),
+                    Arc::new(StringArray::from(vec![None::<&str>; objects.len()])),
+                    Arc::new(StringArray::from(types)),
+                    Arc::new(BooleanArray::from(temporary)),
+                ],
+            )?)
+        };
+
+        let cat_type = request
+            .cat_type
+            .as_ref()
+            .ok_or_else(|| ConnectError::UnsupportedPlan("catalog operation is unset".into()))?;
+        let statement = |statement| async move {
+            self.execute_catalog_statement(statement).await?;
+            self.sync_catalog_tables().await
+        };
+        let batch = match cat_type {
+            CatType::CurrentDatabase(_) => string_value(Some(self.current_database()?))?,
+            CatType::SetCurrentDatabase(request) => {
+                let name = catalog::parse_table_identifier(&request.db_name, "")?.1;
+                statement(catalog::CatalogStatement::Use { name }).await?;
+                empty()
+            }
+            CatType::ListDatabases(request) => {
+                let names = self
+                    .catalog
+                    .lock()
+                    .map_err(|_| ConnectError::UnsupportedPlan("catalog lock is poisoned".into()))?
+                    .database_names();
+                let names = match &request.pattern {
+                    Some(pattern) => catalog::filter_pattern(&names, pattern),
+                    None => names,
+                };
+                let rows = names
+                    .iter()
+                    .map(|name| self.catalog_database_row(name))
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                databases_batch(rows)?
+            }
+            CatType::GetDatabase(request) => {
+                let name = catalog::parse_table_identifier(&request.db_name, "")?.1;
+                let row = self
+                    .catalog_database_row(&name)?
+                    .ok_or_else(|| catalog::schema_not_found(&name))?;
+                databases_batch(vec![row])?
+            }
+            CatType::DatabaseExists(request) => {
+                let name = catalog::parse_table_identifier(&request.db_name, "")?.1;
+                boolean_value(self.catalog_database_row(&name)?.is_some())?
+            }
+            CatType::ListTables(request) => {
+                let database = match &request.db_name {
+                    Some(database) => catalog::parse_table_identifier(database, "")?.1,
+                    None => self.current_database()?,
+                };
+                let shown = self
+                    .execute_catalog_statement(catalog::CatalogStatement::ShowTables {
+                        database: Some(database.clone()),
+                        pattern: request.pattern.clone(),
+                    })
+                    .await?;
+                let names = shown
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .expect("SHOW TABLES tableName column");
+                let temporary = shown
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<BooleanArray>()
+                    .expect("SHOW TABLES isTemporary column");
+                let mut objects = Vec::new();
+                for row in 0..shown.num_rows() {
+                    let name = names.value(row);
+                    let object = if temporary.value(row) {
+                        self.resolve_catalog_object(name, None).await?
+                    } else {
+                        self.catalog_table(&database, name)?.map(CatalogObject::Table)
+                    };
+                    objects.extend(object);
+                }
+                tables_batch(objects)?
+            }
+            CatType::GetTable(request) => {
+                let object = self
+                    .resolve_catalog_object(&request.table_name, request.db_name.as_deref())
+                    .await?
+                    .ok_or_else(|| {
+                        Self::catalog_object_not_found(&request.table_name, request.db_name.as_deref())
+                    })?;
+                tables_batch(vec![object])?
+            }
+            CatType::TableExists(request) => boolean_value(
+                self.resolve_catalog_object(&request.table_name, request.db_name.as_deref())
+                    .await?
+                    .is_some(),
+            )?,
+            CatType::ListColumns(request) => {
+                let object = self
+                    .resolve_catalog_object(&request.table_name, request.db_name.as_deref())
+                    .await?
+                    .ok_or_else(|| {
+                        Self::catalog_object_not_found(&request.table_name, request.db_name.as_deref())
+                    })?;
+                let (schema, partitions) = match &object {
+                    CatalogObject::Table(table) => (
+                        parse_spark_schema(&table.schema_ddl)?,
+                        table.partition_columns.clone(),
+                    ),
+                    CatalogObject::TempView(_, schema) => (schema.clone(), Vec::new()),
+                };
+                let fields = schema.fields();
+                let output = Arc::new(Schema::new(vec![
+                    Field::new("name", DataType::Utf8, true),
+                    Field::new("description", DataType::Utf8, true),
+                    Field::new("dataType", DataType::Utf8, true),
+                    Field::new("nullable", DataType::Boolean, false),
+                    Field::new("isPartition", DataType::Boolean, false),
+                    Field::new("isBucket", DataType::Boolean, false),
+                    Field::new("isCluster", DataType::Boolean, false),
+                ]));
+                let types = fields
+                    .iter()
+                    .map(|field| spark_simple_string(field.data_type()))
+                    .collect::<Result<Vec<_>, _>>()?;
+                RecordBatch::try_new(
+                    output,
+                    vec![
+                        Arc::new(StringArray::from_iter_values(fields.iter().map(|field| field.name().as_str()))),
+                        Arc::new(StringArray::from(vec![None::<&str>; fields.len()])),
+                        Arc::new(StringArray::from(types)),
+                        Arc::new(BooleanArray::from_iter(fields.iter().map(|field| Some(field.is_nullable())))),
+                        Arc::new(BooleanArray::from_iter(
+                            fields.iter().map(|field| Some(partitions.contains(field.name()))),
+                        )),
+                        Arc::new(BooleanArray::from(vec![false; fields.len()])),
+                        Arc::new(BooleanArray::from(vec![false; fields.len()])),
+                    ],
+                )?
+            }
+            CatType::DropTempView(request) => {
+                let key = request.view_name.to_lowercase();
+                let existed = self
+                    .temp_views
+                    .lock()
+                    .map_err(|_| ConnectError::UnsupportedPlan("temp view lock is poisoned".into()))?
+                    .remove(&key)
+                    && self.sql.table(&key).await.is_ok();
+                if existed {
+                    self.sql
+                        .sql(&format!("DROP VIEW IF EXISTS {}", quote_sql_identifier(&key)))
+                        .await?
+                        .collect()
+                        .await?;
+                    // Uma tabela de mesmo nome volta a ficar visível.
+                    self.catalog_registered
+                        .lock()
+                        .map_err(|_| ConnectError::UnsupportedPlan("catalog lock is poisoned".into()))?
+                        .0 = u64::MAX;
+                    self.sync_catalog_tables().await?;
+                }
+                boolean_value(existed)?
+            }
+            CatType::DropTable(request) => {
+                let name = parse_name_parts(&request.table_name)?;
+                statement(catalog::CatalogStatement::DropTable {
+                    name,
+                    if_exists: request.if_exists,
+                })
+                .await?;
+                empty()
+            }
+            CatType::CreateDatabase(request) => {
+                let name = catalog::parse_table_identifier(&request.db_name, "")?.1;
+                let mut location = None;
+                let mut comment = None;
+                for (key, value) in &request.properties {
+                    match key.to_ascii_lowercase().as_str() {
+                        "location" => location = Some(value.clone()),
+                        "comment" => comment = Some(value.clone()),
+                        _ => {
+                            return Err(ConnectError::UnsupportedPlan(format!(
+                                "database property {key:?} is not supported by the native catalog yet"
+                            )));
+                        }
+                    }
+                }
+                statement(catalog::CatalogStatement::CreateDatabase {
+                    name,
+                    if_not_exists: request.if_not_exists,
+                    comment,
+                    location,
+                })
+                .await?;
+                empty()
+            }
+            CatType::DropDatabase(request) => {
+                let name = catalog::parse_table_identifier(&request.db_name, "")?.1;
+                statement(catalog::CatalogStatement::DropDatabase {
+                    name,
+                    if_exists: request.if_exists,
+                    cascade: request.cascade,
+                })
+                .await?;
+                empty()
+            }
+            CatType::RefreshTable(request) => {
+                if self
+                    .resolve_catalog_object(&request.table_name, None)
+                    .await?
+                    .is_none()
+                {
+                    return Err(Self::catalog_object_not_found(&request.table_name, None));
+                }
+                self.update_catalog(|catalog| {
+                    catalog.touch();
+                    Ok(())
+                })?;
+                self.sync_catalog_tables().await?;
+                empty()
+            }
+            CatType::TruncateTable(request) => {
+                let Some(CatalogObject::Table(table)) =
+                    self.resolve_catalog_object(&request.table_name, None).await?
+                else {
+                    return Err(Self::catalog_object_not_found(&request.table_name, None));
+                };
+                if !table.managed {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "[CANNOT_TRUNCATE_EXTERNAL_TABLE] Operation not allowed: TRUNCATE TABLE on external tables: {}.",
+                        table.quoted_name()
+                    )));
+                }
+                catalog::remove_dir_if_exists(&table.location)?;
+                std::fs::create_dir_all(&table.location).map_err(|error| {
+                    ConnectError::UnsupportedPlan(format!(
+                        "could not recreate table directory {}: {error}",
+                        table.location.display()
+                    ))
+                })?;
+                self.update_catalog(|catalog| {
+                    catalog.touch();
+                    Ok(())
+                })?;
+                self.sync_catalog_tables().await?;
+                empty()
+            }
+            CatType::GetTableProperties(request) => {
+                let object = self
+                    .resolve_catalog_object(&request.table_name, None)
+                    .await?
+                    .ok_or_else(|| Self::catalog_object_not_found(&request.table_name, None))?;
+                let properties = match object {
+                    CatalogObject::Table(table) => table.properties,
+                    CatalogObject::TempView(..) => Default::default(),
+                };
+                let schema = Arc::new(Schema::new(vec![
+                    Field::new("key", DataType::Utf8, false),
+                    Field::new("value", DataType::Utf8, true),
+                ]));
+                RecordBatch::try_new(
+                    schema,
+                    vec![
+                        Arc::new(StringArray::from_iter_values(properties.keys())),
+                        Arc::new(StringArray::from_iter_values(properties.values())),
+                    ],
+                )?
+            }
+            CatType::CurrentCatalog(_) => string_value(Some("spark_catalog".into()))?,
+            CatType::SetCurrentCatalog(request) => {
+                if !request.catalog_name.eq_ignore_ascii_case("spark_catalog") {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "[CATALOG_NOT_FOUND] The catalog `{0}` not found. Consider to set the SQL config `spark.sql.catalog.{0}` to a catalog plugin.",
+                        request.catalog_name
+                    )));
+                }
+                empty()
+            }
+            CatType::ListCatalogs(request) => {
+                let names = vec!["spark_catalog".to_owned()];
+                let names = match &request.pattern {
+                    Some(pattern) => catalog::filter_pattern(&names, pattern),
+                    None => names,
+                };
+                let schema = Arc::new(Schema::new(vec![
+                    Field::new("name", DataType::Utf8, true),
+                    Field::new("description", DataType::Utf8, true),
+                ]));
+                RecordBatch::try_new(
+                    schema,
+                    vec![
+                        Arc::new(StringArray::from(names.clone())),
+                        Arc::new(StringArray::from(vec![None::<&str>; names.len()])),
+                    ],
+                )?
+            }
+            other => {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "catalog operation {other:?} is not supported by the native catalog yet"
+                )));
+            }
+        };
+        let relation = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::LocalRelation(proto::LocalRelation {
+                data: Some(encode_batches(&batch.schema(), &[batch])?),
+                schema: None,
+            })),
+        };
+        self.plan_relation(&relation).await
+    }
+
     /// Registra as tabelas do catálogo compartilhado nesta sessão quando ele muda.
     async fn sync_catalog_tables(&self) -> Result<(), ConnectError> {
         let poisoned = || ConnectError::UnsupportedPlan("catalog lock is poisoned".into());
@@ -3610,6 +4063,10 @@ impl ConnectSession {
             }
             match relation.rel_type.as_ref() {
                 Some(proto::relation::RelType::Sql(sql)) => self.run_sql(&sql.query).await,
+                Some(proto::relation::RelType::Catalog(request)) => {
+                    self.sync_catalog_tables().await?;
+                    self.plan_catalog(request).await
+                }
                 Some(proto::relation::RelType::MapPartitions(map_partitions)) => {
                     python_map_partitions::execute(self, map_partitions).await
                 }
@@ -7353,6 +7810,11 @@ fn parse_spark_ddl_type(type_text: &str) -> Result<ArrowDataType, ConnectError> 
         let fields = split_top_level(inner, ',')?
             .iter()
             .map(|field| {
+                // Spark aceita `a:int` e `a int`.
+                let Some(_) = find_top_level_delimiter(field, ':') else {
+                    let (name, rest) = parse_ddl_identifier_and_rest(field.trim())?;
+                    return Ok(Arc::new(Field::new(name, parse_spark_ddl_type(rest.trim())?, true)));
+                };
                 let colon = find_top_level_delimiter(field, ':').ok_or_else(|| {
                     ConnectError::UnsupportedPlan(format!(
                         "invalid nested struct field in DDL type: {field}"
@@ -9539,15 +10001,54 @@ fn spark_type_name(data_type: &ArrowDataType) -> String {
 fn catalog_string(fields: &datafusion::arrow::datatypes::Fields) -> Result<String, ConnectError> {
     let fields = fields
         .iter()
-        .map(|field| {
-            Ok(format!(
-                "{}:{}",
-                field.name(),
-                arrow_type_to_spark_ddl(field.data_type())?.to_ascii_lowercase()
-            ))
-        })
+        .map(|field| Ok(format!("{}:{}", field.name(), spark_simple_string(field.data_type())?)))
         .collect::<Result<Vec<_>, ConnectError>>()?;
     Ok(format!("struct<{}>", fields.join(",")))
+}
+
+/// `DataType.simpleString` do Spark (`int`, `array<int>`, `struct<a:int>`).
+fn spark_simple_string(data_type: &ArrowDataType) -> Result<String, ConnectError> {
+    use ArrowDataType as DataType;
+    Ok(match data_type {
+        DataType::Struct(fields) => catalog_string(fields)?,
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::ListView(field)
+        | DataType::FixedSizeList(field, _) => {
+            format!("array<{}>", spark_simple_string(field.data_type())?)
+        }
+        DataType::Map(entries, _) => match entries.data_type() {
+            DataType::Struct(fields) if fields.len() == 2 => format!(
+                "map<{},{}>",
+                spark_simple_string(fields[0].data_type())?,
+                spark_simple_string(fields[1].data_type())?
+            ),
+            _ => arrow_type_to_spark_ddl(data_type)?,
+        },
+        other => arrow_type_to_spark_ddl(other)?,
+    })
+}
+
+/// Tabela ou view temporária resolvida por `spark.catalog.*`.
+enum CatalogObject {
+    Table(catalog::CatalogTable),
+    TempView(String, SchemaRef),
+}
+
+struct CatalogDatabaseRow {
+    name: String,
+    description: Option<String>,
+    location: String,
+}
+
+/// Separa `a.b.c` (com crases) nas partes normalizadas em minúsculas.
+fn parse_name_parts(name: &str) -> Result<Vec<String>, ConnectError> {
+    match catalog::parse_catalog_statement(&format!("DROP TABLE {name}")) {
+        Some(Ok(catalog::CatalogStatement::DropTable { name, .. })) => Ok(name),
+        _ => Err(ConnectError::UnsupportedPlan(format!(
+            "[PARSE_SYNTAX_ERROR] Syntax error: invalid table identifier {name:?}."
+        ))),
+    }
 }
 
 /// Classe V1 do Spark para cada provider (`getSimpleName` em mensagens).

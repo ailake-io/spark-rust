@@ -221,6 +221,12 @@ impl SessionCatalog {
         database == DEFAULT_DATABASE || self.databases.contains_key(database)
     }
 
+    pub fn database_description(&self, database: &str) -> Option<String> {
+        self.databases
+            .get(database)
+            .and_then(|(_, comment)| comment.clone())
+    }
+
     /// Bancos em ordem de nome, incluindo `default`.
     pub fn database_names(&self) -> Vec<String> {
         let mut names = self.databases.keys().cloned().collect::<Vec<_>>();
