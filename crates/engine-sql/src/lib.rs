@@ -2,6 +2,7 @@
 
 mod add_months;
 mod any_value;
+mod approx_percentile;
 mod array_compact;
 mod array_contains;
 mod array_distinct;
@@ -25,6 +26,7 @@ mod exists_lambda_rewrite;
 mod find_in_set;
 mod first_last;
 mod format_number;
+mod from_json_schema;
 mod get_json_object;
 mod getbit;
 mod ifnull;
@@ -38,6 +40,7 @@ mod map_from_arrays;
 mod map_from_entries;
 mod math_unary;
 mod mode;
+mod percentile;
 mod null_predicates;
 mod orc_reader;
 mod orc_writer;
@@ -16923,6 +16926,10 @@ impl NativeSession {
         context.register_udf(ScalarUDF::new_from_impl(overlay::OverlayFunction::new()));
         context.deregister_udf("to_json");
         context.register_udf(ScalarUDF::new_from_impl(to_json::ToJsonFunction::new()));
+        context.deregister_udf("from_json");
+        context.register_udf(ScalarUDF::new_from_impl(
+            from_json_schema::FromJsonFunction::new(),
+        ));
         // Spark's distance threshold returns -1 only when the distance exceeds it.
         context.deregister_udf("levenshtein");
         context.register_udf(ScalarUDF::new_from_impl(
@@ -17262,6 +17269,16 @@ impl NativeSession {
         ));
         context.deregister_udaf("mode");
         context.register_udaf(AggregateUDF::new_from_impl(mode::ModeFunction::new()));
+        context.deregister_udaf("percentile");
+        context.register_udaf(AggregateUDF::new_from_impl(
+            percentile::SparkPercentileFunction::new(),
+        ));
+        for name in ["approx_percentile", "percentile_approx"] {
+            context.deregister_udaf(name);
+            context.register_udaf(AggregateUDF::new_from_impl(
+                approx_percentile::SparkApproxPercentileFunction::new(name),
+            ));
+        }
         context.register_udaf(AggregateUDF::new_from_impl(SparkGroupingIdFunction::new()));
         context.register_udaf(AggregateUDF::new_from_impl(
             SparkVectorAggregateFunction::new(SparkVectorAggregateKind::Average),

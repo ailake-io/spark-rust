@@ -1,0 +1,848 @@
+//! Small, explicit JSON schema and value normalizer for a native `from_json`
+//! implementation. This module intentionally does not infer schemas or apply
+//! JSON reader options; callers must supply a constant Spark DDL schema.
+
+use datafusion::arrow::array::{
+    Array, ArrayRef, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
+    Int64Array, LargeStringArray, ListArray, MapArray, StringArray, StringBuilder, StringViewArray,
+    StructArray, new_empty_array, new_null_array,
+};
+use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
+use datafusion::arrow::datatypes::{DataType, Field, Fields};
+use datafusion::common::{DataFusionError, Result, ScalarValue};
+use datafusion::logical_expr::{
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
+    Volatility,
+};
+use serde_json::{Map, Number, Value};
+use std::fmt;
+use std::sync::Arc;
+
+const MAX_INPUT_ROWS: usize = 1_000_000;
+const MAX_INPUT_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JsonSchema {
+    Boolean,
+    Byte,
+    Short,
+    Int,
+    Long,
+    Float,
+    Double,
+    String,
+    Array(Box<JsonSchema>),
+    Map(Box<JsonSchema>),
+    Struct(Vec<JsonField>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsonField {
+    pub name: String,
+    pub schema: JsonSchema,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaError(String);
+
+impl fmt::Display for SchemaError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SchemaError {}
+
+/// Parses the constant-schema subset used by the initial native JSON reader.
+///
+/// Accepted forms include Spark scalar aliases, `array<T>`, `map<string, T>`,
+/// and `struct<field: T, ...>`. Map keys are restricted to strings, matching
+/// JSON object keys. Unsupported Spark types are rejected instead of silently
+/// being treated as strings.
+pub fn parse_spark_json_schema(ddl: &str) -> Result<JsonSchema, SchemaError> {
+    let mut parser = DdlParser::new(ddl);
+    let schema = parser.parse_type()?;
+    parser.skip_whitespace();
+    if !parser.is_eof() {
+        return Err(parser.error("unexpected trailing schema text"));
+    }
+    Ok(schema)
+}
+
+/// Parses one JSON value against a constant schema.
+///
+/// The result is a normalized JSON value with unsupported/mismatched fields
+/// replaced by JSON null. Malformed input in PERMISSIVE mode yields a struct
+/// with all schema fields set to null; malformed top-level arrays/maps yield
+/// `None`. This deliberately omits corrupt-record columns and FAILFAST mode.
+pub fn parse_json_value(input: Option<&str>, schema: &JsonSchema) -> Option<Value> {
+    let input = input?;
+    let value = match serde_json::from_str::<Value>(input) {
+        Ok(value) => value,
+        Err(_) => return permissive_corrupt_value(schema),
+    };
+    if value.is_null() {
+        return None;
+    }
+    normalize_value(&value, schema).or_else(|| permissive_corrupt_value(schema))
+}
+
+/// Parses one JSON input to a one-row Arrow array with the requested DDL type.
+///
+/// This is the value-materialization half of the initial native `from_json`
+/// slice. It supports struct, array, string-keyed map and the scalar types
+/// accepted by [`parse_spark_json_schema`]. It uses permissive field handling:
+/// missing or ill-typed struct fields/array elements/map values become NULL.
+pub fn parse_json_array(input: Option<&str>, schema: &JsonSchema) -> Result<ArrayRef, String> {
+    let data_type = arrow_data_type(schema);
+    let Some(value) = parse_json_value(input, schema) else {
+        return Ok(new_null_array(&data_type, 1));
+    };
+    make_arrow_array(&data_type, &[value])
+}
+
+pub fn arrow_data_type(schema: &JsonSchema) -> DataType {
+    match schema {
+        JsonSchema::Boolean => DataType::Boolean,
+        JsonSchema::Byte => DataType::Int8,
+        JsonSchema::Short => DataType::Int16,
+        JsonSchema::Int => DataType::Int32,
+        JsonSchema::Long => DataType::Int64,
+        JsonSchema::Float => DataType::Float32,
+        JsonSchema::Double => DataType::Float64,
+        JsonSchema::String => DataType::Utf8,
+        JsonSchema::Array(element) => DataType::List(Arc::new(Field::new(
+            "element",
+            arrow_data_type(element),
+            true,
+        ))),
+        JsonSchema::Map(value) => {
+            let entries = DataType::Struct(Fields::from(vec![
+                Arc::new(Field::new("key", DataType::Utf8, false)),
+                Arc::new(Field::new("value", arrow_data_type(value), true)),
+            ]));
+            DataType::Map(Arc::new(Field::new("entries", entries, false)), false)
+        }
+        JsonSchema::Struct(fields) => DataType::Struct(Fields::from(
+            fields
+                .iter()
+                .map(|field| {
+                    Arc::new(Field::new(
+                        field.name.as_str(),
+                        arrow_data_type(&field.schema),
+                        true,
+                    ))
+                })
+                .collect::<Vec<_>>(),
+        )),
+    }
+}
+
+fn make_arrow_array(data_type: &DataType, values: &[Value]) -> Result<ArrayRef, String> {
+    let error = |message: &str| format!("from_json local materializer: {message}");
+    match data_type {
+        DataType::Boolean => Ok(Arc::new(BooleanArray::from(
+            values.iter().map(Value::as_bool).collect::<Vec<_>>(),
+        ))),
+        DataType::Int8 => Ok(Arc::new(Int8Array::from(
+            values
+                .iter()
+                .map(|value| value.as_i64().and_then(|number| i8::try_from(number).ok()))
+                .collect::<Vec<_>>(),
+        ))),
+        DataType::Int16 => Ok(Arc::new(Int16Array::from(
+            values
+                .iter()
+                .map(|value| value.as_i64().and_then(|number| i16::try_from(number).ok()))
+                .collect::<Vec<_>>(),
+        ))),
+        DataType::Int32 => Ok(Arc::new(Int32Array::from(
+            values
+                .iter()
+                .map(|value| value.as_i64().and_then(|number| i32::try_from(number).ok()))
+                .collect::<Vec<_>>(),
+        ))),
+        DataType::Int64 => Ok(Arc::new(Int64Array::from(
+            values.iter().map(Value::as_i64).collect::<Vec<_>>(),
+        ))),
+        DataType::Float32 => Ok(Arc::new(Float32Array::from(
+            values
+                .iter()
+                .map(|value| value.as_f64().map(|number| number as f32))
+                .collect::<Vec<_>>(),
+        ))),
+        DataType::Float64 => Ok(Arc::new(Float64Array::from(
+            values.iter().map(Value::as_f64).collect::<Vec<_>>(),
+        ))),
+        DataType::Utf8 => {
+            let mut builder = StringBuilder::new();
+            for value in values {
+                if let Some(value) = value.as_str() {
+                    builder.append_value(value);
+                } else {
+                    builder.append_null();
+                }
+            }
+            Ok(Arc::new(builder.finish()))
+        }
+        DataType::Struct(fields) => {
+            let columns = fields
+                .iter()
+                .map(|field| {
+                    let children = values
+                        .iter()
+                        .map(|value| {
+                            value
+                                .as_object()
+                                .and_then(|object| object.get(field.name()))
+                                .cloned()
+                                .unwrap_or(Value::Null)
+                        })
+                        .collect::<Vec<_>>();
+                    make_arrow_array(field.data_type(), &children)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let nulls = values
+                .iter()
+                .map(|value| !value.is_null())
+                .collect::<Vec<_>>();
+            Ok(Arc::new(
+                StructArray::try_new_with_length(
+                    fields.clone(),
+                    columns,
+                    Some(NullBuffer::from(nulls)),
+                    values.len(),
+                )
+                .map_err(|error| error.to_string())?,
+            ))
+        }
+        DataType::List(field) => {
+            let mut offsets = Vec::with_capacity(values.len() + 1);
+            let mut child_values = Vec::new();
+            let mut valid = Vec::with_capacity(values.len());
+            offsets.push(0_i32);
+            for value in values {
+                if let Some(elements) = value.as_array() {
+                    child_values.extend(elements.iter().cloned());
+                    valid.push(true);
+                } else {
+                    valid.push(false);
+                }
+                offsets.push(
+                    i32::try_from(child_values.len())
+                        .map_err(|_| error("list value exceeds Arrow i32 offset limit"))?,
+                );
+            }
+            let children = make_arrow_array(field.data_type(), &child_values)?;
+            Ok(Arc::new(
+                ListArray::try_new(
+                    Arc::clone(field),
+                    OffsetBuffer::new(ScalarBuffer::from(offsets)),
+                    children,
+                    Some(NullBuffer::from(valid)),
+                )
+                .map_err(|error| error.to_string())?,
+            ))
+        }
+        DataType::Map(field, ordered) => {
+            let DataType::Struct(entry_fields) = field.data_type() else {
+                return Err(error("map schema must have an entries struct"));
+            };
+            let mut offsets = Vec::with_capacity(values.len() + 1);
+            let mut keys = Vec::new();
+            let mut map_values = Vec::new();
+            let mut valid = Vec::with_capacity(values.len());
+            offsets.push(0_i32);
+            for value in values {
+                if let Some(entries) = value.as_object() {
+                    for (key, value) in entries {
+                        keys.push(Value::String(key.clone()));
+                        map_values.push(value.clone());
+                    }
+                    valid.push(true);
+                } else {
+                    valid.push(false);
+                }
+                offsets.push(
+                    i32::try_from(keys.len())
+                        .map_err(|_| error("map value exceeds Arrow i32 offset limit"))?,
+                );
+            }
+            let key_array = make_arrow_array(entry_fields[0].data_type(), &keys)?;
+            let value_array = make_arrow_array(entry_fields[1].data_type(), &map_values)?;
+            let entries =
+                StructArray::try_new(entry_fields.clone(), vec![key_array, value_array], None)
+                    .map_err(|error| error.to_string())?;
+            Ok(Arc::new(
+                MapArray::try_new(
+                    Arc::clone(field),
+                    OffsetBuffer::new(ScalarBuffer::from(offsets)),
+                    entries,
+                    Some(NullBuffer::from(valid)),
+                    *ordered,
+                )
+                .map_err(|error| error.to_string())?,
+            ))
+        }
+        other => Err(error(&format!("unsupported Arrow output type {other}"))),
+    }
+}
+
+/// Native `from_json` scalar UDF for a constant DDL schema.
+///
+/// The first slice supports struct/array/map schemas and primitive bool,
+/// signed integer, float/double and string fields. The optional options map is
+/// accepted only when NULL or empty; nonempty options are rejected explicitly.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct FromJsonFunction {
+    signature: Signature,
+}
+
+impl FromJsonFunction {
+    pub fn new() -> Self {
+        Self {
+            signature: Signature::one_of(
+                vec![TypeSignature::Any(2), TypeSignature::Any(3)],
+                Volatility::Immutable,
+            ),
+        }
+    }
+
+    fn string_type(data_type: &DataType) -> bool {
+        matches!(
+            data_type,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        )
+    }
+
+    fn scalar_string(value: &ScalarValue) -> Option<&str> {
+        match value {
+            ScalarValue::Utf8(Some(value))
+            | ScalarValue::LargeUtf8(Some(value))
+            | ScalarValue::Utf8View(Some(value)) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn schema_from_scalar(value: Option<&ScalarValue>) -> Result<JsonSchema> {
+        let schema = value.and_then(Self::scalar_string).ok_or_else(|| {
+            DataFusionError::Plan(
+                "from_json schema must be a non-null constant Spark DDL string".into(),
+            )
+        })?;
+        parse_spark_json_schema(schema)
+            .map_err(|error| DataFusionError::Plan(format!("from_json schema: {error}")))
+    }
+
+    fn check_argument_fields(fields: &[Arc<Field>]) -> Result<()> {
+        if fields.len() != 2 && fields.len() != 3 {
+            return Err(DataFusionError::Plan(format!(
+                "from_json expects 2 or 3 arguments, got {}",
+                fields.len()
+            )));
+        }
+        if fields[0].data_type() != &DataType::Null && !Self::string_type(fields[0].data_type()) {
+            return Err(DataFusionError::Plan(format!(
+                "from_json JSON input must be STRING, got {}",
+                fields[0].data_type()
+            )));
+        }
+        if !Self::string_type(fields[1].data_type()) {
+            return Err(DataFusionError::Plan(format!(
+                "from_json schema must be STRING, got {}",
+                fields[1].data_type()
+            )));
+        }
+        if fields.len() == 3 {
+            match fields[2].data_type() {
+                DataType::Map(entries, _) => match entries.data_type() {
+                    DataType::Struct(map_fields)
+                        if map_fields.len() == 2
+                            && Self::string_type(map_fields[0].data_type())
+                            && Self::string_type(map_fields[1].data_type()) => {}
+                    _ => {
+                        return Err(DataFusionError::Plan(
+                            "from_json options must be MAP<STRING, STRING>".into(),
+                        ));
+                    }
+                },
+                DataType::Null => {}
+                other => {
+                    return Err(DataFusionError::Plan(format!(
+                        "from_json options must be MAP<STRING, STRING> or NULL, got {other}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn string_at(array: &dyn datafusion::arrow::array::Array, row: usize) -> Option<&str> {
+        if array.is_null(row) {
+            return None;
+        }
+        match array.data_type() {
+            DataType::Utf8 => array
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .map(|array| array.value(row)),
+            DataType::LargeUtf8 => array
+                .as_any()
+                .downcast_ref::<LargeStringArray>()
+                .map(|array| array.value(row)),
+            DataType::Utf8View => array
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .map(|array| array.value(row)),
+            _ => None,
+        }
+    }
+
+    fn reject_nonempty_options(options: &ColumnarValue, rows: usize) -> Result<()> {
+        if options.data_type() == DataType::Null {
+            return Ok(());
+        }
+        let array = options.clone().into_array(rows)?;
+        let options = array
+            .as_any()
+            .downcast_ref::<MapArray>()
+            .ok_or_else(|| DataFusionError::Internal("from_json options must be a map".into()))?;
+        if (0..rows).any(|row| !options.is_null(row) && options.value_length(row) > 0) {
+            return Err(DataFusionError::Execution(
+                "from_json options are not supported in this native slice; pass NULL or an empty map".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl ScalarUDFImpl for FromJsonFunction {
+    fn name(&self) -> &str {
+        "from_json"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _argument_types: &[DataType]) -> Result<DataType> {
+        Err(DataFusionError::Plan(
+            "from_json requires a constant schema string; return type is derived from the schema argument".into(),
+        ))
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<Arc<Field>> {
+        Self::check_argument_fields(args.arg_fields)?;
+        let schema_scalar = args.scalar_arguments.get(1).copied().flatten();
+        let schema = Self::schema_from_scalar(schema_scalar)?;
+        Ok(Arc::new(Field::new(
+            self.name(),
+            arrow_data_type(&schema),
+            true,
+        )))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        if args.args.len() != 2 && args.args.len() != 3 {
+            return Err(DataFusionError::Execution(format!(
+                "from_json expects 2 or 3 arguments, got {}",
+                args.args.len()
+            )));
+        }
+        let schema_value = match &args.args[1] {
+            ColumnarValue::Scalar(value) => value,
+            ColumnarValue::Array(_) => {
+                return Err(DataFusionError::Execution(
+                    "from_json schema must be a constant Spark DDL string".into(),
+                ));
+            }
+        };
+        let schema_text = Self::scalar_string(schema_value).ok_or_else(|| {
+            DataFusionError::Execution("from_json schema must be a non-null constant STRING".into())
+        })?;
+        let schema = parse_spark_json_schema(schema_text)
+            .map_err(|error| DataFusionError::Plan(format!("from_json schema: {error}")))?;
+        let output_type = arrow_data_type(&schema);
+        if args.return_type() != &output_type {
+            return Err(DataFusionError::Internal(format!(
+                "from_json return type {} does not match schema type {output_type}",
+                args.return_type()
+            )));
+        }
+
+        let scalar_result = args
+            .args
+            .iter()
+            .all(|argument| matches!(argument, ColumnarValue::Scalar(_)));
+        let rows = if scalar_result { 1 } else { args.number_rows };
+        if rows > MAX_INPUT_ROWS {
+            return Err(DataFusionError::Execution(format!(
+                "from_json input exceeds local row limit of {MAX_INPUT_ROWS}"
+            )));
+        }
+        if rows == 0 {
+            return Ok(ColumnarValue::Array(new_empty_array(&output_type)));
+        }
+
+        if args.args.len() == 3 {
+            Self::reject_nonempty_options(&args.args[2], rows)?;
+        }
+        let input = args.args[0].clone().into_array(rows)?;
+        if input.get_array_memory_size() > MAX_INPUT_BYTES {
+            return Err(DataFusionError::Execution(format!(
+                "from_json input exceeds local batch limit of {MAX_INPUT_BYTES} bytes"
+            )));
+        }
+
+        let mut rows_out = Vec::with_capacity(rows);
+        let mut output_bytes = 0_usize;
+        for row in 0..rows {
+            let value = Self::string_at(input.as_ref(), row);
+            let parsed = parse_json_array(value, &schema).map_err(DataFusionError::Execution)?;
+            output_bytes = output_bytes.saturating_add(parsed.get_array_memory_size());
+            if output_bytes > MAX_INPUT_BYTES {
+                return Err(DataFusionError::Execution(format!(
+                    "from_json output exceeds local batch limit of {MAX_INPUT_BYTES} bytes"
+                )));
+            }
+            rows_out.push(parsed);
+        }
+        let output = if rows_out.len() == 1 {
+            rows_out.pop().unwrap()
+        } else {
+            let refs = rows_out
+                .iter()
+                .map(|array| array.as_ref() as &dyn datafusion::arrow::array::Array)
+                .collect::<Vec<_>>();
+            datafusion::arrow::compute::concat(&refs)?
+        };
+        if scalar_result {
+            Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
+                output.as_ref(),
+                0,
+            )?))
+        } else {
+            Ok(ColumnarValue::Array(output))
+        }
+    }
+}
+
+fn permissive_corrupt_value(schema: &JsonSchema) -> Option<Value> {
+    let JsonSchema::Struct(fields) = schema else {
+        return None;
+    };
+    let mut object = Map::new();
+    for field in fields {
+        object.insert(field.name.clone(), Value::Null);
+    }
+    Some(Value::Object(object))
+}
+
+fn normalize_value(value: &Value, schema: &JsonSchema) -> Option<Value> {
+    if value.is_null() {
+        return Some(Value::Null);
+    }
+    match schema {
+        JsonSchema::Boolean => value.as_bool().map(Value::Bool),
+        JsonSchema::Byte => value
+            .as_i64()
+            .filter(|number| i8::try_from(*number).is_ok())
+            .map(|number| Value::Number(Number::from(number))),
+        JsonSchema::Short => value
+            .as_i64()
+            .filter(|number| i16::try_from(*number).is_ok())
+            .map(|number| Value::Number(Number::from(number))),
+        JsonSchema::Int => value
+            .as_i64()
+            .filter(|number| i32::try_from(*number).is_ok())
+            .map(|number| Value::Number(Number::from(number))),
+        JsonSchema::Long => value
+            .as_i64()
+            .map(|number| Value::Number(Number::from(number))),
+        JsonSchema::Float | JsonSchema::Double => {
+            value.as_f64().and_then(Number::from_f64).map(Value::Number)
+        }
+        JsonSchema::String => value.as_str().map(|text| Value::String(text.to_owned())),
+        JsonSchema::Array(element_schema) => {
+            let elements = value.as_array()?;
+            Some(Value::Array(
+                elements
+                    .iter()
+                    .map(|element| normalize_value(element, element_schema).unwrap_or(Value::Null))
+                    .collect(),
+            ))
+        }
+        JsonSchema::Map(value_schema) => {
+            let entries = value.as_object()?;
+            let mut normalized = Map::new();
+            for (key, entry_value) in entries {
+                normalized.insert(
+                    key.clone(),
+                    normalize_value(entry_value, value_schema).unwrap_or(Value::Null),
+                );
+            }
+            Some(Value::Object(normalized))
+        }
+        JsonSchema::Struct(fields) => {
+            let object = value.as_object()?;
+            let mut normalized = Map::new();
+            for field in fields {
+                let field_value = object
+                    .get(&field.name)
+                    .and_then(|value| normalize_value(value, &field.schema))
+                    .unwrap_or(Value::Null);
+                normalized.insert(field.name.clone(), field_value);
+            }
+            Some(Value::Object(normalized))
+        }
+    }
+}
+
+struct DdlParser<'a> {
+    input: &'a str,
+    offset: usize,
+}
+
+impl<'a> DdlParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self { input, offset: 0 }
+    }
+
+    fn parse_type(&mut self) -> Result<JsonSchema, SchemaError> {
+        let name = self.read_identifier()?.to_ascii_lowercase();
+        match name.as_str() {
+            "boolean" | "bool" => Ok(JsonSchema::Boolean),
+            "byte" | "tinyint" => Ok(JsonSchema::Byte),
+            "short" | "smallint" => Ok(JsonSchema::Short),
+            "int" | "integer" => Ok(JsonSchema::Int),
+            "long" | "bigint" => Ok(JsonSchema::Long),
+            "float" => Ok(JsonSchema::Float),
+            "double" => Ok(JsonSchema::Double),
+            "string" | "varchar" | "char" => {
+                if matches!(name.as_str(), "varchar" | "char") {
+                    self.skip_whitespace();
+                    if self.peek_char() == Some('(') {
+                        self.skip_balanced_parentheses()?;
+                    }
+                }
+                Ok(JsonSchema::String)
+            }
+            "array" => {
+                self.expect_char('<')?;
+                let element = self.parse_type()?;
+                self.expect_char('>')?;
+                Ok(JsonSchema::Array(Box::new(element)))
+            }
+            "map" => {
+                self.expect_char('<')?;
+                let key = self.read_identifier()?.to_ascii_lowercase();
+                self.skip_whitespace();
+                if !matches!(key.as_str(), "string" | "varchar" | "char") {
+                    return Err(self.error("JSON map keys must use STRING schema"));
+                }
+                if matches!(key.as_str(), "varchar" | "char") && self.peek_char() == Some('(') {
+                    self.skip_balanced_parentheses()?;
+                }
+                self.expect_char(',')?;
+                let value = self.parse_type()?;
+                self.expect_char('>')?;
+                Ok(JsonSchema::Map(Box::new(value)))
+            }
+            "struct" => {
+                self.expect_char('<')?;
+                let mut fields = Vec::new();
+                if self.peek_char() != Some('>') {
+                    loop {
+                        let field_name = self.read_identifier()?;
+                        self.expect_char(':')?;
+                        fields.push(JsonField {
+                            name: field_name,
+                            schema: self.parse_type()?,
+                        });
+                        self.skip_whitespace();
+                        if self.peek_char() != Some(',') {
+                            break;
+                        }
+                        self.expect_char(',')?;
+                    }
+                }
+                self.expect_char('>')?;
+                Ok(JsonSchema::Struct(fields))
+            }
+            unsupported => {
+                Err(self.error(&format!("unsupported Spark JSON schema type {unsupported}")))
+            }
+        }
+    }
+
+    fn read_identifier(&mut self) -> Result<String, SchemaError> {
+        self.skip_whitespace();
+        if self.peek_char() == Some('`') {
+            self.offset += 1;
+            let mut identifier = String::new();
+            while let Some(character) = self.next_char() {
+                if character == '`' {
+                    if self.peek_char() == Some('`') {
+                        self.offset += 1;
+                        identifier.push('`');
+                    } else {
+                        return if identifier.is_empty() {
+                            Err(self.error("schema identifiers must not be empty"))
+                        } else {
+                            Ok(identifier)
+                        };
+                    }
+                } else {
+                    identifier.push(character);
+                }
+            }
+            return Err(self.error("unterminated quoted schema identifier"));
+        }
+
+        let start = self.offset;
+        while self
+            .peek_char()
+            .is_some_and(|character| character.is_ascii_alphanumeric() || character == '_')
+        {
+            self.offset += self.peek_char().unwrap().len_utf8();
+        }
+        if start == self.offset {
+            return Err(self.error("expected a schema type or identifier"));
+        }
+        Ok(self.input[start..self.offset].to_owned())
+    }
+
+    fn expect_char(&mut self, expected: char) -> Result<(), SchemaError> {
+        self.skip_whitespace();
+        if self.peek_char() == Some(expected) {
+            self.offset += expected.len_utf8();
+            Ok(())
+        } else {
+            Err(self.error(&format!("expected '{expected}'")))
+        }
+    }
+
+    fn skip_balanced_parentheses(&mut self) -> Result<(), SchemaError> {
+        self.expect_char('(')?;
+        let mut depth = 1;
+        while let Some(character) = self.next_char() {
+            match character {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Err(self.error("unterminated type parameters"))
+    }
+
+    fn skip_whitespace(&mut self) {
+        while self.peek_char().is_some_and(char::is_whitespace) {
+            self.offset += self.peek_char().unwrap().len_utf8();
+        }
+    }
+
+    fn peek_char(&self) -> Option<char> {
+        self.input[self.offset..].chars().next()
+    }
+
+    fn next_char(&mut self) -> Option<char> {
+        let character = self.peek_char()?;
+        self.offset += character.len_utf8();
+        Some(character)
+    }
+
+    fn is_eof(&self) -> bool {
+        self.offset == self.input.len()
+    }
+
+    fn error(&self, message: &str) -> SchemaError {
+        SchemaError(format!("{message} at schema byte {}", self.offset))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{JsonSchema, parse_json_value, parse_spark_json_schema};
+    use serde_json::json;
+
+    #[test]
+    fn parses_nested_spark_ddl_types_and_quoted_names() {
+        let schema = parse_spark_json_schema(
+            "struct<`user id`:bigint, active:boolean, tags:array<string>, attrs:map<string,int>>",
+        )
+        .unwrap();
+        assert_eq!(
+            schema,
+            JsonSchema::Struct(vec![
+                super::JsonField {
+                    name: "user id".into(),
+                    schema: JsonSchema::Long,
+                },
+                super::JsonField {
+                    name: "active".into(),
+                    schema: JsonSchema::Boolean,
+                },
+                super::JsonField {
+                    name: "tags".into(),
+                    schema: JsonSchema::Array(Box::new(JsonSchema::String)),
+                },
+                super::JsonField {
+                    name: "attrs".into(),
+                    schema: JsonSchema::Map(Box::new(JsonSchema::Int)),
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn normalizes_nested_values_missing_fields_and_type_mismatches() {
+        let schema = parse_spark_json_schema(
+            "struct<id:int, name:string, tags:array<string>, attrs:map<string,int>>",
+        )
+        .unwrap();
+        let parsed = parse_json_value(
+            Some(
+                r#"{"id":7,"name":"Ada","ignored":true,"tags":["x",4],"attrs":{"n":2,"bad":"z"}}"#,
+            ),
+            &schema,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            json!({
+                "id": 7,
+                "name": "Ada",
+                "tags": ["x", null],
+                "attrs": {"n": 2, "bad": null}
+            })
+        );
+    }
+
+    #[test]
+    fn permissive_invalid_struct_yields_null_fields_but_invalid_array_is_null() {
+        let struct_schema = parse_spark_json_schema("struct<a:int,b:string>").unwrap();
+        assert_eq!(
+            parse_json_value(Some(r#"{"a": "broken"}"#), &struct_schema),
+            Some(json!({"a": null, "b": null}))
+        );
+        assert_eq!(
+            parse_json_value(Some("{"), &struct_schema),
+            Some(json!({"a": null, "b": null}))
+        );
+        let array_schema = parse_spark_json_schema("array<int>").unwrap();
+        assert_eq!(parse_json_value(Some("{"), &array_schema), None);
+        assert_eq!(parse_json_value(None, &struct_schema), None);
+    }
+
+    #[test]
+    fn rejects_unsupported_types_non_string_map_keys_and_trailing_text() {
+        assert!(parse_spark_json_schema("struct<a:timestamp>").is_err());
+        assert!(parse_spark_json_schema("map<int,string>").is_err());
+        assert!(parse_spark_json_schema("array<string> extra").is_err());
+    }
+}

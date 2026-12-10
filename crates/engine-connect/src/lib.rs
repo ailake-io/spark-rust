@@ -2183,6 +2183,140 @@ impl ConnectSession {
             .map_err(ConnectError::Sql)
     }
 
+    async fn repartition_by_hash(
+        &self,
+        query: NativeQuery,
+        partition_exprs: &[proto::Expression],
+        partition_count: usize,
+    ) -> Result<NativeQuery, ConnectError> {
+        const MAX_LOCAL_REPARTITION_PARTITIONS: usize = 4_096;
+        const MAX_LOCAL_REPARTITION_ROWS: usize = 5_000_000;
+        const MAX_LOCAL_REPARTITION_BYTES: usize = 128 * 1024 * 1024;
+        const MAX_LOCAL_REPARTITION_BATCHES: usize = 1_000_000;
+
+        if partition_count == 0 || partition_count > MAX_LOCAL_REPARTITION_PARTITIONS {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "local hash repartition supports 1..={MAX_LOCAL_REPARTITION_PARTITIONS} partitions"
+            )));
+        }
+        if partition_exprs.is_empty() {
+            return Err(ConnectError::UnsupportedPlan(
+                "hash repartition requires at least one partition expression".into(),
+            ));
+        }
+
+        let schema = query.arrow_schema();
+        let mut projection = schema
+            .fields()
+            .iter()
+            .map(|field| col(field.name()).alias(field.name()))
+            .collect::<Vec<_>>();
+        let mut hidden_names = Vec::with_capacity(partition_exprs.len());
+        let mut used_names = schema
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect::<std::collections::HashSet<_>>();
+        for (index, expression) in partition_exprs.iter().enumerate() {
+            let mut name = format!("__spark_repartition_key_{index}");
+            while used_names.contains(&name) {
+                name.push('_');
+            }
+            used_names.insert(name.clone());
+            projection.push(connect_expression(expression, &self.sql)?.alias(&name));
+            hidden_names.push(name);
+        }
+
+        let projected = query
+            .select(projection)
+            .map_err(ConnectError::Sql)?
+            .limit(0, Some(MAX_LOCAL_REPARTITION_ROWS + 1))
+            .map_err(ConnectError::Sql)?;
+        let mut output_partitions = vec![Vec::<RecordBatch>::new(); partition_count];
+        let mut total_rows = 0_usize;
+        let mut total_bytes = 0_usize;
+        let mut total_batches = 0_usize;
+        for batch in projected.collect_partitioned().await?.into_iter().flatten() {
+            total_rows = total_rows.checked_add(batch.num_rows()).ok_or_else(|| {
+                ConnectError::UnsupportedPlan("local hash repartition row count overflow".into())
+            })?;
+            if total_rows > MAX_LOCAL_REPARTITION_ROWS {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "local hash repartition supports at most {MAX_LOCAL_REPARTITION_ROWS} rows"
+                )));
+            }
+            total_bytes = total_bytes
+                .checked_add(batch.get_array_memory_size())
+                .ok_or_else(|| {
+                    ConnectError::UnsupportedPlan(
+                        "local hash repartition byte count overflow".into(),
+                    )
+                })?;
+            if total_bytes > MAX_LOCAL_REPARTITION_BYTES {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "local hash repartition supports at most {MAX_LOCAL_REPARTITION_BYTES} bytes of Arrow arrays"
+                )));
+            }
+            let mut selected_rows = HashMap::<usize, Vec<u32>>::new();
+            selected_rows
+                .try_reserve(batch.num_rows().min(partition_count))
+                .map_err(|error| {
+                    ConnectError::UnsupportedPlan(format!(
+                        "cannot allocate local hash repartition groups: {error}"
+                    ))
+                })?;
+            for row in 0..batch.num_rows() {
+                let mut hash = 42_i32;
+                for (index, _) in hidden_names.iter().enumerate() {
+                    let value = ScalarValue::try_from_array(
+                        batch.column(schema.fields().len() + index),
+                        row,
+                    )
+                    .map_err(ConnectError::Sql)?;
+                    hash = spark_murmur3_hash(&value, hash)?;
+                }
+                let partition = (hash as i64).rem_euclid(partition_count as i64) as usize;
+                let indices = selected_rows.entry(partition).or_default();
+                indices.try_reserve(1).map_err(|error| {
+                    ConnectError::UnsupportedPlan(format!(
+                        "cannot allocate local hash repartition indices: {error}"
+                    ))
+                })?;
+                indices.push(u32::try_from(row).map_err(|_| {
+                    ConnectError::UnsupportedPlan(
+                        "hash repartition input batch exceeds Arrow index range".into(),
+                    )
+                })?);
+            }
+
+            for (partition, selected) in selected_rows {
+                total_batches = total_batches.checked_add(1).ok_or_else(|| {
+                    ConnectError::UnsupportedPlan(
+                        "local hash repartition batch count overflow".into(),
+                    )
+                })?;
+                if total_batches > MAX_LOCAL_REPARTITION_BATCHES {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "local hash repartition supports at most {MAX_LOCAL_REPARTITION_BATCHES} output batches"
+                    )));
+                }
+                let indices = UInt32Array::from(selected);
+                let columns = batch
+                    .columns()
+                    .iter()
+                    .take(schema.fields().len())
+                    .map(|column| datafusion::arrow::compute::take(column.as_ref(), &indices, None))
+                    .collect::<Result<Vec<_>, _>>()?;
+                output_partitions[partition]
+                    .push(RecordBatch::try_new(Arc::clone(&schema), columns)?);
+            }
+        }
+
+        self.sql
+            .read_batches(schema, output_partitions)
+            .map_err(ConnectError::Sql)
+    }
+
     async fn repartition_by_range(
         &self,
         query: NativeQuery,
@@ -2782,10 +2916,10 @@ impl ConnectSession {
                         self.repartition_by_range(query, &repartition.partition_exprs, partitions)
                             .await
                     } else {
-                        Err(ConnectError::UnsupportedPlan(
-                            "local RepartitionByExpression supports range SortOrder only; hash and partition-id repartitioning are not implemented"
-                                .into(),
-                        ))
+                        let partitions = repartition.num_partitions.unwrap_or(200) as usize;
+                        let query = self.plan_relation(input).await?;
+                        self.repartition_by_hash(query, &repartition.partition_exprs, partitions)
+                            .await
                     }
                 }
                 Some(proto::relation::RelType::Hint(hint)) => {
@@ -6037,6 +6171,137 @@ fn range_keys_equal_at(
             }
             _ => left == right,
         }))
+}
+
+/// Hash Spark SQL primitive partition values with Murmur3 x86_32 (seed 42).
+///
+/// Spark chains one finalized Murmur3 hash per expression, retaining the
+/// previous hash as the next expression's seed. Values outside the primitive
+/// types implemented here are rejected rather than partitioned with a
+/// different hash than Spark.
+fn spark_murmur3_hash(value: &ScalarValue, seed: i32) -> Result<i32, ConnectError> {
+    if value.is_null() {
+        return Ok(seed);
+    }
+    match value {
+        ScalarValue::Boolean(Some(value)) => Ok(spark_murmur3_hash_int(i32::from(*value), seed)),
+        ScalarValue::Int8(Some(value)) => Ok(spark_murmur3_hash_int(i32::from(*value), seed)),
+        ScalarValue::Int16(Some(value)) => Ok(spark_murmur3_hash_int(i32::from(*value), seed)),
+        ScalarValue::Int32(Some(value)) | ScalarValue::Date32(Some(value)) => {
+            Ok(spark_murmur3_hash_int(*value, seed))
+        }
+        ScalarValue::Int64(Some(value)) => Ok(spark_murmur3_hash_long(*value, seed)),
+        ScalarValue::Float32(Some(value)) => {
+            let bits = if *value == 0.0 {
+                0
+            } else if value.is_nan() {
+                f32::NAN.to_bits()
+            } else {
+                value.to_bits()
+            };
+            Ok(spark_murmur3_hash_int(bits as i32, seed))
+        }
+        ScalarValue::Float64(Some(value)) => {
+            let bits = if *value == 0.0 {
+                0
+            } else if value.is_nan() {
+                f64::NAN.to_bits()
+            } else {
+                value.to_bits()
+            };
+            Ok(spark_murmur3_hash_long(bits as i64, seed))
+        }
+        ScalarValue::Utf8(Some(value))
+        | ScalarValue::Utf8View(Some(value))
+        | ScalarValue::LargeUtf8(Some(value)) => {
+            Ok(spark_murmur3_hash_bytes(value.as_bytes(), seed))
+        }
+        ScalarValue::Binary(Some(value))
+        | ScalarValue::BinaryView(Some(value))
+        | ScalarValue::LargeBinary(Some(value))
+        | ScalarValue::FixedSizeBinary(_, Some(value)) => Ok(spark_murmur3_hash_bytes(value, seed)),
+        ScalarValue::TimestampSecond(Some(value), _) => {
+            spark_hash_timestamp(*value, 1_000_000, seed)
+        }
+        ScalarValue::TimestampMillisecond(Some(value), _) => {
+            spark_hash_timestamp(*value, 1_000, seed)
+        }
+        ScalarValue::TimestampMicrosecond(Some(value), _) => {
+            Ok(spark_murmur3_hash_long(*value, seed))
+        }
+        ScalarValue::TimestampNanosecond(Some(value), _) => {
+            Ok(spark_murmur3_hash_long(*value / 1_000, seed))
+        }
+        other => Err(ConnectError::UnsupportedPlan(format!(
+            "local hash repartition does not yet support Spark Murmur3 hashing for {:?}",
+            other.data_type()
+        ))),
+    }
+}
+
+fn spark_hash_timestamp(value: i64, multiplier: i64, seed: i32) -> Result<i32, ConnectError> {
+    let micros = value.checked_mul(multiplier).ok_or_else(|| {
+        ConnectError::UnsupportedPlan(
+            "timestamp value overflows Spark microsecond representation during hash repartition"
+                .into(),
+        )
+    })?;
+    Ok(spark_murmur3_hash_long(micros, seed))
+}
+
+fn spark_murmur3_hash_int(value: i32, seed: i32) -> i32 {
+    let mixed = spark_murmur3_mix_k1(value as u32);
+    let hash = spark_murmur3_mix_h1(seed as u32, mixed);
+    spark_murmur3_fmix(hash, 4) as i32
+}
+
+fn spark_murmur3_hash_long(value: i64, seed: i32) -> i32 {
+    let value = value as u64;
+    let hash = spark_murmur3_mix_h1(seed as u32, spark_murmur3_mix_k1(value as u32));
+    let hash = spark_murmur3_mix_h1(hash, spark_murmur3_mix_k1((value >> 32) as u32));
+    spark_murmur3_fmix(hash, 8) as i32
+}
+
+fn spark_murmur3_hash_bytes(value: &[u8], seed: i32) -> i32 {
+    let mut chunks = value.chunks_exact(4);
+    let mut hash = seed as u32;
+    for chunk in &mut chunks {
+        hash = spark_murmur3_mix_h1(
+            hash,
+            spark_murmur3_mix_k1(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])),
+        );
+    }
+    let tail = chunks.remainder();
+    if !tail.is_empty() {
+        let mut last = 0_u32;
+        for (index, byte) in tail.iter().enumerate() {
+            last |= u32::from(*byte) << (index * 8);
+        }
+        hash ^= spark_murmur3_mix_k1(last);
+    }
+    spark_murmur3_fmix(hash, value.len() as u32) as i32
+}
+
+fn spark_murmur3_mix_k1(mut value: u32) -> u32 {
+    value = value.wrapping_mul(0xcc9e_2d51);
+    value = value.rotate_left(15);
+    value.wrapping_mul(0x1b87_3593)
+}
+
+fn spark_murmur3_mix_h1(hash: u32, value: u32) -> u32 {
+    (hash ^ value)
+        .rotate_left(13)
+        .wrapping_mul(5)
+        .wrapping_add(0xe654_6b64)
+}
+
+fn spark_murmur3_fmix(mut hash: u32, length: u32) -> u32 {
+    hash ^= length;
+    hash ^= hash >> 16;
+    hash = hash.wrapping_mul(0x85eb_ca6b);
+    hash ^= hash >> 13;
+    hash = hash.wrapping_mul(0xc2b2_ae35);
+    hash ^ (hash >> 16)
 }
 
 fn range_key_at(
