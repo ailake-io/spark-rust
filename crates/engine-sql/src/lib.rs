@@ -16,6 +16,7 @@ mod array_union;
 mod bround;
 mod byte_lengths;
 mod cardinality;
+mod concat;
 mod collect_aggregates;
 mod conv;
 mod count_distinct;
@@ -16936,6 +16937,10 @@ impl NativeSession {
         .build();
         let context = SessionContext::new_with_state(state);
         context.register_udf(ScalarUDF::new_from_impl(like::LikeFunction::new()));
+        // Spark concat supports string/numeric, binary and array inputs; the
+        // backend's generic concat coercion rewrites ARRAY values to STRING.
+        context.deregister_udf("concat");
+        context.register_udf(ScalarUDF::new_from_impl(concat::ConcatFunction::new()));
         // Spark's add_months accepts numeric month literals via INT coercion;
         // DataFusion's provider requires an exact Int32 second argument.
         context.deregister_udf("add_months");
