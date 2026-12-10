@@ -86,6 +86,33 @@ async fn from_json_parses_constant_struct_schema_with_nested_values_permissively
 }
 
 #[tokio::test]
+async fn from_json_parses_iso_dates_into_date32_fields() {
+    let batches = NativeSession::new()
+        .sql("SELECT from_json('{\"created\":\"2024-02-29\"}', 'struct<created:date>') AS parsed")
+        .await
+        .expect("DATE DDL schema should plan")
+        .collect()
+        .await
+        .expect("ISO date text should parse into a Spark DATE");
+    let parsed = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should return the declared STRUCT");
+    let dates = parsed
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Date32Array>()
+        .expect("DATE fields should use Arrow Date32");
+    let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+    let expected = chrono::NaiveDate::from_ymd_opt(2024, 2, 29)
+        .unwrap()
+        .signed_duration_since(epoch)
+        .num_days() as i32;
+    assert_eq!(dates.value(0), expected);
+}
+
+#[tokio::test]
 async fn from_json_supports_permissive_and_failfast_modes() {
     let batches = NativeSession::new()
         .sql("SELECT from_json('null', 'array<int>') AS value")

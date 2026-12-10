@@ -2,10 +2,11 @@
 //! implementation. This module intentionally does not infer schemas; callers
 //! must supply a constant Spark DDL schema.
 
+use chrono::NaiveDate;
 use datafusion::arrow::array::{
-    new_empty_array, new_null_array, Array, ArrayRef, BooleanArray, Float32Array, Float64Array,
-    Int16Array, Int32Array, Int64Array, Int8Array, LargeStringArray, ListArray, MapArray,
-    StringArray, StringBuilder, StringViewArray, StructArray,
+    new_empty_array, new_null_array, Array, ArrayRef, BooleanArray, Date32Array, Float32Array,
+    Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, LargeStringArray, ListArray,
+    MapArray, StringArray, StringBuilder, StringViewArray, StructArray,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::datatypes::{DataType, Field, Fields};
@@ -62,6 +63,7 @@ pub enum JsonSchema {
     Long,
     Float,
     Double,
+    Date,
     String,
     Array(Box<JsonSchema>),
     Map(Box<JsonSchema>),
@@ -603,6 +605,12 @@ fn json_number_as_f64(value: &Value) -> Option<f64> {
     })
 }
 
+fn parse_json_date(value: &str) -> Option<i32> {
+    let date = NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()?;
+    let epoch = NaiveDate::from_ymd_opt(1970, 1, 1)?;
+    i32::try_from(date.signed_duration_since(epoch).num_days()).ok()
+}
+
 fn normalize_backslash_escapes(input: &str, enabled: bool) -> String {
     if !enabled {
         return input.to_owned();
@@ -687,6 +695,7 @@ fn value_matches_schema(value: &Value, schema: &JsonSchema) -> bool {
             .is_some_and(|number| i32::try_from(number).is_ok()),
         JsonSchema::Long => value.as_i64().is_some(),
         JsonSchema::Float | JsonSchema::Double => json_number_as_f64(value).is_some(),
+        JsonSchema::Date => value.as_str().and_then(parse_json_date).is_some(),
         JsonSchema::String => value.is_string(),
         JsonSchema::Array(element) => value
             .as_array()
@@ -715,6 +724,7 @@ pub fn arrow_data_type(schema: &JsonSchema) -> DataType {
         JsonSchema::Long => DataType::Int64,
         JsonSchema::Float => DataType::Float32,
         JsonSchema::Double => DataType::Float64,
+        JsonSchema::Date => DataType::Date32,
         JsonSchema::String => DataType::Utf8,
         JsonSchema::Array(element) => DataType::List(Arc::new(Field::new(
             "element",
@@ -778,6 +788,12 @@ fn make_arrow_array(data_type: &DataType, values: &[Value]) -> Result<ArrayRef, 
         ))),
         DataType::Float64 => Ok(Arc::new(Float64Array::from(
             values.iter().map(json_number_as_f64).collect::<Vec<_>>(),
+        ))),
+        DataType::Date32 => Ok(Arc::new(Date32Array::from(
+            values
+                .iter()
+                .map(|value| value.as_str().and_then(parse_json_date))
+                .collect::<Vec<_>>(),
         ))),
         DataType::Utf8 => {
             let mut builder = StringBuilder::new();
@@ -1323,6 +1339,7 @@ fn normalize_value(value: &Value, schema: &JsonSchema) -> Option<Value> {
                 value.as_f64().and_then(Number::from_f64).map(Value::Number)
             }
         }
+        JsonSchema::Date => value.as_str().map(|text| Value::String(text.to_owned())),
         JsonSchema::String => value.as_str().map(|text| Value::String(text.to_owned())),
         JsonSchema::Array(element_schema) => {
             let elements = value.as_array()?;
@@ -1379,6 +1396,7 @@ impl<'a> DdlParser<'a> {
             "long" | "bigint" => Ok(JsonSchema::Long),
             "float" => Ok(JsonSchema::Float),
             "double" => Ok(JsonSchema::Double),
+            "date" => Ok(JsonSchema::Date),
             "string" | "varchar" | "char" => {
                 if matches!(name.as_str(), "varchar" | "char") {
                     self.skip_whitespace();
