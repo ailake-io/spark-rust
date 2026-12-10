@@ -17016,6 +17016,14 @@ impl NativeSession {
         )
         .build();
         let context = SessionContext::new_with_state(state);
+        // DataFusion-Spark's default AVG provider coerces DECIMAL to DOUBLE,
+        // unlike Spark SQL's DECIMAL(min(38, p + 4), min(38, s + 4)) result.
+        // Restore DataFusion's decimal-aware accumulator for AVG/MEAN.
+        context.deregister_udaf("avg");
+        context.deregister_udaf("mean");
+        context.register_udaf(AggregateUDF::new_from_impl(
+            datafusion::functions_aggregate::average::Avg::new(),
+        ));
         context.register_udf(ScalarUDF::new_from_impl(like::LikeFunction::new()));
         // Spark concat supports string/numeric, binary and array inputs; the
         // backend's generic concat coercion rewrites ARRAY values to STRING.

@@ -1,0 +1,63 @@
+use datafusion::arrow::array::{Array, Decimal128Array, Float64Array, Int32Array};
+use datafusion::arrow::datatypes::DataType;
+use engine_sql::NativeSession;
+
+#[tokio::test]
+async fn avg_decimal_grouped_matches_spark_result_type_and_null_semantics() {
+    let batches = NativeSession::new()
+        .sql(
+            "SELECT grp, avg(int_value) AS avg_int, avg(decimal_value) AS avg_decimal, \
+                    mean(decimal_value) AS mean_decimal \
+             FROM VALUES \
+                (CAST(1 AS INT), CAST(2 AS INT), CAST(1.20 AS DECIMAL(5, 2))), \
+                (CAST(1 AS INT), CAST(4 AS INT), CAST(2.30 AS DECIMAL(5, 2))), \
+                (CAST(1 AS INT), CAST(NULL AS INT), CAST(NULL AS DECIMAL(5, 2))), \
+                (CAST(2 AS INT), CAST(NULL AS INT), CAST(NULL AS DECIMAL(5, 2))), \
+                (CAST(2 AS INT), CAST(6 AS INT), CAST(NULL AS DECIMAL(5, 2))), \
+                (CAST(3 AS INT), CAST(NULL AS INT), CAST(NULL AS DECIMAL(5, 2))) \
+             AS t(grp, int_value, decimal_value) \
+             GROUP BY grp ORDER BY grp",
+        )
+        .await
+        .expect("grouped avg SQL should plan")
+        .collect()
+        .await
+        .expect("grouped avg SQL should execute");
+
+    let batch = &batches[0];
+    assert_eq!(batch.num_rows(), 3);
+    assert_eq!(batch.column(0).data_type(), &DataType::Int32);
+    assert_eq!(batch.column(1).data_type(), &DataType::Float64);
+    assert_eq!(batch.column(2).data_type(), &DataType::Decimal128(9, 6));
+    assert_eq!(batch.column(3).data_type(), &DataType::Decimal128(9, 6));
+    let groups = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("group key should be INT");
+    let int_averages = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .expect("avg(INT) returns DOUBLE");
+    let decimal_averages = batch
+        .column(2)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .expect("avg(DECIMAL(5, 2)) returns DECIMAL(9, 6)");
+    let decimal_means = batch
+        .column(3)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .expect("mean(DECIMAL(5, 2)) returns DECIMAL(9, 6)");
+    assert_eq!(groups.values(), &[1, 2, 3]);
+    assert_eq!(int_averages.value(0), 3.0);
+    assert_eq!(decimal_averages.value(0), 1_750_000);
+    assert_eq!(decimal_means.value(0), 1_750_000);
+    assert_eq!(int_averages.value(1), 6.0);
+    assert!(decimal_averages.is_null(1));
+    assert!(decimal_means.is_null(1));
+    assert!(int_averages.is_null(2));
+    assert!(decimal_averages.is_null(2));
+    assert!(decimal_means.is_null(2));
+}
