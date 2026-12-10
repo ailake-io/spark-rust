@@ -132,7 +132,7 @@ async fn format_number_matches_decimal_format_for_binary_floats_and_signed_zero(
                 format_number(CAST(2.685 AS DOUBLE), 2) AS binary_above_tie, \
                 format_number(CAST(1.005 AS DOUBLE), 2) AS binary_tie_below, \
                 format_number(CAST(-0.001 AS DOUBLE), 2) AS negative_rounds_to_zero, \
-                format_number(CAST(-0.0 AS DOUBLE), 2) AS negative_zero, \
+                format_number(CAST('-0.0' AS DOUBLE), 2) AS negative_zero, \
                 format_number(CAST('-0.001' AS DECIMAL(5, 3)), 2) AS negative_decimal_zero, \
                 format_number(CAST('NaN' AS DOUBLE), 2) AS nan, \
                 format_number(CAST('Infinity' AS DOUBLE), 2) AS positive_infinity, \

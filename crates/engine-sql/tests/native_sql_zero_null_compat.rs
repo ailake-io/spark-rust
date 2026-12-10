@@ -8,7 +8,7 @@ async fn zero_null_functions_preserve_numeric_values_nulls_and_signed_zero() {
     let batches = session
         .sql(
             "WITH input(i, d) AS (VALUES \
-                 (CAST(0 AS INT), CAST(-0.0 AS DOUBLE)), \
+                 (CAST(0 AS INT), CAST('-0.0' AS DOUBLE)), \
                  (CAST(NULL AS INT), CAST('NaN' AS DOUBLE)), \
                  (CAST(4 AS INT), CAST(NULL AS DOUBLE))) \
              SELECT nullifzero(i) AS null_if_zero, zeroifnull(i) AS zero_if_null, \
