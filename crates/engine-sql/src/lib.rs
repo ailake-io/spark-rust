@@ -36,6 +36,7 @@ mod map_from_arrays;
 mod map_from_entries;
 mod math_unary;
 mod mode;
+mod null_predicates;
 mod orc_reader;
 mod orc_writer;
 mod overlay;
@@ -6304,7 +6305,7 @@ impl SparkCurrentClockFunction {
             aliases,
             signature: Signature::one_of(
                 vec![
-                    datafusion::logical_expr::TypeSignature::Any(0),
+                    datafusion::logical_expr::TypeSignature::Nullary,
                     datafusion::logical_expr::TypeSignature::Any(1),
                 ],
                 Volatility::Stable,
@@ -16970,11 +16971,13 @@ impl NativeSession {
             SparkCurrentClockKind::Timestamp,
             SparkCurrentClockKind::LocalTimestamp,
         ] {
-            context.register_udf(ScalarUDF::new_from_impl(SparkCurrentClockFunction::new(
+            let mut function = SparkCurrentClockFunction::new(
                 kind,
                 Arc::clone(&timestamp_nanos_types_enabled),
                 Arc::clone(&timestamp_type_ntz),
-            )));
+            );
+            function.timezone = session_timezone.as_deref().map(Arc::from);
+            context.register_udf(ScalarUDF::new_from_impl(function));
         }
         for field in [
             SparkCalendarField::Year,
@@ -17129,6 +17132,12 @@ impl NativeSession {
             )));
         }
         context.register_udaf(AggregateUDF::new_from_impl(CountIfFunction::new()));
+        context.register_udf(ScalarUDF::new_from_impl(
+            null_predicates::NullPredicateFunction::is_null(),
+        ));
+        context.register_udf(ScalarUDF::new_from_impl(
+            null_predicates::NullPredicateFunction::is_not_null(),
+        ));
         context.deregister_udaf("any_value");
         context.register_udaf(AggregateUDF::new_from_impl(
             any_value::AnyValueFunction::new(),

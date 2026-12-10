@@ -72,3 +72,31 @@ async fn any_value_requires_boolean_constant_ignore_null_option() {
     let non_constant = non_constant.expect("non-constant option should be rejected at analysis");
     assert!(non_constant.collect().await.is_err());
 }
+
+#[tokio::test]
+async fn any_value_supports_cumulative_window_with_ignore_nulls() {
+    let batches = NativeSession::new()
+        .sql(
+            "SELECT k, any_value(v, true) OVER (ORDER BY k) AS window_value FROM VALUES (1, CAST(NULL AS INT)), (2, 5), (3, CAST(NULL AS INT)), (4, 7) AS t(k, v) ORDER BY k",
+        )
+        .await
+        .expect("any_value cumulative window query should plan")
+        .collect()
+        .await;
+    let batches = batches.expect("any_value should execute in a cumulative window");
+    let actual = batches
+        .iter()
+        .flat_map(|batch| {
+            let values = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .expect("window any_value should preserve INT");
+            (0..values.len())
+                .map(|row| (!values.is_null(row)).then(|| values.value(row)))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(&actual[..3], &[None, Some(5), Some(5)]);
+    assert!(matches!(actual[3], Some(5 | 7)));
+}

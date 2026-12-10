@@ -6,7 +6,7 @@ The provider inventory includes 99 custom providers from `datafusion-spark` 56.0
 
 - `datafusion-spark 56.0.0: 99 custom function providers registered; runtime semantics still require audit`
 - `spark_sql_builtin: 573 entries, 24 categories` (refreshed from the pinned Spark docs)
-- Current SQL status: 92 implementations await behavior audit, 135 have documented partial behavior, 85 generic DataFusion providers, 65 `datafusion-spark` providers, 9 native implementations, and 1 alias have no Spark parity evidence; 175 require coverage audit; 9 entries use `native_behavior_tested` and 2 use `native_alias_behavior_tested`, while partial entries may also have focused subset tests. `exists` and `forall` now have focused SQL tests for NULL logic, empty arrays and lambda forms. `concat_ws`, `contains`, `length`, `left`, `right`, `startswith`, trim/btrim, cardinality/size, aggregate/reduce, greatest/least, reverse and substring/substr have focused SQL coverage for the behaviors listed in their catalog rows. `any`, `some`, `every`, `bool_or` and `bool_and` now have SQL coverage for mixed values, NULL-only groups and empty global input. `any_value` now has SQL coverage for its optional constant NULL policy, type preservation and invalid options. `grouping(col)` covers GROUPING SETS/CUBE bits and composition with `grouping_id`. `regexp_count` and `regexp_substr` cover Unicode, zero-width/lookahead, empty/no-match, NULL and invalid regex behavior; full Java Pattern dialect parity remains open. `bit_length`, `octet_length`, `replace`, `map_entries`, `map_keys`/`map_values`, `first`/`last`, `mode(col[, deterministic])`, `regexp_instr`, `regexp_replace`, `instr`, `overlay`, `locate`/`position`, `try_add`, `grouping_id`, `mode() WITHIN GROUP`, `map_contains_key`, `date_from_unix_date`, `from_unixtime`, `regexp_extract`/`regexp_extract_all`, `str_to_map`, `map_filter`, `map_zip_with`, `transform_values`, `zip_with`, `transform_keys`, `to_date`, `try_divide`, `conv`, calendar extraction and `weekofyear` now have focused subset tests; their catalog rows spell out the remaining gaps. No count here claims full Spark differential parity.
+- Current SQL status: 90 implementations await behavior audit, 144 have documented partial behavior, 83 generic DataFusion providers, 65 `datafusion-spark` providers, 9 native implementations, and 1 alias have no Spark parity evidence; 170 require coverage audit; 9 entries use `native_behavior_tested` and 2 use `native_alias_behavior_tested`, while partial entries may also have focused subset tests. `exists` and `forall` now have focused SQL tests for NULL logic, empty arrays and lambda forms. `concat_ws`, `contains`, `length`, `left`, `right`, `startswith`, trim/btrim, cardinality/size, aggregate/reduce, greatest/least, reverse and substring/substr have focused SQL coverage for the behaviors listed in their catalog rows. `any`, `some`, `every`, `bool_or` and `bool_and` now have SQL coverage for mixed values, NULL-only groups and empty global input. `any_value` covers its optional constant NULL policy, type preservation, invalid options and a cumulative window frame; sliding window frames remain unverified. `grouping(col)` covers GROUPING SETS/CUBE bits and composition with `grouping_id`. `regexp_count` and `regexp_substr` cover Unicode, zero-width/lookahead, empty/no-match, NULL and invalid regex behavior. `regexp`, `regexp_like` and `rlike` cover aliases, Unicode, NULL and invalid patterns. `isnull`/`isnotnull` cover typed and untyped NULL, non-NULL inputs and arity errors. `current_date` and `current_timestamp` cover bare and parenthesized forms, repeated-value stability, output types and configured session timezone; timestamp precision overload and absolute timezone boundaries remain pending. Full Java Pattern dialect parity remains open. `bit_length`, `octet_length`, `replace`, `map_entries`, `map_keys`/`map_values`, `first`/`last`, `mode(col[, deterministic])`, `regexp_instr`, `regexp_replace`, `instr`, `overlay`, `locate`/`position`, `try_add`, `grouping_id`, `mode() WITHIN GROUP`, `map_contains_key`, `date_from_unix_date`, `from_unixtime`, `regexp_extract`/`regexp_extract_all`, `str_to_map`, `map_filter`, `map_zip_with`, `transform_values`, `zip_with`, `transform_keys`, `to_date`, `try_divide`, `conv`, calendar extraction and `weekofyear` now have focused subset tests; their catalog rows spell out the remaining gaps. No count here claims full Spark differential parity.
 - `  Aggregate Functions: 93`
 - `  Window Functions: 10`
 - `  Array Functions: 25`
@@ -43,11 +43,11 @@ preserva a saída nula de MAP NULL em `explode_outer`. SQL local também reconhe
 colunas MAP a partir do schema de tabelas registradas; múltiplos geradores e
 paridade completa de diagnósticos continuam pendentes.
 - `pyspark_sql_functions: 568 entries, 28 categories`
-- Current status: 118 Connect entries remain behavior-unverified; 30 have
+- Current status: 113 Connect entries remain behavior-unverified; 30 have
   documented partial behavior, 83 are Python API wrapper entries without
-  Connect proof, 62 functions and 1 alias are classified
+  Connect proof, 69 functions and 1 alias are classified
   `connect_native_behavior_tested`; partial entries may also have focused
-  subset tests. 280 still require coverage audit. `exists` and `forall` now have focused
+  subset tests. 272 still require coverage audit. `exists` and `forall` now have focused
   Connect element/index lambda and NULL behavior coverage. `concat_ws` has a
   focused server-side Connect test; Python frontend serialization is unverified.
   `locate` and `position` now have focused Connect tests for argument order,
@@ -56,11 +56,17 @@ paridade completa de diagnósticos continuam pendentes.
   pending.
   `bool_or`, `bool_and`, `some` and `every` now have focused Connect tests for
   mixed values, NULL-only groups, empty global input and BOOLEAN output.
-  `any_value` covers omitted/true/false NULL policies, preserved types and
-  rejection of nonconstant options; `grouping(col)` covers CUBE bits and its
+  `any_value` covers omitted/true/false NULL policies, preserved types, a
+  cumulative window frame and rejection of nonconstant options; sliding window
+  frames remain unverified; `grouping(col)` covers CUBE bits and its
   composition with `grouping_id`. `regexp_count` and `regexp_substr` have
-  focused Unicode, NULL and regex boundary tests. PySpark client serialization
-  and the full Java regex dialect still need separate verification.
+  focused Unicode, NULL and regex boundary tests. `regexp`, `regexp_like` and
+  `rlike` cover Connect match/no-match, Unicode, NULL and invalid patterns;
+  `isnull`/`isnotnull` cover typed/untyped NULL, non-NULL values and arity
+  errors. `current_date` and `current_timestamp` cover output types, repeated-
+  value stability and configured session timezone. PySpark client serialization,
+  timestamp precision overloads, absolute timezone boundaries and the full Java
+  regex dialect still need separate verification.
   `startswith`, `endswith` and `contains` have focused Connect string/binary tests;
   collation and Python frontend serialization remain partial.
   `bit_length` and `octet_length` have focused server-side Connect tests for
