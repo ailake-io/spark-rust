@@ -9100,9 +9100,6 @@ fn connect_expression(
                     let argument = args[0].clone();
                     match name.as_str() {
                         "sum" => return Ok(aggregate_functions::sum_distinct(argument)),
-                        "avg" | "mean" => {
-                            return Ok(aggregate_functions::avg_distinct(argument));
-                        }
                         "min" => {
                             return Ok(aggregate_functions::min(argument).distinct().build()?);
                         }
@@ -9237,7 +9234,6 @@ fn connect_expression(
                     "vector_avg" => return Ok(vector_avg(argument)),
                     "vector_sum" => return Ok(vector_sum(argument)),
                     "sum" => return Ok(aggregate_functions::sum(argument)),
-                    "avg" | "mean" => return Ok(aggregate_functions::avg(argument)),
                     "min" => return Ok(aggregate_functions::min(argument)),
                     "max" => return Ok(aggregate_functions::max(argument)),
                     "count" => return Ok(aggregate_functions::count(argument)),
@@ -9335,6 +9331,8 @@ fn connect_expression(
             if name == "coalesce" && !args.is_empty() {
                 return Ok(scalar_functions::coalesce(args));
             }
+            // Resolve registered aggregates such as avg through the Spark session registry,
+            // preserving their decimal accumulator and return type in Connect plans.
             session
                 .call_native_function(&name, args)
                 .map_err(ConnectError::Sql)
