@@ -243,6 +243,10 @@ pub struct ConnectSession {
     catalog: catalog::SharedCatalog,
     /// Versão do catálogo já registrada e nomes registrados por ele nesta sessão.
     catalog_registered: Arc<std::sync::Mutex<(u64, std::collections::HashSet<String>)>>,
+    /// Banco atual (`USE`); nomes sem qualificação resolvem nele.
+    current_database: Arc<std::sync::Mutex<String>>,
+    /// Views temporárias locais, que têm precedência sobre tabelas do catálogo.
+    temp_views: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
 }
 
 #[derive(Clone)]
@@ -263,6 +267,8 @@ impl ConnectSession {
             checkpoint_directory: Arc::new(RwLock::new(configured_checkpoint_directory())),
             catalog: catalog::shared_catalog(),
             catalog_registered: Arc::default(),
+            current_database: Arc::new(std::sync::Mutex::new(catalog::DEFAULT_DATABASE.to_owned())),
+            temp_views: Arc::default(),
         }
     }
 
@@ -274,6 +280,8 @@ impl ConnectSession {
             checkpoint_directory: Arc::new(RwLock::new(configured_checkpoint_directory())),
             catalog: catalog::shared_catalog(),
             catalog_registered: Arc::default(),
+            current_database: Arc::new(std::sync::Mutex::new(catalog::DEFAULT_DATABASE.to_owned())),
+            temp_views: Arc::default(),
         }
     }
 
@@ -808,10 +816,36 @@ impl ConnectSession {
                 })?;
                 let query = self.plan_relation(input).await?;
                 if !view.is_global {
-                    return self
-                        .sql
+                    let key = view.name.to_lowercase();
+                    let shadows_catalog_table = self
+                        .catalog_registered
+                        .lock()
+                        .map_err(|_| {
+                            ConnectError::UnsupportedPlan("catalog lock is poisoned".into())
+                        })?
+                        .1
+                        .remove(&key);
+                    if shadows_catalog_table {
+                        // A view temporária oculta a tabela de mesmo nome do banco atual.
+                        self.sql
+                            .sql(&format!(
+                                "DROP VIEW IF EXISTS {}",
+                                quote_sql_identifier(&key)
+                            ))
+                            .await?
+                            .collect()
+                            .await?;
+                    }
+                    self.sql
                         .register_view(&view.name, &query, view.replace)
-                        .map_err(ConnectError::Sql);
+                        .map_err(ConnectError::Sql)?;
+                    self.temp_views
+                        .lock()
+                        .map_err(|_| {
+                            ConnectError::UnsupportedPlan("temp view lock is poisoned".into())
+                        })?
+                        .insert(key);
+                    return Ok(());
                 }
                 validate_global_temp_view_name(&view.name)?;
                 self.ensure_global_temp_schema().await?;
@@ -884,7 +918,8 @@ impl ConnectSession {
         let mode = Mode::try_from(write.mode).map_err(|_| {
             ConnectError::UnsupportedPlan(format!("unknown DataFrameWriterV2 mode {}", write.mode))
         })?;
-        let (database, name) = catalog::parse_table_identifier(&write.table_name)?;
+        let (database, name) =
+            catalog::parse_table_identifier(&write.table_name, &self.current_database()?)?;
         let existing = self.catalog_table(&database, &name)?;
         let unsupported = |operation: &str| {
             ConnectError::UnsupportedPlan(format!(
@@ -1061,6 +1096,226 @@ impl ConnectSession {
         self.execute_write_operation(&legacy_write).await
     }
 
+    fn current_database(&self) -> Result<String, ConnectError> {
+        Ok(self
+            .current_database
+            .lock()
+            .map_err(|_| ConnectError::UnsupportedPlan("current database lock is poisoned".into()))?
+            .clone())
+    }
+
+    /// `spark.sql`: comandos de catálogo rodam no catálogo de sessão; o resto
+    /// segue ao DataFusion.
+    async fn run_sql(&self, query: &str) -> Result<NativeQuery, ConnectError> {
+        let Some(statement) = catalog::parse_catalog_statement(query) else {
+            return Ok(self.sql.sql(query).await?);
+        };
+        let batch = self.execute_catalog_statement(statement?).await?;
+        self.sync_catalog_tables().await?;
+        let relation = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::LocalRelation(
+                proto::LocalRelation {
+                    data: Some(encode_batches(&batch.schema(), &[batch])?),
+                    schema: None,
+                },
+            )),
+        };
+        self.plan_relation(&relation).await
+    }
+
+    async fn execute_catalog_statement(
+        &self,
+        statement: catalog::CatalogStatement,
+    ) -> Result<RecordBatch, ConnectError> {
+        use catalog::CatalogStatement;
+        use datafusion::arrow::array::{BooleanArray, StringArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+
+        let empty = || RecordBatch::new_empty(Arc::new(Schema::empty()));
+        match statement {
+            CatalogStatement::CreateDatabase {
+                name,
+                if_not_exists,
+                comment,
+                location,
+            } => {
+                let location =
+                    location.map(|path| PathBuf::from(path.strip_prefix("file:").unwrap_or(&path)));
+                self.update_catalog(|catalog| {
+                    catalog.create_database(&name, location, comment, if_not_exists)
+                })?;
+                Ok(empty())
+            }
+            CatalogStatement::DropDatabase {
+                name,
+                if_exists,
+                cascade,
+            } => {
+                self.update_catalog(|catalog| catalog.drop_database(&name, if_exists, cascade))?;
+                Ok(empty())
+            }
+            CatalogStatement::DropTable { name, if_exists } => {
+                let temporary = name.len() == 1
+                    && self
+                        .temp_views
+                        .lock()
+                        .map_err(|_| {
+                            ConnectError::UnsupportedPlan("temp view lock is poisoned".into())
+                        })?
+                        .remove(&name[0]);
+                if temporary {
+                    // DROP TABLE também remove views temporárias (`DropTableCommand`).
+                    self.sql
+                        .sql(&format!(
+                            "DROP VIEW IF EXISTS {}",
+                            quote_sql_identifier(&name[0])
+                        ))
+                        .await?
+                        .collect()
+                        .await?;
+                    return Ok(empty());
+                }
+                let current = self.current_database()?;
+                let (database, table) = match name.as_slice() {
+                    [table] => (current, table.clone()),
+                    [database, table] => (database.clone(), table.clone()),
+                    [catalog, database, table] if catalog == "spark_catalog" => {
+                        (database.clone(), table.clone())
+                    }
+                    _ => {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "[_LEGACY_ERROR_TEMP_1310] Couldn't find a catalog to handle the identifier {}.",
+                            name.join(".")
+                        )));
+                    }
+                };
+                let Some(existing) = self.catalog_table(&database, &table)? else {
+                    if if_exists {
+                        return Ok(empty());
+                    }
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "[TABLE_OR_VIEW_NOT_FOUND] The table or view {} cannot be found. Verify the spelling and correctness of the schema and catalog.",
+                        name.iter()
+                            .map(|part| format!("`{part}`"))
+                            .collect::<Vec<_>>()
+                            .join(".")
+                    )));
+                };
+                self.update_catalog(|catalog| catalog.remove(&database, &table))?;
+                if existing.managed {
+                    catalog::remove_dir_if_exists(&existing.location)?;
+                }
+                Ok(empty())
+            }
+            CatalogStatement::ShowDatabases { pattern } => {
+                let names = self
+                    .catalog
+                    .lock()
+                    .map_err(|_| ConnectError::UnsupportedPlan("catalog lock is poisoned".into()))?
+                    .database_names();
+                let names = match pattern {
+                    Some(pattern) => catalog::filter_pattern(&names, &pattern),
+                    None => names,
+                };
+                let schema = Arc::new(Schema::new(vec![Field::new(
+                    "namespace",
+                    DataType::Utf8,
+                    false,
+                )]));
+                Ok(RecordBatch::try_new(
+                    schema,
+                    vec![Arc::new(StringArray::from(names))],
+                )?)
+            }
+            CatalogStatement::ShowTables { database, pattern } => {
+                let database = match database {
+                    Some(database) => database,
+                    None => self.current_database()?,
+                };
+                let names = {
+                    let catalog = self.catalog.lock().map_err(|_| {
+                        ConnectError::UnsupportedPlan("catalog lock is poisoned".into())
+                    })?;
+                    if !catalog.database_exists(&database) {
+                        return Err(catalog::schema_not_found(&database));
+                    }
+                    catalog
+                        .tables_in(&database)
+                        .into_iter()
+                        .map(|table| table.name)
+                        .collect::<Vec<_>>()
+                };
+                let temporary = self
+                    .temp_views
+                    .lock()
+                    .map_err(|_| {
+                        ConnectError::UnsupportedPlan("temp view lock is poisoned".into())
+                    })?
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let mut live_temporary = Vec::new();
+                for view in temporary {
+                    if self.sql.table(&view).await.is_ok() {
+                        live_temporary.push(view);
+                    }
+                }
+                let filter = |mut names: Vec<String>| match &pattern {
+                    Some(pattern) => catalog::filter_pattern(&names, pattern),
+                    None => {
+                        names.sort();
+                        names
+                    }
+                };
+                let tables = filter(names);
+                let views = filter(live_temporary);
+                let mut namespaces = vec![database; tables.len()];
+                namespaces.extend(std::iter::repeat_n(String::new(), views.len()));
+                let temporary = std::iter::repeat_n(false, tables.len())
+                    .chain(std::iter::repeat_n(true, views.len()))
+                    .collect::<Vec<_>>();
+                let schema = Arc::new(Schema::new(vec![
+                    Field::new("namespace", DataType::Utf8, false),
+                    Field::new("tableName", DataType::Utf8, false),
+                    Field::new("isTemporary", DataType::Boolean, false),
+                ]));
+                Ok(RecordBatch::try_new(
+                    schema,
+                    vec![
+                        Arc::new(StringArray::from(namespaces)),
+                        Arc::new(StringArray::from([tables, views].concat())),
+                        Arc::new(BooleanArray::from(temporary)),
+                    ],
+                )?)
+            }
+            CatalogStatement::Use { name } => {
+                if name == "global_temp" {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "[_LEGACY_ERROR_TEMP_1068] global_temp is a system preserved database, you cannot use it as current database. To access global temporary views, you should use qualified name with the GLOBAL_TEMP_DATABASE, e.g. SELECT * FROM global_temp.viewName.".into(),
+                    ));
+                }
+                let exists = self
+                    .catalog
+                    .lock()
+                    .map_err(|_| ConnectError::UnsupportedPlan("catalog lock is poisoned".into()))?
+                    .database_exists(&name);
+                if !exists {
+                    return Err(catalog::schema_not_found(&name));
+                }
+                *self.current_database.lock().map_err(|_| {
+                    ConnectError::UnsupportedPlan("current database lock is poisoned".into())
+                })? = name;
+                // Força nova sincronização dos nomes sem qualificação.
+                self.catalog_registered
+                    .lock()
+                    .map_err(|_| ConnectError::UnsupportedPlan("catalog lock is poisoned".into()))?
+                    .0 = u64::MAX;
+                Ok(empty())
+            }
+        }
+    }
+
     /// Registra as tabelas do catálogo compartilhado nesta sessão quando ele muda.
     async fn sync_catalog_tables(&self) -> Result<(), ConnectError> {
         let poisoned = || ConnectError::UnsupportedPlan("catalog lock is poisoned".into());
@@ -1095,6 +1350,7 @@ impl ConnectSession {
             .map_err(|_| poisoned())?
             .1
             .clone();
+        let current_database = self.current_database()?;
         let mut registered = std::collections::HashSet::new();
         for table in tables {
             let query = self.read_catalog_table(&table).await?;
@@ -1109,17 +1365,35 @@ impl ConnectSession {
                 .register_view(&qualified, &query, previous.contains(&qualified))
                 .map_err(ConnectError::Sql)?;
             registered.insert(qualified);
-            if table.database == catalog::DEFAULT_DATABASE {
+            if table.database == current_database {
                 // Views temporárias têm precedência sobre tabelas do catálogo.
                 let bare = table.name.clone();
                 let ours = previous.contains(&bare);
-                if ours || self.sql.table(&bare).await.is_err() {
+                let temporary = self
+                    .temp_views
+                    .lock()
+                    .map_err(|_| poisoned())?
+                    .contains(&bare);
+                if ours || (!temporary && self.sql.table(&bare).await.is_err()) {
                     self.sql
                         .register_view(&bare, &query, ours)
                         .map_err(ConnectError::Sql)?;
                     registered.insert(bare);
                 }
             }
+        }
+        // Remove views de tabelas apagadas ou de outro banco atual.
+        for stale in previous.difference(&registered) {
+            let name = stale
+                .split('.')
+                .map(quote_sql_identifier)
+                .collect::<Vec<_>>()
+                .join(".");
+            self.sql
+                .sql(&format!("DROP VIEW IF EXISTS {name}"))
+                .await?
+                .collect()
+                .await?;
         }
         let mut state = self.catalog_registered.lock().map_err(|_| poisoned())?;
         if state.0 == version {
@@ -1269,7 +1543,8 @@ impl ConnectSession {
         }
         match method {
             TableSaveMethod::SaveAsTable => {
-                let (database, name) = catalog::parse_table_identifier(&table.table_name)?;
+                let (database, name) =
+                    catalog::parse_table_identifier(&table.table_name, &self.current_database()?)?;
                 self.save_as_table(write, mode, &database, &name).await
             }
             TableSaveMethod::InsertInto => {
@@ -1585,7 +1860,8 @@ impl ConnectSession {
         let input = write.input.as_ref().ok_or_else(|| {
             ConnectError::UnsupportedPlan("WriteOperation has no input relation".into())
         })?;
-        let (database, name) = catalog::parse_table_identifier(table_name)?;
+        let (database, name) =
+            catalog::parse_table_identifier(table_name, &self.current_database()?)?;
         let unqualified = !table_name.contains('.');
         let registered_by_catalog = self
             .catalog_registered
@@ -3333,7 +3609,7 @@ impl ConnectSession {
                 return self.query_from_cache(cached).await;
             }
             match relation.rel_type.as_ref() {
-                Some(proto::relation::RelType::Sql(sql)) => Ok(self.sql.sql(&sql.query).await?),
+                Some(proto::relation::RelType::Sql(sql)) => self.run_sql(&sql.query).await,
                 Some(proto::relation::RelType::MapPartitions(map_partitions)) => {
                     python_map_partitions::execute(self, map_partitions).await
                 }
@@ -4548,9 +4824,7 @@ impl ConnectSession {
                             .field_with_name(&name)
                             .expect("resolved NAReplace field must exist");
                         let column = || {
-                            Expr::Column(datafusion::common::Column::new_unqualified(
-                                name.clone(),
-                            ))
+                            Expr::Column(datafusion::common::Column::new_unqualified(name.clone()))
                         };
                         let mut builder: Option<
                             datafusion::logical_expr::conditional_expressions::CaseBuilder,
@@ -5356,7 +5630,7 @@ impl ConnectSession {
     /// A execução permanece lazy até a chamada aqui, assim como uma ação Spark.
     pub async fn execute_sql_arrow_stream(&self, statement: &str) -> Result<Vec<u8>, ConnectError> {
         self.sync_catalog_tables().await?;
-        self.encode_query(self.sql.sql(statement).await?).await
+        self.encode_query(self.run_sql(statement).await?).await
     }
 
     pub async fn execute_sql(
@@ -5364,7 +5638,7 @@ impl ConnectSession {
         statement: &str,
     ) -> Result<Vec<datafusion::arrow::record_batch::RecordBatch>, ConnectError> {
         self.sync_catalog_tables().await?;
-        Ok(self.sql.sql(statement).await?.collect().await?)
+        Ok(self.run_sql(statement).await?.collect().await?)
     }
 }
 
@@ -5516,12 +5790,10 @@ fn align_union_by_name(
             (Some(left_name), Some(right_name)) => {
                 let left_field = left_schema.field_with_name(&left_name)?;
                 let right_field = right_schema.field_with_name(&right_name)?;
-                let left_expression = Expr::Column(
-                    datafusion::common::Column::new_unqualified(left_name),
-                );
-                let right_expression = Expr::Column(
-                    datafusion::common::Column::new_unqualified(right_name),
-                );
+                let left_expression =
+                    Expr::Column(datafusion::common::Column::new_unqualified(left_name));
+                let right_expression =
+                    Expr::Column(datafusion::common::Column::new_unqualified(right_name));
                 let (left_expression, right_expression, _) = align_union_by_name_values(
                     session,
                     left_expression,
@@ -5535,16 +5807,10 @@ fn align_union_by_name(
             }
             (Some(left_name), None) => (
                 Expr::Column(datafusion::common::Column::new_unqualified(left_name)),
-                datafusion::logical_expr::expr_fn::cast(
-                    lit(ScalarValue::Null),
-                    data_type.clone(),
-                ),
+                datafusion::logical_expr::expr_fn::cast(lit(ScalarValue::Null), data_type.clone()),
             ),
             (None, Some(right_name)) => (
-                datafusion::logical_expr::expr_fn::cast(
-                    lit(ScalarValue::Null),
-                    data_type,
-                ),
+                datafusion::logical_expr::expr_fn::cast(lit(ScalarValue::Null), data_type),
                 Expr::Column(datafusion::common::Column::new_unqualified(right_name)),
             ),
             (None, None) => unreachable!("union output field must have a source"),
@@ -5568,10 +5834,8 @@ fn align_union_by_name_values(
     case_sensitive: bool,
     allow_missing: bool,
 ) -> Result<(Expr, Expr, ArrowDataType), ConnectError> {
-    let (
-        ArrowDataType::Struct(left_fields),
-        ArrowDataType::Struct(right_fields),
-    ) = (left_type, right_type)
+    let (ArrowDataType::Struct(left_fields), ArrowDataType::Struct(right_fields)) =
+        (left_type, right_type)
     else {
         let common_type = spark_set_operation_common_type(left_type, right_type)
             .or_else(|| {
@@ -5623,11 +5887,9 @@ fn align_union_by_name_values(
                     Some(*right_index),
                 ));
             }
-            [] if allow_missing => aligned_fields.push((
-                left_field.name().clone(),
-                Some(left_index),
-                None,
-            )),
+            [] if allow_missing => {
+                aligned_fields.push((left_field.name().clone(), Some(left_index), None))
+            }
             [] => {
                 return Err(ConnectError::UnsupportedPlan(format!(
                     "UNION BY NAME requires matching nested struct fields; missing {:?}",
@@ -5744,21 +6006,16 @@ fn align_union_by_name_values(
     let right_struct = session
         .call_native_function("named_struct", right_named_args)
         .map_err(ConnectError::Sql)?;
-    let typed_null = || {
-        datafusion::logical_expr::expr_fn::cast(lit(ScalarValue::Null), output_type.clone())
-    };
-    let left_struct = datafusion::logical_expr::expr_fn::when(
-        left_expression.clone().is_null(),
-        typed_null(),
-    )
-    .otherwise(left_struct)
-    .map_err(ConnectError::Sql)?;
-    let right_struct = datafusion::logical_expr::expr_fn::when(
-        right_expression.clone().is_null(),
-        typed_null(),
-    )
-    .otherwise(right_struct)
-    .map_err(ConnectError::Sql)?;
+    let typed_null =
+        || datafusion::logical_expr::expr_fn::cast(lit(ScalarValue::Null), output_type.clone());
+    let left_struct =
+        datafusion::logical_expr::expr_fn::when(left_expression.clone().is_null(), typed_null())
+            .otherwise(left_struct)
+            .map_err(ConnectError::Sql)?;
+    let right_struct =
+        datafusion::logical_expr::expr_fn::when(right_expression.clone().is_null(), typed_null())
+            .otherwise(right_struct)
+            .map_err(ConnectError::Sql)?;
     let left_struct = datafusion::logical_expr::expr_fn::cast(left_struct, output_type.clone());
     let right_struct = datafusion::logical_expr::expr_fn::cast(right_struct, output_type.clone());
     Ok((left_struct, right_struct, output_type))
@@ -8798,7 +9055,8 @@ fn connect_window_expression(
             let mut window_function =
                 datafusion::logical_expr::expr::WindowFunction::new(udf, arguments);
             if let Some(index) = ignore_nulls_index {
-                let ignore_nulls = match connect_expression(&unresolved.arguments[index], session)? {
+                let ignore_nulls = match connect_expression(&unresolved.arguments[index], session)?
+                {
                     Expr::Literal(ScalarValue::Boolean(Some(value)), _) => value,
                     other => {
                         return Err(ConnectError::UnsupportedPlan(format!(
@@ -9329,6 +9587,11 @@ fn normalize_partition_columns(
                 })
         })
         .collect()
+}
+
+/// Identificador SQL entre crases (dialeto Spark do parser).
+fn quote_sql_identifier(name: &str) -> String {
+    format!("`{}`", name.replace('`', "``"))
 }
 
 /// `overwrite(lit(true))` vira truncate no Spark.

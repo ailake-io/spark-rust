@@ -88,6 +88,8 @@ pub(crate) struct SessionCatalog {
     warehouse: PathBuf,
     /// `Some` quando `spark.sql.catalogImplementation=hive`.
     metastore: Option<PathBuf>,
+    /// Bancos além de `default` (que usa a raiz do warehouse): nome → (local, comentário).
+    databases: BTreeMap<String, (PathBuf, Option<String>)>,
     tables: BTreeMap<(String, String), CatalogTable>,
     version: u64,
 }
@@ -129,6 +131,7 @@ impl SessionCatalog {
         let warehouse = absolute(warehouse);
         let metastore = metastore.map(absolute);
         let mut tables = BTreeMap::new();
+        let mut databases = BTreeMap::new();
         if let Some(file) = metastore.as_ref().map(|dir| dir.join(METASTORE_FILE)) {
             if file.exists() {
                 let text = std::fs::read_to_string(&file).map_err(|error| {
@@ -157,11 +160,32 @@ impl SessionCatalog {
                     })?;
                     tables.insert((table.database.clone(), table.name.clone()), table);
                 }
+                for entry in value
+                    .get("databases")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    let name = entry.get("name").and_then(Value::as_str);
+                    let location = entry.get("location").and_then(Value::as_str);
+                    let (Some(name), Some(location)) = (name, location) else {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "invalid database entry in catalog metastore {}",
+                            file.display()
+                        )));
+                    };
+                    let comment = entry
+                        .get("comment")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    databases.insert(name.to_owned(), (PathBuf::from(location), comment));
+                }
             }
         }
         Ok(Self {
             warehouse,
             metastore,
+            databases,
             tables,
             version: 1,
         })
@@ -181,15 +205,100 @@ impl SessionCatalog {
 
     /// Local padrão de uma tabela gerenciada (`SessionCatalog.defaultTablePath`).
     pub fn default_table_path(&self, database: &str, name: &str) -> PathBuf {
-        if database == DEFAULT_DATABASE {
-            self.warehouse.join(name)
-        } else {
-            self.warehouse.join(format!("{database}.db")).join(name)
+        self.database_location(database).join(name)
+    }
+
+    /// `default` usa o warehouse; os demais, `<warehouse>/<db>.db` ou `LOCATION`.
+    pub fn database_location(&self, database: &str) -> PathBuf {
+        match self.databases.get(database) {
+            Some((location, _)) => location.clone(),
+            None if database == DEFAULT_DATABASE => self.warehouse.clone(),
+            None => self.warehouse.join(format!("{database}.db")),
         }
     }
 
     pub fn database_exists(&self, database: &str) -> bool {
-        database == DEFAULT_DATABASE
+        database == DEFAULT_DATABASE || self.databases.contains_key(database)
+    }
+
+    /// Bancos em ordem de nome, incluindo `default`.
+    pub fn database_names(&self) -> Vec<String> {
+        let mut names = self.databases.keys().cloned().collect::<Vec<_>>();
+        names.push(DEFAULT_DATABASE.to_owned());
+        names.sort();
+        names
+    }
+
+    pub fn tables_in(&self, database: &str) -> Vec<CatalogTable> {
+        self.tables
+            .values()
+            .filter(|table| table.database == database)
+            .cloned()
+            .collect()
+    }
+
+    /// `CREATE DATABASE`: cria o diretório do banco, como o `InMemoryCatalog`.
+    pub fn create_database(
+        &mut self,
+        name: &str,
+        location: Option<PathBuf>,
+        comment: Option<String>,
+        if_not_exists: bool,
+    ) -> Result<(), ConnectError> {
+        if self.database_exists(name) {
+            if if_not_exists {
+                return Ok(());
+            }
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "[SCHEMA_ALREADY_EXISTS] Cannot create schema `{name}` because it already exists. Choose a different name, drop the existing schema, or add the IF NOT EXISTS clause to tolerate pre-existing schema."
+            )));
+        }
+        let location = location
+            .map(absolute)
+            .unwrap_or_else(|| self.warehouse.join(format!("{name}.db")));
+        std::fs::create_dir_all(&location).map_err(|error| {
+            ConnectError::UnsupportedPlan(format!(
+                "could not create database directory {}: {error}",
+                location.display()
+            ))
+        })?;
+        self.databases.insert(name.to_owned(), (location, comment));
+        self.changed()
+    }
+
+    /// `DROP DATABASE`: `SessionCatalog.dropDatabase` + `InMemoryCatalog.dropDatabase`.
+    pub fn drop_database(
+        &mut self,
+        name: &str,
+        if_exists: bool,
+        cascade: bool,
+    ) -> Result<(), ConnectError> {
+        if name == DEFAULT_DATABASE {
+            return Err(ConnectError::UnsupportedPlan(
+                "[UNSUPPORTED_FEATURE.DROP_DATABASE] The feature is not supported: Drop the default database `spark_catalog`.`default`.".into(),
+            ));
+        }
+        let Some((location, _)) = self.databases.get(name).cloned() else {
+            if if_exists {
+                return Ok(());
+            }
+            return Err(schema_not_found(name));
+        };
+        let tables = self.tables_in(name);
+        if !tables.is_empty() && !cascade {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "[SCHEMA_NOT_EMPTY] Cannot drop a schema `{name}` because it contains objects. Use DROP SCHEMA ... CASCADE to drop the schema and all its objects."
+            )));
+        }
+        for table in tables {
+            if table.managed {
+                remove_dir_if_exists(&table.location)?;
+            }
+            self.tables.remove(&(table.database, table.name));
+        }
+        remove_dir_if_exists(&location)?;
+        self.databases.remove(name);
+        self.changed()
     }
 
     pub fn put(&mut self, table: CatalogTable) -> Result<(), ConnectError> {
@@ -221,6 +330,11 @@ impl SessionCatalog {
         })?;
         let document = json!({
             "version": 1,
+            "databases": self.databases.iter().map(|(name, (location, comment))| json!({
+                "name": name,
+                "location": location.to_string_lossy(),
+                "comment": comment,
+            })).collect::<Vec<_>>(),
             "tables": self.tables.values().map(CatalogTable::to_json).collect::<Vec<_>>(),
         });
         // Grava atomicamente para não corromper o metastore em falhas.
@@ -240,6 +354,42 @@ impl SessionCatalog {
     }
 }
 
+pub(crate) fn schema_not_found(name: &str) -> ConnectError {
+    ConnectError::UnsupportedPlan(format!(
+        "[SCHEMA_NOT_FOUND] The schema `spark_catalog`.`{name}` cannot be found. Verify the spelling and correctness of the schema and catalog."
+    ))
+}
+
+pub(crate) fn remove_dir_if_exists(path: &Path) -> Result<(), ConnectError> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(ConnectError::UnsupportedPlan(format!(
+            "could not delete {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+/// `StringUtils.filterPattern`: alternativas com `|`, `*` como curinga,
+/// sem diferenciar caixa; o resultado sai ordenado e sem repetições.
+pub(crate) fn filter_pattern(names: &[String], pattern: &str) -> Vec<String> {
+    let mut output = std::collections::BTreeSet::new();
+    for sub_pattern in pattern.trim().split('|') {
+        let Ok(regex) =
+            fancy_regex::Regex::new(&format!("(?i)^(?:{})$", sub_pattern.replace('*', ".*")))
+        else {
+            continue;
+        };
+        for name in names {
+            if regex.is_match(name).unwrap_or(false) {
+                output.insert(name.clone());
+            }
+        }
+    }
+    output.into_iter().collect()
+}
+
 fn absolute(path: PathBuf) -> PathBuf {
     if path.is_absolute() {
         path
@@ -252,7 +402,10 @@ fn absolute(path: PathBuf) -> PathBuf {
 
 /// Resolve `t`, `db.t` ou `spark_catalog.db.t` como o parser do Spark faz com
 /// `spark.sql.caseSensitive=false`: identificadores são normalizados em minúsculas.
-pub(crate) fn parse_table_identifier(name: &str) -> Result<(String, String), ConnectError> {
+pub(crate) fn parse_table_identifier(
+    name: &str,
+    current_database: &str,
+) -> Result<(String, String), ConnectError> {
     let mut parts = Vec::new();
     let mut current = String::new();
     let mut chars = name.trim().chars().peekable();
@@ -282,7 +435,7 @@ pub(crate) fn parse_table_identifier(name: &str) -> Result<(String, String), Con
         .map(|part| part.to_lowercase())
         .collect::<Vec<_>>();
     match parts.as_slice() {
-        [table] => Ok((DEFAULT_DATABASE.to_owned(), table.clone())),
+        [table] => Ok((current_database.to_owned(), table.clone())),
         [database, table] => Ok((database.clone(), table.clone())),
         [catalog, database, table] if catalog == "spark_catalog" => {
             Ok((database.clone(), table.clone()))
@@ -381,6 +534,269 @@ pub(crate) fn has_data_files(directory: &Path) -> bool {
     })
 }
 
+/// Comandos SQL de catálogo tratados pelo motor Rust (os demais vão ao DataFusion).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CatalogStatement {
+    CreateDatabase {
+        name: String,
+        if_not_exists: bool,
+        comment: Option<String>,
+        location: Option<String>,
+    },
+    DropDatabase {
+        name: String,
+        if_exists: bool,
+        cascade: bool,
+    },
+    DropTable {
+        name: Vec<String>,
+        if_exists: bool,
+    },
+    ShowDatabases {
+        pattern: Option<String>,
+    },
+    ShowTables {
+        database: Option<String>,
+        pattern: Option<String>,
+    },
+    Use {
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Token {
+    Word(String),
+    Quoted(String),
+    Text(String),
+    Symbol(char),
+}
+
+fn tokenize(sql: &str) -> Option<Vec<Token>> {
+    let mut tokens = Vec::new();
+    let mut chars = sql.chars().peekable();
+    while let Some(&character) = chars.peek() {
+        if character.is_whitespace() {
+            chars.next();
+        } else if character == '`' {
+            chars.next();
+            let mut value = String::new();
+            loop {
+                match chars.next()? {
+                    '`' if chars.peek() == Some(&'`') => {
+                        chars.next();
+                        value.push('`');
+                    }
+                    '`' => break,
+                    other => value.push(other),
+                }
+            }
+            tokens.push(Token::Quoted(value));
+        } else if character == '\'' || character == '"' {
+            chars.next();
+            let mut value = String::new();
+            loop {
+                match chars.next()? {
+                    '\\' => value.push(chars.next()?),
+                    other if other == character => break,
+                    other => value.push(other),
+                }
+            }
+            tokens.push(Token::Text(value));
+        } else if character.is_alphanumeric() || character == '_' {
+            let mut value = String::new();
+            while let Some(&next) = chars.peek() {
+                if !(next.is_alphanumeric() || next == '_') {
+                    break;
+                }
+                value.push(next);
+                chars.next();
+            }
+            tokens.push(Token::Word(value));
+        } else {
+            tokens.push(Token::Symbol(character));
+            chars.next();
+        }
+    }
+    while tokens.last() == Some(&Token::Symbol(';')) {
+        tokens.pop();
+    }
+    Some(tokens)
+}
+
+struct Parser {
+    tokens: Vec<Token>,
+    position: usize,
+}
+
+impl Parser {
+    fn keyword(&mut self, keyword: &str) -> bool {
+        match self.tokens.get(self.position) {
+            Some(Token::Word(word)) if word.eq_ignore_ascii_case(keyword) => {
+                self.position += 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn keywords(&mut self, keywords: &[&str]) -> bool {
+        let start = self.position;
+        if keywords.iter().all(|keyword| self.keyword(keyword)) {
+            return true;
+        }
+        self.position = start;
+        false
+    }
+
+    fn any_keyword(&mut self, keywords: &[&str]) -> bool {
+        keywords.iter().any(|keyword| self.keyword(keyword))
+    }
+
+    fn identifier(&mut self) -> Option<Vec<String>> {
+        let mut parts = Vec::new();
+        loop {
+            match self.tokens.get(self.position)? {
+                Token::Word(word) => parts.push(word.to_lowercase()),
+                Token::Quoted(word) => parts.push(word.to_lowercase()),
+                _ => return None,
+            }
+            self.position += 1;
+            if self.tokens.get(self.position) != Some(&Token::Symbol('.')) {
+                return Some(parts);
+            }
+            self.position += 1;
+        }
+    }
+
+    fn text(&mut self) -> Option<String> {
+        match self.tokens.get(self.position)? {
+            Token::Text(value) => {
+                self.position += 1;
+                Some(value.clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn done(&self) -> bool {
+        self.position == self.tokens.len()
+    }
+}
+
+/// Nome de banco aceito pelo catálogo de sessão: `db` ou `spark_catalog.db`.
+fn database_name(parts: Vec<String>) -> Option<String> {
+    match parts.as_slice() {
+        [name] => Some(name.clone()),
+        [catalog, name] if catalog == "spark_catalog" => Some(name.clone()),
+        _ => None,
+    }
+}
+
+/// Reconhece comandos de catálogo; `None` quando o SQL deve seguir ao DataFusion.
+pub(crate) fn parse_catalog_statement(sql: &str) -> Option<Result<CatalogStatement, ConnectError>> {
+    let tokens = tokenize(sql)?;
+    let mut parser = Parser {
+        tokens,
+        position: 0,
+    };
+    const NAMESPACE: &[&str] = &["DATABASE", "SCHEMA", "NAMESPACE"];
+    const NAMESPACES: &[&str] = &["DATABASES", "SCHEMAS", "NAMESPACES"];
+    let statement = if parser.keyword("CREATE") && parser.any_keyword(NAMESPACE) {
+        let if_not_exists = parser.keywords(&["IF", "NOT", "EXISTS"]);
+        let name = parser.identifier().and_then(database_name);
+        let mut comment = None;
+        let mut location = None;
+        loop {
+            if parser.keyword("COMMENT") {
+                comment = parser.text();
+                if comment.is_none() {
+                    return Some(Err(syntax_error(sql)));
+                }
+            } else if parser.keyword("LOCATION") {
+                location = parser.text();
+                if location.is_none() {
+                    return Some(Err(syntax_error(sql)));
+                }
+            } else {
+                break;
+            }
+        }
+        name.map(|name| CatalogStatement::CreateDatabase {
+            name,
+            if_not_exists,
+            comment,
+            location,
+        })
+    } else if {
+        parser.position = 0;
+        parser.keyword("DROP") && parser.any_keyword(NAMESPACE)
+    } {
+        let if_exists = parser.keywords(&["IF", "EXISTS"]);
+        let name = parser.identifier().and_then(database_name);
+        let cascade = parser.keyword("CASCADE");
+        if !cascade {
+            parser.keyword("RESTRICT");
+        }
+        name.map(|name| CatalogStatement::DropDatabase {
+            name,
+            if_exists,
+            cascade,
+        })
+    } else if {
+        parser.position = 0;
+        parser.keywords(&["DROP", "TABLE"])
+    } {
+        let if_exists = parser.keywords(&["IF", "EXISTS"]);
+        let name = parser.identifier();
+        parser.keyword("PURGE");
+        name.map(|name| CatalogStatement::DropTable { name, if_exists })
+    } else if {
+        parser.position = 0;
+        parser.keyword("SHOW") && parser.any_keyword(NAMESPACES)
+    } {
+        parser.keyword("LIKE");
+        let pattern = parser.text();
+        Some(CatalogStatement::ShowDatabases { pattern })
+    } else if {
+        parser.position = 0;
+        parser.keywords(&["SHOW", "TABLES"])
+    } {
+        let database = if parser.any_keyword(&["FROM", "IN"]) {
+            match parser.identifier().and_then(database_name) {
+                Some(name) => Some(name),
+                None => return Some(Err(syntax_error(sql))),
+            }
+        } else {
+            None
+        };
+        parser.keyword("LIKE");
+        let pattern = parser.text();
+        Some(CatalogStatement::ShowTables { database, pattern })
+    } else if {
+        parser.position = 0;
+        parser.keyword("USE")
+    } {
+        parser.any_keyword(NAMESPACE);
+        parser
+            .identifier()
+            .and_then(database_name)
+            .map(|name| CatalogStatement::Use { name })
+    } else {
+        return None;
+    };
+    match statement {
+        Some(statement) if parser.done() => Some(Ok(statement)),
+        _ => Some(Err(syntax_error(sql))),
+    }
+}
+
+fn syntax_error(sql: &str) -> ConnectError {
+    ConnectError::UnsupportedPlan(format!(
+        "[PARSE_SYNTAX_ERROR] Syntax error in catalog statement: {sql:?}."
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,17 +804,72 @@ mod tests {
     #[test]
     fn identifiers_follow_spark_session_catalog_rules() {
         assert_eq!(
-            parse_table_identifier("T").unwrap(),
+            parse_table_identifier("T", "default").unwrap(),
             ("default".into(), "t".into())
         );
         assert_eq!(
-            parse_table_identifier("spark_catalog.Db.`a.b`").unwrap(),
+            parse_table_identifier("spark_catalog.Db.`a.b`", "default").unwrap(),
             ("db".into(), "a.b".into())
         );
-        assert!(parse_table_identifier("other.db.t").is_err());
-        assert!(parse_table_identifier("a..b").is_err());
+        assert!(parse_table_identifier("other.db.t", "default").is_err());
+        assert!(parse_table_identifier("a..b", "default").is_err());
         assert_eq!(unescape_partition_value("a%3Db"), Some("a=b".into()));
         assert_eq!(unescape_partition_value("__HIVE_DEFAULT_PARTITION__"), None);
+    }
+
+    #[test]
+    fn catalog_statements_are_recognized() {
+        use CatalogStatement::*;
+        let parse = |sql| parse_catalog_statement(sql).map(|result| result.unwrap());
+        assert_eq!(
+            parse("create schema if not exists `Sales` COMMENT 'c' LOCATION '/tmp/x';"),
+            Some(CreateDatabase {
+                name: "sales".into(),
+                if_not_exists: true,
+                comment: Some("c".into()),
+                location: Some("/tmp/x".into()),
+            })
+        );
+        assert_eq!(
+            parse("DROP DATABASE IF EXISTS spark_catalog.s CASCADE"),
+            Some(DropDatabase {
+                name: "s".into(),
+                if_exists: true,
+                cascade: true
+            })
+        );
+        assert_eq!(
+            parse("drop table s.T purge"),
+            Some(DropTable {
+                name: vec!["s".into(), "t".into()],
+                if_exists: false
+            })
+        );
+        assert_eq!(
+            parse("SHOW TABLES IN s LIKE 'a*|b'"),
+            Some(ShowTables {
+                database: Some("s".into()),
+                pattern: Some("a*|b".into())
+            })
+        );
+        assert_eq!(
+            parse("show databases 'd*'"),
+            Some(ShowDatabases {
+                pattern: Some("d*".into())
+            })
+        );
+        assert_eq!(parse("USE NAMESPACE s"), Some(Use { name: "s".into() }));
+        assert_eq!(parse("SELECT 1"), None);
+        assert_eq!(parse("DROP VIEW v"), None);
+        assert!(
+            parse_catalog_statement("SHOW TABLES junk junk")
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(
+            filter_pattern(&["Ab".into(), "b".into(), "c".into()], " a*|b "),
+            ["Ab", "b"]
+        );
     }
 
     #[test]

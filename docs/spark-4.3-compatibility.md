@@ -346,6 +346,14 @@ tabelas gerenciadas do banco `default` ficam em `<warehouse>/<tabela>`.
 - Cada sessão desativa o cache de listagem de arquivos do DataFusion, pois o
   Spark relista os arquivos após cada escrita.
 
-Ainda faltam bancos além de `default` (`CREATE DATABASE`), tabelas com
-`bucketBy`/`clusterBy`, `DROP TABLE`/`SHOW TABLES`/`DESCRIBE` sobre o catálogo e
-transformações de partição V2.
+`spark.sql` executa no catálogo `CREATE/DROP DATABASE|SCHEMA|NAMESPACE`
+(`IF [NOT] EXISTS`, `COMMENT`, `LOCATION`, `CASCADE`), `DROP TABLE [IF EXISTS]`
+(também remove views temporárias; tabela gerenciada apaga os dados),
+`SHOW DATABASES|SCHEMAS [LIKE]`, `SHOW TABLES [FROM|IN db] [LIKE]` (padrão do
+`StringUtils.filterPattern`; tabelas do banco e depois views temporárias) e
+`USE`, que muda o banco dos nomes sem qualificação. Bancos ficam em
+`<warehouse>/<db>.db` e são persistidos no modo `hive`. Views temporárias
+ocultam tabelas de mesmo nome do banco atual.
+
+Ainda faltam a API `spark.catalog.*` (relação Connect `Catalog`), tabelas com
+`bucketBy`/`clusterBy`, `DESCRIBE`/`ALTER TABLE` e transformações de partição V2.
