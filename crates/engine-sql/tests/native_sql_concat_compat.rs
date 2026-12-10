@@ -11,6 +11,7 @@ async fn concat_handles_spark_string_binary_array_and_null_inputs() {
                     concat(CAST(NULL AS STRING), 'x') AS null_value, \
                     concat(array(1), CAST(NULL AS ARRAY<INT>)) AS null_array, \
                     concat(NULL, array(4)) AS null_first_array, \
+                    concat(CAST(NULL AS BINARY), CAST('z' AS BINARY)) AS null_binary, \
                     concat() AS empty_concat",
         )
         .await
@@ -62,9 +63,10 @@ async fn concat_handles_spark_string_binary_array_and_null_inputs() {
         batch.column(5).data_type(),
         datafusion::arrow::datatypes::DataType::List(_)
     ));
+    assert!(batch.column(6).is_null(0));
     assert_eq!(
         batch
-            .column(6)
+            .column(7)
             .as_any()
             .downcast_ref::<StringArray>()
             .unwrap()
