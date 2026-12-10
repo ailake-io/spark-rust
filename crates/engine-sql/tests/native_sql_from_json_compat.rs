@@ -163,6 +163,31 @@ async fn from_json_supports_permissive_and_failfast_modes() {
         .expect("from_json should preserve the requested STRUCT");
     assert!(parsed.column(0).is_null(0));
 
+    let comments = NativeSession::new()
+        .sql("SELECT from_json('{/* header */ \"id\":7, \"url\":\"https://example.test/a//b\" /* tail */}', 'struct<id:int,url:string>', map('allowComments', 'true')) AS parsed")
+        .await
+        .expect("allowComments should plan")
+        .collect()
+        .await
+        .expect("allowComments should ignore comments outside JSON strings only");
+    let parsed = comments[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the requested STRUCT");
+    let ids = parsed
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("INT schema field");
+    let urls = parsed
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("STRING schema field");
+    assert_eq!(ids.value(0), 7);
+    assert_eq!(urls.value(0), "https://example.test/a//b");
+
     let single_quoted = NativeSession::new()
         .sql("SELECT from_json('{''id'': ''Ada''}', 'struct<id:string>') AS parsed")
         .await
@@ -309,7 +334,7 @@ async fn from_json_supports_permissive_and_failfast_modes() {
     );
 
     let unsupported_option = NativeSession::new()
-        .sql("SELECT from_json('[1]', 'array<int>', map('allowComments', 'true'))")
+        .sql("SELECT from_json('[1]', 'array<int>', map('allowUnquotedFieldNames', 'true'))")
         .await
         .expect("unsupported-option query should plan")
         .collect()

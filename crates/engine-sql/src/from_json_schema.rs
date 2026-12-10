@@ -26,6 +26,7 @@ struct JsonParseOptions {
     failfast: bool,
     allow_single_quotes: bool,
     allow_numeric_leading_zeros: bool,
+    allow_comments: bool,
     corrupt_record_column: String,
 }
 
@@ -35,6 +36,7 @@ impl Default for JsonParseOptions {
             failfast: false,
             allow_single_quotes: true,
             allow_numeric_leading_zeros: false,
+            allow_comments: false,
             corrupt_record_column: "_corrupt_record".to_owned(),
         }
     }
@@ -135,10 +137,15 @@ fn parse_json_array_with_options(
     let Some(input) = input else {
         return Ok(new_null_array(&arrow_data_type(schema), 1));
     };
-    let normalized_input = if options.allow_single_quotes {
-        normalize_single_quoted_json(input)
+    let normalized_input = if options.allow_comments {
+        strip_json_comments(input)
     } else {
         input.to_owned()
+    };
+    let normalized_input = if options.allow_single_quotes {
+        normalize_single_quoted_json(&normalized_input)
+    } else {
+        normalized_input
     };
     let normalized_input =
         normalize_numeric_leading_zeros(&normalized_input, options.allow_numeric_leading_zeros);
@@ -325,6 +332,79 @@ fn normalize_numeric_leading_zeros(input: &str, enabled: bool) -> String {
         } else {
             output.extend(characters[token_start..index].iter());
         }
+    }
+    output
+}
+
+fn strip_json_comments(input: &str) -> String {
+    let characters = input.chars().collect::<Vec<_>>();
+    let mut output = String::with_capacity(input.len());
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    let mut escaped = false;
+    let mut index = 0;
+    while index < characters.len() {
+        let current = characters[index];
+        if in_single_quote || in_double_quote {
+            output.push(current);
+            if escaped {
+                escaped = false;
+            } else if current == '\\' {
+                escaped = true;
+            } else if in_single_quote && current == '\'' {
+                in_single_quote = false;
+            } else if in_double_quote && current == '"' {
+                in_double_quote = false;
+            }
+            index += 1;
+            continue;
+        }
+        if current == '"' {
+            in_double_quote = true;
+            output.push(current);
+            index += 1;
+            continue;
+        }
+        if current == '\'' {
+            in_single_quote = true;
+            output.push(current);
+            index += 1;
+            continue;
+        }
+        if current == '/' && characters.get(index + 1) == Some(&'/') {
+            index += 2;
+            while index < characters.len() && characters[index] != '\n' {
+                index += 1;
+            }
+            if index < characters.len() {
+                output.push('\n');
+                index += 1;
+            }
+            continue;
+        }
+        if current == '/' && characters.get(index + 1) == Some(&'*') {
+            output.push(' ');
+            index += 2;
+            let mut closed = false;
+            while index + 1 < characters.len() {
+                if characters[index] == '*' && characters[index + 1] == '/' {
+                    index += 2;
+                    closed = true;
+                    break;
+                }
+                if characters[index] == '\n' {
+                    output.push('\n');
+                }
+                index += 1;
+            }
+            if !closed {
+                output.push_str("/*");
+                break;
+            }
+            continue;
+        }
+        output.push(current);
+        index += 1;
     }
     output
 }
@@ -725,6 +805,16 @@ impl FromJsonFunction {
                     } else {
                         return Err(DataFusionError::Execution(format!(
                             "from_json option allowNumericLeadingZeros must be true or false, got {value:?}"
+                        )));
+                    }
+                } else if key.eq_ignore_ascii_case("allowComments") {
+                    if value.eq_ignore_ascii_case("true") {
+                        parse_options.allow_comments = true;
+                    } else if value.eq_ignore_ascii_case("false") {
+                        parse_options.allow_comments = false;
+                    } else {
+                        return Err(DataFusionError::Execution(format!(
+                            "from_json option allowComments must be true or false, got {value:?}"
                         )));
                     }
                 } else if key.eq_ignore_ascii_case("multiLine")
