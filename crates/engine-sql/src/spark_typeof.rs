@@ -3,7 +3,7 @@
 use sqlparser::ast::{
     CastKind, DataType, Expr, Fetch, FunctionArg, FunctionArgExpr, FunctionArguments, LimitClause,
     Query, SetExpr, Statement, UnaryOperator, Value, VisitMut, VisitorMut, WindowFrameBound,
-    WindowFrameUnits, WindowType,
+    WindowType,
 };
 use sqlparser::parser::Parser;
 use std::ops::ControlFlow;
@@ -182,10 +182,11 @@ fn restore_bround_scale_literal(expression: &mut Expr, changed: &mut bool) {
     }
 }
 
-/// RANGE frame offsets participate in arithmetic with the ORDER BY key. Keep
-/// their original integral literal type so DataFusion can coerce the offset to
-/// that key's type during window analysis instead of inserting `CAST(... AS
-/// INT)`, which is not valid syntax in a frame boundary.
+/// Frame offsets must stay bare literals: DataFusion requires a non-negative
+/// integer literal for ROWS/GROUPS, and RANGE offsets participate in
+/// arithmetic with the ORDER BY key, so DataFusion coerces them to that key's
+/// type during window analysis. Wrapping them in `CAST(... AS INT)` breaks
+/// both.
 fn set_range_offset_literal_type(expression: &mut Expr, long_suffix: bool) {
     let Expr::Function(function) = expression else {
         return;
@@ -196,10 +197,6 @@ fn set_range_offset_literal_type(expression: &mut Expr, long_suffix: bool) {
     let Some(frame) = &mut window.window_frame else {
         return;
     };
-    if frame.units != WindowFrameUnits::Range {
-        return;
-    }
-
     let mark_bound = |bound: &mut WindowFrameBound| {
         let expression = match bound {
             WindowFrameBound::Preceding(Some(expression))
