@@ -251,3 +251,17 @@ fn downcast<T: 'static>(array: &ArrayRef) -> Result<&T> {
         .downcast_ref::<T>()
         .ok_or_else(|| DataFusionError::Internal("~ input array type mismatch".into()))
 }
+
+/// Re-renders SQL parsed with [`SparkDialect`], so the Spark-only syntax above
+/// becomes plain function calls and typed literals that DataFusion's own
+/// parser accepts (used where DataFusion parses the text itself).
+pub(crate) fn to_standard_sql(sql: &str) -> Option<String> {
+    let statements = Parser::parse_sql(&SparkDialect, sql).ok()?;
+    Some(
+        statements
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; "),
+    )
+}

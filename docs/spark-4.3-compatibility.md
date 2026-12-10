@@ -272,8 +272,8 @@ O `SparkSqlDialect` do sqlparser não aceita `<<`/`>>`/`>>>` e o DataFusion não
 planeja `~`; `spark_dialect.rs` estende o dialeto (precedência do Spark: shifts
 entre `+`/`-` e `&`, `~` acima de `*`) e registra `~` como UDF Rust. O mesmo
 dialeto tipa literais com expoente (`1.0E308`, `1e2`) como DOUBLE, como o
-Spark; `parse_float_as_decimal` os transformava em DECIMAL fora de faixa. O
-`selectExpr` do Connect ainda usa o parser padrão.
+Spark; `parse_float_as_decimal` os transformava em DECIMAL fora de faixa. Expressões do
+`selectExpr` no Connect passam pelo mesmo dialeto.
 
 `array(...)` com elementos DECIMAL e FLOAT/DOUBLE usa DOUBLE como tipo comum,
 como o `findWiderTypeForTwo` do Spark; a união de tipos do DataFusion escolhia

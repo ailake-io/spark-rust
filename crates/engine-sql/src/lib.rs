@@ -18743,8 +18743,11 @@ impl NativeQuery {
     /// como `DataFrame.selectExpr` que transportam texto SQL no plano.
     pub fn parse_sql_expr(&self, expression: &str) -> Result<Expr> {
         let wrapped = format!("SELECT {expression}");
+        let wrapped = spark_dialect::to_standard_sql(&wrapped).unwrap_or(wrapped);
         let spark_typed_expression = spark_typeof::rewrite_integer_literals(&wrapped)
-            .and_then(|query| query.strip_prefix("SELECT ").map(str::to_owned))
+            .unwrap_or(wrapped)
+            .strip_prefix("SELECT ")
+            .map(str::to_owned)
             .unwrap_or_else(|| expression.to_owned());
         self.0.parse_sql_expr(&spark_typed_expression)
     }
