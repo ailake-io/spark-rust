@@ -402,7 +402,7 @@ async fn from_json_supports_permissive_and_failfast_modes() {
     assert!(parsed.column(0).is_null(0));
 
     let ignored_line_options = NativeSession::new()
-        .sql("SELECT from_json('{\"id\":7}', 'struct<id:int>', map('multiLine', 'true', 'encoding', 'UTF-16')) AS parsed")
+        .sql("SELECT from_json('{\"id\":7}', 'struct<id:int>', map('multiLine', 'true', 'encoding', 'UTF-16', 'lineSep', 'CUSTOM')) AS parsed")
         .await
         .expect("JSON built-in functions should plan ignored file-reader options")
         .collect()

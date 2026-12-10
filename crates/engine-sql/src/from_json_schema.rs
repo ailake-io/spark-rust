@@ -1114,8 +1114,9 @@ impl FromJsonFunction {
                     }
                 } else if key.eq_ignore_ascii_case("multiLine")
                     || key.eq_ignore_ascii_case("encoding")
+                    || key.eq_ignore_ascii_case("lineSep")
                 {
-                    // Spark documents both options as ignored by JSON built-in
+                    // Spark documents these options as ignored by JSON built-in
                     // functions, even though the file reader consumes them.
                 } else {
                     return Err(DataFusionError::Execution(format!(
