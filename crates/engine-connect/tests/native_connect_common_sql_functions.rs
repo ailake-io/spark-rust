@@ -1,4 +1,4 @@
-use datafusion::arrow::array::{Float64Array, Int32Array};
+use datafusion::arrow::array::{Float64Array, Int32Array, Int64Array, StringArray};
 use datafusion::arrow::datatypes::DataType;
 use engine_connect::{proto, ConnectSession};
 
@@ -36,6 +36,20 @@ fn integer(value: i32) -> proto::Expression {
     }
 }
 
+fn string(value: &str) -> proto::Expression {
+    proto::Expression {
+        common: None,
+        expr_type: Some(proto::expression::ExprType::Literal(
+            proto::expression::Literal {
+                data_type: None,
+                literal_type: Some(proto::expression::literal::LiteralType::String(
+                    value.to_owned(),
+                )),
+            },
+        )),
+    }
+}
+
 fn function(name: &str, arguments: Vec<proto::Expression>) -> proto::Expression {
     proto::Expression {
         common: None,
@@ -58,7 +72,7 @@ async fn common_pyspark_sql_functions_resolve_through_connect_expressions() {
         rel_type: Some(proto::relation::RelType::Project(Box::new(
             proto::Project {
                 input: Some(Box::new(sql_relation(
-                    "SELECT CAST(-3 AS INT) AS negative, CAST(NULL AS INT) AS missing, CAST(7 AS INT) AS fallback, CAST(2.26 AS DOUBLE) AS amount",
+                    "SELECT CAST(-3 AS INT) AS negative, CAST(NULL AS INT) AS missing, CAST(7 AS INT) AS fallback, CAST(2.26 AS DOUBLE) AS amount, CAST(7 AS BIGINT) AS whole, CAST(-3 AS DOUBLE) AS signed, CAST(0.5 AS DOUBLE) AS fraction, 'ÄBC' AS text_value",
                 ))),
                 expressions: vec![
                     function("abs", vec![attribute("negative")]),
@@ -67,6 +81,15 @@ async fn common_pyspark_sql_functions_resolve_through_connect_expressions() {
                         vec![attribute("missing"), attribute("fallback")],
                     ),
                     function("round", vec![attribute("amount"), integer(1)]),
+                    function("positive", vec![attribute("whole")]),
+                    function("sign", vec![attribute("signed")]),
+                    function("log1p", vec![attribute("fraction")]),
+                    function("lcase", vec![attribute("text_value")]),
+                    function("ucase", vec![attribute("text_value")]),
+                    function(
+                        "printf",
+                        vec![string("%04d"), attribute("fallback")],
+                    ),
                 ],
             },
         ))),
@@ -85,6 +108,12 @@ async fn common_pyspark_sql_functions_resolve_through_connect_expressions() {
     assert_eq!(batch.column(0).data_type(), &DataType::Int32);
     assert_eq!(batch.column(1).data_type(), &DataType::Int32);
     assert_eq!(batch.column(2).data_type(), &DataType::Float64);
+    assert_eq!(batch.column(3).data_type(), &DataType::Int64);
+    assert_eq!(batch.column(4).data_type(), &DataType::Float64);
+    assert_eq!(batch.column(5).data_type(), &DataType::Float64);
+    for column in [6, 7, 8] {
+        assert_eq!(batch.column(column).data_type(), &DataType::Utf8);
+    }
     assert_eq!(
         batch
             .column(0)
@@ -112,4 +141,47 @@ async fn common_pyspark_sql_functions_resolve_through_connect_expressions() {
             .value(0),
         2.3
     );
+    assert_eq!(
+        batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("positive should preserve BIGINT")
+            .value(0),
+        7
+    );
+    assert_eq!(
+        batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("sign should return DOUBLE")
+            .value(0),
+        -1.0
+    );
+    let log = batch
+        .column(5)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .expect("log1p should return DOUBLE")
+        .value(0);
+    assert!((log - 0.4054651081081644).abs() < 1e-15);
+    let lower = batch
+        .column(6)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("lcase should return STRING");
+    let upper = batch
+        .column(7)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("ucase should return STRING");
+    let formatted = batch
+        .column(8)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("printf should return STRING");
+    assert_eq!(lower.value(0), "äbc");
+    assert_eq!(upper.value(0), "ÄBC");
+    assert_eq!(formatted.value(0), "0007");
 }
