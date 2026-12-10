@@ -40,6 +40,7 @@ struct JsonParseOptions {
     allow_unquoted_control_chars: bool,
     corrupt_record_column: String,
     date_format: Option<String>,
+    time_format: Option<String>,
 }
 
 impl Default for JsonParseOptions {
@@ -55,6 +56,7 @@ impl Default for JsonParseOptions {
             allow_unquoted_control_chars: false,
             corrupt_record_column: "_corrupt_record".to_owned(),
             date_format: None,
+            time_format: None,
         }
     }
 }
@@ -659,10 +661,10 @@ fn parse_json_timestamp_ntz(value: &str) -> Option<i64> {
         .map(|timestamp| timestamp.and_utc().timestamp_micros())
 }
 
-fn parse_json_time(value: &str, precision: u8) -> Option<i64> {
+fn parse_json_time(value: &str, precision: u8, format: Option<&str>) -> Option<i64> {
     use chrono::Timelike;
 
-    let time = chrono::NaiveTime::parse_from_str(value, "%H:%M:%S%.f").ok()?;
+    let time = chrono::NaiveTime::parse_from_str(value, format.unwrap_or("%H:%M:%S%.f")).ok()?;
     let nanoseconds =
         i64::from(time.num_seconds_from_midnight()) * 1_000_000_000 + i64::from(time.nanosecond());
     if precision > 6 {
@@ -790,7 +792,7 @@ fn value_matches_schema(value: &Value, schema: &JsonSchema, options: &JsonParseO
         JsonSchema::TimestampNtz => value.as_str().and_then(parse_json_timestamp_ntz).is_some(),
         JsonSchema::Time { precision } => value
             .as_str()
-            .and_then(|value| parse_json_time(value, *precision))
+            .and_then(|value| parse_json_time(value, *precision, options.time_format.as_deref()))
             .is_some(),
         JsonSchema::Decimal { precision, scale } => {
             json_decimal_unscaled(value, *precision, *scale).is_some()
@@ -1237,6 +1239,16 @@ impl FromJsonFunction {
                             },
                         )?,
                     );
+                } else if key.eq_ignore_ascii_case("timeFormat") {
+                    parse_options.time_format = Some(
+                        crate::to_json::ToJsonFunction::time_format_to_chrono(value).map_err(
+                            |error| {
+                                DataFusionError::Execution(format!(
+                                    "from_json option timeFormat is invalid: {error}"
+                                ))
+                            },
+                        )?,
+                    );
                 } else if key.eq_ignore_ascii_case("allowNumericLeadingZeros") {
                     if value.eq_ignore_ascii_case("true") {
                         parse_options.allow_numeric_leading_zeros = true;
@@ -1514,7 +1526,7 @@ fn normalize_value(
         JsonSchema::TimestampNtz => value.as_str().map(|text| Value::String(text.to_owned())),
         JsonSchema::Time { precision } => value
             .as_str()
-            .and_then(|value| parse_json_time(value, *precision))
+            .and_then(|value| parse_json_time(value, *precision, options.time_format.as_deref()))
             .map(|value| Value::Number(Number::from(value))),
         JsonSchema::Decimal { precision, scale } => {
             json_decimal_unscaled(value, *precision, *scale).map(|_| value.clone())

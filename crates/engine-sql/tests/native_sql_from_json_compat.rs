@@ -239,6 +239,28 @@ async fn from_json_parses_time_fields_at_declared_precision() {
 }
 
 #[tokio::test]
+async fn from_json_applies_spark_time_format_option() {
+    let batches = NativeSession::new()
+        .sql("SELECT from_json('{\"clock\":\"12.34.56\"}', 'struct<clock:time>', map('timeFormat', 'HH.mm.ss')) AS parsed")
+        .await
+        .expect("timeFormat option should plan")
+        .collect()
+        .await
+        .expect("timeFormat should parse matching local time strings");
+    let parsed = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the declared STRUCT");
+    let clock = parsed
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Time64MicrosecondArray>()
+        .expect("default TIME precision should use microseconds");
+    assert_eq!(clock.value(0), 45_296_000_000);
+}
+
+#[tokio::test]
 async fn from_json_supports_permissive_and_failfast_modes() {
     let batches = NativeSession::new()
         .sql("SELECT from_json('null', 'array<int>') AS value")

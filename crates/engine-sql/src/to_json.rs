@@ -175,8 +175,10 @@ impl ToJsonFunction {
         }
     }
 
-    fn format_to_chrono(pattern: &str, option: &str) -> Result<String> {
+    pub(crate) fn format_to_chrono(pattern: &str, option: &str) -> Result<String> {
         let timestamp_format = option.eq_ignore_ascii_case("timestampFormat");
+        let time_format = option.eq_ignore_ascii_case("timeFormat");
+        let clock_format = timestamp_format || time_format;
         let characters = pattern.chars().collect::<Vec<_>>();
         let mut chrono = String::new();
         let mut index = 0;
@@ -219,30 +221,30 @@ impl ToJsonFunction {
                 }
                 let width = index - start;
                 let directive = match (character, width) {
-                    ('y', 1) => "%-Y",
-                    ('y', 2) => "%y",
-                    ('y', 4) => "%Y",
-                    ('M' | 'L', 1) => "%-m",
-                    ('M' | 'L', 2) => "%m",
-                    ('M' | 'L', 3) => "%b",
-                    ('M' | 'L', 4) => "%B",
-                    ('d', 1) => "%-d",
-                    ('d', 2) => "%d",
-                    ('E', 3) => "%a",
-                    ('E', 4) => "%A",
-                    ('H', 1) if timestamp_format => "%-H",
-                    ('H', 2) if timestamp_format => "%H",
-                    ('h', 1) if timestamp_format => "%-I",
-                    ('h', 2) if timestamp_format => "%I",
-                    ('m', 1) if timestamp_format => "%-M",
-                    ('m', 2) if timestamp_format => "%M",
-                    ('s', 1) if timestamp_format => "%-S",
-                    ('s', 2) if timestamp_format => "%S",
-                    ('S', 1..=9) if timestamp_format => {
+                    ('y', 1) if !time_format => "%-Y",
+                    ('y', 2) if !time_format => "%y",
+                    ('y', 4) if !time_format => "%Y",
+                    ('M' | 'L', 1) if !time_format => "%-m",
+                    ('M' | 'L', 2) if !time_format => "%m",
+                    ('M' | 'L', 3) if !time_format => "%b",
+                    ('M' | 'L', 4) if !time_format => "%B",
+                    ('d', 1) if !time_format => "%-d",
+                    ('d', 2) if !time_format => "%d",
+                    ('E', 3) if !time_format => "%a",
+                    ('E', 4) if !time_format => "%A",
+                    ('H', 1) if clock_format => "%-H",
+                    ('H', 2) if clock_format => "%H",
+                    ('h', 1) if clock_format => "%-I",
+                    ('h', 2) if clock_format => "%I",
+                    ('m', 1) if clock_format => "%-M",
+                    ('m', 2) if clock_format => "%M",
+                    ('s', 1) if clock_format => "%-S",
+                    ('s', 2) if clock_format => "%S",
+                    ('S', 1..=9) if clock_format => {
                         chrono.push_str(&format!("%{width}f"));
                         continue;
                     }
-                    ('a', 1) if timestamp_format => "%p",
+                    ('a', 1) if clock_format => "%p",
                     _ => {
                         return Err(DataFusionError::Execution(format!(
                             "to_json option {option} uses unsupported Spark pattern field {character} repeated {width} times"
@@ -265,6 +267,10 @@ impl ToJsonFunction {
 
     pub(crate) fn date_format_to_chrono(pattern: &str) -> Result<String> {
         Self::format_to_chrono(pattern, "dateFormat")
+    }
+
+    pub(crate) fn time_format_to_chrono(pattern: &str) -> Result<String> {
+        Self::format_to_chrono(pattern, "timeFormat")
     }
 
     fn timestamp_format_to_chrono(pattern: &str) -> Result<String> {

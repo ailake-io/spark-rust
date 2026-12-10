@@ -149,6 +149,32 @@ async fn connect_from_json_applies_date_format_options() {
 }
 
 #[tokio::test]
+async fn connect_from_json_applies_time_format_options() {
+    let batches = ConnectSession::new()
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(proto::Plan {
+                op_type: Some(proto::plan::OpType::Root(sql_relation(
+                    "SELECT from_json('{\"clock\":\"12.34.56\"}', 'struct<clock:time>', map('timeFormat', 'HH.mm.ss')) AS parsed",
+                ))),
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("Connect should apply Spark timeFormat JSON option");
+    let parsed = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the declared STRUCT over Connect");
+    let clock = parsed
+        .column(0)
+        .as_any()
+        .downcast_ref::<Time64MicrosecondArray>()
+        .expect("TIME fields should use Arrow microseconds over Connect");
+    assert_eq!(clock.value(0), 45_296_000_000);
+}
+
+#[tokio::test]
 async fn connect_from_json_materializes_binary_decimal_time_and_timestamp_ntz_fields() {
     let batches = ConnectSession::new()
         .execute_plan_batches(&proto::ExecutePlanRequest {
