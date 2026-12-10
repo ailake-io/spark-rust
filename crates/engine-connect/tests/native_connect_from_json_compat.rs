@@ -227,11 +227,23 @@ async fn connect_unresolved_function_from_json_accepts_option_maps() {
             ),
         ],
     );
+    let non_numeric_numbers = function(
+        "from_json",
+        vec![
+            string_literal("{\"nan\":NaN,\"positive\":+Infinity,\"negative\":-INF}"),
+            string_literal("struct<nan:double,positive:double,negative:double>"),
+        ],
+    );
     let batches = ConnectSession::new()
         .execute_plan_batches(&proto::ExecutePlanRequest {
             plan: Some(project_plan(
                 sql_relation("SELECT 1"),
-                vec![from_json, numeric_leading_zeros, backslash_escaping],
+                vec![
+                    from_json,
+                    numeric_leading_zeros,
+                    backslash_escaping,
+                    non_numeric_numbers,
+                ],
             )),
             ..Default::default()
         })
@@ -278,4 +290,28 @@ async fn connect_unresolved_function_from_json_accepts_option_maps() {
         .downcast_ref::<StringArray>()
         .expect("STRING schema field");
     assert_eq!(text.value(0), "aq");
+
+    let special = batches[0]
+        .column(3)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the requested nonnumeric STRUCT");
+    let nan = special
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Float64Array>()
+        .expect("DOUBLE schema field");
+    let positive = special
+        .column(1)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Float64Array>()
+        .expect("DOUBLE schema field");
+    let negative = special
+        .column(2)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Float64Array>()
+        .expect("DOUBLE schema field");
+    assert!(nan.value(0).is_nan());
+    assert_eq!(positive.value(0), f64::INFINITY);
+    assert_eq!(negative.value(0), f64::NEG_INFINITY);
 }

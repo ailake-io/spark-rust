@@ -20,6 +20,9 @@ use std::sync::Arc;
 
 const MAX_INPUT_ROWS: usize = 1_000_000;
 const MAX_INPUT_BYTES: usize = 128 * 1024 * 1024;
+const JSON_NAN_SENTINEL: &str = "\0spark-rust-json-nan";
+const JSON_POS_INF_SENTINEL: &str = "\0spark-rust-json-pos-inf";
+const JSON_NEG_INF_SENTINEL: &str = "\0spark-rust-json-neg-inf";
 
 #[derive(Clone)]
 struct JsonParseOptions {
@@ -29,6 +32,7 @@ struct JsonParseOptions {
     allow_comments: bool,
     allow_unquoted_field_names: bool,
     allow_backslash_escaping_any_character: bool,
+    allow_non_numeric_numbers: bool,
     corrupt_record_column: String,
 }
 
@@ -41,6 +45,7 @@ impl Default for JsonParseOptions {
             allow_comments: false,
             allow_unquoted_field_names: false,
             allow_backslash_escaping_any_character: false,
+            allow_non_numeric_numbers: true,
             corrupt_record_column: "_corrupt_record".to_owned(),
         }
     }
@@ -160,6 +165,8 @@ fn parse_json_array_with_options(
         &normalized_input,
         options.allow_backslash_escaping_any_character,
     );
+    let normalized_input =
+        normalize_non_numeric_numbers(&normalized_input, options.allow_non_numeric_numbers);
     let normalized_input =
         normalize_numeric_leading_zeros(&normalized_input, options.allow_numeric_leading_zeros);
     if options.failfast {
@@ -513,6 +520,79 @@ fn is_unquoted_field_name_char(character: char) -> bool {
     character.is_ascii_alphanumeric() || matches!(character, '_' | '$')
 }
 
+fn normalize_non_numeric_numbers(input: &str, enabled: bool) -> String {
+    if !enabled {
+        return input.to_owned();
+    }
+    let characters = input.chars().collect::<Vec<_>>();
+    let mut output = String::with_capacity(input.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut index = 0;
+    while index < characters.len() {
+        let current = characters[index];
+        if in_string {
+            output.push(current);
+            if escaped {
+                escaped = false;
+            } else if current == '\\' {
+                escaped = true;
+            } else if current == '"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if current == '"' {
+            in_string = true;
+            output.push(current);
+            index += 1;
+            continue;
+        }
+
+        let previous_is_boundary = index == 0
+            || characters[index - 1].is_ascii_whitespace()
+            || matches!(characters[index - 1], '[' | '{' | ',' | ':');
+        if previous_is_boundary {
+            let candidates = [
+                ("-Infinity", JSON_NEG_INF_SENTINEL),
+                ("-INF", JSON_NEG_INF_SENTINEL),
+                ("+Infinity", JSON_POS_INF_SENTINEL),
+                ("+INF", JSON_POS_INF_SENTINEL),
+                ("Infinity", JSON_POS_INF_SENTINEL),
+                ("NaN", JSON_NAN_SENTINEL),
+            ];
+            let matched = candidates.iter().find(|(token, _)| {
+                characters[index..].starts_with(&token.chars().collect::<Vec<_>>())
+                    && characters
+                        .get(index + token.chars().count())
+                        .is_none_or(|next| {
+                            next.is_ascii_whitespace() || matches!(next, ',' | ']' | '}')
+                        })
+            });
+            if let Some((token, sentinel)) = matched {
+                output.push_str(
+                    &serde_json::to_string(sentinel).expect("string sentinel serializes"),
+                );
+                index += token.chars().count();
+                continue;
+            }
+        }
+        output.push(current);
+        index += 1;
+    }
+    output
+}
+
+fn json_number_as_f64(value: &Value) -> Option<f64> {
+    value.as_f64().or_else(|| match value.as_str()? {
+        JSON_NAN_SENTINEL => Some(f64::NAN),
+        JSON_POS_INF_SENTINEL => Some(f64::INFINITY),
+        JSON_NEG_INF_SENTINEL => Some(f64::NEG_INFINITY),
+        _ => None,
+    })
+}
+
 fn normalize_backslash_escapes(input: &str, enabled: bool) -> String {
     if !enabled {
         return input.to_owned();
@@ -568,7 +648,7 @@ fn value_matches_schema(value: &Value, schema: &JsonSchema) -> bool {
             .as_i64()
             .is_some_and(|number| i32::try_from(number).is_ok()),
         JsonSchema::Long => value.as_i64().is_some(),
-        JsonSchema::Float | JsonSchema::Double => value.as_f64().is_some(),
+        JsonSchema::Float | JsonSchema::Double => json_number_as_f64(value).is_some(),
         JsonSchema::String => value.is_string(),
         JsonSchema::Array(element) => value
             .as_array()
@@ -655,11 +735,11 @@ fn make_arrow_array(data_type: &DataType, values: &[Value]) -> Result<ArrayRef, 
         DataType::Float32 => Ok(Arc::new(Float32Array::from(
             values
                 .iter()
-                .map(|value| value.as_f64().map(|number| number as f32))
+                .map(|value| json_number_as_f64(value).map(|number| number as f32))
                 .collect::<Vec<_>>(),
         ))),
         DataType::Float64 => Ok(Arc::new(Float64Array::from(
-            values.iter().map(Value::as_f64).collect::<Vec<_>>(),
+            values.iter().map(json_number_as_f64).collect::<Vec<_>>(),
         ))),
         DataType::Utf8 => {
             let mut builder = StringBuilder::new();
@@ -980,6 +1060,16 @@ impl FromJsonFunction {
                             "from_json option allowBackslashEscapingAnyCharacter must be true or false, got {value:?}"
                         )));
                     }
+                } else if key.eq_ignore_ascii_case("allowNonNumericNumbers") {
+                    if value.eq_ignore_ascii_case("true") {
+                        parse_options.allow_non_numeric_numbers = true;
+                    } else if value.eq_ignore_ascii_case("false") {
+                        parse_options.allow_non_numeric_numbers = false;
+                    } else {
+                        return Err(DataFusionError::Execution(format!(
+                            "from_json option allowNonNumericNumbers must be true or false, got {value:?}"
+                        )));
+                    }
                 } else if key.eq_ignore_ascii_case("multiLine")
                     || key.eq_ignore_ascii_case("encoding")
                 {
@@ -1175,7 +1265,14 @@ fn normalize_value(value: &Value, schema: &JsonSchema) -> Option<Value> {
             .as_i64()
             .map(|number| Value::Number(Number::from(number))),
         JsonSchema::Float | JsonSchema::Double => {
-            value.as_f64().and_then(Number::from_f64).map(Value::Number)
+            if matches!(
+                value.as_str(),
+                Some(JSON_NAN_SENTINEL | JSON_POS_INF_SENTINEL | JSON_NEG_INF_SENTINEL)
+            ) {
+                Some(value.clone())
+            } else {
+                value.as_f64().and_then(Number::from_f64).map(Value::Number)
+            }
         }
         JsonSchema::String => value.as_str().map(|text| Value::String(text.to_owned())),
         JsonSchema::Array(element_schema) => {

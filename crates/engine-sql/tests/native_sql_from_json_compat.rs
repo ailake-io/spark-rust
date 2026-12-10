@@ -237,6 +237,51 @@ async fn from_json_supports_permissive_and_failfast_modes() {
         .expect("STRING schema field");
     assert_eq!(text.value(0), "aq");
 
+    let non_numeric_numbers = NativeSession::new()
+        .sql("SELECT from_json('{\"nan\":NaN,\"positive\":+Infinity,\"negative\":-INF}', 'struct<nan:double,positive:double,negative:double>') AS parsed")
+        .await
+        .expect("Spark's default allowNonNumericNumbers should plan")
+        .collect()
+        .await
+        .expect("Spark's default allowNonNumericNumbers should parse NaN and infinity");
+    let parsed = non_numeric_numbers[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the requested STRUCT");
+    let nan_values = parsed
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Float64Array>()
+        .expect("DOUBLE schema field");
+    let positive_values = parsed
+        .column(1)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Float64Array>()
+        .expect("DOUBLE schema field");
+    let negative_values = parsed
+        .column(2)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Float64Array>()
+        .expect("DOUBLE schema field");
+    assert!(nan_values.value(0).is_nan());
+    assert_eq!(positive_values.value(0), f64::INFINITY);
+    assert_eq!(negative_values.value(0), f64::NEG_INFINITY);
+
+    let strict_non_numeric_numbers = NativeSession::new()
+        .sql("SELECT from_json('{\"value\":NaN}', 'struct<value:double>', map('allowNonNumericNumbers', 'false')) AS parsed")
+        .await
+        .expect("disabling nonnumeric tokens should plan")
+        .collect()
+        .await
+        .expect("disabled nonnumeric tokens should use permissive malformed handling");
+    let parsed = strict_non_numeric_numbers[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the requested STRUCT");
+    assert!(parsed.column(0).is_null(0));
+
     let single_quoted = NativeSession::new()
         .sql("SELECT from_json('{''id'': ''Ada''}', 'struct<id:string>') AS parsed")
         .await
@@ -383,7 +428,7 @@ async fn from_json_supports_permissive_and_failfast_modes() {
     );
 
     let unsupported_option = NativeSession::new()
-        .sql("SELECT from_json('[1]', 'array<int>', map('allowNonNumericNumbers', 'true'))")
+        .sql("SELECT from_json('[1]', 'array<int>', map('prefersDecimal', 'true'))")
         .await
         .expect("unsupported-option query should plan")
         .collect()
