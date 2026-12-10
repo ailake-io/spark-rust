@@ -4,17 +4,21 @@
 //! analyzer rule runs before `TypeCoercion` and casts both sides to DOUBLE in
 //! comparisons, `CASE`, `IN`, `BETWEEN` and common-type functions.
 //!
-//! ponytail: `VALUES` rows and `UNION` inputs are coerced by the plan builder
-//! before analysis and are not covered; handle them if those cases show up.
+//! `UNION` inputs get a casting projection before `TypeCoercion` unifies them,
+//! and `VALUES` rows, already coerced by the plan builder, are rebuilt.
 
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::common::{DFSchema, Result, ScalarValue};
+use datafusion::common::{Column, DFSchema, Result, ScalarValue};
 use datafusion::logical_expr::expr::{Case, InList, ScalarFunction};
 use datafusion::logical_expr::utils::merge_schema;
-use datafusion::logical_expr::{Between, BinaryExpr, Cast, Expr, ExprSchemable, LogicalPlan};
+use datafusion::logical_expr::{
+    Between, BinaryExpr, Cast, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection,
+    Union, Values,
+};
 use datafusion::optimizer::AnalyzerRule;
+use std::sync::Arc;
 
 #[derive(Debug, Default)]
 pub(crate) struct SparkDecimalDoubleRule;
@@ -26,11 +30,95 @@ impl AnalyzerRule for SparkDecimalDoubleRule {
 
     fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> Result<LogicalPlan> {
         plan.transform_up_with_subqueries(|plan| {
+            let plan = match plan {
+                LogicalPlan::Union(union) => widen_union(union)?,
+                LogicalPlan::Values(values) => widen_values(values)?,
+                plan => plan,
+            };
             let schema = merge_schema(&plan.inputs());
             plan.map_expressions(|expr| expr.transform_up(|expr| widen(expr, &schema)))
         })
         .map(|transformed| transformed.data)
     }
+}
+
+fn mixes_decimal_and_float(types: &[DataType]) -> bool {
+    types.iter().any(DataType::is_floating) && types.iter().any(is_decimal)
+}
+
+fn widen_union(union: Union) -> Result<LogicalPlan> {
+    let columns = union.schema.fields().len();
+    let widened = (0..columns)
+        .map(|index| {
+            let types = union
+                .inputs
+                .iter()
+                .map(|input| input.schema().field(index).data_type().clone())
+                .collect::<Vec<_>>();
+            mixes_decimal_and_float(&types)
+        })
+        .collect::<Vec<_>>();
+    if !widened.contains(&true) {
+        return Ok(LogicalPlan::Union(union));
+    }
+    let inputs = union
+        .inputs
+        .into_iter()
+        .map(|input| {
+            let exprs = input
+                .schema()
+                .iter()
+                .zip(&widened)
+                .map(|((qualifier, field), widen)| {
+                    let column = Expr::Column(Column::from((qualifier, field)));
+                    if *widen && field.data_type() != &DataType::Float64 {
+                        Expr::Cast(Cast::new(Box::new(column), DataType::Float64))
+                            .alias(field.name())
+                    } else {
+                        column
+                    }
+                })
+                .collect();
+            Ok(Arc::new(LogicalPlan::Projection(Projection::try_new(
+                exprs, input,
+            )?)))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(LogicalPlan::Union(Union::try_new_with_loose_types(inputs)?))
+}
+
+/// The builder already cast every row to its common (DECIMAL) type, so peel
+/// that cast off FLOAT/DECIMAL values before deciding.
+fn widen_values(values: Values) -> Result<LogicalPlan> {
+    let empty = DFSchema::empty();
+    let mut rows = values.values.clone();
+    let mut changed = false;
+    for (index, field) in values.schema.fields().iter().enumerate() {
+        let mut types = Vec::with_capacity(rows.len());
+        for row in &mut rows {
+            if let Expr::Cast(Cast { expr, field: target }) = &row[index] {
+                let inner_type = expr.get_type(&empty)?;
+                if target.data_type() == field.data_type()
+                    && (inner_type.is_floating() || is_decimal(&inner_type))
+                {
+                    row[index] = (**expr).clone();
+                }
+            }
+            types.push(row[index].get_type(&empty)?);
+        }
+        if mixes_decimal_and_float(&types) {
+            changed = true;
+            for row in &mut rows {
+                let value =
+                    std::mem::replace(&mut row[index], Expr::Literal(ScalarValue::Null, None));
+                row[index] = Expr::Cast(Cast::new(Box::new(value), DataType::Float64));
+            }
+        }
+    }
+    if !changed {
+        return Ok(LogicalPlan::Values(values));
+    }
+    LogicalPlanBuilder::values(rows)?.build()
 }
 
 fn is_decimal(data_type: &DataType) -> bool {
@@ -49,7 +137,7 @@ fn widen_all(exprs: &mut [&mut Expr], schema: &DFSchema) -> bool {
     else {
         return false;
     };
-    if !(types.iter().any(DataType::is_floating) && types.iter().any(is_decimal)) {
+    if !mixes_decimal_and_float(&types) {
         return false;
     }
     for (expr, data_type) in exprs.iter_mut().zip(types) {
