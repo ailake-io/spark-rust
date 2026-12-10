@@ -1917,6 +1917,35 @@ impl ConnectSession {
                 }
                 tables_batch(objects)?
             }
+            CatType::GetCreateTableString(request) => {
+                let table = match self
+                    .resolve_catalog_object(&request.table_name, None)
+                    .await?
+                {
+                    Some(CatalogObject::Table(table)) => table,
+                    Some(CatalogObject::TempView(..)) => {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "[UNSUPPORTED_SHOW_CREATE_TABLE.ON_TEMPORARY_VIEW] Unsupported SHOW CREATE TABLE command. The command is not supported on a temporary view `{}`.",
+                            request.table_name
+                        )));
+                    }
+                    None => {
+                        return Err(Self::catalog_object_not_found(&request.table_name, None));
+                    }
+                };
+                if request.as_serde {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "[UNSUPPORTED_SHOW_CREATE_TABLE.ON_DATA_SOURCE_TABLE_WITH_AS_SERDE] Unsupported SHOW CREATE TABLE command. The table {} is a Spark data source table. Please use SHOW CREATE TABLE without AS SERDE instead.",
+                        table.quoted_name()
+                    )));
+                }
+                let schema = parse_spark_schema(&table.schema_ddl)?;
+                string_value(Some(catalog::show_create_table(
+                    &table,
+                    &schema,
+                    &spark_type_name,
+                )))?
+            }
             // O motor não usa estatísticas de tabela: só valida o alvo como o
             // `UnresolvedTable` do Spark e devolve `emptyLocalRelation`.
             CatType::AnalyzeTable(request) => {

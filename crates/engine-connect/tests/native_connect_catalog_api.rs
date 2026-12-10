@@ -391,7 +391,7 @@ async fn dropping_temp_view_reveals_table_and_properties_are_listed() {
         .await,
         ["| key | value |"]
     );
-    let unsupported = catalog(&session, CatType::GetCreateTableString(Default::default()))
+    let unsupported = catalog(&session, CatType::CacheTable(Default::default()))
         .await
         .unwrap_err();
     assert!(
@@ -643,4 +643,65 @@ async fn list_views_and_partitions() {
         view.contains("'Catalog.analyzeTable' expects a table"),
         "{view}"
     );
+}
+
+async fn create_table_string(
+    session: &ConnectSession,
+    name: &str,
+    as_serde: bool,
+) -> Result<String, String> {
+    let batches = session
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(proto::Plan {
+                op_type: Some(proto::plan::OpType::Root(relation(
+                    proto::relation::RelType::Catalog(proto::Catalog {
+                        cat_type: Some(CatType::GetCreateTableString(
+                            proto::GetCreateTableString {
+                                table_name: name.to_owned(),
+                                as_serde,
+                            },
+                        )),
+                    }),
+                ))),
+            }),
+            ..Default::default()
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::StringArray>()
+        .unwrap()
+        .value(0)
+        .to_owned())
+}
+
+#[tokio::test]
+async fn get_create_table_string_follows_show_create_table() {
+    let dir = TempDir::new();
+    let session = ConnectSession::with_catalog(dir.0.join("wh"), None).unwrap();
+    save_as_table(
+        &session,
+        "parts",
+        "SELECT * FROM VALUES (1, 'x', 10) AS t(v, b, a)",
+        &["a", "b"],
+    )
+    .await;
+    assert_eq!(
+        create_table_string(&session, "parts", false).await.unwrap(),
+        "CREATE TABLE spark_catalog.default.parts (\n  v INT,\n  a INT,\n  b STRING COLLATE UTF8_BINARY)\nUSING parquet\nPARTITIONED BY (a, b)\n"
+    );
+    let serde = create_table_string(&session, "parts", true)
+        .await
+        .unwrap_err();
+    assert!(
+        serde.contains("ON_DATA_SOURCE_TABLE_WITH_AS_SERDE"),
+        "{serde}"
+    );
+    temp_view(&session, "tv", "SELECT 1 AS v").await;
+    let view = create_table_string(&session, "tv", false)
+        .await
+        .unwrap_err();
+    assert!(view.contains("ON_TEMPORARY_VIEW"), "{view}");
 }

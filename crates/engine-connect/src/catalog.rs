@@ -994,3 +994,143 @@ pub(crate) fn partition_names(table: &CatalogTable) -> Result<Vec<String>, Conne
     names.sort();
     Ok(names)
 }
+
+/// `QuotingUtils.quoteIfNeeded` do Spark.
+fn quote_if_needed(part: &str) -> String {
+    let plain = !part.is_empty()
+        && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !part.chars().all(|c| c.is_ascii_digit());
+    if plain {
+        part.to_owned()
+    } else {
+        format!("`{}`", part.replace('`', "``"))
+    }
+}
+
+/// `escapeSingleQuotedString` do Spark.
+fn escape_single_quoted(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+/// `DataType.sql` após `replaceNonCollatedTypesWithExplicitUTF8Binary`.
+fn spark_sql_type(
+    data_type: &datafusion::arrow::datatypes::DataType,
+    simple: &dyn Fn(&datafusion::arrow::datatypes::DataType) -> String,
+) -> String {
+    use datafusion::arrow::datatypes::DataType;
+    match data_type {
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+            "STRING COLLATE UTF8_BINARY".into()
+        }
+        DataType::List(field) | DataType::LargeList(field) => {
+            format!("ARRAY<{}>", spark_sql_type(field.data_type(), simple))
+        }
+        DataType::Map(entries, _) => match entries.data_type() {
+            DataType::Struct(kv) if kv.len() == 2 => format!(
+                "MAP<{}, {}>",
+                spark_sql_type(kv[0].data_type(), simple),
+                spark_sql_type(kv[1].data_type(), simple)
+            ),
+            other => simple(other),
+        },
+        DataType::Struct(fields) => {
+            let fields = fields
+                .iter()
+                .map(|field| {
+                    format!(
+                        "{}: {}{}",
+                        quote_if_needed(field.name()),
+                        spark_sql_type(field.data_type(), simple),
+                        if field.is_nullable() { "" } else { " NOT NULL" }
+                    )
+                })
+                .collect::<Vec<_>>();
+            format!("STRUCT<{}>", fields.join(", "))
+        }
+        other => simple(other),
+    }
+}
+
+fn concat_by_multi_lines(items: &[String]) -> String {
+    format!("(\n  {})\n", items.join(",\n  "))
+}
+
+/// `ShowCreateTableCommand.showCreateDataSourceTable` do Spark 4.3.
+pub(crate) fn show_create_table(
+    table: &CatalogTable,
+    schema: &datafusion::arrow::datatypes::Schema,
+    simple: &dyn Fn(&datafusion::arrow::datatypes::DataType) -> String,
+) -> String {
+    let quote_pairs = |map: &BTreeMap<String, String>| {
+        map.iter()
+            .map(|(key, value)| {
+                format!(
+                    "'{}' = '{}'",
+                    escape_single_quoted(key),
+                    escape_single_quoted(value)
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut out = format!(
+        "CREATE TABLE spark_catalog.{}.{} ",
+        quote_if_needed(&table.database),
+        quote_if_needed(&table.name)
+    );
+    let columns = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            format!(
+                "{} {}{}",
+                quote_if_needed(field.name()),
+                spark_sql_type(field.data_type(), simple),
+                if field.is_nullable() { "" } else { " NOT NULL" }
+            )
+        })
+        .collect::<Vec<_>>();
+    out.push_str(&concat_by_multi_lines(&columns));
+    out.push_str(&format!("USING {}\n", table.provider));
+    // `path` vira `locationUri` no Spark e não aparece entre as opções.
+    let options = table
+        .options
+        .iter()
+        .filter(|(key, _)| !key.eq_ignore_ascii_case("path"))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<BTreeMap<_, _>>();
+    if !options.is_empty() {
+        out.push_str("OPTIONS ");
+        out.push_str(&concat_by_multi_lines(&quote_pairs(&options)));
+    }
+    if !table.partition_columns.is_empty() {
+        out.push_str(&format!(
+            "PARTITIONED BY ({})\n",
+            table.partition_columns.join(", ")
+        ));
+    }
+    if let Some(spec) = table
+        .bucket_spec
+        .as_ref()
+        .filter(|spec| !spec.bucket_columns.is_empty())
+    {
+        out.push_str(&format!(
+            "CLUSTERED BY ({})\n",
+            spec.bucket_columns.join(", ")
+        ));
+        if !spec.sort_columns.is_empty() {
+            out.push_str(&format!("SORTED BY ({})\n", spec.sort_columns.join(", ")));
+        }
+        out.push_str(&format!("INTO {} BUCKETS\n", spec.num_buckets));
+    }
+    if !table.managed {
+        out.push_str(&format!(
+            "LOCATION '{}'\n",
+            escape_single_quoted(&format!("file:{}", table.location.display()))
+        ));
+    }
+    if !table.properties.is_empty() {
+        out.push_str("TBLPROPERTIES ");
+        out.push_str(&concat_by_multi_lines(&quote_pairs(&table.properties)));
+    }
+    out
+}

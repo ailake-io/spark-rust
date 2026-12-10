@@ -388,5 +388,12 @@ registra partições) e falha como o Spark em tabela sem partição
 `analyzeTable` só valida a tabela (o motor não usa estatísticas) e devolve a
 relação vazia do planner.
 
-Ainda faltam `getCreateTableString`, as operações de cache do
-catálogo, `clusterBy`, `DESCRIBE`/`ALTER TABLE` e transformações de partição V2.
+`getCreateTableString` monta o texto como
+`ShowCreateTableCommand.showCreateDataSourceTable` (colunas com
+`STRING COLLATE UTF8_BINARY`, `USING`, `OPTIONS` sem `path`, `PARTITIONED BY`,
+`CLUSTERED BY`/`SORTED BY`/`INTO n BUCKETS`, `LOCATION` só em tabela externa,
+`TBLPROPERTIES`); recusa view temporária e `asSerde` como o Spark. `COMMENT`
+de tabela ainda não é guardado no catálogo, e o cabeçalho
+`spark_catalog.db.t` não foi comparado com uma execução real do Spark.
+
+Ainda faltam as operações de cache do catálogo, `clusterBy`, `DESCRIBE`/`ALTER TABLE` e transformações de partição V2.
