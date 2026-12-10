@@ -33,7 +33,14 @@ const SHIFT_PRECEDENCE: u8 = 25;
 /// tokenizer splits them into a number and an adjacent word, which would
 /// otherwise parse as an alias. `L` is handled by the tokenizer itself.
 fn suffixed_literal(parser: &mut Parser) -> Option<Expr> {
-    let [number, word] = parser.peek_tokens_ref::<2>();
+    // Spark's grammar folds a leading minus into the literal, so `-128Y` fits.
+    let tokens = parser.peek_tokens_ref::<3>();
+    let negative = tokens[0].token == Token::Minus;
+    let (number, word) = if negative {
+        (tokens[1], tokens[2])
+    } else {
+        (tokens[0], tokens[1])
+    };
     let (Token::Number(digits, false), Token::Word(suffix)) = (&number.token, &word.token) else {
         return None;
     };
@@ -57,9 +64,11 @@ fn suffixed_literal(parser: &mut Parser) -> Option<Expr> {
         }
         _ => return None,
     };
-    let value = Value::SingleQuotedString(digits.clone()).with_empty_span();
-    parser.next_token();
-    parser.next_token();
+    let sign = if negative { "-" } else { "" };
+    let value = Value::SingleQuotedString(format!("{sign}{digits}")).with_empty_span();
+    for _ in 0..2 + usize::from(negative) {
+        parser.next_token();
+    }
     Some(Expr::TypedString(TypedString {
         data_type,
         value,

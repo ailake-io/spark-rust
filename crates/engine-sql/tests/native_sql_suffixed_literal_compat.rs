@@ -70,3 +70,24 @@ async fn suffix_edges_keep_spark_precision_and_spaced_aliases() {
         assert_eq!(strings.value(0), *expected, "column {index}");
     }
 }
+
+#[tokio::test]
+async fn negative_suffixed_literals_fold_the_sign_like_spark() {
+    let batches = NativeSession::new()
+        .sql(
+            "SELECT CAST(-128Y AS STRING) AS a, typeof(-128Y) AS b, CAST(-32768S AS STRING) AS c, \
+                typeof(- 128Y) AS d, CAST(5 -1Y AS STRING) AS e, typeof(-1.5BD) AS f",
+        )
+        .await
+        .expect("query should plan")
+        .collect()
+        .await
+        .expect("query should execute");
+
+    let batch = &batches[0];
+    let expected = ["-128", "tinyint", "-32768", "tinyint", "4", "decimal(2,1)"];
+    for (index, expected) in expected.iter().enumerate() {
+        let value = array_value_to_string(batch.column(index), 0).unwrap();
+        assert_eq!(value, *expected, "column {index}");
+    }
+}
