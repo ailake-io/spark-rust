@@ -381,6 +381,38 @@ async fn grouped_agg_supports_multiple_nullable_keys_and_builtin_aggregates() {
 }
 
 #[tokio::test]
+async fn connect_variance_alias_matches_var_samp() {
+    let input = sql_relation(
+        "SELECT CAST(1 AS INT) AS value \
+         UNION ALL SELECT CAST(3 AS INT) \
+         UNION ALL SELECT CAST(NULL AS INT)",
+    );
+    let plan = grouped_aggregate_plan(
+        input,
+        vec![],
+        vec![alias(aggregate_function("variance", "value"), "variance")],
+    );
+    let batches = ConnectSession::new()
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(plan),
+            ..Default::default()
+        })
+        .await
+        .expect("variance should resolve through Connect");
+
+    let result = &batches[0].column(0);
+    assert_eq!(result.data_type(), &DataType::Float64);
+    assert_eq!(
+        result
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("variance returns DOUBLE")
+            .value(0),
+        2.0
+    );
+}
+
+#[tokio::test]
 async fn grouped_agg_on_empty_input_keeps_schema_and_returns_no_groups() {
     let input = sql_relation(
         "SELECT CAST(NULL AS INT) AS region, CAST(NULL AS INT) AS team, \

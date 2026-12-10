@@ -17024,6 +17024,15 @@ impl NativeSession {
         context.register_udaf(AggregateUDF::new_from_impl(
             datafusion::functions_aggregate::average::Avg::new(),
         ));
+        // Spark exposes `variance` as an alias of sample variance. DataFusion
+        // registers `var`/`var_samp` but omits this Spark SQL name.
+        context.deregister_udaf("var");
+        context.register_udaf(
+            AggregateUDF::new_from_impl(
+                datafusion::functions_aggregate::variance::VarianceSample::new(),
+            )
+            .with_aliases(["variance"]),
+        );
         context.register_udf(ScalarUDF::new_from_impl(like::LikeFunction::new()));
         // Spark concat supports string/numeric, binary and array inputs; the
         // backend's generic concat coercion rewrites ARRAY values to STRING.

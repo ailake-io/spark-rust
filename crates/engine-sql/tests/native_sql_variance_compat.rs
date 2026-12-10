@@ -10,7 +10,8 @@ async fn standard_deviation_and_variance_match_spark_population_and_sample_rules
                     stddev_samp(value) AS sample_stddev_alias, \
                     stddev_pop(value) AS population_stddev, \
                     var_samp(value) AS sample_variance, \
-                    var_pop(value) AS population_variance \
+                    var_pop(value) AS population_variance, \
+                    variance(value) AS variance_alias \
              FROM VALUES (1), (CAST(NULL AS INT)), (3) AS t(value)",
         )
         .await
@@ -39,6 +40,7 @@ async fn standard_deviation_and_variance_match_spark_population_and_sample_rules
     assert_eq!(values[2], 1.0);
     assert_eq!(values[3], 2.0);
     assert_eq!(values[4], 1.0);
+    assert_eq!(values[5], values[3]);
 }
 
 #[tokio::test]
