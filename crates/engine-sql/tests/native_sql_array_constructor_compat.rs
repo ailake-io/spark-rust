@@ -9,7 +9,8 @@ async fn array_constructor_coerces_elements_to_a_shared_spark_type() {
             "SELECT array(CAST(1 AS INT), CAST(2 AS BIGINT)) AS widened_integer, \
                     array(CAST(1 AS INT), CAST(2.5 AS DOUBLE)) AS widened_float, \
                     array(CAST(1 AS INT), CAST(NULL AS INT)) AS nullable_values, \
-                    array(array(1), array(2, 3)) AS nested_values",
+                    array(array(1), array(2, 3)) AS nested_values, \
+                    array() AS empty_values",
         )
         .await
         .expect("Spark array arguments should resolve a common element type")
@@ -84,4 +85,11 @@ async fn array_constructor_coerces_elements_to_a_shared_spark_type() {
             .values(),
         &[2, 3]
     );
+
+    let empty = batch
+        .column(4)
+        .as_any()
+        .downcast_ref::<ListArray>()
+        .expect("zero-argument array should return an empty ARRAY");
+    assert_eq!(empty.value_length(0), 0);
 }

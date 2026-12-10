@@ -54,6 +54,7 @@ async fn connect_array_constructor_keeps_common_type_and_nulls() {
                         array(&["one", "two"]),
                         array(&["one", "fraction"]),
                         array(&["one", "missing"]),
+                        array(&[]),
                     ],
                 },
             ))),
@@ -104,4 +105,11 @@ async fn connect_array_constructor_keeps_common_type_and_nulls() {
         .unwrap();
     assert_eq!(nullable_values.value(0), 1);
     assert!(nullable_values.is_null(1));
+
+    let empty = batch
+        .column(3)
+        .as_any()
+        .downcast_ref::<ListArray>()
+        .expect("zero-argument Connect array should return ARRAY");
+    assert_eq!(empty.value_length(0), 0);
 }
