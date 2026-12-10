@@ -130,3 +130,29 @@ async fn spark_array_position_alias_rejects_untyped_null_as_array_argument() {
         "the native UDF must reject NULL as argument one; got {result:?}"
     );
 }
+
+#[tokio::test]
+async fn array_position_compares_nested_struct_elements() {
+    let batches = NativeSession::new()
+        .sql(
+            "SELECT array_position( \
+                array( \
+                    named_struct('id', 1, 'label', 'first'), \
+                    named_struct('id', 2, 'label', CAST(NULL AS STRING)) \
+                ), \
+                named_struct('id', 2, 'label', CAST(NULL AS STRING)) \
+             ) AS position",
+        )
+        .await
+        .expect("array_position over STRUCT values should plan")
+        .collect()
+        .await
+        .expect("array_position over STRUCT values should execute");
+
+    let position = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("array_position returns LONG");
+    assert_eq!(position.value(0), 2);
+}

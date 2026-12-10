@@ -13798,39 +13798,90 @@ impl ScalarUDFImpl for SparkArrayPositionFunction {
             } else {
                 datafusion::arrow::compute::cast(&element, array_element_type)?
             };
-            let inner_args = ScalarFunctionArgs {
-                args: vec![
-                    ColumnarValue::Array(std::sync::Arc::clone(&array)),
-                    ColumnarValue::Array(std::sync::Arc::clone(&element)),
-                ],
-                arg_fields: args.arg_fields,
-                number_rows: row_count,
-                return_field: args.return_field,
-                config_options: args.config_options,
-            };
-            let positions = datafusion::functions_nested::position::ArrayPosition::new()
-                .invoke_with_args(inner_args)?
-                .to_array(row_count)?;
-            let positions = positions
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .ok_or_else(|| {
-                    DataFusionError::Internal(
-                        "DataFusion array_position did not return UINT64".into(),
-                    )
-                })?;
-            for row in 0..row_count {
-                if array.is_null(row) || element.is_null(row) {
-                    result.push(None);
-                } else if positions.is_null(row) {
-                    result.push(Some(0));
-                } else {
-                    let position = i64::try_from(positions.value(row)).map_err(|_| {
-                        DataFusionError::Execution(
-                            "array_position result exceeds Spark LONG range".into(),
+            if array_element_type.is_nested() {
+                use datafusion::arrow::array::{LargeListArray, ListArray, make_comparator};
+                use datafusion::arrow::compute::SortOptions;
+                use std::cmp::Ordering;
+
+                for row in 0..row_count {
+                    if array.is_null(row) || element.is_null(row) {
+                        result.push(None);
+                        continue;
+                    }
+                    let items = match array.data_type() {
+                        DataType::List(_) => array
+                            .as_any()
+                            .downcast_ref::<ListArray>()
+                            .ok_or_else(|| {
+                                DataFusionError::Internal(
+                                    "array_position expected a ListArray".into(),
+                                )
+                            })?
+                            .value(row),
+                        DataType::LargeList(_) => array
+                            .as_any()
+                            .downcast_ref::<LargeListArray>()
+                            .ok_or_else(|| {
+                                DataFusionError::Internal(
+                                    "array_position expected a LargeListArray".into(),
+                                )
+                            })?
+                            .value(row),
+                        other => {
+                            return Err(DataFusionError::Plan(format!(
+                                "array_position expects an array, got {other}"
+                            )));
+                        }
+                    };
+                    let needle = element.slice(row, 1);
+                    let compare = make_comparator(
+                        items.as_ref(),
+                        needle.as_ref(),
+                        SortOptions {
+                            descending: false,
+                            nulls_first: true,
+                        },
+                    )?;
+                    let position = (0..items.len())
+                        .find(|index| compare(*index, 0) == Ordering::Equal)
+                        .map(|index| index + 1);
+                    result.push(position.map(|position| position as i64));
+                }
+            } else {
+                let inner_args = ScalarFunctionArgs {
+                    args: vec![
+                        ColumnarValue::Array(std::sync::Arc::clone(&array)),
+                        ColumnarValue::Array(std::sync::Arc::clone(&element)),
+                    ],
+                    arg_fields: args.arg_fields,
+                    number_rows: row_count,
+                    return_field: args.return_field,
+                    config_options: args.config_options,
+                };
+                let positions = datafusion::functions_nested::position::ArrayPosition::new()
+                    .invoke_with_args(inner_args)?
+                    .to_array(row_count)?;
+                let positions = positions
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .ok_or_else(|| {
+                        DataFusionError::Internal(
+                            "DataFusion array_position did not return UINT64".into(),
                         )
                     })?;
-                    result.push(Some(position));
+                for row in 0..row_count {
+                    if array.is_null(row) || element.is_null(row) {
+                        result.push(None);
+                    } else if positions.is_null(row) {
+                        result.push(Some(0));
+                    } else {
+                        let position = i64::try_from(positions.value(row)).map_err(|_| {
+                            DataFusionError::Execution(
+                                "array_position result exceeds Spark LONG range".into(),
+                            )
+                        })?;
+                        result.push(Some(position));
+                    }
                 }
             }
         }
