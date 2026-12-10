@@ -5437,6 +5437,15 @@ impl ScalarUDFImpl for DateFormatFunction {
                     ));
                 }
                 let pattern = scalar_to_string(pattern)?;
+                if matches!(
+                    value.data_type(),
+                    datafusion::arrow::datatypes::DataType::Timestamp(_, None)
+                ) && spark_datetime_pattern_has_zone_field(&pattern)
+                {
+                    return Err(DataFusionError::Execution(format!(
+                        "date_format pattern {pattern:?} requires a timestamp with timezone"
+                    )));
+                }
                 let timestamp = scalar_to_local_datetime(value, &timezone)?;
                 let formatted =
                     format_spark_datetime_with_timezone(&timestamp, &pattern, Some(&timezone))?;
@@ -9480,6 +9489,28 @@ fn format_spark_datetime(
     pattern: &str,
 ) -> datafusion::common::Result<String> {
     format_spark_datetime_with_timezone(timestamp, pattern, None)
+}
+
+fn spark_datetime_pattern_has_zone_field(pattern: &str) -> bool {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut index = 0;
+    let mut quoted = false;
+    while index < chars.len() {
+        if chars[index] == '\'' {
+            if chars.get(index + 1) == Some(&'\'') {
+                index += 2;
+            } else {
+                quoted = !quoted;
+                index += 1;
+            }
+            continue;
+        }
+        if !quoted && matches!(chars[index], 'X' | 'x' | 'Z' | 'z' | 'O' | 'V') {
+            return true;
+        }
+        index += 1;
+    }
+    false
 }
 
 fn format_spark_datetime_with_timezone(
@@ -19138,8 +19169,8 @@ impl NativeQuery {
 
     /// Grava uma única coluna string UTF-8 como linhas de texto locais.
     /// O arquivo de dados e `_SUCCESS` ficam em um diretório novo, como no
-    /// writer de arquivos Spark. Nulos falham, em vez de serem serializados
-    /// como a string literal `null`.
+    /// writer de arquivos Spark. Valores nulos emitem apenas o separador de
+    /// linha, reproduzindo o `TextOutputWriter` do Spark.
     pub async fn write_text(&self, path: &str, line_sep: &str) -> Result<Vec<RecordBatch>> {
         self.write_text_with_options(path, line_sep, None).await
     }
@@ -19154,6 +19185,11 @@ impl NativeQuery {
     ) -> Result<Vec<RecordBatch>> {
         use std::io::Write;
 
+        if line_sep.is_empty() {
+            return Err(DataFusionError::Plan(
+                "text data source lineSep cannot be empty".into(),
+            ));
+        }
         let compression = compression
             .filter(|codec| !codec.eq_ignore_ascii_case("none"))
             .map(str::to_ascii_lowercase);
@@ -19203,11 +19239,7 @@ impl NativeQuery {
                         | ScalarValue::Utf8View(Some(value)) => {
                             content.write_all(value.as_bytes())?
                         }
-                        value if value.is_null() => {
-                            return Err(std::io::Error::other(
-                                "text data source does not support null values",
-                            ));
-                        }
+                        value if value.is_null() => {}
                         value => {
                             return Err(std::io::Error::other(format!(
                                 "text data source requires string values, received {value:?}"

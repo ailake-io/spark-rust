@@ -6,7 +6,7 @@ The provider inventory includes 99 custom providers from `datafusion-spark` 56.0
 
 - `datafusion-spark 56.0.0: 99 custom function providers registered; runtime semantics still require audit`
 - `spark_sql_builtin: 573 entries, 24 categories` (refreshed from the pinned Spark docs)
-- Current SQL status: 73 implementations await behavior audit, 180 have documented partial behavior, 82 generic DataFusion providers, 54 `datafusion-spark` providers, 9 native implementations, and 1 alias have no Spark parity evidence; 163 require coverage audit; 9 entries use `native_behavior_tested` and 2 use `native_alias_behavior_tested`, while partial entries may also have focused subset tests. `exists` and `forall` now have focused SQL tests for NULL logic, empty arrays and lambda forms. `array_contains` covers NULL logic, empty arrays, NaN, INT-to-DOUBLE coercion and rejection of INT/STRING comparisons in SQL/Connect; nested equality and local limits remain partial. `avg` covers INT and DECIMAL result types plus NULL-only/empty global inputs; grouped forms and overflow/precision boundaries remain partial. `months_between` covers default 8-digit rounding, `roundOff=false`, reversed sign, same-month-end and NULL; timestamp parsing/timezone and coercion remain partial. `schema_of_json` covers nested inference, array-object field merging and `primitivesAsString`; DDL/options and parser edges remain partial. `concat_ws`, `contains`, `length`, `left`, `right`, `startswith`, trim/btrim, cardinality/size, aggregate/reduce, greatest/least, reverse and substring/substr have focused SQL coverage for the behaviors listed in their catalog rows. `any`, `some`, `every`, `bool_or` and `bool_and` now have SQL coverage for mixed values, NULL-only groups and empty global input. `any_value` covers its optional constant NULL policy, type preservation, invalid options and a cumulative window frame; sliding window frames remain unverified. `grouping(col)` covers GROUPING SETS/CUBE bits and composition with `grouping_id`. `regexp_count` and `regexp_substr` cover Unicode, zero-width/lookahead, empty/no-match, NULL and invalid regex behavior. `regexp`, `regexp_like` and `rlike` cover aliases, Unicode, NULL and invalid patterns. `regexp_replace` also covers scalar evaluation against empty input batches. `isnull`/`isnotnull` cover typed and untyped NULL, non-NULL inputs and arity errors. `current_date` and `current_timestamp` cover bare and parenthesized forms, repeated-value stability, output types and configured session timezone; timestamp precision overload and absolute timezone boundaries remain pending. Full Java Pattern dialect parity remains open. `date_diff` is now directly exercised alongside `datediff`. `date_trunc` uses a native Rust override and covers LTZ/NTZ semantics, timestamp precision, negative epochs, NULL unit/timestamp, São Paulo DST gaps, Los Angeles overlap offsets, and STRING/DATE coercion with runtime timestampType changes. `convert_timezone` covers session timezone, NTZ typing, NULL propagation and New York DST gaps/overlaps; `make_timestamp(date, time, timezone)` remains LTZ when the session default is NTZ. `time_to_micros`, `time_to_millis` and `time_to_seconds` cover TIME(6)/(9), truncation, NULL and day bounds. LIKE/NOT LIKE tests cover wildcards, NULL logic, case sensitivity and arbitrary `ESCAPE` characters. `dayname` and `weekday` cover abbreviated names, Monday-zero numbering and NULL. `char_length` now aliases `length` and covers Unicode code points, trailing spaces and binary byte counts. `format_number` covers HALF_EVEN, exact binary DOUBLE rounding, negative zero, NaN/infinity, basic patterns and the default for an empty pattern; advanced DecimalFormat patterns remain partial. `levenshtein` covers threshold boundaries and Unicode, while its threshold path still computes the full distance. `quote` and `soundex` cover Spark escape/byte behavior. `split` covers limit, zero-width/empty patterns and invalid regexes; Java regex parity remains partial. `split_part` covers positive/negative indices, zero-index errors, empty/missing delimiters, Unicode and NULL. `time_from_seconds(DECIMAL)` now keeps exact nanosecond arithmetic before TIME(6) truncation and rejects sub-nanosecond precision. `bit_length`, `octet_length`, `replace`, `map_entries`, `map_keys`/`map_values`, `first`/`last`, `mode(col[, deterministic])`, `regexp_instr`, `regexp_replace`, `instr`, `overlay`, `locate`/`position`, `try_add`, `grouping_id`, `mode() WITHIN GROUP`, `map_contains_key`, `date_from_unix_date`, `from_unixtime`, `regexp_extract`/`regexp_extract_all`, `str_to_map`, `map_filter`, `map_zip_with`, `transform_values`, `zip_with`, `transform_keys`, `to_date`, `try_divide`, `conv`, calendar extraction and `weekofyear` now have focused subset tests; their catalog rows spell out the remaining gaps. `get_json_object`, `json_array_length` and `json_object_keys` now have SQL/Connect tests for paths, arrays/objects, invalid JSON, NULL and multirow evaluation; broad JSONPath remains partial. Native `from_json` now parses constant DDL schemas into nested Arrow structs/arrays/maps and primitive values, with permissive malformed input; type/options coverage is partial. `percentile` and its array overload use exact weighted interpolation; `approx_percentile` and `percentile_approx` use a native Greenwald-Khanna summary for numeric inputs. Accuracy, interval/TIME and distributed memory parity remain open. No count here claims full Spark differential parity.
+- Current SQL status: 73 implementations await behavior audit, 180 have documented partial behavior, 82 generic DataFusion providers, 54 `datafusion-spark` providers, 9 native implementations, and 1 alias have no Spark parity evidence; 163 require coverage audit; 9 entries use `native_behavior_tested` and 2 use `native_alias_behavior_tested`, while partial entries may also have focused subset tests. `exists` and `forall` now have focused SQL tests for NULL logic, empty arrays and lambda forms. `array_contains` covers NULL logic, empty arrays, NaN, INT-to-DOUBLE coercion and rejection of INT/STRING comparisons in SQL/Connect; nested equality and local limits remain partial. `avg` covers INT and DECIMAL result types plus NULL-only/empty global inputs; grouped forms and overflow/precision boundaries remain partial. `months_between` covers default 8-digit rounding, `roundOff=false`, reversed sign, same-month-end and NULL; timestamp parsing/timezone and coercion remain partial. `schema_of_json` covers nested inference, array-object field merging and `primitivesAsString`; DDL/options and parser edges remain partial. `concat_ws`, `contains`, `length`, `left`, `right`, `startswith`, trim/btrim, cardinality/size, aggregate/reduce, greatest/least, reverse and substring/substr have focused SQL coverage for the behaviors listed in their catalog rows. `any`, `some`, `every`, `bool_or` and `bool_and` now have SQL coverage for mixed values, NULL-only groups and empty global input. `any_value` covers its optional constant NULL policy, type preservation, invalid options and a cumulative window frame; sliding window frames remain unverified. `grouping(col)` covers GROUPING SETS/CUBE bits and composition with `grouping_id`. `regexp_count` and `regexp_substr` cover Unicode, zero-width/lookahead, empty/no-match, NULL and invalid regex behavior. `regexp`, `regexp_like` and `rlike` cover aliases, Unicode, NULL and invalid patterns. `regexp_replace` also covers scalar evaluation against empty input batches. `isnull`/`isnotnull` cover typed and untyped NULL, non-NULL inputs and arity errors. `current_date` and `current_timestamp` cover bare and parenthesized forms, repeated-value stability, output types and configured session timezone; timestamp precision overload and absolute timezone boundaries remain pending. Full Java Pattern dialect parity remains open. `date_diff` is now directly exercised alongside `datediff`. `date_trunc` uses a native Rust override and covers LTZ/NTZ semantics, timestamp precision, negative epochs, NULL unit/timestamp, São Paulo DST gaps, Los Angeles overlap offsets, and STRING/DATE coercion with runtime timestampType changes. `convert_timezone` covers session timezone, NTZ typing, NULL propagation and New York DST gaps/overlaps; `make_timestamp(date, time, timezone)` remains LTZ when the session default is NTZ. `time_to_micros`, `time_to_millis` and `time_to_seconds` cover TIME(6)/(9), truncation, NULL and day bounds. LIKE/NOT LIKE tests cover wildcards, NULL logic, case sensitivity and arbitrary `ESCAPE` characters. `dayname` and `weekday` cover abbreviated names, Monday-zero numbering and NULL. `char_length` now aliases `length` and covers Unicode code points, trailing spaces and binary byte counts. `format_number` covers HALF_EVEN, exact binary DOUBLE rounding, negative zero, NaN/infinity, basic patterns and the default for an empty pattern; advanced DecimalFormat patterns remain partial. `levenshtein` covers threshold boundaries and Unicode, while its threshold path still computes the full distance. `quote` and `soundex` cover Spark escape/byte behavior. `split` covers limit, zero-width/empty patterns and invalid regexes; Java regex parity remains partial. `split_part` covers positive/negative indices, zero-index errors, empty/missing delimiters, Unicode and NULL. `url_encode`, `url_decode` and `try_url_decode` cover Java UTF-8 form semantics, reserved characters, malformed escapes, invalid UTF-8 replacement and NULL; Connect/PySpark frontend serialization remains unaudited. `time_from_seconds(DECIMAL)` now keeps exact nanosecond arithmetic before TIME(6) truncation and rejects sub-nanosecond precision. `bit_length`, `octet_length`, `replace`, `map_entries`, `map_keys`/`map_values`, `first`/`last`, `mode(col[, deterministic])`, `regexp_instr`, `regexp_replace`, `instr`, `overlay`, `locate`/`position`, `try_add`, `grouping_id`, `mode() WITHIN GROUP`, `map_contains_key`, `date_from_unix_date`, `from_unixtime`, `regexp_extract`/`regexp_extract_all`, `str_to_map`, `map_filter`, `map_zip_with`, `transform_values`, `zip_with`, `transform_keys`, `to_date`, `try_divide`, `conv`, calendar extraction and `weekofyear` now have focused subset tests; their catalog rows spell out the remaining gaps. `get_json_object`, `json_array_length` and `json_object_keys` now have SQL/Connect tests for paths, arrays/objects, invalid JSON, NULL and multirow evaluation; broad JSONPath remains partial. Native `from_json` now parses constant DDL schemas into nested Arrow structs/arrays/maps and primitive values, with permissive malformed input; type/options coverage is partial. `percentile` and its array overload use exact weighted interpolation; `approx_percentile` and `percentile_approx` use a native Greenwald-Khanna summary for numeric inputs. Accuracy, interval/TIME and distributed memory parity remain open. No count here claims full Spark differential parity.
 - `  Aggregate Functions: 93`
 - `  Window Functions: 10`
 - `  Array Functions: 25`
@@ -43,11 +43,11 @@ preserva a saída nula de MAP NULL em `explode_outer`. SQL local também reconhe
 colunas MAP a partir do schema de tabelas registradas; múltiplos geradores e
 paridade completa de diagnósticos continuam pendentes.
 - `pyspark_sql_functions: 568 entries, 28 categories`
-- Current status: 76 Connect entries remain behavior-unverified; 29 have
+- Current status: 76 Connect entries remain behavior-unverified; 32 have
   documented partial behavior, 79 are Python API wrapper entries without
   Connect proof, 123 functions and 1 alias are classified
   `connect_native_behavior_tested`; partial entries may also have focused
-  subset tests. 259 still require coverage audit. New Connect batches now pass for
+  subset tests. 256 still require coverage audit. New Connect batches now pass for
   `ifnull`, `when` (including mixed INT/DOUBLE coercion), `split`, `split_part`,
   `substring_index`, `translate`, `levenshtein`, `date_add`/`date_sub`, `format_number` float edge cases, and
   `time_from_micros`/`millis`/`seconds` including exact DECIMAL conversion; the catalog
@@ -97,7 +97,7 @@ paridade completa de diagnósticos continuam pendentes.
   unverified pending test execution. `regexp_instr` now has SQL-level Unicode
   code-point position coverage but remains Connect-unverified. `left` and
   `right` have focused Connect tests for Unicode and negative lengths;
-  `conv` covers bases, signs, NULLs and ANSI overflow; `try_divide` covers DOUBLE
+  `conv` covers bases, signs, NULLs, ANSI overflow, and confirms that leading whitespace stops parsing while trailing whitespace preserves the valid prefix; Decimal/complex coercions and non-ASCII digit parity remain pending. `try_divide` covers DOUBLE
   output, zero divisors and NULLs; `to_date` covers DATE output, explicit/default
   patterns and Spark's two-digit year window; Python wrapper serialization for
   these functions and `left`/`right` remains unverified. The trim family has focused
@@ -157,8 +157,8 @@ somente que existe um método Rust correspondente; compatibilidade de assinatura
 erros e comportamento ainda exige auditoria diferencial. Métodos `partial` têm
 limitações descritas na própria linha. Os ausentes foram separados entre lacunas
 de API nativa e recursos de scheduler, checkpoint, Hadoop ou worker Python. No
-inventário atual, 54 operações locais têm semântica Spark sem verificar, 22 têm
-auditoria parcial pendente, 22 têm testes focados que cobrem apenas subconjuntos,
+inventário atual, 49 operações locais têm semântica Spark sem verificar, 20 têm
+auditoria parcial pendente, 30 têm testes focados que cobrem apenas subconjuntos,
 1 comportamento local foi testado e 7 dependem de suporte ausente. Os testes recentes para `groupByKey`, `reduceByKey`
 e `aggregateByKey` cobrem chaves repetidas em múltiplas partições, acumulador com
 tipo distinto, entradas vazias e produto cartesiano de chaves duplicadas;
@@ -183,6 +183,17 @@ MEMORY_ONLY. `sample()` rejeita frações negativas e mantém a tolerância supe
 Bernoulli do Spark. `cartesian()` testa ordem dos pares, partições com entrada
 vazia e rejeição de produto de partições acima de `Int.MaxValue`; ainda é uma
 operação do executor local, sem shuffle distribuído.
+`treeAggregate` e `treeReduce` cobrem valores iniciais mutáveis, entrada/partições
+vazias, depths 1/4 e rejeição de depth 0; layouts de árvore e shuffle distribuídos
+continuam sem verificação.
+`coalesce` agora distribui ranges contínuos com limites `floor(i*n/m)` como Spark,
+e testa entradas vazias, aumento sem shuffle e `shuffle=true`; a execução continua
+local. `subtractByKey` testa chaves repetidas, valores preservados, entradas vazias
+e a contagem de partições do lado esquerdo; particionadores customizados, shuffle
+distribuído e hashing Python continuam pendentes.
+`combineByKey` testa `createCombiner`, `mergeValue` e `mergeCombiners` distintos,
+chaves em múltiplas partições e entradas vazias; callbacks Python, `partitionFunc`,
+`portable_hash` e ordenação do merge distribuído não estão verificados.
 
 Fonte: <https://spark.apache.org/docs/4.3.0/api/python/reference/api/pyspark.RDD.html>
 
@@ -193,7 +204,7 @@ em 11 classes, incluindo `DataFrame`, `GroupedData`, `DataFrameReader/Writer`,
 `DataStreamReader/Writer`, `TableArg` e operações cogrouped. Os links apontam
 para as referências oficiais Spark 4.3.0; `rust_evidence` identifica o caminho
 Rust observado sem afirmar paridade. Há 30 entradas com handler Connect ainda
-sem comportamento verificado, 48 com auditoria parcial pendente e 64 com testes
+sem comportamento verificado, 41 com auditoria parcial pendente e 71 com testes
 de subconjuntos parciais; 16 sem suporte nativo, 29 pendentes do motor de
 streaming e 9 que aguardam auditoria de cobertura. Outras entradas dependem de
 worker Python/runtime externo ou representam apenas API cliente. `DataFrame.agg` now has subset coverage for global aggregates, NULL/empty inputs
@@ -228,6 +239,16 @@ serialização do cliente Python seguem pendentes. `DataFrameReader.csv` tem tes
 para header, separador, `nullValue`, quoting/escape e rejeição de encoding fora do
 subset UTF-8. `DataFrameWriter.csv` cobre header, separador, quoting e NULL; opções
 CSV fora do subset e opções JSON/Parquet são rejeitadas explicitamente.
+`DataFrameWriter.text` testa bytes UTF-8 exatos, NULL como linha vazia, rejeição de
+`lineSep` vazio e schema não-string, framing gzip e append com nova parte; codecs
+fora de gzip, `partitionBy`/`sortBy` e paths remotos continuam pendentes.
+`DataFrameReader.json` testa JSON Lines, inferência padrão e schema explícito com
+`inferSchema=false`; `multiLine=true` e opções não suportadas são rejeitadas para
+não interpretar arrays JSON como registros Spark multilinha. Opções Jackson e
+serialização de opções pelo frontend PySpark permanecem parciais.
+`DataFrameReader.text` testa separadores LF/CRLF/CR, `wholetext`, diretórios,
+arquivos escondidos e união de caminhos; ordem sem `sort` não é garantida e
+`lineSep` ainda é rejeitado pelo Connect nativo.
 `DataFrame.sort`/`orderBy`
 agora também cobrem múltiplas chaves e opções de ordem
 de NULL no teste Connect; ordinais e formas da API Python continuam pendentes.

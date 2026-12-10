@@ -1845,10 +1845,15 @@ impl ConnectSession {
                 validate_json_options(&options)?;
                 let multiline = option_bool(&options, "multiline")?.unwrap_or(false);
                 let infer_schema = option_bool(&options, "inferschema")?.unwrap_or(true);
+                if multiline {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "native JSON reader only supports Spark JSON Lines; multiLine=true expects one JSON record per file and is not supported by the DataFusion JSON array reader".into(),
+                    ));
+                }
                 let schema = schema.map(parse_spark_schema).transpose()?;
                 Ok(self
                     .sql
-                    .read_json_with_settings(path, schema, multiline, infer_schema)
+                    .read_json_with_settings(path, schema, false, infer_schema)
                     .await?)
             }
             "parquet" => {

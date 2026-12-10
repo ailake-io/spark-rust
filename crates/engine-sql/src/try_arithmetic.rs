@@ -6,7 +6,7 @@
 //! inputs; decimal precision rules, ANSI intervals, and date/timestamp
 //! coercions still need dedicated parity work.
 
-use datafusion::arrow::array::{Array, ArrayRef, new_empty_array};
+use datafusion::arrow::array::{new_empty_array, Array, ArrayRef};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
@@ -170,6 +170,17 @@ impl ScalarUDFImpl for TryArithmeticFunction {
                 continue;
             }
 
+            // Java's integral remainder is defined for MIN_VALUE % -1 and
+            // evaluates to zero. Rust's checked remainder reports overflow
+            // for the same pair, but Spark's Remainder expression does not
+            // apply the special overflow check used by integral division.
+            if self.kind == ArithmeticKind::Mod
+                && is_min_remainder_by_negative_one(&left_value, &right_value)
+            {
+                output.push(ScalarValue::new_zero(&output_type)?);
+                continue;
+            }
+
             let result = match self.kind {
                 ArithmeticKind::Add => left_value.add_checked(&right_value),
                 ArithmeticKind::Subtract => left_value.sub_checked(&right_value),
@@ -221,4 +232,23 @@ fn is_zero(value: &ScalarValue) -> bool {
         ScalarValue::Float64(Some(value)) => *value == 0.0,
         _ => false,
     }
+}
+
+fn is_min_remainder_by_negative_one(left: &ScalarValue, right: &ScalarValue) -> bool {
+    matches!(
+        (left, right),
+        (
+            ScalarValue::Int8(Some(i8::MIN)),
+            ScalarValue::Int8(Some(-1))
+        ) | (
+            ScalarValue::Int16(Some(i16::MIN)),
+            ScalarValue::Int16(Some(-1))
+        ) | (
+            ScalarValue::Int32(Some(i32::MIN)),
+            ScalarValue::Int32(Some(-1))
+        ) | (
+            ScalarValue::Int64(Some(i64::MIN)),
+            ScalarValue::Int64(Some(-1))
+        )
+    )
 }

@@ -213,8 +213,9 @@ fn convert(
         return Ok(None);
     }
 
-    // Spark invokes UTF8String.trim(), which trims ordinary ASCII spaces.
-    let input = input.trim_matches(' ');
+    // Catalyst's NumberConverter parses bytes from the beginning and stops at
+    // the first invalid digit; it does not trim whitespace. Thus trailing
+    // whitespace preserves a valid prefix, while leading whitespace yields 0.
     if input.is_empty() {
         return Ok(None);
     }

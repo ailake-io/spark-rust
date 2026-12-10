@@ -708,8 +708,22 @@ fn parse_number(input: &str, fmt: &str, output_scale: usize) -> std::result::Res
     // groups are checked from right to left because leading format groups are optional.
     let format_groups: Vec<&str> = int_fmt.split(['G', ',']).collect();
     let input_groups: Vec<&str> = whole.split(',').collect();
+    // A supplied grouping separator fixes the width of every group to its
+    // right. The leading group may be shorter, but an input such as `12,34`
+    // must not pass a `99,999` picture: the final group is the thousands
+    // group and therefore needs all three digits. Without this check, the
+    // broad upper-bound below accepted malformed group widths.
+    let short_nonleading_group = input_groups
+        .iter()
+        .skip(1)
+        .rev()
+        .zip(format_groups.iter().rev())
+        .any(|(actual, expected)| {
+            actual.len() != expected.chars().filter(|c| matches!(c, '0' | '9')).count()
+        });
     if (whole.contains(',') && input_groups.iter().any(|group| group.is_empty()))
         || input_groups.len() > format_groups.len()
+        || short_nonleading_group
         || input_groups
             .iter()
             .rev()

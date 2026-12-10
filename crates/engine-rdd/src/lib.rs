@@ -4129,10 +4129,11 @@ where
 }
 
 fn partition_range(length: usize, partition: usize, partition_count: usize) -> (usize, usize) {
-    let base = length / partition_count;
-    let remainder = length % partition_count;
-    let start = partition * base + partition.min(remainder);
-    let end = start + base + if partition < remainder { 1 } else { 0 };
+    // Spark's DefaultPartitionCoalescer, when the parent has no locality
+    // information, assigns contiguous ranges using floor(i * n / m). This
+    // places any uneven remainder at the end rather than the first groups.
+    let start = ((partition as u128 * length as u128) / partition_count as u128) as usize;
+    let end = (((partition as u128 + 1) * length as u128) / partition_count as u128) as usize;
     (start, end)
 }
 
