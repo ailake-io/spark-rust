@@ -61,6 +61,7 @@ mod to_json;
 mod to_number;
 mod translate;
 mod trim;
+mod trunc_null;
 mod try_arithmetic;
 mod uniform;
 mod url_codec;
@@ -16774,7 +16775,8 @@ impl NativeSession {
                 .with_analyzer_rule(Arc::new(SparkRegexOperatorRule))
                 .with_analyzer_rule(Arc::new(SparkClockAliasesRule))
                 .with_analyzer_rule(Arc::new(SparkArraysZipNamesRule))
-                .with_analyzer_rule(Arc::new(SparkGroupingIdRule)),
+                .with_analyzer_rule(Arc::new(SparkGroupingIdRule))
+                .with_analyzer_rule(Arc::new(trunc_null::TruncNullFormatRule)),
         )
         .build();
         let context = SessionContext::new_with_state(state);
