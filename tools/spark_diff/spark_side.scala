@@ -2,7 +2,7 @@
 // writes one JSON line per query to $SPARK_DIFF_OUT. Each query is wrapped as
 // SELECT typeof(cN), CAST(cN AS STRING) ... FROM (query) AS t(c0, ...), the
 // same wrapping engine-sql's `spark_diff` example uses.
-// Usage: SPARK_DIFF_IN=... SPARK_DIFF_OUT=... spark-shell -I spark_side.scala
+// Usage: SPARK_DIFF_IN=... SPARK_DIFF_OUT=... spark-shell --master 'local[1]' -I spark_side.scala
 import java.io.PrintWriter
 import scala.io.Source
 
