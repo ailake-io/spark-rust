@@ -73,3 +73,29 @@ async fn array_contains_rejects_untyped_null_value() {
         "Spark requires a typed NULL value for array_contains"
     );
 }
+
+#[tokio::test]
+async fn array_contains_compares_nested_struct_values() {
+    let batches = NativeSession::new()
+        .sql(
+            "SELECT array_contains( \
+                array( \
+                    named_struct('id', CAST(1 AS INT), 'label', 'first'), \
+                    named_struct('id', CAST(2 AS INT), 'label', CAST(NULL AS STRING)) \
+                ), \
+                named_struct('id', CAST(2 AS INT), 'label', CAST(NULL AS STRING)) \
+             ) AS found",
+        )
+        .await
+        .expect("array_contains over STRUCT values should plan")
+        .collect()
+        .await
+        .expect("array_contains over STRUCT values should execute");
+
+    let found = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<BooleanArray>()
+        .expect("array_contains returns BOOLEAN");
+    assert_eq!(found.value(0), true);
+}

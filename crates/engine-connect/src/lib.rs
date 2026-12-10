@@ -9141,6 +9141,11 @@ fn connect_expression(
                     true,
                 )));
             }
+            if name == "array_contains" {
+                return session
+                    .call_native_function("spark_array_contains", args)
+                    .map_err(ConnectError::Sql);
+            }
             if args.len() == 1 {
                 let argument = args[0].clone();
                 match name.as_str() {

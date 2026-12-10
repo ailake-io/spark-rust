@@ -17,19 +17,25 @@ const MAX_ELEMENTS_SCANNED: usize = 8_000_000;
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ArrayContainsFunction {
     signature: Signature,
+    name: &'static str,
 }
 
 impl ArrayContainsFunction {
     pub(crate) fn new() -> Self {
+        Self::named("array_contains")
+    }
+
+    pub(crate) fn named(name: &'static str) -> Self {
         Self {
             signature: Signature::user_defined(Volatility::Immutable),
+            name,
         }
     }
 }
 
 impl ScalarUDFImpl for ArrayContainsFunction {
     fn name(&self) -> &str {
-        "array_contains"
+        self.name
     }
 
     fn signature(&self) -> &Signature {
@@ -96,10 +102,7 @@ impl ScalarUDFImpl for ArrayContainsFunction {
 
     fn return_type(&self, argument_types: &[DataType]) -> Result<DataType> {
         match argument_types {
-            [
-                DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(_, _),
-                _,
-            ]
+            [DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(_, _), _]
             | [DataType::Null, _] => Ok(DataType::Boolean),
             [other, _] => Err(DataFusionError::Plan(format!(
                 "array_contains expects an ARRAY, got {other}"

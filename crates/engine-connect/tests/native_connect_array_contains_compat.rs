@@ -1,6 +1,6 @@
 use datafusion::arrow::array::{Array, BooleanArray};
 use datafusion::arrow::datatypes::DataType;
-use engine_connect::{ConnectSession, proto};
+use engine_connect::{proto, ConnectSession};
 
 fn sql_relation(query: &str) -> proto::Relation {
     proto::Relation {
@@ -53,7 +53,12 @@ async fn connect_array_contains_matches_spark_null_empty_and_nan_semantics() {
             array(CAST('NaN' AS DOUBLE)) AS nan_array, \
             CAST('NaN' AS DOUBLE) AS nan_value, \
             array(1) AS int_array, CAST(1.34 AS DOUBLE) AS wide_non_match, \
-            CAST(1.0 AS DOUBLE) AS wide_match",
+            CAST(1.0 AS DOUBLE) AS wide_match, \
+            array( \
+                named_struct('id', CAST(1 AS INT), 'label', 'first'), \
+                named_struct('id', CAST(2 AS INT), 'label', CAST(NULL AS STRING)) \
+            ) AS struct_array, \
+            named_struct('id', CAST(2 AS INT), 'label', CAST(NULL AS STRING)) AS struct_needle",
     );
     let plan = proto::Plan {
         op_type: Some(proto::plan::OpType::Root(proto::Relation {
@@ -72,6 +77,7 @@ async fn connect_array_contains_matches_spark_null_empty_and_nan_semantics() {
                         function("nan_array", "nan_value"),
                         function("int_array", "wide_non_match"),
                         function("int_array", "wide_match"),
+                        function("struct_array", "struct_needle"),
                     ],
                 },
             ))),
@@ -87,7 +93,7 @@ async fn connect_array_contains_matches_spark_null_empty_and_nan_semantics() {
         .expect("Connect should evaluate native array_contains");
 
     let batch = &batches[0];
-    assert_eq!(batch.num_columns(), 10);
+    assert_eq!(batch.num_columns(), 11);
     let values = batch
         .columns()
         .iter()
@@ -100,7 +106,7 @@ async fn connect_array_contains_matches_spark_null_empty_and_nan_semantics() {
         })
         .collect::<Vec<_>>();
 
-    assert!(values[0].is_null(0));
+    assert!(values[0].is_null(0), "unexpected result batch: {batch:?}");
     assert!(values[1].is_null(0));
     assert_eq!(values[2].value(0), true);
     assert!(values[3].is_null(0));
@@ -110,6 +116,7 @@ async fn connect_array_contains_matches_spark_null_empty_and_nan_semantics() {
     assert_eq!(values[7].value(0), true);
     assert_eq!(values[8].value(0), false);
     assert_eq!(values[9].value(0), true);
+    assert_eq!(values[10].value(0), true);
 }
 
 #[tokio::test]

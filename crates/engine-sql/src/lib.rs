@@ -17085,6 +17085,12 @@ impl NativeSession {
         context.register_udf(ScalarUDF::new_from_impl(
             array_contains::ArrayContainsFunction::new(),
         ));
+        // Connect function lookup can resolve DataFusion's `array_has` alias
+        // before the canonical Spark name. Expose the same native provider
+        // under an unambiguous internal name for that path.
+        context.register_udf(ScalarUDF::new_from_impl(
+            array_contains::ArrayContainsFunction::named("spark_array_contains"),
+        ));
         context.register_udf(ScalarUDF::new_from_impl(
             array_indices::ArrayIndicesFunction::new(),
         ));
