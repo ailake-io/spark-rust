@@ -39,6 +39,7 @@ struct JsonParseOptions {
     allow_non_numeric_numbers: bool,
     allow_unquoted_control_chars: bool,
     corrupt_record_column: String,
+    date_format: Option<String>,
 }
 
 impl Default for JsonParseOptions {
@@ -53,6 +54,7 @@ impl Default for JsonParseOptions {
             allow_non_numeric_numbers: true,
             allow_unquoted_control_chars: false,
             corrupt_record_column: "_corrupt_record".to_owned(),
+            date_format: None,
         }
     }
 }
@@ -126,10 +128,15 @@ pub fn parse_json_value(input: Option<&str>, schema: &JsonSchema) -> Option<Valu
     if value.is_null() {
         return None;
     }
-    normalize_value(&value, schema).or_else(|| permissive_corrupt_value(schema))
+    normalize_value(&value, schema, &JsonParseOptions::default())
+        .or_else(|| permissive_corrupt_value(schema))
 }
 
-fn parse_json_array_failfast(input: Option<&str>, schema: &JsonSchema) -> Result<ArrayRef, String> {
+fn parse_json_array_failfast(
+    input: Option<&str>,
+    schema: &JsonSchema,
+    options: &JsonParseOptions,
+) -> Result<ArrayRef, String> {
     let Some(input) = input else {
         return Ok(new_null_array(&arrow_data_type(schema), 1));
     };
@@ -138,12 +145,12 @@ fn parse_json_array_failfast(input: Option<&str>, schema: &JsonSchema) -> Result
     if value.is_null() {
         return Ok(new_null_array(&arrow_data_type(schema), 1));
     }
-    if !value_matches_schema(&value, schema) {
+    if !value_matches_schema(&value, schema, options) {
         return Err(
             "from_json FAILFAST mode: JSON record does not match the supplied schema".into(),
         );
     }
-    let normalized = normalize_value(&value, schema).ok_or_else(|| {
+    let normalized = normalize_value(&value, schema, options).ok_or_else(|| {
         "from_json FAILFAST mode: JSON record does not match the supplied schema".to_owned()
     })?;
     make_arrow_array(&arrow_data_type(schema), &[normalized])
@@ -183,13 +190,13 @@ fn parse_json_array_with_options(
     let normalized_input =
         normalize_numeric_leading_zeros(&normalized_input, options.allow_numeric_leading_zeros);
     if options.failfast {
-        parse_json_array_failfast(Some(&normalized_input), schema)
+        parse_json_array_failfast(Some(&normalized_input), schema, &options)
     } else {
         match serde_json::from_str::<Value>(&normalized_input) {
             Ok(value) if value.is_null() => Ok(new_null_array(&arrow_data_type(schema), 1)),
             Ok(value) => {
-                let has_type_error = !value_matches_schema(&value, schema);
-                let Some(mut normalized) = normalize_value(&value, schema) else {
+                let has_type_error = !value_matches_schema(&value, schema, &options);
+                let Some(mut normalized) = normalize_value(&value, schema, &options) else {
                     let corrupt = permissive_corrupt_value_with_record(
                         schema,
                         &options.corrupt_record_column,
@@ -639,8 +646,8 @@ fn json_number_as_f64(value: &Value) -> Option<f64> {
     })
 }
 
-fn parse_json_date(value: &str) -> Option<i32> {
-    let date = NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()?;
+fn parse_json_date(value: &str, format: Option<&str>) -> Option<i32> {
+    let date = NaiveDate::parse_from_str(value, format.unwrap_or("%Y-%m-%d")).ok()?;
     let epoch = NaiveDate::from_ymd_opt(1970, 1, 1)?;
     i32::try_from(date.signed_duration_since(epoch).num_days()).ok()
 }
@@ -754,7 +761,7 @@ fn normalize_unquoted_control_chars(input: &str, enabled: bool) -> String {
     output
 }
 
-fn value_matches_schema(value: &Value, schema: &JsonSchema) -> bool {
+fn value_matches_schema(value: &Value, schema: &JsonSchema, options: &JsonParseOptions) -> bool {
     if value.is_null() {
         return true;
     }
@@ -771,7 +778,10 @@ fn value_matches_schema(value: &Value, schema: &JsonSchema) -> bool {
             .is_some_and(|number| i32::try_from(number).is_ok()),
         JsonSchema::Long => value.as_i64().is_some(),
         JsonSchema::Float | JsonSchema::Double => json_number_as_f64(value).is_some(),
-        JsonSchema::Date => value.as_str().and_then(parse_json_date).is_some(),
+        JsonSchema::Date => value
+            .as_str()
+            .and_then(|value| parse_json_date(value, options.date_format.as_deref()))
+            .is_some(),
         JsonSchema::Binary => value.as_str().is_some_and(|value| {
             base64::engine::general_purpose::STANDARD
                 .decode(value.as_bytes())
@@ -786,19 +796,21 @@ fn value_matches_schema(value: &Value, schema: &JsonSchema) -> bool {
             json_decimal_unscaled(value, *precision, *scale).is_some()
         }
         JsonSchema::String => value.is_string(),
-        JsonSchema::Array(element) => value
-            .as_array()
-            .is_some_and(|items| items.iter().all(|item| value_matches_schema(item, element))),
+        JsonSchema::Array(element) => value.as_array().is_some_and(|items| {
+            items
+                .iter()
+                .all(|item| value_matches_schema(item, element, options))
+        }),
         JsonSchema::Map(value_schema) => value.as_object().is_some_and(|items| {
             items
                 .values()
-                .all(|item| value_matches_schema(item, value_schema))
+                .all(|item| value_matches_schema(item, value_schema, options))
         }),
         JsonSchema::Struct(fields) => value.as_object().is_some_and(|object| {
             fields.iter().all(|field| {
                 object
                     .get(&field.name)
-                    .is_none_or(|item| value_matches_schema(item, &field.schema))
+                    .is_none_or(|item| value_matches_schema(item, &field.schema, options))
             })
         }),
     }
@@ -891,7 +903,7 @@ fn make_arrow_array(data_type: &DataType, values: &[Value]) -> Result<ArrayRef, 
         DataType::Date32 => Ok(Arc::new(Date32Array::from(
             values
                 .iter()
-                .map(|value| value.as_str().and_then(parse_json_date))
+                .map(|value| value.as_i64().and_then(|days| i32::try_from(days).ok()))
                 .collect::<Vec<_>>(),
         ))),
         DataType::Timestamp(TimeUnit::Microsecond, None) => {
@@ -1215,6 +1227,16 @@ impl FromJsonFunction {
                     }
                 } else if key.eq_ignore_ascii_case("columnNameOfCorruptRecord") {
                     parse_options.corrupt_record_column = value.to_owned();
+                } else if key.eq_ignore_ascii_case("dateFormat") {
+                    parse_options.date_format = Some(
+                        crate::to_json::ToJsonFunction::date_format_to_chrono(value).map_err(
+                            |error| {
+                                DataFusionError::Execution(format!(
+                                    "from_json option dateFormat is invalid: {error}"
+                                ))
+                            },
+                        )?,
+                    );
                 } else if key.eq_ignore_ascii_case("allowNumericLeadingZeros") {
                     if value.eq_ignore_ascii_case("true") {
                         parse_options.allow_numeric_leading_zeros = true;
@@ -1449,7 +1471,11 @@ fn add_corrupt_record(
     }
 }
 
-fn normalize_value(value: &Value, schema: &JsonSchema) -> Option<Value> {
+fn normalize_value(
+    value: &Value,
+    schema: &JsonSchema,
+    options: &JsonParseOptions,
+) -> Option<Value> {
     if value.is_null() {
         return Some(Value::Null);
     }
@@ -1480,7 +1506,10 @@ fn normalize_value(value: &Value, schema: &JsonSchema) -> Option<Value> {
                 value.as_f64().and_then(Number::from_f64).map(Value::Number)
             }
         }
-        JsonSchema::Date => value.as_str().map(|text| Value::String(text.to_owned())),
+        JsonSchema::Date => value
+            .as_str()
+            .and_then(|text| parse_json_date(text, options.date_format.as_deref()))
+            .map(|days| Value::Number(Number::from(days))),
         JsonSchema::Binary => value.as_str().map(|text| Value::String(text.to_owned())),
         JsonSchema::TimestampNtz => value.as_str().map(|text| Value::String(text.to_owned())),
         JsonSchema::Time { precision } => value
@@ -1496,7 +1525,9 @@ fn normalize_value(value: &Value, schema: &JsonSchema) -> Option<Value> {
             Some(Value::Array(
                 elements
                     .iter()
-                    .map(|element| normalize_value(element, element_schema).unwrap_or(Value::Null))
+                    .map(|element| {
+                        normalize_value(element, element_schema, options).unwrap_or(Value::Null)
+                    })
                     .collect(),
             ))
         }
@@ -1506,7 +1537,7 @@ fn normalize_value(value: &Value, schema: &JsonSchema) -> Option<Value> {
             for (key, entry_value) in entries {
                 normalized.insert(
                     key.clone(),
-                    normalize_value(entry_value, value_schema).unwrap_or(Value::Null),
+                    normalize_value(entry_value, value_schema, options).unwrap_or(Value::Null),
                 );
             }
             Some(Value::Object(normalized))
@@ -1517,7 +1548,7 @@ fn normalize_value(value: &Value, schema: &JsonSchema) -> Option<Value> {
             for field in fields {
                 let field_value = object
                     .get(&field.name)
-                    .and_then(|value| normalize_value(value, &field.schema))
+                    .and_then(|value| normalize_value(value, &field.schema, options))
                     .unwrap_or(Value::Null);
                 normalized.insert(field.name.clone(), field_value);
             }

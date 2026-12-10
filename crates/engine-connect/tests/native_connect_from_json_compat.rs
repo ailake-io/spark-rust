@@ -123,6 +123,32 @@ async fn connect_from_json_materializes_iso_date_fields() {
 }
 
 #[tokio::test]
+async fn connect_from_json_applies_date_format_options() {
+    let batches = ConnectSession::new()
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(proto::Plan {
+                op_type: Some(proto::plan::OpType::Root(sql_relation(
+                    "SELECT from_json('{\"created\":\"29/02/2024\"}', 'struct<created:date>', map('dateFormat', 'dd/MM/yyyy')) AS parsed",
+                ))),
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("Connect should apply Spark dateFormat JSON option");
+    let parsed = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the declared STRUCT over Connect");
+    let dates = parsed
+        .column(0)
+        .as_any()
+        .downcast_ref::<Date32Array>()
+        .expect("DATE fields should use Arrow Date32 over Connect");
+    assert_eq!(dates.value(0), 19_782);
+}
+
+#[tokio::test]
 async fn connect_from_json_materializes_binary_decimal_time_and_timestamp_ntz_fields() {
     let batches = ConnectSession::new()
         .execute_plan_batches(&proto::ExecutePlanRequest {

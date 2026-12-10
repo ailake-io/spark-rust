@@ -5,7 +5,7 @@
 
 use datafusion::arrow::array::{Array, ArrayRef, MapArray, StringArray, StringBuilder};
 use datafusion::arrow::datatypes::{DataType, Field};
-use datafusion::arrow::json::writer::{EncoderOptions, make_encoder};
+use datafusion::arrow::json::writer::{make_encoder, EncoderOptions};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
@@ -263,7 +263,7 @@ impl ToJsonFunction {
         Ok(chrono)
     }
 
-    fn date_format_to_chrono(pattern: &str) -> Result<String> {
+    pub(crate) fn date_format_to_chrono(pattern: &str) -> Result<String> {
         Self::format_to_chrono(pattern, "dateFormat")
     }
 

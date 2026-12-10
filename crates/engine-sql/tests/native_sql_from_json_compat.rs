@@ -113,6 +113,28 @@ async fn from_json_parses_iso_dates_into_date32_fields() {
 }
 
 #[tokio::test]
+async fn from_json_applies_spark_date_format_option() {
+    let batches = NativeSession::new()
+        .sql("SELECT from_json('{\"created\":\"29/02/2024\"}', 'struct<created:date>', map('dateFormat', 'dd/MM/yyyy')) AS parsed")
+        .await
+        .expect("dateFormat option should plan")
+        .collect()
+        .await
+        .expect("dateFormat should parse matching date strings");
+    let parsed = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the declared STRUCT");
+    let dates = parsed
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Date32Array>()
+        .expect("DATE fields should use Arrow Date32");
+    assert_eq!(dates.value(0), 19_782);
+}
+
+#[tokio::test]
 async fn from_json_parses_decimal_fields_without_binary_float_loss() {
     let batches = NativeSession::new()
         .sql("SELECT from_json('{\"amount\":123.4567}', 'struct<amount:decimal(8,2)>') AS parsed")
