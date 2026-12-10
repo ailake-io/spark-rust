@@ -137,6 +137,35 @@ async fn from_json_parses_decimal_fields_without_binary_float_loss() {
 }
 
 #[tokio::test]
+async fn from_json_parses_timestamp_ntz_fields_to_microsecond_precision() {
+    let batches = NativeSession::new()
+        .sql("SELECT from_json('{\"created\":\"2024-02-29T12:34:56.123456789\"}', 'struct<created:timestamp_ntz>') AS parsed")
+        .await
+        .expect("TIMESTAMP_NTZ DDL schema should plan")
+        .collect()
+        .await
+        .expect("local timestamp text should materialize natively");
+    let parsed = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the declared STRUCT");
+    let timestamps = parsed
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::TimestampMicrosecondArray>()
+        .expect("TIMESTAMP_NTZ should use Arrow microsecond timestamps");
+    assert_eq!(timestamps.value(0), 1_709_210_096_123_456);
+    assert!(matches!(
+        timestamps.data_type(),
+        datafusion::arrow::datatypes::DataType::Timestamp(
+            datafusion::arrow::datatypes::TimeUnit::Microsecond,
+            None
+        )
+    ));
+}
+
+#[tokio::test]
 async fn from_json_supports_permissive_and_failfast_modes() {
     let batches = NativeSession::new()
         .sql("SELECT from_json('null', 'array<int>') AS value")

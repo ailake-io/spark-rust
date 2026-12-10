@@ -1,4 +1,7 @@
-use datafusion::arrow::array::{Array, Date32Array, Int32Array, StringArray, StructArray};
+use datafusion::arrow::array::{
+    Array, Date32Array, Decimal128Array, Int32Array, StringArray, StructArray,
+    TimestampMicrosecondArray,
+};
 use engine_connect::{proto, ConnectSession};
 
 fn sql_relation(query: &str) -> proto::Relation {
@@ -117,6 +120,38 @@ async fn connect_from_json_materializes_iso_date_fields() {
         .downcast_ref::<Date32Array>()
         .expect("DATE fields should use Arrow Date32 over Connect");
     assert_eq!(dates.value(0), 19_782);
+}
+
+#[tokio::test]
+async fn connect_from_json_materializes_decimal_and_timestamp_ntz_fields() {
+    let batches = ConnectSession::new()
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(proto::Plan {
+                op_type: Some(proto::plan::OpType::Root(sql_relation(
+                    "SELECT from_json('{\"amount\":12.345,\"created\":\"2024-02-29T12:34:56.123456789\"}', 'struct<amount:decimal(8,2),created:timestamp_ntz>') AS parsed",
+                ))),
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("Connect should materialize JSON DECIMAL and TIMESTAMP_NTZ natively");
+    let parsed = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("from_json should preserve the declared STRUCT over Connect");
+    let amounts = parsed
+        .column(0)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .expect("DECIMAL fields should use Arrow Decimal128 over Connect");
+    let timestamps = parsed
+        .column(1)
+        .as_any()
+        .downcast_ref::<TimestampMicrosecondArray>()
+        .expect("TIMESTAMP_NTZ fields should use Arrow microseconds over Connect");
+    assert_eq!(amounts.value(0), 1_235);
+    assert_eq!(timestamps.value(0), 1_709_210_096_123_456);
 }
 
 #[tokio::test]

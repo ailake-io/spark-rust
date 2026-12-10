@@ -8,9 +8,10 @@ use datafusion::arrow::array::{
     new_empty_array, new_null_array, Array, ArrayRef, BooleanArray, Date32Array, Decimal128Array,
     Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, LargeStringArray,
     ListArray, MapArray, StringArray, StringBuilder, StringViewArray, StructArray,
+    TimestampMicrosecondArray,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
-use datafusion::arrow::datatypes::{DataType, Field, Fields};
+use datafusion::arrow::datatypes::{DataType, Field, Fields, TimeUnit};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
@@ -65,6 +66,7 @@ pub enum JsonSchema {
     Float,
     Double,
     Date,
+    TimestampNtz,
     Decimal { precision: u8, scale: u8 },
     String,
     Array(Box<JsonSchema>),
@@ -613,6 +615,13 @@ fn parse_json_date(value: &str) -> Option<i32> {
     i32::try_from(date.signed_duration_since(epoch).num_days()).ok()
 }
 
+fn parse_json_timestamp_ntz(value: &str) -> Option<i64> {
+    ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"]
+        .iter()
+        .find_map(|format| chrono::NaiveDateTime::parse_from_str(value, format).ok())
+        .map(|timestamp| timestamp.and_utc().timestamp_micros())
+}
+
 fn json_decimal_unscaled(value: &Value, precision: u8, scale: u8) -> Option<i128> {
     let number = value.as_number()?;
     let decimal = number
@@ -717,6 +726,7 @@ fn value_matches_schema(value: &Value, schema: &JsonSchema) -> bool {
         JsonSchema::Long => value.as_i64().is_some(),
         JsonSchema::Float | JsonSchema::Double => json_number_as_f64(value).is_some(),
         JsonSchema::Date => value.as_str().and_then(parse_json_date).is_some(),
+        JsonSchema::TimestampNtz => value.as_str().and_then(parse_json_timestamp_ntz).is_some(),
         JsonSchema::Decimal { precision, scale } => {
             json_decimal_unscaled(value, *precision, *scale).is_some()
         }
@@ -749,6 +759,7 @@ pub fn arrow_data_type(schema: &JsonSchema) -> DataType {
         JsonSchema::Float => DataType::Float32,
         JsonSchema::Double => DataType::Float64,
         JsonSchema::Date => DataType::Date32,
+        JsonSchema::TimestampNtz => DataType::Timestamp(TimeUnit::Microsecond, None),
         JsonSchema::Decimal { precision, scale } => {
             DataType::Decimal128(*precision, i8::try_from(*scale).unwrap_or(i8::MAX))
         }
@@ -822,6 +833,14 @@ fn make_arrow_array(data_type: &DataType, values: &[Value]) -> Result<ArrayRef, 
                 .map(|value| value.as_str().and_then(parse_json_date))
                 .collect::<Vec<_>>(),
         ))),
+        DataType::Timestamp(TimeUnit::Microsecond, None) => {
+            Ok(Arc::new(TimestampMicrosecondArray::from(
+                values
+                    .iter()
+                    .map(|value| value.as_str().and_then(parse_json_timestamp_ntz))
+                    .collect::<Vec<_>>(),
+            )))
+        }
         DataType::Decimal128(precision, scale) => {
             let decimal_scale = u8::try_from(*scale).map_err(|_| {
                 error("negative decimal scale is not supported by this JSON schema slice")
@@ -1381,6 +1400,7 @@ fn normalize_value(value: &Value, schema: &JsonSchema) -> Option<Value> {
             }
         }
         JsonSchema::Date => value.as_str().map(|text| Value::String(text.to_owned())),
+        JsonSchema::TimestampNtz => value.as_str().map(|text| Value::String(text.to_owned())),
         JsonSchema::Decimal { precision, scale } => {
             json_decimal_unscaled(value, *precision, *scale).map(|_| value.clone())
         }
@@ -1441,6 +1461,7 @@ impl<'a> DdlParser<'a> {
             "float" => Ok(JsonSchema::Float),
             "double" => Ok(JsonSchema::Double),
             "date" => Ok(JsonSchema::Date),
+            "timestamp_ntz" => Ok(JsonSchema::TimestampNtz),
             "decimal" | "numeric" => {
                 self.skip_whitespace();
                 let (precision, scale) = if self.peek_char() == Some('(') {
