@@ -1339,7 +1339,9 @@ impl ConnectSession {
             Some(database) => (database.to_lowercase(), table_name.to_lowercase()),
             None => catalog::parse_table_identifier(table_name, &self.current_database()?)?,
         };
-        Ok(self.catalog_table(&database, &name)?.map(CatalogObject::Table))
+        Ok(self
+            .catalog_table(&database, &name)?
+            .map(CatalogObject::Table))
     }
 
     fn catalog_object_not_found(table_name: &str, database: Option<&str>) -> ConnectError {
@@ -1381,11 +1383,21 @@ impl ConnectSession {
 
         let string_value = |value: Option<String>| -> Result<RecordBatch, ConnectError> {
             let schema = Arc::new(Schema::new(vec![Field::new("value", DataType::Utf8, true)]));
-            Ok(RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(vec![value]))])?)
+            Ok(RecordBatch::try_new(
+                schema,
+                vec![Arc::new(StringArray::from(vec![value]))],
+            )?)
         };
         let boolean_value = |value: bool| -> Result<RecordBatch, ConnectError> {
-            let schema = Arc::new(Schema::new(vec![Field::new("value", DataType::Boolean, false)]));
-            Ok(RecordBatch::try_new(schema, vec![Arc::new(BooleanArray::from(vec![value]))])?)
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "value",
+                DataType::Boolean,
+                false,
+            )]));
+            Ok(RecordBatch::try_new(
+                schema,
+                vec![Arc::new(BooleanArray::from(vec![value]))],
+            )?)
         };
         // `emptyLocalRelation` do planner.
         let empty = || {
@@ -1405,10 +1417,16 @@ impl ConnectSession {
             Ok(RecordBatch::try_new(
                 schema,
                 vec![
-                    Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.name.as_str()))),
+                    Arc::new(StringArray::from_iter_values(
+                        rows.iter().map(|row| row.name.as_str()),
+                    )),
                     Arc::new(StringArray::from(vec![Some("spark_catalog"); rows.len()])),
-                    Arc::new(StringArray::from_iter(rows.iter().map(|row| row.description.as_deref()))),
-                    Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.location.as_str()))),
+                    Arc::new(StringArray::from_iter(
+                        rows.iter().map(|row| row.description.as_deref()),
+                    )),
+                    Arc::new(StringArray::from_iter_values(
+                        rows.iter().map(|row| row.location.as_str()),
+                    )),
                 ],
             )?)
         };
@@ -1534,7 +1552,8 @@ impl ConnectSession {
                     let object = if temporary.value(row) {
                         self.resolve_catalog_object(name, None).await?
                     } else {
-                        self.catalog_table(&database, name)?.map(CatalogObject::Table)
+                        self.catalog_table(&database, name)?
+                            .map(CatalogObject::Table)
                     };
                     objects.extend(object);
                 }
@@ -1545,7 +1564,10 @@ impl ConnectSession {
                     .resolve_catalog_object(&request.table_name, request.db_name.as_deref())
                     .await?
                     .ok_or_else(|| {
-                        Self::catalog_object_not_found(&request.table_name, request.db_name.as_deref())
+                        Self::catalog_object_not_found(
+                            &request.table_name,
+                            request.db_name.as_deref(),
+                        )
                     })?;
                 tables_batch(vec![object])?
             }
@@ -1559,7 +1581,10 @@ impl ConnectSession {
                     .resolve_catalog_object(&request.table_name, request.db_name.as_deref())
                     .await?
                     .ok_or_else(|| {
-                        Self::catalog_object_not_found(&request.table_name, request.db_name.as_deref())
+                        Self::catalog_object_not_found(
+                            &request.table_name,
+                            request.db_name.as_deref(),
+                        )
                     })?;
                 let (schema, partitions) = match &object {
                     CatalogObject::Table(table) => (
@@ -1585,12 +1610,18 @@ impl ConnectSession {
                 RecordBatch::try_new(
                     output,
                     vec![
-                        Arc::new(StringArray::from_iter_values(fields.iter().map(|field| field.name().as_str()))),
+                        Arc::new(StringArray::from_iter_values(
+                            fields.iter().map(|field| field.name().as_str()),
+                        )),
                         Arc::new(StringArray::from(vec![None::<&str>; fields.len()])),
                         Arc::new(StringArray::from(types)),
-                        Arc::new(BooleanArray::from_iter(fields.iter().map(|field| Some(field.is_nullable())))),
                         Arc::new(BooleanArray::from_iter(
-                            fields.iter().map(|field| Some(partitions.contains(field.name()))),
+                            fields.iter().map(|field| Some(field.is_nullable())),
+                        )),
+                        Arc::new(BooleanArray::from_iter(
+                            fields
+                                .iter()
+                                .map(|field| Some(partitions.contains(field.name()))),
                         )),
                         Arc::new(BooleanArray::from(vec![false; fields.len()])),
                         Arc::new(BooleanArray::from(vec![false; fields.len()])),
@@ -1602,19 +1633,26 @@ impl ConnectSession {
                 let existed = self
                     .temp_views
                     .lock()
-                    .map_err(|_| ConnectError::UnsupportedPlan("temp view lock is poisoned".into()))?
+                    .map_err(|_| {
+                        ConnectError::UnsupportedPlan("temp view lock is poisoned".into())
+                    })?
                     .remove(&key)
                     && self.sql.table(&key).await.is_ok();
                 if existed {
                     self.sql
-                        .sql(&format!("DROP VIEW IF EXISTS {}", quote_sql_identifier(&key)))
+                        .sql(&format!(
+                            "DROP VIEW IF EXISTS {}",
+                            quote_sql_identifier(&key)
+                        ))
                         .await?
                         .collect()
                         .await?;
                     // Uma tabela de mesmo nome volta a ficar visível.
                     self.catalog_registered
                         .lock()
-                        .map_err(|_| ConnectError::UnsupportedPlan("catalog lock is poisoned".into()))?
+                        .map_err(|_| {
+                            ConnectError::UnsupportedPlan("catalog lock is poisoned".into())
+                        })?
                         .0 = u64::MAX;
                     self.sync_catalog_tables().await?;
                 }
@@ -1679,8 +1717,9 @@ impl ConnectSession {
                 empty()
             }
             CatType::TruncateTable(request) => {
-                let Some(CatalogObject::Table(table)) =
-                    self.resolve_catalog_object(&request.table_name, None).await?
+                let Some(CatalogObject::Table(table)) = self
+                    .resolve_catalog_object(&request.table_name, None)
+                    .await?
                 else {
                     return Err(Self::catalog_object_not_found(&request.table_name, None));
                 };
@@ -1761,10 +1800,12 @@ impl ConnectSession {
         };
         let relation = proto::Relation {
             common: None,
-            rel_type: Some(proto::relation::RelType::LocalRelation(proto::LocalRelation {
-                data: Some(encode_batches(&batch.schema(), &[batch])?),
-                schema: None,
-            })),
+            rel_type: Some(proto::relation::RelType::LocalRelation(
+                proto::LocalRelation {
+                    data: Some(encode_batches(&batch.schema(), &[batch])?),
+                    schema: None,
+                },
+            )),
         };
         self.plan_relation(&relation).await
     }
@@ -7813,7 +7854,11 @@ fn parse_spark_ddl_type(type_text: &str) -> Result<ArrowDataType, ConnectError> 
                 // Spark aceita `a:int` e `a int`.
                 let Some(_) = find_top_level_delimiter(field, ':') else {
                     let (name, rest) = parse_ddl_identifier_and_rest(field.trim())?;
-                    return Ok(Arc::new(Field::new(name, parse_spark_ddl_type(rest.trim())?, true)));
+                    return Ok(Arc::new(Field::new(
+                        name,
+                        parse_spark_ddl_type(rest.trim())?,
+                        true,
+                    )));
                 };
                 let colon = find_top_level_delimiter(field, ':').ok_or_else(|| {
                     ConnectError::UnsupportedPlan(format!(
@@ -8980,6 +9025,13 @@ fn connect_expression(
                     .call_native_function("named_struct", named_args)
                     .map_err(ConnectError::Sql);
             }
+            if name == "distributed_sequence_id" && args.is_empty() {
+                // `DataFrame.zipWithIndex`: índice 0-based BIGINT NOT NULL na ordem das linhas.
+                // ponytail: row_number() OVER () segue a ordem de entrada do plano; com várias
+                // partições o DataFusion junta as partições sem garantir a ordem do Spark.
+                let row_number = datafusion::functions_window::expr_fn::row_number();
+                return Ok(datafusion::prelude::cast(row_number, ArrowDataType::Int64) - lit(1i64));
+            }
             if name == "when" {
                 if args.len() < 2 {
                     return Err(ConnectError::UnsupportedPlan(
@@ -10006,7 +10058,13 @@ fn spark_type_name(data_type: &ArrowDataType) -> String {
 fn catalog_string(fields: &datafusion::arrow::datatypes::Fields) -> Result<String, ConnectError> {
     let fields = fields
         .iter()
-        .map(|field| Ok(format!("{}:{}", field.name(), spark_simple_string(field.data_type())?)))
+        .map(|field| {
+            Ok(format!(
+                "{}:{}",
+                field.name(),
+                spark_simple_string(field.data_type())?
+            ))
+        })
         .collect::<Result<Vec<_>, ConnectError>>()?;
     Ok(format!("struct<{}>", fields.join(",")))
 }
