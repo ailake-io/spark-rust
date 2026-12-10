@@ -275,3 +275,46 @@ async fn repeat_resolves_through_connect_and_propagates_nulls() {
     assert!(output.is_null(2));
     assert!(output.is_null(3));
 }
+
+#[tokio::test]
+async fn lpad_and_rpad_resolve_through_connect() {
+    let project = proto::Relation {
+        common: None,
+        rel_type: Some(proto::relation::RelType::Project(Box::new(
+            proto::Project {
+                input: Some(Box::new(sql_relation(
+                    "SELECT text FROM VALUES ('é'), ('abcd') AS input(text)",
+                ))),
+                expressions: vec![
+                    function("lpad", vec![attribute("text"), integer(3), string("中")]),
+                    function("rpad", vec![attribute("text"), integer(3), string("xy")]),
+                ],
+            },
+        ))),
+    };
+    let batches = ConnectSession::new()
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(proto::Plan {
+                op_type: Some(proto::plan::OpType::Root(project)),
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("lpad/rpad should resolve through Connect");
+
+    let batch = &batches[0];
+    let left = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let right = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(left.value(0), "中中é");
+    assert_eq!(right.value(0), "éxy");
+    assert_eq!(left.value(1), "abc");
+    assert_eq!(right.value(1), "abc");
+}
