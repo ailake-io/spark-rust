@@ -105,3 +105,34 @@ async fn array_sort_uses_comparator_and_propagates_null_comparator_result_as_err
         .expect_err("Spark fails when comparator returns NULL");
     assert!(format!("{error:#}").contains("array_sort comparator returned NULL"));
 }
+
+#[tokio::test]
+async fn array_sort_comparator_controls_null_element_order() {
+    let batches = NativeSession::new()
+        .sql(
+            "SELECT array_sort(array(CAST(3 AS INT), CAST(NULL AS INT), CAST(1 AS INT)), \
+                (left, right) -> CASE WHEN left IS NULL AND right IS NULL THEN CAST(0 AS INT) \
+                WHEN left IS NULL THEN CAST(-1 AS INT) WHEN right IS NULL THEN CAST(1 AS INT) \
+                WHEN left < right THEN CAST(-1 AS INT) WHEN left > right THEN CAST(1 AS INT) \
+                ELSE CAST(0 AS INT) END) AS sorted",
+        )
+        .await
+        .expect("custom null-aware comparator should plan")
+        .collect()
+        .await
+        .expect("comparator should receive NULL array elements");
+
+    let values = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<ListArray>()
+        .expect("array_sort should return ARRAY")
+        .value(0);
+    let values = values
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("array_sort should preserve INT elements");
+    assert!(values.is_null(0));
+    assert_eq!(values.value(1), 1);
+    assert_eq!(values.value(2), 3);
+}

@@ -1,6 +1,6 @@
 use datafusion::arrow::array::{Array, Int32Array, ListArray};
 use datafusion::arrow::datatypes::DataType;
-use engine_connect::{ConnectSession, proto};
+use engine_connect::{proto, ConnectSession};
 
 fn sql_relation(query: &str) -> proto::Relation {
     proto::Relation {
@@ -215,4 +215,38 @@ async fn connect_array_sort_rejects_comparator_that_does_not_return_int() {
         error.to_string().contains("comparator must return INT"),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn connect_array_sort_comparator_controls_null_element_order() {
+    let input = sql_relation(
+        "SELECT array_sort(array(CAST(3 AS INT), CAST(NULL AS INT), CAST(1 AS INT)), \
+            (left, right) -> CASE WHEN left IS NULL AND right IS NULL THEN CAST(0 AS INT) \
+            WHEN left IS NULL THEN CAST(-1 AS INT) WHEN right IS NULL THEN CAST(1 AS INT) \
+            WHEN left < right THEN CAST(-1 AS INT) WHEN left > right THEN CAST(1 AS INT) \
+            ELSE CAST(0 AS INT) END) AS sorted",
+    );
+    let batches = ConnectSession::new()
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(proto::Plan {
+                op_type: Some(proto::plan::OpType::Root(input)),
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("Connect SQL should apply a custom NULL element comparator");
+
+    let values = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<ListArray>()
+        .expect("array_sort should return ARRAY")
+        .value(0);
+    let values = values
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("array_sort should preserve INT elements");
+    assert!(values.is_null(0));
+    assert_eq!(values.value(1), 1);
+    assert_eq!(values.value(2), 3);
 }
