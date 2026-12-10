@@ -391,7 +391,7 @@ async fn dropping_temp_view_reveals_table_and_properties_are_listed() {
         .await,
         ["| key | value |"]
     );
-    let unsupported = catalog(&session, CatType::ListFunctions(Default::default()))
+    let unsupported = catalog(&session, CatType::ListViews(Default::default()))
         .await
         .unwrap_err();
     assert!(
@@ -487,4 +487,85 @@ async fn temp_views_and_read_table_follow_spark() {
         error.contains("[TABLE_OR_VIEW_NOT_FOUND] The table or view `nope` cannot be found."),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn builtin_functions() {
+    let dir = TempDir::new();
+    let session = ConnectSession::with_catalog(dir.0.join("wh"), None).unwrap();
+    let exists = |name: &str, db: Option<&str>| {
+        CatType::FunctionExists(proto::FunctionExists {
+            function_name: name.to_owned(),
+            db_name: db.map(str::to_owned),
+        })
+    };
+    assert_eq!(
+        ok(&session, exists("ABS", None)).await,
+        ["| value |", "| true |"]
+    );
+    assert_eq!(
+        ok(&session, exists("abs", Some("default"))).await,
+        ["| value |", "| false |"]
+    );
+    assert_eq!(
+        ok(&session, exists("no_such_fn", None)).await,
+        ["| value |", "| false |"]
+    );
+
+    assert_eq!(
+        ok(
+            &session,
+            CatType::GetFunction(proto::GetFunction {
+                function_name: "Upper".into(),
+                db_name: None,
+            })
+        )
+        .await,
+        [
+            "| name | catalog | namespace | description | className | isTemporary |",
+            "| upper | | | | | true |",
+        ]
+    );
+    let missing = catalog(
+        &session,
+        CatType::GetFunction(proto::GetFunction {
+            function_name: "no_such_fn".into(),
+            db_name: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        missing.contains("[UNRESOLVED_ROUTINE] Cannot resolve routine `no_such_fn`"),
+        "{missing}"
+    );
+
+    let listed = ok(
+        &session,
+        CatType::ListFunctions(proto::ListFunctions {
+            db_name: None,
+            pattern: Some("array_s*|abs".into()),
+        }),
+    )
+    .await;
+    assert_eq!(
+        listed[1..],
+        [
+            "| abs | | | | | true |",
+            "| array_size | | | | | true |",
+            "| array_sort | | | | | true |",
+        ]
+    );
+    let all = ok(&session, CatType::ListFunctions(Default::default())).await;
+    assert!(all.len() > 500, "{}", all.len());
+    let bad_db = catalog(
+        &session,
+        CatType::ListFunctions(proto::ListFunctions {
+            db_name: Some("nope".into()),
+            pattern: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(bad_db.contains("[SCHEMA_NOT_FOUND]"), "{bad_db}");
 }

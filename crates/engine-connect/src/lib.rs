@@ -14,6 +14,7 @@ mod python_cogroup_map;
 mod python_group_map;
 mod python_map_partitions;
 mod python_udf;
+mod spark_builtin_functions;
 mod spark_first_last;
 mod spark_quantile;
 
@@ -1378,6 +1379,13 @@ impl ConnectSession {
             .map(CatalogObject::Table))
     }
 
+    fn is_builtin_function(name: &str) -> bool {
+        let name = name.to_lowercase();
+        spark_builtin_functions::SPARK_BUILTIN_FUNCTIONS
+            .binary_search(&name.as_str())
+            .is_ok()
+    }
+
     fn catalog_object_not_found(table_name: &str, database: Option<&str>) -> ConnectError {
         let name = match database {
             Some(database) => format!("`spark_catalog`.`{database}`.`{table_name}`"),
@@ -1461,6 +1469,36 @@ impl ConnectSession {
                     Arc::new(StringArray::from_iter_values(
                         rows.iter().map(|row| row.location.as_str()),
                     )),
+                ],
+            )?)
+        };
+        let functions_batch = |names: Vec<String>| -> Result<RecordBatch, ConnectError> {
+            let rows = names.len();
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("name", DataType::Utf8, true),
+                Field::new("catalog", DataType::Utf8, true),
+                Field::new(
+                    "namespace",
+                    DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+                    true,
+                ),
+                Field::new("description", DataType::Utf8, true),
+                Field::new("className", DataType::Utf8, true),
+                Field::new("isTemporary", DataType::Boolean, false),
+            ]));
+            let mut namespaces = ListBuilder::new(StringBuilder::new());
+            for _ in 0..rows {
+                namespaces.append_null();
+            }
+            Ok(RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(StringArray::from(names)),
+                    Arc::new(StringArray::from(vec![None::<&str>; rows])),
+                    Arc::new(namespaces.finish()),
+                    Arc::new(StringArray::from(vec![None::<&str>; rows])),
+                    Arc::new(StringArray::from(vec![None::<&str>; rows])),
+                    Arc::new(BooleanArray::from(vec![true; rows])),
                 ],
             )?)
         };
@@ -1834,6 +1872,40 @@ impl ConnectSession {
                         Arc::new(StringArray::from(vec![None::<&str>; names.len()])),
                     ],
                 )?
+            }
+            // Só há funções builtin: sem funções persistentes nem temporárias
+            // no catálogo nativo. `makeFunction` do Spark as devolve sem
+            // catálogo/namespace e com `isTemporary = true`; `description`
+            // (usage) e `className` saem NULL por não termos `ExpressionInfo`.
+            CatType::FunctionExists(request) => boolean_value(
+                request.db_name.is_none() && Self::is_builtin_function(&request.function_name),
+            )?,
+            CatType::GetFunction(request) => {
+                if request.db_name.is_some() || !Self::is_builtin_function(&request.function_name) {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "[UNRESOLVED_ROUTINE] Cannot resolve routine `{}` on search path [`system`.`builtin`, `system`.`session`, `spark_catalog`.`{}`].",
+                        request.function_name,
+                        self.current_database()?
+                    )));
+                }
+                functions_batch(vec![request.function_name.to_lowercase()])?
+            }
+            CatType::ListFunctions(request) => {
+                if let Some(database) = &request.db_name {
+                    let name = catalog::parse_table_identifier(database, "")?.1;
+                    if self.catalog_database_row(&name)?.is_none() {
+                        return Err(catalog::schema_not_found(&name));
+                    }
+                }
+                let names = spark_builtin_functions::SPARK_BUILTIN_FUNCTIONS
+                    .iter()
+                    .map(|name| (*name).to_owned())
+                    .collect::<Vec<_>>();
+                let names = match &request.pattern {
+                    Some(pattern) => catalog::filter_pattern(&names, pattern),
+                    None => names,
+                };
+                functions_batch(names)?
             }
             other => {
                 return Err(ConnectError::UnsupportedPlan(format!(

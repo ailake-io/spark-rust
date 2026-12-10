@@ -370,6 +370,14 @@ append; `insertInto` grava nos buckets da tabela. A leitura não usa poda de
 buckets nem joins por bucket. `MERGE INTO` (`DataFrame.mergeInto`) falha como
 em tabelas V1 do Spark (`UNSUPPORTED_FEATURE.TABLE_OPERATION`).
 
-Ainda faltam `listFunctions`/`getFunction`/`functionExists`, `listPartitions`,
+`listFunctions`/`getFunction`/`functionExists` enxergam só as funções builtin
+do Spark 4.3 (`spark_builtin_functions.rs`, gerado de `spark_sql_builtin.csv`
+por `tools/gen_spark_builtin_functions.py`): linhas como o `makeFunction` do
+Spark (sem catálogo/namespace, `isTemporary = true`), mas `description` e
+`className` saem NULL. Nome qualificado por banco não resolve builtins, e
+`getFunction` ausente falha com `UNRESOLVED_ROUTINE`. UDFs Python registradas
+ainda não aparecem.
+
+Ainda faltam `listPartitions`,
 `listViews`, `getCreateTableString`, `analyzeTable`, as operações de cache do
 catálogo, `clusterBy`, `DESCRIBE`/`ALTER TABLE` e transformações de partição V2.
