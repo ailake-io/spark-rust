@@ -46,6 +46,61 @@ fn mixes_decimal_and_float(types: &[DataType]) -> bool {
     types.iter().any(DataType::is_floating) && types.iter().any(is_decimal)
 }
 
+/// Type of a UNION branch column before DataFusion's coercion casts: peel a
+/// top-level CAST inserted by type unification (its target alone hides the
+/// DECIMAL/FLOAT mix, e.g. `CAST(CAST('NaN' AS DOUBLE) AS DECIMAL(30,15))`).
+fn source_type(expr: &Expr, below: &DFSchema) -> Option<DataType> {
+    match expr {
+        Expr::Cast(Cast { expr: inner, .. }) => source_type(inner, below),
+        Expr::Column(column) => below
+            .fields()
+            .iter()
+            .find(|field| field.name() == &column.name)
+            .map(|field| field.data_type().clone()),
+        Expr::Literal(value, _) => Some(value.data_type()),
+        _ => None,
+    }
+}
+fn branch_column_type(input: &LogicalPlan, index: usize) -> DataType {
+    match input {
+        LogicalPlan::Projection(projection) => {
+            if let Expr::Cast(Cast { field, .. }) = &projection.expr[index] {
+                if let Some(source) =
+                    source_type(&projection.expr[index], projection.input.schema())
+                {
+                    // Only float/decimal sources reveal the hidden mix; an
+                    // integer or string source (explicit CAST AS DOUBLE over
+                    // an int literal, an unparsed numeric literal) must not
+                    // mask the cast target type.
+                    if source.is_floating() || is_decimal(&source) {
+                        return source;
+                    }
+                }
+                return field.data_type().clone();
+            }
+            input.schema().field(index).data_type().clone()
+        }
+        // DF keeps the coerced (DECIMAL) schema on nested UNIONs even after
+        // inner branches were widened; look through to the leaf branches.
+        LogicalPlan::Union(union) => {
+            let types = union
+                .inputs
+                .iter()
+                .map(|input| branch_column_type(input, index))
+                .collect::<Vec<_>>();
+            if mixes_decimal_and_float(&types) {
+                DataType::Float64
+            } else {
+                types
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| input.schema().field(index).data_type().clone())
+            }
+        }
+        _ => input.schema().field(index).data_type().clone(),
+    }
+}
+
 fn widen_union(union: Union) -> Result<LogicalPlan> {
     let columns = union.schema.fields().len();
     let widened = (0..columns)
@@ -53,7 +108,7 @@ fn widen_union(union: Union) -> Result<LogicalPlan> {
             let types = union
                 .inputs
                 .iter()
-                .map(|input| input.schema().field(index).data_type().clone())
+                .map(|input| branch_column_type(input, index))
                 .collect::<Vec<_>>();
             mixes_decimal_and_float(&types)
         })
@@ -65,6 +120,44 @@ fn widen_union(union: Union) -> Result<LogicalPlan> {
         .inputs
         .into_iter()
         .map(|input| {
+            if let LogicalPlan::Projection(projection_ref) = &*input {
+                let mut projection = projection_ref.clone();
+                // Retarget/wrap in place: wrapping another CAST above a
+                // DF-inserted CAST(.. AS DECIMAL) would still fold the
+                // inner cast first (and overflow on NaN).
+                for (index, expr) in projection.expr.iter_mut().enumerate() {
+                    if !widened[index] {
+                        continue;
+                    }
+                    let field_name = projection
+                        .schema
+                        .fields()
+                        .iter()
+                        .nth(index)
+                        .map(|field| field.name().clone())
+                        .unwrap_or_default();
+                    *expr = match &*expr {
+                        Expr::Cast(Cast { expr: inner, field })
+                            if is_decimal(field.data_type())
+                                || matches!(
+                                    field.data_type(),
+                                    DataType::Float32 | DataType::Float16
+                                ) =>
+                        {
+                            Expr::Cast(Cast::new(Box::new((**inner).clone()), DataType::Float64))
+                                .alias(field_name)
+                        }
+                        Expr::Cast { .. } => expr.clone(),
+                        _ => Expr::Cast(Cast::new(Box::new(expr.clone()), DataType::Float64))
+                            .alias(field_name),
+                    };
+                }
+                let exprs = std::mem::take(&mut projection.expr);
+                return Ok(Arc::new(LogicalPlan::Projection(Projection::try_new(
+                    exprs,
+                    projection.input.clone(),
+                )?)));
+            }
             let exprs = input
                 .schema()
                 .iter()
