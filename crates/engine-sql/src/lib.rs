@@ -85,6 +85,7 @@ mod spark_histogram_numeric;
 mod spark_hmac;
 mod spark_rand;
 mod spark_round_scale;
+mod spark_geo;
 mod spark_sentences;
 mod spark_sum;
 mod spark_string_literals;
@@ -17405,6 +17406,15 @@ impl NativeSession {
         context.register_udf(ScalarUDF::new_from_impl(spark_csv::SchemaOfCsv::new()));
         context.register_udf(ScalarUDF::new_from_impl(spark_csv::ToCsv::new()));
         context.register_udf(ScalarUDF::new_from_impl(spark_sentences::SparkSentences::new()));
+        for function in [
+            spark_geo::SparkGeoFunction::geom_from_wkb(),
+            spark_geo::SparkGeoFunction::geog_from_wkb(),
+            spark_geo::SparkGeoFunction::as_binary(),
+            spark_geo::SparkGeoFunction::set_srid(),
+            spark_geo::SparkGeoFunction::srid(),
+        ] {
+            context.register_udf(ScalarUDF::new_from_impl(function));
+        }
         for function in spark_constants::functions() {
             context.register_udf(function);
         }
