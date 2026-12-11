@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use datafusion::arrow::array::{Array, Int32Array, Int64Array};
+use datafusion::arrow::array::{Array, Int32Array, Int64Array, Int8Array};
 use datafusion::arrow::record_batch::RecordBatch;
 use engine_connect::{ConnectSession, proto};
 
@@ -70,13 +70,14 @@ fn grouping_rows(batches: &[RecordBatch]) -> BTreeSet<(Option<i32>, Option<i32>,
     let mut rows = BTreeSet::new();
     for batch in batches {
         assert_eq!(batch.num_columns(), 5);
+        // Spark grouping() returns TINYINT; grouping_id() returns BIGINT.
         assert_eq!(
             batch.column(2).data_type(),
-            &datafusion::arrow::datatypes::DataType::Int32
+            &datafusion::arrow::datatypes::DataType::Int8
         );
         assert_eq!(
             batch.column(3).data_type(),
-            &datafusion::arrow::datatypes::DataType::Int32
+            &datafusion::arrow::datatypes::DataType::Int8
         );
         assert_eq!(
             batch.column(4).data_type(),
@@ -95,12 +96,12 @@ fn grouping_rows(batches: &[RecordBatch]) -> BTreeSet<(Option<i32>, Option<i32>,
         let grouping_a = batch
             .column(2)
             .as_any()
-            .downcast_ref::<Int32Array>()
+            .downcast_ref::<Int8Array>()
             .unwrap();
         let grouping_b = batch
             .column(3)
             .as_any()
-            .downcast_ref::<Int32Array>()
+            .downcast_ref::<Int8Array>()
             .unwrap();
         let grouping_id = batch
             .column(4)
@@ -111,8 +112,8 @@ fn grouping_rows(batches: &[RecordBatch]) -> BTreeSet<(Option<i32>, Option<i32>,
             (
                 (!a.is_null(row)).then(|| a.value(row)),
                 (!b.is_null(row)).then(|| b.value(row)),
-                grouping_a.value(row),
-                grouping_b.value(row),
+                i32::from(grouping_a.value(row)),
+                i32::from(grouping_b.value(row)),
                 grouping_id.value(row),
             )
         }));
