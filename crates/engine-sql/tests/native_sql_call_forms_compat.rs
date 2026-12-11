@@ -136,3 +136,31 @@ async fn struct_field_names_match_spark() {
         ]]
     );
 }
+
+#[tokio::test]
+async fn chained_lateral_aliases_do_not_expand_exponentially() {
+    let mut items = vec!["'ab' AS a0".to_string()];
+    for index in 1..40 {
+        items.push(format!(
+            "concat(a{prev}, a{prev}) AS a{index}",
+            prev = index - 1
+        ));
+    }
+    let sql = format!("SELECT {}", items.join(", "));
+    let started = std::time::Instant::now();
+    let _ = NativeSession::new().sql(&sql).await;
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+}
+
+#[tokio::test]
+async fn like_and_rlike_keep_names_inside_subqueries() {
+    let result =
+        rows("SELECT c0, c1 FROM (SELECT 'ab' LIKE 'a%', 'ab' RLIKE '^a') AS t(c0, c1)").await;
+    assert_eq!(result, vec![vec!["true".to_string(), "true".to_string()]]);
+}
+
+#[tokio::test]
+async fn rlike_and_regexp_operators_match_spark() {
+    let result = rows("SELECT 'ab' RLIKE '^a', 'ab' REGEXP 'b$', 'ab' NOT RLIKE 'z'").await;
+    assert_eq!(result, vec![vec!["true".to_string(); 3]]);
+}

@@ -13,6 +13,7 @@
 //!   s LIKE 'a'`) are replaced by the aliased expression;
 //! - unaliased SELECT items with the same text (Spark allows duplicate
 //!   column names, DataFusion does not) get distinct aliases;
+//! - the `a RLIKE b`/`a REGEXP b` operators become `rlike(a, b)`;
 //! - named arguments of generators (`explode(collection => ...)`,
 //!   `inline(input => ...)`) become positional.
 
@@ -105,6 +106,28 @@ impl VisitorMut for CallArgsRewriter {
     }
 
     fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Self::Break> {
+        if let Expr::RLike {
+            negated,
+            expr,
+            pattern,
+            ..
+        } = expression
+        {
+            let call = crate::spark_dialect::call(
+                "rlike",
+                vec![expr.as_ref().clone(), pattern.as_ref().clone()],
+            );
+            *expression = if *negated {
+                Expr::UnaryOp {
+                    op: sqlparser::ast::UnaryOperator::Not,
+                    expr: Box::new(Expr::Nested(Box::new(call))),
+                }
+            } else {
+                call
+            };
+            self.changed = true;
+            return ControlFlow::Continue(());
+        }
         if let Expr::Struct { values, fields } = expression {
             if fields.is_empty() {
                 let mut args = Vec::with_capacity(values.len() * 2);
@@ -230,6 +253,8 @@ impl VisitorMut for CallArgsRewriter {
     }
 }
 
+const MAX_LATERAL_ALIAS_TEXT: usize = 4096;
+
 /// Replaces references to earlier aliases of the same SELECT list.
 fn substitute_lateral_aliases(select: &mut Select) -> bool {
     let mut aliases: Vec<(String, Expr)> = Vec::new();
@@ -246,8 +271,12 @@ fn substitute_lateral_aliases(select: &mut Select) -> bool {
                 changed: &mut changed,
             });
         }
+        // Chained aliases (`a || a AS b, b || b AS c, ...`) grow exponentially
+        // when expanded; stop offering an alias once its text gets large.
         if let Some(alias) = alias {
-            aliases.push((alias.to_ascii_lowercase(), expression.clone()));
+            if expression.to_string().len() <= MAX_LATERAL_ALIAS_TEXT {
+                aliases.push((alias.to_ascii_lowercase(), expression.clone()));
+            }
         }
     }
     changed

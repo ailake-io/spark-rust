@@ -12516,8 +12516,11 @@ impl AnalyzerRule for SparkRegexOperatorRule {
         _config: &datafusion::common::config::ConfigOptions,
     ) -> Result<LogicalPlan> {
         let plan = plan.transform_up_with_subqueries(|plan| {
+            // Keep output names: parent plans refer to `a LIKE b` by name.
+            let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan);
             plan.map_expressions(|expression| {
-                expression.transform_up(|expression| {
+                let name = names.save(&expression);
+                let rewritten = expression.transform_up(|expression| {
                     if let Expr::Like(like) = &expression {
                         let escape = like.escape_char.unwrap_or('\\');
                         let expression =
@@ -12545,7 +12548,8 @@ impl AnalyzerRule for SparkRegexOperatorRule {
                         }
                         _ => Ok(Transformed::no(Expr::BinaryExpr(binary))),
                     }
-                })
+                })?;
+                Ok(rewritten.update_data(|expression| name.restore(expression)))
             })
         })?;
         Ok(plan.data)
