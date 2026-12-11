@@ -1,4 +1,4 @@
-use datafusion::arrow::array::{Array, Time64NanosecondArray, TimestampMicrosecondArray};
+use datafusion::arrow::array::{Array, Time64MicrosecondArray, TimestampMicrosecondArray};
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use engine_connect::{ConnectSession, proto};
 
@@ -98,9 +98,11 @@ async fn connect_try_arithmetic_supports_timestamp_intervals() {
 
     let batch = &batches[0];
     for field in batch.schema().fields() {
+        // The session timezone is UTC (set above), so TIMESTAMP literals
+        // resolve to LTZ and try arithmetic preserves the input type.
         assert_eq!(
             field.data_type(),
-            &DataType::Timestamp(TimeUnit::Microsecond, None)
+            &DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
         );
     }
     let columns = batch
@@ -154,19 +156,22 @@ async fn connect_try_add_and_subtract_support_time_intervals() {
 
     let batch = &batches[0];
     for field in batch.schema().fields() {
-        assert_eq!(field.data_type(), &DataType::Time64(TimeUnit::Nanosecond));
+        assert_eq!(
+            field.data_type(),
+            &DataType::Time64(TimeUnit::Microsecond)
+        );
     }
     let added = batch
         .column(0)
         .as_any()
-        .downcast_ref::<Time64NanosecondArray>()
+        .downcast_ref::<Time64MicrosecondArray>()
         .expect("TIME addition should preserve TIME type");
     let subtracted = batch
         .column(1)
         .as_any()
-        .downcast_ref::<Time64NanosecondArray>()
+        .downcast_ref::<Time64MicrosecondArray>()
         .expect("TIME subtraction should preserve TIME type");
-    assert_eq!(added.value(0), 36_000_000_000_000);
-    assert_eq!(subtracted.value(0), 28_800_000_000_000);
+    assert_eq!(added.value(0), 36_000_000_000);
+    assert_eq!(subtracted.value(0), 28_800_000_000);
     assert!(batch.column(2).is_null(0));
 }
