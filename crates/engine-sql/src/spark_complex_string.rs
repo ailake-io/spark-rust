@@ -197,6 +197,9 @@ fn format_values(array: &ArrayRef) -> Result<Vec<Option<String>>> {
                 })
                 .collect()
         }
+        data_type if crate::spark_variant::is_variant_type(data_type) => {
+            crate::spark_variant::cast_strings(array)
+        }
         DataType::Struct(_) => {
             let fields = array
                 .as_struct()

@@ -14,6 +14,8 @@ datafusion.workspace = true
 datafusion-spark.workspace = true
 arrow59.workspace = true
 arrow-ipc59.workspace = true
+parquet-variant.workspace = true
+parquet-variant-json.workspace = true
 orc-rust.workspace = true
 engine-rdd = { path = "../engine-rdd" }
 engine-ml = { path = "../engine-ml" }

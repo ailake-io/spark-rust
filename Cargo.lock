@@ -1994,6 +1994,8 @@ dependencies = [
  "flate2",
  "getrandom 0.3.4",
  "orc-rust",
+ "parquet-variant",
+ "parquet-variant-json",
  "serde_json",
  "sha2",
  "sqlparser",
@@ -3102,6 +3104,35 @@ dependencies = [
  "tokio",
  "twox-hash",
  "zstd 0.14.5",
+]
+
+[[package]]
+name = "parquet-variant"
+version = "60.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "767810501f136d7119d9994f0b8416e8317fa12d2275b18643be22c31250f3a6"
+dependencies = [
+ "arrow-schema 60.2.0",
+ "chrono",
+ "half",
+ "indexmap",
+ "simdutf8",
+ "uuid",
+]
+
+[[package]]
+name = "parquet-variant-json"
+version = "60.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c0a0669b33ee0cec592d3926500b71355ee854c482e3e492a44ca28ba460223"
+dependencies = [
+ "arrow-schema 60.2.0",
+ "base64 0.23.1",
+ "chrono",
+ "parquet-variant",
+ "ryu",
+ "serde_json",
+ "uuid",
 ]
 
 [[package]]

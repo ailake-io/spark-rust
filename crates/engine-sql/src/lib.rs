@@ -92,6 +92,8 @@ mod spark_timestamp_cast;
 mod spark_timestamp_types;
 mod spark_hash;
 mod spark_typeof;
+mod spark_variant;
+mod spark_variant_rewrite;
 mod spark_xml;
 mod split;
 mod sql_generator;
@@ -9659,6 +9661,7 @@ fn format_spark_datetime_with_timezone(
 
 pub use datafusion::arrow::array::Int64Array;
 pub use datafusion::arrow::datatypes::SchemaRef;
+pub use spark_variant::{is_variant_type, variant_type};
 use datafusion::arrow::record_batch::RecordBatch;
 pub use datafusion::error::DataFusionError;
 pub use datafusion::functions::expr_fn as scalar_functions;
@@ -15667,6 +15670,7 @@ fn spark_ddl_type_name(data_type: &datafusion::arrow::datatypes::DataType) -> Re
                 )));
             }
         },
+        data_type if spark_variant::is_variant_type(data_type) => "variant".to_string(),
         DataType::Struct(fields) => {
             let fields = fields
                 .iter()
@@ -17276,6 +17280,18 @@ impl NativeSession {
         context.register_udf(ScalarUDF::new_from_impl(
             from_json_schema::FromJsonFunction::new(),
         ));
+        for outer in [false, true] {
+            context.register_udtf(
+                if outer { "variant_explode_outer" } else { "variant_explode" },
+                Arc::new(spark_variant::VariantExplodeFunction { outer }),
+            );
+        }
+        context.register_udaf(AggregateUDF::new_from_impl(
+            spark_variant::SchemaOfVariantAggFunction::new(),
+        ));
+        for op in spark_variant::VariantOp::ALL {
+            context.register_udf(ScalarUDF::new_from_impl(spark_variant::VariantFunction::new(op)));
+        }
         context.deregister_udf("schema_of_json");
         context.register_udf(ScalarUDF::new_from_impl(
             schema_of_json::SchemaOfJsonFunction::new(),
@@ -18768,6 +18784,7 @@ impl NativeSession {
         let query = percentile_interval_rewrite::rewrite_percentile_interval_literals(&query)
             .unwrap_or(query);
         let query = listagg::rewrite_listagg(&query).unwrap_or(query);
+        let query = spark_variant_rewrite::rewrite_variant_explode_args(&query).unwrap_or(query);
         let query = spark_call_args::rewrite_call_args(&query).unwrap_or(query);
         let query = spark_typeof::rewrite_integer_literals(&query).unwrap_or(query);
         let rewritten = sql_generator::rewrite_select_generators(&query, registered_map_columns);

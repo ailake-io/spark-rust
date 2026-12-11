@@ -1,6 +1,9 @@
 #[allow(dead_code)]
 #[path = "../src/from_json_schema.rs"]
 mod from_json_schema;
+#[allow(dead_code)]
+#[path = "../src/spark_variant.rs"]
+mod spark_variant;
 #[path = "../src/to_json.rs"]
 #[allow(dead_code)]
 mod to_json;

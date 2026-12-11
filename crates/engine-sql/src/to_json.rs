@@ -125,6 +125,9 @@ impl ToJsonFunction {
                 types[0]
             )));
         }
+        if crate::spark_variant::is_variant_type(&types[0]) {
+            return Ok(());
+        }
         Self::check_json_type(&types[0], "$", 0)?;
         if types.len() == 2 {
             match &types[1] {
@@ -513,6 +516,15 @@ impl ScalarUDFImpl for ToJsonFunction {
             .iter()
             .all(|argument| matches!(argument, ColumnarValue::Scalar(_)));
         let rows = if scalar { 1 } else { args.number_rows };
+        if crate::spark_variant::is_variant_type(&input_types[0]) {
+            let json = crate::spark_variant::json_strings(&args.args[0].clone().into_array(rows)?)?;
+            let json = Arc::new(datafusion::arrow::array::StringArray::from(json)) as ArrayRef;
+            return Ok(if scalar {
+                ColumnarValue::Scalar(datafusion::common::ScalarValue::try_from_array(&json, 0)?)
+            } else {
+                ColumnarValue::Array(json)
+            });
+        }
         if rows > MAX_ROWS_PER_BATCH {
             return Err(DataFusionError::Execution(format!(
                 "to_json input exceeds local batch limit of {MAX_ROWS_PER_BATCH} rows"

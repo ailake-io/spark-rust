@@ -9397,7 +9397,8 @@ fn connect_data_type(data_type: &proto::DataType) -> Result<ArrowDataType, Conne
             )),
         },
         Some(Kind::Unparsed(unparsed)) => parse_spark_ddl_type(&unparsed.data_type_string),
-        Some(Kind::Variant(_) | Kind::Geometry(_) | Kind::Geography(_)) | None => {
+        Some(Kind::Variant(_)) => Ok(engine_sql::variant_type()),
+        Some(Kind::Geometry(_) | Kind::Geography(_)) | None => {
             Err(ConnectError::UnsupportedPlan(
                 "this Spark Connect data type has no native Arrow mapping yet".into(),
             ))

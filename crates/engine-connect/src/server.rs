@@ -376,6 +376,9 @@ pub(crate) fn arrow_type_to_connect(data_type: &ArrowDataType) -> proto::DataTyp
             contains_null: field.is_nullable(),
             type_variation_reference: 0,
         })),
+        data_type if engine_sql::is_variant_type(data_type) => Kind::Variant(data_type::Variant {
+            type_variation_reference: 0,
+        }),
         ArrowDataType::Struct(fields) => Kind::Struct(data_type::Struct {
             fields: fields
                 .iter()
