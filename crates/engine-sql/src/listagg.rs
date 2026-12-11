@@ -5,8 +5,8 @@
 //! inline `ORDER BY` argument clause instead.
 
 use sqlparser::ast::{
-    Expr, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, Ident,
-    ObjectName, Statement, Value, VisitMut, VisitorMut,
+    DuplicateTreatment, Expr, FunctionArg, FunctionArgExpr, FunctionArgumentClause,
+    FunctionArguments, Ident, ObjectName, Statement, Value, VisitMut, VisitorMut,
 };
 use sqlparser::parser::Parser;
 use std::ops::ControlFlow;
@@ -65,7 +65,20 @@ impl VisitorMut for ListaggRewriter {
                 .clauses
                 .push(FunctionArgumentClause::OrderBy(order_by));
         }
-        function.name = ObjectName::from(vec![Ident::new("string_agg")]);
+        // DataFusion's DISTINCT wrapper would reorder values through a hash
+        // set; spark_listagg deduplicates preserving first-seen order.
+        let distinct = matches!(
+            arguments.duplicate_treatment,
+            Some(DuplicateTreatment::Distinct)
+        );
+        if distinct {
+            arguments.duplicate_treatment = None;
+        }
+        function.name = ObjectName::from(vec![Ident::new(if distinct {
+            "spark_listagg"
+        } else {
+            "string_agg"
+        })]);
         self.changed = true;
         ControlFlow::Continue(())
     }

@@ -42,6 +42,7 @@ mod left_right;
 mod levenshtein;
 mod like;
 mod listagg;
+mod spark_listagg;
 mod luhn_check;
 mod map_extractors;
 mod map_from_arrays;
@@ -17749,6 +17750,9 @@ impl NativeSession {
         context.deregister_udaf("any_value");
         context.register_udaf(AggregateUDF::new_from_impl(
             any_value::AnyValueFunction::new(),
+        ));
+        context.register_udaf(AggregateUDF::new_from_impl(
+            spark_listagg::SparkListaggFunction::new(),
         ));
         context.deregister_udaf("collect_list");
         context.register_udaf(AggregateUDF::new_from_impl(
