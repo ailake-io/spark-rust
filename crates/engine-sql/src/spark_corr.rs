@@ -1,4 +1,4 @@
-//! Spark's `corr(x, y)` and `regr_r2(y, x)` with Catalyst's
+//! Spark's `corr(x, y)`, `regr_r2`, `regr_sxx`, `regr_syy` and `regr_sxy` with Catalyst's
 //! `PearsonCorrelation` update/merge, so results match Spark to the last
 //! digit. Rows with a NULL in either argument are skipped; zero variance
 //! yields NULL (Spark's default `nullOnDivideByZero`), and `regr_r2` is 1
@@ -21,6 +21,14 @@ struct SparkPearson {
     signature: Signature,
 }
 
+pub(crate) fn regr_sums() -> [AggregateUDF; 3] {
+    [
+        pearson("regr_sxx"),
+        pearson("regr_syy"),
+        pearson("regr_sxy"),
+    ]
+}
+
 pub(crate) fn corr() -> AggregateUDF {
     pearson("corr")
 }
@@ -36,7 +44,7 @@ fn pearson(name: &'static str) -> AggregateUDF {
     })
 }
 
-const STATE: [&str; 6] = ["n", "x_avg", "y_avg", "ck", "x_mk", "y_mk"];
+const STATE: [&str; 8] = ["n", "x_avg", "y_avg", "ck", "x_mk", "y_mk", "x_m2", "y_m2"];
 
 impl AggregateUDFImpl for SparkPearson {
     fn name(&self) -> &str {
@@ -79,17 +87,18 @@ impl AggregateUDFImpl for SparkPearson {
 
     fn accumulator(&self, _args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         Ok(Box::new(PearsonAccumulator {
-            r2: self.name == "regr_r2",
-            state: [0.0; 6],
+            name: self.name,
+            state: [0.0; 8],
         }))
     }
 }
 
 #[derive(Debug)]
 struct PearsonAccumulator {
-    r2: bool,
-    /// n, x_avg, y_avg, ck, x_mk, y_mk.
-    state: [f64; 6],
+    name: &'static str,
+    /// n, x_avg, y_avg, ck, x_mk, y_mk (PearsonCorrelation) and x_m2, y_m2
+    /// (CentralMomentAgg's update, used by regr_sxx/regr_syy).
+    state: [f64; 8],
 }
 
 impl Accumulator for PearsonAccumulator {
@@ -100,7 +109,7 @@ impl Accumulator for PearsonAccumulator {
             xs.as_primitive::<Float64Type>(),
             ys.as_primitive::<Float64Type>(),
         );
-        let [n, x_avg, y_avg, ck, x_mk, y_mk] = &mut self.state;
+        let [n, x_avg, y_avg, ck, x_mk, y_mk, x_m2, y_m2] = &mut self.state;
         for row in 0..xs.len() {
             if xs.is_null(row) || ys.is_null(row) {
                 continue;
@@ -109,8 +118,11 @@ impl Accumulator for PearsonAccumulator {
             *n += 1.0;
             let dx = x - *x_avg;
             let dy = y - *y_avg;
-            *x_avg += dx / *n;
-            *y_avg += dy / *n;
+            let (dx_n, dy_n) = (dx / *n, dy / *n);
+            *x_m2 += dx * (dx - dx_n);
+            *y_m2 += dy * (dy - dy_n);
+            *x_avg += dx_n;
+            *y_avg += dy_n;
             *ck += dx * (y - *y_avg);
             *x_mk += dx * (x - *x_avg);
             *y_mk += dy * (y - *y_avg);
@@ -124,9 +136,9 @@ impl Accumulator for PearsonAccumulator {
             .map(|state| state.as_primitive::<Float64Type>())
             .collect::<Vec<_>>();
         for row in 0..parts[0].len() {
-            let other: [f64; 6] = std::array::from_fn(|index| parts[index].value(row));
-            let [n1, x1, y1, ck1, xm1, ym1] = self.state;
-            let [n2, x2, y2, ck2, xm2, ym2] = other;
+            let other: [f64; 8] = std::array::from_fn(|index| parts[index].value(row));
+            let [n1, x1, y1, ck1, xm1, ym1, xc1, yc1] = self.state;
+            let [n2, x2, y2, ck2, xm2, ym2, xc2, yc2] = other;
             let n = n1 + n2;
             let dx = x2 - x1;
             let dy = y2 - y1;
@@ -142,6 +154,8 @@ impl Accumulator for PearsonAccumulator {
                 ck1 + ck2 + dx * dy_n * n1 * n2,
                 xm1 + xm2 + dx * dx_n * n1 * n2,
                 ym1 + ym2 + dy * dy_n * n1 * n2,
+                xc1 + xc2 + dx * dx_n * n1 * n2,
+                yc1 + yc2 + dy * dy_n * n1 * n2,
             ];
         }
         Ok(())
@@ -156,10 +170,17 @@ impl Accumulator for PearsonAccumulator {
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        let [n, _, _, ck, x_mk, y_mk] = self.state;
+        let [n, _, _, ck, x_mk, y_mk, x_m2, y_m2] = self.state;
+        // regr_*(y, x): the first argument is y.
         let value = if n == 0.0 {
             None
-        } else if self.r2 {
+        } else if self.name == "regr_sxx" {
+            Some(y_m2)
+        } else if self.name == "regr_syy" {
+            Some(x_m2)
+        } else if self.name == "regr_sxy" {
+            Some(ck)
+        } else if self.name == "regr_r2" {
             // regr_r2(y, x): x is the second argument.
             if y_mk == 0.0 {
                 None

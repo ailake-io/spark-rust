@@ -17100,6 +17100,9 @@ impl NativeSession {
         context.register_udaf(spark_sum::sum());
         context.register_udaf(spark_corr::corr());
         context.register_udaf(spark_corr::regr_r2());
+        for function in spark_corr::regr_sums() {
+            context.register_udaf(function);
+        }
         context.register_udaf(spark_histogram_numeric::histogram_numeric());
         // Spark exposes `variance` as an alias of sample variance. DataFusion
         // registers `var`/`var_samp` but omits this Spark SQL name.

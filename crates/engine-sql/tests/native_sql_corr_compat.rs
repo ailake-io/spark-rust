@@ -21,6 +21,22 @@ async fn corr_and_regr_r2_match_spark() {
             "SELECT corr(c1, c2) FROM VALUES (1, 2) as tab(c1, c2)",
             None,
         ),
+        (
+            "SELECT regr_sxx(y, x) FROM VALUES (1, 2), (2, 2), (2, 3), (2, 4) AS tab(y, x)",
+            Some("2.75"),
+        ),
+        (
+            "SELECT regr_sxy(y, x) FROM VALUES (1, 2), (2, 2), (2, 3), (2, 4) AS tab(y, x)",
+            Some("0.7499999999999998"),
+        ),
+        (
+            "SELECT regr_syy(y, x) FROM VALUES (1, 2), (2, null), (2, 3), (2, 4) AS tab(y, x)",
+            Some("0.6666666666666667"),
+        ),
+        (
+            "SELECT regr_sxx(y, x) FROM VALUES (1, null) AS tab(y, x)",
+            None,
+        ),
     ] {
         let batches = NativeSession::new()
             .sql(sql)
