@@ -18,10 +18,10 @@ use crate::from_json_schema::{
 use crate::to_json::ToJsonFunction;
 
 #[derive(Debug, Default)]
-struct CsvOptions {
+pub(crate) struct CsvOptions {
     separator: Option<char>,
-    date_format: Option<String>,
-    timestamp_format: Option<String>,
+    pub(crate) date_format: Option<String>,
+    pub(crate) timestamp_format: Option<String>,
 }
 
 impl CsvOptions {
@@ -131,7 +131,11 @@ fn struct_type(fields: &[(String, JsonSchema)]) -> DataType {
     ))
 }
 
-fn parse_field(text: &str, schema: &JsonSchema, options: &CsvOptions) -> Result<ScalarValue> {
+pub(crate) fn parse_field(
+    text: &str,
+    schema: &JsonSchema,
+    options: &CsvOptions,
+) -> Result<ScalarValue> {
     let data_type = arrow_data_type(schema);
     let trimmed = text.trim();
     if text.is_empty() {
@@ -341,11 +345,10 @@ fn checked_format(value: impl std::fmt::Display) -> Result<String> {
     Ok(text)
 }
 
-fn format_value(array: &ArrayRef, row: usize, options: &CsvOptions) -> Result<String> {
-    if array.is_null(row) {
-        return Ok(String::new());
-    }
-    let text = match array.data_type() {
+/// Spark's text for one non-null atomic value, honoring date/timestamp
+/// formats. Timestamps must already be microseconds.
+pub(crate) fn format_atomic(array: &ArrayRef, row: usize, options: &CsvOptions) -> Result<String> {
+    Ok(match array.data_type() {
         DataType::Timestamp(TimeUnit::Microsecond, _) => {
             let micros = array
                 .as_primitive::<datafusion::arrow::datatypes::TimestampMicrosecondType>()
@@ -370,7 +373,14 @@ fn format_value(array: &ArrayRef, row: usize, options: &CsvOptions) -> Result<St
             }
         }
         _ => array_value_to_string(array, row)?,
-    };
+    })
+}
+
+fn format_value(array: &ArrayRef, row: usize, options: &CsvOptions) -> Result<String> {
+    if array.is_null(row) {
+        return Ok(String::new());
+    }
+    let text = format_atomic(array, row, options)?;
     let separator = options.separator();
     Ok(if text.contains([separator, '"', '\n', '\r']) {
         format!("\"{}\"", text.replace('"', "\"\""))

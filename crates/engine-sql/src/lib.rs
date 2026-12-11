@@ -92,6 +92,7 @@ mod spark_timestamp_cast;
 mod spark_timestamp_types;
 mod spark_hash;
 mod spark_typeof;
+mod spark_xml;
 mod split;
 mod sql_generator;
 mod str_to_map;
@@ -17327,6 +17328,12 @@ impl NativeSession {
             context.register_udf(ScalarUDF::new_from_impl(spark_rand::SparkRand::new(name)));
         }
         context.register_udf(ScalarUDF::new_from_impl(spark_hmac::SparkHmac::new()));
+        for function in spark_xml::xpath_functions() {
+            context.register_udf(ScalarUDF::new_from_impl(function));
+        }
+        context.register_udf(ScalarUDF::new_from_impl(spark_xml::FromXml::new()));
+        context.register_udf(ScalarUDF::new_from_impl(spark_xml::SchemaOfXml::new()));
+        context.register_udf(ScalarUDF::new_from_impl(spark_xml::ToXml::new()));
         for function in [
             spark_aes::SparkAes::encrypt(),
             spark_aes::SparkAes::decrypt(),
