@@ -76,6 +76,7 @@ mod spark_constants;
 mod spark_dialect;
 mod spark_string_literals;
 mod spark_timestamp_cast;
+mod spark_timestamp_types;
 mod spark_hash;
 mod spark_typeof;
 mod split;
@@ -18655,6 +18656,8 @@ impl NativeSession {
             exists_lambda_rewrite::rewrite_exists_lambda(query).unwrap_or_else(|| query.into());
         let query = empty_map_rewrite::rewrite_empty_map_calls(&query).unwrap_or(query);
         let query = array_position_rewrite::rewrite_array_position_calls(&query).unwrap_or(query);
+        let query =
+            spark_timestamp_types::rewrite_timestamp_type_names(&query).unwrap_or(query);
         let query = spark_timestamp_cast::normalize_bare_timestamp_casts(&query).unwrap_or(query);
         let mut registered_map_columns = std::collections::HashMap::new();
         let mut registered_temporal_columns = std::collections::HashMap::new();

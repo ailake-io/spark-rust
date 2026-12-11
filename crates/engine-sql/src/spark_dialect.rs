@@ -78,6 +78,26 @@ fn suffixed_literal(parser: &mut Parser) -> Option<Expr> {
     }))
 }
 
+/// Spark's `TIMESTAMP_LTZ '...'`/`TIMESTAMP_NTZ '...'` type constructors.
+fn timestamp_type_constructor(parser: &mut Parser) -> Option<Expr> {
+    let [word, string] = parser.peek_tokens_ref::<2>();
+    let (Token::Word(word), Token::SingleQuotedString(value)) = (&word.token, &string.token) else {
+        return None;
+    };
+    if word.quote_style.is_some() {
+        return None;
+    }
+    let data_type = crate::spark_timestamp_types::standard_timestamp_type(&word.value, None)?;
+    let value = Value::SingleQuotedString(value.clone()).with_empty_span();
+    parser.next_token();
+    parser.next_token();
+    Some(Expr::TypedString(TypedString {
+        data_type,
+        value,
+        uses_odbc_syntax: false,
+    }))
+}
+
 /// Spark's `TRIM(BOTH|LEADING|TRAILING FROM str)`: the side without trim
 /// characters, which sqlparser rejects because it expects them before `FROM`.
 fn trim_without_characters(parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
@@ -238,6 +258,9 @@ impl Dialect for SparkDialect {
         }
         if let Some(literal) = spaced_hex_literal(parser) {
             return Some(literal);
+        }
+        if let Some(literal) = timestamp_type_constructor(parser) {
+            return Some(Ok(literal));
         }
         if let Some(trim) = trim_without_characters(parser) {
             return Some(trim);
