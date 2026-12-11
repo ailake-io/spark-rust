@@ -40,6 +40,7 @@ mod json_structural;
 mod left_right;
 mod levenshtein;
 mod like;
+mod listagg;
 mod luhn_check;
 mod map_extractors;
 mod map_from_arrays;
@@ -18729,6 +18730,7 @@ impl NativeSession {
         let dataframe = self.context.execute_logical_plan(plan).await?;
         // SQL window extraction can run after the normal analyzer rules. Apply
         // the Spark rank output-type rewrite once more to the final SQL plan.
+        let query = listagg::rewrite_listagg(&query).unwrap_or(query);
         let state = self.context.state();
         let plan = first_last_window::SparkFirstLastWindowNullsRule
             .analyze(dataframe.logical_plan().clone(), state.config_options())?;
