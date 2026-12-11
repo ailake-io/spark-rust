@@ -74,6 +74,7 @@ mod spark_avg;
 mod spark_corr;
 mod spark_csv;
 mod spark_decimal_double;
+mod spark_aes;
 mod spark_arg_types;
 mod spark_call_args;
 mod spark_complex_string;
@@ -17326,6 +17327,13 @@ impl NativeSession {
             context.register_udf(ScalarUDF::new_from_impl(spark_rand::SparkRand::new(name)));
         }
         context.register_udf(ScalarUDF::new_from_impl(spark_hmac::SparkHmac::new()));
+        for function in [
+            spark_aes::SparkAes::encrypt(),
+            spark_aes::SparkAes::decrypt(),
+            spark_aes::SparkAes::try_decrypt(),
+        ] {
+            context.register_udf(ScalarUDF::new_from_impl(function));
+        }
         context.register_udf(ScalarUDF::new_from_impl(spark_csv::FromCsv::new()));
         context.register_udf(ScalarUDF::new_from_impl(spark_csv::SchemaOfCsv::new()));
         context.register_udf(ScalarUDF::new_from_impl(spark_csv::ToCsv::new()));
