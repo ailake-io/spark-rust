@@ -2,7 +2,8 @@
 
 use sqlparser::ast::{
     DataType, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList,
-    FunctionArguments, Ident, ObjectName, ObjectNamePart, TimezoneInfo, VisitMut, VisitorMut,
+    FunctionArguments, Ident, ObjectName, ObjectNamePart, TimezoneInfo, Value, VisitMut,
+    VisitorMut,
 };
 use sqlparser::parser::Parser;
 use std::ops::ControlFlow;
@@ -49,6 +50,52 @@ impl VisitorMut for TemporalCallRewriter {
             if self.skip_function_once.as_deref() == Some(name.as_str()) {
                 self.skip_function_once = None;
                 return ControlFlow::Continue(());
+            }
+            // Spark spells the timestampadd/timestampdiff unit as a bare
+            // keyword (`timestampadd(DAY, 1, ts)`); DataFusion would read it
+            // as a column. Rewrite it to a string literal.
+            if matches!(
+                name.as_str(),
+                "timestampadd" | "timestamp_add" | "timestampdiff" | "timestamp_diff"
+            ) {
+                if let FunctionArguments::List(arguments) = &mut function.args {
+                    if arguments.args.len() == 3 {
+                        if let FunctionArg::Unnamed(FunctionArgExpr::Expr(argument)) =
+                            &mut arguments.args[0]
+                        {
+                            let unit = match argument {
+                                Expr::Identifier(ident) => Some(ident.value.clone()),
+                                Expr::CompoundIdentifier(parts) if parts.len() == 1 => {
+                                    Some(parts[0].value.clone())
+                                }
+                                _ => None,
+                            };
+                            if let Some(unit) = unit {
+                                let normalized =
+                                    unit.trim().trim_end_matches('S').to_ascii_uppercase();
+                                if matches!(
+                                    normalized.as_str(),
+                                    "YEAR"
+                                        | "QUARTER"
+                                        | "MONTH"
+                                        | "WEEK"
+                                        | "DAY"
+                                        | "HOUR"
+                                        | "MINUTE"
+                                        | "SECOND"
+                                        | "MILLISECOND"
+                                        | "MICROSECOND"
+                                        | "NANOSECOND"
+                                ) {
+                                    *argument = Expr::Value(
+                                        Value::SingleQuotedString(normalized).with_empty_span(),
+                                    );
+                                    self.changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
             }
             if matches!(name.as_str(), "to_time" | "try_to_time" | "time_trunc") {
                 let original = expression.clone();

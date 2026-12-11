@@ -111,6 +111,7 @@ mod spark_time_cast;
 mod spark_time_part;
 mod spark_time_window;
 mod spark_time_window_rewrite;
+mod spark_timestamp_add_diff;
 mod spark_timestamp_cast;
 mod spark_timestamp_precision;
 mod spark_timestamp_types;
@@ -17923,6 +17924,15 @@ impl NativeSession {
                 timestamp_config,
                 Arc::clone(&timestamp_type_ntz),
             ),
+        ));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_timestamp_add_diff::TimestampAddFunction::new(),
+        ));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_timestamp_add_diff::TimestampDiffFunction::new(),
+        ));
+        context.register_udaf(AggregateUDF::new_from_impl(
+            spark_timestamp_add_diff::SparkProductFunction::new(),
         ));
         context.register_udf(ScalarUDF::new_from_impl(TryToDateFunction::new()));
         context.register_udf(ScalarUDF::new_from_impl(TryToTimeFunction::new()));
