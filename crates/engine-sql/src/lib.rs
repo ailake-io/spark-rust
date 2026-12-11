@@ -86,6 +86,7 @@ mod spark_hmac;
 mod spark_rand;
 mod spark_round_scale;
 mod spark_geo;
+mod spark_misc;
 mod spark_sentences;
 mod spark_sum;
 mod spark_string_literals;
@@ -17154,7 +17155,7 @@ impl NativeSession {
         );
         // Spark's sign and log1p are DOUBLE-valued and accept numeric inputs.
         // Replace backend providers so SQL and Connect use identical semantics.
-        for name in ["sign", "log1p"] {
+        for name in ["sign", "signum", "log1p"] {
             context.deregister_udf(name);
             context.register_udf(ScalarUDF::new_from_impl(
                 math_unary::UnaryMathFunction::new(name),
@@ -17415,6 +17416,23 @@ impl NativeSession {
         ] {
             context.register_udf(ScalarUDF::new_from_impl(function));
         }
+        context.deregister_udf("input_file_name");
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_misc::ConstantScalar::input_file_name(),
+        ));
+        context.deregister_udf("input_file_block_length");
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_misc::ConstantScalar::input_file_block_length(),
+        ));
+        context.deregister_udf("input_file_block_start");
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_misc::ConstantScalar::input_file_block_start(),
+        ));
+        context.register_udf(ScalarUDF::new_from_impl(spark_misc::MonotonicId::new()));
+        context.deregister_udf("collation");
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_misc::CollationFunction::new(),
+        ));
         for function in spark_constants::functions() {
             context.register_udf(function);
         }

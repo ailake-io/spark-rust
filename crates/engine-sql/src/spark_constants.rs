@@ -63,5 +63,13 @@ pub(crate) fn functions() -> Vec<ScalarUDF> {
         constant("current_catalog", &[], text("spark_catalog")),
         constant("current_database", &["current_schema"], text("default")),
         constant("current_user", &["user", "session_user"], text(&os_user())),
+        // ponytail: no `USE` yet, so the namespace path is always Spark's default.
+        constant(
+            "current_path",
+            &[],
+            text("system.builtin,system.session,spark_catalog.default"),
+        ),
+        // ponytail: local execution is single-partition for these functions.
+        constant("spark_partition_id", &[], ScalarValue::Int32(Some(0))),
     ]
 }

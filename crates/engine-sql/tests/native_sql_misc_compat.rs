@@ -1,0 +1,67 @@
+//! Spark 4.3 miscellaneous functions; expected values come from Spark 4.3.0.
+
+use datafusion::arrow::util::display::array_value_to_string;
+use engine_sql::NativeSession;
+
+async fn value(sql: &str) -> String {
+    let batches = NativeSession::new()
+        .sql(sql)
+        .await
+        .unwrap_or_else(|error| panic!("{sql} should plan: {error}"))
+        .collect()
+        .await
+        .unwrap_or_else(|error| panic!("{sql} should execute: {error}"));
+    array_value_to_string(batches[0].column(0), 0).unwrap()
+}
+
+#[tokio::test]
+async fn session_and_source_constants_match_spark() {
+    let cases = [
+        (
+            "SELECT current_path()",
+            "system.builtin,system.session,spark_catalog.default",
+        ),
+        ("SELECT spark_partition_id()", "0"),
+        ("SELECT input_file_name()", ""),
+        ("SELECT input_file_block_length()", "-1"),
+        ("SELECT input_file_block_start()", "-1"),
+        (
+            "SELECT collation('Spark SQL')",
+            "SYSTEM.BUILTIN.UTF8_BINARY",
+        ),
+        ("SELECT collation(CAST(NULL AS STRING))", ""),
+    ];
+    for (sql, expected) in cases {
+        assert_eq!(value(sql).await, expected, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn monotonically_increasing_id_numbers_rows() {
+    let batches = NativeSession::new()
+        .sql("SELECT monotonically_increasing_id() FROM VALUES (10), (20), (30) tab(col)")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let rendered: Vec<String> = (0..3)
+        .map(|row| array_value_to_string(batches[0].column(0), row).unwrap())
+        .collect();
+    assert_eq!(rendered, ["0", "1", "2"]);
+}
+
+#[tokio::test]
+async fn sign_and_signum_accept_intervals() {
+    let cases = [
+        ("SELECT sign(INTERVAL -'100' YEAR)", "-1.0"),
+        ("SELECT signum(INTERVAL -'100' YEAR)", "-1.0"),
+        ("SELECT sign(INTERVAL '5' MONTH)", "1.0"),
+        ("SELECT sign(INTERVAL '0' DAY)", "0.0"),
+        ("SELECT sign(-2.5)", "-1.0"),
+        ("SELECT signum(3)", "1.0"),
+    ];
+    for (sql, expected) in cases {
+        assert_eq!(value(sql).await, expected, "{sql}");
+    }
+}

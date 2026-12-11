@@ -1,8 +1,10 @@
 //! Native Spark SQL `sign` and `log1p` implementations.
 
-use datafusion::arrow::array::{Array, Float64Array};
+use datafusion::arrow::array::{
+    Array, Float64Array, IntervalDayTimeArray, IntervalMonthDayNanoArray, IntervalYearMonthArray,
+};
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{DataType, Field};
+use datafusion::arrow::datatypes::{DataType, Field, IntervalUnit};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
@@ -23,6 +25,77 @@ impl UnaryMathFunction {
             signature: Signature::one_of(vec![TypeSignature::Any(1)], Volatility::Immutable),
         }
     }
+
+    fn is_supported(&self, data_type: &DataType) -> bool {
+        is_numeric_or_null(data_type)
+            || (matches!(self.name, "sign" | "signum") && is_interval(data_type))
+    }
+}
+
+fn is_interval(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::Interval(_))
+}
+
+fn interval_signs(array: &dyn Array) -> Option<Vec<Option<f64>>> {
+    let sign = |negative: bool, zero: bool| {
+        if zero {
+            0.0
+        } else if negative {
+            -1.0
+        } else {
+            1.0
+        }
+    };
+    match array.data_type() {
+        DataType::Interval(IntervalUnit::YearMonth) => {
+            let values = array.as_any().downcast_ref::<IntervalYearMonthArray>()?;
+            Some(
+                values
+                    .iter()
+                    .map(|value| value.map(|months| sign(months < 0, months == 0)))
+                    .collect(),
+            )
+        }
+        DataType::Interval(IntervalUnit::DayTime) => {
+            let values = array.as_any().downcast_ref::<IntervalDayTimeArray>()?;
+            Some(
+                values
+                    .iter()
+                    .map(|value| {
+                        value.map(|interval| {
+                            let total =
+                                interval.days as i128 * 86_400_000 + interval.milliseconds as i128;
+                            sign(total < 0, total == 0)
+                        })
+                    })
+                    .collect(),
+            )
+        }
+        DataType::Interval(IntervalUnit::MonthDayNano) => {
+            let values = array.as_any().downcast_ref::<IntervalMonthDayNanoArray>()?;
+            Some(
+                values
+                    .iter()
+                    .map(|value| {
+                        value.map(|interval| {
+                            // Components of a normalized interval share a sign;
+                            // the first non-zero component decides.
+                            let first = [
+                                interval.months as i128,
+                                interval.days as i128,
+                                interval.nanoseconds as i128,
+                            ]
+                            .into_iter()
+                            .find(|component| *component != 0)
+                            .unwrap_or(0);
+                            sign(first < 0, first == 0)
+                        })
+                    })
+                    .collect(),
+            )
+        }
+        _ => None,
+    }
 }
 
 impl ScalarUDFImpl for UnaryMathFunction {
@@ -35,7 +108,7 @@ impl ScalarUDFImpl for UnaryMathFunction {
     }
 
     fn return_type(&self, argument_types: &[DataType]) -> Result<DataType> {
-        if argument_types.len() != 1 || !is_numeric_or_null(&argument_types[0]) {
+        if argument_types.len() != 1 || !self.is_supported(&argument_types[0]) {
             return Err(DataFusionError::Plan(format!(
                 "{} expects one numeric argument, got {argument_types:?}",
                 self.name
@@ -62,6 +135,12 @@ impl ScalarUDFImpl for UnaryMathFunction {
         let input_type = input.data_type();
         self.return_type(&[input_type.clone()])?;
         let values = ColumnarValue::values_to_arrays(std::slice::from_ref(input))?;
+        if is_interval(&input_type) {
+            let signs = interval_signs(&*values[0]).ok_or_else(|| {
+                DataFusionError::Internal("interval cast did not produce an interval array".into())
+            })?;
+            return Ok(ColumnarValue::Array(Arc::new(Float64Array::from(signs))));
+        }
         let array = cast(&values[0], &DataType::Float64)?;
         let floats = array
             .as_any()
@@ -73,7 +152,7 @@ impl ScalarUDFImpl for UnaryMathFunction {
             .iter()
             .map(|value| {
                 value.map(|x| match self.name {
-                    "sign" => {
+                    "sign" | "signum" => {
                         if x == 0.0 {
                             x
                         } else {
