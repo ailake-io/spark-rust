@@ -19,8 +19,8 @@
 
 use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
-    CaseWhen, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, NullTreatment,
-    ObjectName, Statement, Value, VisitMut, VisitorMut,
+    CaseWhen, Expr, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
+    NullTreatment, ObjectName, Statement, Value, VisitMut, VisitorMut,
 };
 use sqlparser::ast::{Select, SelectItem};
 use sqlparser::parser::Parser;
@@ -180,16 +180,50 @@ impl VisitorMut for CallArgsRewriter {
                 | "decimal"
                 | "binary"
                 | "string"
+                | "date"
+                | "timestamp"
+                | "time"
         ) && arguments.args.len() == 1
         {
             if let FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) = &arguments.args[0] {
+                if name == "time" {
+                    // CAST AS TIME(6) is rejected by DataFusion here (the
+                    // temporal-calls rewrite that converts it already ran);
+                    // emit spark_time_microsecond(CAST(x AS TIME)) instead.
+                    let cast = Expr::Cast {
+                        kind: sqlparser::ast::CastKind::Cast,
+                        expr: Box::new(value.clone()),
+                        data_type: sqlparser::ast::DataType::Time(
+                            None,
+                            sqlparser::ast::TimezoneInfo::None,
+                        ),
+                        format: None,
+                    };
+                    *expression = Expr::Function(sqlparser::ast::Function {
+                        name: ObjectName::from(vec![Ident::new("spark_time_microsecond")]),
+                        uses_odbc_syntax: false,
+                        parameters: FunctionArguments::None,
+                        args: FunctionArguments::List(FunctionArgumentList {
+                            duplicate_treatment: None,
+                            args: vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(cast))],
+                            clauses: vec![],
+                        }),
+                        filter: None,
+                        null_treatment: None,
+                        over: None,
+                        within_group: Vec::new(),
+                    });
+                    self.changed = true;
+                    return ControlFlow::Continue(());
+                }
+                let type_sql: &str = match name.as_str() {
+                    "decimal" => "DECIMAL(10, 0)",
+                    "timestamp" => "TIMESTAMP(6)",
+                    _ => &name,
+                };
                 let data_type =
                     sqlparser::parser::Parser::new(&sqlparser::dialect::GenericDialect {})
-                        .try_with_sql(if name == "decimal" {
-                            "DECIMAL(10, 0)"
-                        } else {
-                            &name
-                        })
+                        .try_with_sql(type_sql)
                         .and_then(|mut parser| parser.parse_data_type());
                 if let Ok(data_type) = data_type {
                     *expression = Expr::Cast {
