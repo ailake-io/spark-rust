@@ -33,6 +33,34 @@ fn xml_error(function: &str) -> DataFusionError {
     DataFusionError::Execution(format!("{function}: invalid XML document"))
 }
 
+/// Deepest element nesting accepted; parsing, inference and XPath recurse
+/// per level, so deeper documents are rejected before parsing.
+const MAX_XML_DEPTH: usize = 256;
+
+fn nesting_depth(xml: &str) -> usize {
+    let bytes = xml.as_bytes();
+    let (mut depth, mut deepest) = (0usize, 0usize);
+    for index in 0..bytes.len() {
+        match (bytes[index], bytes.get(index + 1)) {
+            (b'<', Some(b'/')) => depth = depth.saturating_sub(1),
+            (b'<', Some(next)) if next.is_ascii_alphabetic() || *next == b'_' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            (b'/', Some(b'>')) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
+}
+
+fn parse_xml(xml: &str, function: &str) -> Result<sxd_document::Package> {
+    if nesting_depth(xml) > MAX_XML_DEPTH {
+        return exec_err!("{function}: XML nesting deeper than {MAX_XML_DEPTH} levels");
+    }
+    sxd_document::parser::parse(xml).map_err(|_| xml_error(function))
+}
+
 fn first_root_element<'d>(document: &sxd_document::dom::Document<'d>) -> Option<Element<'d>> {
     document
         .root()
@@ -136,7 +164,7 @@ fn evaluate_xpath<T>(
     function: &str,
     read: impl FnOnce(Value<'_>) -> T,
 ) -> Result<T> {
-    let package = sxd_document::parser::parse(xml).map_err(|_| xml_error(function))?;
+    let package = parse_xml(xml, function)?;
     let document = package.as_document();
     let xpath = Factory::new()
         .build(path)
@@ -454,7 +482,11 @@ impl ScalarUDFImpl for FromXml {
                 continue;
             }
             // Spark's default PERMISSIVE mode: malformed XML is a NULL row.
-            let value = match sxd_document::parser::parse(input.value(row)) {
+            let text = input.value(row);
+            if nesting_depth(text) > MAX_XML_DEPTH {
+                return exec_err!("from_xml: XML nesting deeper than {MAX_XML_DEPTH} levels");
+            }
+            let value = match sxd_document::parser::parse(text) {
                 Ok(package) => match first_root_element(&package.as_document()) {
                     Some(root) => convert_element(root, &schema, &options)?,
                     None => ScalarValue::try_from(&data_type)?,
@@ -627,7 +659,7 @@ impl ScalarUDFImpl for SchemaOfXml {
             return exec_err!("schema_of_xml input must be a non-null constant STRING");
         };
         let options = XmlOptions::from_map(args.args.get(1), "schema_of_xml")?;
-        let package = sxd_document::parser::parse(xml).map_err(|_| xml_error("schema_of_xml"))?;
+        let package = parse_xml(xml, "schema_of_xml")?;
         let root =
             first_root_element(&package.as_document()).ok_or_else(|| xml_error("schema_of_xml"))?;
         let inferred = match infer_element(root, &options) {

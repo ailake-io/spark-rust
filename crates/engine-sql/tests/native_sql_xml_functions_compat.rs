@@ -103,3 +103,18 @@ async fn xml_entity_definitions_are_not_expanded() {
         );
     }
 }
+
+#[tokio::test]
+async fn deeply_nested_xml_is_rejected_without_overflowing_the_stack() {
+    let xml = format!("{}{}", "<a>".repeat(100_000), "</a>".repeat(100_000));
+    for function in ["schema_of_xml('{xml}')", "xpath_string('{xml}', 'a')"] {
+        let sql = format!("SELECT {}", function.replace("{xml}", &xml));
+        let result = NativeSession::new()
+            .sql(&sql)
+            .await
+            .expect("query should plan")
+            .collect()
+            .await;
+        assert!(result.is_err());
+    }
+}
