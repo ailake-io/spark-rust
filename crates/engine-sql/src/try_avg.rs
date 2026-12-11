@@ -8,12 +8,17 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use bigdecimal::BigDecimal;
-use datafusion::arrow::array::{Array, Decimal128Array};
+use datafusion::arrow::array::{Array, BooleanArray, Decimal128Array, StringArray, UInt64Array};
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion::arrow::datatypes::{
+    DataType, Field, FieldRef, IntervalDayTimeType, IntervalMonthDayNano, IntervalUnit,
+};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
-use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, Signature};
+use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
+use datafusion::logical_expr::{
+    Accumulator, AggregateUDF, AggregateUDFImpl, Signature, Volatility,
+};
 
 const SPARK_MAX_DECIMAL_PRECISION: u8 = 38;
 
@@ -28,7 +33,7 @@ impl TryAvgFunction {
         let inner =
             AggregateUDF::new_from_impl(datafusion::functions_aggregate::average::Avg::new());
         Self {
-            signature: inner.signature().clone(),
+            signature: Signature::user_defined(Volatility::Immutable),
             inner,
         }
     }
@@ -43,8 +48,27 @@ impl AggregateUDFImpl for TryAvgFunction {
         &self.signature
     }
 
+    fn coerce_types(&self, args: &[DataType]) -> Result<Vec<DataType>> {
+        if let [data_type] = args {
+            if interval_avg_kind(data_type).is_some() {
+                return Ok(args.to_vec());
+            }
+        }
+        let fields = args
+            .iter()
+            .map(|data_type| Arc::new(Field::new("value", data_type.clone(), true)))
+            .collect::<Vec<_>>();
+        Ok(fields_with_udf(&fields, &self.inner)?
+            .iter()
+            .map(|field| field.data_type().clone())
+            .collect())
+    }
+
     fn return_type(&self, args: &[DataType]) -> Result<DataType> {
         if let [ty] = args {
+            if interval_avg_kind(ty).is_some() {
+                return Ok(ty.clone());
+            }
             if let Some((precision, scale)) = crate::spark_avg::decimal_parts(ty) {
                 return Ok(crate::spark_avg::decimal_avg_type(precision, scale));
             }
@@ -57,14 +81,50 @@ impl AggregateUDFImpl for TryAvgFunction {
             .iter()
             .map(|field| field.data_type().clone())
             .collect::<Vec<_>>();
-        Ok(Arc::new(Field::new(
-            self.name(),
-            self.return_type(&types)?,
-            true,
-        )))
+        let return_type = self.return_type(&types)?;
+        let field = Field::new(self.name(), return_type, true);
+        let Some(interval_type) = fields
+            .first()
+            .and_then(|field| interval_avg_result_type(field))
+        else {
+            return Ok(Arc::new(field));
+        };
+        Ok(Arc::new(
+            field.with_metadata(
+                [(
+                    crate::spark_interval_literal_rewrite::SPARK_INTERVAL_TYPE_METADATA.to_owned(),
+                    interval_type,
+                )]
+                .into_iter()
+                .collect::<std::collections::HashMap<_, _>>(),
+            ),
+        ))
     }
 
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
+        if args
+            .input_fields
+            .first()
+            .is_some_and(|field| interval_avg_kind(field.data_type()).is_some())
+        {
+            return Ok(vec![
+                Arc::new(Field::new(
+                    format!("{}_interval_sum", args.name),
+                    DataType::Utf8,
+                    false,
+                )),
+                Arc::new(Field::new(
+                    format!("{}_interval_count", args.name),
+                    DataType::UInt64,
+                    false,
+                )),
+                Arc::new(Field::new(
+                    format!("{}_interval_overflow", args.name),
+                    DataType::Boolean,
+                    false,
+                )),
+            ]);
+        }
         if let Some((precision, scale)) = args
             .input_fields
             .first()
@@ -92,6 +152,9 @@ impl AggregateUDFImpl for TryAvgFunction {
             .clone();
         let decimal = crate::spark_avg::decimal_parts(&input_type);
         let return_type = self.return_type(std::slice::from_ref(&input_type))?;
+        if let Some(kind) = interval_avg_kind(&input_type) {
+            return Ok(Box::new(IntervalAvgAccumulator::new(kind, return_type)));
+        }
         if let Some((precision, scale)) = decimal {
             return Ok(Box::new(crate::spark_avg::DecimalAvgAccumulator::new(
                 precision,
@@ -287,3 +350,283 @@ fn decimal_sum_state(sum: &BigDecimal, scale: i8) -> String {
 fn is_overflow_error(error: &DataFusionError) -> bool {
     error.to_string().to_ascii_lowercase().contains("overflow")
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IntervalAvgKind {
+    YearMonth,
+    DayTime,
+    MonthDayNano,
+}
+
+fn interval_avg_kind(data_type: &DataType) -> Option<IntervalAvgKind> {
+    match data_type {
+        DataType::Interval(IntervalUnit::YearMonth) => Some(IntervalAvgKind::YearMonth),
+        DataType::Interval(IntervalUnit::DayTime) => Some(IntervalAvgKind::DayTime),
+        DataType::Interval(IntervalUnit::MonthDayNano) => Some(IntervalAvgKind::MonthDayNano),
+        _ => None,
+    }
+}
+
+fn interval_avg_result_type(field: &FieldRef) -> Option<String> {
+    match interval_avg_kind(field.data_type())? {
+        IntervalAvgKind::YearMonth => Some("year to month".to_owned()),
+        IntervalAvgKind::DayTime => Some("day to second".to_owned()),
+        IntervalAvgKind::MonthDayNano => {
+            let input_type = field
+                .metadata()
+                .get(crate::spark_interval_literal_rewrite::SPARK_INTERVAL_TYPE_METADATA)
+                .map(String::as_str);
+            Some(
+                if matches!(
+                    input_type,
+                    Some("day" | "hour" | "minute" | "second" | "day to second")
+                ) {
+                    "day to second".to_owned()
+                } else {
+                    // Spark widens a YEAR/MONTH interval average to the combined
+                    // qualifier, and VALUES may discard the literal's field marker.
+                    "year to month".to_owned()
+                },
+            )
+        }
+    }
+}
+
+#[derive(Debug)]
+struct IntervalAvgAccumulator {
+    kind: IntervalAvgKind,
+    return_type: DataType,
+    sum_months: i128,
+    sum_days: i128,
+    sum_nanos: i128,
+    count: u64,
+    overflow: bool,
+}
+
+impl IntervalAvgAccumulator {
+    fn new(kind: IntervalAvgKind, return_type: DataType) -> Self {
+        Self {
+            kind,
+            return_type,
+            sum_months: 0,
+            sum_days: 0,
+            sum_nanos: 0,
+            count: 0,
+            overflow: false,
+        }
+    }
+
+    fn add_components(&mut self, months: i128, days: i128, nanos: i128, sign: i128) {
+        let Some(sum_months) = self.sum_months.checked_add(months * sign) else {
+            self.overflow = true;
+            return;
+        };
+        let Some(sum_days) = self.sum_days.checked_add(days * sign) else {
+            self.overflow = true;
+            return;
+        };
+        let Some(sum_nanos) = self.sum_nanos.checked_add(nanos * sign) else {
+            self.overflow = true;
+            return;
+        };
+        self.sum_months = sum_months;
+        self.sum_days = sum_days;
+        self.sum_nanos = sum_nanos;
+    }
+
+    fn sum_fits(&self) -> bool {
+        match self.kind {
+            IntervalAvgKind::YearMonth => i32::try_from(self.sum_months).is_ok(),
+            IntervalAvgKind::DayTime => i64::try_from(self.sum_nanos / 1_000).is_ok(),
+            IntervalAvgKind::MonthDayNano => {
+                i32::try_from(self.sum_months).is_ok()
+                    && i32::try_from(self.sum_days).is_ok()
+                    && i64::try_from(self.sum_nanos).is_ok()
+            }
+        }
+    }
+
+    fn null_result(&self) -> Result<ScalarValue> {
+        ScalarValue::try_new_null(&self.return_type)
+    }
+
+    fn interval_value(&self) -> Result<ScalarValue> {
+        if self.count == 0 || self.overflow || !self.sum_fits() {
+            return self.null_result();
+        }
+        let count = i128::from(self.count);
+        match self.kind {
+            IntervalAvgKind::YearMonth => Ok(ScalarValue::IntervalYearMonth(Some(
+                (self.sum_months / count) as i32,
+            ))),
+            IntervalAvgKind::DayTime => {
+                let millis = (self.sum_nanos / count) / 1_000_000;
+                let days = millis / MILLIS_PER_DAY;
+                let within_day = millis % MILLIS_PER_DAY;
+                let days = i32::try_from(days).map_err(|_| {
+                    DataFusionError::Execution("try_avg interval result overflow".into())
+                })?;
+                let millis = i32::try_from(within_day).map_err(|_| {
+                    DataFusionError::Execution("try_avg interval result overflow".into())
+                })?;
+                Ok(ScalarValue::IntervalDayTime(Some(
+                    IntervalDayTimeType::make_value(days, millis),
+                )))
+            }
+            IntervalAvgKind::MonthDayNano => Ok(ScalarValue::IntervalMonthDayNano(Some(
+                IntervalMonthDayNano {
+                    months: (self.sum_months / count) as i32,
+                    days: (self.sum_days / count) as i32,
+                    nanoseconds: (self.sum_nanos / count) as i64,
+                },
+            ))),
+        }
+    }
+
+    fn merge_sums(&mut self, state: &str) -> Result<()> {
+        let mut parts = state.split(',');
+        let parse = |part: Option<&str>| {
+            part.ok_or_else(|| DataFusionError::Internal("invalid try_avg interval state".into()))?
+                .parse::<i128>()
+                .map_err(|error| {
+                    DataFusionError::Internal(format!("invalid try_avg interval state: {error}"))
+                })
+        };
+        self.add_components(
+            parse(parts.next())?,
+            parse(parts.next())?,
+            parse(parts.next())?,
+            1,
+        );
+        if parts.next().is_some() {
+            return Err(DataFusionError::Internal(
+                "invalid try_avg interval state width".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Accumulator for IntervalAvgAccumulator {
+    fn update_batch(&mut self, arrays: &[datafusion::arrow::array::ArrayRef]) -> Result<()> {
+        let [values] = arrays else {
+            return Err(DataFusionError::Internal(format!(
+                "try_avg interval expects one input array, got {}",
+                arrays.len()
+            )));
+        };
+        for row in 0..values.len() {
+            if values.is_null(row) {
+                continue;
+            }
+            let value = ScalarValue::try_from_array(values, row)?;
+            let (months, days, nanos) = interval_components(value, self.kind)?;
+            self.add_components(months, days, nanos, 1);
+            self.count = self.count.checked_add(1).ok_or_else(|| {
+                DataFusionError::Execution("try_avg interval count overflow".into())
+            })?;
+        }
+        Ok(())
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        self.interval_value()
+    }
+
+    fn size(&self) -> usize {
+        std::mem::size_of_val(self)
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        Ok(vec![
+            ScalarValue::Utf8(Some(format!(
+                "{},{},{}",
+                self.sum_months, self.sum_days, self.sum_nanos
+            ))),
+            ScalarValue::UInt64(Some(self.count)),
+            ScalarValue::Boolean(Some(self.overflow || !self.sum_fits())),
+        ])
+    }
+
+    fn merge_batch(&mut self, arrays: &[datafusion::arrow::array::ArrayRef]) -> Result<()> {
+        let [sums, counts, overflows] = arrays else {
+            return Err(DataFusionError::Internal(format!(
+                "try_avg interval merge expects 3 state arrays, got {}",
+                arrays.len()
+            )));
+        };
+        let sums = sums.as_any().downcast_ref::<StringArray>().ok_or_else(|| {
+            DataFusionError::Internal("try_avg interval sum state was not STRING".into())
+        })?;
+        let counts = counts
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .ok_or_else(|| {
+                DataFusionError::Internal("try_avg interval count state was not UINT64".into())
+            })?;
+        let overflows = overflows
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .ok_or_else(|| {
+                DataFusionError::Internal("try_avg interval overflow state was not BOOLEAN".into())
+            })?;
+        for row in 0..sums.len() {
+            if !overflows.is_null(row) {
+                self.overflow |= overflows.value(row);
+            }
+            if !sums.is_null(row) {
+                self.merge_sums(sums.value(row))?;
+            }
+            if !counts.is_null(row) {
+                self.count = self.count.checked_add(counts.value(row)).ok_or_else(|| {
+                    DataFusionError::Execution("try_avg interval count overflow".into())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn retract_batch(&mut self, arrays: &[datafusion::arrow::array::ArrayRef]) -> Result<()> {
+        let [values] = arrays else {
+            return Err(DataFusionError::Internal(format!(
+                "try_avg interval retract expects one input array, got {}",
+                arrays.len()
+            )));
+        };
+        for row in 0..values.len() {
+            if values.is_null(row) {
+                continue;
+            }
+            let value = ScalarValue::try_from_array(values, row)?;
+            let (months, days, nanos) = interval_components(value, self.kind)?;
+            self.add_components(months, days, nanos, -1);
+            self.count = self.count.checked_sub(1).ok_or_else(|| {
+                DataFusionError::Internal("try_avg interval retract count underflow".into())
+            })?;
+        }
+        Ok(())
+    }
+}
+
+fn interval_components(value: ScalarValue, kind: IntervalAvgKind) -> Result<(i128, i128, i128)> {
+    match (kind, value) {
+        (IntervalAvgKind::YearMonth, ScalarValue::IntervalYearMonth(Some(months))) => {
+            Ok((i128::from(months), 0, 0))
+        }
+        (IntervalAvgKind::DayTime, ScalarValue::IntervalDayTime(Some(value))) => {
+            let (days, millis) = IntervalDayTimeType::to_parts(value);
+            let total_nanos = (i128::from(days) * MILLIS_PER_DAY + i128::from(millis)) * 1_000_000;
+            Ok((0, 0, total_nanos))
+        }
+        (IntervalAvgKind::MonthDayNano, ScalarValue::IntervalMonthDayNano(Some(value))) => Ok((
+            i128::from(value.months),
+            i128::from(value.days),
+            i128::from(value.nanoseconds),
+        )),
+        (kind, other) => Err(DataFusionError::Internal(format!(
+            "try_avg interval received {other:?} for {kind:?}"
+        ))),
+    }
+}
+
+const MILLIS_PER_DAY: i128 = 86_400_000;

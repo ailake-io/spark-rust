@@ -77,6 +77,10 @@ async fn connect_try_arithmetic_supports_calendar_intervals_natively() {
                 "multiplied",
             ),
             alias(
+                function("try_subtract", "month_interval", "one_month"),
+                "subtracted",
+            ),
+            alias(
                 function("try_divide", "year_month", "divisor"),
                 "divided_ym",
             ),
@@ -89,8 +93,16 @@ async fn connect_try_arithmetic_supports_calendar_intervals_natively() {
                 "multiplied_ym",
             ),
             alias(
+                function("try_subtract", "year_month", "one_year_month"),
+                "subtracted_ym",
+            ),
+            alias(
                 function("try_divide", "day_time", "divisor"),
                 "divided_day_time",
+            ),
+            alias(
+                function("try_add", "day_time", "one_day_time"),
+                "added_day_time",
             ),
             alias(
                 function("try_subtract", "day_time", "one_day_time"),
@@ -127,13 +139,13 @@ async fn connect_try_arithmetic_supports_calendar_intervals_natively() {
     let batch = &batches[0];
     let calendar_interval_type =
         DataType::Interval(datafusion::arrow::datatypes::IntervalUnit::MonthDayNano);
-    for column in batch.columns().iter().take(3) {
+    for column in batch.columns().iter().take(4) {
         assert_eq!(column.data_type(), &calendar_interval_type);
     }
     let values = batch
         .columns()
         .iter()
-        .take(3)
+        .take(4)
         .map(|column| {
             column
                 .as_any()
@@ -153,44 +165,63 @@ async fn connect_try_arithmetic_supports_calendar_intervals_natively() {
         datafusion::arrow::datatypes::IntervalMonthDayNanoType::to_parts(values[2].value(0)),
         (4, 0, 0)
     );
+    assert_eq!(
+        datafusion::arrow::datatypes::IntervalMonthDayNanoType::to_parts(values[3].value(0)),
+        (1, 0, 0)
+    );
 
     let year_month = batch
-        .column(3)
+        .column(4)
         .as_any()
         .downcast_ref::<datafusion::arrow::array::IntervalYearMonthArray>()
         .expect("year-month try arithmetic should preserve its interval type");
     let added_year_month = batch
-        .column(4)
+        .column(5)
         .as_any()
         .downcast_ref::<datafusion::arrow::array::IntervalYearMonthArray>()
         .expect("year-month addition should preserve its interval type");
     let multiplied_year_month = batch
-        .column(5)
+        .column(6)
         .as_any()
         .downcast_ref::<datafusion::arrow::array::IntervalYearMonthArray>()
         .expect("year-month multiplication should preserve its interval type");
+    let subtracted_year_month = batch
+        .column(7)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::IntervalYearMonthArray>()
+        .expect("year-month subtraction should preserve its interval type");
     assert_eq!(year_month.value(0), 1);
     assert_eq!(added_year_month.value(0), 3);
     assert_eq!(multiplied_year_month.value(0), 4);
+    assert_eq!(subtracted_year_month.value(0), 1);
 
     let divided_day_time = batch
-        .column(6)
+        .column(8)
         .as_any()
         .downcast_ref::<datafusion::arrow::array::IntervalDayTimeArray>()
         .expect("day-time division should preserve its interval type");
+    let added_day_time = batch
+        .column(9)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::IntervalDayTimeArray>()
+        .expect("day-time addition should preserve its interval type");
     let subtracted_day_time = batch
-        .column(7)
+        .column(10)
         .as_any()
         .downcast_ref::<datafusion::arrow::array::IntervalDayTimeArray>()
         .expect("day-time subtraction should preserve its interval type");
     let multiplied_day_time = batch
-        .column(8)
+        .column(11)
         .as_any()
         .downcast_ref::<datafusion::arrow::array::IntervalDayTimeArray>()
         .expect("day-time multiplication should preserve its interval type");
     assert_eq!(
         datafusion::arrow::datatypes::IntervalDayTimeType::to_parts(divided_day_time.value(0)),
         (1, 0)
+    );
+    assert_eq!(
+        datafusion::arrow::datatypes::IntervalDayTimeType::to_parts(added_day_time.value(0)),
+        (3, 0)
     );
     assert_eq!(
         datafusion::arrow::datatypes::IntervalDayTimeType::to_parts(subtracted_day_time.value(0)),
@@ -200,9 +231,9 @@ async fn connect_try_arithmetic_supports_calendar_intervals_natively() {
         datafusion::arrow::datatypes::IntervalDayTimeType::to_parts(multiplied_day_time.value(0)),
         (4, 0)
     );
-    assert!(batch.column(9).is_null(0), "overflow should become NULL");
+    assert!(batch.column(12).is_null(0), "overflow should become NULL");
     assert!(
-        batch.column(10).is_null(0),
+        batch.column(13).is_null(0),
         "NULL operands should propagate"
     );
 }

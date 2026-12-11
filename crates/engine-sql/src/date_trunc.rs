@@ -453,12 +453,12 @@ fn instant_to_unit(value: chrono::DateTime<chrono::Utc>, unit: TimeUnit) -> Resu
 }
 
 #[derive(Clone, Copy)]
-enum ParsedTimezone {
+pub(crate) enum ParsedTimezone {
     Fixed(chrono::FixedOffset),
     Iana(chrono_tz::Tz),
 }
 
-fn parse_timezone(value: &str) -> Result<ParsedTimezone> {
+pub(crate) fn parse_timezone(value: &str) -> Result<ParsedTimezone> {
     if let Some(offset) = parse_fixed_offset(value) {
         return Ok(ParsedTimezone::Fixed(offset));
     }
@@ -468,7 +468,7 @@ fn parse_timezone(value: &str) -> Result<ParsedTimezone> {
         .map_err(|_| DataFusionError::Execution(format!("invalid timezone identifier: {value}")))
 }
 
-fn local_to_instant(
+pub(crate) fn local_to_instant(
     local: NaiveDateTime,
     timezone: &ParsedTimezone,
 ) -> Result<chrono::DateTime<chrono::Utc>> {

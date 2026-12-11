@@ -155,7 +155,7 @@ async fn timestamp_sequence_applies_day_time_intervals() {
         .set_spark_config("spark.sql.timestampNanosTypes.enabled", "true")
         .unwrap();
     let batches = session
-        .sql("SELECT sequence(TIMESTAMP '2024-01-01 12:30:00', TIMESTAMP '2024-01-03 12:30:00', INTERVAL 1 DAY) AS days")
+        .sql("SELECT sequence(TIMESTAMP(9) '2024-01-01 12:30:00', TIMESTAMP(9) '2024-01-03 12:30:00', INTERVAL 1 DAY) AS days")
         .await
         .expect("timestamp sequence should plan")
         .collect()

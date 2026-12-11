@@ -1,6 +1,16 @@
 use datafusion::arrow::array::{Array, Decimal128Array, Float64Array, Int32Array};
 use datafusion::arrow::datatypes::DataType;
+use datafusion::common::ScalarValue;
 use engine_sql::NativeSession;
+
+fn string_at(column: &dyn Array, row: usize) -> String {
+    match ScalarValue::try_from_array(column, row).expect("read string scalar") {
+        ScalarValue::Utf8(Some(value))
+        | ScalarValue::LargeUtf8(Some(value))
+        | ScalarValue::Utf8View(Some(value)) => value,
+        value => panic!("expected string, received {value:?}"),
+    }
+}
 
 #[tokio::test]
 async fn avg_decimal_grouped_matches_spark_result_type_and_null_semantics() {
@@ -120,6 +130,26 @@ async fn try_avg_preserves_spark_types_and_returns_null_on_decimal_overflow() {
         &DataType::Decimal128(38, 4)
     );
     assert!(overflow[0].column(0).is_null(0));
+}
+
+#[tokio::test]
+async fn try_avg_interval_sum_overflow_returns_null() {
+    let batches = NativeSession::new()
+        .sql(
+            "SELECT typeof(c0), CAST(c0 AS STRING) FROM ( \
+                SELECT try_avg(col) AS c0 FROM VALUES \
+                    (INTERVAL '2147483647 months'), (INTERVAL '1 months') AS tab(col) \
+            ) AS t",
+        )
+        .await
+        .expect("interval try_avg should plan")
+        .collect()
+        .await
+        .expect("interval try_avg overflow should produce NULL");
+
+    let batch = &batches[0];
+    assert_eq!(string_at(batch.column(0), 0), "interval year to month");
+    assert!(batch.column(1).is_null(0));
 }
 
 #[tokio::test]

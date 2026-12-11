@@ -72,20 +72,28 @@ mod soundex;
 mod space;
 mod spark_array;
 mod spark_avg;
-mod spark_corr;
-mod spark_csv;
-mod spark_decimal_double;
 mod spark_aes;
 mod spark_arg_types;
 mod spark_call_args;
+mod spark_clock_rewrite;
 mod spark_complex_string;
 mod spark_constants;
+mod spark_corr;
+mod spark_date_arithmetic;
+mod spark_date_part;
+mod spark_csv;
+mod spark_decimal_double;
 mod spark_dialect;
 mod spark_division;
+mod spark_extract_rewrite;
+mod spark_hash;
+mod spark_interval_literal_rewrite;
+mod spark_interval_arithmetic;
 mod spark_histogram_numeric;
 mod spark_hmac;
 mod spark_rand;
 mod spark_round_scale;
+mod spark_timestamp_cast;
 mod spark_geo;
 mod spark_collation_rewrite;
 mod spark_counter_diff_rewrite;
@@ -94,9 +102,14 @@ mod spark_reflect;
 mod spark_sentences;
 mod spark_sum;
 mod spark_string_literals;
-mod spark_timestamp_cast;
+mod spark_time_part;
+mod spark_time_cast;
+mod spark_temporal_calls_rewrite;
+mod spark_time_window;
+mod spark_time_window_rewrite;
+mod spark_timestamp_precision;
 mod spark_timestamp_types;
-mod spark_hash;
+mod spark_temporal_string;
 mod spark_bitmap_agg;
 mod spark_count_min_sketch;
 mod spark_sketch_kll;
@@ -106,6 +119,7 @@ mod spark_typeof;
 mod spark_variant;
 mod spark_variant_rewrite;
 mod spark_values_rewrite;
+mod spark_unix_timestamp;
 mod spark_xml;
 mod split;
 mod sql_generator;
@@ -2723,10 +2737,32 @@ impl HigherOrderUDFImpl for SparkForAllFunction {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug)]
 struct TryToTimestampFunction {
     signature: Signature,
     inner: datafusion::functions::datetime::to_timestamp::ToTimestampFunc,
+    inner_ntz: datafusion::functions::datetime::to_timestamp::ToTimestampFunc,
+    timestamp_type_ntz: Arc<AtomicBool>,
+}
+
+impl PartialEq for TryToTimestampFunction {
+    fn eq(&self, other: &Self) -> bool {
+        self.signature == other.signature
+            && self.inner == other.inner
+            && self.inner_ntz == other.inner_ntz
+            && Arc::ptr_eq(&self.timestamp_type_ntz, &other.timestamp_type_ntz)
+    }
+}
+
+impl Eq for TryToTimestampFunction {}
+
+impl Hash for TryToTimestampFunction {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.signature.hash(state);
+        self.inner.hash(state);
+        self.inner_ntz.hash(state);
+        (Arc::as_ptr(&self.timestamp_type_ntz) as usize).hash(state);
+    }
 }
 
 impl TryToTimestampFunction {
@@ -2735,6 +2771,15 @@ impl TryToTimestampFunction {
     }
 
     fn new_with_config(config: &datafusion::config::ConfigOptions) -> Self {
+        Self::new_with_config_and_timestamp_type(config, Arc::new(AtomicBool::new(false)))
+    }
+
+    fn new_with_config_and_timestamp_type(
+        config: &datafusion::config::ConfigOptions,
+        timestamp_type_ntz: Arc<AtomicBool>,
+    ) -> Self {
+        let mut ntz_config = config.clone();
+        ntz_config.execution.time_zone = None;
         Self {
             signature: Signature::one_of(
                 vec![
@@ -2746,7 +2791,29 @@ impl TryToTimestampFunction {
             inner: datafusion::functions::datetime::to_timestamp::ToTimestampFunc::new_with_config(
                 config,
             ),
+            inner_ntz: datafusion::functions::datetime::to_timestamp::ToTimestampFunc::new_with_config(
+                &ntz_config,
+            ),
+            timestamp_type_ntz,
         }
+    }
+
+    fn current_inner(&self) -> &datafusion::functions::datetime::to_timestamp::ToTimestampFunc {
+        if self.timestamp_type_ntz.load(Ordering::Relaxed) {
+            &self.inner_ntz
+        } else {
+            &self.inner
+        }
+    }
+}
+
+fn spark_timestamp_precision_type(
+    data_type: datafusion::arrow::datatypes::DataType,
+) -> datafusion::arrow::datatypes::DataType {
+    use datafusion::arrow::datatypes::{DataType, TimeUnit};
+    match data_type {
+        DataType::Timestamp(_, timezone) => DataType::Timestamp(TimeUnit::Microsecond, timezone),
+        other => other,
     }
 }
 
@@ -2763,11 +2830,18 @@ impl ScalarUDFImpl for TryToTimestampFunction {
         &self,
         arg_types: &[datafusion::arrow::datatypes::DataType],
     ) -> datafusion::common::Result<datafusion::arrow::datatypes::DataType> {
-        self.inner.return_type(arg_types)
+        self.current_inner()
+            .return_type(arg_types)
+            .map(spark_timestamp_precision_type)
     }
 
     fn with_updated_config(&self, config: &datafusion::config::ConfigOptions) -> Option<ScalarUDF> {
-        Some(ScalarUDF::new_from_impl(Self::new_with_config(config)))
+        Some(ScalarUDF::new_from_impl(
+            Self::new_with_config_and_timestamp_type(
+                config,
+                Arc::clone(&self.timestamp_type_ntz),
+            ),
+        ))
     }
 
     fn invoke_with_args(
@@ -2822,6 +2896,8 @@ impl ScalarUDFImpl for TryToTimestampFunction {
                 )));
             }
         }
+        let inner = self.current_inner();
+        let output_type = args.return_type().clone();
         invoke_rowwise(
             args,
             true,
@@ -2839,7 +2915,7 @@ impl ScalarUDFImpl for TryToTimestampFunction {
                 translate_spark_datetime_format(scalar_args);
                 Ok(())
             },
-            |row_args| self.inner.invoke_with_args(row_args),
+            |row_args| inner.invoke_with_args(row_args)?.cast_to(&output_type, None),
         )
     }
 }
@@ -3619,10 +3695,32 @@ impl ScalarUDFImpl for SparkToTimeFunction {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug)]
 struct SparkToTimestampFunction {
     signature: Signature,
     inner: datafusion::functions::datetime::to_timestamp::ToTimestampFunc,
+    inner_ntz: datafusion::functions::datetime::to_timestamp::ToTimestampFunc,
+    timestamp_type_ntz: Arc<AtomicBool>,
+}
+
+impl PartialEq for SparkToTimestampFunction {
+    fn eq(&self, other: &Self) -> bool {
+        self.signature == other.signature
+            && self.inner == other.inner
+            && self.inner_ntz == other.inner_ntz
+            && Arc::ptr_eq(&self.timestamp_type_ntz, &other.timestamp_type_ntz)
+    }
+}
+
+impl Eq for SparkToTimestampFunction {}
+
+impl Hash for SparkToTimestampFunction {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.signature.hash(state);
+        self.inner.hash(state);
+        self.inner_ntz.hash(state);
+        (Arc::as_ptr(&self.timestamp_type_ntz) as usize).hash(state);
+    }
 }
 
 impl SparkToTimestampFunction {
@@ -3631,6 +3729,15 @@ impl SparkToTimestampFunction {
     }
 
     fn new_with_config(config: &datafusion::config::ConfigOptions) -> Self {
+        Self::new_with_config_and_timestamp_type(config, Arc::new(AtomicBool::new(false)))
+    }
+
+    fn new_with_config_and_timestamp_type(
+        config: &datafusion::config::ConfigOptions,
+        timestamp_type_ntz: Arc<AtomicBool>,
+    ) -> Self {
+        let mut ntz_config = config.clone();
+        ntz_config.execution.time_zone = None;
         Self {
             signature: Signature::one_of(
                 vec![
@@ -3642,6 +3749,18 @@ impl SparkToTimestampFunction {
             inner: datafusion::functions::datetime::to_timestamp::ToTimestampFunc::new_with_config(
                 config,
             ),
+            inner_ntz: datafusion::functions::datetime::to_timestamp::ToTimestampFunc::new_with_config(
+                &ntz_config,
+            ),
+            timestamp_type_ntz,
+        }
+    }
+
+    fn current_inner(&self) -> &datafusion::functions::datetime::to_timestamp::ToTimestampFunc {
+        if self.timestamp_type_ntz.load(Ordering::Relaxed) {
+            &self.inner_ntz
+        } else {
+            &self.inner
         }
     }
 }
@@ -3659,11 +3778,18 @@ impl ScalarUDFImpl for SparkToTimestampFunction {
         &self,
         arg_types: &[datafusion::arrow::datatypes::DataType],
     ) -> datafusion::common::Result<datafusion::arrow::datatypes::DataType> {
-        self.inner.return_type(arg_types)
+        self.current_inner()
+            .return_type(arg_types)
+            .map(spark_timestamp_precision_type)
     }
 
     fn with_updated_config(&self, config: &datafusion::config::ConfigOptions) -> Option<ScalarUDF> {
-        Some(ScalarUDF::new_from_impl(Self::new_with_config(config)))
+        Some(ScalarUDF::new_from_impl(
+            Self::new_with_config_and_timestamp_type(
+                config,
+                Arc::clone(&self.timestamp_type_ntz),
+            ),
+        ))
     }
 
     fn invoke_with_args(
@@ -3719,6 +3845,8 @@ impl ScalarUDFImpl for SparkToTimestampFunction {
             }
         }
         let ansi_enabled = args.config_options.execution.enable_ansi_mode;
+        let inner = self.current_inner();
+        let output_type = args.return_type().clone();
         invoke_rowwise(
             args,
             !ansi_enabled,
@@ -3741,7 +3869,7 @@ impl ScalarUDFImpl for SparkToTimestampFunction {
                 }
                 Ok(())
             },
-            |row_args| self.inner.invoke_with_args(row_args),
+            |row_args| inner.invoke_with_args(row_args)?.cast_to(&output_type, None),
         )
     }
 }
@@ -3816,14 +3944,16 @@ impl ScalarUDFImpl for TimestampVariantFunction {
         arg_types: &[datafusion::arrow::datatypes::DataType],
     ) -> datafusion::common::Result<datafusion::arrow::datatypes::DataType> {
         let data_type = self.inner.return_type(arg_types)?;
-        if self.flavor.is_ntz() {
-            if let datafusion::arrow::datatypes::DataType::Timestamp(unit, _) = data_type {
-                return Ok(datafusion::arrow::datatypes::DataType::Timestamp(
-                    unit, None,
-                ));
+        use datafusion::arrow::datatypes::{DataType, TimeUnit};
+        Ok(match data_type {
+            DataType::Timestamp(_, _) if self.flavor.is_ntz() => {
+                DataType::Timestamp(TimeUnit::Microsecond, None)
             }
-        }
-        Ok(data_type)
+            DataType::Timestamp(_, timezone) => {
+                DataType::Timestamp(TimeUnit::Microsecond, timezone)
+            }
+            other => other,
+        })
     }
 
     fn with_updated_config(&self, config: &datafusion::config::ConfigOptions) -> Option<ScalarUDF> {
@@ -3888,6 +4018,7 @@ impl ScalarUDFImpl for TimestampVariantFunction {
                 )));
             }
         }
+        let output_type = args.return_type().clone();
         invoke_rowwise(
             args,
             true,
@@ -3905,7 +4036,7 @@ impl ScalarUDFImpl for TimestampVariantFunction {
                 translate_spark_datetime_format(scalar_args);
                 Ok(())
             },
-            |row_args| self.inner.invoke_with_args(row_args),
+            |row_args| self.inner.invoke_with_args(row_args)?.cast_to(&output_type, None),
         )
     }
 }
@@ -4868,6 +4999,8 @@ impl ScalarUDFImpl for DayNameFunction {
                 DataType::Null
                     | DataType::Date32
                     | DataType::Date64
+                    | DataType::Time32(_)
+                    | DataType::Time64(_)
                     | DataType::Timestamp(_, _)
                     | DataType::Utf8
                     | DataType::LargeUtf8
@@ -5415,6 +5548,8 @@ impl ScalarUDFImpl for DateFormatFunction {
                 DataType::Null
                     | DataType::Date32
                     | DataType::Date64
+                    | DataType::Time32(_)
+                    | DataType::Time64(_)
                     | DataType::Timestamp(_, _)
                     | DataType::Utf8
                     | DataType::LargeUtf8
@@ -5482,16 +5617,21 @@ impl ScalarUDFImpl for DateFormatFunction {
                     ));
                 }
                 let pattern = scalar_to_string(pattern)?;
-                if matches!(
-                    value.data_type(),
-                    datafusion::arrow::datatypes::DataType::Timestamp(_, None)
-                ) && spark_datetime_pattern_has_zone_field(&pattern)
-                {
-                    return Err(DataFusionError::Execution(format!(
-                        "date_format pattern {pattern:?} requires a timestamp with timezone"
-                    )));
-                }
-                let timestamp = scalar_to_local_datetime(value, &timezone)?;
+                let timestamp = match value {
+                    datafusion::common::ScalarValue::Time32Second(Some(seconds)) => {
+                        time_to_datetime(i64::from(*seconds) * 1_000_000_000)?
+                    }
+                    datafusion::common::ScalarValue::Time32Millisecond(Some(milliseconds)) => {
+                        time_to_datetime(i64::from(*milliseconds) * 1_000_000)?
+                    }
+                    datafusion::common::ScalarValue::Time64Microsecond(Some(microseconds)) => {
+                        time_to_datetime(*microseconds * 1_000)?
+                    }
+                    datafusion::common::ScalarValue::Time64Nanosecond(Some(nanoseconds)) => {
+                        time_to_datetime(*nanoseconds)?
+                    }
+                    _ => scalar_to_local_datetime(value, &timezone)?,
+                };
                 let formatted =
                     format_spark_datetime_with_timezone(&timestamp, &pattern, Some(&timezone))?;
                 Ok(ColumnarValue::Scalar(
@@ -5500,6 +5640,24 @@ impl ScalarUDFImpl for DateFormatFunction {
             },
         )
     }
+}
+
+fn time_to_datetime(
+    nanoseconds_since_midnight: i64,
+) -> datafusion::common::Result<chrono::NaiveDateTime> {
+    const NANOS_PER_DAY: i64 = 86_400_000_000_000;
+    if !(0..NANOS_PER_DAY).contains(&nanoseconds_since_midnight) {
+        return Err(DataFusionError::Execution(
+            "date_format TIME value is outside one day".into(),
+        ));
+    }
+    let seconds = (nanoseconds_since_midnight / 1_000_000_000) as u32;
+    let nanos = (nanoseconds_since_midnight % 1_000_000_000) as u32;
+    chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
+        .and_then(|date| {
+            date.and_hms_nano_opt(seconds / 3600, (seconds / 60) % 60, seconds % 60, nanos)
+        })
+        .ok_or_else(|| DataFusionError::Execution("date_format TIME value is invalid".into()))
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -6424,6 +6582,8 @@ enum SparkCurrentClockKind {
     LocalTimestamp,
 }
 
+const SPARK_TIME_PRECISION_METADATA: &str = "spark.time.precision";
+
 #[derive(Debug)]
 struct SparkCurrentClockFunction {
     kind: SparkCurrentClockKind,
@@ -6622,11 +6782,21 @@ impl ScalarUDFImpl for SparkCurrentClockFunction {
                 .first()
                 .and_then(|value| value.as_ref().copied()),
         )?;
-        Ok(Arc::new(datafusion::arrow::datatypes::Field::new(
+        let field = datafusion::arrow::datatypes::Field::new(
             self.name,
             self.data_type(precision),
             false,
-        )))
+        );
+        let field = if self.kind == SparkCurrentClockKind::Time {
+            field.with_metadata(
+                [(SPARK_TIME_PRECISION_METADATA.to_owned(), precision.to_string())]
+                    .into_iter()
+                    .collect::<std::collections::HashMap<_, _>>(),
+            )
+        } else {
+            field
+        };
+        Ok(Arc::new(field))
     }
 
     fn with_updated_config(
@@ -9063,6 +9233,17 @@ impl MakeTimestampLtzFunction {
     }
 
     fn new_with_config(tolerant: bool, config: &datafusion::config::ConfigOptions) -> Self {
+        Self::new_with_timezone(
+            tolerant,
+            config
+                .execution
+                .time_zone
+                .as_ref()
+                .map(|timezone| timezone.as_str().to_owned()),
+        )
+    }
+
+    fn new_with_timezone(tolerant: bool, session_timezone: Option<String>) -> Self {
         Self {
             signature: Signature::one_of(
                 vec![
@@ -9074,11 +9255,7 @@ impl MakeTimestampLtzFunction {
                 Volatility::Immutable,
             ),
             tolerant,
-            session_timezone: config
-                .execution
-                .time_zone
-                .as_ref()
-                .map(|timezone| timezone.as_str().to_owned()),
+            session_timezone,
         }
     }
 }
@@ -9543,28 +9720,6 @@ fn format_spark_datetime(
     pattern: &str,
 ) -> datafusion::common::Result<String> {
     format_spark_datetime_with_timezone(timestamp, pattern, None)
-}
-
-fn spark_datetime_pattern_has_zone_field(pattern: &str) -> bool {
-    let chars: Vec<char> = pattern.chars().collect();
-    let mut index = 0;
-    let mut quoted = false;
-    while index < chars.len() {
-        if chars[index] == '\'' {
-            if chars.get(index + 1) == Some(&'\'') {
-                index += 2;
-            } else {
-                quoted = !quoted;
-                index += 1;
-            }
-            continue;
-        }
-        if !quoted && matches!(chars[index], 'X' | 'x' | 'Z' | 'z' | 'O' | 'V') {
-            return true;
-        }
-        index += 1;
-    }
-    false
 }
 
 fn format_spark_datetime_with_timezone(
@@ -15610,7 +15765,36 @@ impl ScalarUDFImpl for SparkTypeOfFunction {
                 args.args.len()
             )));
         };
-        let type_name = spark_ddl_type_name(&value.data_type())?;
+        let marked_interval_type = args
+            .arg_fields
+            .first()
+            .and_then(|field| {
+                field
+                    .metadata()
+                    .get(spark_interval_literal_rewrite::SPARK_INTERVAL_TYPE_METADATA)
+            })
+            .cloned();
+        let marked_time_precision = args
+            .arg_fields
+            .first()
+            .and_then(|field| field.metadata().get(SPARK_TIME_PRECISION_METADATA))
+            .cloned();
+        let type_name = if let Some(interval_type) = marked_interval_type {
+            if matches!(
+                value.data_type(),
+                datafusion::arrow::datatypes::DataType::List(_)
+                    | datafusion::arrow::datatypes::DataType::LargeList(_)
+                    | datafusion::arrow::datatypes::DataType::FixedSizeList(_, _)
+            ) {
+                format!("array<interval {interval_type}>")
+            } else {
+                format!("interval {interval_type}")
+            }
+        } else if let Some(precision) = marked_time_precision {
+            format!("time({precision})")
+        } else {
+            spark_ddl_type_name(&value.data_type())?
+        };
         match value {
             ColumnarValue::Scalar(_) => {
                 Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(type_name))))
@@ -15694,6 +15878,7 @@ fn spark_ddl_type_name(data_type: &datafusion::arrow::datatypes::DataType) -> Re
         DataType::Interval(IntervalUnit::DayTime | IntervalUnit::MonthDayNano) => {
             "interval day to second".to_string()
         }
+        DataType::Duration(TimeUnit::Microsecond) => "interval day to second".to_string(),
         DataType::Dictionary(_, value) => spark_ddl_type_name(value)?,
         other => {
             return Err(DataFusionError::Plan(format!(
@@ -17081,6 +17266,9 @@ impl NativeSession {
                     ),
                     Arc::new(spark_decimal_double::SparkDecimalDoubleRule),
                     Arc::new(spark_complex_string::SparkComplexStringRule),
+                    Arc::new(spark_temporal_string::SparkTemporalStringRule::new(
+                        session_timezone.as_deref().unwrap_or("UTC"),
+                    )),
                     Arc::new(spark_division::SparkDivisionRule),
                     Arc::new(spark_arg_types::SparkArgTypesRule),
                     Arc::new(datafusion::optimizer::analyzer::type_coercion::TypeCoercion::new()),
@@ -17098,6 +17286,8 @@ impl NativeSession {
         )
         .build();
         let context = SessionContext::new_with_state(state);
+        let timestamp_state = context.state();
+        let timestamp_config = timestamp_state.config_options();
         // DataFusion-Spark's default AVG provider coerces DECIMAL to DOUBLE,
         // unlike Spark SQL's DECIMAL(min(38, p + 4), min(38, s + 4)) result.
         // Restore DataFusion's decimal-aware accumulator for AVG/MEAN.
@@ -17243,6 +17433,31 @@ impl NativeSession {
         if let Ok(uppercase) = context.udf("upper") {
             context.register_udf(uppercase.as_ref().clone().with_aliases(["ucase"]));
         }
+        // Spark accepts STRING dates in date_add/date_sub by casting them to DATE.
+        for name in ["date_add", "date_sub"] {
+            context.deregister_udf(name);
+            context.register_udf(ScalarUDF::new_from_impl(
+                spark_date_arithmetic::DateArithmeticFunction::new(name)
+                    .expect("registered date arithmetic name is valid"),
+            ));
+        }
+        context.deregister_udf("last_day");
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_date_arithmetic::LastDayFunction::new(),
+        ));
+        context.deregister_udf("date_part");
+        context.deregister_udf("datepart");
+        context.register_udf(
+            ScalarUDF::new_from_impl(spark_date_part::DatePartFunction::new())
+                .with_aliases(["datepart"]),
+        );
+        for name in ["hour", "minute", "second"] {
+            context.deregister_udf(name);
+            context.register_udf(ScalarUDF::new_from_impl(
+                spark_time_part::TimePartFunction::new(name)
+                    .expect("registered Spark time-part name is valid"),
+            ));
+        }
         // Spark 4.3 exposes `dateadd` as an alias of `date_add`.
         if let Ok(date_add) = context.udf("date_add") {
             context.deregister_udf("dateadd");
@@ -17386,7 +17601,9 @@ impl NativeSession {
         context.register_udf(ScalarUDF::new_from_impl(
             spark_array::SparkArrayFunction::new(),
         ));
-        context.register_udf(ScalarUDF::new_from_impl(spark_division::IntegralDivide::new()));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_division::IntegralDivide::new(),
+        ));
         for (name, ceil) in [("ceil", true), ("floor", false)] {
             if let Ok(inner) = context.udf(name) {
                 context.deregister_udf(name);
@@ -17458,7 +17675,9 @@ impl NativeSession {
         for function in spark_constants::functions() {
             context.register_udf(function);
         }
-        context.register_udf(ScalarUDF::new_from_impl(spark_hash::SparkHashFunction::new()));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_hash::SparkHashFunction::new(),
+        ));
         context.deregister_udf("json_array_length");
         context.register_udf(ScalarUDF::new_from_impl(
             json_structural::JsonContainerFunction::array_length(),
@@ -17535,8 +17754,39 @@ impl NativeSession {
         context.register_udf(ScalarUDF::new_from_impl(
             MakeYearMonthIntervalFunction::new(),
         ));
+        for interval_type in [
+            "year",
+            "month",
+            "year to month",
+            "day",
+            "day to hour",
+            "day to minute",
+            "day to second",
+            "hour",
+            "hour to minute",
+            "hour to second",
+            "minute",
+            "minute to second",
+            "second",
+        ] {
+            context.register_udf(ScalarUDF::new_from_impl(
+                spark_interval_literal_rewrite::SparkIntervalTypeMarker::new(interval_type),
+            ));
+        }
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_interval_arithmetic::SparkIntervalAbsFunction::new(),
+        ));
         context.register_udf(ScalarUDF::new_from_impl(TryMakeIntervalFunction::new()));
         context.register_udf(ScalarUDF::new_from_impl(TimeBucketFunction::new()));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_time_window::SparkWindowArrayFunction::new(session_timezone.clone()),
+        ));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_time_window::WindowTimeFunction::new(),
+        ));
+        context.register_udaf(AggregateUDF::new_from_impl(
+            spark_time_window::SparkSessionWindowArrayFunction::new(session_timezone.clone()),
+        ));
         context.register_udf(ScalarUDF::new_from_impl(DayNameFunction::new()));
         context.register_udf(ScalarUDF::new_from_impl(MaskFunction::new()));
         context.register_udf(ScalarUDF::new_from_impl(PrefixSuffixFunction::new(false)));
@@ -17570,6 +17820,14 @@ impl NativeSession {
         context.register_udf(ScalarUDF::new_from_impl(UnixTimestampFunction::new(
             "unix_timestamp",
         )));
+        if let Ok(unix_timestamp) = context.udf("unix_timestamp") {
+            context.deregister_udf("unix_timestamp");
+            context.register_udf(ScalarUDF::new_from_impl(
+                spark_unix_timestamp::SparkUnixTimestampFunction::new(
+                    unix_timestamp.as_ref().clone(),
+                ),
+            ));
+        }
         context.register_udf(ScalarUDF::new_from_impl(UnixTimestampFunction::new(
             "to_unix_timestamp",
         )));
@@ -17620,6 +17878,9 @@ impl NativeSession {
             )));
         }
         context.register_udf(ScalarUDF::new_from_impl(TimeTruncFunction::new()));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_time_cast::SparkTimeMicrosecondFunction::new(),
+        ));
         context.register_udf(ScalarUDF::new_from_impl(TimeDiffFunction::new()));
         for unit in [
             EpochTimestampUnit::Micros,
@@ -17647,30 +17908,40 @@ impl NativeSession {
         context.deregister_udf("ifnull");
         context.register_udf(ScalarUDF::new_from_impl(ifnull::IfNullFunction::new()));
         context.register_udf(ScalarUDF::new_from_impl(PositiveFunction::new()));
-        context.register_udf(ScalarUDF::new_from_impl(TryToTimestampFunction::new()));
+        context.register_udf(ScalarUDF::new_from_impl(
+            TryToTimestampFunction::new_with_config_and_timestamp_type(
+                timestamp_config,
+                Arc::clone(&timestamp_type_ntz),
+            ),
+        ));
         context.register_udf(ScalarUDF::new_from_impl(TryToDateFunction::new()));
         context.register_udf(ScalarUDF::new_from_impl(TryToTimeFunction::new()));
         context.register_udf(ScalarUDF::new_from_impl(SparkToDateFunction::new()));
         context.register_udf(ScalarUDF::new_from_impl(SparkToTimeFunction::new()));
-        context.register_udf(ScalarUDF::new_from_impl(SparkToTimestampFunction::new()));
-        context.register_udf(ScalarUDF::new_from_impl(TimestampVariantFunction::new(
-            TimestampFlavor::Ltz,
-        )));
-        context.register_udf(ScalarUDF::new_from_impl(TimestampVariantFunction::new(
-            TimestampFlavor::Ntz,
-        )));
+        context.register_udf(ScalarUDF::new_from_impl(
+            SparkToTimestampFunction::new_with_config_and_timestamp_type(
+                timestamp_config,
+                Arc::clone(&timestamp_type_ntz),
+            ),
+        ));
+        context.register_udf(ScalarUDF::new_from_impl(
+            TimestampVariantFunction::new_with_config(TimestampFlavor::Ltz, timestamp_config),
+        ));
+        context.register_udf(ScalarUDF::new_from_impl(
+            TimestampVariantFunction::new_with_config(TimestampFlavor::Ntz, timestamp_config),
+        ));
         context.register_udf(ScalarUDF::new_from_impl(MakeTimestampNtzFunction::new(
             false,
         )));
         context.register_udf(ScalarUDF::new_from_impl(MakeTimestampNtzFunction::new(
             true,
         )));
-        context.register_udf(ScalarUDF::new_from_impl(MakeTimestampLtzFunction::new(
-            false,
-        )));
-        context.register_udf(ScalarUDF::new_from_impl(MakeTimestampLtzFunction::new(
-            true,
-        )));
+        context.register_udf(ScalarUDF::new_from_impl(
+            MakeTimestampLtzFunction::new_with_timezone(false, session_timezone.clone()),
+        ));
+        context.register_udf(ScalarUDF::new_from_impl(
+            MakeTimestampLtzFunction::new_with_timezone(true, session_timezone.clone()),
+        ));
         context.register_udf(ScalarUDF::new_from_impl(MakeTimestampFunction::new(
             false,
             Arc::clone(&timestamp_type_ntz),
@@ -18843,9 +19114,23 @@ impl NativeSession {
             exists_lambda_rewrite::rewrite_exists_lambda(query).unwrap_or_else(|| query.into());
         let query = empty_map_rewrite::rewrite_empty_map_calls(&query).unwrap_or(query);
         let query = array_position_rewrite::rewrite_array_position_calls(&query).unwrap_or(query);
+        let query = spark_clock_rewrite::rewrite_clock_aliases(&query).unwrap_or(query);
+        let query = spark_timestamp_precision::preserve_nanos_literals(
+            &query,
+            self.timestamp_nanos_types_enabled.load(Ordering::Relaxed),
+        )
+        .unwrap_or(query);
+        let query = spark_timestamp_types::rewrite_timestamp_type_names(&query).unwrap_or(query);
+        let query = spark_extract_rewrite::rewrite_extract_calls(&query).unwrap_or(query);
         let query =
-            spark_timestamp_types::rewrite_timestamp_type_names(&query).unwrap_or(query);
-        let query = spark_timestamp_cast::normalize_bare_timestamp_casts(&query).unwrap_or(query);
+            spark_interval_literal_rewrite::rewrite_qualified_intervals(&query).unwrap_or(query);
+        let query = spark_temporal_calls_rewrite::rewrite_temporal_calls(&query).unwrap_or(query);
+        let query = spark_time_window_rewrite::rewrite_time_windows(&query).unwrap_or(query);
+        let query = spark_timestamp_cast::normalize_timestamp_casts(
+            &query,
+            self.timestamp_type_ntz.load(Ordering::Relaxed),
+        )
+        .unwrap_or(query);
         let mut registered_map_columns = std::collections::HashMap::new();
         for table_name in sql_generator::referenced_table_names(&query) {
             let Ok(provider) = self.context.table_provider(table_name.as_str()).await else {
@@ -18937,8 +19222,7 @@ impl NativeQuery {
     /// como `DataFrame.selectExpr` que transportam texto SQL no plano.
     pub fn parse_sql_expr(&self, expression: &str) -> Result<Expr> {
         let wrapped = format!("SELECT {expression}");
-        let wrapped =
-            spark_string_literals::normalize_string_literals(&wrapped).unwrap_or(wrapped);
+        let wrapped = spark_string_literals::normalize_string_literals(&wrapped).unwrap_or(wrapped);
         let wrapped = spark_dialect::to_standard_sql(&wrapped).unwrap_or(wrapped);
         let spark_typed_expression = spark_typeof::rewrite_integer_literals(&wrapped)
             .unwrap_or(wrapped)

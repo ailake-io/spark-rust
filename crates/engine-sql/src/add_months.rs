@@ -114,7 +114,7 @@ impl ScalarUDFImpl for AddMonthsFunction {
     }
 }
 
-fn add_months_days(days_since_epoch: i32, month_delta: i32) -> Result<i32> {
+pub(crate) fn add_months_days(days_since_epoch: i32, month_delta: i32) -> Result<i32> {
     let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("valid date");
     let date = epoch
         .checked_add_signed(chrono::Duration::days(i64::from(days_since_epoch)))

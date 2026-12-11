@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Float64Array, Int64Array};
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{DataType, Decimal128Type, Float64Type, Int64Type};
+use datafusion::arrow::datatypes::{
+    DataType, Decimal128Type, Float64Type, Int64Type, IntervalUnit,
+};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DataFusionError, Result, ScalarValue, plan_err};
@@ -139,7 +141,7 @@ fn columnar(array: ArrayRef, inputs: &[ColumnarValue]) -> Result<ColumnarValue> 
     }
 }
 
-/// Spark's `div`: truncating division of integral or decimal operands.
+/// Spark's `div`: truncating division of integral, decimal, or year-month intervals.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(crate) struct IntegralDivide {
     signature: Signature,
@@ -173,6 +175,9 @@ impl ScalarUDFImpl for IntegralDivide {
         let [left, right] = arg_types else {
             return plan_err!("div expects two arguments");
         };
+        if is_year_month_interval(left) && is_year_month_interval(right) {
+            return Ok(vec![left.clone(), right.clone()]);
+        }
         let numeric =
             |t: &DataType| t.is_integer() || decimal_scale(t).is_some() || t == &DataType::Null;
         if !numeric(left) || !numeric(right) {
@@ -192,6 +197,36 @@ impl ScalarUDFImpl for IntegralDivide {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+        if is_year_month_interval(arrays[0].data_type())
+            && is_year_month_interval(arrays[1].data_type())
+        {
+            let mut output = Vec::with_capacity(arrays[0].len());
+            for row in 0..arrays[0].len() {
+                if arrays[0].is_null(row) || arrays[1].is_null(row) {
+                    output.push(None);
+                    continue;
+                }
+                let ScalarValue::IntervalYearMonth(Some(dividend)) =
+                    ScalarValue::try_from_array(&arrays[0], row)?
+                else {
+                    return Err(DataFusionError::Internal(
+                        "div expected year-month interval values".into(),
+                    ));
+                };
+                let ScalarValue::IntervalYearMonth(Some(divisor)) =
+                    ScalarValue::try_from_array(&arrays[1], row)?
+                else {
+                    return Err(DataFusionError::Internal(
+                        "div expected year-month interval values".into(),
+                    ));
+                };
+                if divisor == 0 {
+                    return Err(divide_by_zero());
+                }
+                output.push(Some(i64::from(dividend / divisor)));
+            }
+            return columnar(Arc::new(Int64Array::from(output)), &args.args);
+        }
         // Both sides share one scale after coercion, so dividing the unscaled
         // values truncates exactly.
         let pairs: Vec<(Option<i128>, Option<i128>)> = match arrays[0].data_type() {
@@ -224,4 +259,8 @@ impl ScalarUDFImpl for IntegralDivide {
             .collect::<Result<Int64Array>>()?;
         columnar(Arc::new(values), &args.args)
     }
+}
+
+fn is_year_month_interval(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::Interval(IntervalUnit::YearMonth))
 }
