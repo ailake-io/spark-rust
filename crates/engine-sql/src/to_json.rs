@@ -516,15 +516,6 @@ impl ScalarUDFImpl for ToJsonFunction {
             .iter()
             .all(|argument| matches!(argument, ColumnarValue::Scalar(_)));
         let rows = if scalar { 1 } else { args.number_rows };
-        if crate::spark_variant::is_variant_type(&input_types[0]) {
-            let json = crate::spark_variant::json_strings(&args.args[0].clone().into_array(rows)?)?;
-            let json = Arc::new(datafusion::arrow::array::StringArray::from(json)) as ArrayRef;
-            return Ok(if scalar {
-                ColumnarValue::Scalar(datafusion::common::ScalarValue::try_from_array(&json, 0)?)
-            } else {
-                ColumnarValue::Array(json)
-            });
-        }
         if rows > MAX_ROWS_PER_BATCH {
             return Err(DataFusionError::Execution(format!(
                 "to_json input exceeds local batch limit of {MAX_ROWS_PER_BATCH} rows"
@@ -541,6 +532,29 @@ impl ScalarUDFImpl for ToJsonFunction {
             return Err(DataFusionError::Execution(format!(
                 "to_json input exceeds local Arrow batch limit of {MAX_INPUT_BYTES_PER_BATCH} bytes"
             )));
+        }
+        if crate::spark_variant::is_variant_type(&input_types[0]) {
+            let json = crate::spark_variant::json_strings(&input)?;
+            let mut output_bytes = 0_usize;
+            for value in json.iter().flatten() {
+                if value.len() > MAX_OUTPUT_BYTES_PER_VALUE {
+                    return Err(DataFusionError::Execution(format!(
+                        "to_json output exceeds local per-value limit of {MAX_OUTPUT_BYTES_PER_VALUE} bytes"
+                    )));
+                }
+                output_bytes += value.len();
+                if output_bytes > MAX_OUTPUT_BYTES_PER_BATCH {
+                    return Err(DataFusionError::Execution(format!(
+                        "to_json output exceeds local batch limit of {MAX_OUTPUT_BYTES_PER_BATCH} bytes"
+                    )));
+                }
+            }
+            let json = Arc::new(StringArray::from(json)) as ArrayRef;
+            return Ok(if scalar {
+                ColumnarValue::Scalar(datafusion::common::ScalarValue::try_from_array(&json, 0)?)
+            } else {
+                ColumnarValue::Array(json)
+            });
         }
         let input_field = match args.arg_fields.first() {
             Some(field) if field.data_type() == input.data_type() => field.clone(),

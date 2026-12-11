@@ -46,6 +46,7 @@ pub fn is_variant_type(data_type: &DataType) -> bool {
     matches!(data_type, DataType::Struct(fields)
         if fields.len() == 2
             && fields[0].name() == "metadata"
+            && fields[0].metadata().get("variant").map(String::as_str) == Some("true")
             && fields[1].name() == "value"
             && fields.iter().all(|field| field.data_type() == &DataType::Binary))
 }
@@ -82,7 +83,7 @@ fn variant_rows(array: &ArrayRef) -> Result<Vec<Option<Node>>> {
             }
             let variant = Variant::try_new(metadata.value(row), value.value(row))
                 .map_err(|error| DataFusionError::Execution(format!("invalid VARIANT: {error}")))?;
-            Node::from_variant(&variant).map(Some)
+            Node::from_variant(&variant, 0).map(Some)
         })
         .collect()
 }
@@ -99,6 +100,25 @@ enum Node {
     List(Vec<Node>),
     /// Fields in Variant order (sorted by key).
     Object(Vec<(String, Node)>),
+}
+
+/// Nesting bound for decoded variants (serde_json already caps JSON input at 128).
+const MAX_DEPTH: usize = 1_000;
+
+/// Spark's 16 MiB VARIANT size limit; also bounds array padding from
+/// `variant_set`/`variant_insert` indexes (each NULL pad is one byte).
+const MAX_PADDED_INDEX: usize = 16 * 1024 * 1024;
+
+fn padded_index(index: i64) -> Result<Option<usize>> {
+    let Ok(index) = usize::try_from(index) else {
+        return Ok(None);
+    };
+    if index > MAX_PADDED_INDEX {
+        return exec_err!(
+            "[VARIANT_SIZE_LIMIT] array index {index} exceeds the 16 MiB VARIANT limit"
+        );
+    }
+    Ok(Some(index))
 }
 
 /// Metadata for a dictionary-free variant: version 1, no keys.
@@ -126,11 +146,14 @@ impl Node {
         matches!(self.primitive(), Some(Variant::Null))
     }
 
-    fn from_variant(variant: &Variant) -> Result<Self> {
+    fn from_variant(variant: &Variant, depth: usize) -> Result<Self> {
+        if depth > MAX_DEPTH {
+            return exec_err!("VARIANT nesting exceeds {MAX_DEPTH} levels");
+        }
         Ok(match variant {
             Variant::List(list) => Self::List(
                 list.iter_try()
-                    .map(|item| Self::from_variant(&item.map_err(arrow_error)?))
+                    .map(|item| Self::from_variant(&item.map_err(arrow_error)?, depth + 1))
                     .collect::<Result<_>>()?,
             ),
             Variant::Object(object) => Self::Object(
@@ -138,7 +161,7 @@ impl Node {
                     .iter_try()
                     .map(|item| {
                         let (key, value) = item.map_err(arrow_error)?;
-                        Ok((key.to_owned(), Self::from_variant(&value)?))
+                        Ok((key.to_owned(), Self::from_variant(&value, depth + 1)?))
                     })
                     .collect::<Result<_>>()?,
             ),
@@ -586,18 +609,22 @@ fn insert_sorted(fields: &mut Vec<(String, Node)>, key: &str, value: Node) {
 
 /// Builds the missing tail of a path around `value` (objects for keys, padded
 /// arrays for indexes).
-fn create_path(path: &[Segment], value: Node) -> Option<Node> {
-    path.iter().rev().try_fold(value, |value, segment| {
-        Some(match segment {
+fn create_path(path: &[Segment], value: Node) -> Result<Option<Node>> {
+    let mut value = value;
+    for segment in path.iter().rev() {
+        value = match segment {
             Segment::Key(key) => Node::Object(vec![(key.clone(), value)]),
             Segment::Index(index) => {
-                let index = usize::try_from(*index).ok()?;
+                let Some(index) = padded_index(*index)? else {
+                    return Ok(None);
+                };
                 let mut items = vec![Node::null(); index];
                 items.push(value);
                 Node::List(items)
             }
-        })
-    })
+        };
+    }
+    Ok(Some(value))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -644,7 +671,7 @@ fn edit_path(node: &mut Node, path: &[Segment], edit: Edit, value: &Node) -> Res
                 }
                 (Some(position), _, _) => edit_path(&mut fields[position].1, rest, edit, value),
                 (None, Edit::Set { create: true } | Edit::Insert, _) => {
-                    let Some(created) = create_path(rest, value.clone()) else {
+                    let Some(created) = create_path(rest, value.clone())? else {
                         return Ok(false);
                     };
                     insert_sorted(fields, key, created);
@@ -654,7 +681,7 @@ fn edit_path(node: &mut Node, path: &[Segment], edit: Edit, value: &Node) -> Res
             }
         }
         (Node::List(items), Segment::Index(index)) => {
-            let Ok(index) = usize::try_from(*index) else {
+            let Some(index) = padded_index(*index)? else {
                 return Ok(false);
             };
             if last && edit == Edit::Insert {
@@ -676,7 +703,7 @@ fn edit_path(node: &mut Node, path: &[Segment], edit: Edit, value: &Node) -> Res
             }
             match edit {
                 Edit::Set { create: true } | Edit::Insert => {
-                    let Some(created) = create_path(rest, value.clone()) else {
+                    let Some(created) = create_path(rest, value.clone())? else {
                         return Ok(false);
                     };
                     items.resize(index, Node::null());
@@ -1056,7 +1083,13 @@ impl ScalarUDFImpl for VariantFunction {
     }
 
     fn return_type(&self, _args: &[DataType]) -> Result<DataType> {
-        datafusion::common::internal_err!("{} uses return_field_from_args", self.name())
+        // Planning uses `return_field_from_args`; this is the type without a
+        // `variant_get` target-type literal.
+        Ok(match self.op {
+            VariantOp::IsVariantNull | VariantOp::IsValidVariant => DataType::Boolean,
+            VariantOp::SchemaOfVariant => DataType::Utf8,
+            _ => variant_type(),
+        })
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<Arc<Field>> {
@@ -1585,7 +1618,7 @@ mod tests {
     fn json_round_trips_with_sorted_keys_and_spark_numbers() {
         let node = parse(r#"{"b":0.8,"a":[1,1e2,12345678901,"x",null,true]}"#);
         let (metadata, value) = node.encode().unwrap();
-        let decoded = Node::from_variant(&Variant::try_new(&metadata, &value).unwrap()).unwrap();
+        let decoded = Node::from_variant(&Variant::try_new(&metadata, &value).unwrap(), 0).unwrap();
         assert_eq!(
             decoded.json(),
             r#"{"a":[1,100.0,12345678901,"x",null,true],"b":0.8}"#
@@ -1623,6 +1656,16 @@ mod tests {
         let node = strip_nulls(parse(r#"{"a": [1, null], "b": null}"#), false, true).unwrap();
         assert_eq!(node.json(), r#"{"a":[1,null]}"#);
         assert_eq!(java_double_text(1e10), "1.0E10");
+        let mut node = parse("[]");
+        assert!(
+            edit_path(
+                &mut node,
+                &parse_path("$[999999999]").unwrap(),
+                Edit::Insert,
+                &Node::null()
+            )
+            .is_err()
+        );
         let schema = Schema::of(&parse(r#"[{"a": 1.5, "b": [true]}]"#));
         assert_eq!(Schema::from_state(&schema.to_state()), Some(schema));
         assert_eq!(java_double_text(2.5), "2.5");
