@@ -242,7 +242,9 @@ impl ToJsonFunction {
                     ('m', 2) if clock_format => "%M",
                     ('s', 1) if clock_format => "%-S",
                     ('s', 2) if clock_format => "%S",
-                    ('S', 1..=9) if clock_format => {
+                    // chrono only has 3, 6 and 9 fraction digits; any other width
+                    // would make formatting panic, so it is rejected here.
+                    ('S', 3 | 6 | 9) if clock_format => {
                         chrono.push_str(&format!("%{width}f"));
                         continue;
                     }
