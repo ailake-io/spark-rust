@@ -69,14 +69,14 @@ async fn btrim_supports_binary_source_and_binary_trim_set() {
     let columns = batches[0].columns();
     let default_trim = columns[0]
         .as_any()
-        .downcast_ref::<datafusion::arrow::array::BinaryArray>()
-        .expect("btrim should preserve BINARY")
+        .downcast_ref::<datafusion::arrow::array::StringArray>()
+        .expect("Spark's btrim returns STRING for BINARY input")
         .value(0);
     let explicit_trim = columns[1]
         .as_any()
-        .downcast_ref::<datafusion::arrow::array::BinaryArray>()
-        .expect("btrim should preserve BINARY")
+        .downcast_ref::<datafusion::arrow::array::StringArray>()
+        .expect("Spark's btrim returns STRING for BINARY input")
         .value(0);
-    assert_eq!(default_trim, b"Spark SQL");
-    assert_eq!(explicit_trim, b"parkSQ");
+    assert_eq!(default_trim, "Spark SQL");
+    assert_eq!(explicit_trim, "parkSQ");
 }

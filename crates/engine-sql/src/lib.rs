@@ -15607,15 +15607,8 @@ fn spark_ddl_type_name(data_type: &datafusion::arrow::datatypes::DataType) -> Re
 
     let nested =
         |field: &datafusion::arrow::datatypes::Field| spark_ddl_type_name(field.data_type());
-    let quote_field = |name: &str| {
-        if name.chars().enumerate().all(|(i, ch)| {
-            ch == '_' || ch.is_ascii_alphanumeric() && (i > 0 || !ch.is_ascii_digit())
-        }) {
-            name.to_string()
-        } else {
-            format!("`{}`", name.replace('`', "``"))
-        }
-    };
+    // Spark's `typeof` prints `catalogString`, which never quotes field names.
+    let quote_field = |name: &str| name.to_string();
 
     Ok(match data_type {
         DataType::Null => "void".to_string(),

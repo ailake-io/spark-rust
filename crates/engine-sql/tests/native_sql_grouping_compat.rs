@@ -1,9 +1,9 @@
 use std::collections::BTreeSet;
 
-use datafusion::arrow::array::{Array, Int32Array, Int64Array};
+use datafusion::arrow::array::{Array, Int8Array, Int32Array, Int64Array};
 use engine_sql::NativeSession;
 
-type GroupingRow = (Option<i32>, Option<i32>, i32, i32, i64, i64);
+type GroupingRow = (Option<i32>, Option<i32>, i8, i8, i64, i64);
 
 async fn grouping_rows(sql: &str) -> BTreeSet<GroupingRow> {
     let batches = NativeSession::new()
@@ -18,11 +18,11 @@ async fn grouping_rows(sql: &str) -> BTreeSet<GroupingRow> {
         assert_eq!(batch.num_columns(), 6);
         assert_eq!(
             batch.column(2).data_type(),
-            &datafusion::arrow::datatypes::DataType::Int32
+            &datafusion::arrow::datatypes::DataType::Int8
         );
         assert_eq!(
             batch.column(3).data_type(),
-            &datafusion::arrow::datatypes::DataType::Int32
+            &datafusion::arrow::datatypes::DataType::Int8
         );
         assert_eq!(
             batch.column(4).data_type(),
@@ -45,12 +45,12 @@ async fn grouping_rows(sql: &str) -> BTreeSet<GroupingRow> {
         let grouping_a = batch
             .column(2)
             .as_any()
-            .downcast_ref::<Int32Array>()
+            .downcast_ref::<Int8Array>()
             .unwrap();
         let grouping_b = batch
             .column(3)
             .as_any()
-            .downcast_ref::<Int32Array>()
+            .downcast_ref::<Int8Array>()
             .unwrap();
         let grouping_id = batch
             .column(4)

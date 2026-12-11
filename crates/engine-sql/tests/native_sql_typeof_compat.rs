@@ -26,7 +26,7 @@ async fn typeof_returns_spark_ddl_names_for_common_and_nested_types() {
         (4, "bigint"),
         (5, "float"),
         (6, "array<int>"),
-        (7, "struct<`odd name`:string,x:int>"),
+        (7, "struct<odd name:string,x:int>"),
     ] {
         let actual = batch
             .column(index)

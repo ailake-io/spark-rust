@@ -72,7 +72,9 @@ impl ScalarUDFImpl for TrimFunction {
             DataType::Utf8 | DataType::Null => Ok(DataType::Utf8),
             DataType::LargeUtf8 => Ok(DataType::LargeUtf8),
             DataType::Utf8View => Ok(DataType::Utf8View),
-            DataType::Binary | DataType::LargeBinary if self.name == "btrim" => Ok(source.clone()),
+            // Spark trims the bytes but returns STRING.
+            DataType::Binary if self.name == "btrim" => Ok(DataType::Utf8),
+            DataType::LargeBinary if self.name == "btrim" => Ok(DataType::LargeUtf8),
             other => Err(DataFusionError::Plan(format!(
                 "{} expects STRING, got {other}",
                 self.name
@@ -143,7 +145,7 @@ impl TrimFunction {
             });
         }
         let default = " ";
-        let output = match source_type {
+        let output: datafusion::arrow::array::ArrayRef = match source_type {
             DataType::Binary => {
                 let src = src.as_any().downcast_ref::<BinaryArray>().ok_or_else(|| {
                     DataFusionError::Internal("btrim received invalid Binary array".into())
@@ -296,6 +298,11 @@ impl TrimFunction {
                 Arc::new(out.finish()) as _
             }
             _ => unreachable!("return_type checked trim source"),
+        };
+        let output: datafusion::arrow::array::ArrayRef = if output.data_type() == &output_type {
+            output
+        } else {
+            datafusion::arrow::compute::cast(&output, &output_type)?
         };
         Ok(ColumnarValue::Array(output))
     }

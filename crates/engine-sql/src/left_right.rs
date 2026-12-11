@@ -52,6 +52,8 @@ impl ScalarUDFImpl for LeftRightFunction {
         let input = match input {
             DataType::Null => DataType::Utf8,
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => input.clone(),
+            // Spark's left/right on BINARY is a byte substring returning BINARY.
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView => DataType::Binary,
             other => {
                 return Err(DataFusionError::Plan(format!(
                     "{} expects STRING input, got {other}",
@@ -77,6 +79,7 @@ impl ScalarUDFImpl for LeftRightFunction {
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
                 length,
             ] if supported_length_type(length) => Ok(arg_types[0].clone()),
+            [DataType::Binary, length] if supported_length_type(length) => Ok(DataType::Binary),
             [input, length] => Err(DataFusionError::Plan(format!(
                 "{} expects STRING and an integral or STRING length, got {input} and {length}",
                 self.name
@@ -128,6 +131,20 @@ impl ScalarUDFImpl for LeftRightFunction {
                 continue;
             }
 
+            if let ScalarValue::Binary(Some(bytes)) = &input {
+                let length = match length.cast_to(&DataType::Int32)? {
+                    ScalarValue::Int32(Some(length)) => length.max(0) as usize,
+                    _ => 0,
+                };
+                let length = length.min(bytes.len());
+                let slice = if self.from_left {
+                    &bytes[..length]
+                } else {
+                    &bytes[bytes.len() - length..]
+                };
+                output.push(ScalarValue::Binary(Some(slice.to_vec())));
+                continue;
+            }
             let input = match input {
                 ScalarValue::Utf8(Some(value))
                 | ScalarValue::LargeUtf8(Some(value))

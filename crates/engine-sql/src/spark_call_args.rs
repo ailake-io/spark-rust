@@ -128,28 +128,34 @@ impl VisitorMut for CallArgsRewriter {
             self.changed = true;
             return ControlFlow::Continue(());
         }
+        // DataFusion plans `OVERLAY(... PLACING ...)` with its own STRING-only overlay.
+        if let Expr::Overlay {
+            expr,
+            overlay_what,
+            overlay_from,
+            overlay_for,
+        } = expression
+        {
+            let mut args = vec![
+                expr.as_ref().clone(),
+                overlay_what.as_ref().clone(),
+                overlay_from.as_ref().clone(),
+            ];
+            args.extend(overlay_for.as_deref().cloned());
+            *expression = crate::spark_dialect::call("overlay", args);
+            self.changed = true;
+            return ControlFlow::Continue(());
+        }
+        // A lambda body `(y, x)` is Spark's struct(y, x): fields named after the columns.
+        if let Expr::Lambda(lambda) = expression {
+            if let Expr::Tuple(values) = lambda.body.as_ref() {
+                lambda.body = Box::new(named_struct(values));
+                self.changed = true;
+            }
+        }
         if let Expr::Struct { values, fields } = expression {
             if fields.is_empty() {
-                let mut args = Vec::with_capacity(values.len() * 2);
-                for (index, value) in values.iter().enumerate() {
-                    let (field, value) = match value {
-                        Expr::Named { expr, name } => (name.value.clone(), expr.as_ref().clone()),
-                        Expr::Identifier(ident) => (ident.value.clone(), value.clone()),
-                        Expr::CompoundIdentifier(parts) => (
-                            parts
-                                .last()
-                                .map(|ident| ident.value.clone())
-                                .unwrap_or_default(),
-                            value.clone(),
-                        ),
-                        _ => (format!("col{}", index + 1), value.clone()),
-                    };
-                    args.push(Expr::Value(
-                        Value::SingleQuotedString(field).with_empty_span(),
-                    ));
-                    args.push(value);
-                }
-                *expression = crate::spark_dialect::call("named_struct", args);
+                *expression = named_struct(values);
                 self.changed = true;
             }
             return ControlFlow::Continue(());
@@ -321,4 +327,28 @@ fn alias_duplicate_items(select: &mut Select) -> bool {
         }
     }
     changed
+}
+
+/// Spark's `struct(...)` field names: aliases, column names, else `colN`.
+fn named_struct(values: &[Expr]) -> Expr {
+    let mut args = Vec::with_capacity(values.len() * 2);
+    for (index, value) in values.iter().enumerate() {
+        let (field, value) = match value {
+            Expr::Named { expr, name } => (name.value.clone(), expr.as_ref().clone()),
+            Expr::Identifier(ident) => (ident.value.clone(), value.clone()),
+            Expr::CompoundIdentifier(parts) => (
+                parts
+                    .last()
+                    .map(|ident| ident.value.clone())
+                    .unwrap_or_default(),
+                value.clone(),
+            ),
+            _ => (format!("col{}", index + 1), value.clone()),
+        };
+        args.push(Expr::Value(
+            Value::SingleQuotedString(field).with_empty_span(),
+        ));
+        args.push(value);
+    }
+    crate::spark_dialect::call("named_struct", args)
 }

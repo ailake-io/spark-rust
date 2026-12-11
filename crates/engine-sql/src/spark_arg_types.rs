@@ -52,6 +52,20 @@ fn implicit_decimal(data_type: &DataType) -> Option<(u8, i8)> {
 fn rewrite(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let type_of = |expr: &Expr| expr.get_type(schema).ok();
     match expr {
+        // ResolveGroupingFunction yields INT bits of `__grouping_id`; Spark's grouping is TINYINT.
+        Expr::Cast(cast)
+            if cast.field.data_type() == &DataType::Int32
+                && cast
+                    .expr
+                    .column_refs()
+                    .iter()
+                    .any(|column| column.name == "__grouping_id") =>
+        {
+            Ok(Transformed::yes(datafusion::logical_expr::cast(
+                *cast.expr,
+                DataType::Int8,
+            )))
+        }
         Expr::ScalarFunction(mut function)
             if function.name() == "rint"
                 && function.args.len() == 1
