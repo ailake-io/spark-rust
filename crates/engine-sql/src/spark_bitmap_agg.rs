@@ -7,7 +7,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::{ArrayRef, AsArray};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
-use datafusion::common::{Result, ScalarValue, exec_err, plan_err};
+use datafusion::common::{Result, ScalarValue, exec_err};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{Accumulator, AggregateUDFImpl, Signature, Volatility};
 
@@ -48,17 +48,8 @@ impl AggregateUDFImpl for BitmapAggFunction {
         &self.signature
     }
 
-    fn return_type(&self, args: &[DataType]) -> Result<DataType> {
-        let valid = match self.kind {
-            BitmapAgg::Construct => args[0].is_integer() || args[0] == DataType::Null,
-            _ => matches!(
-                args[0],
-                DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::Null
-            ),
-        };
-        if !valid {
-            return plan_err!("{} does not accept {}", self.name(), args[0]);
-        }
+    fn return_type(&self, _args: &[DataType]) -> Result<DataType> {
+        // Must not error: an Err here breaks planning of unrelated functions.
         Ok(DataType::Binary)
     }
 

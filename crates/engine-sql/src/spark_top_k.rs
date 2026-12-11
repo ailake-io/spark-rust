@@ -270,11 +270,11 @@ impl AggregateUDFImpl for TopKAggFunction {
     }
 
     fn return_type(&self, args: &[DataType]) -> Result<DataType> {
-        let max = if self.kind == TopKAgg::TopK { 3 } else { 2 };
-        if args.is_empty() || args.len() > max {
-            return plan_err!("{} does not accept {} arguments", self.name(), args.len());
-        }
-        let item = self.item_type(&args[0])?;
+        // Must not error: an Err here breaks planning of unrelated functions.
+        let item = args
+            .first()
+            .and_then(|input| self.item_type(input).ok())
+            .unwrap_or(DataType::Null);
         Ok(match self.kind {
             TopKAgg::TopK => result_type(&item),
             _ => DataType::Struct(sketch_fields(&item)),

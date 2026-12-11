@@ -7,7 +7,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int64Type};
-use datafusion::common::{DataFusionError, Result, ScalarValue, exec_err, plan_err};
+use datafusion::common::{DataFusionError, Result, ScalarValue, exec_err};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{Accumulator, AggregateUDFImpl, Signature, Volatility};
 
@@ -220,21 +220,9 @@ impl AggregateUDFImpl for CountMinSketchFunction {
         &self.signature
     }
 
-    fn return_type(&self, args: &[DataType]) -> Result<DataType> {
-        let supported = args[0].is_integer()
-            || matches!(
-                args[0],
-                DataType::Utf8
-                    | DataType::LargeUtf8
-                    | DataType::Utf8View
-                    | DataType::Binary
-                    | DataType::LargeBinary
-                    | DataType::BinaryView
-                    | DataType::Null
-            );
-        if !supported {
-            return plan_err!("count_min_sketch does not support {} input", args[0]);
-        }
+    fn return_type(&self, _args: &[DataType]) -> Result<DataType> {
+        // Must not error: an Err here breaks planning of unrelated functions.
+        // Unsupported inputs are rejected by the accumulator instead.
         Ok(DataType::Binary)
     }
 
@@ -286,6 +274,15 @@ impl Accumulator for CountMinAccumulator {
         let input = &values[0];
         if input.data_type() == &DataType::Null {
             return Ok(());
+        }
+        let supported = input.data_type().is_integer()
+            || matches!(
+                input.data_type(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Binary
+                    | DataType::LargeBinary | DataType::BinaryView
+            );
+        if !supported {
+            return exec_err!("count_min_sketch does not support {} input", input.data_type());
         }
         if input.data_type().is_integer() {
             for value in cast(input, &DataType::Int64)?

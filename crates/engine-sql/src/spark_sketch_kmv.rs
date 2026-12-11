@@ -13,7 +13,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BinaryArray, Float64Array, Int64Array};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
-use datafusion::common::{DataFusionError, Result, ScalarValue, exec_err, plan_err};
+use datafusion::common::{DataFusionError, Result, ScalarValue, exec_err};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{
     Accumulator, AggregateUDFImpl, ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature,
@@ -466,15 +466,8 @@ impl AggregateUDFImpl for SketchAggFunction {
         &self.signature
     }
 
-    fn return_type(&self, args: &[DataType]) -> Result<DataType> {
-        let required = if self.kind == AggKind::Build && is_tuple(self.family) {
-            2
-        } else {
-            1
-        };
-        if args.len() < required || args.len() > required + 2 {
-            return plan_err!("{} does not accept {} arguments", self.name, args.len());
-        }
+    fn return_type(&self, _args: &[DataType]) -> Result<DataType> {
+        // Must not error: an Err here breaks planning of unrelated functions.
         Ok(DataType::Binary)
     }
 

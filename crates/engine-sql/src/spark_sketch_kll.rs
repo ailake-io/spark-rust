@@ -11,7 +11,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BinaryArray};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float64Type};
-use datafusion::common::{DataFusionError, Result, ScalarValue, exec_err, plan_err};
+use datafusion::common::{DataFusionError, Result, ScalarValue, exec_err};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{
     Accumulator, AggregateUDFImpl, ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature,
@@ -301,10 +301,8 @@ impl AggregateUDFImpl for KllAggFunction {
         &self.signature
     }
 
-    fn return_type(&self, args: &[DataType]) -> Result<DataType> {
-        if args.is_empty() || args.len() > 2 {
-            return plan_err!("{} expects one or two arguments", self.name);
-        }
+    fn return_type(&self, _args: &[DataType]) -> Result<DataType> {
+        // Must not error: an Err here breaks planning of unrelated functions.
         Ok(DataType::Binary)
     }
 
