@@ -137,15 +137,31 @@ async fn connect_try_arithmetic_supports_calendar_intervals_natively() {
         .expect("Connect should resolve interval try arithmetic natively");
 
     let batch = &batches[0];
+    // try_divide on a generic month interval widens to INTERVAL YEAR TO
+    // MONTH in Spark; add/subtract/multiply keep the generic interval type.
+    assert_eq!(
+        batch.column(0).data_type(),
+        &DataType::Interval(datafusion::arrow::datatypes::IntervalUnit::YearMonth)
+    );
+    assert_eq!(
+        batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::IntervalYearMonthArray>()
+            .expect("divided month interval should be year-month")
+            .value(0),
+        1
+    );
     let calendar_interval_type =
         DataType::Interval(datafusion::arrow::datatypes::IntervalUnit::MonthDayNano);
-    for column in batch.columns().iter().take(4) {
+    for column in batch.columns().iter().skip(1).take(3) {
         assert_eq!(column.data_type(), &calendar_interval_type);
     }
     let values = batch
         .columns()
         .iter()
-        .take(4)
+        .skip(1)
+        .take(3)
         .map(|column| {
             column
                 .as_any()
@@ -155,18 +171,14 @@ async fn connect_try_arithmetic_supports_calendar_intervals_natively() {
         .collect::<Vec<_>>();
     assert_eq!(
         datafusion::arrow::datatypes::IntervalMonthDayNanoType::to_parts(values[0].value(0)),
-        (1, 0, 0)
-    );
-    assert_eq!(
-        datafusion::arrow::datatypes::IntervalMonthDayNanoType::to_parts(values[1].value(0)),
         (3, 0, 0)
     );
     assert_eq!(
-        datafusion::arrow::datatypes::IntervalMonthDayNanoType::to_parts(values[2].value(0)),
+        datafusion::arrow::datatypes::IntervalMonthDayNanoType::to_parts(values[1].value(0)),
         (4, 0, 0)
     );
     assert_eq!(
-        datafusion::arrow::datatypes::IntervalMonthDayNanoType::to_parts(values[3].value(0)),
+        datafusion::arrow::datatypes::IntervalMonthDayNanoType::to_parts(values[2].value(0)),
         (1, 0, 0)
     );
 
