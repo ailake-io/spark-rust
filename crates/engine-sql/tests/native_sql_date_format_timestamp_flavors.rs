@@ -36,7 +36,8 @@ async fn date_format_ntz_preserves_java_datetime_fields_and_rejects_zone_fields(
         Some("2024-03-05 21:07:09.123")
     );
 
-    let error = session
+    // Spark formats zone patterns on NTZ with the session timezone offset.
+    let batches = session
         .sql(
             "SELECT date_format(\
                 to_timestamp_ntz('2024-03-05 21:07:09', 'yyyy-MM-dd HH:mm:ss'), \
@@ -46,10 +47,9 @@ async fn date_format_ntz_preserves_java_datetime_fields_and_rejects_zone_fields(
         .expect("zone-pattern query should plan")
         .collect()
         .await
-        .expect_err("NTZ does not carry a timezone for XXX formatting");
-    assert!(
-        error
-            .to_string()
-            .contains("requires a timestamp with timezone")
+        .expect("NTZ zone-pattern formatting uses the session timezone");
+    assert_eq!(
+        string_at(batches[0].column(0).as_ref(), 0),
+        Some("2024-03-05 21:07:09 -08:00")
     );
 }
