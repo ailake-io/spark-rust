@@ -53,7 +53,8 @@ impl ScalarUDFImpl for RandStrFunction {
         }
         if !matches!(
             argument_types[0],
-            DataType::Int16 | DataType::Int32 | DataType::Null
+            // Bare integer literals reach here as BIGINT (see spark_typeof).
+            DataType::Int16 | DataType::Int32 | DataType::Int64 | DataType::Null
         ) {
             return Err(DataFusionError::Plan(format!(
                 "randstr length must be SMALLINT or INT, got {}",
@@ -165,7 +166,11 @@ impl ScalarUDFImpl for RandStrFunction {
 fn scalar_length(value: &ScalarValue) -> Result<usize> {
     let length = match value {
         // Spark treats a NULL length as zero after coercion to INT.
-        ScalarValue::Null | ScalarValue::Int16(None) | ScalarValue::Int32(None) => 0,
+        ScalarValue::Null
+        | ScalarValue::Int16(None)
+        | ScalarValue::Int32(None)
+        | ScalarValue::Int64(None) => 0,
+        ScalarValue::Int64(Some(value)) => *value,
         ScalarValue::Int16(Some(value)) => i64::from(*value),
         ScalarValue::Int32(Some(value)) => i64::from(*value),
         other => {
@@ -196,14 +201,40 @@ fn scalar_seed(value: &ScalarValue) -> Result<Option<i64>> {
 }
 
 /// Spark's `XORShiftRandom`, with Java Random's signed `nextInt()` result.
-struct SparkXorShiftRandom {
+pub(crate) struct SparkXorShiftRandom {
     seed: u64,
+    next_gaussian: Option<f64>,
 }
 
 impl SparkXorShiftRandom {
-    fn new(seed: i64) -> Self {
+    pub(crate) fn new(seed: i64) -> Self {
         Self {
             seed: spark_hash_seed(seed),
+            next_gaussian: None,
+        }
+    }
+
+    /// `java.util.Random.nextDouble`.
+    pub(crate) fn next_double(&mut self) -> f64 {
+        let high = u64::from(self.next(26)) << 27;
+        let low = u64::from(self.next(27));
+        (high + low) as f64 * (1.0 / (1_u64 << 53) as f64)
+    }
+
+    /// `java.util.Random.nextGaussian` (polar method, caches the pair).
+    pub(crate) fn next_gaussian(&mut self) -> f64 {
+        if let Some(value) = self.next_gaussian.take() {
+            return value;
+        }
+        loop {
+            let v1 = 2.0 * self.next_double() - 1.0;
+            let v2 = 2.0 * self.next_double() - 1.0;
+            let s = v1 * v1 + v2 * v2;
+            if s < 1.0 && s != 0.0 {
+                let multiplier = (-2.0 * s.ln() / s).sqrt();
+                self.next_gaussian = Some(v2 * multiplier);
+                return v1 * multiplier;
+            }
         }
     }
 

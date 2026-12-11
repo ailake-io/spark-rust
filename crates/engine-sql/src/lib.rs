@@ -78,6 +78,7 @@ mod spark_complex_string;
 mod spark_constants;
 mod spark_dialect;
 mod spark_division;
+mod spark_rand;
 mod spark_round_scale;
 mod spark_string_literals;
 mod spark_timestamp_cast;
@@ -17313,6 +17314,13 @@ impl NativeSession {
                     spark_round_scale::ScaledRounding::new(inner.as_ref().clone(), ceil),
                 ));
             }
+        }
+        // Deregister all first: dropping `random` also drops its `rand` alias.
+        for name in ["rand", "random", "randn"] {
+            context.deregister_udf(name);
+        }
+        for name in ["rand", "random", "randn"] {
+            context.register_udf(ScalarUDF::new_from_impl(spark_rand::SparkRand::new(name)));
         }
         for function in spark_constants::functions() {
             context.register_udf(function);

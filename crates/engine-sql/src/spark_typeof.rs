@@ -191,21 +191,26 @@ fn restore_bround_scale_literal(expression: &mut Expr, changed: &mut bool) {
     };
     // Arguments DataFusion reads as constants while planning (scale of
     // bround/ceil/floor, row count of stack) must stay bare literals.
-    let index = match function.name.to_string().to_ascii_lowercase().as_str() {
-        "bround" | "round" | "ceil" | "ceiling" | "floor" => 1,
-        "stack" => 0,
+    let indices: &[usize] = match function.name.to_string().to_ascii_lowercase().as_str() {
+        "bround" | "round" | "ceil" | "ceiling" | "floor" => &[1],
+        "randstr" => &[0, 1],
+        "rand" | "random" | "randn" => &[0],
+        "stack" => &[0],
+        "uniform" => &[0, 1, 2],
         _ => return,
     };
     let FunctionArguments::List(arguments) = &mut function.args else {
         return;
     };
-    let literal = match arguments.args.get(index) {
-        Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(value))) => bare_integer(value),
-        _ => None,
-    };
-    if let Some(literal) = literal {
-        arguments.args[index] = FunctionArg::Unnamed(FunctionArgExpr::Expr(literal));
-        *changed = true;
+    for &index in indices {
+        let literal = match arguments.args.get(index) {
+            Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(value))) => bare_integer(value),
+            _ => None,
+        };
+        if let Some(literal) = literal {
+            arguments.args[index] = FunctionArg::Unnamed(FunctionArgExpr::Expr(literal));
+            *changed = true;
+        }
     }
 }
 
