@@ -91,6 +91,7 @@ mod spark_string_literals;
 mod spark_timestamp_cast;
 mod spark_timestamp_types;
 mod spark_hash;
+mod spark_bitmap_agg;
 mod spark_typeof;
 mod spark_variant;
 mod spark_variant_rewrite;
@@ -17289,6 +17290,15 @@ impl NativeSession {
         context.register_udaf(AggregateUDF::new_from_impl(
             spark_variant::SchemaOfVariantAggFunction::new(),
         ));
+        for kind in [
+            spark_bitmap_agg::BitmapAgg::Construct,
+            spark_bitmap_agg::BitmapAgg::Or,
+            spark_bitmap_agg::BitmapAgg::And,
+        ] {
+            context.register_udaf(AggregateUDF::new_from_impl(
+                spark_bitmap_agg::BitmapAggFunction::new(kind),
+            ));
+        }
         for op in spark_variant::VariantOp::ALL {
             context.register_udf(ScalarUDF::new_from_impl(spark_variant::VariantFunction::new(op)));
         }
