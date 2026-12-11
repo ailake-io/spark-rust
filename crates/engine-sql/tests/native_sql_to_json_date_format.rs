@@ -79,6 +79,25 @@ async fn to_json_timestamp_format_supports_numeric_datetime_fields() {
 }
 
 #[tokio::test]
+async fn to_json_timestamp_format_applies_to_nested_timestamp_ltz() {
+    let session = NativeSession::new();
+    let batches = session
+        .sql("SELECT to_json(named_struct('time', to_timestamp('2015-08-26', 'yyyy-MM-dd')), map('timestampFormat', 'dd/MM/yyyy')) AS json")
+        .await
+        .expect("nested LTZ timestampFormat query should plan")
+        .collect()
+        .await
+        .expect("timestampFormat should format nested LTZ timestamps");
+
+    let result = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("JSON string output");
+    assert_eq!(result.value(0), r#"{"time":"26/08/2015"}"#);
+}
+
+#[tokio::test]
 async fn to_json_date_format_handles_zero_row_batches() {
     let session = NativeSession::new();
     let batches = session

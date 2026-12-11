@@ -11,7 +11,7 @@ use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::common::{Result, plan_err};
+use datafusion::common::{DFSchema, Result, plan_err};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::utils::merge_schema;
@@ -49,8 +49,11 @@ impl AnalyzerRule for SparkComplexStringRule {
                     {
                         return Ok(Transformed::no(expr));
                     }
+                    let interval_type = interval_type_marker(inner.as_ref(), &schema);
                     let formatted = Expr::ScalarFunction(ScalarFunction::new_udf(
-                        Arc::new(ScalarUDF::new_from_impl(ComplexToString::new())),
+                        Arc::new(ScalarUDF::new_from_impl(ComplexToString::new(
+                            interval_type,
+                        ))),
                         vec![inner.as_ref().clone()],
                     ));
                     let formatted = if data_type == &DataType::Utf8 {
@@ -67,6 +70,21 @@ impl AnalyzerRule for SparkComplexStringRule {
     }
 }
 
+fn interval_type_marker(expression: &Expr, schema: &DFSchema) -> Option<String> {
+    let Expr::Column(column) = expression else {
+        return None;
+    };
+    schema
+        .qualified_field_from_column(column)
+        .ok()
+        .and_then(|(_, field)| {
+            field
+                .metadata()
+                .get(crate::spark_interval_literal_rewrite::SPARK_INTERVAL_TYPE_METADATA)
+                .cloned()
+        })
+}
+
 fn is_complex(data_type: &DataType) -> bool {
     matches!(
         data_type,
@@ -81,12 +99,14 @@ fn is_complex(data_type: &DataType) -> bool {
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct ComplexToString {
     signature: Signature,
+    interval_type: Option<String>,
 }
 
 impl ComplexToString {
-    fn new() -> Self {
+    fn new(interval_type: Option<String>) -> Self {
         Self {
             signature: Signature::any(1, Volatility::Immutable),
+            interval_type,
         }
     }
 }
@@ -110,7 +130,18 @@ impl ScalarUDFImpl for ComplexToString {
         };
         let scalar = matches!(value, ColumnarValue::Scalar(_));
         let array = value.to_array(args.number_rows)?;
-        let strings: ArrayRef = Arc::new(StringArray::from(format_values(&array)?));
+        let timezone = args
+            .config_options
+            .execution
+            .time_zone
+            .as_ref()
+            .map(|timezone| timezone.to_string())
+            .unwrap_or_else(|| "UTC".to_owned());
+        let strings: ArrayRef = Arc::new(StringArray::from(format_values(
+            &array,
+            self.interval_type.as_deref(),
+            &timezone,
+        )?));
         if scalar {
             datafusion::common::ScalarValue::try_from_array(&strings, 0).map(ColumnarValue::Scalar)
         } else {
@@ -146,8 +177,43 @@ fn day_time_interval(nanos: i64) -> String {
     )
 }
 
+fn format_qualified_interval(
+    value: datafusion::arrow::datatypes::IntervalMonthDayNano,
+    interval_type: Option<&str>,
+) -> Option<String> {
+    match interval_type? {
+        "year" if value.months % 12 == 0 && value.days == 0 && value.nanoseconds == 0 => {
+            Some(format!("INTERVAL '{}' YEAR", value.months / 12))
+        }
+        "month" if value.days == 0 && value.nanoseconds == 0 => {
+            Some(format!("INTERVAL '{}' MONTH", value.months))
+        }
+        "second" if value.months == 0 => Some(second_interval(
+            i128::from(value.days) * 86_400_000_000_000 + i128::from(value.nanoseconds),
+        )),
+        _ => None,
+    }
+}
+
+fn second_interval(nanos: i128) -> String {
+    let sign = if nanos < 0 { "-" } else { "" };
+    let magnitude = nanos.unsigned_abs();
+    let seconds = magnitude / 1_000_000_000;
+    let fraction_nanos = (magnitude % 1_000_000_000) as u32;
+    let fraction = if fraction_nanos == 0 {
+        String::new()
+    } else {
+        format!(".{}", format!("{fraction_nanos:09}").trim_end_matches('0'))
+    };
+    format!("INTERVAL '{sign}{seconds:02}{fraction}' SECOND")
+}
+
 /// Each row as Spark prints it; `None` for NULL rows.
-fn format_values(array: &ArrayRef) -> Result<Vec<Option<String>>> {
+fn format_values(
+    array: &ArrayRef,
+    interval_type: Option<&str>,
+    timezone: &str,
+) -> Result<Vec<Option<String>>> {
     // ponytail: formats nested lists/maps row by row; batch the child once if this gets hot.
     let row = |index: usize, inner: Result<String>| -> Result<Option<String>> {
         if array.is_null(index) {
@@ -163,7 +229,8 @@ fn format_values(array: &ArrayRef) -> Result<Vec<Option<String>>> {
                 .map(|i| {
                     row(
                         i,
-                        format_values(&list.value(i)).map(|v| format!("[{}]", join(v))),
+                        format_values(&list.value(i), interval_type, timezone)
+                            .map(|v| format!("[{}]", join(v))),
                     )
                 })
                 .collect()
@@ -174,7 +241,8 @@ fn format_values(array: &ArrayRef) -> Result<Vec<Option<String>>> {
                 .map(|i| {
                     row(
                         i,
-                        format_values(&list.value(i)).map(|v| format!("[{}]", join(v))),
+                        format_values(&list.value(i), interval_type, timezone)
+                            .map(|v| format!("[{}]", join(v))),
                     )
                 })
                 .collect()
@@ -185,7 +253,8 @@ fn format_values(array: &ArrayRef) -> Result<Vec<Option<String>>> {
                 .map(|i| {
                     row(
                         i,
-                        format_values(&list.value(i)).map(|v| format!("[{}]", join(v))),
+                        format_values(&list.value(i), interval_type, timezone)
+                            .map(|v| format!("[{}]", join(v))),
                     )
                 })
                 .collect()
@@ -196,8 +265,8 @@ fn format_values(array: &ArrayRef) -> Result<Vec<Option<String>>> {
                 .map(|i| {
                     row(i, {
                         let entries = map.value(i);
-                        let keys = format_values(entries.column(0));
-                        let values = format_values(entries.column(1));
+                        let keys = format_values(entries.column(0), interval_type, timezone);
+                        let values = format_values(entries.column(1), interval_type, timezone);
                         keys.and_then(|keys| {
                             let pairs = keys
                                 .into_iter()
@@ -227,6 +296,8 @@ fn format_values(array: &ArrayRef) -> Result<Vec<Option<String>>> {
                 .zip(strings.as_string::<i32>().iter())
                 .map(|(value, text)| {
                     value.map(|v| match v.months {
+                        _ if interval_type.is_some() => format_qualified_interval(v, interval_type)
+                            .unwrap_or_else(|| text.unwrap_or_default().to_owned()),
                         // Day-time intervals (the only kind without months).
                         0 => day_time_interval(
                             i64::from(v.days) * 86_400_000_000_000 + v.nanoseconds,
@@ -247,12 +318,52 @@ fn format_values(array: &ArrayRef) -> Result<Vec<Option<String>>> {
                 .map(|value| value.map(day_time_interval))
                 .collect())
         }
+        DataType::Timestamp(unit, timezone_info) => {
+            use datafusion::arrow::datatypes::TimeUnit;
+
+            let values = match unit {
+                TimeUnit::Second => array
+                    .as_primitive::<datafusion::arrow::datatypes::TimestampSecondType>()
+                    .iter()
+                    .map(|value| value.map(|value| i128::from(value) * 1_000_000_000))
+                    .collect::<Vec<_>>(),
+                TimeUnit::Millisecond => array
+                    .as_primitive::<datafusion::arrow::datatypes::TimestampMillisecondType>()
+                    .iter()
+                    .map(|value| value.map(|value| i128::from(value) * 1_000_000))
+                    .collect::<Vec<_>>(),
+                TimeUnit::Microsecond => array
+                    .as_primitive::<datafusion::arrow::datatypes::TimestampMicrosecondType>()
+                    .iter()
+                    .map(|value| value.map(|value| i128::from(value) * 1_000))
+                    .collect::<Vec<_>>(),
+                TimeUnit::Nanosecond => array
+                    .as_primitive::<datafusion::arrow::datatypes::TimestampNanosecondType>()
+                    .iter()
+                    .map(|value| value.map(i128::from))
+                    .collect::<Vec<_>>(),
+            };
+            values
+                .into_iter()
+                .map(|value| {
+                    value
+                        .map(|nanos| {
+                            crate::spark_temporal_string::format_timestamp(
+                                nanos,
+                                timezone_info.is_some(),
+                                timezone,
+                            )
+                        })
+                        .transpose()
+                })
+                .collect()
+        }
         DataType::Struct(_) => {
             let fields = array
                 .as_struct()
                 .columns()
                 .iter()
-                .map(format_values)
+                .map(|field| format_values(field, interval_type, timezone))
                 .collect::<Result<Vec<_>>>()?;
             (0..array.len())
                 .map(|i| {

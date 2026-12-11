@@ -182,21 +182,23 @@ impl VisitorMut for SparkIntegerLiteralRewriter {
     }
 }
 
-/// Keep `bround`'s decimal scale as a bare literal so its UDF return-field
-/// callback can derive the Spark decimal precision and scale. Other integer
-/// literals still receive Spark's INT typing rewrite.
+/// Keep constant arguments that DataFusion's return-field callbacks inspect as
+/// bare literals. Other integer literals still receive Spark's INT typing
+/// rewrite.
 fn restore_bround_scale_literal(expression: &mut Expr, changed: &mut bool) {
     let Expr::Function(function) = expression else {
         return;
     };
     // Arguments DataFusion reads as constants while planning (scale of
-    // bround/ceil/floor, row count of stack) must stay bare literals.
+    // bround/ceil/floor, row count of stack, clock precision) must stay bare
+    // literals.
     let indices: &[usize] = match function.name.to_string().to_ascii_lowercase().as_str() {
         "bround" | "round" | "ceil" | "ceiling" | "floor" => &[1],
         "randstr" => &[0, 1],
         "rand" | "random" | "randn" => &[0],
         "stack" => &[0],
         "uniform" => &[0, 1, 2],
+        "current_time" | "localtime" => &[0],
         _ => return,
     };
     let FunctionArguments::List(arguments) = &mut function.args else {

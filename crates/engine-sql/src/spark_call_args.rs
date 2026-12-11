@@ -344,20 +344,40 @@ impl VisitorMut for AliasSubstituter<'_> {
     }
 }
 
+/// DataFusion names a CAST after its operand, so `CAST(x AS INT)` and
+/// `CAST(x AS BIGINT)` collide; this is the text DataFusion's name follows.
+fn name_key(expression: &Expr) -> String {
+    let mut stripped = expression.clone();
+    let _ = sqlparser::ast::visit_expressions_mut(&mut stripped, |expression| {
+        while let Expr::Cast { expr, .. } = expression {
+            *expression = expr.as_ref().clone();
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    stripped.to_string()
+}
+
 fn alias_duplicate_items(select: &mut Select) -> bool {
-    let mut seen = std::collections::HashMap::<String, usize>::new();
+    let mut keys = std::collections::HashSet::<String>::new();
+    let mut texts = std::collections::HashMap::<String, usize>::new();
     let mut changed = false;
     for item in &mut select.projection {
         let SelectItem::UnnamedExpr(expression) = item else {
             continue;
         };
         let text = expression.to_string();
-        let count = seen.entry(text.clone()).or_insert(0);
+        let count = texts.entry(text.clone()).or_insert(0);
         *count += 1;
-        if *count > 1 {
+        let collides = !keys.insert(name_key(expression));
+        if collides || *count > 1 {
+            let alias = if *count > 1 {
+                format!("{text}_{count}")
+            } else {
+                text.clone()
+            };
             *item = SelectItem::ExprWithAlias {
                 expr: expression.clone(),
-                alias: sqlparser::ast::Ident::with_quote('`', format!("{text}_{count}")),
+                alias: sqlparser::ast::Ident::with_quote('`', alias),
             };
             changed = true;
         }

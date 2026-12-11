@@ -1,5 +1,6 @@
 use datafusion::arrow::array::{Array, Int32Array, ListArray, MapArray, StringArray, StructArray};
 use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::util::display::array_value_to_string;
 use engine_sql::NativeSession;
 
 #[tokio::test]
@@ -207,6 +208,29 @@ async fn from_json_applies_spark_timestamp_ntz_format_option() {
         .downcast_ref::<datafusion::arrow::array::TimestampMicrosecondArray>()
         .expect("TIMESTAMP_NTZ should use Arrow microsecond timestamps");
     assert_eq!(timestamps.value(0), 1_709_210_096_000_000);
+}
+
+#[tokio::test]
+async fn from_json_timestamp_schema_matches_spark_ltz_type_and_text() {
+    let batches = NativeSession::new()
+        .sql(
+            "SELECT typeof(v), CAST(v AS STRING) FROM (SELECT from_json(\
+             '{\"time\":\"26/08/2015\"}', 'time Timestamp', \
+             map('timestampFormat', 'dd/MM/yyyy')) AS v)",
+        )
+        .await
+        .expect("TIMESTAMP schema should plan")
+        .collect()
+        .await
+        .expect("Spark timestampFormat should parse the local timestamp");
+    assert_eq!(
+        array_value_to_string(batches[0].column(0), 0).unwrap(),
+        "struct<time:timestamp>"
+    );
+    assert_eq!(
+        array_value_to_string(batches[0].column(1), 0).unwrap(),
+        "{2015-08-26 00:00:00}"
+    );
 }
 
 #[tokio::test]

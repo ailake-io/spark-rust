@@ -4,7 +4,7 @@
 
 use base64::Engine as _;
 use bigdecimal::{BigDecimal, RoundingMode};
-use chrono::NaiveDate;
+use chrono::{LocalResult, NaiveDate, NaiveDateTime, TimeZone};
 use datafusion::arrow::array::{
     Array, ArrayRef, BinaryBuilder, BooleanArray, Date32Array, Decimal128Array, Float32Array,
     Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeStringArray, ListArray,
@@ -41,7 +41,9 @@ struct JsonParseOptions {
     corrupt_record_column: String,
     date_format: Option<String>,
     time_format: Option<String>,
+    timestamp_format: Option<String>,
     timestamp_ntz_format: Option<String>,
+    session_timezone: Option<String>,
 }
 
 impl Default for JsonParseOptions {
@@ -58,7 +60,9 @@ impl Default for JsonParseOptions {
             corrupt_record_column: "_corrupt_record".to_owned(),
             date_format: None,
             time_format: None,
+            timestamp_format: None,
             timestamp_ntz_format: None,
+            session_timezone: None,
         }
     }
 }
@@ -74,6 +78,7 @@ pub enum JsonSchema {
     Double,
     Date,
     Binary,
+    TimestampLtz,
     TimestampNtz,
     Time { precision: u8 },
     Decimal { precision: u8, scale: u8 },
@@ -713,6 +718,75 @@ pub(crate) fn parse_json_timestamp_ntz(value: &str, format: Option<&str>) -> Opt
     timestamp.map(|timestamp| timestamp.and_utc().timestamp_micros())
 }
 
+pub(crate) fn parse_json_timestamp_ltz(
+    value: &str,
+    format: Option<&str>,
+    session_timezone: Option<&str>,
+) -> Option<i64> {
+    if let Some(format) = format {
+        if let Ok(timestamp) = chrono::DateTime::parse_from_str(value, format) {
+            return Some(timestamp.timestamp_micros());
+        }
+    } else if let Ok(timestamp) = chrono::DateTime::parse_from_rfc3339(value) {
+        return Some(timestamp.timestamp_micros());
+    }
+
+    let timestamp = if let Some(format) = format {
+        NaiveDateTime::parse_from_str(value, format)
+            .ok()
+            .or_else(|| {
+                NaiveDate::parse_from_str(value, format)
+                    .ok()
+                    .and_then(|date| date.and_hms_opt(0, 0, 0))
+            })
+    } else {
+        ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"]
+            .iter()
+            .find_map(|format| NaiveDateTime::parse_from_str(value, format).ok())
+    }?;
+    local_timestamp_micros(timestamp, session_timezone.unwrap_or("UTC"))
+}
+
+fn local_timestamp_micros(timestamp: NaiveDateTime, timezone: &str) -> Option<i64> {
+    if let Ok(timezone) = timezone.parse::<chrono_tz::Tz>() {
+        return match timezone.from_local_datetime(&timestamp) {
+            LocalResult::Single(value) => Some(value.timestamp_micros()),
+            LocalResult::Ambiguous(first, second) => {
+                Some(first.timestamp_micros().min(second.timestamp_micros()))
+            }
+            LocalResult::None => None,
+        };
+    }
+    let offset = parse_json_fixed_offset(timezone)?;
+    timestamp
+        .and_local_timezone(offset)
+        .single()
+        .map(|value| value.timestamp_micros())
+}
+
+fn parse_json_fixed_offset(timezone: &str) -> Option<chrono::FixedOffset> {
+    if matches!(timezone, "UTC" | "Etc/UTC" | "Z") {
+        return chrono::FixedOffset::east_opt(0);
+    }
+    let bytes = timezone.as_bytes();
+    if bytes.len() != 6 || !matches!(bytes[0], b'+' | b'-') || bytes[3] != b':' {
+        return None;
+    }
+    let hours = timezone[1..3].parse::<i32>().ok()?;
+    let minutes = timezone[4..6].parse::<i32>().ok()?;
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    let magnitude = hours
+        .checked_mul(3_600)?
+        .checked_add(minutes.checked_mul(60)?)?;
+    chrono::FixedOffset::east_opt(if bytes[0] == b'-' {
+        -magnitude
+    } else {
+        magnitude
+    })
+}
+
 fn parse_json_time(value: &str, precision: u8, format: Option<&str>) -> Option<i64> {
     use chrono::Timelike;
 
@@ -841,6 +915,16 @@ fn value_matches_schema(value: &Value, schema: &JsonSchema, options: &JsonParseO
                 .decode(value.as_bytes())
                 .is_ok()
         }),
+        JsonSchema::TimestampLtz => value
+            .as_str()
+            .and_then(|value| {
+                parse_json_timestamp_ltz(
+                    value,
+                    options.timestamp_format.as_deref(),
+                    options.session_timezone.as_deref(),
+                )
+            })
+            .is_some(),
         JsonSchema::TimestampNtz => value
             .as_str()
             .and_then(|value| {
@@ -886,6 +970,9 @@ pub fn arrow_data_type(schema: &JsonSchema) -> DataType {
         JsonSchema::Double => DataType::Float64,
         JsonSchema::Date => DataType::Date32,
         JsonSchema::Binary => DataType::Binary,
+        JsonSchema::TimestampLtz => {
+            DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::<str>::from("UTC")))
+        }
         JsonSchema::TimestampNtz => DataType::Timestamp(TimeUnit::Microsecond, None),
         JsonSchema::Time { precision } => DataType::Time64(if *precision > 6 {
             TimeUnit::Nanosecond
@@ -967,6 +1054,10 @@ fn make_arrow_array(data_type: &DataType, values: &[Value]) -> Result<ArrayRef, 
         ))),
         DataType::Timestamp(TimeUnit::Microsecond, None) => Ok(Arc::new(
             TimestampMicrosecondArray::from(values.iter().map(Value::as_i64).collect::<Vec<_>>()),
+        )),
+        DataType::Timestamp(TimeUnit::Microsecond, Some(timezone)) => Ok(Arc::new(
+            TimestampMicrosecondArray::from(values.iter().map(Value::as_i64).collect::<Vec<_>>())
+                .with_timezone_opt(Some(Arc::clone(timezone))),
         )),
         DataType::Time64(TimeUnit::Microsecond) => Ok(Arc::new(Time64MicrosecondArray::from(
             values.iter().map(Value::as_i64).collect::<Vec<_>>(),
@@ -1301,10 +1392,8 @@ impl FromJsonFunction {
                             },
                         )?,
                     );
-                } else if key.eq_ignore_ascii_case("timestampFormat")
-                    && parse_options.timestamp_ntz_format.is_none()
-                {
-                    parse_options.timestamp_ntz_format = Some(
+                } else if key.eq_ignore_ascii_case("timestampFormat") {
+                    parse_options.timestamp_format = Some(
                         crate::to_json::ToJsonFunction::timestamp_format_to_chrono(value).map_err(
                             |error| {
                                 DataFusionError::Execution(format!(
@@ -1468,11 +1557,21 @@ impl ScalarUDFImpl for FromJsonFunction {
             return Ok(ColumnarValue::Array(new_empty_array(&output_type)));
         }
 
-        let parse_options = if args.args.len() == 3 {
+        let mut parse_options = if args.args.len() == 3 {
             Self::parse_options(&args.args[2], rows)?
         } else {
             vec![JsonParseOptions::default(); rows]
         };
+        let session_timezone = args
+            .config_options
+            .execution
+            .time_zone
+            .as_ref()
+            .map(|timezone| timezone.to_string())
+            .unwrap_or_else(|| "UTC".to_owned());
+        for options in &mut parse_options {
+            options.session_timezone = Some(session_timezone.clone());
+        }
         let input = args.args[0].clone().into_array(rows)?;
         if input.get_array_memory_size() > MAX_INPUT_BYTES {
             return Err(DataFusionError::Execution(format!(
@@ -1597,6 +1696,16 @@ fn normalize_value(
             .and_then(|text| parse_json_date(text, options.date_format.as_deref()))
             .map(|days| Value::Number(Number::from(days))),
         JsonSchema::Binary => value.as_str().map(|text| Value::String(text.to_owned())),
+        JsonSchema::TimestampLtz => value
+            .as_str()
+            .and_then(|text| {
+                parse_json_timestamp_ltz(
+                    text,
+                    options.timestamp_format.as_deref(),
+                    options.session_timezone.as_deref(),
+                )
+            })
+            .map(|micros| Value::Number(Number::from(micros))),
         JsonSchema::TimestampNtz => value
             .as_str()
             .and_then(|text| {
@@ -1672,7 +1781,8 @@ impl<'a> DdlParser<'a> {
             "binary" => Ok(JsonSchema::Binary),
             // The engine stores TIMESTAMP as session-local wall time (UTC session),
             // the same Arrow type as TIMESTAMP_NTZ.
-            "timestamp_ntz" | "timestamp" | "timestamp_ltz" => Ok(JsonSchema::TimestampNtz),
+            "timestamp_ntz" => Ok(JsonSchema::TimestampNtz),
+            "timestamp" | "timestamp_ltz" => Ok(JsonSchema::TimestampLtz),
             "time" => {
                 self.skip_whitespace();
                 let precision = if self.peek_char() == Some('(') {

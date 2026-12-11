@@ -96,7 +96,11 @@ fn widen_values(values: Values) -> Result<LogicalPlan> {
     for (index, field) in values.schema.fields().iter().enumerate() {
         let mut types = Vec::with_capacity(rows.len());
         for row in &mut rows {
-            if let Expr::Cast(Cast { expr, field: target }) = &row[index] {
+            if let Expr::Cast(Cast {
+                expr,
+                field: target,
+            }) = &row[index]
+            {
                 let inner_type = expr.get_type(&empty)?;
                 if target.data_type() == field.data_type()
                     && (inner_type.is_floating() || is_decimal(&inner_type))

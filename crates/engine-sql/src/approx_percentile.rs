@@ -6,6 +6,7 @@
 //! values with the requested accuracy. It supports numeric, ANSI interval, and
 //! TIME Arrow inputs and one million non-NULL values per group.
 
+use std::collections::HashMap;
 use std::mem::size_of_val;
 use std::sync::Arc;
 
@@ -68,11 +69,26 @@ impl AggregateUDFImpl for SparkApproxPercentileFunction {
             .iter()
             .map(|field| field.data_type().clone())
             .collect::<Vec<_>>();
-        Ok(Arc::new(Field::new(
-            self.name(),
-            self.return_type(&types)?,
-            true,
-        )))
+        let interval_type = fields.first().and_then(|field| {
+            field
+                .metadata()
+                .get(crate::spark_interval_literal_rewrite::SPARK_INTERVAL_TYPE_METADATA)
+                .cloned()
+        });
+        let field = Field::new(self.name(), self.return_type(&types)?, true);
+        let field = if let Some(interval_type) = interval_type {
+            field.with_metadata(
+                [(
+                    crate::spark_interval_literal_rewrite::SPARK_INTERVAL_TYPE_METADATA.to_owned(),
+                    interval_type,
+                )]
+                .into_iter()
+                .collect::<HashMap<_, _>>(),
+            )
+        } else {
+            field
+        };
+        Ok(Arc::new(field))
     }
 
     fn simplify(

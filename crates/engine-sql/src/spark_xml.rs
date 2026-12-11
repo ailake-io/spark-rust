@@ -471,7 +471,14 @@ impl ScalarUDFImpl for FromXml {
             _ => return exec_err!("from_xml schema must be a constant STRING"),
         };
         let data_type = arrow_data_type(&schema);
-        let options = XmlOptions::from_map(args.args.get(2), "from_xml")?;
+        let mut options = XmlOptions::from_map(args.args.get(2), "from_xml")?;
+        options.values.session_timezone = args
+            .config_options
+            .execution
+            .time_zone
+            .as_ref()
+            .map(|timezone| timezone.to_string())
+            .or_else(|| Some("UTC".to_owned()));
         let scalar = matches!(args.args[0], ColumnarValue::Scalar(_));
         let input = args.args[0].to_array(args.number_rows)?;
         let input = input.as_string::<i32>();

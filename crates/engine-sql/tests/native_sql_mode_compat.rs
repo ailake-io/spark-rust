@@ -1,5 +1,15 @@
 use datafusion::arrow::array::{Array, Float64Array, Int32Array, StringArray};
+use datafusion::common::ScalarValue;
 use engine_sql::NativeSession;
+
+fn string_value(array: &dyn Array) -> String {
+    match ScalarValue::try_from_array(array, 0).expect("string scalar") {
+        ScalarValue::Utf8(Some(value))
+        | ScalarValue::LargeUtf8(Some(value))
+        | ScalarValue::Utf8View(Some(value)) => value,
+        value => panic!("expected string, received {value:?}"),
+    }
+}
 
 #[tokio::test]
 async fn mode_ignores_nulls_and_deterministic_ties_choose_lowest_value() {
@@ -146,4 +156,24 @@ async fn mode_uses_spark_order_when_nan_ties_with_a_number() {
     // Spark considers NaN greater than finite numbers; deterministic mode picks
     // the lowest tied value, so 5.0 wins over NaN.
     assert_eq!(value.value(0), 5.0);
+}
+
+#[tokio::test]
+async fn mode_preserves_month_interval_type_and_string_format() {
+    let query = NativeSession::new()
+        .sql(
+            "SELECT typeof(c0), CAST(c0 AS STRING) FROM ( \
+                SELECT mode(value) FROM VALUES \
+                    (INTERVAL '0' MONTH), (INTERVAL '10' MONTH), (INTERVAL '10' MONTH) AS t(value) \
+            ) AS t(c0)",
+        )
+        .await
+        .expect("interval mode SQL should plan");
+    let batches = query
+        .collect()
+        .await
+        .expect("interval mode SQL should execute");
+    let batch = &batches[0];
+    assert_eq!(string_value(batch.column(0)), "interval month");
+    assert_eq!(string_value(batch.column(1)), "INTERVAL '10' MONTH");
 }

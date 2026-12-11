@@ -13,7 +13,8 @@ use datafusion::logical_expr::{
 };
 
 use crate::from_json_schema::{
-    JsonSchema, arrow_data_type, parse_json_date, parse_json_timestamp_ntz, parse_spark_json_schema,
+    JsonSchema, arrow_data_type, parse_json_date, parse_json_timestamp_ltz,
+    parse_json_timestamp_ntz, parse_spark_json_schema,
 };
 use crate::to_json::ToJsonFunction;
 
@@ -22,6 +23,7 @@ pub(crate) struct CsvOptions {
     separator: Option<char>,
     pub(crate) date_format: Option<String>,
     pub(crate) timestamp_format: Option<String>,
+    pub(crate) session_timezone: Option<String>,
 }
 
 impl CsvOptions {
@@ -150,6 +152,14 @@ pub(crate) fn parse_field(
             parse_json_timestamp_ntz(trimmed, options.timestamp_format.as_deref()),
             None,
         ),
+        JsonSchema::TimestampLtz => ScalarValue::TimestampMicrosecond(
+            parse_json_timestamp_ltz(
+                trimmed,
+                options.timestamp_format.as_deref(),
+                options.session_timezone.as_deref(),
+            ),
+            Some(Arc::<str>::from("UTC")),
+        ),
         _ => ScalarValue::Utf8(Some(trimmed.to_owned()))
             .cast_to(&data_type)
             .or_else(|_| ScalarValue::try_from(&data_type))?,
@@ -204,7 +214,14 @@ impl ScalarUDFImpl for FromCsv {
             ColumnarValue::Scalar(value) => csv_schema(Some(value))?,
             _ => return exec_err!("from_csv schema must be a constant STRING"),
         };
-        let options = CsvOptions::from_map(args.args.get(2), "from_csv")?;
+        let mut options = CsvOptions::from_map(args.args.get(2), "from_csv")?;
+        options.session_timezone = args
+            .config_options
+            .execution
+            .time_zone
+            .as_ref()
+            .map(|timezone| timezone.to_string())
+            .or_else(|| Some("UTC".to_owned()));
         let scalar = matches!(args.args[0], ColumnarValue::Scalar(_));
         let input = args.args[0].to_array(args.number_rows)?;
         let input = datafusion::arrow::compute::cast(&input, &DataType::Utf8)?;

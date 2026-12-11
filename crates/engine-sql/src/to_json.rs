@@ -595,7 +595,9 @@ impl ScalarUDFImpl for ToJsonFunction {
                     options = options.with_date_format(format.clone());
                 }
                 if let Some(format) = timestamp_format {
-                    options = options.with_timestamp_format(format.clone());
+                    options = options
+                        .with_timestamp_format(format.clone())
+                        .with_timestamp_tz_format(format.clone());
                 }
                 options
             },
@@ -627,7 +629,9 @@ impl ScalarUDFImpl for ToJsonFunction {
                     options = options.with_date_format(format);
                 }
                 if let Some(format) = timestamp_format {
-                    options = options.with_timestamp_format(format);
+                    options = options
+                        .with_timestamp_format(format.clone())
+                        .with_timestamp_tz_format(format);
                 }
                 let mut encoder = make_encoder(&input_field, input.as_ref(), &options)?;
                 encoder.encode(row, &mut buffer);

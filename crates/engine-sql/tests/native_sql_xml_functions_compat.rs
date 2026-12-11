@@ -105,6 +105,19 @@ async fn xml_entity_definitions_are_not_expanded() {
 }
 
 #[tokio::test]
+async fn from_xml_timestamp_schema_matches_spark_ltz_type_and_text() {
+    assert_eq!(
+        first_row(
+            "SELECT typeof(v), CAST(v AS STRING) FROM (SELECT from_xml(\
+             '<p><time>26/08/2015</time></p>', 'time Timestamp', \
+             map('timestampFormat', 'dd/MM/yyyy')) AS v)"
+        )
+        .await,
+        ["struct<time:timestamp>", "{2015-08-26 00:00:00}"]
+    );
+}
+
+#[tokio::test]
 async fn deeply_nested_xml_is_rejected_without_overflowing_the_stack() {
     let xml = format!("{}{}", "<a>".repeat(100_000), "</a>".repeat(100_000));
     for function in ["schema_of_xml('{xml}')", "xpath_string('{xml}', 'a')"] {

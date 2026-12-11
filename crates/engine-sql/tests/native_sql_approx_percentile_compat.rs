@@ -1,8 +1,18 @@
 use datafusion::arrow::array::{Array, Int32Array, ListArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::ScalarValue;
 use engine_sql::NativeSession;
 use std::sync::Arc;
+
+fn string_value(array: &dyn Array) -> String {
+    match ScalarValue::try_from_array(array, 0).expect("string scalar") {
+        ScalarValue::Utf8(Some(value))
+        | ScalarValue::LargeUtf8(Some(value))
+        | ScalarValue::Utf8View(Some(value)) => value,
+        value => panic!("expected string, received {value:?}"),
+    }
+}
 
 #[tokio::test]
 async fn approximate_percentile_aliases_support_scalars_arrays_and_nulls() {
@@ -87,11 +97,15 @@ async fn approximate_percentile_supports_time_and_preserves_array_element_type()
 
     let batch = &batches[0];
     let expected_element_type =
-        DataType::Time64(datafusion::arrow::datatypes::TimeUnit::Nanosecond);
-    assert!(matches!(
-        batch.column(0).data_type(),
-        DataType::List(field) if field.data_type() == &expected_element_type && !field.is_nullable()
-    ));
+        DataType::Time64(datafusion::arrow::datatypes::TimeUnit::Microsecond);
+    assert!(
+        matches!(
+            batch.column(0).data_type(),
+            DataType::List(field) if field.data_type() == &expected_element_type && !field.is_nullable()
+        ),
+        "unexpected TIME percentile result type: {:?}",
+        batch.column(0).data_type()
+    );
     let values = batch
         .column(0)
         .as_any()
@@ -100,10 +114,10 @@ async fn approximate_percentile_supports_time_and_preserves_array_element_type()
     let times = values
         .values()
         .as_any()
-        .downcast_ref::<datafusion::arrow::array::Time64NanosecondArray>()
+        .downcast_ref::<datafusion::arrow::array::Time64MicrosecondArray>()
         .expect("TIME percentile array should preserve TIME values");
-    assert_eq!(times.value(0), 1_000_000_000);
-    assert_eq!(times.value(1), 10_000_000_000);
+    assert_eq!(times.value(0), 1_000_000);
+    assert_eq!(times.value(1), 10_000_000);
 }
 
 #[tokio::test]
@@ -120,12 +134,16 @@ async fn approximate_percentile_preserves_year_month_interval_values() {
         .expect("year-month interval percentile should execute");
 
     let batch = &batches[0];
-    assert!(matches!(
-        batch.column(0).data_type(),
-        DataType::List(field)
-            if field.data_type() == &DataType::Interval(datafusion::arrow::datatypes::IntervalUnit::MonthDayNano)
-                && !field.is_nullable()
-    ));
+    assert!(
+        matches!(
+            batch.column(0).data_type(),
+            DataType::List(field)
+                if field.data_type() == &DataType::Interval(datafusion::arrow::datatypes::IntervalUnit::YearMonth)
+                    && !field.is_nullable()
+        ),
+        "unexpected interval percentile result type: {:?}",
+        batch.column(0).data_type()
+    );
     let values = batch
         .column(0)
         .as_any()
@@ -135,16 +153,12 @@ async fn approximate_percentile_preserves_year_month_interval_values() {
     assert_eq!(
         datafusion::common::ScalarValue::try_from_array(&interval_values, 0)
             .expect("first year-month interval should be readable"),
-        datafusion::common::ScalarValue::IntervalMonthDayNano(Some(
-            datafusion::arrow::datatypes::IntervalMonthDayNanoType::make_value(1, 0, 0)
-        ))
+        datafusion::common::ScalarValue::IntervalYearMonth(Some(1))
     );
     assert_eq!(
         datafusion::common::ScalarValue::try_from_array(&interval_values, 1)
             .expect("last year-month interval should be readable"),
-        datafusion::common::ScalarValue::IntervalMonthDayNano(Some(
-            datafusion::arrow::datatypes::IntervalMonthDayNanoType::make_value(3, 0, 0)
-        ))
+        datafusion::common::ScalarValue::IntervalYearMonth(Some(3))
     );
 }
 
@@ -276,4 +290,33 @@ async fn approximate_percentile_rejects_invalid_percentage_and_accuracy() {
         };
         assert!(result.is_err(), "expected execution error for {source}");
     }
+}
+
+#[tokio::test]
+async fn approximate_percentile_preserves_qualified_interval_types_and_strings() {
+    let batches = NativeSession::new()
+        .sql(
+            "SELECT typeof(c0), CAST(c0 AS STRING), typeof(c1), CAST(c1 AS STRING) FROM ( \
+                SELECT approx_percentile(months, 0.5, 100), \
+                       percentile_approx(seconds, array(0.5, 0.7), 100) \
+                FROM VALUES \
+                    (INTERVAL '0' MONTH, INTERVAL '0' SECOND), \
+                    (INTERVAL '1' MONTH, INTERVAL '1' SECOND), \
+                    (INTERVAL '2' MONTH, INTERVAL '2' SECOND), \
+                    (INTERVAL '10' MONTH, INTERVAL '10' SECOND) AS input(months, seconds) \
+            ) AS t(c0, c1)",
+        )
+        .await
+        .expect("interval percentile wrapper should plan")
+        .collect()
+        .await
+        .expect("interval percentile wrapper should execute");
+    let batch = &batches[0];
+    assert_eq!(string_value(batch.column(0)), "interval month");
+    assert_eq!(string_value(batch.column(1)), "INTERVAL '1' MONTH");
+    assert_eq!(string_value(batch.column(2)), "array<interval second>");
+    assert_eq!(
+        string_value(batch.column(3)),
+        "[INTERVAL '01' SECOND, INTERVAL '02' SECOND]"
+    );
 }

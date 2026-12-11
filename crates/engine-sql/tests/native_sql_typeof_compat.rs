@@ -36,3 +36,26 @@ async fn typeof_returns_spark_ddl_names_for_common_and_nested_types() {
         assert_eq!(actual.value(0), expected, "column {index}");
     }
 }
+
+#[tokio::test]
+async fn typeof_reports_generic_interval_for_make_interval_functions() {
+    let batches = NativeSession::new()
+        .sql(
+            "SELECT typeof(make_interval(1, 2)), typeof(c0), typeof(c1) FROM ( \
+                SELECT make_interval(1, 2), try_make_interval(1, 2) \
+            ) AS t(c0, c1)",
+        )
+        .await
+        .expect("interval typeof query should plan")
+        .collect()
+        .await
+        .expect("interval typeof query should execute");
+    let batch = &batches[0];
+    for column in batch.columns() {
+        let type_name = column
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("typeof string output");
+        assert_eq!(type_name.value(0), "interval");
+    }
+}

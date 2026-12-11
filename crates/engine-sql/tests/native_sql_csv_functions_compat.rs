@@ -26,11 +26,11 @@ async fn csv_functions_match_spark() {
     );
     assert_eq!(
         first_row(
-            "SELECT v.time FROM (SELECT from_csv('26/08/2015', 'time Timestamp', \
+            "SELECT CAST(v.time AS STRING) FROM (SELECT from_csv('26/08/2015', 'time Timestamp', \
              map('timestampFormat', 'dd/MM/yyyy')) AS v)"
         )
         .await,
-        ["2015-08-26T00:00:00"]
+        ["2015-08-26 00:00:00"]
     );
     assert_eq!(
         first_row(
@@ -52,4 +52,16 @@ async fn to_csv_rejects_an_invalid_format_without_panicking() {
         .collect()
         .await;
     assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn from_csv_timestamp_schema_matches_spark_ltz_type_and_text() {
+    assert_eq!(
+        first_row(
+            "SELECT typeof(v), CAST(v AS STRING) FROM (SELECT from_csv(\
+             '26/08/2015', 'time Timestamp', map('timestampFormat', 'dd/MM/yyyy')) AS v)"
+        )
+        .await,
+        ["struct<time:timestamp>", "{2015-08-26 00:00:00}"]
+    );
 }
