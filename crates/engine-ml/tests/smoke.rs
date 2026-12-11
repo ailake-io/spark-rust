@@ -142,6 +142,55 @@ fn normalizer_scales_to_unit_norms() {
 }
 
 #[test]
+fn string_indexer_model_persistence_round_trip() {
+    let indexer =
+        StringIndexer::new("label", "idx").unwrap().with_handle_invalid(
+            engine_ml::StringIndexerHandleInvalid::Keep,
+        );
+    let model = indexer.fit(&[
+        Some("b".to_owned()),
+        Some("a".to_owned()),
+        Some("b".to_owned()),
+    ]);
+    let dir = std::env::temp_dir().join(format!(
+        "spark_rust_string_indexer_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    model.save(&dir).unwrap();
+    let loaded = engine_ml::StringIndexerModel::load(&dir).unwrap();
+    assert_eq!(loaded.labels(), model.labels());
+    assert_eq!(loaded.input_col(), "label");
+    assert_eq!(loaded.output_col(), "idx");
+    assert_eq!(loaded.handle_invalid(), engine_ml::StringIndexerHandleInvalid::Keep);
+    assert_eq!(
+        loaded.transform(&[Some("a".to_owned())]).unwrap(),
+        model.transform(&[Some("a".to_owned())]).unwrap()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn string_indexer_model_loads_spark_4_3_0_fixture() {
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/string_indexer_model_4_3_0"
+    );
+    let loaded = engine_ml::StringIndexerModel::load(fixture).unwrap();
+    assert_eq!(loaded.labels(), ["a", "b"]);
+    assert_eq!(loaded.input_col(), "label");
+    assert_eq!(loaded.output_col(), "idx");
+    assert_eq!(
+        loaded.handle_invalid(),
+        engine_ml::StringIndexerHandleInvalid::Error
+    );
+    assert_eq!(
+        loaded.transform(&[Some("b".to_owned())]).unwrap(),
+        [1.0]
+    );
+}
+
+#[test]
 fn imputer_fills_nan_with_fitted_mean() {
     let imputer = Imputer::new(ImputationStrategy::Mean);
     let model = imputer

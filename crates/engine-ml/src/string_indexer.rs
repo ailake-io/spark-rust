@@ -1,11 +1,21 @@
 //! Local Rust core for Spark ML `StringIndexer` / `StringIndexerModel`.
 //!
 //! This models one string input column over in-memory nullable values. It does
-//! not implement Spark's Dataset/schema, metadata, persistence, or casting of
-//! non-string SQL values.
+//! not implement Spark's Dataset/schema or casting of non-string SQL values.
+//! `StringIndexerModel` save/load use Spark's on-disk layout (a `metadata`
+//! JSON part file plus a `data` parquet part with `labelsArray`), readable
+//! by Spark 4.3.0 itself.
 
 use std::collections::HashMap;
 use std::fmt;
+use std::path::Path;
+use std::sync::Arc;
+
+use arrow::array::{Array, ArrayRef, ListArray, StringArray};
+use arrow::datatypes::{DataType, Field, Schema};
+use arrow::record_batch::RecordBatch;
+use parquet::arrow::ArrowWriter;
+use parquet::file::properties::WriterProperties;
 
 /// Spark's invalid-value handling modes for `StringIndexer`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -34,6 +44,7 @@ pub enum StringIndexerOrder {
 /// Local configuration for fitting a single-column `StringIndexer`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StringIndexer {
+    uid: String,
     input_col: String,
     output_col: String,
     handle_invalid: StringIndexerHandleInvalid,
@@ -43,10 +54,32 @@ pub struct StringIndexer {
 /// Fitted labels and local transform configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StringIndexerModel {
+    uid: String,
     labels: Vec<String>,
     input_col: String,
     output_col: String,
     handle_invalid: StringIndexerHandleInvalid,
+}
+
+fn generate_uid() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0)
+        ^ (u64::from(std::process::id())).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let alphabet = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let mut state = seed;
+    let mut suffix = String::with_capacity(12);
+    for _ in 0..12 {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        suffix.push(alphabet[(z % 62) as usize] as char);
+    }
+    format!("StringIndexer_{suffix}")
 }
 
 /// Errors from the local StringIndexer core.
@@ -56,6 +89,11 @@ pub enum StringIndexerError {
     SameInputOutputColumn,
     InvalidValue { row: usize, value: Option<String> },
     IndexOutOfRange(usize),
+    Persistence(String),
+}
+
+fn persistence_error(context: &str, error: impl fmt::Display) -> StringIndexerError {
+    StringIndexerError::Persistence(format!("{context}: {error}"))
 }
 
 impl fmt::Display for StringIndexerError {
@@ -79,6 +117,7 @@ impl fmt::Display for StringIndexerError {
                 f,
                 "StringIndexer label index {index} cannot be represented as f64"
             ),
+            Self::Persistence(detail) => write!(f, "StringIndexer persistence failed: {detail}"),
         }
     }
 }
@@ -101,6 +140,7 @@ impl StringIndexer {
         let output_col = output_col.into();
         validate_columns(&input_col, &output_col)?;
         Ok(Self {
+            uid: generate_uid(),
             input_col,
             output_col,
             handle_invalid: StringIndexerHandleInvalid::default(),
@@ -159,6 +199,7 @@ impl StringIndexer {
             StringIndexerOrder::AlphabetDesc => labels.sort_by(|a, b| b.cmp(a)),
         }
         StringIndexerModel {
+            uid: self.uid.clone(),
             labels,
             input_col: self.input_col.clone(),
             output_col: self.output_col.clone(),
@@ -212,6 +253,279 @@ impl StringIndexerModel {
             }
         }
         Ok(output)
+    }
+
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    fn handle_invalid_name(&self) -> &'static str {
+        match self.handle_invalid {
+            StringIndexerHandleInvalid::Error => "error",
+            StringIndexerHandleInvalid::Skip => "skip",
+            StringIndexerHandleInvalid::Keep => "keep",
+        }
+    }
+
+    /// Write this model in Spark 4.3.0's layout: `metadata/part-*.txt`
+    /// (one JSON line) and `data/part-*.parquet` with a single
+    /// `labelsArray: array<array<string>>` row.
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), StringIndexerError> {
+        let root = path.as_ref();
+        let metadata_dir = root.join("metadata");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&metadata_dir)
+            .map_err(|error| persistence_error("create metadata dir", error))?;
+        std::fs::create_dir_all(&data_dir)
+            .map_err(|error| persistence_error("create data dir", error))?;
+
+        let mut param_map = serde_json::Map::new();
+        param_map.insert(
+            "inputCol".to_string(),
+            serde_json::Value::String(self.input_col.clone()),
+        );
+        param_map.insert(
+            "outputCol".to_string(),
+            serde_json::Value::String(self.output_col.clone()),
+        );
+        if self.handle_invalid != StringIndexerHandleInvalid::Error {
+            param_map.insert(
+                "handleInvalid".to_string(),
+                serde_json::Value::String(self.handle_invalid_name().to_string()),
+            );
+        }
+        let mut default_map = serde_json::Map::new();
+        default_map.insert(
+            "handleInvalid".to_string(),
+            serde_json::Value::String("error".to_string()),
+        );
+        default_map.insert(
+            "outputCol".to_string(),
+            serde_json::Value::String(format!("{}__output", self.uid)),
+        );
+        default_map.insert(
+            "stringOrderType".to_string(),
+            serde_json::Value::String("frequencyDesc".to_string()),
+        );
+        let timestamp_millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0);
+        let metadata = serde_json::json!({
+            "class": "org.apache.spark.ml.feature.StringIndexerModel",
+            "timestamp": timestamp_millis,
+            "sparkVersion": "4.3.0",
+            "uid": self.uid,
+            "paramMap": param_map,
+            "defaultParamMap": default_map,
+        });
+        let metadata_path =
+            metadata_dir.join("part-00000-00000000-0000-0000-0000-000000000000-c000.txt");
+        std::fs::write(&metadata_path, format!("{}\n", metadata.to_string()))
+            .map_err(|error| persistence_error("write metadata", error))?;
+        std::fs::write(metadata_dir.join("_SUCCESS"), [])
+            .map_err(|error| persistence_error("write metadata _SUCCESS", error))?;
+
+        let inner_field = Field::new(
+            "element",
+            DataType::List(Arc::new(Field::new("element", DataType::Utf8, true))),
+            true,
+        );
+        let mut schema_metadata = std::collections::HashMap::new();
+        schema_metadata.insert("org.apache.spark.version".to_string(), "4.3.0".to_string());
+        schema_metadata.insert(
+            "org.apache.spark.sql.parquet.row.metadata".to_string(),
+            "{\"type\":\"struct\",\"fields\":[{\"name\":\"labelsArray\",\"type\":{\"type\":\"array\",\"elementType\":{\"type\":\"array\",\"elementType\":\"string\",\"containsNull\":true},\"containsNull\":true},\"nullable\":true,\"metadata\":{}}]}".to_string(),
+        );
+        let schema = Schema::new_with_metadata(
+            vec![Field::new(
+                "labelsArray",
+                DataType::List(Arc::new(inner_field.clone())),
+                true,
+            )],
+            schema_metadata,
+        );
+        let inner_offsets = arrow::buffer::OffsetBuffer::new(arrow::buffer::ScalarBuffer::new(
+            vec![0_i32, self.labels.len() as i32].into(),
+            0,
+            2,
+        ));
+        let inner_array = ListArray::new(
+            Arc::new(Field::new("element", DataType::Utf8, true)),
+            inner_offsets,
+            Arc::new(StringArray::from(
+                self.labels
+                    .iter()
+                    .map(|label| Some(label.as_str()))
+                    .collect::<Vec<_>>(),
+            )) as ArrayRef,
+            None,
+        );
+        let outer_offsets = arrow::buffer::OffsetBuffer::new(arrow::buffer::ScalarBuffer::new(
+            vec![0_i32, 1_i32].into(),
+            0,
+            2,
+        ));
+        let outer_field = Arc::new(Field::new(
+            "element",
+            DataType::List(Arc::new(Field::new("element", DataType::Utf8, true))),
+            true,
+        ));
+        let outer_array = ListArray::new(
+            outer_field,
+            outer_offsets,
+            Arc::new(inner_array) as ArrayRef,
+            None,
+        );
+        let batch = RecordBatch::try_new(
+            Arc::new(schema.clone()),
+            vec![Arc::new(outer_array) as ArrayRef],
+        )
+        .map_err(|error| persistence_error("build data batch", error))?;
+        let data_path =
+            data_dir.join("part-00000-00000000-0000-0000-0000-000000000000-c000.parquet");
+        let file = std::fs::File::create(&data_path)
+            .map_err(|error| persistence_error("create data file", error))?;
+        let mut writer = ArrowWriter::try_new(
+            file,
+            Arc::new(schema),
+            Some(WriterProperties::builder().build()),
+        )
+        .map_err(|error| persistence_error("create parquet writer", error))?;
+        writer
+            .write(&batch)
+            .map_err(|error| persistence_error("write parquet", error))?;
+        writer
+            .close()
+            .map_err(|error| persistence_error("close parquet writer", error))?;
+        std::fs::write(data_dir.join("_SUCCESS"), [])
+            .map_err(|error| persistence_error("write data _SUCCESS", error))?;
+        Ok(())
+    }
+
+    /// Load a model written by Spark 4.3.0 (or by `save` above).
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, StringIndexerError> {
+        let root = path.as_ref();
+        let metadata_dir = root.join("metadata");
+        let mut metadata_files: Vec<_> = std::fs::read_dir(&metadata_dir)
+            .map_err(|error| persistence_error("read metadata dir", error))?
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension().is_some_and(|ext| ext == "txt")
+                    && path
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("part-"))
+            })
+            .collect();
+        metadata_files.sort();
+        let metadata_path = metadata_files
+            .first()
+            .ok_or_else(|| persistence_error("load", "no metadata part file found"))?;
+        let metadata_text = std::fs::read_to_string(metadata_path)
+            .map_err(|error| persistence_error("read metadata", error))?;
+        let first_line = metadata_text
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .ok_or_else(|| persistence_error("load", "empty metadata"))?;
+        let metadata: serde_json::Value = serde_json::from_str(first_line)
+            .map_err(|error| persistence_error("parse metadata", error))?;
+        if metadata.get("class").and_then(|c| c.as_str())
+            != Some("org.apache.spark.ml.feature.StringIndexerModel")
+        {
+            return Err(persistence_error(
+                "load",
+                format!("unexpected model class in {}", metadata_path.display()),
+            ));
+        }
+        let param = |key: &str| {
+            metadata
+                .get("paramMap")
+                .and_then(|map| map.get(key))
+                .or_else(|| metadata.get("defaultParamMap").and_then(|map| map.get(key)))
+                .and_then(|value| value.as_str())
+                .map(str::to_owned)
+        };
+        let uid = metadata
+            .get("uid")
+            .and_then(|value| value.as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(generate_uid);
+        let input_col =
+            param("inputCol").ok_or_else(|| persistence_error("load", "missing inputCol param"))?;
+        let output_col = param("outputCol").unwrap_or_else(|| format!("{uid}__output"));
+        let handle_invalid = match param("handleInvalid").as_deref() {
+            Some("skip") => StringIndexerHandleInvalid::Skip,
+            Some("keep") => StringIndexerHandleInvalid::Keep,
+            _ => StringIndexerHandleInvalid::Error,
+        };
+
+        let data_dir = root.join("data");
+        let mut data_files: Vec<_> = std::fs::read_dir(&data_dir)
+            .map_err(|error| persistence_error("read data dir", error))?
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension().is_some_and(|ext| ext == "parquet")
+                    && path
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("part-"))
+            })
+            .collect();
+        data_files.sort();
+        let data_path = data_files
+            .first()
+            .ok_or_else(|| persistence_error("load", "no data part file found"))?;
+        let file = std::fs::File::open(data_path)
+            .map_err(|error| persistence_error("open data file", error))?;
+        let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+            .map_err(|error| persistence_error("open parquet", error))?;
+        let mut labels: Option<Vec<String>> = None;
+        for batch in reader
+            .build()
+            .map_err(|error| persistence_error("build parquet reader", error))?
+        {
+            let batch = batch.map_err(|error| persistence_error("read parquet", error))?;
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            let column = batch.column(0);
+            let outer = column
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .ok_or_else(|| persistence_error("load", "labelsArray is not a list column"))?;
+            if outer.is_null(0) {
+                return Err(persistence_error("load", "labelsArray row is null"));
+            }
+            let inner = outer.value(0);
+            let label_lists = inner
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .ok_or_else(|| persistence_error("load", "labelsArray element is not a list"))?;
+            let strings = label_lists
+                .value(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .cloned()
+                .ok_or_else(|| persistence_error("load", "labels are not strings"))?;
+            let mut row_labels = Vec::with_capacity(strings.len());
+            for index in 0..strings.len() {
+                if strings.is_null(index) {
+                    return Err(persistence_error("load", "label is null"));
+                }
+                row_labels.push(strings.value(index).to_owned());
+            }
+            labels = Some(row_labels);
+            break;
+        }
+        let labels = labels.ok_or_else(|| persistence_error("load", "no data rows"))?;
+        Ok(Self {
+            uid,
+            labels,
+            input_col,
+            output_col,
+            handle_invalid,
+        })
     }
 
     /// Spark appends this label to output nominal metadata in `keep` mode.

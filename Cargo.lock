@@ -1953,7 +1953,10 @@ version = "0.1.0"
 name = "engine-ml"
 version = "0.1.0"
 dependencies = [
+ "arrow 60.2.0",
  "fancy-regex",
+ "parquet",
+ "serde_json",
 ]
 
 [[package]]

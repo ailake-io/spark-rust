@@ -22,7 +22,10 @@ datafusion-functions-window-common = "56.0.0"
 datafusion-spark = { version = "=56.0.0", features = ["core"] }
 arrow59 = { package = "arrow", version = "59.0.0" }
 arrow-ipc59 = { package = "arrow-ipc", version = "59.0.0" }
+arrow = "60.0.0"
 arrow-json = "60.0.0"
+parquet = "60.0.0"
+serde_json = { version = "=1.0.157", features = ["preserve_order"] }
 parquet-variant = "60.2.0"
 parquet-variant-json = "60.2.0"
 orc-rust = { version = "0.9.0", default-features = false }
