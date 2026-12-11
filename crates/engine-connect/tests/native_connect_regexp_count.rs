@@ -1,4 +1,4 @@
-use datafusion::arrow::array::{Array, Int64Array};
+use datafusion::arrow::array::{Array, Int32Array};
 use datafusion::arrow::datatypes::DataType;
 use engine_connect::{ConnectSession, proto};
 
@@ -106,11 +106,11 @@ async fn connect_regexp_count_matches_non_overlapping_unicode_zero_width_and_nul
     assert_eq!(batch.num_columns(), 7);
     let expected = [Some(2), Some(8), Some(2), Some(3), Some(2), None, None];
     for (column, expected) in batch.columns().iter().zip(expected) {
-        assert_eq!(column.data_type(), &DataType::Int64);
+        assert_eq!(column.data_type(), &DataType::Int32);
         let values = column
             .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("regexp_count should return BIGINT");
+            .downcast_ref::<Int32Array>()
+            .expect("regexp_count should return INT");
         assert_eq!((!values.is_null(0)).then(|| values.value(0)), expected);
     }
 }
