@@ -27,3 +27,14 @@ async fn histogram_numeric_matches_spark() {
         );
     }
 }
+
+#[tokio::test]
+async fn histogram_numeric_rejects_null_bins_without_panicking() {
+    let result = NativeSession::new()
+        .sql("SELECT histogram_numeric(col, CAST(NULL AS INT)) FROM VALUES (1), (2), (3) AS tab(col)")
+        .await
+        .expect("query should plan")
+        .collect()
+        .await;
+    assert!(result.is_err());
+}

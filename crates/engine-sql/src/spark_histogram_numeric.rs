@@ -125,7 +125,7 @@ impl HistogramAccumulator {
     }
 
     fn trim(&mut self) {
-        while self.bins.len() > self.nbins {
+        while self.nbins >= 2 && self.bins.len() > self.nbins {
             let mut smallest = self.bins[1].0 - self.bins[0].0;
             let (mut location, mut count) = (0, 1);
             for index in 1..self.bins.len() - 1 {
@@ -163,7 +163,10 @@ impl Accumulator for HistogramAccumulator {
         let xs = xs.as_primitive::<datafusion::arrow::datatypes::Float64Type>();
         let nbs = values[1].as_primitive::<datafusion::arrow::datatypes::Int32Type>();
         for row in 0..xs.len() {
-            if self.nbins == 0 && nbs.is_valid(row) {
+            if self.nbins == 0 {
+                if nbs.is_null(row) {
+                    return exec_err!("histogram_numeric number of bins must not be NULL");
+                }
                 self.set_nbins(nbs.value(row))?;
             }
             if xs.is_valid(row) {
