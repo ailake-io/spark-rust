@@ -107,6 +107,13 @@ impl std::error::Error for SchemaError {}
 /// JSON object keys. Unsupported Spark types are rejected instead of silently
 /// being treated as strings.
 pub fn parse_spark_json_schema(ddl: &str) -> Result<JsonSchema, SchemaError> {
+    parse_single_spark_json_schema(ddl).or_else(|error| {
+        // Spark also takes a DDL field list (`a INT, b DOUBLE`) as a struct.
+        parse_single_spark_json_schema(&format!("struct<{ddl}>")).map_err(|_| error)
+    })
+}
+
+fn parse_single_spark_json_schema(ddl: &str) -> Result<JsonSchema, SchemaError> {
     let mut parser = DdlParser::new(ddl);
     let schema = parser.parse_type()?;
     parser.skip_whitespace();
@@ -1688,7 +1695,11 @@ impl<'a> DdlParser<'a> {
                 if self.peek_char() != Some('>') {
                     loop {
                         let field_name = self.read_identifier()?;
-                        self.expect_char(':')?;
+                        // Spark DDL accepts both `name: TYPE` and `name TYPE`.
+                        self.skip_whitespace();
+                        if self.peek_char() == Some(':') {
+                            self.expect_char(':')?;
+                        }
                         fields.push(JsonField {
                             name: field_name,
                             schema: self.parse_type()?,
