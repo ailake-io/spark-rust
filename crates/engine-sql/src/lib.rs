@@ -71,6 +71,7 @@ mod soundex;
 mod space;
 mod spark_array;
 mod spark_avg;
+mod spark_corr;
 mod spark_decimal_double;
 mod spark_arg_types;
 mod spark_call_args;
@@ -17094,6 +17095,8 @@ impl NativeSession {
         context.register_udaf(max_min_by::min_by());
         context.register_udaf(collect_union::collect_union());
         context.register_udaf(spark_sum::sum());
+        context.register_udaf(spark_corr::corr());
+        context.register_udaf(spark_corr::regr_r2());
         context.register_udaf(spark_histogram_numeric::histogram_numeric());
         // Spark exposes `variance` as an alias of sample variance. DataFusion
         // registers `var`/`var_samp` but omits this Spark SQL name.
