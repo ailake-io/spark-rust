@@ -17673,8 +17673,9 @@ impl NativeSession {
         ));
         context.deregister_udaf("mode");
         context.register_udaf(AggregateUDF::new_from_impl(mode::ModeFunction::new()));
+        context.deregister_udaf("median");
         context.register_udaf(AggregateUDF::new_from_impl(
-            median_temporal::SparkTemporalMedianFunction::new(),
+            median_temporal::SparkMedianFunction::new(),
         ));
         context.deregister_udaf("percentile");
         context.register_udaf(AggregateUDF::new_from_impl(
@@ -18736,34 +18737,10 @@ impl NativeSession {
             spark_timestamp_types::rewrite_timestamp_type_names(&query).unwrap_or(query);
         let query = spark_timestamp_cast::normalize_bare_timestamp_casts(&query).unwrap_or(query);
         let mut registered_map_columns = std::collections::HashMap::new();
-        let mut registered_temporal_columns = std::collections::HashMap::new();
         for table_name in sql_generator::referenced_table_names(&query) {
             let Ok(provider) = self.context.table_provider(table_name.as_str()).await else {
                 continue;
             };
-            let temporal_columns = provider
-                .schema()
-                .fields()
-                .iter()
-                .filter(|field| {
-                    matches!(
-                        field.data_type(),
-                        DataType::Interval(_) | DataType::Time32(_) | DataType::Time64(_)
-                    )
-                })
-                .map(|field| field.name().to_ascii_lowercase())
-                .collect::<std::collections::HashSet<_>>();
-            let normalized_name = table_name.to_ascii_lowercase();
-            registered_temporal_columns
-                .entry(normalized_name.clone())
-                .or_insert_with(std::collections::HashSet::new)
-                .extend(temporal_columns.iter().cloned());
-            if let Some(simple_name) = normalized_name.rsplit('.').next() {
-                registered_temporal_columns
-                    .entry(simple_name.to_string())
-                    .or_insert_with(std::collections::HashSet::new)
-                    .extend(temporal_columns);
-            }
             let map_columns = provider
                 .schema()
                 .fields()
@@ -18788,11 +18765,6 @@ impl NativeSession {
                     .extend(map_columns);
             }
         }
-        let query = median_temporal::rewrite_temporal_median_sql_with_columns(
-            &query,
-            &registered_temporal_columns,
-        )
-        .unwrap_or(query);
         let query = percentile_interval_rewrite::rewrite_percentile_interval_literals(&query)
             .unwrap_or(query);
         let query = listagg::rewrite_listagg(&query).unwrap_or(query);
@@ -18823,7 +18795,6 @@ impl NativeSession {
             .analyze(dataframe.logical_plan().clone(), state.config_options())?;
         let plan =
             months_between_rule::SparkMonthsBetweenRule.analyze(plan, state.config_options())?;
-        let plan = median_temporal::rewrite_temporal_median(plan)?;
         let plan =
             window_rank_types::SparkWindowRankTypesRule.analyze(plan, state.config_options())?;
         self.context

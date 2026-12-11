@@ -1,445 +1,72 @@
-//! Temporal half of Spark's continuous `median` aggregate.
+//! Spark's continuous `median` aggregate.
 //!
 //! DataFusion's built-in median accepts numeric values only. Spark also accepts
-//! ANSI year-month/day-time intervals and TIME. This UDAF is intentionally
-//! registered under an internal name; the SQL analyzer should rewrite
-//! `median(x)` to `spark_temporal_median(x)` only when `x` has one of these
-//! temporal types, leaving DataFusion's numeric median untouched.
+//! ANSI year-month/day-time intervals and TIME. This UDAF replaces `median`:
+//! temporal inputs use the local accumulator below, every other input is
+//! delegated unchanged to DataFusion's median (including its coercion and
+//! groups accumulator).
 
 use std::mem::size_of_val;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ListArray};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, TimeUnit};
-use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
-use datafusion::logical_expr::logical_plan::Aggregate;
+use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
+use datafusion::logical_expr::utils::AggregateOrderSensitivity;
 use datafusion::logical_expr::{
-    Accumulator, AggregateUDF, AggregateUDFImpl, Expr, ExprSchemable, LogicalPlan, Signature,
-    TypeSignature, Volatility,
+    Accumulator, AggregateUDF, AggregateUDFImpl, GroupsAccumulator, Signature,
+    Volatility,
 };
-use sqlparser::ast::{
-    Expr as SqlExpr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, Query,
-    SelectItem, SetExpr, TableFactor, Visit, VisitMut, Visitor, VisitorMut,
-};
-use sqlparser::parser::Parser;
-use std::ops::ControlFlow;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
-pub(crate) struct SparkTemporalMedianFunction {
+pub(crate) struct SparkMedianFunction {
     signature: Signature,
+    numeric: AggregateUDF,
 }
 
-/// Rewrites temporal SQL queries before DataFusion resolves the numeric-only
-/// built-in `median` signature. The query-level temporal guard keeps ordinary
-/// numeric median calls on DataFusion's implementation. Registered table
-/// schemas supply temporal column names because SQL parsing alone cannot infer
-/// catalog column types.
-pub(crate) fn rewrite_temporal_median_sql_with_columns(
-    sql: &str,
-    registered_temporal_columns: &std::collections::HashMap<
-        String,
-        std::collections::HashSet<String>,
-    >,
-) -> Option<String> {
-    let mut statements = Parser::parse_sql(&crate::spark_dialect::SparkDialect, sql).ok()?;
-    let mut columns = TemporalColumnCollector {
-        columns: TemporalColumns::default(),
-        registered_temporal_columns: registered_temporal_columns
-            .iter()
-            .map(|(table, names)| {
-                (
-                    normalize_identifier(table),
-                    names
-                        .iter()
-                        .map(|name| normalize_identifier(name))
-                        .collect(),
-                )
-            })
-            .collect(),
-    };
-    // CTEs can project aliases over other CTEs (or over derived table values).
-    // Revisit until no newly inferred temporal output names are discovered.
-    loop {
-        let previous_count = columns.columns.inferred_names.len();
-        let _ = statements.visit(&mut columns);
-        if columns.columns.inferred_names.len() == previous_count {
-            break;
-        }
-    }
-    let mut rewriter = TemporalMedianSqlRewriter {
-        temporal_columns: columns.columns,
-        changed: false,
-    };
-    let _ = VisitMut::visit(&mut statements, &mut rewriter);
-    rewriter.changed.then(|| {
-        statements
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("; ")
-    })
-}
-
-#[derive(Default)]
-struct TemporalColumnCollector {
-    columns: TemporalColumns,
-    registered_temporal_columns:
-        std::collections::HashMap<String, std::collections::HashSet<String>>,
-}
-
-#[derive(Clone, Default)]
-struct TemporalColumns {
-    inferred_names: std::collections::HashSet<String>,
-    relations: std::collections::HashMap<String, std::collections::HashSet<String>>,
-}
-
-impl TemporalColumns {
-    fn contains_unqualified(&self, name: &str) -> bool {
-        let normalized = normalize_identifier(name);
-        self.inferred_names.contains(&normalized)
-            || self
-                .relations
-                .values()
-                .filter(|columns| columns.contains(&normalized))
-                .count()
-                == 1
-    }
-
-    fn contains_compound(&self, identifiers: &[sqlparser::ast::Ident]) -> bool {
-        let Some(column) = identifiers.last() else {
-            return false;
-        };
-        let column = normalize_identifier(&column.value);
-        let qualifiers = identifiers[..identifiers.len() - 1]
-            .iter()
-            .map(|identifier| normalize_identifier(&identifier.value))
-            .collect::<Vec<_>>();
-        let full_qualifier = qualifiers.join(".");
-        if let Some(columns) = self.relations.get(&full_qualifier) {
-            return columns.contains(&column);
-        }
-        if let Some(simple_qualifier) = qualifiers.last() {
-            if let Some(columns) = self.relations.get(simple_qualifier) {
-                return columns.contains(&column);
-            }
-        }
-        self.inferred_names.contains(&column)
-    }
-}
-
-impl TemporalColumnCollector {
-    fn collect_projected_columns(
-        &mut self,
-        body: &SetExpr,
-        column_aliases: &[sqlparser::ast::TableAliasColumnDef],
-    ) {
-        let SetExpr::Select(select) = body else {
-            return;
-        };
-        for (index, item) in select.projection.iter().enumerate() {
-            let (expression, source_name, output_name) = match item {
-                SelectItem::ExprWithAlias { expr, alias } => {
-                    (Some(expr), None, Some(alias.value.as_str()))
-                }
-                SelectItem::UnnamedExpr(SqlExpr::Identifier(identifier)) => (
-                    None,
-                    Some(identifier.value.as_str()),
-                    Some(identifier.value.as_str()),
-                ),
-                SelectItem::UnnamedExpr(SqlExpr::CompoundIdentifier(parts)) => {
-                    let Some(identifier) = parts.last() else {
-                        continue;
-                    };
-                    (
-                        None,
-                        Some(identifier.value.as_str()),
-                        Some(identifier.value.as_str()),
-                    )
-                }
-                _ => continue,
-            };
-            let output_name = column_aliases
-                .get(index)
-                .map(|column| column.name.value.as_str())
-                .or(output_name);
-            if let Some(output_name) = output_name {
-                if expression
-                    .is_some_and(|expression| is_temporal_expression(expression, &self.columns))
-                    || source_name.is_some_and(|name| {
-                        self.columns
-                            .inferred_names
-                            .contains(&normalize_identifier(name))
-                    })
-                {
-                    self.columns
-                        .inferred_names
-                        .insert(normalize_identifier(output_name));
-                }
-            }
-        }
-    }
-}
-
-impl Visitor for TemporalColumnCollector {
-    type Break = ();
-
-    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
-        if let Some(with) = &query.with {
-            for cte in &with.cte_tables {
-                self.collect_projected_columns(&cte.query.body, &cte.alias.columns);
-            }
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
-        if let TableFactor::Table { name, alias, .. } = factor {
-            let normalized_name = normalize_identifier(&name.to_string());
-            let simple_name = name
-                .0
-                .last()
-                .map(ToString::to_string)
-                .map(|name| normalize_identifier(&name));
-            let temporal_names = self
-                .registered_temporal_columns
-                .get(&normalized_name)
-                .or_else(|| {
-                    simple_name
-                        .as_ref()
-                        .and_then(|name| self.registered_temporal_columns.get(name))
-                });
-            if let Some(temporal_names) = temporal_names {
-                let relation = alias
-                    .as_ref()
-                    .map(|alias| normalize_identifier(&alias.name.value))
-                    .or(simple_name)
-                    .unwrap_or(normalized_name);
-                self.columns
-                    .relations
-                    .insert(relation, temporal_names.clone());
-            }
-            return ControlFlow::Continue(());
-        }
-        let TableFactor::Derived {
-            subquery, alias, ..
-        } = factor
-        else {
-            return ControlFlow::Continue(());
-        };
-        match subquery.body.as_ref() {
-            SetExpr::Values(values) => {
-                let Some(alias) = alias else {
-                    return ControlFlow::Continue(());
-                };
-                for (index, column) in alias.columns.iter().enumerate() {
-                    if values.rows.iter().any(|row| {
-                        row.get(index).is_some_and(|expression| {
-                            is_temporal_expression(expression, &self.columns)
-                        })
-                    }) {
-                        self.columns
-                            .inferred_names
-                            .insert(normalize_identifier(&column.name.value));
-                    }
-                }
-            }
-            SetExpr::Select(select) => {
-                for (index, item) in select.projection.iter().enumerate() {
-                    let (expression, source_name, output_name) = match item {
-                        SelectItem::ExprWithAlias { expr, alias } => {
-                            (Some(expr), None, alias.value.as_str())
-                        }
-                        SelectItem::UnnamedExpr(SqlExpr::Identifier(identifier)) => (
-                            None,
-                            Some(identifier.value.as_str()),
-                            identifier.value.as_str(),
-                        ),
-                        SelectItem::UnnamedExpr(SqlExpr::CompoundIdentifier(parts)) => {
-                            let Some(identifier) = parts.last() else {
-                                continue;
-                            };
-                            (
-                                None,
-                                Some(identifier.value.as_str()),
-                                identifier.value.as_str(),
-                            )
-                        }
-                        _ => continue,
-                    };
-                    let output_name = alias
-                        .as_ref()
-                        .and_then(|alias| alias.columns.get(index))
-                        .map(|column| column.name.value.as_str())
-                        .unwrap_or(output_name);
-                    if expression
-                        .is_some_and(|expression| is_temporal_expression(expression, &self.columns))
-                        || source_name.is_some_and(|name| {
-                            self.columns
-                                .inferred_names
-                                .contains(&normalize_identifier(name))
-                        })
-                    {
-                        self.columns
-                            .inferred_names
-                            .insert(normalize_identifier(output_name));
-                    }
-                }
-            }
-            _ => {}
-        }
-        ControlFlow::Continue(())
-    }
-}
-
-struct TemporalMedianSqlRewriter {
-    temporal_columns: TemporalColumns,
-    changed: bool,
-}
-
-impl VisitorMut for TemporalMedianSqlRewriter {
-    type Break = ();
-
-    fn pre_visit_expr(&mut self, expression: &mut SqlExpr) -> ControlFlow<Self::Break> {
-        let SqlExpr::Function(function) = expression else {
-            return ControlFlow::Continue(());
-        };
-        let rewrite = function
-            .name
-            .0
-            .last()
-            .is_some_and(|part| matches!(part, ObjectNamePart::Identifier(name) if name.value.eq_ignore_ascii_case("median")))
-            && function_has_temporal_argument(function, &self.temporal_columns);
-        let Some(ObjectNamePart::Identifier(name)) = function.name.0.last_mut() else {
-            return ControlFlow::Continue(());
-        };
-        if rewrite {
-            name.value = "spark_temporal_median".to_owned();
-            self.changed = true;
-        }
-        ControlFlow::Continue(())
-    }
-}
-
-fn function_has_temporal_argument(
-    function: &sqlparser::ast::Function,
-    temporal_columns: &TemporalColumns,
-) -> bool {
-    let FunctionArguments::List(arguments) = &function.args else {
-        return false;
-    };
-    arguments.args.iter().any(|argument| {
-        let expression = match argument {
-            FunctionArg::Unnamed(FunctionArgExpr::Expr(expression))
-            | FunctionArg::Named {
-                arg: FunctionArgExpr::Expr(expression),
-                ..
-            }
-            | FunctionArg::ExprNamed {
-                arg: FunctionArgExpr::Expr(expression),
-                ..
-            } => expression,
-            _ => return false,
-        };
-        is_temporal_expression(expression, temporal_columns)
-    })
-}
-
-fn is_temporal_expression(expression: &SqlExpr, temporal_columns: &TemporalColumns) -> bool {
-    let mut detector = TemporalExpressionDetector {
-        temporal_columns,
-        found: false,
-    };
-    let _ = expression.visit(&mut detector);
-    detector.found
-}
-
-struct TemporalExpressionDetector<'a> {
-    temporal_columns: &'a TemporalColumns,
-    found: bool,
-}
-
-impl Visitor for TemporalExpressionDetector<'_> {
-    type Break = ();
-
-    fn pre_visit_expr(&mut self, expression: &SqlExpr) -> ControlFlow<Self::Break> {
-        let is_temporal = match expression {
-            SqlExpr::Interval(_) => true,
-            SqlExpr::TypedString(value) => is_temporal_sql_type(&value.data_type),
-            SqlExpr::Cast { data_type, .. } => is_temporal_sql_type(data_type),
-            SqlExpr::Identifier(identifier) => self
-                .temporal_columns
-                .contains_unqualified(&identifier.value),
-            SqlExpr::CompoundIdentifier(identifiers) => {
-                self.temporal_columns.contains_compound(identifiers)
-            }
-            _ => false,
-        };
-        if is_temporal {
-            self.found = true;
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    }
-}
-
-fn normalize_identifier(identifier: &str) -> String {
-    identifier.to_ascii_lowercase()
-}
-
-fn is_temporal_sql_type(data_type: &sqlparser::ast::DataType) -> bool {
-    matches!(
-        data_type,
-        sqlparser::ast::DataType::Time(..) | sqlparser::ast::DataType::Interval { .. }
-    )
-}
-
-impl SparkTemporalMedianFunction {
+impl SparkMedianFunction {
     pub(crate) fn new() -> Self {
         Self {
-            signature: Signature::new(TypeSignature::Any(1), Volatility::Immutable),
+            signature: Signature::user_defined(Volatility::Immutable),
+            numeric: datafusion::functions_aggregate::median::median_udaf()
+                .as_ref()
+                .clone(),
         }
     }
 }
 
-impl AggregateUDFImpl for SparkTemporalMedianFunction {
+impl AggregateUDFImpl for SparkMedianFunction {
     fn name(&self) -> &str {
-        "spark_temporal_median"
+        "median"
     }
 
     fn signature(&self) -> &Signature {
         &self.signature
     }
 
-    fn return_type(&self, args: &[DataType]) -> Result<DataType> {
-        let [data_type] = args else {
-            return Err(DataFusionError::Plan(format!(
-                "median expects one argument, got {}",
-                args.len()
-            )));
-        };
-        if is_temporal_type(data_type) {
-            Ok(data_type.clone())
-        } else {
-            Err(DataFusionError::Plan(format!(
-                "spark_temporal_median requires an ANSI interval or TIME value, got {data_type}"
-            )))
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        if let [data_type] = arg_types {
+            if is_temporal_type(data_type) {
+                return Ok(arg_types.to_vec());
+            }
         }
+        let fields = arg_types
+            .iter()
+            .map(|data_type| Arc::new(Field::new("item", data_type.clone(), true)))
+            .collect::<Vec<_>>();
+        Ok(fields_with_udf(&fields, &self.numeric)?
+            .iter()
+            .map(|field| field.data_type().clone())
+            .collect())
     }
 
-    fn return_field(&self, fields: &[FieldRef]) -> Result<FieldRef> {
-        let [field] = fields else {
-            return Err(DataFusionError::Plan(
-                "median expects one argument".to_owned(),
-            ));
-        };
-        Ok(Arc::new(Field::new(
-            self.name(),
-            self.return_type(&[field.data_type().clone()])?,
-            true,
-        )))
+    fn return_type(&self, args: &[DataType]) -> Result<DataType> {
+        match args {
+            [data_type] if is_temporal_type(data_type) => Ok(data_type.clone()),
+            _ => self.numeric.return_type(args),
+        }
     }
 
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
@@ -447,6 +74,9 @@ impl AggregateUDFImpl for SparkTemporalMedianFunction {
             .input_fields
             .first()
             .ok_or_else(|| DataFusionError::Plan("median requires a value argument".to_owned()))?;
+        if !is_temporal_type(input.data_type()) {
+            return self.numeric.state_fields(args);
+        }
         let values = DataType::List(Arc::new(Field::new(
             "item",
             input.data_type().clone(),
@@ -462,14 +92,27 @@ impl AggregateUDFImpl for SparkTemporalMedianFunction {
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         let return_type = args.return_type().clone();
         if !is_temporal_type(&return_type) {
-            return Err(DataFusionError::Plan(format!(
-                "spark_temporal_median requires an ANSI interval or TIME value, got {return_type}"
-            )));
+            return self.numeric.accumulator(args);
         }
         Ok(Box::new(TemporalMedianAccumulator {
             return_type,
             values: Vec::new(),
         }))
+    }
+
+    fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
+        !is_temporal_type(args.return_type()) && self.numeric.groups_accumulator_supported(args)
+    }
+
+    fn create_groups_accumulator(
+        &self,
+        args: AccumulatorArgs,
+    ) -> Result<Box<dyn GroupsAccumulator>> {
+        self.numeric.create_groups_accumulator(args)
+    }
+
+    fn order_sensitivity(&self) -> AggregateOrderSensitivity {
+        self.numeric.inner().order_sensitivity()
     }
 }
 
@@ -481,59 +124,6 @@ fn is_temporal_type(data_type: &DataType) -> bool {
             | DataType::Time32(TimeUnit::Second | TimeUnit::Millisecond)
             | DataType::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond)
     )
-}
-
-/// Rewrites only temporal `median` aggregates to the native interval/TIME UDAF.
-/// Numeric median remains DataFusion's existing implementation.
-pub(crate) fn rewrite_temporal_median(plan: LogicalPlan) -> Result<LogicalPlan> {
-    Ok(plan
-        .transform_down_with_subqueries(|plan| {
-            let LogicalPlan::Aggregate(aggregate) = plan else {
-                return Ok(Transformed::no(plan));
-            };
-            let input_schema = aggregate.input.schema();
-            let mut changed = false;
-            let aggregate_expressions = aggregate
-                .aggr_expr
-                .iter()
-                .cloned()
-                .map(|expression| {
-                    expression
-                        .transform_up(|expression| {
-                            let Expr::AggregateFunction(mut function) = expression else {
-                                return Ok(Transformed::no(expression));
-                            };
-                            if !function.func.name().eq_ignore_ascii_case("median")
-                                || function.params.args.len() != 1
-                            {
-                                return Ok(Transformed::no(Expr::AggregateFunction(function)));
-                            }
-                            let data_type =
-                                function.params.args[0].get_type(input_schema.as_ref())?;
-                            if !is_temporal_type(&data_type) {
-                                return Ok(Transformed::no(Expr::AggregateFunction(function)));
-                            }
-                            function.func = Arc::new(AggregateUDF::new_from_impl(
-                                SparkTemporalMedianFunction::new(),
-                            ));
-                            changed = true;
-                            Ok(Transformed::yes(Expr::AggregateFunction(function)))
-                        })
-                        .map(|transformed| transformed.data)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            if !changed {
-                return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
-            }
-            let aggregate = Aggregate::try_new_with_schema(
-                aggregate.input,
-                aggregate.group_expr,
-                aggregate_expressions,
-                aggregate.schema,
-            )?;
-            Ok(Transformed::yes(LogicalPlan::Aggregate(aggregate)))
-        })?
-        .data)
 }
 
 #[derive(Debug)]

@@ -26,17 +26,10 @@ async fn median_interpolates_ansi_interval_values() {
 
     let batch = &batches[0];
     assert_eq!(
-        batch.column(0).data_type(),
-        &DataType::Interval(IntervalUnit::MonthDayNano)
-    );
-    assert_eq!(
         batch.column(1).data_type(),
         &DataType::Interval(IntervalUnit::MonthDayNano)
     );
-    assert_eq!(
-        ScalarValue::try_from_array(batch.column(0), 0).unwrap(),
-        ScalarValue::new_interval_mdn(5, 0, 0)
-    );
+    assert_eq!(months(batch.column(0)), 5);
     assert_eq!(
         ScalarValue::try_from_array(batch.column(1), 0).unwrap(),
         ScalarValue::new_interval_mdn(0, 1, 0)
@@ -59,10 +52,7 @@ async fn median_truncates_negative_and_cross_zero_interval_midpoints_toward_zero
         .expect("negative temporal median should execute");
 
     let batch = &batches[0];
-    assert_eq!(
-        ScalarValue::try_from_array(batch.column(0), 0).unwrap(),
-        ScalarValue::new_interval_mdn(0, 0, 0)
-    );
+    assert_eq!(months(batch.column(0)), 0);
     assert_eq!(
         ScalarValue::try_from_array(batch.column(1), 0).unwrap(),
         ScalarValue::new_interval_mdn(0, 0, -500_000)
@@ -310,10 +300,7 @@ async fn mixed_temporal_and_numeric_medians_rewrite_only_temporal_arguments() {
         .expect("mixed temporal and numeric medians should execute");
 
     let batch = &batches[0];
-    assert_eq!(
-        ScalarValue::try_from_array(batch.column(0), 0).unwrap(),
-        ScalarValue::new_interval_mdn(0, 0, 0)
-    );
+    assert_eq!(months(batch.column(0)), 0);
     assert_eq!(batch.column(1).data_type(), &DataType::Float64);
     let numeric = batch
         .column(1)
@@ -352,4 +339,37 @@ async fn median_numeric_query_ignores_temporal_words_in_string_literals() {
         .downcast_ref::<datafusion::arrow::array::Float64Array>()
         .expect("numeric median returns DOUBLE");
     assert_eq!(median.value(0), 5.0);
+}
+
+#[tokio::test]
+async fn median_accepts_intervals_the_sql_text_cannot_reveal() {
+    // Spark 4.3: INTERVAL '0-5' YEAR TO MONTH for both queries. Neither the
+    // quoted VALUES literal nor the UNION subquery exposes the type to a SQL
+    // text scan, so median must resolve intervals from the planned type.
+    let session = NativeSession::new();
+    for sql in [
+        "SELECT median(col) FROM VALUES (INTERVAL '0' MONTH), (INTERVAL '10' MONTH) AS tab(col)",
+        "SELECT median(col) FROM (SELECT INTERVAL '0' MONTH AS col UNION ALL SELECT INTERVAL '10' MONTH)",
+    ] {
+        let batches = session
+            .sql(sql)
+            .await
+            .unwrap_or_else(|error| panic!("{sql} should plan: {error}"))
+            .collect()
+            .await
+            .unwrap_or_else(|error| panic!("{sql} should execute: {error}"));
+        assert_eq!(months(batches[0].column(0)), 5, "{sql}");
+    }
+}
+
+/// Month-only interval literals type as YEAR TO MONTH or MonthDayNano depending
+/// on the literal path; median must preserve the month count either way.
+fn months(column: &datafusion::arrow::array::ArrayRef) -> i32 {
+    match ScalarValue::try_from_array(column, 0).unwrap() {
+        ScalarValue::IntervalYearMonth(Some(months)) => months,
+        ScalarValue::IntervalMonthDayNano(Some(value)) if value.days == 0 && value.nanoseconds == 0 => {
+            value.months
+        }
+        other => panic!("expected a month interval, got {other:?}"),
+    }
 }

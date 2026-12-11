@@ -205,3 +205,48 @@ async fn percentile_extreme_opposite_sign_interpolation_matches_spark_overflow()
         .expect("percentile should return DOUBLE");
     assert_eq!(median.value(0), f64::INFINITY);
 }
+
+#[tokio::test]
+async fn percentile_keeps_ansi_interval_types_like_spark() {
+    use datafusion::arrow::util::display::array_value_to_string;
+    let session = NativeSession::new();
+    // Spark 4.3: INTERVAL '0-5' YEAR TO MONTH and
+    // [INTERVAL '0 00:00:02' DAY TO SECOND, INTERVAL '0 00:00:05' DAY TO SECOND].
+    let batches = session
+        .sql(
+            "SELECT percentile(col, 0.5) FROM VALUES (INTERVAL '0' MONTH), (INTERVAL '10' MONTH) AS tab(col)",
+        )
+        .await
+        .expect("year-month percentile should plan")
+        .collect()
+        .await
+        .expect("year-month percentile should execute");
+    let column = batches[0].column(0);
+    assert!(matches!(column.data_type(), DataType::Interval(_)));
+    // Month literals type as YEAR TO MONTH or MonthDayNano depending on the literal path.
+    let months = match datafusion::common::ScalarValue::try_from_array(column, 0).unwrap() {
+        datafusion::common::ScalarValue::IntervalYearMonth(Some(months)) => months,
+        datafusion::common::ScalarValue::IntervalMonthDayNano(Some(value)) => value.months,
+        other => panic!("expected a month interval, got {other:?}"),
+    };
+    assert_eq!(months, 5);
+
+    let batches = session
+        .sql(
+            "SELECT percentile(col, array(0.2, 0.5)) FROM VALUES (INTERVAL '0' SECOND), (INTERVAL '10' SECOND) AS tab(col)",
+        )
+        .await
+        .expect("day-time percentile should plan")
+        .collect()
+        .await
+        .expect("day-time percentile should execute");
+    let column = batches[0].column(0);
+    let DataType::List(field) = column.data_type() else {
+        panic!("array percentage should return an array, got {}", column.data_type());
+    };
+    assert!(matches!(field.data_type(), DataType::Interval(_)));
+    assert_eq!(
+        array_value_to_string(column, 0).unwrap(),
+        "[2.000000000 secs, 5.000000000 secs]"
+    );
+}

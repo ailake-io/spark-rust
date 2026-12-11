@@ -3,9 +3,9 @@
 //! The accumulator keeps a weighted value histogram, so a frequency argument
 //! does not require expanding repeated values in memory. Numeric inputs and
 //! scalar or ARRAY percentage literals are supported; result values follow
-//! Spark's DOUBLE / ARRAY<DOUBLE> contract. This audited subset accepts numeric
-//! values only (not ANSI intervals or TIME) and caps each group's distinct
-//! values at one million to bound local memory. Approximate percentile aliases
+//! Spark's DOUBLE / ARRAY<DOUBLE> contract; ANSI interval inputs keep their
+//! interval type. TIME values are not supported. Each group's distinct values
+//! are capped at one million to bound local memory. Approximate percentile aliases
 //! are separate functions and remain unimplemented here.
 
 use std::collections::HashMap;
@@ -13,7 +13,7 @@ use std::mem::size_of_val;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ListArray};
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{
@@ -65,11 +65,17 @@ impl AggregateUDFImpl for SparkPercentileFunction {
                 )));
             }
         };
-        if !is_numeric_type(value_type) {
+        if !is_numeric_type(value_type) && !is_interval_type(value_type) {
             return Err(DataFusionError::Plan(format!(
-                "percentile requires a numeric value, got {value_type}"
+                "percentile requires a numeric or ANSI interval value, got {value_type}"
             )));
         }
+        // Spark keeps the interval type for interval inputs and returns DOUBLE otherwise.
+        let item_type = if is_interval_type(value_type) {
+            value_type.clone()
+        } else {
+            DataType::Float64
+        };
         match percentage_type {
             DataType::Float16
             | DataType::Float32
@@ -85,9 +91,9 @@ impl AggregateUDFImpl for SparkPercentileFunction {
             | DataType::Decimal32(_, _)
             | DataType::Decimal64(_, _)
             | DataType::Decimal128(_, _)
-            | DataType::Decimal256(_, _) => Ok(DataType::Float64),
+            | DataType::Decimal256(_, _) => Ok(item_type),
             DataType::List(field) if is_numeric_type(field.data_type()) => Ok(DataType::List(
-                Arc::new(Field::new("item", DataType::Float64, false)),
+                Arc::new(Field::new("item", item_type, false)),
             )),
             other => Err(DataFusionError::Plan(format!(
                 "percentile percentage must be numeric or an array of numeric values, got {other}"
@@ -176,6 +182,66 @@ fn is_numeric_type(data_type: &DataType) -> bool {
     )
 }
 
+fn is_interval_type(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Interval(
+            IntervalUnit::YearMonth | IntervalUnit::DayTime | IntervalUnit::MonthDayNano
+        )
+    )
+}
+
+/// Spark interpolates ANSI intervals over their physical value: months for
+/// year-month, microseconds for day-time.
+fn coordinate(value: ScalarValue) -> Result<f64> {
+    match value {
+        ScalarValue::IntervalYearMonth(Some(months)) => Ok(months as f64),
+        ScalarValue::IntervalDayTime(Some(value)) => {
+            Ok(value.days as f64 * MICROS_PER_DAY + value.milliseconds as f64 * 1_000.0)
+        }
+        // Sort key only; interpolation handles months separately.
+        ScalarValue::IntervalMonthDayNano(Some(value)) => {
+            Ok(value.months as f64 * 30.0 * MICROS_PER_DAY + day_time_micros(&value))
+        }
+        other => numeric_value(other),
+    }
+}
+
+fn day_time_micros(
+    value: &datafusion::arrow::datatypes::IntervalMonthDayNano,
+) -> f64 {
+    value.days as f64 * MICROS_PER_DAY + (value.nanoseconds / 1_000) as f64
+}
+
+const MICROS_PER_DAY: f64 = 86_400_000_000.0;
+
+/// Converts an interpolated coordinate back to the output item type, truncating
+/// like Spark's `toInt` / `toLong` on the DOUBLE result.
+fn output_value(item_type: &DataType, value: f64) -> Result<ScalarValue> {
+    Ok(match item_type {
+        DataType::Interval(IntervalUnit::YearMonth) => {
+            ScalarValue::IntervalYearMonth(Some(value.trunc() as i32))
+        }
+        DataType::Interval(IntervalUnit::DayTime) => {
+            let millis = (value / 1_000.0).trunc() as i64;
+            ScalarValue::new_interval_dt(
+                (millis / 86_400_000) as i32,
+                (millis % 86_400_000) as i32,
+            )
+        }
+        DataType::Interval(IntervalUnit::MonthDayNano) => {
+            let micros = value.trunc() as i64;
+            let micros_per_day = MICROS_PER_DAY as i64;
+            ScalarValue::new_interval_mdn(
+                0,
+                (micros / micros_per_day) as i32,
+                (micros % micros_per_day) * 1_000,
+            )
+        }
+        _ => ScalarValue::Float64(Some(value)),
+    })
+}
+
 fn is_integral_type(data_type: &DataType) -> bool {
     matches!(
         data_type,
@@ -249,8 +315,17 @@ impl PercentileAccumulator {
             .iter()
             .map(|(value, count)| (value.clone(), *count))
             .collect::<Vec<_>>();
+        // MonthDayNano compares field-wise (1 day < 25 hours fails), so intervals
+        // sort by their Spark coordinate instead.
+        let by_coordinate = is_interval_type(&self.value_type);
         values.sort_by(|(left, _), (right, _)| {
-            left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal)
+            if by_coordinate {
+                let left = coordinate(left.clone()).unwrap_or(f64::NAN);
+                let right = coordinate(right.clone()).unwrap_or(f64::NAN);
+                left.total_cmp(&right)
+            } else {
+                left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal)
+            }
         });
         values
     }
@@ -270,7 +345,12 @@ impl PercentileAccumulator {
         ))
     }
 
-    fn percentile(&self, values: &[(ScalarValue, u64)], percentage: f64) -> Result<f64> {
+    fn percentile(
+        &self,
+        values: &[(ScalarValue, u64)],
+        percentage: f64,
+        item_type: &DataType,
+    ) -> Result<ScalarValue> {
         let total = values.iter().try_fold(0_u64, |total, (_, count)| {
             total.checked_add(*count).ok_or_else(|| {
                 DataFusionError::Execution("percentile frequency count overflow".into())
@@ -284,13 +364,38 @@ impl PercentileAccumulator {
         let position = (total - 1) as f64 * percentage;
         let lower = position.floor() as u64;
         let higher = position.ceil() as u64;
-        let lower_value = numeric_value(Self::weighted_value(values, lower)?)?;
-        if lower == higher {
-            return Ok(lower_value);
-        }
-        let higher_value = numeric_value(Self::weighted_value(values, higher)?)?;
+        let lower_value = Self::weighted_value(values, lower)?;
+        let higher_value = if lower == higher {
+            lower_value.clone()
+        } else {
+            Self::weighted_value(values, higher)?
+        };
         let fraction = position - lower as f64;
-        Ok(lower_value + fraction * (higher_value - lower_value))
+        let interpolate = |lower: f64, higher: f64| lower + fraction * (higher - lower);
+        if let (
+            ScalarValue::IntervalMonthDayNano(Some(lower)),
+            ScalarValue::IntervalMonthDayNano(Some(higher)),
+        ) = (&lower_value, &higher_value)
+        {
+            // Months (year-month) and days/nanos (day-time) interpolate separately so
+            // a month-only interval never turns into days.
+            let months = interpolate(lower.months as f64, higher.months as f64);
+            let micros = interpolate(day_time_micros(lower), day_time_micros(higher));
+            let ScalarValue::IntervalMonthDayNano(Some(mut value)) =
+                output_value(item_type, micros)?
+            else {
+                unreachable!("MonthDayNano item type yields MonthDayNano");
+            };
+            value.months = months.trunc() as i32;
+            return Ok(ScalarValue::IntervalMonthDayNano(Some(value)));
+        }
+        if lower == higher {
+            return output_value(item_type, coordinate(lower_value)?);
+        }
+        output_value(
+            item_type,
+            interpolate(coordinate(lower_value)?, coordinate(higher_value)?),
+        )
     }
 
     fn percentages_from_state(array: &ListArray, row: usize) -> Result<Vec<f64>> {
@@ -429,27 +534,21 @@ impl Accumulator for PercentileAccumulator {
         let percentages = self.percentages.as_ref().ok_or_else(|| {
             DataFusionError::Internal("percentile percentage was not initialized".into())
         })?;
-        let result = percentages
+        let item_type = match &self.return_type {
+            DataType::List(field) => field.data_type().clone(),
+            other => other.clone(),
+        };
+        let mut result = percentages
             .iter()
-            .map(|percentage| self.percentile(&values, *percentage))
+            .map(|percentage| self.percentile(&values, *percentage, &item_type))
             .collect::<Result<Vec<_>>>()?;
         if result.is_empty() {
             return ScalarValue::try_new_null(&self.return_type);
         }
         if matches!(self.return_type, DataType::List(_)) {
-            Ok(Self::list_state(
-                &result
-                    .into_iter()
-                    .map(|value| ScalarValue::Float64(Some(value)))
-                    .collect::<Vec<_>>(),
-                DataType::Float64,
-                false,
-            ))
+            Ok(Self::list_state(&result, item_type, false))
         } else {
-            result.first().copied().map_or_else(
-                || ScalarValue::try_new_null(&self.return_type),
-                |value| Ok(ScalarValue::Float64(Some(value))),
-            )
+            Ok(result.swap_remove(0))
         }
     }
 
