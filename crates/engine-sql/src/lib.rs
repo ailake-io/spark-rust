@@ -105,6 +105,7 @@ mod spark_top_k;
 mod spark_typeof;
 mod spark_variant;
 mod spark_variant_rewrite;
+mod spark_values_rewrite;
 mod spark_xml;
 mod split;
 mod sql_generator;
@@ -18879,6 +18880,7 @@ impl NativeSession {
         let query = listagg::rewrite_listagg(&query).unwrap_or(query);
         let query = spark_collation_rewrite::rewrite_collation_calls(&query).unwrap_or(query);
         let query = spark_counter_diff_rewrite::rewrite_counter_diff(&query).unwrap_or(query);
+        let query = spark_values_rewrite::rewrite_bare_values(&query).unwrap_or(query);
         let query = spark_variant_rewrite::rewrite_variant_explode_args(&query).unwrap_or(query);
         let query = spark_call_args::rewrite_call_args(&query).unwrap_or(query);
         let query = spark_typeof::rewrite_integer_literals(&query).unwrap_or(query);
