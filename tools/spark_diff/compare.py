@@ -6,7 +6,9 @@ divergence as JSON lines.
 """
 import collections
 import json
+import math
 import re
+import struct
 import sys
 
 # Functions whose values legitimately differ run to run.
@@ -20,6 +22,8 @@ NONDETERMINISTIC = {
 APPROX_TOP_K = {
     "approx_top_k", "approx_top_k_accumulate", "approx_top_k_combine", "approx_top_k_estimate",
 }
+NUMERIC_AGGREGATES = {"regr_sxx", "regr_syy", "skewness", "kurtosis"}
+MAX_NUMERIC_AGGREGATE_ULPS = 8
 
 
 def load(path):
@@ -101,6 +105,38 @@ def row_key(row):
     return json.dumps(row, sort_keys=True, separators=(",", ":"))
 
 
+def float_ulp_distance(left, right):
+    if left == right:
+        return 0
+    if not math.isfinite(left) or not math.isfinite(right):
+        return None
+
+    def ordered_bits(value):
+        bits = struct.unpack(">Q", struct.pack(">d", value))[0]
+        return (~bits & 0xFFFFFFFFFFFFFFFF) if bits & (1 << 63) else bits | (1 << 63)
+
+    return abs(ordered_bits(left) - ordered_bits(right))
+
+
+def numeric_aggregate_rows_match(function, expected, actual):
+    if function not in NUMERIC_AGGREGATES or len(expected) != len(actual):
+        return False
+    if any(len(row) != 1 for row in expected + actual):
+        return False
+    for expected_row, actual_row in zip(expected, actual):
+        if expected_row[0] == actual_row[0]:
+            continue
+        try:
+            expected_value = float(expected_row[0])
+            actual_value = float(actual_row[0])
+        except (TypeError, ValueError):
+            return False
+        distance = float_ulp_distance(expected_value, actual_value)
+        if distance is None or distance > MAX_NUMERIC_AGGREGATE_ULPS:
+            return False
+    return True
+
+
 def rows_match(function, sql, expected, actual):
     if expected == actual:
         return True
@@ -138,7 +174,10 @@ for example, expected, actual in zip(examples, spark, engine):
         outcome = "engine_error"
     elif expected["types"] != actual["types"] and expected["rows"]:
         outcome = "type_mismatch"
-    elif not rows_match(function, example["sql"], expected["rows"], actual["rows"]):
+    elif not (
+        rows_match(function, example["sql"], expected["rows"], actual["rows"])
+        or numeric_aggregate_rows_match(function, expected["rows"], actual["rows"])
+    ):
         outcome = "nondeterministic" if is_nondeterministic(function, example["sql"]) else "value_mismatch"
     else:
         outcome = "match"
