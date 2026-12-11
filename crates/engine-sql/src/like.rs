@@ -124,6 +124,7 @@ impl ScalarUDFImpl for LikeFunction {
                 ));
             }
             let key = (pattern.value(row).to_owned(), escape_char, case_insensitive);
+            validate_like_pattern(&key.0, escape_char)?;
             if !regex_cache.contains_key(&key) {
                 let regex_pattern = like_pattern_to_regex(&key.0, escape_char, case_insensitive);
                 let regex = fancy_regex::Regex::new(&regex_pattern).map_err(|error| {
@@ -148,6 +149,35 @@ impl ScalarUDFImpl for LikeFunction {
             Ok(ColumnarValue::Array(result))
         }
     }
+}
+
+/// Spark only allows the escape character before `%`, `_` or itself.
+fn validate_like_pattern(pattern: &str, escape: char) -> Result<()> {
+    let display = pattern.replace('\\', "\\\\");
+    let mut chars = pattern.chars();
+    while let Some(character) = chars.next() {
+        if character != escape {
+            continue;
+        }
+        match chars.next() {
+            None => {
+                return Err(DataFusionError::Execution(format!(
+                    "[INVALID_FORMAT.ESC_AT_THE_END] The format is invalid: \
+                     '{display}'. The escape character is not allowed to end with. \
+                     SQLSTATE: 42601"
+                )));
+            }
+            Some(escaped) if escaped != '%' && escaped != '_' && escaped != escape => {
+                return Err(DataFusionError::Execution(format!(
+                    "[INVALID_FORMAT.ESC_IN_THE_MIDDLE] The format is invalid: \
+                     '{display}'. The escape character is not allowed to precede \
+                     '{escaped}'. SQLSTATE: 42601"
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn like_pattern_to_regex(pattern: &str, escape: char, case_insensitive: bool) -> String {
