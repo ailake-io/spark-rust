@@ -83,13 +83,53 @@ def main():
         load(examples_path), load(spark_path), load(engine_path), defs
     )
 
+    verified_marker = (
+        sys.argv[5] if len(sys.argv) > 5 else "audit_4_3_0_verified"
+    )
+
     def marker_for(function):
         counter = by_function.get(function)
         if not counter or set(counter) - {"match", "both_error", "nondeterministic"}:
             return None
         if counter.get("match"):
-            return "audit_4_3_0_verified"
+            return verified_marker
         return "audit_4_3_0_no_deterministic_examples"
+
+    aliases = {
+        "create_map": "map",
+        "listagg_distinct": "listagg",
+        "string_agg_distinct": "string_agg",
+        "sum_distinct": "sum",
+    }
+
+    def function_name_for(signature):
+        signature = signature.strip()
+        if signature.startswith("TableValuedFunction."):
+            signature = signature[len("TableValuedFunction."):]
+        # Operator rows are spelled as expressions, not calls.
+        if signature.startswith(("~", "!")):
+            return signature[0]
+        operator = re.search(
+            r"\b(shiftleft|shiftrightunsigned|shiftright|div|and|or|like|ilike|in|between)\b"
+            r"|(<<|>>>|>>|<=>|==|<=|>=|%|\*|\+|-|/|&|\||\^|=|<|>)",
+            signature,
+        )
+        if signature.startswith(("expr1", "base", "str", "input")) and operator:
+            token = operator.group(1) or operator.group(2)
+            return {
+                "shiftleft": "<<",
+                "shiftright": ">>",
+                "shiftrightunsigned": ">>>",
+            }.get(token, token)
+        match = re.match(r"([A-Za-z_][A-Za-z0-9_]*)", signature)
+        if not match:
+            return None
+        return aliases.get(match.group(1), match.group(1))
+
+    cast_functions = {
+        "bigint", "binary", "boolean", "date", "decimal", "double", "float",
+        "int", "smallint", "string", "time", "timestamp", "tinyint",
+    }
 
     with open(csv_path, newline="") as handle:
         reader = csv.DictReader(handle)
@@ -98,10 +138,22 @@ def main():
 
     updated = 0
     for row in rows:
-        match = re.match(r"([A-Za-z_][A-Za-z0-9_]*)", row["signature"].strip())
-        if not match:
+        function = function_name_for(row["signature"])
+        if not function:
             continue
-        marker = marker_for(match.group(1))
+        if function in cast_functions and row["implementation_status"] == (
+            "coverage_audit_required"
+        ):
+            # Cast functions have focused SQL tests but no audit examples.
+            row["implementation_status"] = "partial_native_rust;focused_sql_test"
+            updated += 1
+            continue
+        if row["signature"].strip().startswith("CASE WHEN"):
+            if row["implementation_status"] == "coverage_audit_required":
+                row["implementation_status"] = "partial_native_rust;focused_sql_tests"
+                updated += 1
+            continue
+        marker = marker_for(function)
         if marker and marker not in row["implementation_status"]:
             row["implementation_status"] = f"{row['implementation_status']};{marker}"
             updated += 1
