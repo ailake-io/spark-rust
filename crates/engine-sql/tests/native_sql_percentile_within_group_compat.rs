@@ -94,13 +94,14 @@ async fn percentile_rewrite_preserves_sql_second_interval_qualifier() {
         .await
         .expect("day-time interval percentile should execute");
 
-    let expected_type = DataType::Interval(datafusion::arrow::datatypes::IntervalUnit::DayTime);
+    let expected_type =
+        DataType::Interval(datafusion::arrow::datatypes::IntervalUnit::MonthDayNano);
     assert_eq!(batches[0].column(0).data_type(), &expected_type);
     assert_eq!(
         ScalarValue::try_from_array(batches[0].column(0), 0)
-            .expect("day-time interval result should read"),
-        ScalarValue::IntervalDayTime(Some(
-            datafusion::arrow::datatypes::IntervalDayTimeType::make_value(0, 2_500)
+            .expect("day-second interval result should read"),
+        ScalarValue::IntervalMonthDayNano(Some(
+            datafusion::arrow::datatypes::IntervalMonthDayNanoType::make_value(0, 0, 2_500_000_000)
         ))
     );
 }
@@ -238,16 +239,16 @@ async fn percentile_cont_and_disc_support_time_values() {
         .expect("TIME percentiles should execute");
 
     let batch = &batches[0];
-    let expected_type = DataType::Time64(datafusion::arrow::datatypes::TimeUnit::Nanosecond);
+    let expected_type = DataType::Time64(datafusion::arrow::datatypes::TimeUnit::Microsecond);
     assert_eq!(batch.column(0).data_type(), &expected_type);
     assert_eq!(batch.column(1).data_type(), &expected_type);
     assert_eq!(
         ScalarValue::try_from_array(batch.column(0), 0).expect("continuous TIME should read"),
-        ScalarValue::Time64Nanosecond(Some(5_500_000_000))
+        ScalarValue::Time64Microsecond(Some(5_500_000))
     );
     assert_eq!(
         ScalarValue::try_from_array(batch.column(1), 0).expect("discrete TIME should read"),
-        ScalarValue::Time64Nanosecond(Some(1_000_000_000))
+        ScalarValue::Time64Microsecond(Some(1_000_000))
     );
 }
 

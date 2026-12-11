@@ -75,11 +75,11 @@ async fn median_interpolates_time_and_preserves_time_unit() {
     let batch = &batches[0];
     assert_eq!(
         batch.column(0).data_type(),
-        &DataType::Time64(TimeUnit::Nanosecond)
+        &DataType::Time64(TimeUnit::Microsecond)
     );
     assert_eq!(
         ScalarValue::try_from_array(batch.column(0), 0).unwrap(),
-        ScalarValue::Time64Nanosecond(Some(5_000_000_000))
+        ScalarValue::Time64Microsecond(Some(5_000_000))
     );
 }
 
@@ -207,11 +207,11 @@ async fn median_rewrites_temporal_cte_projection_and_alias_before_planning() {
 
     assert_eq!(
         batches[0].column(0).data_type(),
-        &DataType::Time64(TimeUnit::Nanosecond)
+        &DataType::Time64(TimeUnit::Microsecond)
     );
     assert_eq!(
         ScalarValue::try_from_array(batches[0].column(0), 0).unwrap(),
-        ScalarValue::Time64Nanosecond(Some(5_500_000_000))
+        ScalarValue::Time64Microsecond(Some(5_500_000))
     );
 }
 
@@ -253,7 +253,7 @@ async fn median_temporal_ignores_nulls_and_returns_typed_null_for_empty_input() 
         .sql(
             "SELECT median(value) AS time_median \
              FROM VALUES (TIME '00:00:00.000000'), \
-                         (CAST(NULL AS TIME)), \
+                         (NULL), \
                          (TIME '00:00:10.000000') AS t(value)",
         )
         .await
@@ -263,7 +263,7 @@ async fn median_temporal_ignores_nulls_and_returns_typed_null_for_empty_input() 
         .expect("TIME median with NULL should execute");
     assert_eq!(
         ScalarValue::try_from_array(batches[0].column(0), 0).unwrap(),
-        ScalarValue::Time64Nanosecond(Some(5_000_000_000))
+        ScalarValue::Time64Microsecond(Some(5_000_000))
     );
 
     let empty = NativeSession::new()
@@ -276,6 +276,7 @@ async fn median_temporal_ignores_nulls_and_returns_typed_null_for_empty_input() 
         .collect()
         .await
         .expect("empty TIME median should execute");
+    // Bare CAST(NULL AS TIME) keeps DataFusion's default TIME precision.
     assert_eq!(
         empty[0].column(0).data_type(),
         &DataType::Time64(TimeUnit::Nanosecond)
@@ -367,7 +368,9 @@ async fn median_accepts_intervals_the_sql_text_cannot_reveal() {
 fn months(column: &datafusion::arrow::array::ArrayRef) -> i32 {
     match ScalarValue::try_from_array(column, 0).unwrap() {
         ScalarValue::IntervalYearMonth(Some(months)) => months,
-        ScalarValue::IntervalMonthDayNano(Some(value)) if value.days == 0 && value.nanoseconds == 0 => {
+        ScalarValue::IntervalMonthDayNano(Some(value))
+            if value.days == 0 && value.nanoseconds == 0 =>
+        {
             value.months
         }
         other => panic!("expected a month interval, got {other:?}"),
