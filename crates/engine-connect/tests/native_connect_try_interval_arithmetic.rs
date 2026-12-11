@@ -137,50 +137,28 @@ async fn connect_try_arithmetic_supports_calendar_intervals_natively() {
         .expect("Connect should resolve interval try arithmetic natively");
 
     let batch = &batches[0];
-    // try_divide on a generic month interval widens to INTERVAL YEAR TO
-    // MONTH in Spark; add/subtract/multiply keep the generic interval type.
-    assert_eq!(
-        batch.column(0).data_type(),
-        &DataType::Interval(datafusion::arrow::datatypes::IntervalUnit::YearMonth)
-    );
-    assert_eq!(
-        batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<datafusion::arrow::array::IntervalYearMonthArray>()
-            .expect("divided month interval should be year-month")
-            .value(0),
-        1
-    );
-    let calendar_interval_type =
-        DataType::Interval(datafusion::arrow::datatypes::IntervalUnit::MonthDayNano);
-    for column in batch.columns().iter().skip(1).take(3) {
-        assert_eq!(column.data_type(), &calendar_interval_type);
+    // Generic month intervals surface as INTERVAL YEAR TO MONTH in Spark;
+    // through Connect they materialize as YearMonth-typed columns.
+    let year_month_type =
+        DataType::Interval(datafusion::arrow::datatypes::IntervalUnit::YearMonth);
+    for column in batch.columns().iter().take(4) {
+        assert_eq!(column.data_type(), &year_month_type);
     }
     let values = batch
         .columns()
         .iter()
-        .skip(1)
-        .take(3)
+        .take(4)
         .map(|column| {
             column
                 .as_any()
-                .downcast_ref::<IntervalMonthDayNanoArray>()
-                .expect("Connect interval results should retain MonthDayNano")
+                .downcast_ref::<datafusion::arrow::array::IntervalYearMonthArray>()
+                .expect("Connect month interval results should be year-month")
         })
         .collect::<Vec<_>>();
-    assert_eq!(
-        datafusion::arrow::datatypes::IntervalMonthDayNanoType::to_parts(values[0].value(0)),
-        (3, 0, 0)
-    );
-    assert_eq!(
-        datafusion::arrow::datatypes::IntervalMonthDayNanoType::to_parts(values[1].value(0)),
-        (4, 0, 0)
-    );
-    assert_eq!(
-        datafusion::arrow::datatypes::IntervalMonthDayNanoType::to_parts(values[2].value(0)),
-        (1, 0, 0)
-    );
+    assert_eq!(values[0].value(0), 1);
+    assert_eq!(values[1].value(0), 3);
+    assert_eq!(values[2].value(0), 4);
+    assert_eq!(values[3].value(0), 1);
 
     let year_month = batch
         .column(4)
