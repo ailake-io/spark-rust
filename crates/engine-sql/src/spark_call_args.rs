@@ -7,6 +7,8 @@
 //!   (two-argument `decode(bin, charset)` keeps the charset function);
 //! - `struct(a, 1)`: `named_struct` with Spark's field names (the column
 //!   name for a column reference, otherwise `colN`);
+//! - `inline`, `stack` and `json_tuple` in a SELECT list expand into
+//!   columns through `unnest` (DataFusion unnests a struct into its fields);
 //! - named arguments of generators (`explode(collection => ...)`,
 //!   `inline(input => ...)`) become positional.
 
@@ -15,10 +17,11 @@ use sqlparser::ast::{
     CaseWhen, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, NullTreatment,
     ObjectName, Statement, Value, VisitMut, VisitorMut,
 };
+use sqlparser::ast::{Select, SelectItem};
 use sqlparser::parser::Parser;
 use std::ops::ControlFlow;
 
-const DECODE: [&str; 2] = ["decode", "struct("];
+const DECODE: [&str; 4] = ["decode", "struct(", "stack", "json_tuple"];
 const RANKS: [&str; 3] = ["rank", "dense_rank", "percent_rank"];
 const FIRST_LAST: [&str; 2] = ["first_value", "last_value"];
 const GENERATORS: [&str; 6] = [
@@ -65,6 +68,44 @@ struct CallArgsRewriter {
 
 impl VisitorMut for CallArgsRewriter {
     type Break = ();
+
+    fn post_visit_select(&mut self, select: &mut Select) -> ControlFlow<Self::Break> {
+        for item in &mut select.projection {
+            let expression = match item {
+                SelectItem::UnnamedExpr(expression)
+                | SelectItem::ExprWithAlias {
+                    expr: expression, ..
+                }
+                | SelectItem::ExprWithAliases {
+                    expr: expression, ..
+                } => expression,
+                _ => continue,
+            };
+            let Expr::Function(function) = expression else {
+                continue;
+            };
+            let (source, unnests) = match function.name.to_string().to_ascii_lowercase().as_str() {
+                // ponytail: inline_outer drops NULL/empty arrays like inline; Spark emits a NULL row.
+                "inline" | "inline_outer" => match &function.args {
+                    FunctionArguments::List(list) => match list.args.as_slice() {
+                        [FunctionArg::Unnamed(FunctionArgExpr::Expr(value))] => (value.clone(), 2),
+                        _ => continue,
+                    },
+                    _ => continue,
+                },
+                "stack" => (expression.clone(), 2),
+                "json_tuple" => (expression.clone(), 1),
+                _ => continue,
+            };
+            let mut expanded = source;
+            for _ in 0..unnests {
+                expanded = crate::spark_dialect::call("unnest", vec![expanded]);
+            }
+            *expression = expanded;
+            self.changed = true;
+        }
+        ControlFlow::Continue(())
+    }
 
     fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Self::Break> {
         if let Expr::Struct { values, fields } = expression {
