@@ -61,11 +61,13 @@ impl ToJsonFunction {
                         "to_json map at {path} has no entries struct"
                     )));
                 };
+                // Top-level map keys of any type are stringified before encoding.
                 if fields.len() != 2
-                    || !matches!(
-                        fields[0].data_type(),
-                        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-                    )
+                    || depth > 0
+                        && !matches!(
+                            fields[0].data_type(),
+                            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                        )
                 {
                     return Err(DataFusionError::Plan(format!(
                         "to_json map at {path} requires STRING keys in the local implementation"
@@ -520,16 +522,16 @@ impl ScalarUDFImpl for ToJsonFunction {
             ));
         }
 
-        let input = args.args[0].clone().into_array(rows)?;
+        let input = stringify_map_keys(args.args[0].clone().into_array(rows)?)?;
         if input.get_array_memory_size() > MAX_INPUT_BYTES_PER_BATCH {
             return Err(DataFusionError::Execution(format!(
                 "to_json input exceeds local Arrow batch limit of {MAX_INPUT_BYTES_PER_BATCH} bytes"
             )));
         }
-        let input_field =
-            args.arg_fields.first().cloned().unwrap_or_else(|| {
-                Arc::new(Field::new(self.name(), input.data_type().clone(), true))
-            });
+        let input_field = match args.arg_fields.first() {
+            Some(field) if field.data_type() == input.data_type() => field.clone(),
+            _ => Arc::new(Field::new(self.name(), input.data_type().clone(), true)),
+        };
         let options = if args.args.len() == 2 {
             Some(args.args[1].clone().into_array(rows)?)
         } else {
@@ -665,4 +667,72 @@ impl ScalarUDFImpl for ToJsonFunction {
             Ok(ColumnarValue::Array(output))
         }
     }
+}
+
+/// Spark writes a non-string map key with its `toString`: a struct key
+/// `{1, 2}` becomes `"[1,2]"`, other keys their plain text.
+/// ponytail: only top-level maps; nested non-string keys are rejected at planning.
+fn stringify_map_keys(input: ArrayRef) -> Result<ArrayRef> {
+    use datafusion::arrow::util::display::array_value_to_string;
+
+    let Some(map) = input.as_any().downcast_ref::<MapArray>() else {
+        return Ok(input);
+    };
+    let keys = map.keys();
+    if matches!(
+        keys.data_type(),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    ) {
+        return Ok(input);
+    }
+    let text = |array: &ArrayRef, index: usize| -> Result<String> {
+        if array.is_null(index) {
+            return Ok("null".to_string());
+        }
+        Ok(array_value_to_string(array, index)?)
+    };
+    let mut strings = StringBuilder::with_capacity(keys.len(), keys.len() * 8);
+    for index in 0..keys.len() {
+        let key = match keys
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::StructArray>()
+        {
+            Some(row) => {
+                let parts = row
+                    .columns()
+                    .iter()
+                    .map(|column| text(column, index))
+                    .collect::<Result<Vec<_>>>()?;
+                format!("[{}]", parts.join(","))
+            }
+            None => text(keys, index)?,
+        };
+        strings.append_value(key);
+    }
+    let DataType::Map(entries, sorted) = map.data_type() else {
+        unreachable!()
+    };
+    let DataType::Struct(fields) = entries.data_type() else {
+        unreachable!()
+    };
+    let key_field = Arc::new(Field::new(fields[0].name(), DataType::Utf8, false));
+    let entry_fields =
+        datafusion::arrow::datatypes::Fields::from(vec![key_field, fields[1].clone()]);
+    let entries_array = datafusion::arrow::array::StructArray::try_new(
+        entry_fields.clone(),
+        vec![Arc::new(strings.finish()), map.values().clone()],
+        None,
+    )?;
+    let entries_field = Arc::new(Field::new(
+        entries.name(),
+        DataType::Struct(entry_fields),
+        false,
+    ));
+    Ok(Arc::new(MapArray::try_new(
+        entries_field,
+        map.offsets().clone(),
+        entries_array,
+        map.nulls().cloned(),
+        *sorted,
+    )?))
 }
