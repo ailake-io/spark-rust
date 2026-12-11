@@ -127,6 +127,25 @@ fn join(values: Vec<Option<String>>) -> String {
         .join(", ")
 }
 
+/// Spark's `INTERVAL 'd hh:mm:ss[.f]' DAY TO SECOND` text.
+fn day_time_interval(nanos: i64) -> String {
+    let sign = if nanos < 0 { "-" } else { "" };
+    let n = nanos.unsigned_abs();
+    let (s, frac) = (n / 1_000_000_000, n % 1_000_000_000);
+    let fraction = if frac == 0 {
+        String::new()
+    } else {
+        format!(".{}", format!("{frac:09}").trim_end_matches('0'))
+    };
+    format!(
+        "INTERVAL '{sign}{} {:02}:{:02}:{:02}{fraction}' DAY TO SECOND",
+        s / 86_400,
+        s / 3600 % 24,
+        s / 60 % 60,
+        s % 60
+    )
+}
+
 /// Each row as Spark prints it; `None` for NULL rows.
 fn format_values(array: &ArrayRef) -> Result<Vec<Option<String>>> {
     // ponytail: formats nested lists/maps row by row; batch the child once if this gets hot.
@@ -199,6 +218,34 @@ fn format_values(array: &ArrayRef) -> Result<Vec<Option<String>>> {
         }
         data_type if crate::spark_variant::is_variant_type(data_type) => {
             crate::spark_variant::cast_strings(array)
+        }
+        DataType::Interval(datafusion::arrow::datatypes::IntervalUnit::MonthDayNano) => {
+            let strings = cast(array, &DataType::Utf8)?;
+            Ok(array
+                .as_primitive::<datafusion::arrow::datatypes::IntervalMonthDayNanoType>()
+                .iter()
+                .zip(strings.as_string::<i32>().iter())
+                .map(|(value, text)| {
+                    value.map(|v| match v.months {
+                        // Day-time intervals (the only kind without months).
+                        0 => day_time_interval(
+                            i64::from(v.days) * 86_400_000_000_000 + v.nanoseconds,
+                        ),
+                        _ => text.unwrap_or_default().to_owned(),
+                    })
+                })
+                .collect())
+        }
+        DataType::Duration(_) => {
+            let nanos = cast(
+                array,
+                &DataType::Duration(datafusion::arrow::datatypes::TimeUnit::Nanosecond),
+            )?;
+            Ok(nanos
+                .as_primitive::<datafusion::arrow::datatypes::DurationNanosecondType>()
+                .iter()
+                .map(|value| value.map(day_time_interval))
+                .collect())
         }
         DataType::Struct(_) => {
             let fields = array

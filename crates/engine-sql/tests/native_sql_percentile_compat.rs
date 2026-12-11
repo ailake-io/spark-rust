@@ -242,11 +242,29 @@ async fn percentile_keeps_ansi_interval_types_like_spark() {
         .expect("day-time percentile should execute");
     let column = batches[0].column(0);
     let DataType::List(field) = column.data_type() else {
-        panic!("array percentage should return an array, got {}", column.data_type());
+        panic!(
+            "array percentage should return an array, got {}",
+            column.data_type()
+        );
     };
     assert!(matches!(field.data_type(), DataType::Interval(_)));
     assert_eq!(
         array_value_to_string(column, 0).unwrap(),
         "[2.000000000 secs, 5.000000000 secs]"
+    );
+}
+
+#[tokio::test]
+async fn percentile_interval_array_prints_like_spark() {
+    let batches = engine_sql::NativeSession::new()
+        .sql("SELECT CAST(percentile(col, array(0.2, 0.5)) AS STRING) FROM VALUES (INTERVAL '0' SECOND), (INTERVAL '10' SECOND) AS tab(col)")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        datafusion::arrow::util::display::array_value_to_string(batches[0].column(0), 0).unwrap(),
+        "[INTERVAL '0 00:00:02' DAY TO SECOND, INTERVAL '0 00:00:05' DAY TO SECOND]"
     );
 }
