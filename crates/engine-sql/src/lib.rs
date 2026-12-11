@@ -90,6 +90,7 @@ mod spark_geo;
 mod spark_collation_rewrite;
 mod spark_counter_diff_rewrite;
 mod spark_misc;
+mod spark_reflect;
 mod spark_sentences;
 mod spark_sum;
 mod spark_string_literals;
@@ -17443,6 +17444,15 @@ impl NativeSession {
         context.deregister_udf("collation");
         context.register_udf(ScalarUDF::new_from_impl(
             spark_misc::CollationFunction::new(),
+        ));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_reflect::SparkReflectFunction::reflect(),
+        ));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_reflect::SparkJavaMethodFunction::new(),
+        ));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_reflect::SparkReflectFunction::try_reflect(),
         ));
         for function in spark_constants::functions() {
             context.register_udf(function);
