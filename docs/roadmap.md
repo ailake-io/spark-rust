@@ -396,8 +396,10 @@ the full Java `Pattern` dialect still needs differential testing.
    microsegundo. Precisão nanosegundo, coercões e os casos de borda de segundo
    bissexto ainda precisam de auditoria.
    `make_timestamp_ltz` e `try_make_timestamp_ltz` também constroem instantes
-   com fuso da sessão ou fuso explícito, aceitando campos ou `DATE, TIME`;
-   mudanças de horário de verão, coercões e precisão permanecem sob auditoria.
+   com fuso da sessão ou fuso explícito, aceitando campos ou `DATE, TIME`. O
+   provider LTZ captura o fuso da sessão ao ser registrado e retorna o tipo
+   timestamp correto; mudanças de horário de verão, coercões e precisão ainda
+   permanecem sob auditoria.
    `timestamp_micros`, `timestamp_millis` e `timestamp_seconds` convertem
    valores desde a época Unix para timestamps; `timestamp_nanos` preserva a
    unidade Arrow de nanossegundos e exige
@@ -440,15 +442,17 @@ the full Java `Pattern` dialect still needs differential testing.
    fração com mês de 31 dias e arredondamento padrão em oito casas; parsing,
    fuso e coerções ainda precisam de comparação diferencial.
    `date_format` traduz padrões Spark comuns e respeita a largura de frações
-   de segundo (`S`); tokens de fuso e padrões fora do subconjunto suportado
-   continuam parciais.
+   de segundo (`S`); aceita DATE, TIMESTAMP, STRING e TIME (ancorado em
+   1970-01-01 para campos de data). Tokens de fuso e padrões fora do subconjunto
+   suportado continuam parciais.
    `from_unixtime` converte segundos Unix para texto no fuso da sessão e aceita
    padrão Spark opcional; tokens de fuso, precisão fracionária e coerções ainda
    precisam de auditoria diferencial.
    `unix_timestamp` e `to_unix_timestamp` convertem datas, timestamps e textos
-   em segundos desde a época, aceitando um padrão Spark opcional. O analisador
-   baixa `unix_timestamp()` para `now()` no início da consulta; padrões de fuso,
-   parsing e transições DST ainda precisam de auditoria diferencial.
+   em segundos desde a época, aceitando um padrão Spark opcional. O analisador SQL
+   baixa `unix_timestamp()` para `now()` no início da consulta; o provider tem um
+   fallback de execução. PySpark, padrões de fuso, parsing e transições DST ainda
+   precisam de auditoria diferencial.
    `convert_timezone` transforma timestamps sem fuso usando a zona de origem,
    a zona de destino e o fuso da sessão quando a origem é omitida. Retorna
    `TIMESTAMP_NTZ`; lacunas/sobreposições DST, precisão e coerções seguem sob
@@ -1038,7 +1042,7 @@ O novo crate `engine-graph` oferece grafo local genérico sem JVM: construção 
 `uniform(min, max[, seed])` agora é um UDF Rust para SQL local e Spark Connect. Bounds numéricos e seed opcional devem ser constantes; seed `NULL` usa 0, em linha com a coerção documentada pelo Spark para `rand(NULL)`. O resultado usa os casts e a fórmula `min + (max - min) * rand(seed)` do Catalyst, com a sequência XORShift do Spark para a partição 0 em uma única batch. A interface ScalarUDF do DataFusion não expõe índice de partição e o UDF reinicializa por batch; portanto a sequência seeded ainda pode diferir em execução multipartição/multibatch. Casts Decimal, coerção de tipos e diagnósticos ainda precisam de comparação diferencial. Fonte auditada: [randomExpressions.scala do Spark 4.3.0](https://raw.githubusercontent.com/apache/spark/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/randomExpressions.scala).
 
 
-`try_add`, `try_subtract`, `try_multiply`, `try_divide` e `try_mod` agora têm UDFs Rust para SQL local e Connect. O recorte suporta inteiros signed e ponto flutuante, converte overflow e divisão/módulo por zero para `NULL` como o modo TRY do Catalyst e propaga nulos. `try_divide` produz DOUBLE. Tipos Decimal, intervalos, coerção de tipos e classes de erro seguem parciais; a auditoria foi feita em [arithmetic.scala do Spark 4.3.0](https://raw.githubusercontent.com/apache/spark/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/arithmetic.scala), que define TRY como captura de erros aritméticos e NULL.
+`try_add`, `try_subtract`, `try_multiply`, `try_divide` e `try_mod` agora têm UDFs Rust para SQL local e Connect. O recorte suporta inteiros signed e ponto flutuante, converte overflow e divisão/módulo por zero para `NULL` como o modo TRY do Catalyst e propaga nulos. `try_divide` produz DOUBLE para números e preserva o tipo de intervalos `YearMonth`, `DayTime` e `MonthDayNano`; soma, subtração e multiplicação também preservam esses tipos, com overflow como `NULL`. `try_add(date, dias)`, `try_add(dias, date)` e `try_subtract(date, dias)` suportam dias `TINYINT`, `SMALLINT` e `INT`; DATE também aceita YEAR-MONTH em ambas as ordens, subtração YEAR-MONTH, intervalos DAY-TIME com componente de milissegundos zero e `MONTH-DAY-NANO` com componente de nanos zero; componentes temporais não zero viram `NULL` no modo TRY. TIMESTAMP aceita soma e subtração com os três intervalos e respeita o fuso horário da sessão; TIME aceita intervalos de duração e retorna `NULL` fora do dia. Testes cobrem ajuste de fim de mês, propagação de NULL, overflow de DATE/TIME e mudança de horário de verão. DECIMAL tem cobertura SQL/Connect para os cinco operadores, incluindo overflow e NULL; `try_mod` também cobre restos negativos, divisor zero e `MIN_VALUE % -1`. Precisão extrema, coerções amplas e diagnósticos exatos seguem pendentes. A auditoria foi feita em [arithmetic.scala do Spark 4.3.0](https://raw.githubusercontent.com/apache/spark/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/arithmetic.scala), que define TRY como captura de erros aritméticos e NULL.
 
 `randstr(length[, seed])` agora roda em Rust para SQL local e Connect: usa o alfabeto ASCII `0-9`, `a-z`, `A-Z` e o fluxo XORShift do Spark para a partição local 0. Comprimento e seed precisam ser constantes; entradas nulas seguem o comportamento Spark de tamanho/seed zero. O motor limita strings a 1.000.000 caracteres e a saída por batch a 64 MB para proteger o notebook. Como o UDF do DataFusion não recebe índice de partição nem preserva estado entre batches, replay seeded distribuído/a cada batch ainda difere. Fonte: [RandStr em randomExpressions.scala](https://raw.githubusercontent.com/apache/spark/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/randomExpressions.scala) e [ExpressionImplUtils.randStr](https://raw.githubusercontent.com/apache/spark/v4.3.0/sql/catalyst/src/main/java/org/apache/spark/sql/catalyst/expressions/ExpressionImplUtils.java).
 
@@ -1065,6 +1069,8 @@ O novo crate `engine-graph` oferece grafo local genérico sem JVM: construção 
 `typeof(expr)` retorna nomes DDL Spark para tipos Arrow escalares e aninhados comuns. A reescrita SQL converte literais inteiros sem sufixo e dentro de INT em casts INT só dentro de `typeof`, preservando `L`, literais fora do alcance e casts explícitos. Testes cobrem `typeof(1)`, expressão aritmética, BIGINT, FLOAT, ARRAY e STRUCT; collations e tipos de extensão Spark ainda precisam de comparação diferencial. A função segue a definição DDL do [catálogo SQL Spark 4.3.0](https://spark.apache.org/docs/4.3.0/sql-ref-functions-builtin.html).
 
 `timestamp_micros`, `timestamp_millis` e `timestamp_seconds` estão registrados como UDFs Rust. Os testes verificam unidades de época, segundos fracionários negativos, precisão Decimal e `NULL` para NaN/infinito; overflow e coerções completas ainda precisam de comparação diferencial com Spark.
+
+`hour`, `minute` e `second` agora extraem componentes de TIME, DATE, TIMESTAMP e STRING no SQL local e Connect; resultados são INT e timestamps LTZ usam o fuso da sessão. Testes verificam TIME e strings de timestamp. O parser de literais `TIMESTAMP_NTZ`/`TIMESTAMP_LTZ` e outras coerções ainda precisam de comparação diferencial.
 
 `collect_list` e `collect_set` agora têm agregadores nativos Rust. Ignoram NULL; a lista preserva duplicatas, enquanto o conjunto remove duplicatas. Há limites locais de itens e memória por grupo; ordem após merge distribuído e igualdade Spark para valores complexos ainda não têm paridade verificada.
 
