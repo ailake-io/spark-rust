@@ -17607,6 +17607,10 @@ impl NativeSession {
         context.register_udf(ScalarUDF::new_from_impl(
             spark_dialect::BitwiseNotFunction::new(),
         ));
+        context.deregister_udf("not");
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_dialect::SparkNotFunction::new(),
+        ));
         context.register_udf(ScalarUDF::new_from_impl(
             spark_array::SparkArrayFunction::new(),
         ));

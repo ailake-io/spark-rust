@@ -5,7 +5,9 @@
 //! Precedence follows Spark's grammar: unary `~` binds tighter than `*`,
 //! shifts sit between `+`/`-` and `&`.
 
-use datafusion::arrow::array::{Array, ArrayRef, Int8Array, Int16Array, Int32Array, Int64Array};
+use datafusion::arrow::array::{
+    Array, ArrayRef, BooleanArray, Int8Array, Int16Array, Int32Array, Int64Array,
+};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::logical_expr::{
@@ -507,6 +509,83 @@ impl ScalarUDFImpl for BitwiseNotFunction {
             other => {
                 return Err(DataFusionError::Plan(format!(
                     "~ expects an integral argument, got {other}"
+                )));
+            }
+        };
+        Ok(match value {
+            ColumnarValue::Scalar(_) => {
+                ColumnarValue::Scalar(datafusion::common::ScalarValue::try_from_array(&output, 0)?)
+            }
+            ColumnarValue::Array(_) => ColumnarValue::Array(output),
+        })
+    }
+}
+
+/// Spark `NOT` / `~` on integrands: logical NOT for BOOLEAN, bitwise NOT
+/// for integral types (PySpark's `~col` also arrives as function `not`).
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SparkNotFunction {
+    signature: Signature,
+}
+
+impl SparkNotFunction {
+    pub(crate) fn new() -> Self {
+        Self {
+            signature: Signature::any(1, Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for SparkNotFunction {
+    fn name(&self) -> &str {
+        "not"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, argument_types: &[DataType]) -> Result<DataType> {
+        match argument_types {
+            [DataType::Null | DataType::Boolean] => Ok(DataType::Boolean),
+            [
+                data_type @ (DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64),
+            ] => Ok(data_type.clone()),
+            other => Err(DataFusionError::Plan(format!(
+                "not expects one boolean or integral argument, got {other:?}"
+            ))),
+        }
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let [value] = args.args.as_slice() else {
+            return Err(DataFusionError::Plan("not expects one argument".into()));
+        };
+        let rows = args.number_rows;
+        let input = value.to_array(rows)?;
+        let output: ArrayRef = match input.data_type() {
+            DataType::Boolean => {
+                let values = downcast::<BooleanArray>(&input)?;
+                Arc::new(BooleanArray::from_iter(
+                    values.iter().map(|value| value.map(|value| !value)),
+                ))
+            }
+            DataType::Null => Arc::new(BooleanArray::new_null(input.len())),
+            DataType::Int8 => {
+                Arc::new(downcast::<Int8Array>(&input)?.unary::<_, _>(|v| !v) as Int8Array)
+            }
+            DataType::Int16 => {
+                Arc::new(downcast::<Int16Array>(&input)?.unary::<_, _>(|v| !v) as Int16Array)
+            }
+            DataType::Int32 => {
+                Arc::new(downcast::<Int32Array>(&input)?.unary::<_, _>(|v| !v) as Int32Array)
+            }
+            DataType::Int64 => {
+                Arc::new(downcast::<Int64Array>(&input)?.unary::<_, _>(|v| !v) as Int64Array)
+            }
+            other => {
+                return Err(DataFusionError::Plan(format!(
+                    "not expects boolean or integral input, got {other}"
                 )));
             }
         };

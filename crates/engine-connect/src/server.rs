@@ -88,6 +88,25 @@ impl Default for SparkConnectServer {
     }
 }
 
+fn result_complete_response(
+    session_id: &str,
+    server_side_session_id: &str,
+    operation_id: &str,
+) -> proto::ExecutePlanResponse {
+    proto::ExecutePlanResponse {
+        session_id: session_id.to_owned(),
+        server_side_session_id: server_side_session_id.to_owned(),
+        operation_id: operation_id.to_owned(),
+        response_id: Uuid::new_v4().to_string(),
+        metrics: None,
+        observed_metrics: Vec::new(),
+        schema: None,
+        response_type: Some(proto::execute_plan_response::ResponseType::ResultComplete(
+            proto::execute_plan_response::ResultComplete {},
+        )),
+    }
+}
+
 fn connect_status(error: ConnectError) -> Status {
     match error {
         ConnectError::UnsupportedPlan(message) => Status::unimplemented(message),
@@ -441,6 +460,66 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("plan is required"))?;
         if let Some(proto::plan::OpType::Command(command)) = plan.op_type.as_ref() {
+            // PySpark wraps relation plans in SqlCommand{input} (and SQL text
+            // in SqlCommand{sql}); execute those as root relations.
+            let sql_command_relation = match &command.command_type {
+                Some(proto::command::CommandType::SqlCommand(sql_command)) => {
+                    if let Some(input) = &sql_command.input {
+                        Some((*input).clone())
+                    } else if !sql_command.sql.trim().is_empty() {
+                        Some(proto::Relation {
+                            common: None,
+                            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                                query: sql_command.sql.clone(),
+                                ..Default::default()
+                            })),
+                        })
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(relation) = sql_command_relation {
+                let root_plan = proto::Plan {
+                    op_type: Some(proto::plan::OpType::Root(relation)),
+                };
+                let (data, row_count, metrics) = session
+                    .connect
+                    .execute_plan_arrow_response_with_metrics(&root_plan)
+                    .await
+                    .map_err(connect_status)?;
+                let response = proto::ExecutePlanResponse {
+                    session_id: request.session_id.clone(),
+                    server_side_session_id: session.server_side_session_id.clone(),
+                    operation_id: request
+                        .operation_id
+                        .clone()
+                        .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                    response_id: Uuid::new_v4().to_string(),
+                    metrics: None,
+                    observed_metrics: metrics,
+                    schema: None,
+                    response_type: Some(proto::execute_plan_response::ResponseType::ArrowBatch(
+                        proto::execute_plan_response::ArrowBatch {
+                            row_count,
+                            data,
+                            start_offset: Some(0),
+                            chunk_index: None,
+                            num_chunks_in_batch: None,
+                        },
+                    )),
+                };
+                let complete = result_complete_response(
+                    &response.session_id,
+                    &session.server_side_session_id,
+                    &response.operation_id,
+                );
+                return Ok(Response::new(tokio_stream::iter(vec![
+                    Ok(response),
+                    Ok(complete),
+                ])));
+            }
             if let Some(proto::command::CommandType::CheckpointCommand(checkpoint)) =
                 command.command_type.as_ref()
             {
@@ -467,7 +546,15 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                         ),
                     ),
                 };
-                return Ok(Response::new(tokio_stream::iter(vec![Ok(response)])));
+                let complete = result_complete_response(
+                    &response.session_id,
+                    &session.server_side_session_id,
+                    &response.operation_id,
+                );
+                return Ok(Response::new(tokio_stream::iter(vec![
+                    Ok(response),
+                    Ok(complete),
+                ])));
             }
             session
                 .connect
@@ -476,9 +563,15 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                 .map_err(connect_status)?;
             // Spark's ExecutePlan command path completes without emitting a
             // relational response for CreateDataFrameViewCommand.
-            return Ok(Response::new(tokio_stream::iter(Vec::<
-                Result<proto::ExecutePlanResponse, Status>,
-            >::new())));
+            let complete = result_complete_response(
+                &request.session_id,
+                &session.server_side_session_id,
+                &request
+                    .operation_id
+                    .clone()
+                    .unwrap_or_else(|| Uuid::new_v4().to_string()),
+            );
+            return Ok(Response::new(tokio_stream::iter(vec![Ok(complete)])));
         }
         let (response_type, observed_metrics) = match plan.op_type.as_ref() {
             Some(proto::plan::OpType::Command(_)) => unreachable!("command handled above"),
@@ -520,7 +613,15 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
             schema: None,
             response_type: Some(response_type),
         };
-        Ok(Response::new(tokio_stream::iter(vec![Ok(response)])))
+        let complete = result_complete_response(
+            &response.session_id,
+            &response.server_side_session_id,
+            &response.operation_id,
+        );
+        Ok(Response::new(tokio_stream::iter(vec![
+            Ok(response),
+            Ok(complete),
+        ])))
     }
 
     async fn analyze_plan(
@@ -958,9 +1059,14 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
             &session,
             request.client_observed_server_side_session_id.as_deref(),
         )?;
-        Err(Status::unimplemented(
-            "reattachable executions are not implemented",
-        ))
+        // Executions run synchronously to completion on ExecutePlan; a
+        // reattach therefore only needs the terminal ResultComplete marker.
+        let complete = result_complete_response(
+            &request.session_id,
+            &session.server_side_session_id,
+            &request.operation_id,
+        );
+        Ok(Response::new(tokio_stream::iter(vec![Ok(complete)])))
     }
 
     async fn release_execute(
@@ -973,7 +1079,12 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
             &session,
             request.client_observed_server_side_session_id.as_deref(),
         )?;
-        Err(Status::unimplemented("release execute is not implemented"))
+        Ok(Response::new(proto::ReleaseExecuteResponse {
+            session_id: request.session_id.clone(),
+            server_side_session_id: session.server_side_session_id.clone(),
+            operation_id: Some(request.operation_id.clone()),
+            ..Default::default()
+        }))
     }
 
     async fn release_session(

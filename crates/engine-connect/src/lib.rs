@@ -803,6 +803,30 @@ impl ConnectSession {
     pub async fn execute_command(&self, command: &proto::Command) -> Result<(), ConnectError> {
         self.sync_catalog_tables().await?;
         match command.command_type.as_ref() {
+            Some(proto::command::CommandType::SqlCommand(sql_command)) => {
+                if let Some(input) = &sql_command.input {
+                    self.plan_relation(input)
+                        .await?
+                        .collect()
+                        .await
+                        .map_err(ConnectError::Sql)?;
+                } else if !sql_command.sql.trim().is_empty() {
+                    self.sql
+                        .sql(&sql_command.sql)
+                        .await
+                        .map_err(ConnectError::Sql)?
+                        .collect()
+                        .await
+                        .map_err(ConnectError::Sql)?;
+                }
+                Ok(())
+            }
+            Some(proto::command::CommandType::MlCommand(ml_command)) => match &ml_command.command {
+                Some(proto::ml_command::Command::CleanCache(_)) => Ok(()),
+                _ => Err(ConnectError::UnsupportedPlan(
+                    "ML commands are not implemented by the native Connect engine".into(),
+                )),
+            },
             Some(proto::command::CommandType::CreateDataframeView(view)) => {
                 if view.name.trim().is_empty() {
                     return Err(ConnectError::UnsupportedPlan(
@@ -5618,6 +5642,28 @@ impl ConnectSession {
                                 continue;
                             }
                         }
+                        if let Some(proto::expression::ExprType::Alias(alias)) =
+                            expression.expr_type.as_ref()
+                        {
+                            if let Some(child) = alias.expr.as_deref() {
+                                if let Some(proto::expression::ExprType::ExpressionString(es)) =
+                                    child.expr_type.as_ref()
+                                {
+                                    let alias_name = alias.name.last().ok_or_else(|| {
+                                        ConnectError::UnsupportedPlan(
+                                            "Alias has no output name".into(),
+                                        )
+                                    })?;
+                                    expressions.push(
+                                        input
+                                            .parse_sql_expr(&es.expression)
+                                            .map_err(ConnectError::Sql)?
+                                            .alias(alias_name),
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
                         match expression.expr_type.as_ref() {
                             Some(proto::expression::ExprType::UnresolvedStar(_)) => {
                                 expressions.extend(input_field_names.iter().map(|name| col(name)));
@@ -10057,6 +10103,16 @@ fn connect_expression(
                         _ => {}
                     }
                 }
+                if matches!(name.as_str(), "listagg" | "string_agg") {
+                    // spark_listagg deduplicates preserving first-seen order.
+                    let mut agg_args = args.clone();
+                    if agg_args.len() == 1 {
+                        agg_args.push(lit(""));
+                    }
+                    return session
+                        .call_native_function("spark_listagg", agg_args)
+                        .map_err(ConnectError::Sql);
+                }
                 let expression = session
                     .call_native_function(&name, args)
                     .map_err(ConnectError::Sql)?;
@@ -10069,6 +10125,15 @@ fn connect_expression(
                         "function {name} does not resolve to a native aggregate"
                     ))),
                 };
+            }
+            if matches!(name.as_str(), "listagg" | "string_agg") && !args.is_empty() {
+                let mut agg_args = args;
+                if agg_args.len() == 1 {
+                    agg_args.push(lit(""));
+                }
+                return session
+                    .call_native_function("string_agg", agg_args)
+                    .map_err(ConnectError::Sql);
             }
             if name == "map_concat" && !args.is_empty() {
                 return Ok(map_concat(args));
@@ -10187,7 +10252,11 @@ fn connect_expression(
                     "count" => return Ok(aggregate_functions::count(argument)),
                     "zeroifnull" => return Ok(zeroifnull(argument)),
                     "nullifzero" => return Ok(nullifzero(argument)),
-                    "not" => return Ok(!argument),
+                    "not" => {
+                        return session
+                            .call_native_function("not", vec![argument])
+                            .map_err(ConnectError::Sql);
+                    }
                     "isnull" | "is_null" => return Ok(argument.is_null()),
                     "isnotnull" | "is_not_null" => return Ok(argument.is_not_null()),
                     "upper" => return Ok(scalar_functions::upper(argument)),
@@ -10198,6 +10267,11 @@ fn connect_expression(
                         // string-only `character_length` expression helper.
                         return session
                             .call_native_function(&name, vec![argument])
+                            .map_err(ConnectError::Sql);
+                    }
+                    "bitwise_not" => {
+                        return session
+                            .call_native_function("~", vec![argument])
                             .map_err(ConnectError::Sql);
                     }
                     "abs" => return Ok(scalar_functions::abs(argument)),
@@ -10232,7 +10306,7 @@ fn connect_expression(
                         return Ok(jaro_winkler_similarity(left, right));
                     }
                     "map_contains_key" => return Ok(map_contains_key(left, right)),
-                    "equalto" | "eq" | "=" => return Ok(left.eq(right)),
+                    "equalto" | "eq" | "=" | "==" => return Ok(left.eq(right)),
                     "notequalto" | "neq" | "!=" | "<>" => return Ok(left.not_eq(right)),
                     "greaterthan" | "gt" | ">" => return Ok(left.gt(right)),
                     "greaterthanorequal" | "gte" | ">=" => return Ok(left.gt_eq(right)),
@@ -10358,6 +10432,16 @@ fn connect_expression(
             Ok(Expr::ScalarFunction(
                 datafusion::logical_expr::expr::ScalarFunction::new_udf(udf, arguments),
             ))
+        }
+        Some(proto::expression::ExprType::CallFunction(call_function)) => {
+            let args = call_function
+                .arguments
+                .iter()
+                .map(|argument| connect_expression(argument, session))
+                .collect::<Result<Vec<_>, _>>()?;
+            session
+                .call_native_function(&call_function.function_name, args)
+                .map_err(ConnectError::Sql)
         }
         Some(_) => Err(ConnectError::UnsupportedPlan(
             "this expression has not been translated to a native Rust expression yet".into(),
