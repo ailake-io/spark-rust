@@ -90,7 +90,14 @@ async fn collations_table_lists_builtin_utf8_collations() {
             ""
         ]
     );
-    assert_eq!(value("SELECT count(*) FROM collations()").await, "2");
+    assert_eq!(value("SELECT count(*) FROM collations()").await, "1164");
+    assert_eq!(
+        value(
+            "SELECT language, country, accent_sensitivity, case_sensitivity, pad_attribute, icu_version              FROM collations() WHERE name = 'fr_AI'"
+        )
+        .await,
+        "French"
+    );
 }
 
 #[tokio::test]
