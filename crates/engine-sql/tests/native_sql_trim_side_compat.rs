@@ -33,3 +33,16 @@ async fn trim_side_from_matches_spark() {
         assert_eq!(value, *expected, "{expression}");
     }
 }
+
+#[tokio::test]
+async fn trim_side_from_survives_sql_rewrites() {
+    // typeof() makes the engine print and re-parse the SQL text.
+    let batches = NativeSession::new()
+        .sql("SELECT typeof(c0), c0 FROM (SELECT trim(LEADING FROM '  x ')) AS t(c0)")
+        .await
+        .expect("query should plan")
+        .collect()
+        .await
+        .expect("query should execute");
+    assert_eq!(array_value_to_string(batches[0].column(1), 0).unwrap(), "x ");
+}

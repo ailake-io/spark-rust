@@ -205,7 +205,11 @@ fn trim_without_characters(parser: &mut Parser) -> Option<Result<Expr, ParserErr
         parser.expect_token(&Token::RParen)?;
         Ok(Expr::Trim {
             trim_where: Some(trim_where),
-            trim_what: None,
+            // Spark trims spaces; spelling them out keeps the SQL text
+            // valid when rewrites print and re-parse it.
+            trim_what: Some(Box::new(Expr::Value(
+                Value::SingleQuotedString(" ".into()).with_empty_span(),
+            ))),
             expr: Box::new(expr),
             trim_characters: None,
         })
