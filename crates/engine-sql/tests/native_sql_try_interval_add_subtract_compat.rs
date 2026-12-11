@@ -23,12 +23,14 @@ async fn try_add_and_subtract_support_spark_intervals_and_null_on_overflow() {
         .expect("interval try_add/try_subtract SQL should execute");
 
     let batch = &batches[0];
-    for field in batch.schema().fields().iter().take(2) {
-        assert_eq!(
-            field.data_type(),
-            &DataType::Interval(datafusion::arrow::datatypes::IntervalUnit::MonthDayNano)
-        );
-    }
+    assert_eq!(
+        batch.schema().field(0).data_type(),
+        &DataType::Interval(datafusion::arrow::datatypes::IntervalUnit::YearMonth)
+    );
+    assert_eq!(
+        batch.schema().field(1).data_type(),
+        &DataType::Interval(datafusion::arrow::datatypes::IntervalUnit::MonthDayNano)
+    );
     assert_eq!(
         batch.schema().field(2).data_type(),
         &DataType::Interval(datafusion::arrow::datatypes::IntervalUnit::YearMonth)
@@ -37,22 +39,24 @@ async fn try_add_and_subtract_support_spark_intervals_and_null_on_overflow() {
         batch.schema().field(3).data_type(),
         &DataType::Interval(datafusion::arrow::datatypes::IntervalUnit::DayTime)
     );
-    let added = batch
-        .column(0)
-        .as_any()
-        .downcast_ref::<IntervalMonthDayNanoArray>()
-        .expect("calendar interval addition should preserve its type");
-    let subtracted = batch
-        .column(1)
-        .as_any()
-        .downcast_ref::<IntervalMonthDayNanoArray>()
-        .expect("calendar interval subtraction should preserve its type");
     assert_eq!(
-        datafusion::arrow::datatypes::IntervalMonthDayNanoType::to_parts(added.value(0)),
-        (3, 0, 0)
+        batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::IntervalYearMonthArray>()
+            .expect("generic month addition should be year-month")
+            .value(0),
+        3
     );
     assert_eq!(
-        datafusion::arrow::datatypes::IntervalMonthDayNanoType::to_parts(subtracted.value(0)),
+        datafusion::arrow::datatypes::IntervalMonthDayNanoType::to_parts(
+            batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<IntervalMonthDayNanoArray>()
+                .expect("generic day subtraction should preserve generic interval")
+                .value(0)
+        ),
         (0, 2, 0)
     );
     assert_eq!(
@@ -98,26 +102,20 @@ async fn try_multiply_supports_spark_intervals_with_numeric_operands() {
     let interval_first = batch
         .column(0)
         .as_any()
-        .downcast_ref::<IntervalMonthDayNanoArray>()
-        .expect("calendar interval result should preserve the interval type");
+        .downcast_ref::<datafusion::arrow::array::IntervalYearMonthArray>()
+        .expect("generic year multiplication should be year-month");
     let interval_second = batch
         .column(1)
         .as_any()
-        .downcast_ref::<IntervalMonthDayNanoArray>()
-        .expect("calendar interval result should preserve the interval type");
+        .downcast_ref::<datafusion::arrow::array::IntervalYearMonthArray>()
+        .expect("generic year multiplication should be year-month");
     let fractional_day = batch
         .column(2)
         .as_any()
         .downcast_ref::<IntervalMonthDayNanoArray>()
-        .expect("calendar interval result should preserve the interval type");
-    assert_eq!(
-        datafusion::arrow::datatypes::IntervalMonthDayNanoType::to_parts(interval_first.value(0)),
-        (72, 0, 0)
-    );
-    assert_eq!(
-        datafusion::arrow::datatypes::IntervalMonthDayNanoType::to_parts(interval_second.value(0)),
-        (72, 0, 0)
-    );
+        .expect("generic day multiplication should preserve generic interval");
+    assert_eq!(interval_first.value(0), 72);
+    assert_eq!(interval_second.value(0), 72);
     assert_eq!(
         datafusion::arrow::datatypes::IntervalMonthDayNanoType::to_parts(fractional_day.value(0)),
         (0, 0, 43_200_000_000_000)

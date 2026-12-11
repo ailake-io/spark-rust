@@ -46,7 +46,7 @@ async fn try_add_and_subtract_support_timestamps_and_intervals() {
     for field in batch.schema().fields() {
         assert_eq!(
             field.data_type(),
-            &DataType::Timestamp(TimeUnit::Microsecond, None)
+            &DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
         );
     }
     let columns = batch

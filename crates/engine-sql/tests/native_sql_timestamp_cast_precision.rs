@@ -4,7 +4,10 @@ use engine_sql::NativeSession;
 
 #[tokio::test]
 async fn bare_timestamp_cast_uses_spark_default_microsecond_precision() {
-    let session = NativeSession::new();
+    let session = NativeSession::with_options(engine_sql::SparkSessionOptions {
+        time_zone: Some("UTC".to_owned()),
+        ..engine_sql::SparkSessionOptions::default()
+    });
     assert_eq!(
         session.get_spark_config("spark.sql.timestampNanosTypes.enabled"),
         Some("false".to_owned())
@@ -22,7 +25,7 @@ async fn bare_timestamp_cast_uses_spark_default_microsecond_precision() {
     for column in batch.columns() {
         assert_eq!(
             column.data_type(),
-            &DataType::Timestamp(TimeUnit::Microsecond, None)
+            &DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
         );
         let timestamp = column
             .as_any()

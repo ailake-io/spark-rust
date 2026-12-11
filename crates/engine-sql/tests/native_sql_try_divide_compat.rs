@@ -74,7 +74,7 @@ async fn try_divide_supports_year_month_and_day_time_intervals() {
     );
     assert_eq!(
         batch.schema().field(4).data_type(),
-        &DataType::Interval(datafusion::arrow::datatypes::IntervalUnit::MonthDayNano)
+        &DataType::Interval(datafusion::arrow::datatypes::IntervalUnit::YearMonth)
     );
     let year_month = batch
         .column(0)
@@ -94,7 +94,7 @@ async fn try_divide_supports_year_month_and_day_time_intervals() {
     let calendar_interval = batch
         .column(4)
         .as_any()
-        .downcast_ref::<datafusion::arrow::array::IntervalMonthDayNanoArray>()
+        .downcast_ref::<datafusion::arrow::array::IntervalYearMonthArray>()
         .expect("calendar interval result should remain an interval");
     assert_eq!(year_month.value(0), 1);
     assert_eq!(negative_half_month.value(0), -1);
@@ -111,17 +111,12 @@ async fn try_divide_supports_year_month_and_day_time_intervals() {
         datafusion::arrow::datatypes::IntervalDayTimeType::to_parts(day_time.value(0)),
         (0, 500)
     );
-    assert_eq!(
-        datafusion::arrow::datatypes::IntervalMonthDayNanoType::to_parts(
-            calendar_interval.value(0)
-        ),
-        (1, 0, 0)
-    );
+    assert_eq!(calendar_interval.value(0), 1);
     let calendar_day_fraction = batch
         .column(5)
         .as_any()
         .downcast_ref::<datafusion::arrow::array::IntervalMonthDayNanoArray>()
-        .expect("calendar interval result should remain an interval");
+        .expect("calendar day result should preserve generic interval");
     assert_eq!(
         datafusion::arrow::datatypes::IntervalMonthDayNanoType::to_parts(
             calendar_day_fraction.value(0)
