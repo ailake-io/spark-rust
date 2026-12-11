@@ -6006,6 +6006,42 @@ impl ConnectSession {
                             selected.push(field.name().clone());
                         }
                     }
+                    // Materialize first when a numeric key is present: the
+                    // pre-analysis schema of a DECIMAL/DOUBLE union reports
+                    // DECIMAL, while execution widens it to DOUBLE.
+                    let has_numeric_key = replace.replacements.iter().any(|replacement| {
+                        replacement
+                            .old_value
+                            .as_ref()
+                            .and_then(|old| connect_literal_scalar(old).ok())
+                            .is_some_and(|value| {
+                                matches!(
+                                    value,
+                                    ScalarValue::Int8(_)
+                                        | ScalarValue::Int16(_)
+                                        | ScalarValue::Int32(_)
+                                        | ScalarValue::Int64(_)
+                                        | ScalarValue::UInt8(_)
+                                        | ScalarValue::UInt16(_)
+                                        | ScalarValue::UInt32(_)
+                                        | ScalarValue::UInt64(_)
+                                        | ScalarValue::Float16(_)
+                                        | ScalarValue::Float32(_)
+                                        | ScalarValue::Float64(_)
+                                )
+                            })
+                    });
+                    if has_numeric_key {
+                        let batches = query.collect().await.map_err(ConnectError::Sql)?;
+                        if !batches.is_empty() {
+                            let materialized_schema = batches[0].schema();
+                            query = self
+                                .sql
+                                .read_batches(materialized_schema, vec![batches])
+                                .map_err(ConnectError::Sql)?;
+                        }
+                    }
+                    let schema = query.arrow_schema();
                     for name in selected {
                         let field = schema
                             .field_with_name(&name)
@@ -6016,44 +6052,6 @@ impl ConnectSession {
                         let mut builder: Option<
                             datafusion::logical_expr::conditional_expressions::CaseBuilder,
                         > = None;
-                        // Numeric keys compare in DOUBLE (Spark semantics).
-                        // Project the column to DOUBLE first so the CASE does
-                        // not sit on a DECIMAL-typed column: DF's optimizer
-                        // otherwise pushes casts onto float literals (NaN
-                        // included) and fails converting them to DECIMAL.
-                        let mut float_case = replace.replacements.iter().any(|replacement| {
-                            replacement
-                                .old_value
-                                .as_ref()
-                                .and_then(|old| connect_literal_scalar(old).ok())
-                                .is_some_and(|value| {
-                                    matches!(
-                                        value,
-                                        ScalarValue::Int8(_)
-                                            | ScalarValue::Int16(_)
-                                            | ScalarValue::Int32(_)
-                                            | ScalarValue::Int64(_)
-                                            | ScalarValue::UInt8(_)
-                                            | ScalarValue::UInt16(_)
-                                            | ScalarValue::UInt32(_)
-                                            | ScalarValue::UInt64(_)
-                                            | ScalarValue::Float16(_)
-                                            | ScalarValue::Float32(_)
-                                            | ScalarValue::Float64(_)
-                                    ) && na_fill_compatible(&value, field.data_type())
-                                })
-                        });
-                        if float_case {
-                            query = query
-                                .with_column(
-                                    &name,
-                                    datafusion::logical_expr::expr_fn::cast(
-                                        column(),
-                                        ArrowDataType::Float64,
-                                    ),
-                                )
-                                .map_err(ConnectError::Sql)?;
-                        }
                         for replacement in &replace.replacements {
                             let (Some(old), Some(new)) = (
                                 replacement.old_value.as_ref(),
@@ -6074,11 +6072,7 @@ impl ConnectSession {
                                 (
                                     column().is_null(),
                                     new_value
-                                        .cast_to(if float_case {
-                                            &ArrowDataType::Float64
-                                        } else {
-                                            field.data_type()
-                                        })
+                                        .cast_to(field.data_type())
                                         .map_err(ConnectError::Sql)?,
                                 )
                             } else if matches!(
@@ -6098,14 +6092,16 @@ impl ConnectSession {
                                 // Spark normalizes numeric replacement keys to DOUBLE before
                                 // comparing, so values beyond f64's exact integer range can
                                 // intentionally collide with adjacent integer values.
-                                float_case = true;
                                 let branch_new_value = new_value
-                                    .cast_to(&ArrowDataType::Float64)
+                                    .cast_to(field.data_type())
                                     .map_err(ConnectError::Sql)?;
                                 let old_value = old_value
                                     .cast_to(&ArrowDataType::Float64)
                                     .map_err(ConnectError::Sql)?;
-                                let input_value = column();
+                                let input_value = datafusion::logical_expr::expr_fn::cast(
+                                    column(),
+                                    ArrowDataType::Float64,
+                                );
                                 let condition = match old_value {
                                     // Spark replace matches NaN keys to NaN
                                     // values. Avoid a NaN literal in the plan:
@@ -6144,14 +6140,7 @@ impl ConnectSession {
                             });
                         }
                         if let Some(mut builder) = builder {
-                            let otherwise = if float_case {
-                                datafusion::logical_expr::expr_fn::cast(
-                                    column(),
-                                    ArrowDataType::Float64,
-                                )
-                            } else {
-                                column()
-                            };
+                            let otherwise = column();
                             let expression =
                                 builder.otherwise(otherwise).map_err(ConnectError::Sql)?;
                             query = query
