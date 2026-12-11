@@ -92,6 +92,10 @@ mod spark_timestamp_cast;
 mod spark_timestamp_types;
 mod spark_hash;
 mod spark_bitmap_agg;
+mod spark_count_min_sketch;
+mod spark_sketch_kll;
+mod spark_sketch_kmv;
+mod spark_top_k;
 mod spark_typeof;
 mod spark_variant;
 mod spark_variant_rewrite;
@@ -17290,6 +17294,33 @@ impl NativeSession {
         context.register_udaf(AggregateUDF::new_from_impl(
             spark_variant::SchemaOfVariantAggFunction::new(),
         ));
+        context.register_udaf(AggregateUDF::new_from_impl(
+            spark_count_min_sketch::CountMinSketchFunction::new(),
+        ));
+        for kind in [
+            spark_top_k::TopKAgg::TopK,
+            spark_top_k::TopKAgg::Accumulate,
+            spark_top_k::TopKAgg::Combine,
+        ] {
+            context.register_udaf(AggregateUDF::new_from_impl(
+                spark_top_k::TopKAggFunction::new(kind),
+            ));
+        }
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_top_k::TopKEstimateFunction::new(),
+        ));
+        for function in spark_sketch_kll::aggregate_functions() {
+            context.register_udaf(AggregateUDF::new_from_impl(function));
+        }
+        for function in spark_sketch_kll::scalar_functions() {
+            context.register_udf(ScalarUDF::new_from_impl(function));
+        }
+        for function in spark_sketch_kmv::aggregate_functions() {
+            context.register_udaf(AggregateUDF::new_from_impl(function));
+        }
+        for function in spark_sketch_kmv::scalar_functions() {
+            context.register_udf(ScalarUDF::new_from_impl(function));
+        }
         for kind in [
             spark_bitmap_agg::BitmapAgg::Construct,
             spark_bitmap_agg::BitmapAgg::Or,
