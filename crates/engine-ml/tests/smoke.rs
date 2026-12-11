@@ -1,0 +1,154 @@
+//! Smoke tests for core engine-ml APIs (previously zero test coverage).
+
+use engine_ml::{
+    ImputationStrategy, Imputer, KMeans, KMeansConfig, MinMaxScaler, MlVector, Normalizer,
+    SparseVector, StandardScaler, StringIndexer, StringIndexerHandleInvalid, VectorAssembler,
+    VectorAssemblerHandleInvalid, VectorAssemblerValue,
+};
+
+fn dense(values: &[f64]) -> MlVector {
+    MlVector::Dense(values.to_vec())
+}
+
+#[test]
+fn sparse_vector_validates_indices() {
+    let vector = SparseVector::new(4, vec![0, 2], vec![1.5, -2.0]).unwrap();
+    assert_eq!(vector.size(), 4);
+    assert_eq!(vector.indices(), [0, 2]);
+    assert_eq!(vector.values(), [1.5, -2.0]);
+    assert!(SparseVector::new(2, vec![2], vec![1.0]).is_err());
+    assert!(SparseVector::new(4, vec![2, 2], vec![1.0, 2.0]).is_err());
+    assert!(SparseVector::new(4, vec![3, 1], vec![1.0, 2.0]).is_err());
+    assert!(SparseVector::new(4, vec![1], vec![1.0, 2.0]).is_err());
+}
+
+#[test]
+fn minmax_scaler_scales_to_unit_range() {
+    let fitted = MinMaxScaler::new(0.0, 1.0)
+        .unwrap()
+        .fit(&[dense(&[0.0, 10.0]), dense(&[10.0, 20.0])])
+        .unwrap();
+    assert_eq!(fitted.minima(), [0.0, 10.0]);
+    assert_eq!(fitted.maxima(), [10.0, 20.0]);
+    assert_eq!(
+        fitted.transform(&dense(&[5.0, 15.0])).unwrap(),
+        dense(&[0.5, 0.5])
+    );
+}
+
+#[test]
+fn standard_scaler_uses_sample_standard_deviation() {
+    let fitted = StandardScaler::new()
+        .with_mean(true)
+        .fit(&[dense(&[1.0]), dense(&[2.0]), dense(&[3.0])])
+        .unwrap();
+    assert_eq!(fitted.means(), [2.0]);
+    assert_eq!(fitted.standard_deviations(), [1.0]);
+    assert_eq!(fitted.transform(&dense(&[1.0])).unwrap(), dense(&[-1.0]));
+    assert_eq!(fitted.transform(&dense(&[3.0])).unwrap(), dense(&[1.0]));
+}
+
+#[test]
+fn kmeans_finds_two_clusters() {
+    let points = vec![
+        dense(&[0.0, 0.0]),
+        dense(&[0.1, 0.0]),
+        dense(&[10.0, 10.0]),
+        dense(&[10.1, 10.0]),
+    ];
+    let model = KMeans::fit(&points, KMeansConfig::new(2).unwrap().with_seed(42)).unwrap();
+    let near_origin = model.predict(&dense(&[0.0, 0.0])).unwrap();
+    let near_far = model.predict(&dense(&[10.0, 10.0])).unwrap();
+    assert_ne!(near_origin, near_far);
+    assert_eq!(model.predict_all(&points).unwrap().len(), 4);
+}
+
+#[test]
+fn string_indexer_orders_by_frequency_then_alphabetically() {
+    let indexer = StringIndexer::new("input", "indexed").unwrap();
+    let values: Vec<Option<String>> = ["b", "a", "b", "c", "a", "b"]
+        .into_iter()
+        .map(|label| Some(label.to_owned()))
+        .collect();
+    let model = indexer.fit(&values);
+    assert_eq!(model.labels(), ["b", "a", "c"]);
+    assert_eq!(
+        model
+            .transform(&[Some("a".to_owned()), Some("b".to_owned())])
+            .unwrap(),
+        [1.0, 0.0]
+    );
+}
+
+#[test]
+fn string_indexer_keep_mode_assigns_unknown_index() {
+    let indexer =
+        StringIndexer::new("input", "indexed").unwrap().with_handle_invalid(
+            StringIndexerHandleInvalid::Keep,
+        );
+    let model = indexer.fit(&[Some("x".to_owned())]);
+    assert_eq!(
+        model.transform(&[Some("missing".to_owned())]).unwrap(),
+        [1.0]
+    );
+    let strict = StringIndexer::new("input", "indexed").unwrap();
+    let model = strict.fit(&[Some("x".to_owned())]);
+    assert!(model.transform(&[Some("missing".to_owned())]).is_err());
+}
+
+#[test]
+fn vector_assembler_concatenates_scalars_and_vectors() {
+    let assembler =
+        VectorAssembler::new(vec!["a".into(), "v".into()], "features").unwrap();
+    let sparse = MlVector::Sparse(SparseVector::new(2, vec![1], vec![3.0]).unwrap());
+    let assembled = assembler
+        .transform(&[
+            VectorAssemblerValue::Numeric(1.5),
+            VectorAssemblerValue::Vector(&sparse),
+        ])
+        .unwrap()
+        .unwrap();
+    // Spark assembly stays sparse when any input is sparse.
+    assert_eq!(
+        assembled,
+        MlVector::Sparse(SparseVector::new(3, vec![0, 2], vec![1.5, 3.0]).unwrap())
+    );
+}
+
+#[test]
+fn vector_assembler_skip_mode_drops_nan_rows() {
+    let assembler = VectorAssembler::new(vec!["a".into()], "features")
+        .unwrap()
+        .with_handle_invalid(VectorAssemblerHandleInvalid::Skip);
+    let skipped = assembler
+        .transform(&[VectorAssemblerValue::Numeric(f64::NAN)])
+        .unwrap();
+    assert!(skipped.is_none());
+}
+
+#[test]
+fn normalizer_scales_to_unit_norms() {
+    let l2 = Normalizer::new();
+    assert_eq!(
+        l2.transform(&dense(&[3.0, 4.0])).unwrap(),
+        dense(&[0.6, 0.8])
+    );
+    let l1 = Normalizer::new().with_p(1.0).unwrap();
+    assert_eq!(
+        l1.transform(&dense(&[3.0, 4.0])).unwrap(),
+        dense(&[3.0 / 7.0, 4.0 / 7.0])
+    );
+    assert_eq!(l2.transform(&dense(&[0.0, 0.0])).unwrap(), dense(&[0.0, 0.0]));
+}
+
+#[test]
+fn imputer_fills_nan_with_fitted_mean() {
+    let imputer = Imputer::new(ImputationStrategy::Mean);
+    let model = imputer
+        .fit(&[dense(&[1.0, f64::NAN]), dense(&[3.0, 10.0])])
+        .unwrap();
+    assert_eq!(
+        model.transform(&dense(&[f64::NAN, f64::NAN])).unwrap(),
+        dense(&[2.0, 10.0])
+    );
+}
