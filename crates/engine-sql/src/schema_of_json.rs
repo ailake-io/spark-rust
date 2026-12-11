@@ -40,7 +40,15 @@ fn infer_schema_of_json_with_options(
     input: &str,
     options: &InferenceOptions,
 ) -> Result<String, String> {
-    let document = serde_json::from_str::<Value>(input)
+    let flag = |name: &str| {
+        options
+            .lenient
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| *value)
+    };
+    let input = crate::from_json_schema::normalize_lenient_json(input, &flag);
+    let document = serde_json::from_str::<Value>(&input)
         .map_err(|error| format!("schema_of_json received invalid JSON: {error}"))?;
     let inferred = infer_type(&document, options);
     Ok(format_type(&canonicalize(inferred)))
@@ -49,6 +57,8 @@ fn infer_schema_of_json_with_options(
 #[derive(Debug, Default)]
 struct InferenceOptions {
     primitives_as_string: bool,
+    /// Spark's lenient-parser `allow*` options.
+    lenient: Vec<(String, bool)>,
 }
 
 impl InferenceOptions {
@@ -57,6 +67,13 @@ impl InferenceOptions {
         for (key, value) in pairs {
             if key.eq_ignore_ascii_case("primitivesAsString") {
                 parsed.primitives_as_string = value.eq_ignore_ascii_case("true");
+            } else if crate::from_json_schema::LENIENT_JSON_OPTIONS
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&key))
+            {
+                parsed
+                    .lenient
+                    .push((key, value.eq_ignore_ascii_case("true")));
             } else {
                 return Err(format!(
                     "schema_of_json option '{key}' is not supported in this native slice"
@@ -472,11 +489,11 @@ mod tests {
             Ok("STRUCT<b: STRING, n: STRING, s: STRING>".into())
         );
         let error = super::InferenceOptions::from_pairs([(
-            "allowNumericLeadingZeros".to_owned(),
+            "prefersDecimal".to_owned(),
             "true".to_owned(),
         )])
         .unwrap_err();
-        assert!(error.contains("allowNumericLeadingZeros"));
+        assert!(error.contains("prefersDecimal"));
     }
 
     #[test]
@@ -490,12 +507,12 @@ mod tests {
         assert!(parsed.primitives_as_string);
 
         let mut unsupported = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
-        unsupported.keys().append_value("allowNumericLeadingZeros");
+        unsupported.keys().append_value("prefersDecimal");
         unsupported.values().append_value("true");
         unsupported.append(true).unwrap();
         let unsupported = ColumnarValue::Scalar(ScalarValue::Map(Arc::new(unsupported.finish())));
         let error = super::SchemaOfJsonFunction::parse_options(&unsupported).unwrap_err();
-        assert!(error.to_string().contains("allowNumericLeadingZeros"));
+        assert!(error.to_string().contains("prefersDecimal"));
     }
 
     #[test]

@@ -167,6 +167,38 @@ fn parse_json_array_failfast(
     make_arrow_array(&arrow_data_type(schema), &[normalized])
 }
 
+/// Applies Spark's lenient JSON parser options to `input` so serde_json can
+/// read it. `enabled` reports a flag set by the user, else its Spark default.
+pub(crate) fn normalize_lenient_json(
+    input: &str,
+    enabled: &dyn Fn(&str) -> Option<bool>,
+) -> String {
+    let flag = |name: &str, default: bool| enabled(name).unwrap_or(default);
+    let mut text = input.to_owned();
+    if flag("allowComments", false) {
+        text = strip_json_comments(&text);
+    }
+    if flag("allowUnquotedFieldNames", false) {
+        text = quote_unquoted_json_field_names(&text);
+    }
+    if flag("allowSingleQuotes", true) {
+        text = normalize_single_quoted_json(&text);
+    }
+    text = normalize_backslash_escapes(&text, flag("allowBackslashEscapingAnyCharacter", false));
+    text = normalize_unquoted_control_chars(&text, flag("allowUnquotedControlChars", false));
+    normalize_numeric_leading_zeros(&text, flag("allowNumericLeadingZeros", false))
+}
+
+/// Option names understood by [`normalize_lenient_json`].
+pub(crate) const LENIENT_JSON_OPTIONS: [&str; 6] = [
+    "allowComments",
+    "allowUnquotedFieldNames",
+    "allowSingleQuotes",
+    "allowBackslashEscapingAnyCharacter",
+    "allowUnquotedControlChars",
+    "allowNumericLeadingZeros",
+];
+
 fn parse_json_array_with_options(
     input: Option<&str>,
     schema: &JsonSchema,
