@@ -167,6 +167,42 @@ impl VisitorMut for CallArgsRewriter {
         let FunctionArguments::List(arguments) = &mut function.args else {
             return ControlFlow::Continue(());
         };
+        // Spark's cast functions: `float(x)` is `CAST(x AS FLOAT)`, and so on.
+        if matches!(
+            name.as_str(),
+            "boolean"
+                | "tinyint"
+                | "smallint"
+                | "int"
+                | "bigint"
+                | "float"
+                | "double"
+                | "decimal"
+                | "binary"
+                | "string"
+        ) && arguments.args.len() == 1
+        {
+            if let FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) = &arguments.args[0] {
+                let data_type =
+                    sqlparser::parser::Parser::new(&sqlparser::dialect::GenericDialect {})
+                        .try_with_sql(if name == "decimal" {
+                            "DECIMAL(10, 0)"
+                        } else {
+                            &name
+                        })
+                        .and_then(|mut parser| parser.parse_data_type());
+                if let Ok(data_type) = data_type {
+                    *expression = Expr::Cast {
+                        kind: sqlparser::ast::CastKind::Cast,
+                        expr: Box::new(value.clone()),
+                        data_type,
+                        format: None,
+                    };
+                    self.changed = true;
+                    return ControlFlow::Continue(());
+                }
+            }
+        }
         if name == "struct" && !arguments.args.is_empty() {
             let mut named = Vec::with_capacity(arguments.args.len() * 2);
             for (index, argument) in arguments.args.iter().enumerate() {
