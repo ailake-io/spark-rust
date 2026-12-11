@@ -361,6 +361,7 @@ pub enum MinMaxScalerError {
     NonFiniteOutput {
         index: usize,
     },
+    Persistence(String),
 }
 
 impl fmt::Display for MinMaxScalerError {
@@ -389,6 +390,9 @@ impl fmt::Display for MinMaxScalerError {
                 f,
                 "MinMaxScaler transformed value at index {index} is not finite"
             ),
+            Self::Persistence(detail) => {
+                write!(f, "MinMaxScaler persistence failed: {detail}")
+            }
         }
     }
 }
@@ -414,6 +418,7 @@ pub enum StandardScalerError {
     NonFiniteOutput {
         index: usize,
     },
+    Persistence(String),
 }
 
 impl fmt::Display for StandardScalerError {
@@ -440,6 +445,9 @@ impl fmt::Display for StandardScalerError {
                 f,
                 "StandardScaler transformed value at index {index} is not finite"
             ),
+            Self::Persistence(detail) => {
+                write!(f, "StandardScaler persistence failed: {detail}")
+            }
         }
     }
 }
@@ -450,8 +458,11 @@ impl std::error::Error for StandardScalerError {}
 ///
 /// This is not Spark's DataFrame `Estimator`; it only carries the output range
 /// for fitting over a slice of [`MlVector`] values.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MinMaxScaler {
+    uid: String,
+    input_col: String,
+    output_col: String,
     min: f64,
     max: f64,
 }
@@ -463,7 +474,35 @@ impl MinMaxScaler {
         if !min.is_finite() || !max.is_finite() || !width.is_finite() || width <= 0.0 {
             return Err(MinMaxScalerError::InvalidRange);
         }
-        Ok(Self { min, max })
+        Ok(Self {
+            uid: string_indexer::generate_ml_uid("MinMaxScaler"),
+            input_col: "features".to_string(),
+            output_col: "scaled".to_string(),
+            min,
+            max,
+        })
+    }
+
+    pub fn with_input_col(mut self, input_col: impl Into<String>) -> Self {
+        self.input_col = input_col.into();
+        self
+    }
+
+    pub fn with_output_col(mut self, output_col: impl Into<String>) -> Self {
+        self.output_col = output_col.into();
+        self
+    }
+
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    pub fn input_col(&self) -> &str {
+        &self.input_col
+    }
+
+    pub fn output_col(&self) -> &str {
+        &self.output_col
     }
 
     /// Fit per-feature minima and maxima over local dense or sparse vectors.
@@ -496,6 +535,9 @@ impl MinMaxScaler {
             }
         }
         Ok(FittedMinMaxScaler {
+            uid: self.uid.clone(),
+            input_col: self.input_col.clone(),
+            output_col: self.output_col.clone(),
             minima,
             maxima,
             output_min: self.min,
@@ -506,10 +548,13 @@ impl MinMaxScaler {
 
 /// Fitted local MinMaxScaler state over [`MlVector`] values.
 ///
-/// This is not Spark's `MinMaxScalerModel` and does not expose DataFrame,
-/// Param, persistence, or pipeline behavior.
+/// Fitted MinMaxScaler state. Save/load use Spark's on-disk model layout
+/// (metadata JSON plus a `data` parquet with the min/max vectors).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FittedMinMaxScaler {
+    uid: String,
+    input_col: String,
+    output_col: String,
     minima: Vec<f64>,
     maxima: Vec<f64>,
     output_min: f64,
@@ -567,8 +612,11 @@ impl FittedMinMaxScaler {
 ///
 /// Defaults match Spark ML: no mean centering and unit-standard-deviation
 /// scaling enabled.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StandardScaler {
+    uid: String,
+    input_col: String,
+    output_col: String,
     with_mean: bool,
     with_std: bool,
 }
@@ -576,6 +624,9 @@ pub struct StandardScaler {
 impl Default for StandardScaler {
     fn default() -> Self {
         Self {
+            uid: string_indexer::generate_ml_uid("StandardScaler"),
+            input_col: "features".to_string(),
+            output_col: "scaled".to_string(),
             with_mean: false,
             with_std: true,
         }
@@ -585,6 +636,28 @@ impl Default for StandardScaler {
 impl StandardScaler {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_input_col(mut self, input_col: impl Into<String>) -> Self {
+        self.input_col = input_col.into();
+        self
+    }
+
+    pub fn with_output_col(mut self, output_col: impl Into<String>) -> Self {
+        self.output_col = output_col.into();
+        self
+    }
+
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    pub fn input_col(&self) -> &str {
+        &self.input_col
+    }
+
+    pub fn output_col(&self) -> &str {
+        &self.output_col
     }
 
     pub fn with_mean(mut self, with_mean: bool) -> Self {
@@ -643,6 +716,9 @@ impl StandardScaler {
             standard_deviations.push(std);
         }
         Ok(FittedStandardScaler {
+            uid: self.uid.clone(),
+            input_col: self.input_col.clone(),
+            output_col: self.output_col.clone(),
             means,
             standard_deviations,
             with_mean: self.with_mean,
@@ -653,10 +729,13 @@ impl StandardScaler {
 
 /// Fitted local StandardScaler statistics and vector transformation.
 ///
-/// This is not Spark's DataFrame `StandardScalerModel`; Params, Arrow/DataFrame
-/// integration, persistence, and pipeline behavior remain outside this core.
+/// Fitted StandardScaler state. Save/load use Spark's on-disk model layout
+/// (metadata JSON plus a `data` parquet with the mean/std vectors).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FittedStandardScaler {
+    uid: String,
+    input_col: String,
+    output_col: String,
     means: Vec<f64>,
     standard_deviations: Vec<f64>,
     with_mean: bool,
@@ -769,6 +848,528 @@ impl From<VectorError> for KMeansError {
 /// Initialization uses deterministic KMeans++ sampling. Spark's estimator
 /// also includes a DataFrame API, KMeans|| initialization and additional
 /// parameter/persistence behavior; those are not represented by this config.
+
+// ---------------------------------------------------------------------------
+// Spark ML persistence helpers (metadata JSON + VectorUDT parquet data)
+// ---------------------------------------------------------------------------
+
+fn spark_ml_write_model(
+    root: &std::path::Path,
+    class: &str,
+    uid: &str,
+    param_map: serde_json::Map<String, serde_json::Value>,
+    default_map: serde_json::Map<String, serde_json::Value>,
+    vectors: &[(&str, &[f64])],
+) -> Result<(), String> {
+    use arrow::array::{ArrayRef, Float64Array, Int8Array, Int32Array, ListArray, StructArray};
+    use arrow::datatypes::{Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::properties::WriterProperties;
+    use std::sync::Arc;
+
+    let metadata_dir = root.join("metadata");
+    let data_dir = root.join("data");
+    std::fs::create_dir_all(&metadata_dir).map_err(|e| format!("create metadata dir: {e}"))?;
+    std::fs::create_dir_all(&data_dir).map_err(|e| format!("create data dir: {e}"))?;
+    let timestamp_millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0);
+    let metadata = serde_json::json!({
+        "class": class,
+        "timestamp": timestamp_millis,
+        "sparkVersion": "4.3.0",
+        "uid": uid,
+        "paramMap": param_map,
+        "defaultParamMap": default_map,
+    });
+    std::fs::write(
+        metadata_dir.join("part-00000-00000000-0000-0000-0000-000000000000-c000.txt"),
+        format!("{}\n", metadata.to_string()),
+    )
+    .map_err(|e| format!("write metadata: {e}"))?;
+    std::fs::write(metadata_dir.join("_SUCCESS"), [])
+        .map_err(|e| format!("write _SUCCESS: {e}"))?;
+
+    let vector_udt_sql_type = |name: &str| {
+        serde_json::json!({
+            "name": name,
+            "type": {
+                "type": "udt",
+                "class": "org.apache.spark.ml.linalg.VectorUDT",
+                "pyClass": "pyspark.ml.linalg.VectorUDT",
+                "sqlType": {
+                    "type": "struct",
+                    "fields": [
+                        {"name": "type", "type": "byte", "nullable": false, "metadata": {}},
+                        {"name": "size", "type": "integer", "nullable": true, "metadata": {}},
+                        {"name": "indices", "type": {"type": "array", "elementType": "integer", "containsNull": false}, "nullable": true, "metadata": {}},
+                        {"name": "values", "type": {"type": "array", "elementType": "double", "containsNull": false}, "nullable": true, "metadata": {}}
+                    ]
+                }
+            },
+            "nullable": true,
+            "metadata": {}
+        })
+    };
+    let row_metadata = serde_json::json!({
+        "type": "struct",
+        "fields": vectors.iter().map(|(name, _)| vector_udt_sql_type(name)).collect::<Vec<_>>(),
+    });
+    let mut schema_metadata = std::collections::HashMap::new();
+    schema_metadata.insert("org.apache.spark.version".to_string(), "4.3.0".to_string());
+    schema_metadata.insert(
+        "org.apache.spark.sql.parquet.row.metadata".to_string(),
+        row_metadata.to_string(),
+    );
+    let struct_fields = vec![
+        Field::new("type", arrow::datatypes::DataType::Int8, false),
+        Field::new("size", arrow::datatypes::DataType::Int32, true),
+        Field::new(
+            "indices",
+            arrow::datatypes::DataType::List(Arc::new(Field::new(
+                "element",
+                arrow::datatypes::DataType::Int32,
+                false,
+            ))),
+            true,
+        ),
+        Field::new(
+            "values",
+            arrow::datatypes::DataType::List(Arc::new(Field::new(
+                "element",
+                arrow::datatypes::DataType::Float64,
+                false,
+            ))),
+            true,
+        ),
+    ];
+    let fields: Vec<Field> = vectors
+        .iter()
+        .map(|(name, _)| {
+            Field::new(
+                *name,
+                arrow::datatypes::DataType::Struct(struct_fields.clone().into()),
+                true,
+            )
+        })
+        .collect();
+    let schema = Schema::new_with_metadata(fields, schema_metadata);
+    let mut columns: Vec<ArrayRef> = Vec::with_capacity(vectors.len());
+    for (_, values) in vectors {
+        let values_array = Float64Array::from(values.to_vec());
+        let list_offsets = arrow::buffer::OffsetBuffer::new(arrow::buffer::ScalarBuffer::new(
+            vec![0_i32, values.len() as i32].into(),
+            0,
+            2,
+        ));
+        let values_list = ListArray::new(
+            Arc::new(Field::new(
+                "element",
+                arrow::datatypes::DataType::Float64,
+                false,
+            )),
+            list_offsets,
+            Arc::new(values_array) as ArrayRef,
+            None,
+        );
+        let indices_offsets = arrow::buffer::OffsetBuffer::new(arrow::buffer::ScalarBuffer::new(
+            vec![0_i32, 0_i32].into(),
+            0,
+            2,
+        ));
+        let indices_list = ListArray::new(
+            Arc::new(Field::new(
+                "element",
+                arrow::datatypes::DataType::Int32,
+                false,
+            )),
+            indices_offsets,
+            Arc::new(Int32Array::from(Vec::<i32>::new())) as ArrayRef,
+            Some(arrow::buffer::NullBuffer::new(
+                arrow::buffer::BooleanBuffer::from(vec![false]),
+            )),
+        );
+        columns.push(Arc::new(StructArray::new(
+            struct_fields.clone().into(),
+            vec![
+                Arc::new(Int8Array::from(vec![1_i8])) as ArrayRef,
+                Arc::new(Int32Array::new_null(1)) as ArrayRef,
+                Arc::new(indices_list) as ArrayRef,
+                Arc::new(values_list) as ArrayRef,
+            ],
+            None,
+        )));
+    }
+    let batch = RecordBatch::try_new(Arc::new(schema.clone()), columns)
+        .map_err(|e| format!("build data batch: {e}"))?;
+    let data_path = data_dir.join("part-00000-00000000-0000-0000-0000-000000000000-c000.parquet");
+    let file = std::fs::File::create(&data_path).map_err(|e| format!("create data file: {e}"))?;
+    let row_metadata_json = row_metadata.to_string();
+    let writer_properties = WriterProperties::builder()
+        .set_key_value_metadata(Some(vec![
+            parquet::file::metadata::KeyValue::new(
+                "org.apache.spark.version".to_string(),
+                Some("4.3.0".to_string()),
+            ),
+            parquet::file::metadata::KeyValue::new(
+                "org.apache.spark.sql.parquet.row.metadata".to_string(),
+                Some(row_metadata_json),
+            ),
+        ]))
+        .build();
+    let mut writer = ArrowWriter::try_new(file, Arc::new(schema), Some(writer_properties))
+        .map_err(|e| format!("create parquet writer: {e}"))?;
+    writer
+        .write(&batch)
+        .map_err(|e| format!("write parquet: {e}"))?;
+    writer
+        .close()
+        .map_err(|e| format!("close parquet writer: {e}"))?;
+    std::fs::write(data_dir.join("_SUCCESS"), []).map_err(|e| format!("write _SUCCESS: {e}"))?;
+    Ok(())
+}
+
+fn spark_ml_load_model(
+    root: &std::path::Path,
+    expected_class: &str,
+) -> Result<
+    (
+        String,
+        serde_json::Map<String, serde_json::Value>,
+        Vec<(String, Vec<f64>)>,
+    ),
+    String,
+> {
+    use arrow::array::{Array, Float64Array, Int8Array, Int32Array, ListArray, StructArray};
+
+    let metadata_dir = root.join("metadata");
+    let mut metadata_files: Vec<_> = std::fs::read_dir(&metadata_dir)
+        .map_err(|e| format!("read metadata dir: {e}"))?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().is_some_and(|ext| ext == "txt")
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("part-"))
+        })
+        .collect();
+    metadata_files.sort();
+    let metadata_path = metadata_files
+        .first()
+        .ok_or_else(|| "no metadata part file found".to_string())?;
+    let metadata_text =
+        std::fs::read_to_string(metadata_path).map_err(|e| format!("read metadata: {e}"))?;
+    let first_line = metadata_text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .ok_or_else(|| "empty metadata".to_string())?;
+    let metadata: serde_json::Value =
+        serde_json::from_str(first_line).map_err(|e| format!("parse metadata: {e}"))?;
+    if metadata.get("class").and_then(|c| c.as_str()) != Some(expected_class) {
+        return Err(format!(
+            "unexpected model class in {}",
+            metadata_path.display()
+        ));
+    }
+    let uid = metadata
+        .get("uid")
+        .and_then(|value| value.as_str())
+        .map(str::to_owned)
+        .unwrap_or_default();
+    let mut params = serde_json::Map::new();
+    if let Some(defaults) = metadata.get("defaultParamMap").and_then(|v| v.as_object()) {
+        params.extend(defaults.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    if let Some(overrides) = metadata.get("paramMap").and_then(|v| v.as_object()) {
+        params.extend(overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+
+    let data_dir = root.join("data");
+    let mut data_files: Vec<_> = std::fs::read_dir(&data_dir)
+        .map_err(|e| format!("read data dir: {e}"))?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().is_some_and(|ext| ext == "parquet")
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("part-"))
+        })
+        .collect();
+    data_files.sort();
+    let data_path = data_files
+        .first()
+        .ok_or_else(|| "no data part file found".to_string())?;
+    let file = std::fs::File::open(data_path).map_err(|e| format!("open data file: {e}"))?;
+    let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+        .map_err(|e| format!("open parquet: {e}"))?;
+    let vectors_result = (|| -> Result<Vec<(String, Vec<f64>)>, String> {
+        let mut out: Vec<(String, Vec<f64>)> = Vec::new();
+        for batch in reader
+            .build()
+            .map_err(|e| format!("build parquet reader: {e}"))?
+        {
+            let batch = batch.map_err(|e| format!("read parquet: {e}"))?;
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            for (index, field) in batch.schema().fields().iter().enumerate() {
+                let column = batch.column(index);
+                let struct_array = column
+                    .as_any()
+                    .downcast_ref::<StructArray>()
+                    .ok_or_else(|| format!("column {} is not a VectorUDT struct", field.name()))?;
+                let kind = struct_array
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int8Array>()
+                    .ok_or_else(|| "VectorUDT type field is not Int8".to_string())?
+                    .value(0);
+                let values_list = struct_array
+                    .column(3)
+                    .as_any()
+                    .downcast_ref::<ListArray>()
+                    .ok_or_else(|| "VectorUDT values field is not a list".to_string())?;
+                let values = values_list
+                    .value(0)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .ok_or_else(|| "VectorUDT values are not Float64".to_string())?
+                    .values()
+                    .to_vec();
+                let vector = if kind == 1 {
+                    values
+                } else {
+                    let size = struct_array
+                        .column(1)
+                        .as_any()
+                        .downcast_ref::<Int32Array>()
+                        .ok_or_else(|| "VectorUDT size field is not Int32".to_string())?
+                        .value(0) as usize;
+                    let indices = struct_array
+                        .column(2)
+                        .as_any()
+                        .downcast_ref::<ListArray>()
+                        .ok_or_else(|| "VectorUDT indices field is not a list".to_string())?
+                        .value(0);
+                    let indices = indices
+                        .as_any()
+                        .downcast_ref::<Int32Array>()
+                        .ok_or_else(|| "VectorUDT indices are not Int32".to_string())?;
+                    let mut dense = vec![0.0_f64; size];
+                    for (i, &value) in values.iter().enumerate() {
+                        dense[indices.value(i) as usize] = value;
+                    }
+                    dense
+                };
+                out.push((field.name().clone(), vector));
+            }
+            break;
+        }
+        if out.is_empty() {
+            return Err("no data rows".to_string());
+        }
+        Ok(out)
+    })();
+    Ok((uid, params, vectors_result?))
+}
+
+impl FittedMinMaxScaler {
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    pub fn input_col(&self) -> &str {
+        &self.input_col
+    }
+
+    pub fn output_col(&self) -> &str {
+        &self.output_col
+    }
+
+    pub fn output_min(&self) -> f64 {
+        self.output_min
+    }
+
+    pub fn output_max(&self) -> f64 {
+        self.output_max
+    }
+
+    /// Write in Spark 4.3.0's `MinMaxScalerModel` layout.
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), MinMaxScalerError> {
+        let mut param_map = serde_json::Map::new();
+        param_map.insert(
+            "inputCol".to_string(),
+            serde_json::Value::String(self.input_col.clone()),
+        );
+        param_map.insert(
+            "outputCol".to_string(),
+            serde_json::Value::String(self.output_col.clone()),
+        );
+        if self.output_min != 0.0 {
+            param_map.insert("min".to_string(), serde_json::json!(self.output_min));
+        }
+        if self.output_max != 1.0 {
+            param_map.insert("max".to_string(), serde_json::json!(self.output_max));
+        }
+        let mut default_map = serde_json::Map::new();
+        default_map.insert("max".to_string(), serde_json::json!(1.0_f64));
+        default_map.insert("min".to_string(), serde_json::json!(0.0_f64));
+        default_map.insert(
+            "outputCol".to_string(),
+            serde_json::Value::String(format!("{}__output", self.uid)),
+        );
+        spark_ml_write_model(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.MinMaxScalerModel",
+            &self.uid,
+            param_map,
+            default_map,
+            &[
+                ("originalMin", self.minima.as_slice()),
+                ("originalMax", self.maxima.as_slice()),
+            ],
+        )
+        .map_err(MinMaxScalerError::Persistence)
+    }
+
+    /// Load a model written by Spark 4.3.0 (or by `save` above).
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, MinMaxScalerError> {
+        let (uid, params, vectors) = spark_ml_load_model(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.MinMaxScalerModel",
+        )
+        .map_err(MinMaxScalerError::Persistence)?;
+        let text = |key: &str| params.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        let number = |key: &str| params.get(key).and_then(|v| v.as_f64());
+        let find = |name: &str| {
+            vectors
+                .iter()
+                .find(|(column, _)| column == name)
+                .map(|(_, values)| values.clone())
+                .ok_or_else(|| {
+                    MinMaxScalerError::Persistence(format!("missing {name} column in model data"))
+                })
+        };
+        Ok(Self {
+            uid: if uid.is_empty() {
+                string_indexer::generate_ml_uid("MinMaxScaler")
+            } else {
+                uid
+            },
+            input_col: text("inputCol").unwrap_or_else(|| "features".to_string()),
+            output_col: text("outputCol").unwrap_or_else(|| "scaled".to_string()),
+            minima: find("originalMin")?,
+            maxima: find("originalMax")?,
+            output_min: number("min").unwrap_or(0.0),
+            output_max: number("max").unwrap_or(1.0),
+        })
+    }
+}
+
+impl FittedStandardScaler {
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    pub fn input_col(&self) -> &str {
+        &self.input_col
+    }
+
+    pub fn output_col(&self) -> &str {
+        &self.output_col
+    }
+
+    pub fn with_mean(&self) -> bool {
+        self.with_mean
+    }
+
+    pub fn with_std(&self) -> bool {
+        self.with_std
+    }
+
+    /// Write in Spark 4.3.0's `StandardScalerModel` layout.
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), StandardScalerError> {
+        let mut param_map = serde_json::Map::new();
+        param_map.insert(
+            "inputCol".to_string(),
+            serde_json::Value::String(self.input_col.clone()),
+        );
+        param_map.insert(
+            "outputCol".to_string(),
+            serde_json::Value::String(self.output_col.clone()),
+        );
+        param_map.insert(
+            "withMean".to_string(),
+            serde_json::Value::Bool(self.with_mean),
+        );
+        param_map.insert(
+            "withStd".to_string(),
+            serde_json::Value::Bool(self.with_std),
+        );
+        let mut default_map = serde_json::Map::new();
+        default_map.insert(
+            "outputCol".to_string(),
+            serde_json::Value::String(format!("{}__output", self.uid)),
+        );
+        default_map.insert("withMean".to_string(), serde_json::Value::Bool(false));
+        default_map.insert("withStd".to_string(), serde_json::Value::Bool(true));
+        spark_ml_write_model(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.StandardScalerModel",
+            &self.uid,
+            param_map,
+            default_map,
+            &[
+                ("std", self.standard_deviations.as_slice()),
+                ("mean", self.means.as_slice()),
+            ],
+        )
+        .map_err(StandardScalerError::Persistence)
+    }
+
+    /// Load a model written by Spark 4.3.0 (or by `save` above).
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, StandardScalerError> {
+        let (uid, params, vectors) = spark_ml_load_model(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.StandardScalerModel",
+        )
+        .map_err(StandardScalerError::Persistence)?;
+        let text = |key: &str| params.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        let flag = |key: &str, default: bool| {
+            params
+                .get(key)
+                .and_then(|value| value.as_bool())
+                .unwrap_or(default)
+        };
+        let find = |name: &str| {
+            vectors
+                .iter()
+                .find(|(column, _)| column == name)
+                .map(|(_, values)| values.clone())
+                .ok_or_else(|| {
+                    StandardScalerError::Persistence(format!("missing {name} column in model data"))
+                })
+        };
+        Ok(Self {
+            uid: if uid.is_empty() {
+                string_indexer::generate_ml_uid("StandardScaler")
+            } else {
+                uid
+            },
+            input_col: text("inputCol").unwrap_or_else(|| "features".to_string()),
+            output_col: text("outputCol").unwrap_or_else(|| "scaled".to_string()),
+            means: find("mean")?,
+            standard_deviations: find("std")?,
+            with_mean: flag("withMean", false),
+            with_std: flag("withStd", true),
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct KMeansConfig {
     k: usize,

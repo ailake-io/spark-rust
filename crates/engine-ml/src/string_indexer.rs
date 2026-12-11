@@ -61,7 +61,7 @@ pub struct StringIndexerModel {
     handle_invalid: StringIndexerHandleInvalid,
 }
 
-fn generate_uid() -> String {
+pub(crate) fn generate_ml_uid(prefix: &str) -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -79,7 +79,7 @@ fn generate_uid() -> String {
         z ^= z >> 31;
         suffix.push(alphabet[(z % 62) as usize] as char);
     }
-    format!("StringIndexer_{suffix}")
+    format!("{prefix}_{suffix}")
 }
 
 /// Errors from the local StringIndexer core.
@@ -140,7 +140,7 @@ impl StringIndexer {
         let output_col = output_col.into();
         validate_columns(&input_col, &output_col)?;
         Ok(Self {
-            uid: generate_uid(),
+            uid: generate_ml_uid("StringIndexer"),
             input_col,
             output_col,
             handle_invalid: StringIndexerHandleInvalid::default(),
@@ -337,6 +337,10 @@ impl StringIndexerModel {
             "org.apache.spark.sql.parquet.row.metadata".to_string(),
             "{\"type\":\"struct\",\"fields\":[{\"name\":\"labelsArray\",\"type\":{\"type\":\"array\",\"elementType\":{\"type\":\"array\",\"elementType\":\"string\",\"containsNull\":true},\"containsNull\":true},\"nullable\":true,\"metadata\":{}}]}".to_string(),
         );
+        let row_metadata_json = schema_metadata
+            .get("org.apache.spark.sql.parquet.row.metadata")
+            .cloned()
+            .unwrap_or_default();
         let schema = Schema::new_with_metadata(
             vec![Field::new(
                 "labelsArray",
@@ -386,12 +390,20 @@ impl StringIndexerModel {
             data_dir.join("part-00000-00000000-0000-0000-0000-000000000000-c000.parquet");
         let file = std::fs::File::create(&data_path)
             .map_err(|error| persistence_error("create data file", error))?;
-        let mut writer = ArrowWriter::try_new(
-            file,
-            Arc::new(schema),
-            Some(WriterProperties::builder().build()),
-        )
-        .map_err(|error| persistence_error("create parquet writer", error))?;
+        let writer_properties = WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![
+                parquet::file::metadata::KeyValue::new(
+                    "org.apache.spark.version".to_string(),
+                    Some("4.3.0".to_string()),
+                ),
+                parquet::file::metadata::KeyValue::new(
+                    "org.apache.spark.sql.parquet.row.metadata".to_string(),
+                    Some(row_metadata_json),
+                ),
+            ]))
+            .build();
+        let mut writer = ArrowWriter::try_new(file, Arc::new(schema), Some(writer_properties))
+            .map_err(|error| persistence_error("create parquet writer", error))?;
         writer
             .write(&batch)
             .map_err(|error| persistence_error("write parquet", error))?;
@@ -450,7 +462,7 @@ impl StringIndexerModel {
             .get("uid")
             .and_then(|value| value.as_str())
             .map(str::to_owned)
-            .unwrap_or_else(generate_uid);
+            .unwrap_or_else(|| generate_ml_uid("StringIndexer"));
         let input_col =
             param("inputCol").ok_or_else(|| persistence_error("load", "missing inputCol param"))?;
         let output_col = param("outputCol").unwrap_or_else(|| format!("{uid}__output"));

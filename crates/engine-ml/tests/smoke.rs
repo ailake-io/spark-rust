@@ -82,10 +82,9 @@ fn string_indexer_orders_by_frequency_then_alphabetically() {
 
 #[test]
 fn string_indexer_keep_mode_assigns_unknown_index() {
-    let indexer =
-        StringIndexer::new("input", "indexed").unwrap().with_handle_invalid(
-            StringIndexerHandleInvalid::Keep,
-        );
+    let indexer = StringIndexer::new("input", "indexed")
+        .unwrap()
+        .with_handle_invalid(StringIndexerHandleInvalid::Keep);
     let model = indexer.fit(&[Some("x".to_owned())]);
     assert_eq!(
         model.transform(&[Some("missing".to_owned())]).unwrap(),
@@ -98,8 +97,7 @@ fn string_indexer_keep_mode_assigns_unknown_index() {
 
 #[test]
 fn vector_assembler_concatenates_scalars_and_vectors() {
-    let assembler =
-        VectorAssembler::new(vec!["a".into(), "v".into()], "features").unwrap();
+    let assembler = VectorAssembler::new(vec!["a".into(), "v".into()], "features").unwrap();
     let sparse = MlVector::Sparse(SparseVector::new(2, vec![1], vec![3.0]).unwrap());
     let assembled = assembler
         .transform(&[
@@ -138,15 +136,17 @@ fn normalizer_scales_to_unit_norms() {
         l1.transform(&dense(&[3.0, 4.0])).unwrap(),
         dense(&[3.0 / 7.0, 4.0 / 7.0])
     );
-    assert_eq!(l2.transform(&dense(&[0.0, 0.0])).unwrap(), dense(&[0.0, 0.0]));
+    assert_eq!(
+        l2.transform(&dense(&[0.0, 0.0])).unwrap(),
+        dense(&[0.0, 0.0])
+    );
 }
 
 #[test]
 fn string_indexer_model_persistence_round_trip() {
-    let indexer =
-        StringIndexer::new("label", "idx").unwrap().with_handle_invalid(
-            engine_ml::StringIndexerHandleInvalid::Keep,
-        );
+    let indexer = StringIndexer::new("label", "idx")
+        .unwrap()
+        .with_handle_invalid(engine_ml::StringIndexerHandleInvalid::Keep);
     let model = indexer.fit(&[
         Some("b".to_owned()),
         Some("a".to_owned()),
@@ -162,7 +162,10 @@ fn string_indexer_model_persistence_round_trip() {
     assert_eq!(loaded.labels(), model.labels());
     assert_eq!(loaded.input_col(), "label");
     assert_eq!(loaded.output_col(), "idx");
-    assert_eq!(loaded.handle_invalid(), engine_ml::StringIndexerHandleInvalid::Keep);
+    assert_eq!(
+        loaded.handle_invalid(),
+        engine_ml::StringIndexerHandleInvalid::Keep
+    );
     assert_eq!(
         loaded.transform(&[Some("a".to_owned())]).unwrap(),
         model.transform(&[Some("a".to_owned())]).unwrap()
@@ -184,10 +187,7 @@ fn string_indexer_model_loads_spark_4_3_0_fixture() {
         loaded.handle_invalid(),
         engine_ml::StringIndexerHandleInvalid::Error
     );
-    assert_eq!(
-        loaded.transform(&[Some("b".to_owned())]).unwrap(),
-        [1.0]
-    );
+    assert_eq!(loaded.transform(&[Some("b".to_owned())]).unwrap(), [1.0]);
 }
 
 #[test]
@@ -200,4 +200,73 @@ fn imputer_fills_nan_with_fitted_mean() {
         model.transform(&dense(&[f64::NAN, f64::NAN])).unwrap(),
         dense(&[2.0, 10.0])
     );
+}
+
+#[test]
+fn standard_scaler_persistence_round_trip_and_spark_fixture() {
+    let fitted = StandardScaler::new()
+        .with_mean(true)
+        .fit(&[
+            dense(&[1.0, 10.0]),
+            dense(&[3.0, 20.0]),
+            dense(&[5.0, 30.0]),
+        ])
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "spark_rust_standard_scaler_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::FittedStandardScaler::load(&dir).unwrap();
+    assert_eq!(loaded.means(), [3.0, 20.0]);
+    assert_eq!(loaded.standard_deviations(), [2.0, 10.0]);
+    assert!(loaded.with_mean());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/standard_scaler_model_4_3_0"
+    );
+    let loaded = engine_ml::FittedStandardScaler::load(fixture).unwrap();
+    assert_eq!(loaded.means(), [3.0, 20.0]);
+    assert_eq!(loaded.standard_deviations(), [2.0, 10.0]);
+    assert_eq!(loaded.input_col(), "features");
+    assert_eq!(loaded.output_col(), "scaled");
+}
+
+#[test]
+fn minmax_scaler_persistence_round_trip_and_spark_fixture() {
+    let fitted = MinMaxScaler::new(0.0, 1.0)
+        .unwrap()
+        .fit(&[
+            dense(&[1.0, 10.0]),
+            dense(&[3.0, 20.0]),
+            dense(&[5.0, 30.0]),
+        ])
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "spark_rust_minmax_scaler_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::FittedMinMaxScaler::load(&dir).unwrap();
+    assert_eq!(loaded.minima(), [1.0, 10.0]);
+    assert_eq!(loaded.maxima(), [5.0, 30.0]);
+    assert_eq!(
+        loaded.transform(&dense(&[3.0, 20.0])).unwrap(),
+        dense(&[0.5, 0.5])
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/minmax_scaler_model_4_3_0"
+    );
+    let loaded = engine_ml::FittedMinMaxScaler::load(fixture).unwrap();
+    assert_eq!(loaded.minima(), [1.0, 10.0]);
+    assert_eq!(loaded.maxima(), [5.0, 30.0]);
+    assert_eq!(loaded.input_col(), "features");
+    assert_eq!(loaded.output_col(), "scaled");
 }
