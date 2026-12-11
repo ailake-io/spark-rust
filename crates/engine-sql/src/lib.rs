@@ -17294,6 +17294,10 @@ impl NativeSession {
                 Arc::new(spark_variant::VariantExplodeFunction { outer }),
             );
         }
+        context.register_udtf(
+            "sql_keywords",
+            Arc::new(spark_misc::SqlKeywordsFunction),
+        );
         context.register_udaf(AggregateUDF::new_from_impl(
             spark_variant::SchemaOfVariantAggFunction::new(),
         ));

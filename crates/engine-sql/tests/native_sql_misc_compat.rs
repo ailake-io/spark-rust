@@ -45,6 +45,26 @@ async fn session_and_source_constants_match_spark() {
 }
 
 #[tokio::test]
+async fn sql_keywords_table_matches_spark_catalog() {
+    let batches = NativeSession::new()
+        .sql("SELECT * FROM sql_keywords() LIMIT 2")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let first: Vec<String> = (0..2)
+        .map(|row| array_value_to_string(batches[0].column(0), row).unwrap())
+        .collect();
+    let second: Vec<String> = (0..2)
+        .map(|row| array_value_to_string(batches[0].column(1), row).unwrap())
+        .collect();
+    assert_eq!(first, ["ADD", "AFTER"]);
+    assert_eq!(second, ["false", "false"]);
+    assert_eq!(value("SELECT count(*) FROM sql_keywords()").await, "326");
+}
+
+#[tokio::test]
 async fn monotonically_increasing_id_numbers_rows() {
     let batches = NativeSession::new()
         .sql("SELECT monotonically_increasing_id() FROM VALUES (10), (20), (30) tab(col)")
