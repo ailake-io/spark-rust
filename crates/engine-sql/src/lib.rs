@@ -75,6 +75,7 @@ mod spark_decimal_double;
 mod spark_complex_string;
 mod spark_constants;
 mod spark_dialect;
+mod spark_division;
 mod spark_string_literals;
 mod spark_timestamp_cast;
 mod spark_timestamp_types;
@@ -17034,6 +17035,7 @@ impl NativeSession {
                     ),
                     Arc::new(spark_decimal_double::SparkDecimalDoubleRule),
                     Arc::new(spark_complex_string::SparkComplexStringRule),
+                    Arc::new(spark_division::SparkDivisionRule),
                     Arc::new(datafusion::optimizer::analyzer::type_coercion::TypeCoercion::new()),
                 ])
                 .with_analyzer_rule(Arc::new(any_value::AnyValueConstantOptionRule))
@@ -17274,6 +17276,7 @@ impl NativeSession {
         context.register_udf(ScalarUDF::new_from_impl(
             spark_array::SparkArrayFunction::new(),
         ));
+        context.register_udf(ScalarUDF::new_from_impl(spark_division::IntegralDivide::new()));
         for function in spark_constants::functions() {
             context.register_udf(function);
         }

@@ -400,6 +400,15 @@ impl Dialect for SparkDialect {
         expr: &Expr,
         precedence: u8,
     ) -> Option<Result<Expr, ParserError>> {
+        if matches!(&parser.peek_token_ref().token, Token::Word(word) if word.keyword == Keyword::DIV)
+        {
+            parser.next_token();
+            return Some(
+                parser
+                    .parse_subexpr(precedence)
+                    .map(|right| call("div", vec![expr.clone(), right])),
+            );
+        }
         let name = match parser.peek_token_ref().token {
             Token::ShiftLeft => "shiftleft",
             Token::ShiftRight => "shiftright",
