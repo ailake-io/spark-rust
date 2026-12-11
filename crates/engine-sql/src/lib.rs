@@ -72,6 +72,7 @@ mod space;
 mod spark_array;
 mod spark_avg;
 mod spark_decimal_double;
+mod spark_complex_string;
 mod spark_constants;
 mod spark_dialect;
 mod spark_string_literals;
@@ -17032,6 +17033,7 @@ impl NativeSession {
                         datafusion::optimizer::analyzer::resolve_grouping_function::ResolveGroupingFunction::new(),
                     ),
                     Arc::new(spark_decimal_double::SparkDecimalDoubleRule),
+                    Arc::new(spark_complex_string::SparkComplexStringRule),
                     Arc::new(datafusion::optimizer::analyzer::type_coercion::TypeCoercion::new()),
                 ])
                 .with_analyzer_rule(Arc::new(any_value::AnyValueConstantOptionRule))
