@@ -1,0 +1,429 @@
+//! Spark's `from_csv`, `schema_of_csv` and `to_csv` for one CSV record.
+//! Schemas use the same DDL parser as `from_json`; fields must be atomic.
+//! Supported options: `sep`/`delimiter`, `dateFormat`, `timestampFormat`.
+
+use std::sync::Arc;
+
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, MapArray, StringBuilder, StructArray};
+use datafusion::arrow::datatypes::{DataType, Field, Fields, TimeUnit};
+use datafusion::arrow::util::display::array_value_to_string;
+use datafusion::common::{Result, ScalarValue, exec_err, plan_err};
+use datafusion::logical_expr::{
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+};
+
+use crate::from_json_schema::{
+    JsonSchema, arrow_data_type, parse_json_date, parse_json_timestamp_ntz, parse_spark_json_schema,
+};
+use crate::to_json::ToJsonFunction;
+
+#[derive(Debug, Default)]
+struct CsvOptions {
+    separator: Option<char>,
+    date_format: Option<String>,
+    timestamp_format: Option<String>,
+}
+
+impl CsvOptions {
+    fn separator(&self) -> char {
+        self.separator.unwrap_or(',')
+    }
+
+    fn from_map(value: Option<&ColumnarValue>, function: &str) -> Result<Self> {
+        let mut options = Self::default();
+        let Some(value) = value else {
+            return Ok(options);
+        };
+        let array = value.to_array(1)?;
+        let Some(map) = array.as_any().downcast_ref::<MapArray>() else {
+            return plan_err!("{function} options must be a MAP<STRING, STRING>");
+        };
+        if map.is_empty() || map.is_null(0) {
+            return Ok(options);
+        }
+        let entries = map.value(0);
+        let keys = datafusion::arrow::compute::cast(entries.column(0), &DataType::Utf8)?;
+        let values = datafusion::arrow::compute::cast(entries.column(1), &DataType::Utf8)?;
+        let (keys, values) = (keys.as_string::<i32>(), values.as_string::<i32>());
+        for index in 0..keys.len() {
+            let (key, value) = (keys.value(index), values.value(index));
+            match key.to_ascii_lowercase().as_str() {
+                "sep" | "delimiter" => options.separator = value.chars().next(),
+                "dateformat" => {
+                    options.date_format = Some(ToJsonFunction::date_format_to_chrono(value)?)
+                }
+                "timestampformat" => {
+                    options.timestamp_format =
+                        Some(ToJsonFunction::timestamp_format_to_chrono(value)?)
+                }
+                _ => return exec_err!("{function} option '{key}' is not supported"),
+            }
+        }
+        Ok(options)
+    }
+}
+
+/// Splits one CSV record, honoring `"` quoting with `""` escapes.
+fn split_record(line: &str, separator: char) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut characters = line.chars().peekable();
+    while let Some(character) = characters.next() {
+        if quoted {
+            if character == '"' {
+                if characters.peek() == Some(&'"') {
+                    field.push('"');
+                    characters.next();
+                } else {
+                    quoted = false;
+                }
+            } else {
+                field.push(character);
+            }
+        } else if character == '"' && field.is_empty() {
+            quoted = true;
+        } else if character == separator {
+            fields.push(std::mem::take(&mut field));
+        } else {
+            field.push(character);
+        }
+    }
+    fields.push(field);
+    fields
+}
+
+fn constant_string(value: Option<&ScalarValue>) -> Option<String> {
+    match value? {
+        ScalarValue::Utf8(Some(text))
+        | ScalarValue::LargeUtf8(Some(text))
+        | ScalarValue::Utf8View(Some(text)) => Some(text.clone()),
+        _ => None,
+    }
+}
+
+fn csv_schema(value: Option<&ScalarValue>) -> Result<Vec<(String, JsonSchema)>> {
+    let Some(text) = constant_string(value) else {
+        return plan_err!("from_csv schema must be a constant STRING");
+    };
+    let schema = parse_spark_json_schema(&text)
+        .map_err(|error| datafusion::common::DataFusionError::Plan(format!("from_csv: {error}")))?;
+    let JsonSchema::Struct(fields) = schema else {
+        return plan_err!("from_csv schema must be a struct or field list");
+    };
+    fields
+        .into_iter()
+        .map(|field| match field.schema {
+            JsonSchema::Array(_) | JsonSchema::Map(_) | JsonSchema::Struct(_) => {
+                plan_err!("from_csv field {} must be an atomic type", field.name)
+            }
+            schema => Ok((field.name, schema)),
+        })
+        .collect()
+}
+
+fn struct_type(fields: &[(String, JsonSchema)]) -> DataType {
+    DataType::Struct(Fields::from(
+        fields
+            .iter()
+            .map(|(name, schema)| Field::new(name, arrow_data_type(schema), true))
+            .collect::<Vec<_>>(),
+    ))
+}
+
+fn parse_field(text: &str, schema: &JsonSchema, options: &CsvOptions) -> Result<ScalarValue> {
+    let data_type = arrow_data_type(schema);
+    let trimmed = text.trim();
+    if text.is_empty() {
+        return ScalarValue::try_from(&data_type);
+    }
+    Ok(match schema {
+        JsonSchema::String => ScalarValue::Utf8(Some(text.to_owned())),
+        JsonSchema::Date => {
+            ScalarValue::Date32(parse_json_date(trimmed, options.date_format.as_deref()))
+        }
+        JsonSchema::TimestampNtz => ScalarValue::TimestampMicrosecond(
+            parse_json_timestamp_ntz(trimmed, options.timestamp_format.as_deref()),
+            None,
+        ),
+        _ => ScalarValue::Utf8(Some(trimmed.to_owned()))
+            .cast_to(&data_type)
+            .or_else(|_| ScalarValue::try_from(&data_type))?,
+    })
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct FromCsv {
+    signature: Signature,
+}
+
+impl FromCsv {
+    pub(crate) fn new() -> Self {
+        Self {
+            signature: Signature::user_defined(Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for FromCsv {
+    fn name(&self) -> &str {
+        "from_csv"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        match arg_types.len() {
+            2 => Ok(vec![DataType::Utf8, DataType::Utf8]),
+            3 => Ok(vec![DataType::Utf8, DataType::Utf8, arg_types[2].clone()]),
+            count => plan_err!("from_csv expects 2 or 3 arguments, got {count}"),
+        }
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        plan_err!("from_csv derives its type from the schema argument")
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<Arc<Field>> {
+        let fields = csv_schema(args.scalar_arguments.get(1).copied().flatten())?;
+        Ok(Arc::new(Field::new(
+            self.name(),
+            struct_type(&fields),
+            true,
+        )))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let schema = match &args.args[1] {
+            ColumnarValue::Scalar(value) => csv_schema(Some(value))?,
+            _ => return exec_err!("from_csv schema must be a constant STRING"),
+        };
+        let options = CsvOptions::from_map(args.args.get(2), "from_csv")?;
+        let scalar = matches!(args.args[0], ColumnarValue::Scalar(_));
+        let input = args.args[0].to_array(args.number_rows)?;
+        let input = datafusion::arrow::compute::cast(&input, &DataType::Utf8)?;
+        let input = input.as_string::<i32>();
+        let mut columns = vec![Vec::with_capacity(input.len()); schema.len()];
+        for row in 0..input.len() {
+            let values = if input.is_null(row) {
+                Vec::new()
+            } else {
+                split_record(input.value(row), options.separator())
+            };
+            for (index, (_, field_schema)) in schema.iter().enumerate() {
+                columns[index].push(match values.get(index) {
+                    Some(text) => parse_field(text, field_schema, &options)?,
+                    None => ScalarValue::try_from(&arrow_data_type(field_schema))?,
+                });
+            }
+        }
+        let DataType::Struct(fields) = struct_type(&schema) else {
+            unreachable!()
+        };
+        let arrays = columns
+            .into_iter()
+            .zip(fields.iter())
+            .map(|(values, field)| {
+                if values.is_empty() {
+                    Ok(datafusion::arrow::array::new_empty_array(field.data_type()))
+                } else {
+                    ScalarValue::iter_to_array(values)
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let array: ArrayRef = Arc::new(StructArray::try_new(
+            fields,
+            arrays,
+            input.nulls().cloned(),
+        )?);
+        if scalar {
+            ScalarValue::try_from_array(&array, 0).map(ColumnarValue::Scalar)
+        } else {
+            Ok(ColumnarValue::Array(array))
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SchemaOfCsv {
+    signature: Signature,
+}
+
+impl SchemaOfCsv {
+    pub(crate) fn new() -> Self {
+        Self {
+            signature: Signature::user_defined(Volatility::Immutable),
+        }
+    }
+}
+
+/// Spark's CSV type inference for one field (`prefersDecimal` off).
+fn infer_field(text: &str) -> &'static str {
+    let text = text.trim();
+    if text.parse::<i32>().is_ok() {
+        "INT"
+    } else if text.parse::<i64>().is_ok() {
+        "BIGINT"
+    } else if !text.is_empty() && text.parse::<f64>().is_ok() {
+        "DOUBLE"
+    } else if text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("false") {
+        "BOOLEAN"
+    } else {
+        "STRING"
+    }
+}
+
+impl ScalarUDFImpl for SchemaOfCsv {
+    fn name(&self) -> &str {
+        "schema_of_csv"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        match arg_types.len() {
+            1 => Ok(vec![DataType::Utf8]),
+            2 => Ok(vec![DataType::Utf8, arg_types[1].clone()]),
+            count => plan_err!("schema_of_csv expects 1 or 2 arguments, got {count}"),
+        }
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Utf8)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let ColumnarValue::Scalar(value) = &args.args[0] else {
+            return exec_err!("schema_of_csv input must be a constant STRING");
+        };
+        let Some(text) = constant_string(Some(value)) else {
+            return exec_err!("schema_of_csv input must be a non-null STRING");
+        };
+        let options = CsvOptions::from_map(args.args.get(1), "schema_of_csv")?;
+        let fields = split_record(&text, options.separator())
+            .iter()
+            .enumerate()
+            .map(|(index, field)| format!("_c{index}: {}", infer_field(field)))
+            .collect::<Vec<_>>();
+        Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(format!(
+            "STRUCT<{}>",
+            fields.join(", ")
+        )))))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ToCsv {
+    signature: Signature,
+}
+
+impl ToCsv {
+    pub(crate) fn new() -> Self {
+        Self {
+            signature: Signature::user_defined(Volatility::Immutable),
+        }
+    }
+}
+
+fn format_value(array: &ArrayRef, row: usize, options: &CsvOptions) -> Result<String> {
+    if array.is_null(row) {
+        return Ok(String::new());
+    }
+    let text = match array.data_type() {
+        DataType::Timestamp(TimeUnit::Microsecond, _) => {
+            let micros = array
+                .as_primitive::<datafusion::arrow::datatypes::TimestampMicrosecondType>()
+                .value(row);
+            let timestamp = chrono::DateTime::from_timestamp_micros(micros)
+                .map(|value| value.naive_utc())
+                .unwrap_or_default();
+            match &options.timestamp_format {
+                Some(format) => timestamp.format(format).to_string(),
+                None => timestamp.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+            }
+        }
+        DataType::Date32 => {
+            let days = array
+                .as_primitive::<datafusion::arrow::datatypes::Date32Type>()
+                .value(row);
+            let date =
+                chrono::NaiveDate::from_num_days_from_ce_opt(days + 719_163).unwrap_or_default();
+            match &options.date_format {
+                Some(format) => date.format(format).to_string(),
+                None => date.format("%Y-%m-%d").to_string(),
+            }
+        }
+        _ => array_value_to_string(array, row)?,
+    };
+    let separator = options.separator();
+    Ok(if text.contains([separator, '"', '\n', '\r']) {
+        format!("\"{}\"", text.replace('"', "\"\""))
+    } else {
+        text
+    })
+}
+
+impl ScalarUDFImpl for ToCsv {
+    fn name(&self) -> &str {
+        "to_csv"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        match arg_types.first() {
+            Some(DataType::Struct(_)) if arg_types.len() <= 2 => Ok(arg_types.to_vec()),
+            _ => plan_err!("to_csv expects a STRUCT and optional options MAP"),
+        }
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Utf8)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let options = CsvOptions::from_map(args.args.get(1), "to_csv")?;
+        let scalar = matches!(args.args[0], ColumnarValue::Scalar(_));
+        let input = args.args[0].to_array(args.number_rows)?;
+        let input = input.as_struct();
+        // Timestamps are cast to microseconds so one formatter covers all units.
+        let columns = input
+            .columns()
+            .iter()
+            .map(|column| match column.data_type() {
+                DataType::Timestamp(unit, tz) if *unit != TimeUnit::Microsecond => {
+                    datafusion::arrow::compute::cast(
+                        column,
+                        &DataType::Timestamp(TimeUnit::Microsecond, tz.clone()),
+                    )
+                }
+                _ => Ok(column.clone()),
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let separator = options.separator().to_string();
+        let mut output = StringBuilder::new();
+        for row in 0..input.len() {
+            if input.is_null(row) {
+                output.append_null();
+                continue;
+            }
+            let fields = columns
+                .iter()
+                .map(|column| format_value(column, row, &options))
+                .collect::<Result<Vec<_>>>()?;
+            output.append_value(fields.join(&separator));
+        }
+        let array: ArrayRef = Arc::new(output.finish());
+        if scalar {
+            ScalarValue::try_from_array(&array, 0).map(ColumnarValue::Scalar)
+        } else {
+            Ok(ColumnarValue::Array(array))
+        }
+    }
+}

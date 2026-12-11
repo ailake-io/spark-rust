@@ -689,13 +689,13 @@ fn json_number_as_f64(value: &Value) -> Option<f64> {
     })
 }
 
-fn parse_json_date(value: &str, format: Option<&str>) -> Option<i32> {
+pub(crate) fn parse_json_date(value: &str, format: Option<&str>) -> Option<i32> {
     let date = NaiveDate::parse_from_str(value, format.unwrap_or("%Y-%m-%d")).ok()?;
     let epoch = NaiveDate::from_ymd_opt(1970, 1, 1)?;
     i32::try_from(date.signed_duration_since(epoch).num_days()).ok()
 }
 
-fn parse_json_timestamp_ntz(value: &str, format: Option<&str>) -> Option<i64> {
+pub(crate) fn parse_json_timestamp_ntz(value: &str, format: Option<&str>) -> Option<i64> {
     let timestamp = if let Some(format) = format {
         // A date-only pattern such as dd/MM/yyyy means midnight.
         chrono::NaiveDateTime::parse_from_str(value, format)

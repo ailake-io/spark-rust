@@ -72,6 +72,7 @@ mod space;
 mod spark_array;
 mod spark_avg;
 mod spark_corr;
+mod spark_csv;
 mod spark_decimal_double;
 mod spark_arg_types;
 mod spark_call_args;
@@ -17325,6 +17326,9 @@ impl NativeSession {
             context.register_udf(ScalarUDF::new_from_impl(spark_rand::SparkRand::new(name)));
         }
         context.register_udf(ScalarUDF::new_from_impl(spark_hmac::SparkHmac::new()));
+        context.register_udf(ScalarUDF::new_from_impl(spark_csv::FromCsv::new()));
+        context.register_udf(ScalarUDF::new_from_impl(spark_csv::SchemaOfCsv::new()));
+        context.register_udf(ScalarUDF::new_from_impl(spark_csv::ToCsv::new()));
         context.register_udf(ScalarUDF::new_from_impl(spark_sentences::SparkSentences::new()));
         for function in spark_constants::functions() {
             context.register_udf(function);
