@@ -22,6 +22,7 @@ fancy-regex.workspace = true
 flate2.workspace = true
 unicode-general-category = "=1.1.0"
 url = "=2.5.9"
+sha2 = "=0.11.3"
 serde_json = { version = "=1.0.157", features = ["preserve_order", "arbitrary_precision"] }
 sqlparser = { version = "=0.63.0", features = ["visitor"] }
 

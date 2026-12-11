@@ -78,8 +78,10 @@ mod spark_complex_string;
 mod spark_constants;
 mod spark_dialect;
 mod spark_division;
+mod spark_hmac;
 mod spark_rand;
 mod spark_round_scale;
+mod spark_sentences;
 mod spark_string_literals;
 mod spark_timestamp_cast;
 mod spark_timestamp_types;
@@ -17322,6 +17324,8 @@ impl NativeSession {
         for name in ["rand", "random", "randn"] {
             context.register_udf(ScalarUDF::new_from_impl(spark_rand::SparkRand::new(name)));
         }
+        context.register_udf(ScalarUDF::new_from_impl(spark_hmac::SparkHmac::new()));
+        context.register_udf(ScalarUDF::new_from_impl(spark_sentences::SparkSentences::new()));
         for function in spark_constants::functions() {
             context.register_udf(function);
         }
