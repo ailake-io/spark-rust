@@ -240,10 +240,8 @@ impl ScalarUDFImpl for TryArithmeticFunction {
                     .get(crate::spark_interval_literal_rewrite::SPARK_INTERVAL_TYPE_METADATA)
             })
             .collect::<Vec<_>>();
-        let interval_label = if matches!(
-            self.kind,
-            ArithmeticKind::Add | ArithmeticKind::Subtract
-        ) && matches!(&output_type, DataType::Interval(_))
+        let interval_label = if matches!(self.kind, ArithmeticKind::Add | ArithmeticKind::Subtract)
+            && matches!(&output_type, DataType::Interval(_))
             && !interval_labels.is_empty()
             && interval_labels
                 .iter()

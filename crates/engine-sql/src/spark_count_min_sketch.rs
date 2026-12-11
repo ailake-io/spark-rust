@@ -278,11 +278,18 @@ impl Accumulator for CountMinAccumulator {
         let supported = input.data_type().is_integer()
             || matches!(
                 input.data_type(),
-                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Binary
-                    | DataType::LargeBinary | DataType::BinaryView
+                DataType::Utf8
+                    | DataType::LargeUtf8
+                    | DataType::Utf8View
+                    | DataType::Binary
+                    | DataType::LargeBinary
+                    | DataType::BinaryView
             );
         if !supported {
-            return exec_err!("count_min_sketch does not support {} input", input.data_type());
+            return exec_err!(
+                "count_min_sketch does not support {} input",
+                input.data_type()
+            );
         }
         if input.data_type().is_integer() {
             for value in cast(input, &DataType::Int64)?

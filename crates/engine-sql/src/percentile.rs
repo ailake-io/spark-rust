@@ -207,9 +207,7 @@ fn coordinate(value: ScalarValue) -> Result<f64> {
     }
 }
 
-fn day_time_micros(
-    value: &datafusion::arrow::datatypes::IntervalMonthDayNano,
-) -> f64 {
+fn day_time_micros(value: &datafusion::arrow::datatypes::IntervalMonthDayNano) -> f64 {
     value.days as f64 * MICROS_PER_DAY + (value.nanoseconds / 1_000) as f64
 }
 
@@ -224,10 +222,7 @@ fn output_value(item_type: &DataType, value: f64) -> Result<ScalarValue> {
         }
         DataType::Interval(IntervalUnit::DayTime) => {
             let millis = (value / 1_000.0).trunc() as i64;
-            ScalarValue::new_interval_dt(
-                (millis / 86_400_000) as i32,
-                (millis % 86_400_000) as i32,
-            )
+            ScalarValue::new_interval_dt((millis / 86_400_000) as i32, (millis % 86_400_000) as i32)
         }
         DataType::Interval(IntervalUnit::MonthDayNano) => {
             let micros = value.trunc() as i64;

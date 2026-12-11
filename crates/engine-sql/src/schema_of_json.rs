@@ -488,11 +488,9 @@ mod tests {
             super::infer_schema_of_json_with_options(r#"{"n":1,"b":false,"s":"x"}"#, &options),
             Ok("STRUCT<b: STRING, n: STRING, s: STRING>".into())
         );
-        let error = super::InferenceOptions::from_pairs([(
-            "prefersDecimal".to_owned(),
-            "true".to_owned(),
-        )])
-        .unwrap_err();
+        let error =
+            super::InferenceOptions::from_pairs([("prefersDecimal".to_owned(), "true".to_owned())])
+                .unwrap_err();
         assert!(error.contains("prefersDecimal"));
     }
 
