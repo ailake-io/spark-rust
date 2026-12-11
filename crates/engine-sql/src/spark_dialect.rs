@@ -246,7 +246,7 @@ fn spaced_hex_literal(parser: &mut Parser) -> Option<Result<Expr, ParserError>> 
     )))
 }
 
-fn call(name: &str, args: Vec<Expr>) -> Expr {
+pub(crate) fn call(name: &str, args: Vec<Expr>) -> Expr {
     Expr::Function(Function {
         name: ObjectName::from(vec![Ident::with_quote('`', name)]),
         uses_odbc_syntax: false,
@@ -345,6 +345,26 @@ impl Dialect for SparkDialect {
         }
         if let Some(literal) = spaced_hex_literal(parser) {
             return Some(literal);
+        }
+        // `ceil(x, scale)`/`floor(x, scale)`: sqlparser's CEIL/FLOOR syntax
+        // takes a datetime field, which DataFusion rejects with a scale.
+        let [word, open] = parser.peek_tokens_ref::<2>();
+        let rounding = match &word.token {
+            Token::Word(word)
+                if word.quote_style.is_none()
+                    && matches!(
+                        word.keyword,
+                        Keyword::CEIL | Keyword::CEILING | Keyword::FLOOR
+                    )
+                    && open.token == Token::LParen =>
+            {
+                Some(ObjectName::from(vec![Ident::new(word.value.clone())]))
+            }
+            _ => None,
+        };
+        if let Some(name) = rounding {
+            parser.next_token();
+            return Some(parser.parse_function(name));
         }
         if let Some(interval) = multi_unit_interval(parser) {
             return Some(Ok(interval));

@@ -72,10 +72,12 @@ mod space;
 mod spark_array;
 mod spark_avg;
 mod spark_decimal_double;
+mod spark_call_args;
 mod spark_complex_string;
 mod spark_constants;
 mod spark_dialect;
 mod spark_division;
+mod spark_round_scale;
 mod spark_string_literals;
 mod spark_timestamp_cast;
 mod spark_timestamp_types;
@@ -17277,6 +17279,14 @@ impl NativeSession {
             spark_array::SparkArrayFunction::new(),
         ));
         context.register_udf(ScalarUDF::new_from_impl(spark_division::IntegralDivide::new()));
+        for (name, ceil) in [("ceil", true), ("floor", false)] {
+            if let Ok(inner) = context.udf(name) {
+                context.deregister_udf(name);
+                context.register_udf(ScalarUDF::new_from_impl(
+                    spark_round_scale::ScaledRounding::new(inner.as_ref().clone(), ceil),
+                ));
+            }
+        }
         for function in spark_constants::functions() {
             context.register_udf(function);
         }
@@ -18725,6 +18735,7 @@ impl NativeSession {
         let query = percentile_interval_rewrite::rewrite_percentile_interval_literals(&query)
             .unwrap_or(query);
         let query = listagg::rewrite_listagg(&query).unwrap_or(query);
+        let query = spark_call_args::rewrite_call_args(&query).unwrap_or(query);
         let query = spark_typeof::rewrite_integer_literals(&query).unwrap_or(query);
         let rewritten = sql_generator::rewrite_select_generators(&query, registered_map_columns);
         // `SessionState::create_logical_plan` com o dialeto Spark estendido

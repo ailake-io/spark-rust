@@ -1,5 +1,5 @@
 use datafusion::arrow::array::{
-    Array, Int32Array, Int64Array, NullArray, StringArray, TimestampNanosecondArray,
+    Array, Int32Array, NullArray, StringArray, TimestampNanosecondArray,
 };
 use engine_connect::{ConnectSession, proto};
 
@@ -109,7 +109,7 @@ async fn connect_project_explode_and_posexplode_expand_arrays() {
     let values = batches[0]
         .column(0)
         .as_any()
-        .downcast_ref::<Int64Array>()
+        .downcast_ref::<Int32Array>()
         .expect("explode value column");
     assert_eq!(values.values(), &[10, 20]);
 
@@ -134,7 +134,7 @@ async fn connect_project_explode_and_posexplode_expand_arrays() {
     let values = batch
         .column(1)
         .as_any()
-        .downcast_ref::<Int64Array>()
+        .downcast_ref::<Int32Array>()
         .expect("posexplode value column");
     assert_eq!(positions.values(), &[0, 1]);
     assert_eq!(values.values(), &[10, 20]);
@@ -417,7 +417,7 @@ async fn connect_project_explode_and_posexplode_expand_maps() {
     let keys = batch
         .column(0)
         .as_any()
-        .downcast_ref::<Int64Array>()
+        .downcast_ref::<Int32Array>()
         .expect("explode map key column");
     let values = batch
         .column(1)
@@ -449,7 +449,7 @@ async fn connect_project_explode_and_posexplode_expand_maps() {
     let keys = batch
         .column(1)
         .as_any()
-        .downcast_ref::<Int64Array>()
+        .downcast_ref::<Int32Array>()
         .expect("posexplode map key column");
     let values = batch
         .column(2)

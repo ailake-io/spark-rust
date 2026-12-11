@@ -1,0 +1,193 @@
+//! Spark call forms DataFusion rejects, rewritten on the AST:
+//! - `rank(x)`, `dense_rank(x)`, `percent_rank(x)`: Spark accepts (and
+//!   ignores) arguments, the order comes from the window;
+//! - `first_value(x, ignoreNulls)`/`last_value(x, ignoreNulls)`: a constant
+//!   boolean second argument becomes `IGNORE NULLS`;
+//! - `decode(expr, search, result, ..., [default])`: a NULL-safe `CASE`
+//!   (two-argument `decode(bin, charset)` keeps the charset function);
+//! - `struct(a, 1)`: `named_struct` with Spark's field names (the column
+//!   name for a column reference, otherwise `colN`);
+//! - named arguments of generators (`explode(collection => ...)`,
+//!   `inline(input => ...)`) become positional.
+
+use sqlparser::ast::helpers::attached_token::AttachedToken;
+use sqlparser::ast::{
+    CaseWhen, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, NullTreatment,
+    ObjectName, Statement, Value, VisitMut, VisitorMut,
+};
+use sqlparser::parser::Parser;
+use std::ops::ControlFlow;
+
+const DECODE: [&str; 2] = ["decode", "struct("];
+const RANKS: [&str; 3] = ["rank", "dense_rank", "percent_rank"];
+const FIRST_LAST: [&str; 2] = ["first_value", "last_value"];
+const GENERATORS: [&str; 6] = [
+    "explode",
+    "explode_outer",
+    "posexplode",
+    "posexplode_outer",
+    "inline",
+    "inline_outer",
+];
+
+pub(crate) fn rewrite_call_args(sql: &str) -> Option<String> {
+    let lower = sql.to_ascii_lowercase();
+    if !RANKS
+        .iter()
+        .chain(&FIRST_LAST)
+        .chain(&GENERATORS)
+        .chain(&DECODE)
+        .any(|name| lower.contains(name))
+    {
+        return None;
+    }
+    let mut statements = Parser::parse_sql(&crate::spark_dialect::SparkDialect, sql).ok()?;
+    if !statements
+        .iter()
+        .all(|statement| matches!(statement, Statement::Query(_)))
+    {
+        return None;
+    }
+    let mut visitor = CallArgsRewriter { changed: false };
+    let _ = statements.visit(&mut visitor);
+    visitor.changed.then(|| {
+        statements
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ")
+    })
+}
+
+struct CallArgsRewriter {
+    changed: bool,
+}
+
+impl VisitorMut for CallArgsRewriter {
+    type Break = ();
+
+    fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Self::Break> {
+        if let Expr::Struct { values, fields } = expression {
+            if fields.is_empty() {
+                let mut args = Vec::with_capacity(values.len() * 2);
+                for (index, value) in values.iter().enumerate() {
+                    let (field, value) = match value {
+                        Expr::Named { expr, name } => (name.value.clone(), expr.as_ref().clone()),
+                        Expr::Identifier(ident) => (ident.value.clone(), value.clone()),
+                        Expr::CompoundIdentifier(parts) => (
+                            parts
+                                .last()
+                                .map(|ident| ident.value.clone())
+                                .unwrap_or_default(),
+                            value.clone(),
+                        ),
+                        _ => (format!("col{}", index + 1), value.clone()),
+                    };
+                    args.push(Expr::Value(
+                        Value::SingleQuotedString(field).with_empty_span(),
+                    ));
+                    args.push(value);
+                }
+                *expression = crate::spark_dialect::call("named_struct", args);
+                self.changed = true;
+            }
+            return ControlFlow::Continue(());
+        }
+        let Expr::Function(function) = expression else {
+            return ControlFlow::Continue(());
+        };
+        let name = function.name.to_string().to_ascii_lowercase();
+        let FunctionArguments::List(arguments) = &mut function.args else {
+            return ControlFlow::Continue(());
+        };
+        if name == "struct" && !arguments.args.is_empty() {
+            let mut named = Vec::with_capacity(arguments.args.len() * 2);
+            for (index, argument) in arguments.args.iter().enumerate() {
+                let FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) = argument else {
+                    return ControlFlow::Continue(());
+                };
+                let field = match value {
+                    Expr::Identifier(ident) => ident.value.clone(),
+                    Expr::CompoundIdentifier(parts) => parts
+                        .last()
+                        .map(|ident| ident.value.clone())
+                        .unwrap_or_default(),
+                    _ => format!("col{}", index + 1),
+                };
+                named.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(
+                    Value::SingleQuotedString(field).with_empty_span(),
+                ))));
+                named.push(argument.clone());
+            }
+            arguments.args = named;
+            function.name = ObjectName::from(vec![Ident::new("named_struct")]);
+            self.changed = true;
+            return ControlFlow::Continue(());
+        }
+        if name == "decode" && arguments.args.len() >= 3 {
+            let values = arguments
+                .args
+                .iter()
+                .map(|argument| match argument {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) => Some(value.clone()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>();
+            let Some(mut values) = values else {
+                return ControlFlow::Continue(());
+            };
+            let subject = values.remove(0);
+            let else_result = (values.len() % 2 == 1).then(|| Box::new(values.pop().unwrap()));
+            let conditions = values
+                .chunks(2)
+                .map(|pair| CaseWhen {
+                    condition: Expr::IsNotDistinctFrom(
+                        Box::new(subject.clone()),
+                        Box::new(pair[0].clone()),
+                    ),
+                    result: pair[1].clone(),
+                })
+                .collect();
+            *expression = Expr::Case {
+                case_token: AttachedToken::empty(),
+                end_token: AttachedToken::empty(),
+                operand: None,
+                conditions,
+                else_result,
+            };
+            self.changed = true;
+            return ControlFlow::Continue(());
+        }
+        if RANKS.contains(&name.as_str()) && function.over.is_some() && !arguments.args.is_empty() {
+            arguments.args.clear();
+            self.changed = true;
+        } else if FIRST_LAST.contains(&name.as_str()) && arguments.args.len() == 2 {
+            let ignore_nulls = match &arguments.args[1] {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(value))) => {
+                    match &value.value {
+                        Value::Boolean(flag) => *flag,
+                        _ => return ControlFlow::Continue(()),
+                    }
+                }
+                _ => return ControlFlow::Continue(()),
+            };
+            arguments.args.truncate(1);
+            if ignore_nulls {
+                function.null_treatment = Some(NullTreatment::IgnoreNulls);
+            }
+            self.changed = true;
+        } else if GENERATORS.contains(&name.as_str()) {
+            for argument in &mut arguments.args {
+                let value = match argument {
+                    FunctionArg::Named { arg, .. } | FunctionArg::ExprNamed { arg, .. } => {
+                        arg.clone()
+                    }
+                    FunctionArg::Unnamed(_) => continue,
+                };
+                *argument = FunctionArg::Unnamed(value);
+                self.changed = true;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}

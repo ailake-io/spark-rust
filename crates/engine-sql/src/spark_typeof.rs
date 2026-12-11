@@ -50,6 +50,14 @@ fn is_select_query(body: &SetExpr) -> bool {
     }
 }
 
+fn is_table_function(table_factor: &sqlparser::ast::TableFactor) -> bool {
+    matches!(
+        table_factor,
+        sqlparser::ast::TableFactor::Table { args: Some(_), .. }
+            | sqlparser::ast::TableFactor::Function { .. }
+    )
+}
+
 #[derive(Default)]
 struct SparkIntegerLiteralRewriter {
     changed: bool,
@@ -75,6 +83,28 @@ impl VisitorMut for SparkIntegerLiteralRewriter {
         if let Some((limit_clause, fetch)) = self.query_limits.pop() {
             query.limit_clause = limit_clause;
             query.fetch = fetch;
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Table functions such as `range(1)` take BIGINT literals; keep them as
+    /// written instead of casting them to Spark INT.
+    fn pre_visit_table_factor(
+        &mut self,
+        table_factor: &mut sqlparser::ast::TableFactor,
+    ) -> ControlFlow<Self::Break> {
+        if is_table_function(table_factor) {
+            self.interval_depth += 1;
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_table_factor(
+        &mut self,
+        table_factor: &mut sqlparser::ast::TableFactor,
+    ) -> ControlFlow<Self::Break> {
+        if is_table_function(table_factor) {
+            self.interval_depth -= 1;
         }
         ControlFlow::Continue(())
     }
@@ -159,26 +189,54 @@ fn restore_bround_scale_literal(expression: &mut Expr, changed: &mut bool) {
     let Expr::Function(function) = expression else {
         return;
     };
-    if !function.name.to_string().eq_ignore_ascii_case("bround") {
-        return;
-    }
+    // Arguments DataFusion reads as constants while planning (scale of
+    // bround/ceil/floor, row count of stack) must stay bare literals.
+    let index = match function.name.to_string().to_ascii_lowercase().as_str() {
+        "bround" | "ceil" | "ceiling" | "floor" => 1,
+        "stack" => 0,
+        _ => return,
+    };
     let FunctionArguments::List(arguments) = &mut function.args else {
         return;
     };
-    let scale_literal = match arguments.args.get(1) {
-        Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Cast {
+    let literal = match arguments.args.get(index) {
+        Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(value))) => bare_integer(value),
+        _ => None,
+    };
+    if let Some(literal) = literal {
+        arguments.args[index] = FunctionArg::Unnamed(FunctionArgExpr::Expr(literal));
+        *changed = true;
+    }
+}
+
+/// `CAST(n AS INT)` or `-CAST(n AS INT)` (or the cast of `-n`) as a bare literal.
+fn bare_integer(expression: &Expr) -> Option<Expr> {
+    match expression {
+        Expr::Cast {
             kind: CastKind::Cast,
             expr,
             data_type: DataType::Int(_),
             ..
-        }))) if matches!(expr.as_ref(), Expr::Value(value) if matches!(value.value, Value::Number(_, false))) => {
-            Some(expr.as_ref().clone())
-        }
+        } => match expr.as_ref() {
+            Expr::Value(value) if matches!(value.value, Value::Number(_, false)) => {
+                Some(expr.as_ref().clone())
+            }
+            Expr::UnaryOp {
+                op: UnaryOperator::Minus,
+                expr: inner,
+            } if matches!(inner.as_ref(), Expr::Value(value) if matches!(value.value, Value::Number(_, false))) => {
+                Some(expr.as_ref().clone())
+            }
+            _ => None,
+        },
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => bare_integer(expr).map(|inner| Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr: Box::new(inner),
+        }),
         _ => None,
-    };
-    if let Some(scale_literal) = scale_literal {
-        arguments.args[1] = FunctionArg::Unnamed(FunctionArgExpr::Expr(scale_literal));
-        *changed = true;
     }
 }
 
