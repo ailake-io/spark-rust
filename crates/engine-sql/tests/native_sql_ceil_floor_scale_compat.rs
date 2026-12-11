@@ -36,3 +36,15 @@ async fn scaled_ceil_floor_match_spark() {
         );
     }
 }
+
+#[tokio::test]
+async fn out_of_range_scale_is_an_error_not_a_panic() {
+    let session = NativeSession::new();
+    for sql in ["SELECT ceil(5, -100)", "SELECT floor(1.5, 100)"] {
+        let result = match session.sql(sql).await {
+            Ok(query) => query.collect().await.map(|_| ()),
+            Err(error) => Err(error),
+        };
+        assert!(result.is_err(), "{sql}");
+    }
+}

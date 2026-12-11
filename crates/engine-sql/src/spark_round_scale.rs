@@ -8,7 +8,8 @@ use std::sync::Arc;
 use datafusion::arrow::array::{ArrayRef, AsArray, Decimal128Array};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef};
-use datafusion::common::{Result, ScalarValue, exec_err, plan_err};
+use datafusion::arrow::error::ArrowError;
+use datafusion::common::{DataFusionError, Result, ScalarValue, exec_err, plan_err};
 use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
     Volatility,
@@ -99,6 +100,12 @@ impl ScalarUDFImpl for ScaledRounding {
             return plan_err!("{} scale must be a constant integer", self.name());
         };
         let target = scalar_i64(target)?;
+        if !(-38..=38).contains(&target) {
+            return plan_err!(
+                "{} scale must be between -38 and 38, got {target}",
+                self.name()
+            );
+        }
         let Some(input) = as_decimal(args.arg_fields[0].data_type()) else {
             return plan_err!("{} expects a numeric value", self.name());
         };
@@ -128,18 +135,26 @@ impl ScalarUDFImpl for ScaledRounding {
             return exec_err!("{} expects a numeric value", self.name());
         };
         let decimal = cast(&value, &DataType::Decimal128(precision, scale))?;
+        // Scale is within [-38, 38] (checked while planning) and the input
+        // scale is at most 38, so both powers fit i128; the product may not.
         let drop_digits = u32::try_from(i64::from(scale) - target).unwrap_or(0);
-        let factor = 10_i128.pow(drop_digits);
+        let factor = 10_i128
+            .checked_pow(drop_digits)
+            .ok_or_else(|| DataFusionError::Execution(format!("{} overflow", self.name())))?;
         let restore = 10_i128.pow(u32::try_from(-target).unwrap_or(0));
-        let rounded: Decimal128Array = decimal.as_primitive::<Decimal128Type>().unary(|unscaled| {
-            let quotient = if self.ceil {
-                -(-unscaled).div_euclid(factor)
-            } else {
-                unscaled.div_euclid(factor)
-            };
-            // ponytail: trusts Spark's result precision; huge inputs at negative scale could overflow i128.
-            quotient * restore
-        });
+        let rounded: Decimal128Array =
+            decimal
+                .as_primitive::<Decimal128Type>()
+                .try_unary(|unscaled| {
+                    let quotient = if self.ceil {
+                        -(-unscaled).div_euclid(factor)
+                    } else {
+                        unscaled.div_euclid(factor)
+                    };
+                    quotient.checked_mul(restore).ok_or_else(|| {
+                        ArrowError::ComputeError("ceil/floor result overflows DECIMAL(38)".into())
+                    })
+                })?;
         let rounded: ArrayRef =
             Arc::new(rounded.with_precision_and_scale(out_precision, out_scale)?);
         if scalar {
