@@ -76,6 +76,7 @@ mod spark_constants;
 mod spark_dialect;
 mod spark_timestamp_cast;
 mod spark_hash;
+mod spark_hash;
 mod spark_typeof;
 mod split;
 mod sql_generator;
@@ -17294,6 +17295,7 @@ impl NativeSession {
             byte_lengths::ByteLengthFunction::octet_length(),
         ));
         // Spark accepts the optional replacement argument and treats it as
+        context.register_udf(ScalarUDF::new_from_impl(spark_hash::SparkHashFunction::new()));
         // the empty string when omitted; DataFusion's built-in requires 3.
         context.register_udf(ScalarUDF::new_from_impl(spark_hash::SparkHashFunction::new()));
         context.deregister_udf("replace");
