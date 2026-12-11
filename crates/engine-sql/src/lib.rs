@@ -18184,6 +18184,22 @@ impl NativeSession {
     /// Constrói uma chamada para uma função registrada no catálogo da sessão,
     /// incluindo UDFs, UDAFs e funções Spark fornecidas pelo backend Rust.
     pub fn call_native_function(&self, name: &str, arguments: Vec<Expr>) -> Result<Expr> {
+        // The registry entry for date_trunc is nondeterministically the DF
+        // builtin (state rebuilds re-extend DF defaults over registrations),
+        // so build the Spark provider directly here.
+        if name == "date_trunc" {
+            let session_timezone = self
+                .context
+                .state()
+                .config_options()
+                .execution
+                .time_zone
+                .as_ref()
+                .map(|timezone| timezone.as_str().to_owned());
+            let function =
+                date_trunc::udf(Arc::clone(&self.timestamp_type_ntz), session_timezone);
+            return Ok(function.call(arguments));
+        }
         if let Ok(function) = self.context.udf(name) {
             return Ok(function.call(arguments.clone()));
         }
