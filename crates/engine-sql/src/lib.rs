@@ -20,6 +20,7 @@ mod byte_lengths;
 mod central_moment;
 mod cardinality;
 mod collect_aggregates;
+mod collect_union;
 mod concat;
 mod conv;
 mod count_distinct;
@@ -17059,6 +17060,7 @@ impl NativeSession {
         context.register_udaf(max_min_by::min_by());
         // Spark exposes `variance` as an alias of sample variance. DataFusion
         // registers `var`/`var_samp` but omits this Spark SQL name.
+        context.register_udaf(collect_union::collect_union());
         context.deregister_udaf("var");
         context.register_udaf(
             AggregateUDF::new_from_impl(
