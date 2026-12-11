@@ -76,6 +76,36 @@ fn suffixed_literal(parser: &mut Parser) -> Option<Expr> {
     }))
 }
 
+/// Spark's `X '...'` type constructor: like `X'...'` but with whitespace
+/// between, which the tokenizer splits into a word and a string. An odd
+/// number of digits gets a leading zero, as in Spark.
+fn spaced_hex_literal(parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
+    let [word, string] = parser.peek_tokens_ref::<2>();
+    let (Token::Word(word), Token::SingleQuotedString(digits)) = (&word.token, &string.token)
+    else {
+        return None;
+    };
+    if word.quote_style.is_some() || !word.value.eq_ignore_ascii_case("x") {
+        return None;
+    }
+    let digits = digits.clone();
+    parser.next_token();
+    parser.next_token();
+    if !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(Err(ParserError::ParserError(format!(
+            "[INVALID_TYPED_LITERAL] The value of the typed literal \"X\" is invalid: '{digits}'."
+        ))));
+    }
+    let padded = if digits.len() % 2 == 1 {
+        format!("0{digits}")
+    } else {
+        digits
+    };
+    Some(Ok(Expr::Value(
+        Value::HexStringLiteral(padded).with_empty_span(),
+    )))
+}
+
 fn call(name: &str, args: Vec<Expr>) -> Expr {
     Expr::Function(Function {
         name: ObjectName::from(vec![Ident::with_quote('`', name)]),
@@ -172,6 +202,9 @@ impl Dialect for SparkDialect {
     fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
         if let Some(literal) = suffixed_literal(parser) {
             return Some(Ok(literal));
+        }
+        if let Some(literal) = spaced_hex_literal(parser) {
+            return Some(literal);
         }
         // Spark types exponent literals (`1.0E308`) as DOUBLE, while
         // `parse_float_as_decimal` would make them (out-of-range) decimals.
