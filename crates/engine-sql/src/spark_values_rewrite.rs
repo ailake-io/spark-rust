@@ -71,6 +71,25 @@ pub(crate) fn rewrite_bare_values(sql: &str) -> Option<String> {
                     continue;
                 }
                 Token::SemiColon => break,
+                // Table alias without AS (`... 'd' tab(expr)`): a bare
+                // identifier right after a complete row, followed by a column
+                // list, a separator, the enclosing `)` or a clause keyword.
+                Token::Word(w)
+                    if depth == 0
+                        && w.keyword == Keyword::NoKeyword
+                        && !row.trim().is_empty()
+                        && significant(index, 1).is_some_and(|next| {
+                            matches!(
+                                &tokens[next],
+                                Token::LParen
+                                    | Token::Comma
+                                    | Token::RParen
+                                    | Token::SemiColon
+                            ) || matches!(&tokens[next], Token::Word(nw) if END.contains(&nw.keyword))
+                        }) =>
+                {
+                    break;
+                }
                 Token::Word(w) if depth == 0 && END.contains(&w.keyword) => break,
                 _ => {}
             }
@@ -105,6 +124,17 @@ mod tests {
         assert_eq!(
             rewrite_bare_values("SELECT * FROM VALUES (1), (2) t(a)"),
             None
+        );
+        assert_eq!(
+            rewrite_bare_values(
+                "SELECT approx_top_k_estimate(approx_top_k_accumulate(expr), 2) \
+                 FROM VALUES 'a', 'b', 'c' tab(expr)"
+            )
+            .as_deref(),
+            Some(
+                "SELECT approx_top_k_estimate(approx_top_k_accumulate(expr), 2) \
+                 FROM VALUES ('a'), ('b'), ('c') tab(expr)"
+            )
         );
     }
 }
