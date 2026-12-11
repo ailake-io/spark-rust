@@ -17060,9 +17060,9 @@ impl NativeSession {
         context.register_udaf(central_moment::kurtosis());
         context.register_udaf(max_min_by::max_by());
         context.register_udaf(max_min_by::min_by());
+        context.register_udaf(collect_union::collect_union());
         // Spark exposes `variance` as an alias of sample variance. DataFusion
         // registers `var`/`var_samp` but omits this Spark SQL name.
-        context.register_udaf(collect_union::collect_union());
         context.deregister_udaf("var");
         context.register_udaf(
             AggregateUDF::new_from_impl(
@@ -17274,6 +17274,7 @@ impl NativeSession {
         for function in spark_constants::functions() {
             context.register_udf(function);
         }
+        context.register_udf(ScalarUDF::new_from_impl(spark_hash::SparkHashFunction::new()));
         context.deregister_udf("json_array_length");
         context.register_udf(ScalarUDF::new_from_impl(
             json_structural::JsonContainerFunction::array_length(),
@@ -17295,7 +17296,6 @@ impl NativeSession {
             byte_lengths::ByteLengthFunction::octet_length(),
         ));
         // Spark accepts the optional replacement argument and treats it as
-        context.register_udf(ScalarUDF::new_from_impl(spark_hash::SparkHashFunction::new()));
         // the empty string when omitted; DataFusion's built-in requires 3.
         context.deregister_udf("replace");
         context.register_udf(ScalarUDF::new_from_impl(replace::ReplaceFunction::new()));
@@ -18716,6 +18716,7 @@ impl NativeSession {
         .unwrap_or(query);
         let query = percentile_interval_rewrite::rewrite_percentile_interval_literals(&query)
             .unwrap_or(query);
+        let query = listagg::rewrite_listagg(&query).unwrap_or(query);
         let query = spark_typeof::rewrite_integer_literals(&query).unwrap_or(query);
         let rewritten = sql_generator::rewrite_select_generators(&query, registered_map_columns);
         // `SessionState::create_logical_plan` com o dialeto Spark estendido
@@ -18737,7 +18738,6 @@ impl NativeSession {
         let dataframe = self.context.execute_logical_plan(plan).await?;
         // SQL window extraction can run after the normal analyzer rules. Apply
         // the Spark rank output-type rewrite once more to the final SQL plan.
-        let query = listagg::rewrite_listagg(&query).unwrap_or(query);
         let state = self.context.state();
         let plan = first_last_window::SparkFirstLastWindowNullsRule
             .analyze(dataframe.logical_plan().clone(), state.config_options())?;
