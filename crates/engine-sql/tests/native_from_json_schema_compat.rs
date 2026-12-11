@@ -1,5 +1,9 @@
+#[allow(dead_code)]
 #[path = "../src/from_json_schema.rs"]
 mod from_json_schema;
+#[path = "../src/to_json.rs"]
+#[allow(dead_code)]
+mod to_json;
 
 use datafusion::arrow::array::{Array, Int32Array, ListArray, MapArray, StringArray, StructArray};
 use datafusion::arrow::datatypes::Field;
