@@ -98,6 +98,89 @@ fn timestamp_type_constructor(parser: &mut Parser) -> Option<Expr> {
     }))
 }
 
+fn is_interval_unit(word: &str) -> bool {
+    let word = word.to_ascii_lowercase();
+    let word = word.strip_suffix('s').unwrap_or(&word);
+    matches!(
+        word,
+        "year"
+            | "month"
+            | "week"
+            | "day"
+            | "hour"
+            | "minute"
+            | "second"
+            | "millisecond"
+            | "microsecond"
+    )
+}
+
+/// Spark's multi-unit intervals: `INTERVAL 5 days 3 hours` and
+/// `INTERVAL '5 days 3 hours'`. sqlparser (with the required qualifier) reads
+/// one value and unit; build an unqualified interval from the whole text,
+/// which DataFusion parses unit by unit.
+fn multi_unit_interval(parser: &mut Parser) -> Option<Expr> {
+    let [keyword, first, second] = parser.peek_tokens_ref::<3>();
+    if !matches!(&keyword.token, Token::Word(word) if word.keyword == Keyword::INTERVAL) {
+        return None;
+    }
+    let unit_word =
+        |token: &Token| matches!(token, Token::Word(word) if is_interval_unit(&word.value));
+    if let Token::SingleQuotedString(text) = &first.token {
+        if unit_word(&second.token)
+            || !text.split_whitespace().any(is_interval_unit)
+            || matches!(&second.token, Token::Word(word) if word.keyword == Keyword::TO)
+        {
+            return None;
+        }
+        let text = text.clone();
+        parser.next_token();
+        parser.next_token();
+        return Some(unqualified_interval(text));
+    }
+    let mut parts = Vec::new();
+    let mut index = 1;
+    loop {
+        let mut sign = "";
+        let mut token = parser.peek_nth_token_ref(index);
+        if token.token == Token::Minus {
+            sign = "-";
+            index += 1;
+            token = parser.peek_nth_token_ref(index);
+        }
+        let Token::Number(number, _) = &token.token else {
+            break;
+        };
+        let Token::Word(unit) = &parser.peek_nth_token_ref(index + 1).token else {
+            break;
+        };
+        if !is_interval_unit(&unit.value) {
+            break;
+        }
+        parts.push(format!("{sign}{number} {}", unit.value));
+        index += 2;
+    }
+    if parts.len() < 2 {
+        return None;
+    }
+    for _ in 0..index {
+        parser.next_token();
+    }
+    Some(unqualified_interval(parts.join(" ")))
+}
+
+fn unqualified_interval(text: String) -> Expr {
+    Expr::Interval(sqlparser::ast::Interval {
+        value: Box::new(Expr::Value(
+            Value::SingleQuotedString(text).with_empty_span(),
+        )),
+        leading_field: None,
+        leading_precision: None,
+        last_field: None,
+        fractional_seconds_precision: None,
+    })
+}
+
 /// Spark's `TRIM(BOTH|LEADING|TRAILING FROM str)`: the side without trim
 /// characters, which sqlparser rejects because it expects them before `FROM`.
 fn trim_without_characters(parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
@@ -258,6 +341,9 @@ impl Dialect for SparkDialect {
         }
         if let Some(literal) = spaced_hex_literal(parser) {
             return Some(literal);
+        }
+        if let Some(interval) = multi_unit_interval(parser) {
+            return Some(Ok(interval));
         }
         if let Some(literal) = timestamp_type_constructor(parser) {
             return Some(Ok(literal));
