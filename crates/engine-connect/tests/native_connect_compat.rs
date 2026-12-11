@@ -1,5 +1,5 @@
 use datafusion::arrow::array::{
-    Array, Int32Array, NullArray, StringArray, TimestampNanosecondArray,
+    Array, Int32Array, NullArray, StringArray, TimestampMicrosecondArray,
 };
 use engine_connect::{ConnectSession, proto};
 
@@ -193,9 +193,9 @@ async fn connect_try_to_timestamp_parses_spark_compact_timezone_offset() {
     let result = batches[0]
         .column(0)
         .as_any()
-        .downcast_ref::<TimestampNanosecondArray>()
-        .expect("try_to_timestamp returns nanosecond timestamps");
-    assert_eq!(result.value(0), 1_704_193_445_000_000_000);
+        .downcast_ref::<TimestampMicrosecondArray>()
+        .expect("try_to_timestamp returns microsecond timestamps");
+    assert_eq!(result.value(0), 1_704_193_445_000_000);
 }
 
 #[tokio::test]

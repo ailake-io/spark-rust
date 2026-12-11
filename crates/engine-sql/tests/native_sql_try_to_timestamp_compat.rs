@@ -1,4 +1,4 @@
-use datafusion::arrow::array::{Array, TimestampNanosecondArray};
+use datafusion::arrow::array::{Array, TimestampMicrosecondArray};
 use engine_sql::{NativeSession, SparkSessionOptions};
 
 #[tokio::test]
@@ -24,13 +24,13 @@ async fn try_to_timestamp_parses_offsets_and_returns_null_for_bad_or_null_input(
         .map(|column| {
             column
                 .as_any()
-                .downcast_ref::<TimestampNanosecondArray>()
+                .downcast_ref::<TimestampMicrosecondArray>()
                 .unwrap_or_else(|| {
                     panic!("try_to_timestamp result type is {:?}", column.data_type())
                 })
         })
         .collect::<Vec<_>>();
-    assert_eq!(timestamps[0].value(0), 1_704_193_445_000_000_000);
+    assert_eq!(timestamps[0].value(0), 1_704_193_445_000_000);
     assert!(timestamps[1].is_null(0));
     assert!(timestamps[2].is_null(0));
 }
