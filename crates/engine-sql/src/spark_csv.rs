@@ -329,6 +329,18 @@ impl ToCsv {
     }
 }
 
+/// chrono's `Display` panics on an invalid user pattern; report it instead.
+fn checked_format(value: impl std::fmt::Display) -> Result<String> {
+    use std::fmt::Write;
+    let mut text = String::new();
+    write!(text, "{value}").map_err(|_| {
+        datafusion::common::DataFusionError::Execution(
+            "to_csv: invalid dateFormat or timestampFormat pattern".into(),
+        )
+    })?;
+    Ok(text)
+}
+
 fn format_value(array: &ArrayRef, row: usize, options: &CsvOptions) -> Result<String> {
     if array.is_null(row) {
         return Ok(String::new());
@@ -342,7 +354,7 @@ fn format_value(array: &ArrayRef, row: usize, options: &CsvOptions) -> Result<St
                 .map(|value| value.naive_utc())
                 .unwrap_or_default();
             match &options.timestamp_format {
-                Some(format) => timestamp.format(format).to_string(),
+                Some(format) => checked_format(timestamp.format(format))?,
                 None => timestamp.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
             }
         }
@@ -353,7 +365,7 @@ fn format_value(array: &ArrayRef, row: usize, options: &CsvOptions) -> Result<St
             let date =
                 chrono::NaiveDate::from_num_days_from_ce_opt(days + 719_163).unwrap_or_default();
             match &options.date_format {
-                Some(format) => date.format(format).to_string(),
+                Some(format) => checked_format(date.format(format))?,
                 None => date.format("%Y-%m-%d").to_string(),
             }
         }

@@ -42,3 +42,14 @@ async fn csv_functions_match_spark() {
         ["STRUCT<_c0: INT, _c1: STRING>", "1,2", "26/08/2015", "\"a,b\","]
     );
 }
+
+#[tokio::test]
+async fn to_csv_rejects_an_invalid_format_without_panicking() {
+    let result = NativeSession::new()
+        .sql("SELECT to_csv(named_struct('t', TIMESTAMP '2015-08-26 00:00:00'), map('timestampFormat', 'yyyy SS'))")
+        .await
+        .expect("query should plan")
+        .collect()
+        .await;
+    assert!(result.is_err());
+}
