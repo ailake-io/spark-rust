@@ -86,6 +86,7 @@ mod spark_hmac;
 mod spark_rand;
 mod spark_round_scale;
 mod spark_geo;
+mod spark_collation_rewrite;
 mod spark_misc;
 mod spark_sentences;
 mod spark_sum;
@@ -18853,6 +18854,7 @@ impl NativeSession {
         let query = percentile_interval_rewrite::rewrite_percentile_interval_literals(&query)
             .unwrap_or(query);
         let query = listagg::rewrite_listagg(&query).unwrap_or(query);
+        let query = spark_collation_rewrite::rewrite_collation_calls(&query).unwrap_or(query);
         let query = spark_variant_rewrite::rewrite_variant_explode_args(&query).unwrap_or(query);
         let query = spark_call_args::rewrite_call_args(&query).unwrap_or(query);
         let query = spark_typeof::rewrite_integer_literals(&query).unwrap_or(query);

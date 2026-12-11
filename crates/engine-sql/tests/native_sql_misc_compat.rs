@@ -29,6 +29,14 @@ async fn session_and_source_constants_match_spark() {
             "SELECT collation('Spark SQL')",
             "SYSTEM.BUILTIN.UTF8_BINARY",
         ),
+        (
+            "SELECT collation('Spark SQL' collate UTF8_LCASE)",
+            "SYSTEM.BUILTIN.UTF8_LCASE",
+        ),
+        (
+            "SELECT collation('Spark SQL' collate UTF8_BINARY)",
+            "SYSTEM.BUILTIN.UTF8_BINARY",
+        ),
         ("SELECT collation(CAST(NULL AS STRING))", ""),
     ];
     for (sql, expected) in cases {
