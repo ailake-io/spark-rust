@@ -33,3 +33,8 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = "warn"
+
+# Full debuginfo made each test binary ~1.6 GB and filled the disk;
+# line tables keep file:line in backtraces at a fraction of the size.
+[profile.dev]
+debug = "line-tables-only"
