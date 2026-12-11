@@ -140,7 +140,12 @@ async fn connect_utc_timestamp_converters_cover_zones_dst_and_nulls() {
             )
         })
         .collect();
-    let batches = ConnectSession::new()
+    let session = ConnectSession::new();
+    session
+        .sql_session()
+        .set_spark_config("spark.sql.session.timeZone", "UTC")
+        .expect("set session timezone to UTC");
+    let batches = session
         .execute_plan_batches(&proto::ExecutePlanRequest {
             plan: Some(project(input, expressions)),
             ..Default::default()
