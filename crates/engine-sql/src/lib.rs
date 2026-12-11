@@ -72,6 +72,7 @@ mod space;
 mod spark_array;
 mod spark_avg;
 mod spark_decimal_double;
+mod spark_arg_types;
 mod spark_call_args;
 mod spark_complex_string;
 mod spark_constants;
@@ -10526,14 +10527,14 @@ impl ScalarUDFImpl for RegexpCountFunction {
                 "regexp_count requires a string and a pattern".into(),
             ));
         }
-        Ok(datafusion::arrow::datatypes::DataType::Int64)
+        Ok(datafusion::arrow::datatypes::DataType::Int32)
     }
 
     fn invoke_with_args(
         &self,
         args: ScalarFunctionArgs,
     ) -> Result<datafusion::logical_expr::ColumnarValue> {
-        use datafusion::arrow::array::{Array, Int64Builder, StringArray};
+        use datafusion::arrow::array::{Array, Int32Builder, StringArray};
         use datafusion::arrow::compute::cast;
         use datafusion::arrow::datatypes::DataType;
         use datafusion::common::ScalarValue;
@@ -10558,7 +10559,7 @@ impl ScalarUDFImpl for RegexpCountFunction {
             .downcast_ref::<StringArray>()
             .ok_or_else(|| DataFusionError::Internal("pattern cast returned wrong type".into()))?;
         let mut regex_cache = HashMap::<String, fancy_regex::Regex>::new();
-        let mut output = Int64Builder::with_capacity(args.number_rows);
+        let mut output = Int32Builder::with_capacity(args.number_rows);
         for row in 0..args.number_rows {
             if input.is_null(row) || pattern.is_null(row) {
                 output.append_null();
@@ -10576,7 +10577,7 @@ impl ScalarUDFImpl for RegexpCountFunction {
             let regex = regex_cache.get(pattern_text).ok_or_else(|| {
                 DataFusionError::Internal("compiled regular expression was not cached".into())
             })?;
-            let mut count = 0_i64;
+            let mut count = 0_i32;
             for matched in regex.find_iter(input.value(row)) {
                 matched.map_err(|error| {
                     DataFusionError::Execution(format!(
@@ -10584,7 +10585,7 @@ impl ScalarUDFImpl for RegexpCountFunction {
                     ))
                 })?;
                 count = count.checked_add(1).ok_or_else(|| {
-                    DataFusionError::Execution("regexp_count result exceeds BIGINT range".into())
+                    DataFusionError::Execution("regexp_count result exceeds INT range".into())
                 })?;
             }
             output.append_value(count);
@@ -15972,7 +15973,7 @@ impl ZeroNullFunction {
         Self {
             name,
             null_on_zero,
-            signature: Signature::numeric(1, Volatility::Immutable),
+            signature: Signature::user_defined(Volatility::Immutable),
         }
     }
 }
@@ -16034,6 +16035,24 @@ impl ScalarUDFImpl for ZeroNullFunction {
             .ok_or_else(|| DataFusionError::Plan(format!("{} requires one argument", self.name)))
     }
 
+    /// Spark types `zeroifnull(NULL)` as INT.
+    fn coerce_types(
+        &self,
+        argument_types: &[datafusion::arrow::datatypes::DataType],
+    ) -> Result<Vec<datafusion::arrow::datatypes::DataType>> {
+        use datafusion::arrow::datatypes::DataType;
+        match argument_types {
+            // `nullifzero(NULL)` stays VOID in Spark.
+            [DataType::Null] if self.null_on_zero => Ok(vec![DataType::Null]),
+            [DataType::Null] => Ok(vec![DataType::Int32]),
+            [value] if value.is_numeric() => Ok(vec![value.clone()]),
+            _ => Err(DataFusionError::Plan(format!(
+                "{} expects one numeric argument, got {argument_types:?}",
+                self.name
+            ))),
+        }
+    }
+
     fn invoke_with_args(
         &self,
         args: ScalarFunctionArgs,
@@ -16042,6 +16061,9 @@ impl ScalarUDFImpl for ZeroNullFunction {
             args.args.into_iter().next().ok_or_else(|| {
                 DataFusionError::Plan(format!("{} requires one argument", self.name))
             })?;
+        if input.data_type() == datafusion::arrow::datatypes::DataType::Null {
+            return Ok(input);
+        }
         zero_null_value(input, self.null_on_zero)
     }
 }
@@ -17038,6 +17060,7 @@ impl NativeSession {
                     Arc::new(spark_decimal_double::SparkDecimalDoubleRule),
                     Arc::new(spark_complex_string::SparkComplexStringRule),
                     Arc::new(spark_division::SparkDivisionRule),
+                    Arc::new(spark_arg_types::SparkArgTypesRule),
                     Arc::new(datafusion::optimizer::analyzer::type_coercion::TypeCoercion::new()),
                 ])
                 .with_analyzer_rule(Arc::new(any_value::AnyValueConstantOptionRule))

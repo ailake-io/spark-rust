@@ -1,4 +1,4 @@
-use datafusion::arrow::array::{Array, Int64Array};
+use datafusion::arrow::array::{Array, Int32Array};
 use datafusion::arrow::datatypes::DataType;
 use engine_sql::NativeSession;
 
@@ -26,7 +26,7 @@ async fn regexp_count_matches_spark_count_null_unicode_and_zero_width_semantics(
     let batch = &batches[0];
     assert_eq!(batch.num_columns(), 9);
     for column in batch.columns() {
-        assert_eq!(column.data_type(), &DataType::Int64);
+        assert_eq!(column.data_type(), &DataType::Int32);
     }
     let values = batch
         .columns()
@@ -34,7 +34,7 @@ async fn regexp_count_matches_spark_count_null_unicode_and_zero_width_semantics(
         .map(|column| {
             let values = column
                 .as_any()
-                .downcast_ref::<Int64Array>()
+                .downcast_ref::<Int32Array>()
                 .expect("regexp_count should return BIGINT");
             (!values.is_null(0)).then(|| values.value(0))
         })

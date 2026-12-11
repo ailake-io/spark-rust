@@ -9,6 +9,10 @@
 //!   name for a column reference, otherwise `colN`);
 //! - `inline`, `stack` and `json_tuple` in a SELECT list expand into
 //!   columns through `unnest` (DataFusion unnests a struct into its fields);
+//! - lateral column aliases in a SELECT without FROM (`SELECT 'a' AS s,
+//!   s LIKE 'a'`) are replaced by the aliased expression;
+//! - unaliased SELECT items with the same text (Spark allows duplicate
+//!   column names, DataFusion does not) get distinct aliases;
 //! - named arguments of generators (`explode(collection => ...)`,
 //!   `inline(input => ...)`) become positional.
 
@@ -21,7 +25,6 @@ use sqlparser::ast::{Select, SelectItem};
 use sqlparser::parser::Parser;
 use std::ops::ControlFlow;
 
-const DECODE: [&str; 4] = ["decode", "struct(", "stack", "json_tuple"];
 const RANKS: [&str; 3] = ["rank", "dense_rank", "percent_rank"];
 const FIRST_LAST: [&str; 2] = ["first_value", "last_value"];
 const GENERATORS: [&str; 6] = [
@@ -34,16 +37,6 @@ const GENERATORS: [&str; 6] = [
 ];
 
 pub(crate) fn rewrite_call_args(sql: &str) -> Option<String> {
-    let lower = sql.to_ascii_lowercase();
-    if !RANKS
-        .iter()
-        .chain(&FIRST_LAST)
-        .chain(&GENERATORS)
-        .chain(&DECODE)
-        .any(|name| lower.contains(name))
-    {
-        return None;
-    }
     let mut statements = Parser::parse_sql(&crate::spark_dialect::SparkDialect, sql).ok()?;
     if !statements
         .iter()
@@ -70,6 +63,10 @@ impl VisitorMut for CallArgsRewriter {
     type Break = ();
 
     fn post_visit_select(&mut self, select: &mut Select) -> ControlFlow<Self::Break> {
+        if select.from.is_empty() {
+            self.changed |= substitute_lateral_aliases(select);
+        }
+        self.changed |= alias_duplicate_items(select);
         for item in &mut select.projection {
             let expression = match item {
                 SelectItem::UnnamedExpr(expression)
@@ -231,4 +228,68 @@ impl VisitorMut for CallArgsRewriter {
         }
         ControlFlow::Continue(())
     }
+}
+
+/// Replaces references to earlier aliases of the same SELECT list.
+fn substitute_lateral_aliases(select: &mut Select) -> bool {
+    let mut aliases: Vec<(String, Expr)> = Vec::new();
+    let mut changed = false;
+    for item in &mut select.projection {
+        let (expression, alias) = match item {
+            SelectItem::UnnamedExpr(expression) => (expression, None),
+            SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.clone())),
+            _ => continue,
+        };
+        if !aliases.is_empty() {
+            let _ = expression.visit(&mut AliasSubstituter {
+                aliases: &aliases,
+                changed: &mut changed,
+            });
+        }
+        if let Some(alias) = alias {
+            aliases.push((alias.to_ascii_lowercase(), expression.clone()));
+        }
+    }
+    changed
+}
+
+struct AliasSubstituter<'a> {
+    aliases: &'a [(String, Expr)],
+    changed: &'a mut bool,
+}
+
+impl VisitorMut for AliasSubstituter<'_> {
+    type Break = ();
+
+    fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Self::Break> {
+        if let Expr::Identifier(ident) = expression {
+            let name = ident.value.to_ascii_lowercase();
+            if let Some((_, value)) = self.aliases.iter().rev().find(|(alias, _)| *alias == name) {
+                *expression = Expr::Nested(Box::new(value.clone()));
+                *self.changed = true;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn alias_duplicate_items(select: &mut Select) -> bool {
+    let mut seen = std::collections::HashMap::<String, usize>::new();
+    let mut changed = false;
+    for item in &mut select.projection {
+        let SelectItem::UnnamedExpr(expression) = item else {
+            continue;
+        };
+        let text = expression.to_string();
+        let count = seen.entry(text.clone()).or_insert(0);
+        *count += 1;
+        if *count > 1 {
+            *item = SelectItem::ExprWithAlias {
+                expr: expression.clone(),
+                alias: sqlparser::ast::Ident::with_quote('`', format!("{text}_{count}")),
+            };
+            changed = true;
+        }
+    }
+    changed
 }

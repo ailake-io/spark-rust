@@ -192,7 +192,7 @@ fn restore_bround_scale_literal(expression: &mut Expr, changed: &mut bool) {
     // Arguments DataFusion reads as constants while planning (scale of
     // bround/ceil/floor, row count of stack) must stay bare literals.
     let index = match function.name.to_string().to_ascii_lowercase().as_str() {
-        "bround" | "ceil" | "ceiling" | "floor" => 1,
+        "bround" | "round" | "ceil" | "ceiling" | "floor" => 1,
         "stack" => 0,
         _ => return,
     };

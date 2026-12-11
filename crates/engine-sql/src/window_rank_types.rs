@@ -141,7 +141,7 @@ fn is_spark_int_rank_window(expression: &Expr) -> bool {
 fn is_spark_int_rank_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     let name = name.trim_end_matches("()");
-    matches!(name, "row_number" | "rank" | "dense_rank")
+    matches!(name, "row_number" | "rank" | "dense_rank" | "ntile")
 }
 
 /// SQL planning can materialize a window expression as a column whose name
@@ -149,5 +149,7 @@ fn is_spark_int_rank_name(name: &str) -> bool {
 /// `row_number() PARTITION BY ...`) before building the Window node.
 fn is_spark_int_rank_field_name(name: &str) -> bool {
     let name = name.trim_start().to_ascii_lowercase();
-    name.starts_with("row_number(") || name.starts_with("dense_rank(") || name.starts_with("rank(")
+    ["row_number(", "dense_rank(", "rank(", "ntile("]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
 }

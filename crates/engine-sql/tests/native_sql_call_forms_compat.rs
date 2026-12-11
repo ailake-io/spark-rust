@@ -33,7 +33,7 @@ async fn rows(sql: &str) -> Vec<Vec<String>> {
 /// Spark call forms. Expected values come from Spark 4.3.0's own examples.
 #[tokio::test]
 async fn spark_call_forms_match_spark() {
-    let cases: [(&str, &[&[&str]]); 15] = [
+    let cases: [(&str, &[&[&str]]); 17] = [
         (
             "SELECT a, b, dense_rank(b) OVER (PARTITION BY a ORDER BY b) FROM VALUES \
              ('A1', 2), ('A1', 1), ('A2', 3), ('A1', 1) tab(a, b) ORDER BY a, b",
@@ -93,6 +93,14 @@ async fn spark_call_forms_match_spark() {
             &[&["0", "10"], &["1", "20"]],
         ),
         ("SELECT * FROM range(0, 4, 2)", &[&["0"], &["2"]]),
+        (
+            "SELECT '\\\\abc' AS S, S like r'\\\\abc', S like '\\\\\\\\abc'",
+            &[&["\\abc", "true", "true"]],
+        ),
+        (
+            "SELECT '%SystemDrive%/Users/John' like '/%SystemDrive/%//Users%' ESCAPE '/'",
+            &[&["true"]],
+        ),
         (
             "SELECT inline(input => array(struct(1, 'a'), struct(2, 'b')))",
             &[&["1", "a"], &["2", "b"]],
