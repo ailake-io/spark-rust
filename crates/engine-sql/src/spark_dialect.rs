@@ -13,9 +13,11 @@ use datafusion::logical_expr::{
 };
 use sqlparser::ast::{
     DataType as SqlDataType, ExactNumberInfo, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArgumentList, FunctionArguments, Ident, ObjectName, TypedString, UnaryOperator, Value,
+    FunctionArgumentList, FunctionArguments, Ident, ObjectName, TrimWhereField, TypedString,
+    UnaryOperator, Value,
 };
 use sqlparser::dialect::{Dialect, Precedence, SparkSqlDialect};
+use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::Token;
 use std::any::TypeId;
@@ -73,6 +75,37 @@ fn suffixed_literal(parser: &mut Parser) -> Option<Expr> {
         data_type,
         value,
         uses_odbc_syntax: false,
+    }))
+}
+
+/// Spark's `TRIM(BOTH|LEADING|TRAILING FROM str)`: the side without trim
+/// characters, which sqlparser rejects because it expects them before `FROM`.
+fn trim_without_characters(parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
+    let [name, open, side, from] = parser.peek_tokens_ref::<4>();
+    let is_keyword = |token: &Token, keyword: Keyword| matches!(token, Token::Word(word) if word.keyword == keyword && word.quote_style.is_none());
+    if !is_keyword(&name.token, Keyword::TRIM)
+        || open.token != Token::LParen
+        || !is_keyword(&from.token, Keyword::FROM)
+    {
+        return None;
+    }
+    let trim_where = match &side.token {
+        Token::Word(word) if word.keyword == Keyword::BOTH => TrimWhereField::Both,
+        Token::Word(word) if word.keyword == Keyword::LEADING => TrimWhereField::Leading,
+        Token::Word(word) if word.keyword == Keyword::TRAILING => TrimWhereField::Trailing,
+        _ => return None,
+    };
+    for _ in 0..4 {
+        parser.next_token();
+    }
+    Some(parser.parse_expr().and_then(|expr| {
+        parser.expect_token(&Token::RParen)?;
+        Ok(Expr::Trim {
+            trim_where: Some(trim_where),
+            trim_what: None,
+            expr: Box::new(expr),
+            trim_characters: None,
+        })
     }))
 }
 
@@ -205,6 +238,9 @@ impl Dialect for SparkDialect {
         }
         if let Some(literal) = spaced_hex_literal(parser) {
             return Some(literal);
+        }
+        if let Some(trim) = trim_without_characters(parser) {
+            return Some(trim);
         }
         // Spark types exponent literals (`1.0E308`) as DOUBLE, while
         // `parse_float_as_decimal` would make them (out-of-range) decimals.
