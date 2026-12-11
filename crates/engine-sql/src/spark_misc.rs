@@ -489,6 +489,69 @@ const SQL_KEYWORDS: [(&str, bool); 326] = [
 #[derive(Debug)]
 pub(crate) struct SqlKeywordsFunction;
 
+/// ponytail: only the builtin UTF8 collations are listed. Spark also returns
+/// ICU collations (one per ICU locale), which the local engine does not
+/// enumerate; the UTF8_BINARY row matches Spark 4.3.0 exactly.
+#[derive(Debug)]
+pub(crate) struct CollationsFunction;
+
+impl datafusion::catalog::TableFunctionImpl for CollationsFunction {
+    fn call_with_args(
+        &self,
+        args: datafusion::catalog::TableFunctionArgs,
+    ) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
+        use datafusion::arrow::array::{RecordBatch, StringArray};
+        use datafusion::arrow::datatypes::{Field, Schema as ArrowSchema};
+        use datafusion::common::plan_err;
+
+        if !args.exprs().is_empty() {
+            return plan_err!("collations expects no arguments");
+        }
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("catalog", DataType::Utf8, true),
+            Field::new("schema", DataType::Utf8, true),
+            Field::new("name", DataType::Utf8, true),
+            Field::new("language", DataType::Utf8, true),
+            Field::new("country", DataType::Utf8, true),
+            Field::new("accent_sensitivity", DataType::Utf8, true),
+            Field::new("case_sensitivity", DataType::Utf8, true),
+            Field::new("pad_attribute", DataType::Utf8, true),
+            Field::new("icu_version", DataType::Utf8, true),
+        ]));
+        let columns: Vec<Vec<Option<&str>>> = vec![
+            ["SYSTEM", "SYSTEM"].into_iter().map(Some).collect(),
+            ["BUILTIN", "BUILTIN"].into_iter().map(Some).collect(),
+            ["UTF8_BINARY", "UTF8_LCASE"]
+                .into_iter()
+                .map(Some)
+                .collect(),
+            vec![None, None],
+            vec![None, None],
+            ["ACCENT_SENSITIVE", "ACCENT_SENSITIVE"]
+                .into_iter()
+                .map(Some)
+                .collect(),
+            ["CASE_SENSITIVE", "CASE_INSENSITIVE"]
+                .into_iter()
+                .map(Some)
+                .collect(),
+            ["NO_PAD", "NO_PAD"].into_iter().map(Some).collect(),
+            vec![None, None],
+        ];
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            columns
+                .into_iter()
+                .map(|values| -> ArrayRef { Arc::new(StringArray::from(values)) })
+                .collect(),
+        )?;
+        Ok(Arc::new(datafusion::datasource::MemTable::try_new(
+            schema,
+            vec![vec![batch]],
+        )?))
+    }
+}
+
 impl datafusion::catalog::TableFunctionImpl for SqlKeywordsFunction {
     fn call_with_args(
         &self,

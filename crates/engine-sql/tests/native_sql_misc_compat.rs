@@ -65,6 +65,35 @@ async fn sql_keywords_table_matches_spark_catalog() {
 }
 
 #[tokio::test]
+async fn collations_table_lists_builtin_utf8_collations() {
+    let batches = NativeSession::new()
+        .sql("SELECT * FROM collations() WHERE NAME = 'UTF8_BINARY'")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let rendered: Vec<String> = (0..9)
+        .map(|col| array_value_to_string(batches[0].column(col), 0).unwrap())
+        .collect();
+    assert_eq!(
+        rendered,
+        [
+            "SYSTEM",
+            "BUILTIN",
+            "UTF8_BINARY",
+            "",
+            "",
+            "ACCENT_SENSITIVE",
+            "CASE_SENSITIVE",
+            "NO_PAD",
+            ""
+        ]
+    );
+    assert_eq!(value("SELECT count(*) FROM collations()").await, "2");
+}
+
+#[tokio::test]
 async fn monotonically_increasing_id_numbers_rows() {
     let batches = NativeSession::new()
         .sql("SELECT monotonically_increasing_id() FROM VALUES (10), (20), (30) tab(col)")
