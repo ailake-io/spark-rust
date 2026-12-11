@@ -74,8 +74,8 @@ mod spark_avg;
 mod spark_decimal_double;
 mod spark_constants;
 mod spark_dialect;
+mod spark_string_literals;
 mod spark_timestamp_cast;
-mod spark_hash;
 mod spark_hash;
 mod spark_typeof;
 mod split;
@@ -17297,7 +17297,6 @@ impl NativeSession {
         // Spark accepts the optional replacement argument and treats it as
         context.register_udf(ScalarUDF::new_from_impl(spark_hash::SparkHashFunction::new()));
         // the empty string when omitted; DataFusion's built-in requires 3.
-        context.register_udf(ScalarUDF::new_from_impl(spark_hash::SparkHashFunction::new()));
         context.deregister_udf("replace");
         context.register_udf(ScalarUDF::new_from_impl(replace::ReplaceFunction::new()));
         // The scalar DataFusion function cannot accept a comparator lambda.
@@ -18650,6 +18649,8 @@ impl NativeSession {
         // Mantém DDL, DML e comandos de sessão habilitados como no uso normal
         // do Spark SQL. O parser/executor DataFusion ainda limita quais
         // comandos Spark específicos estão implementados nativamente.
+        let normalized = spark_string_literals::normalize_string_literals(query);
+        let query = normalized.as_deref().unwrap_or(query);
         let query =
             exists_lambda_rewrite::rewrite_exists_lambda(query).unwrap_or_else(|| query.into());
         let query = empty_map_rewrite::rewrite_empty_map_calls(&query).unwrap_or(query);
@@ -18771,6 +18772,8 @@ impl NativeQuery {
     /// como `DataFrame.selectExpr` que transportam texto SQL no plano.
     pub fn parse_sql_expr(&self, expression: &str) -> Result<Expr> {
         let wrapped = format!("SELECT {expression}");
+        let wrapped =
+            spark_string_literals::normalize_string_literals(&wrapped).unwrap_or(wrapped);
         let wrapped = spark_dialect::to_standard_sql(&wrapped).unwrap_or(wrapped);
         let spark_typed_expression = spark_typeof::rewrite_integer_literals(&wrapped)
             .unwrap_or(wrapped)
