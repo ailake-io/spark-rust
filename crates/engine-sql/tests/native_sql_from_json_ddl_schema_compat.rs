@@ -23,3 +23,29 @@ async fn from_json_accepts_ddl_field_lists() {
         "{1, 0.8}"
     );
 }
+
+/// Spark 4.3.0: `from_json('{"time":"26/08/2015"}', 'time Timestamp',
+/// map('timestampFormat', 'dd/MM/yyyy'))` is `{2015-08-26 00:00:00}`.
+#[tokio::test]
+async fn from_json_reads_timestamp_fields_with_timestamp_format() {
+    let batches = NativeSession::new()
+        .sql(
+            "SELECT typeof(v), v.time FROM (SELECT from_json(\
+             '{\"time\":\"26/08/2015\"}', 'time Timestamp', \
+             map('timestampFormat', 'dd/MM/yyyy')) AS v)",
+        )
+        .await
+        .expect("query should plan")
+        .collect()
+        .await
+        .expect("query should execute");
+    assert_eq!(
+        array_value_to_string(batches[0].column(1), 0).unwrap(),
+        "2015-08-26T00:00:00"
+    );
+    assert!(
+        array_value_to_string(batches[0].column(0), 0)
+            .unwrap()
+            .starts_with("struct<time:timestamp")
+    );
+}

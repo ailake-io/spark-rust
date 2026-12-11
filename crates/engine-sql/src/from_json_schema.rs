@@ -697,7 +697,14 @@ fn parse_json_date(value: &str, format: Option<&str>) -> Option<i32> {
 
 fn parse_json_timestamp_ntz(value: &str, format: Option<&str>) -> Option<i64> {
     let timestamp = if let Some(format) = format {
-        chrono::NaiveDateTime::parse_from_str(value, format).ok()
+        // A date-only pattern such as dd/MM/yyyy means midnight.
+        chrono::NaiveDateTime::parse_from_str(value, format)
+            .ok()
+            .or_else(|| {
+                chrono::NaiveDate::parse_from_str(value, format)
+                    .ok()
+                    .and_then(|date| date.and_hms_opt(0, 0, 0))
+            })
     } else {
         ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"]
             .iter()
@@ -1294,6 +1301,18 @@ impl FromJsonFunction {
                             },
                         )?,
                     );
+                } else if key.eq_ignore_ascii_case("timestampFormat")
+                    && parse_options.timestamp_ntz_format.is_none()
+                {
+                    parse_options.timestamp_ntz_format = Some(
+                        crate::to_json::ToJsonFunction::timestamp_format_to_chrono(value).map_err(
+                            |error| {
+                                DataFusionError::Execution(format!(
+                                    "from_json option timestampFormat is invalid: {error}"
+                                ))
+                            },
+                        )?,
+                    );
                 } else if key.eq_ignore_ascii_case("timestampNTZFormat") {
                     parse_options.timestamp_ntz_format = Some(
                         crate::to_json::ToJsonFunction::timestamp_format_to_chrono(value).map_err(
@@ -1651,7 +1670,9 @@ impl<'a> DdlParser<'a> {
             "double" => Ok(JsonSchema::Double),
             "date" => Ok(JsonSchema::Date),
             "binary" => Ok(JsonSchema::Binary),
-            "timestamp_ntz" => Ok(JsonSchema::TimestampNtz),
+            // The engine stores TIMESTAMP as session-local wall time (UTC session),
+            // the same Arrow type as TIMESTAMP_NTZ.
+            "timestamp_ntz" | "timestamp" | "timestamp_ltz" => Ok(JsonSchema::TimestampNtz),
             "time" => {
                 self.skip_whitespace();
                 let precision = if self.peek_char() == Some('(') {
@@ -1937,7 +1958,7 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_types_non_string_map_keys_and_trailing_text() {
-        assert!(parse_spark_json_schema("struct<a:timestamp>").is_err());
+        assert!(parse_spark_json_schema("struct<a:interval>").is_err());
         assert!(parse_spark_json_schema("map<int,string>").is_err());
         assert!(parse_spark_json_schema("array<string> extra").is_err());
     }
