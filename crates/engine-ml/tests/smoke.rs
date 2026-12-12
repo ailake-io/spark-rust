@@ -1980,3 +1980,68 @@ fn glr_persistence_round_trip_and_spark_fixture() {
     let prediction = loaded.predict(&dense(&[1.0, 2.0])).unwrap();
     assert!(prediction > 0.0 && prediction < 0.1, "{prediction}");
 }
+
+#[test]
+fn aft_persistence_round_trip_and_spark_fixture() {
+    let samples = [
+        dense(&[1.0, 2.0]),
+        dense(&[2.0, 1.0]),
+        dense(&[8.0, 9.0]),
+        dense(&[9.0, 8.0]),
+    ];
+    let durations = [1.0, 2.0, 3.0, 4.0];
+    let events = [1.0, 0.0, 1.0, 0.0];
+    let fitted = engine_ml::AFTSurvivalRegression::new()
+        .with_max_iter(200)
+        .fit(&samples, &durations, &events)
+        .unwrap();
+    assert!(fitted.predict(&samples[0]).unwrap().is_finite());
+    let dir = std::env::temp_dir().join(format!("spark_rust_aft_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::AFTSurvivalRegressionModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(loaded.coefficients(), fitted.coefficients());
+    assert_eq!(loaded.scale(), fitted.scale());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/aft_4_3_0");
+    let loaded = engine_ml::AFTSurvivalRegressionModel::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "aftSurvReg_93c2d2ee3998");
+    assert_eq!(
+        loaded.coefficients(),
+        [1.3295187036629466, -1.1699558119753786]
+    );
+    assert!((loaded.intercept() - 1.0082004682801071).abs() < 1e-12);
+    assert!((loaded.scale() - 0.00928889149572317).abs() < 1e-12);
+    assert_eq!(loaded.label_col(), "duration");
+    assert_eq!(loaded.censor_col(), "label");
+}
+
+#[test]
+fn power_iteration_clustering_assigns_two_groups() {
+    use engine_ml::{PicInitMode, PowerIterationClustering};
+    let edges = [
+        (0, 1, 1.0),
+        (1, 2, 1.0),
+        (2, 0, 1.0),
+        (3, 4, 1.0),
+        (4, 5, 1.0),
+        (5, 3, 1.0),
+        (2, 3, 0.01),
+    ];
+    for mode in [PicInitMode::Degree, PicInitMode::Random] {
+        let pic = PowerIterationClustering::new()
+            .with_k(2)
+            .unwrap()
+            .with_init_mode(mode);
+        let assignments = pic.assign_clusters(&edges).unwrap();
+        assert_eq!(assignments.len(), 6);
+        assert_eq!(assignments[&0], assignments[&1]);
+        assert_eq!(assignments[&1], assignments[&2]);
+        assert_eq!(assignments[&3], assignments[&4]);
+        assert_eq!(assignments[&4], assignments[&5]);
+        assert_ne!(assignments[&0], assignments[&3]);
+    }
+    assert!(PowerIterationClustering::new().with_k(0).is_err());
+}

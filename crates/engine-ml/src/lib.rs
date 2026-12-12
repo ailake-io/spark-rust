@@ -11,6 +11,7 @@
 
 use std::fmt;
 
+mod aft;
 mod als;
 mod binarizer;
 mod binary_classification_evaluator;
@@ -46,6 +47,7 @@ mod normalizer;
 mod one_hot_encoder;
 mod one_vs_rest;
 mod pca;
+mod pic;
 mod polynomial_expansion;
 mod prefix_span;
 mod quantile_discretizer;
@@ -67,6 +69,7 @@ mod vector_indexer;
 mod vector_size_hint;
 mod vector_slicer;
 mod word2vec;
+pub use aft::{AFTSurvivalRegression, AFTSurvivalRegressionModel, AftError};
 pub use als::{ALS, ALSError, ALSModel, Rating, Recommendation};
 pub use binarizer::{Binarizer, BinarizerError};
 pub use binary_classification_evaluator::{
@@ -133,6 +136,7 @@ pub use one_hot_encoder::{
 };
 pub use one_vs_rest::{OneVsRest, OneVsRestError, OneVsRestModel};
 pub use pca::{PCA, PCAError, PCAModel};
+pub use pic::{PicError, PicInitMode, PowerIterationClustering};
 pub use polynomial_expansion::{PolynomialExpansion, PolynomialExpansionError};
 pub use prefix_span::{
     FrequentSequence, MAX_LOCAL_FREQUENT_PATTERNS, MAX_LOCAL_INPUT_ITEMS,
