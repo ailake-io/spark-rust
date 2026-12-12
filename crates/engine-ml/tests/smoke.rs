@@ -2,10 +2,10 @@
 
 use engine_ml::{
     Binarizer, CountVectorizer, ElementwiseProduct, HashingTF, HashingTerm, IDF,
-    ImputationStrategy, Imputer, IndexToString, KMeans, KMeansConfig, MaxAbsScaler, MinMaxScaler,
-    MlVector, Normalizer, OneHotEncoder, OneHotEncoderHandleInvalid, PCA, RobustScaler,
-    SparseVector, StandardScaler, StringIndexer, StringIndexerHandleInvalid, VectorAssembler,
-    VectorAssemblerHandleInvalid, VectorAssemblerValue, VectorIndexer,
+    ImputationStrategy, Imputer, IndexToString, KMeans, KMeansConfig, LinearRegression,
+    MaxAbsScaler, MinMaxScaler, MlVector, Normalizer, OneHotEncoder, OneHotEncoderHandleInvalid,
+    PCA, RobustScaler, SparseVector, StandardScaler, StringIndexer, StringIndexerHandleInvalid,
+    VectorAssembler, VectorAssemblerHandleInvalid, VectorAssemblerValue, VectorIndexer,
 };
 
 fn dense(values: &[f64]) -> MlVector {
@@ -560,6 +560,44 @@ fn kmeans_persistence_round_trip_and_spark_fixture() {
     assert!((centers[1][0] - 0.05).abs() < 1e-12, "{centers:?}");
     assert_eq!(loaded.predict(&dense(&[0.0, 0.0])).unwrap(), 1);
     assert_eq!(loaded.predict(&dense(&[10.0, 10.0])).unwrap(), 0);
+}
+
+#[test]
+fn linear_regression_persistence_round_trip_and_spark_fixture() {
+    let features = [dense(&[1.0, 2.0]), dense(&[2.0, 1.0]), dense(&[3.0, 3.0])];
+    let labels = [3.0, 5.0, 9.0];
+    let fitted = LinearRegression::new()
+        .fit(&features, &labels, None)
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "spark_rust_linear_regression_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::LinearRegressionModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(loaded.coefficients(), fitted.coefficients());
+    assert_eq!(loaded.intercept(), fitted.intercept());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/linear_regression_4_3_0"
+    );
+    let loaded = engine_ml::LinearRegressionModel::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "LinearRegression_1e84654bc544");
+    assert!(
+        (loaded.intercept() - -1.0).abs() < 1e-9,
+        "{}",
+        loaded.intercept()
+    );
+    let expected = [2.6666666666666687, 0.6666666666666656];
+    for (value, want) in loaded.coefficients().iter().zip(expected) {
+        assert!((value - want).abs() < 1e-9, "{value} != {want}");
+    }
+    let prediction = loaded.predict(&dense(&[1.0, 2.0])).unwrap();
+    assert!((prediction - 3.0).abs() < 1e-9, "{prediction}");
 }
 
 #[test]
