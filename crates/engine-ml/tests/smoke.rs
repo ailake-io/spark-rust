@@ -524,6 +524,45 @@ fn one_hot_encoder_persistence_round_trip_and_spark_fixture() {
 }
 
 #[test]
+fn kmeans_persistence_round_trip_and_spark_fixture() {
+    let points = [
+        dense(&[0.0, 0.0]),
+        dense(&[0.1, 0.1]),
+        dense(&[10.0, 10.0]),
+        dense(&[10.1, 10.1]),
+    ];
+    let fitted = KMeans::fit(&points, KMeansConfig::new(2).unwrap().with_seed(42)).unwrap();
+    let dir = std::env::temp_dir().join(format!("spark_rust_kmeans_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::KMeansModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(loaded.centroids(), fitted.centroids());
+    assert_eq!(
+        loaded.predict(&points[0]).unwrap(),
+        fitted.predict(&points[0]).unwrap()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/kmeans_model_4_3_0"
+    );
+    let loaded = engine_ml::KMeansModel::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "KMeans_357f727e494f");
+    assert_eq!(loaded.centroids().len(), 2);
+    let centers: Vec<Vec<f64>> = loaded
+        .centroids()
+        .iter()
+        .map(|center| center.to_dense())
+        .collect();
+    assert!((centers[0][0] - 10.05).abs() < 1e-12, "{centers:?}");
+    assert!((centers[1][0] - 0.05).abs() < 1e-12, "{centers:?}");
+    assert_eq!(loaded.predict(&dense(&[0.0, 0.0])).unwrap(), 1);
+    assert_eq!(loaded.predict(&dense(&[10.0, 10.0])).unwrap(), 0);
+}
+
+#[test]
 fn string_indexer_model_persistence_round_trip() {
     let indexer = StringIndexer::new("label", "idx")
         .unwrap()

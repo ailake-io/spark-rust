@@ -301,6 +301,7 @@ pub enum KMeansError {
     },
     NonFiniteDistance,
     Vector(VectorError),
+    Persistence(String),
 }
 
 impl fmt::Display for KMeansError {
@@ -335,6 +336,9 @@ impl fmt::Display for KMeansError {
             ),
             Self::NonFiniteDistance => write!(f, "KMeans squared distance overflowed"),
             Self::Vector(error) => write!(f, "KMeans vector operation failed: {error}"),
+            Self::Persistence(detail) => {
+                write!(f, "KMeans persistence failed: {detail}")
+            }
         }
     }
 }
@@ -1563,6 +1567,10 @@ impl KMeans {
         }
 
         Ok(KMeansModel {
+            uid: string_indexer::generate_ml_uid("KMeans"),
+            features_col: "features".to_string(),
+            prediction_col: "prediction".to_string(),
+            seed: config.seed,
             centroids: centroids.into_iter().map(MlVector::Dense).collect(),
             iterations,
             training_cost,
@@ -1573,6 +1581,10 @@ impl KMeans {
 /// Fitted local KMeans centers and prediction methods.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KMeansModel {
+    uid: String,
+    features_col: String,
+    prediction_col: String,
+    seed: u64,
     centroids: Vec<MlVector>,
     iterations: usize,
     training_cost: f64,
@@ -1589,6 +1601,375 @@ impl KMeansModel {
 
     pub fn training_cost(&self) -> f64 {
         self.training_cost
+    }
+
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    pub fn features_col(&self) -> &str {
+        &self.features_col
+    }
+
+    pub fn prediction_col(&self) -> &str {
+        &self.prediction_col
+    }
+
+    pub fn with_columns(
+        mut self,
+        features_col: impl Into<String>,
+        prediction_col: impl Into<String>,
+    ) -> Self {
+        self.features_col = features_col.into();
+        self.prediction_col = prediction_col.into();
+        self
+    }
+
+    /// Write in Spark 4.3.0's `KMeansModel` layout: one data row per
+    /// center with `clusterIdx` int and `clusterCenter` VectorUDT columns.
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), KMeansError> {
+        use arrow::array::{ArrayRef, Float64Array, Int8Array, Int32Array, ListArray, StructArray};
+        use arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::WriterProperties;
+        use std::sync::Arc;
+
+        let root = path.as_ref();
+        let mut param_map = serde_json::Map::new();
+        param_map.insert(
+            "featuresCol".to_string(),
+            serde_json::Value::String(self.features_col.clone()),
+        );
+        param_map.insert(
+            "k".to_string(),
+            serde_json::json!(self.centroids.len() as i64),
+        );
+        param_map.insert(
+            "predictionCol".to_string(),
+            serde_json::Value::String(self.prediction_col.clone()),
+        );
+        param_map.insert("seed".to_string(), serde_json::json!(self.seed as i64));
+        let mut default_map = serde_json::Map::new();
+        default_map.insert(
+            "distanceMeasure".to_string(),
+            serde_json::Value::String("euclidean".to_string()),
+        );
+        default_map.insert(
+            "featuresCol".to_string(),
+            serde_json::Value::String("features".to_string()),
+        );
+        default_map.insert(
+            "initMode".to_string(),
+            serde_json::Value::String("k-means||".to_string()),
+        );
+        default_map.insert("initSteps".to_string(), serde_json::json!(2_i64));
+        default_map.insert(
+            "intermediateStorageLevel".to_string(),
+            serde_json::Value::String("MEMORY_AND_DISK".to_string()),
+        );
+        default_map.insert("k".to_string(), serde_json::json!(2_i64));
+        default_map.insert("maxBlockSizeInMB".to_string(), serde_json::json!(0.0_f64));
+        default_map.insert("maxIter".to_string(), serde_json::json!(20_i64));
+        default_map.insert(
+            "predictionCol".to_string(),
+            serde_json::Value::String("prediction".to_string()),
+        );
+        default_map.insert("seed".to_string(), serde_json::json!(self.seed as i64));
+        default_map.insert(
+            "solver".to_string(),
+            serde_json::Value::String("auto".to_string()),
+        );
+        default_map.insert("tol".to_string(), serde_json::json!(0.0001_f64));
+        spark_ml_write_metadata(
+            root,
+            "org.apache.spark.ml.clustering.KMeansModel",
+            &self.uid,
+            param_map,
+            default_map,
+        )
+        .map_err(KMeansError::Persistence)?;
+
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir)
+            .map_err(|e| KMeansError::Persistence(format!("create data dir: {e}")))?;
+
+        let k = self.centroids.len();
+        let dim = self.centroids.first().map(|c| c.size()).unwrap_or(0);
+        let mut flat_values: Vec<f64> = Vec::with_capacity(k * dim);
+        let mut offsets: Vec<i32> = Vec::with_capacity(k + 1);
+        offsets.push(0);
+        for centroid in &self.centroids {
+            flat_values.extend_from_slice(&centroid.to_dense());
+            offsets.push(flat_values.len() as i32);
+        }
+        let values_list = ListArray::new(
+            Arc::new(Field::new("element", DataType::Float64, false)),
+            OffsetBuffer::new(ScalarBuffer::new(offsets.into(), 0, k + 1)),
+            Arc::new(Float64Array::from(flat_values)) as ArrayRef,
+            None,
+        );
+        let null_i32_field = || {
+            ListArray::new(
+                Arc::new(Field::new("element", DataType::Int32, false)),
+                OffsetBuffer::new(ScalarBuffer::new(vec![0_i32; k + 1].into(), 0, k + 1)),
+                Arc::new(Int32Array::from(Vec::<i32>::new())) as ArrayRef,
+                Some(NullBuffer::new(BooleanBuffer::from(vec![false; k]))),
+            )
+        };
+        let vector_fields: Vec<Field> = vec![
+            Field::new("type", DataType::Int8, false),
+            Field::new("size", DataType::Int32, true),
+            Field::new(
+                "indices",
+                DataType::List(Arc::new(Field::new("element", DataType::Int32, false))),
+                true,
+            ),
+            Field::new(
+                "values",
+                DataType::List(Arc::new(Field::new("element", DataType::Float64, false))),
+                true,
+            ),
+        ];
+        let fields = vec![
+            Field::new("clusterIdx", DataType::Int32, false),
+            Field::new(
+                "clusterCenter",
+                DataType::Struct(vector_fields.clone().into()),
+                true,
+            ),
+        ];
+        let row_metadata = serde_json::json!({
+            "type": "struct",
+            "fields": [
+                {"name": "clusterIdx", "type": "integer", "nullable": false, "metadata": {}},
+                {
+                    "name": "clusterCenter",
+                    "type": {
+                        "type": "udt",
+                        "class": "org.apache.spark.ml.linalg.VectorUDT",
+                        "pyClass": "pyspark.ml.linalg.VectorUDT",
+                        "sqlType": {
+                            "type": "struct",
+                            "fields": [
+                                {"name": "type", "type": "byte", "nullable": false, "metadata": {}},
+                                {"name": "size", "type": "integer", "nullable": true, "metadata": {}},
+                                {"name": "indices", "type": {"type": "array", "elementType": "integer", "containsNull": false}, "nullable": true, "metadata": {}},
+                                {"name": "values", "type": {"type": "array", "elementType": "double", "containsNull": false}, "nullable": true, "metadata": {}}
+                            ]
+                        }
+                    },
+                    "nullable": true,
+                    "metadata": {}
+                }
+            ]
+        });
+        let mut schema_metadata = std::collections::HashMap::new();
+        schema_metadata.insert("org.apache.spark.version".to_string(), "4.3.0".to_string());
+        schema_metadata.insert(
+            "org.apache.spark.sql.parquet.row.metadata".to_string(),
+            row_metadata.to_string(),
+        );
+        let schema = Schema::new_with_metadata(fields, schema_metadata);
+        let center_array = StructArray::new(
+            vector_fields.clone().into(),
+            vec![
+                Arc::new(Int8Array::from(vec![1_i8; k])) as ArrayRef,
+                Arc::new(Int32Array::new_null(k)) as ArrayRef,
+                Arc::new(null_i32_field()) as ArrayRef,
+                Arc::new(values_list) as ArrayRef,
+            ],
+            None,
+        );
+        let batch = RecordBatch::try_new(
+            Arc::new(schema.clone()),
+            vec![
+                Arc::new(Int32Array::from((0..k as i32).collect::<Vec<_>>())) as ArrayRef,
+                Arc::new(center_array) as ArrayRef,
+            ],
+        )
+        .map_err(|e| KMeansError::Persistence(format!("build data batch: {e}")))?;
+        let data_path =
+            data_dir.join("part-00000-00000000-0000-0000-0000-000000000000-c000.parquet");
+        let file = std::fs::File::create(&data_path)
+            .map_err(|e| KMeansError::Persistence(format!("create data file: {e}")))?;
+        let writer_properties = WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![
+                parquet::file::metadata::KeyValue::new(
+                    "org.apache.spark.version".to_string(),
+                    Some("4.3.0".to_string()),
+                ),
+                parquet::file::metadata::KeyValue::new(
+                    "org.apache.spark.sql.parquet.row.metadata".to_string(),
+                    Some(row_metadata.to_string()),
+                ),
+            ]))
+            .build();
+        let mut writer = ArrowWriter::try_new(file, Arc::new(schema), Some(writer_properties))
+            .map_err(|e| KMeansError::Persistence(format!("create parquet writer: {e}")))?;
+        writer
+            .write(&batch)
+            .map_err(|e| KMeansError::Persistence(format!("write parquet: {e}")))?;
+        writer
+            .close()
+            .map_err(|e| KMeansError::Persistence(format!("close parquet writer: {e}")))?;
+        std::fs::write(data_dir.join("_SUCCESS"), [])
+            .map_err(|e| KMeansError::Persistence(format!("write _SUCCESS: {e}")))?;
+        Ok(())
+    }
+
+    /// Load a model written by Spark 4.3.0 (or by `save` above). Spark does
+    /// not persist iterations/training cost, so loaded models report zero.
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, KMeansError> {
+        use arrow::array::{Array, Float64Array, Int8Array, Int32Array, ListArray, StructArray};
+
+        let root = path.as_ref();
+        let (uid, params) =
+            spark_ml_read_metadata(root, "org.apache.spark.ml.clustering.KMeansModel")
+                .map_err(KMeansError::Persistence)?;
+        let text = |key: &str| params.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+
+        let data_dir = root.join("data");
+        let mut data_files: Vec<_> = std::fs::read_dir(&data_dir)
+            .map_err(|e| KMeansError::Persistence(format!("read data dir: {e}")))?
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension().is_some_and(|ext| ext == "parquet")
+                    && path
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("part-"))
+            })
+            .collect();
+        data_files.sort();
+        if data_files.is_empty() {
+            return Err(KMeansError::Persistence(
+                "no data part file found".to_string(),
+            ));
+        }
+        let mut centers: Vec<(i32, Vec<f64>)> = Vec::new();
+        for data_path in &data_files {
+            let file = std::fs::File::open(data_path)
+                .map_err(|e| KMeansError::Persistence(format!("open data file: {e}")))?;
+            let reader =
+                parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+                    .map_err(|e| KMeansError::Persistence(format!("open parquet: {e}")))?;
+            for batch in reader
+                .build()
+                .map_err(|e| KMeansError::Persistence(format!("build parquet reader: {e}")))?
+            {
+                let batch =
+                    batch.map_err(|e| KMeansError::Persistence(format!("read parquet: {e}")))?;
+                let idx_index = batch
+                    .schema()
+                    .index_of("clusterIdx")
+                    .map_err(|e| KMeansError::Persistence(format!("missing clusterIdx: {e}")))?;
+                let center_index = batch
+                    .schema()
+                    .index_of("clusterCenter")
+                    .map_err(|e| KMeansError::Persistence(format!("missing clusterCenter: {e}")))?;
+                let indices = batch
+                    .column(idx_index)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .ok_or_else(|| {
+                        KMeansError::Persistence("clusterIdx is not Int32".to_string())
+                    })?;
+                let centers_struct = batch
+                    .column(center_index)
+                    .as_any()
+                    .downcast_ref::<StructArray>()
+                    .ok_or_else(|| {
+                        KMeansError::Persistence(
+                            "clusterCenter is not a VectorUDT struct".to_string(),
+                        )
+                    })?;
+                let kinds = centers_struct
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int8Array>()
+                    .ok_or_else(|| {
+                        KMeansError::Persistence("clusterCenter type is not Int8".to_string())
+                    })?;
+                let values_list = centers_struct
+                    .column(3)
+                    .as_any()
+                    .downcast_ref::<ListArray>()
+                    .ok_or_else(|| {
+                        KMeansError::Persistence("clusterCenter values is not a list".to_string())
+                    })?;
+                for row in 0..batch.num_rows() {
+                    let values = values_list
+                        .value(row)
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .ok_or_else(|| {
+                            KMeansError::Persistence(
+                                "clusterCenter values are not Float64".to_string(),
+                            )
+                        })?
+                        .values()
+                        .to_vec();
+                    let dense = if kinds.value(row) == 1 {
+                        values
+                    } else {
+                        let size = centers_struct
+                            .column(1)
+                            .as_any()
+                            .downcast_ref::<Int32Array>()
+                            .ok_or_else(|| {
+                                KMeansError::Persistence(
+                                    "clusterCenter size is not Int32".to_string(),
+                                )
+                            })?
+                            .value(row) as usize;
+                        let indices_list = centers_struct
+                            .column(2)
+                            .as_any()
+                            .downcast_ref::<ListArray>()
+                            .ok_or_else(|| {
+                                KMeansError::Persistence(
+                                    "clusterCenter indices is not a list".to_string(),
+                                )
+                            })?;
+                        let indices_array = indices_list.value(row);
+                        let indices = indices_array
+                            .as_any()
+                            .downcast_ref::<Int32Array>()
+                            .ok_or_else(|| {
+                                KMeansError::Persistence(
+                                    "clusterCenter indices are not Int32".to_string(),
+                                )
+                            })?;
+                        let mut dense = vec![0.0_f64; size];
+                        for (position, &value) in values.iter().enumerate() {
+                            dense[indices.value(position) as usize] = value;
+                        }
+                        dense
+                    };
+                    centers.push((indices.value(row), dense));
+                }
+            }
+        }
+        centers.sort_by_key(|(index, _)| *index);
+        let centroids: Vec<MlVector> = centers
+            .into_iter()
+            .map(|(_, values)| MlVector::Dense(values))
+            .collect();
+        Ok(Self {
+            uid: if uid.is_empty() {
+                string_indexer::generate_ml_uid("KMeans")
+            } else {
+                uid
+            },
+            features_col: text("featuresCol").unwrap_or_else(|| "features".to_string()),
+            prediction_col: text("predictionCol").unwrap_or_else(|| "prediction".to_string()),
+            seed: params.get("seed").and_then(|v| v.as_i64()).unwrap_or(0) as u64,
+            centroids,
+            iterations: 0,
+            training_cost: 0.0,
+        })
     }
 
     /// Return the closest center index; ties select the lowest index.
