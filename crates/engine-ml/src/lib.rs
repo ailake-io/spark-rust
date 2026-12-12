@@ -30,6 +30,7 @@ mod idf;
 mod imputer;
 mod index_to_string;
 mod interaction;
+mod isotonic_regression;
 mod linear_regression;
 mod locale;
 mod logistic_regression;
@@ -97,6 +98,9 @@ pub use idf::{IDF, IDFError, IDFModel};
 pub use imputer::{ImputationStrategy, Imputer, ImputerError, ImputerModel};
 pub use index_to_string::{IndexToString, IndexToStringError};
 pub use interaction::{Interaction, InteractionError, InteractionInput};
+pub use isotonic_regression::{
+    IsotonicRegression, IsotonicRegressionError, IsotonicRegressionModel,
+};
 pub use linear_regression::{LinearRegression, LinearRegressionError, LinearRegressionModel};
 pub use logistic_regression::{
     LogisticRegression, LogisticRegressionConfig, LogisticRegressionError, LogisticRegressionModel,

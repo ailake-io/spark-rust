@@ -1518,3 +1518,30 @@ fn fpgrowth_persistence_round_trip_and_spark_fixture() {
     assert!(itemsets.contains(&(vec![1], 3)));
     assert!(itemsets.contains(&(vec![1, 3], 2)) || itemsets.contains(&(vec![3, 1], 2)));
 }
+
+#[test]
+fn isotonic_regression_persistence_round_trip_and_spark_fixture() {
+    let samples = [(1.0, 1.0), (1.5, 2.0), (2.5, 3.0), (2.0, 4.0), (4.0, 5.0)];
+    let fitted = engine_ml::IsotonicRegression::new().fit(&samples).unwrap();
+    assert_eq!(fitted.boundaries(), [1.0, 1.5, 2.0, 2.5, 4.0]);
+    assert_eq!(fitted.predictions(), [1.0, 2.0, 3.5, 3.5, 5.0]);
+    let dir = std::env::temp_dir().join(format!("spark_rust_isotonic_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::IsotonicRegressionModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(loaded.boundaries(), fitted.boundaries());
+    assert_eq!(loaded.predictions(), fitted.predictions());
+    assert_eq!(loaded.predict(1.25), 1.5);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/isotonic_4_3_0");
+    let loaded = engine_ml::IsotonicRegressionModel::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "IsotonicRegression_45fa1e9ab094");
+    assert_eq!(loaded.boundaries(), [1.0, 1.5, 2.0, 2.5, 4.0]);
+    assert_eq!(loaded.predictions(), [1.0, 2.0, 3.5, 3.5, 5.0]);
+    assert!(loaded.isotonic());
+    assert_eq!(loaded.predict(2.5), 3.5);
+    assert_eq!(loaded.predict(0.0), 1.0);
+    assert_eq!(loaded.predict(99.0), 5.0);
+}
