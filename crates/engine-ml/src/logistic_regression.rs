@@ -1111,7 +1111,8 @@ fn objective_and_gradient(
         let loss = if margin >= 0.0 {
             margin + (-margin).exp().ln_1p() - labels[sample] * margin
         } else {
-            (-margin).exp().ln_1p() - labels[sample] * margin
+            // softplus(margin) = ln(1 + exp(margin)) for margin < 0.
+            margin.exp().ln_1p() - labels[sample] * margin
         };
         objective += weight * loss / weight_sum;
         let residual = weight * (probability - labels[sample]) / weight_sum;
