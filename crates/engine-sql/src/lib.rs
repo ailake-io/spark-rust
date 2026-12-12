@@ -112,6 +112,7 @@ mod spark_time_part;
 mod spark_time_window;
 mod spark_time_window_rewrite;
 mod spark_timestamp_add_diff;
+mod spark_delta;
 mod spark_timestamp_cast;
 mod spark_timestamp_precision;
 mod spark_timestamp_types;
@@ -18530,6 +18531,13 @@ impl NativeSession {
             .read_parquet(path, options)
             .await
             .map(NativeQuery)
+    }
+
+    /// Read a Delta Lake table directory (log replay + active parquet files).
+    pub async fn read_delta(&self, path: &str) -> Result<NativeQuery> {
+        let (schema, batches) =
+            spark_delta::read_delta_table(&self.context, std::path::Path::new(path)).await?;
+        self.read_batches(schema, vec![batches])
     }
 
     /// Registra um lote Arrow produzido por código Rust como tabela temporária.

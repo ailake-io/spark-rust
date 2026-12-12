@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use chrono::{Datelike, Months, NaiveDateTime, Offset, TimeDelta, TimeZone, Timelike};
+use chrono::{Datelike, Months, NaiveDateTime, Offset, TimeDelta, TimeZone};
 use chrono_tz::Tz;
 use datafusion::arrow::array::{ArrayRef, BooleanArray, Float64Array};
 use datafusion::arrow::compute::cast;

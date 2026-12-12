@@ -3972,6 +3972,21 @@ impl ConnectSession {
                 let schema = schema.map(parse_spark_schema).transpose()?;
                 Ok(self.sql.read_avro_with_schema(path, schema).await?)
             }
+            "delta" => {
+                if !options.is_empty() {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "native Delta reader options are not implemented yet".into(),
+                    ));
+                }
+                let query = self.sql.read_delta(path).await?;
+                match schema {
+                    Some(schema) => {
+                        let schema = parse_spark_schema(schema)?;
+                        apply_data_source_schema(&self.sql, query, schema)
+                    }
+                    None => Ok(query),
+                }
+            }
             "orc" => {
                 let options = options
                     .iter()
