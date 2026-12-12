@@ -1,12 +1,13 @@
 //! Smoke tests for core engine-ml APIs (previously zero test coverage).
 
 use engine_ml::{
-    Binarizer, CountVectorizer, ElementwiseProduct, GaussianMixture, GaussianMixtureConfig,
-    HashingTF, HashingTerm, IDF, ImputationStrategy, Imputer, IndexToString, KMeans, KMeansConfig,
-    LinearRegression, LogisticRegression, LogisticRegressionConfig, MaxAbsScaler, MinMaxScaler,
-    MlVector, NaiveBayes, NaiveBayesConfig, Normalizer, OneHotEncoder, OneHotEncoderHandleInvalid,
-    PCA, RobustScaler, SparseVector, StandardScaler, StringIndexer, StringIndexerHandleInvalid,
-    VectorAssembler, VectorAssemblerHandleInvalid, VectorAssemblerValue, VectorIndexer,
+    Binarizer, BisectingKMeans, BisectingKMeansConfig, CountVectorizer, ElementwiseProduct,
+    GaussianMixture, GaussianMixtureConfig, HashingTF, HashingTerm, IDF, ImputationStrategy,
+    Imputer, IndexToString, KMeans, KMeansConfig, LinearRegression, LogisticRegression,
+    LogisticRegressionConfig, MaxAbsScaler, MinMaxScaler, MlVector, NaiveBayes, NaiveBayesConfig,
+    Normalizer, OneHotEncoder, OneHotEncoderHandleInvalid, PCA, RobustScaler, SparseVector,
+    StandardScaler, StringIndexer, StringIndexerHandleInvalid, VectorAssembler,
+    VectorAssemblerHandleInvalid, VectorAssemblerValue, VectorIndexer,
 };
 
 fn dense(values: &[f64]) -> MlVector {
@@ -747,6 +748,54 @@ fn gaussian_mixture_persistence_round_trip_and_spark_fixture() {
     assert!((loaded.means()[1][1] - 5.239468057389896).abs() < 1e-9);
     assert_eq!(loaded.covariances()[0].len(), 4);
     assert!((loaded.covariances()[0][0] - 24.99917141352821).abs() < 1e-9);
+}
+
+#[test]
+fn bisecting_kmeans_persistence_round_trip_and_spark_fixture() {
+    let points = [
+        dense(&[0.0, 0.0]),
+        dense(&[0.1, 0.1]),
+        dense(&[10.0, 10.0]),
+        dense(&[10.1, 10.1]),
+    ];
+    let config = BisectingKMeansConfig {
+        k: 2,
+        seed: 42,
+        ..Default::default()
+    };
+    let fitted = BisectingKMeans::fit(&points, config).unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "spark_rust_bisecting_kmeans_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::BisectingKMeansModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(loaded.cluster_centers(), fitted.cluster_centers());
+    assert_eq!(
+        loaded.predict(&points[0]).unwrap(),
+        fitted.predict(&points[0]).unwrap()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/bisecting_kmeans_4_3_0"
+    );
+    let loaded = engine_ml::BisectingKMeansModel::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "BisectingKMeans_8ec982d6dcf6");
+    assert_eq!(loaded.cluster_centers().len(), 2);
+    let centers: Vec<Vec<f64>> = loaded
+        .cluster_centers()
+        .iter()
+        .map(|center| center.to_dense())
+        .collect();
+    assert!((centers[0][0] - 0.05).abs() < 1e-12, "{centers:?}");
+    assert!((centers[1][0] - 10.05).abs() < 1e-12, "{centers:?}");
+    assert!((loaded.training_cost() - 0.019999999999990907).abs() < 1e-12);
+    assert_eq!(loaded.predict(&dense(&[0.0, 0.0])).unwrap(), 0);
+    assert_eq!(loaded.predict(&dense(&[10.0, 10.0])).unwrap(), 1);
 }
 
 #[test]
