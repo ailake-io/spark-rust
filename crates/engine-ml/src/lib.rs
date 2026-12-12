@@ -864,13 +864,27 @@ fn spark_ml_write_metadata(
     param_map: serde_json::Map<String, serde_json::Value>,
     default_map: serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), String> {
+    spark_ml_write_metadata_with_extra(root, class, uid, param_map, default_map, None)
+}
+
+/// Like `spark_ml_write_metadata`, plus extra top-level metadata fields
+/// (tree models persist `numFeatures`/`numClasses`/`numTrees` alongside
+/// the standard param maps).
+fn spark_ml_write_metadata_with_extra(
+    root: &std::path::Path,
+    class: &str,
+    uid: &str,
+    param_map: serde_json::Map<String, serde_json::Value>,
+    default_map: serde_json::Map<String, serde_json::Value>,
+    extra: Option<serde_json::Map<String, serde_json::Value>>,
+) -> Result<(), String> {
     let metadata_dir = root.join("metadata");
     std::fs::create_dir_all(&metadata_dir).map_err(|e| format!("create metadata dir: {e}"))?;
     let timestamp_millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0);
-    let metadata = serde_json::json!({
+    let mut metadata = serde_json::json!({
         "class": class,
         "timestamp": timestamp_millis,
         "sparkVersion": "4.3.0",
@@ -878,6 +892,11 @@ fn spark_ml_write_metadata(
         "paramMap": param_map,
         "defaultParamMap": default_map,
     });
+    if let Some(extra) = extra {
+        if let Some(object) = metadata.as_object_mut() {
+            object.extend(extra);
+        }
+    }
     std::fs::write(
         metadata_dir.join("part-00000-00000000-0000-0000-0000-000000000000-c000.txt"),
         format!("{}\n", metadata.to_string()),
@@ -1064,6 +1083,19 @@ fn spark_ml_read_metadata(
     root: &std::path::Path,
     expected_class: &str,
 ) -> Result<(String, serde_json::Map<String, serde_json::Value>), String> {
+    let (uid, params, _) = spark_ml_read_metadata_value(root, expected_class)?;
+    Ok((uid, params))
+}
+
+/// Like `spark_ml_read_metadata`, also returning the raw metadata JSON
+/// (for extra top-level fields such as `numFeatures`).
+fn spark_ml_read_metadata_value(
+    root: &std::path::Path,
+    expected_class: &str,
+) -> Result<
+    (String, serde_json::Map<String, serde_json::Value>, serde_json::Value),
+    String,
+> {
     let metadata_dir = root.join("metadata");
     let mut metadata_files: Vec<_> = std::fs::read_dir(&metadata_dir)
         .map_err(|e| format!("read metadata dir: {e}"))?
@@ -1106,7 +1138,7 @@ fn spark_ml_read_metadata(
     if let Some(overrides) = metadata.get("paramMap").and_then(|v| v.as_object()) {
         params.extend(overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
-    Ok((uid, params))
+    Ok((uid, params, metadata))
 }
 
 /// Load a stateless-transformer model (metadata only).

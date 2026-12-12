@@ -1,13 +1,13 @@
 //! Smoke tests for core engine-ml APIs (previously zero test coverage).
 
 use engine_ml::{
-    Binarizer, BisectingKMeans, BisectingKMeansConfig, CountVectorizer, ElementwiseProduct,
-    GaussianMixture, GaussianMixtureConfig, HashingTF, HashingTerm, IDF, ImputationStrategy,
-    Imputer, IndexToString, KMeans, KMeansConfig, LinearRegression, LogisticRegression,
-    LogisticRegressionConfig, MaxAbsScaler, MinMaxScaler, MlVector, NaiveBayes, NaiveBayesConfig,
-    Normalizer, OneHotEncoder, OneHotEncoderHandleInvalid, PCA, RobustScaler, SparseVector,
-    StandardScaler, StringIndexer, StringIndexerHandleInvalid, VectorAssembler,
-    VectorAssemblerHandleInvalid, VectorAssemblerValue, VectorIndexer,
+    Binarizer, BisectingKMeans, BisectingKMeansConfig, CountVectorizer, DecisionTreeClassifier,
+    DecisionTreeRegressor, ElementwiseProduct, GaussianMixture, GaussianMixtureConfig, HashingTF,
+    HashingTerm, IDF, ImputationStrategy, Imputer, IndexToString, KMeans, KMeansConfig,
+    LinearRegression, LogisticRegression, LogisticRegressionConfig, MaxAbsScaler, MinMaxScaler,
+    MlVector, NaiveBayes, NaiveBayesConfig, Normalizer, OneHotEncoder, OneHotEncoderHandleInvalid,
+    PCA, RobustScaler, SparseVector, StandardScaler, StringIndexer, StringIndexerHandleInvalid,
+    VectorAssembler, VectorAssemblerHandleInvalid, VectorAssemblerValue, VectorIndexer,
 };
 
 fn dense(values: &[f64]) -> MlVector {
@@ -796,6 +796,83 @@ fn bisecting_kmeans_persistence_round_trip_and_spark_fixture() {
     assert!((loaded.training_cost() - 0.019999999999990907).abs() < 1e-12);
     assert_eq!(loaded.predict(&dense(&[0.0, 0.0])).unwrap(), 0);
     assert_eq!(loaded.predict(&dense(&[10.0, 10.0])).unwrap(), 1);
+}
+
+#[test]
+fn decision_tree_classification_persistence_round_trip_and_spark_fixture() {
+    let features = [
+        dense(&[1.0, 2.0]),
+        dense(&[2.0, 1.0]),
+        dense(&[1.5, 1.5]),
+        dense(&[8.0, 9.0]),
+        dense(&[9.0, 8.0]),
+        dense(&[8.5, 8.5]),
+    ];
+    let labels = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let fitted = DecisionTreeClassifier::new()
+        .with_max_depth(3)
+        .unwrap()
+        .fit(&features, &labels)
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("spark_rust_dt_class_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::DecisionTreeClassificationModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    for input in &features {
+        assert_eq!(
+            loaded.predict(input).unwrap(),
+            fitted.predict(input).unwrap()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/dt_class_4_3_0");
+    let loaded = engine_ml::DecisionTreeClassificationModel::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "DecisionTreeClassifier_e421436e0649");
+    assert_eq!(loaded.num_features(), 2);
+    assert_eq!(loaded.num_classes(), 2);
+    assert_eq!(loaded.class_labels(), [0.0, 1.0]);
+    assert_eq!(loaded.predict(&dense(&[1.0, 2.0])).unwrap(), 0.0);
+    assert_eq!(loaded.predict(&dense(&[8.0, 9.0])).unwrap(), 1.0);
+    assert!((loaded.feature_importances()[0] - 1.0).abs() < 1e-12);
+}
+
+#[test]
+fn decision_tree_regression_persistence_round_trip_and_spark_fixture() {
+    let features = [
+        dense(&[1.0, 2.0]),
+        dense(&[2.0, 1.0]),
+        dense(&[3.0, 3.0]),
+        dense(&[4.0, 3.0]),
+    ];
+    let labels = [3.0, 5.0, 9.0, 12.0];
+    let fitted = DecisionTreeRegressor::new()
+        .with_max_depth(3)
+        .unwrap()
+        .fit(&features, &labels)
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("spark_rust_dt_reg_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::DecisionTreeRegressionModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    for input in &features {
+        assert_eq!(
+            loaded.predict(input).unwrap(),
+            fitted.predict(input).unwrap()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/dt_reg_4_3_0");
+    let loaded = engine_ml::DecisionTreeRegressionModel::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "DecisionTreeRegressor_006e9013127b");
+    assert_eq!(loaded.num_features(), 2);
+    assert_eq!(loaded.predict(&dense(&[1.0, 2.0])).unwrap(), 3.0);
+    assert_eq!(loaded.predict(&dense(&[2.0, 1.0])).unwrap(), 5.0);
+    assert_eq!(loaded.predict(&dense(&[3.0, 3.0])).unwrap(), 9.0);
+    assert_eq!(loaded.predict(&dense(&[4.0, 3.0])).unwrap(), 12.0);
 }
 
 #[test]
