@@ -11,6 +11,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build_server(true)
         .build_client(true)
         .compile_protos(&["../../proto/spark/connect/base.proto"], &include_dirs)?;
+    tonic_prost_build::configure()
+        .build_server(true)
+        .build_client(true)
+        .compile_protos(&["../../proto/internal/plugin.proto"], &include_dirs)?;
+    println!("cargo:rerun-if-changed=../../proto/internal/plugin.proto");
 
     for entry in std::fs::read_dir("../../proto/spark/connect")? {
         println!("cargo:rerun-if-changed={}", entry?.path().display());

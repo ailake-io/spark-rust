@@ -9,7 +9,12 @@ pub mod proto {
     tonic::include_proto!("spark.connect");
 }
 
+pub mod plugin_proto {
+    tonic::include_proto!("spark.rust.plugin.v1");
+}
+
 mod catalog;
+mod jvm_plugin;
 mod python_cogroup_map;
 mod python_group_map;
 mod python_map_partitions;
@@ -852,6 +857,53 @@ impl ConnectSession {
         self.sync_catalog_tables().await?;
         match command.command_type.as_ref() {
             Some(proto::command::CommandType::RegisterFunction(function)) => {
+                if let Some(proto::common_inline_user_defined_function::Function::JavaUdf(java)) =
+                    function.function.as_ref()
+                {
+                    if java.aggregate {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "aggregate Java UDFs are not supported by the native engine yet; scalar Java UDFs run through the JVM bridge (plugins/jvm-bridge)"
+                                .into(),
+                        ));
+                    }
+                    let output_type = java
+                        .output_type
+                        .as_ref()
+                        .ok_or_else(|| {
+                            ConnectError::UnsupportedPlan(
+                                "registered Java UDF has no output type".into(),
+                            )
+                        })
+                        .and_then(connect_data_type)?;
+                    let endpoint = jvm_plugin::bridge_endpoint();
+                    jvm_plugin::check_bridge(&endpoint).await.map_err(|error| {
+                        ConnectError::UnsupportedPlan(format!(
+                            "JVM bridge unavailable at {endpoint}: {error}"
+                        ))
+                    })?;
+                    let udf =
+                        std::sync::Arc::new(datafusion::logical_expr::ScalarUDF::new_from_impl(
+                            jvm_plugin::JvmScalarUdfFunction::new(
+                                function.function_name.clone(),
+                                java.class_name.clone(),
+                                output_type,
+                                endpoint,
+                            ),
+                        ));
+                    self.sql
+                        .register_scalar_udf((*udf).clone())
+                        .map_err(ConnectError::Sql)?;
+                    return Ok(());
+                }
+                if matches!(
+                    function.function.as_ref(),
+                    Some(proto::common_inline_user_defined_function::Function::ScalarScalaUdf(_))
+                ) {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "serialized Scala UDFs are not supported by the native engine yet; scalar Java UDFs run through the JVM bridge (plugins/jvm-bridge)"
+                            .into(),
+                    ));
+                }
                 let Some(proto::common_inline_user_defined_function::Function::PythonUdf(python)) =
                     function.function.as_ref()
                 else {
