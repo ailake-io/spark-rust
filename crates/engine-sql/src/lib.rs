@@ -70,6 +70,9 @@ mod sort_within_partitions;
 mod soundex;
 mod space;
 mod spark_aes;
+mod spark_ailake;
+
+pub use spark_ailake::ailake_vector_search;
 mod spark_arg_types;
 mod spark_array;
 mod spark_avg;
@@ -86,13 +89,16 @@ mod spark_csv;
 mod spark_date_arithmetic;
 mod spark_date_part;
 mod spark_decimal_double;
+mod spark_delta;
 mod spark_dialect;
 mod spark_division;
 mod spark_extract_rewrite;
+mod spark_file_tables;
 mod spark_geo;
 mod spark_hash;
 mod spark_histogram_numeric;
 mod spark_hmac;
+mod spark_iceberg;
 mod spark_interval_arithmetic;
 mod spark_interval_literal_rewrite;
 mod spark_listagg;
@@ -112,9 +118,6 @@ mod spark_time_part;
 mod spark_time_window;
 mod spark_time_window_rewrite;
 mod spark_timestamp_add_diff;
-mod spark_delta;
-mod spark_file_tables;
-mod spark_iceberg;
 mod spark_timestamp_cast;
 mod spark_timestamp_precision;
 mod spark_timestamp_types;
@@ -18542,6 +18545,13 @@ impl NativeSession {
         self.read_batches(schema, vec![batches])
     }
 
+    /// Read an AI-Lake file (Parquet data + embedded HNSW index section).
+    pub async fn read_ailake(&self, path: &str) -> Result<NativeQuery> {
+        let (schema, batches) =
+            spark_ailake::read_ailake_batches(std::path::Path::new(path)).await?;
+        self.read_batches(schema, vec![batches])
+    }
+
     /// Read an Iceberg table directory (Hadoop-style layout).
     pub async fn read_iceberg(&self, path: &str) -> Result<NativeQuery> {
         let (schema, batches) =
@@ -19840,6 +19850,24 @@ impl NativeQuery {
             .clone()
             .write_parquet(path, DataFrameWriteOptions::new(), None)
             .await
+    }
+
+    /// Write an AI-Lake file: standard Parquet tabular data plus an embedded
+    /// HNSW index over `embedding_column` (List<Float32> or FixedSizeBinary).
+    pub async fn write_ailake(
+        &self,
+        path: &str,
+        embedding_column: &str,
+        metric: &str,
+    ) -> Result<Vec<RecordBatch>> {
+        let batches = self.collect().await?;
+        spark_ailake::write_ailake_batches(
+            std::path::Path::new(path),
+            &batches,
+            embedding_column,
+            metric,
+        )?;
+        Ok(batches)
     }
 
     /// Grava um arquivo ORC local usando `orc-rust`, sem JVM. O caminho aponta

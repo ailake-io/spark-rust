@@ -3987,6 +3987,21 @@ impl ConnectSession {
                     None => Ok(query),
                 }
             }
+            "ailake" => {
+                if !options.is_empty() {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "native AiLake reader options are not implemented yet".into(),
+                    ));
+                }
+                let query = self.sql.read_ailake(path).await?;
+                match schema {
+                    Some(schema) => {
+                        let schema = parse_spark_schema(schema)?;
+                        apply_data_source_schema(&self.sql, query, schema)
+                    }
+                    None => Ok(query),
+                }
+            }
             "iceberg" => {
                 if !options.is_empty() {
                     return Err(ConnectError::UnsupportedPlan(

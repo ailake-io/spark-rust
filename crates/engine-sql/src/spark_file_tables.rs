@@ -164,7 +164,6 @@ async fn read_partitioned_parquet(
     use datafusion::arrow::datatypes::{DataType, Field};
     use datafusion::arrow::record_batch::RecordBatch;
     use std::collections::BTreeMap;
-    use std::sync::Arc;
 
     let root = std::path::Path::new(path);
     let mut files: Vec<std::path::PathBuf> = Vec::new();
@@ -257,7 +256,12 @@ async fn read_partitioned_parquet(
             .await?;
         for batch in batches {
             if out_schema.is_none() {
-                let mut fields: Vec<Field> = batch.schema().fields().iter().map(|f| f.as_ref().clone()).collect();
+                let mut fields: Vec<Field> = batch
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|f| f.as_ref().clone())
+                    .collect();
                 for name in &partition_columns {
                     fields.push(Field::new(
                         name.clone(),
