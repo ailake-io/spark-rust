@@ -1941,3 +1941,42 @@ fn fm_persistence_round_trip_and_spark_fixture() {
     assert_eq!(loaded.factors(), regressor.factors());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn glr_persistence_round_trip_and_spark_fixture() {
+    let samples = [
+        dense(&[1.0, 2.0]),
+        dense(&[2.0, 1.0]),
+        dense(&[8.0, 9.0]),
+        dense(&[9.0, 8.0]),
+    ];
+    let labels = [0.0, 0.0, 1.0, 1.0];
+    let fitted = engine_ml::GeneralizedLinearRegression::new()
+        .with_family(engine_ml::GlrFamily::Poisson)
+        .with_link(engine_ml::GlrLink::Log)
+        .with_max_iter(50)
+        .fit(&samples, &labels)
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("spark_rust_glr_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::GeneralizedLinearRegressionModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(loaded.coefficients(), fitted.coefficients());
+    assert_eq!(loaded.intercept(), fitted.intercept());
+    assert_eq!(loaded.family(), engine_ml::GlrFamily::Poisson);
+    assert_eq!(loaded.link(), engine_ml::GlrLink::Log);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/glr_4_3_0");
+    let loaded = engine_ml::GeneralizedLinearRegressionModel::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "GeneralizedLinearRegression_d4ec6b45bee3");
+    assert_eq!(loaded.family(), engine_ml::GlrFamily::Poisson);
+    assert_eq!(loaded.link(), engine_ml::GlrLink::Log);
+    assert!((loaded.intercept() - -19.42857141649329).abs() < 1e-9);
+    assert!((loaded.coefficients()[0] - 1.1428571421466927).abs() < 1e-9);
+    assert!((loaded.coefficients()[1] - 1.1428571421466358).abs() < 1e-9);
+    // Poisson/log prediction at [1,2]: exp(-19.428 + 1.143*3) ~ 0.02.
+    let prediction = loaded.predict(&dense(&[1.0, 2.0])).unwrap();
+    assert!(prediction > 0.0 && prediction < 0.1, "{prediction}");
+}

@@ -26,6 +26,7 @@ mod feature_hasher;
 mod fm;
 mod fpgrowth;
 mod gaussian_mixture;
+mod glr;
 mod hashing_tf;
 mod idf;
 mod imputer;
@@ -99,6 +100,9 @@ pub use gaussian_mixture::{
     GaussianCovariance, GaussianMixture, GaussianMixtureConfig, GaussianMixtureError,
     GaussianMixtureModel, MAX_LOCAL_GMM_CELLS, MAX_LOCAL_GMM_DIMENSIONS, MAX_LOCAL_GMM_ITERATIONS,
     MAX_LOCAL_GMM_ROWS,
+};
+pub use glr::{
+    GeneralizedLinearRegression, GeneralizedLinearRegressionModel, GlrError, GlrFamily, GlrLink,
 };
 pub use hashing_tf::{HashingTF, HashingTFError, HashingTerm, murmur3_hash};
 pub use idf::{IDF, IDFError, IDFModel};
