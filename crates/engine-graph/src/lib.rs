@@ -69,6 +69,77 @@ pub struct Graph<V, E> {
     edges: Vec<Edge<E>>,
 }
 
+/// GraphX partition strategies. Only `EdgePartition1D` is implemented;
+/// its edge assignment matches Spark's formula exactly (verified
+/// against Spark 4.3.0): `abs(((srcId * 48271) % 2147483647) % numParts)`
+/// with Java truncating-modulo semantics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PartitionStrategy {
+    EdgePartition1D,
+}
+
+impl PartitionStrategy {
+    /// Partition index of an edge under this strategy.
+    pub fn edge_partition(&self, src_id: VertexId, num_partitions: usize) -> usize {
+        match self {
+            PartitionStrategy::EdgePartition1D => {
+                let hashed = src_id.wrapping_mul(48271) % 2147483647;
+                (hashed % num_partitions as i64).unsigned_abs() as usize
+            }
+        }
+    }
+}
+
+/// One edge partition of a vertex-cut graph: edges assigned to this
+/// partition plus every endpoint vertex replicated into it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphPartition<V, E> {
+    vertices: BTreeMap<VertexId, V>,
+    edges: Vec<Edge<E>>,
+}
+
+impl<V, E> GraphPartition<V, E> {
+    pub fn vertices(&self) -> &BTreeMap<VertexId, V> {
+        &self.vertices
+    }
+    pub fn edges(&self) -> &[Edge<E>] {
+        &self.edges
+    }
+    pub fn vertex_count(&self) -> usize {
+        self.vertices.len()
+    }
+    pub fn edge_count(&self) -> usize {
+        self.edges.len()
+    }
+}
+
+/// A graph split into edge partitions whose union is the original graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartitionedGraph<V, E> {
+    partitions: Vec<GraphPartition<V, E>>,
+}
+
+impl<V, E> PartitionedGraph<V, E> {
+    pub fn num_partitions(&self) -> usize {
+        self.partitions.len()
+    }
+    pub fn partition(&self, index: usize) -> &GraphPartition<V, E> {
+        &self.partitions[index]
+    }
+    pub fn partitions(&self) -> &[GraphPartition<V, E>] {
+        &self.partitions
+    }
+    /// Partitions containing a replica of the vertex.
+    pub fn vertex_replicas(&self, vertex_id: VertexId) -> Vec<usize> {
+        self.partitions
+            .iter()
+            .enumerate()
+            .filter(|(_, partition)| partition.vertices.contains_key(&vertex_id))
+            .map(|(index, _)| index)
+            .collect()
+    }
+}
+
 /// Errors produced by local graph construction and iterative algorithms.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GraphError {
@@ -78,6 +149,8 @@ pub enum GraphError {
     InvalidIterationCount,
     InvalidTolerance,
     InvalidGeneratorSize,
+    InvalidPartitionCount,
+    Persistence(String),
 }
 
 impl fmt::Display for GraphError {
@@ -93,6 +166,10 @@ impl fmt::Display for GraphError {
             Self::InvalidIterationCount => write!(f, "iteration count must be greater than zero"),
             Self::InvalidTolerance => write!(f, "tolerance must be finite and non-negative"),
             Self::InvalidGeneratorSize => write!(f, "graph generator dimensions are invalid"),
+            Self::InvalidPartitionCount => {
+                write!(f, "graph partition count must be greater than zero")
+            }
+            Self::Persistence(detail) => write!(f, "graph checkpoint failed: {detail}"),
         }
     }
 }
@@ -139,6 +216,138 @@ impl<V, E> Graph<V, E> {
 
     pub fn edge_count(&self) -> usize {
         self.edges.len()
+    }
+
+    /// Split into edge partitions under `strategy`. Edges are assigned
+    /// by source vertex (Spark `EdgePartition1D` semantics, verified
+    /// against Spark 4.3.0); each partition replicates the endpoint
+    /// vertices of its edges, and isolated vertices are placed by the
+    /// same hash of their own id.
+    pub fn partition_by(
+        &self,
+        strategy: PartitionStrategy,
+        num_partitions: usize,
+    ) -> Result<PartitionedGraph<V, E>, GraphError>
+    where
+        V: Clone,
+        E: Clone,
+    {
+        if num_partitions == 0 {
+            return Err(GraphError::InvalidPartitionCount);
+        }
+        let mut partitions: Vec<GraphPartition<V, E>> = (0..num_partitions)
+            .map(|_| GraphPartition {
+                vertices: BTreeMap::new(),
+                edges: Vec::new(),
+            })
+            .collect();
+        for edge in &self.edges {
+            let index = strategy.edge_partition(edge.src_id, num_partitions);
+            partitions[index].edges.push(edge.clone());
+            for vertex_id in [edge.src_id, edge.dst_id] {
+                partitions[index]
+                    .vertices
+                    .insert(vertex_id, self.vertices[&vertex_id].clone());
+            }
+        }
+        for (vertex_id, attr) in &self.vertices {
+            let replicated = partitions
+                .iter()
+                .any(|partition| partition.vertices.contains_key(vertex_id));
+            if !replicated {
+                let index = strategy.edge_partition(*vertex_id, num_partitions);
+                partitions[index].vertices.insert(*vertex_id, attr.clone());
+            }
+        }
+        Ok(PartitionedGraph { partitions })
+    }
+
+    /// Checkpoint this graph to a local directory (local JSON-lines
+    /// format, not Spark's JVM-serialized RDD checkpoint): one
+    /// `{"id": .., "value": ..}` line per vertex in `vertices.jsonl`
+    /// and one `{"src": .., "dst": .., "attr": ..}` line per edge in
+    /// `edges.jsonl`, where values are the caller-encoded strings.
+    pub fn checkpoint_to_dir(
+        &self,
+        dir: &std::path::Path,
+        encode_vertex: impl Fn(&V) -> String,
+        encode_edge: impl Fn(&E) -> String,
+    ) -> Result<(), GraphError> {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| GraphError::Persistence(format!("create checkpoint dir: {e}")))?;
+        let mut vertex_lines = String::new();
+        for (id, attr) in &self.vertices {
+            let line = serde_json::json!({"id": id, "value": encode_vertex(attr)});
+            vertex_lines.push_str(&line.to_string());
+            vertex_lines.push('\n');
+        }
+        std::fs::write(dir.join("vertices.jsonl"), vertex_lines)
+            .map_err(|e| GraphError::Persistence(format!("write vertices checkpoint: {e}")))?;
+        let mut edge_lines = String::new();
+        for edge in &self.edges {
+            let line = serde_json::json!({
+                "src": edge.src_id,
+                "dst": edge.dst_id,
+                "attr": encode_edge(&edge.attr),
+            });
+            edge_lines.push_str(&line.to_string());
+            edge_lines.push('\n');
+        }
+        std::fs::write(dir.join("edges.jsonl"), edge_lines)
+            .map_err(|e| GraphError::Persistence(format!("write edges checkpoint: {e}")))?;
+        std::fs::write(dir.join("_SUCCESS"), [])
+            .map_err(|e| GraphError::Persistence(format!("write checkpoint marker: {e}")))?;
+        Ok(())
+    }
+
+    /// Restore a graph written by [`Self::checkpoint_to_dir`].
+    pub fn from_checkpoint_dir(
+        dir: &std::path::Path,
+        decode_vertex: impl Fn(&str) -> Result<V, String>,
+        decode_edge: impl Fn(&str) -> Result<E, String>,
+    ) -> Result<Self, GraphError> {
+        let vertices_text = std::fs::read_to_string(dir.join("vertices.jsonl"))
+            .map_err(|e| GraphError::Persistence(format!("read vertices checkpoint: {e}")))?;
+        let mut vertices: Vec<(VertexId, V)> = Vec::new();
+        for line in vertices_text.lines().filter(|line| !line.trim().is_empty()) {
+            let parsed: serde_json::Value = serde_json::from_str(line).map_err(|e| {
+                GraphError::Persistence(format!("parse vertex checkpoint line: {e}"))
+            })?;
+            let id = parsed.get("id").and_then(|v| v.as_i64()).ok_or_else(|| {
+                GraphError::Persistence("vertex checkpoint line has no id".into())
+            })?;
+            let encoded = parsed
+                .get("value")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    GraphError::Persistence("vertex checkpoint line has no value".into())
+                })?;
+            let attr = decode_vertex(encoded)
+                .map_err(|e| GraphError::Persistence(format!("decode vertex {id}: {e}")))?;
+            vertices.push((id, attr));
+        }
+        let edges_text = std::fs::read_to_string(dir.join("edges.jsonl"))
+            .map_err(|e| GraphError::Persistence(format!("read edges checkpoint: {e}")))?;
+        let mut edges: Vec<Edge<E>> = Vec::new();
+        for line in edges_text.lines().filter(|line| !line.trim().is_empty()) {
+            let parsed: serde_json::Value = serde_json::from_str(line)
+                .map_err(|e| GraphError::Persistence(format!("parse edge checkpoint line: {e}")))?;
+            let src = parsed
+                .get("src")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| GraphError::Persistence("edge checkpoint line has no src".into()))?;
+            let dst = parsed
+                .get("dst")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| GraphError::Persistence("edge checkpoint line has no dst".into()))?;
+            let encoded = parsed.get("attr").and_then(|v| v.as_str()).ok_or_else(|| {
+                GraphError::Persistence("edge checkpoint line has no attr".into())
+            })?;
+            let attr = decode_edge(encoded)
+                .map_err(|e| GraphError::Persistence(format!("decode edge {src}->{dst}: {e}")))?;
+            edges.push(Edge::new(src, dst, attr));
+        }
+        Self::try_new(vertices, edges)
     }
 
     /// Produces edge triplets in the graph's stored edge order.
@@ -650,9 +859,80 @@ impl<V, E> Graph<V, E> {
         initial_message: M,
         max_iterations: usize,
         active_direction: ActiveDirection,
+        vertex_program: VProg,
+        send_message: SendMsg,
+        merge_message: MergeMsg,
+    ) -> Result<Graph<V, E>, GraphError>
+    where
+        V: Clone,
+        E: Clone,
+        M: Clone,
+        VProg: FnMut(VertexId, &V, &M) -> V,
+        SendMsg: FnMut(EdgeTriplet<'_, V, E>) -> Vec<(VertexId, M)>,
+        MergeMsg: FnMut(M, M) -> M,
+    {
+        self.pregel_impl(
+            initial_message,
+            max_iterations,
+            active_direction,
+            vertex_program,
+            send_message,
+            merge_message,
+            None,
+        )
+    }
+
+    /// Pregel with periodic local checkpointing of vertex state:
+    /// every `checkpoint_interval` iterations the current vertex
+    /// values are written to `<dir>/checkpoint-<iteration>/vertices.jsonl`
+    /// (same JSON-lines encoding as [`Self::checkpoint_to_dir`]),
+    /// mirroring GraphX Pregel's periodic vertex-RDD checkpointing
+    /// that bounds lineage growth. The returned graph is identical to
+    /// [`Self::pregel`]'s.
+    pub fn pregel_with_checkpoint<M, VProg, SendMsg, MergeMsg>(
+        &self,
+        initial_message: M,
+        max_iterations: usize,
+        active_direction: ActiveDirection,
+        vertex_program: VProg,
+        send_message: SendMsg,
+        merge_message: MergeMsg,
+        checkpoint_dir: &std::path::Path,
+        checkpoint_interval: usize,
+        encode_vertex: impl Fn(&V) -> String,
+    ) -> Result<Graph<V, E>, GraphError>
+    where
+        V: Clone,
+        E: Clone,
+        M: Clone,
+        VProg: FnMut(VertexId, &V, &M) -> V,
+        SendMsg: FnMut(EdgeTriplet<'_, V, E>) -> Vec<(VertexId, M)>,
+        MergeMsg: FnMut(M, M) -> M,
+    {
+        if checkpoint_interval == 0 {
+            return Err(GraphError::InvalidIterationCount);
+        }
+        self.pregel_impl(
+            initial_message,
+            max_iterations,
+            active_direction,
+            vertex_program,
+            send_message,
+            merge_message,
+            Some((checkpoint_dir, checkpoint_interval, &encode_vertex)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pregel_impl<M, VProg, SendMsg, MergeMsg>(
+        &self,
+        initial_message: M,
+        max_iterations: usize,
+        active_direction: ActiveDirection,
         mut vertex_program: VProg,
         mut send_message: SendMsg,
         mut merge_message: MergeMsg,
+        checkpoint: Option<(&std::path::Path, usize, &dyn Fn(&V) -> String)>,
     ) -> Result<Graph<V, E>, GraphError>
     where
         V: Clone,
@@ -679,6 +959,12 @@ impl<V, E> Graph<V, E> {
                 Some(message) => vertex_program(id, attr, message),
                 None => attr.clone(),
             });
+            iteration += 1;
+            if let Some((dir, interval, encode_vertex)) = checkpoint {
+                if iteration % interval == 0 {
+                    write_vertex_checkpoint(&graph, dir, iteration, encode_vertex)?;
+                }
+            }
             active = messages.keys().copied().collect();
             messages = graph.collect_pregel_messages(
                 &active,
@@ -686,7 +972,6 @@ impl<V, E> Graph<V, E> {
                 &mut send_message,
                 &mut merge_message,
             );
-            iteration += 1;
         }
         Ok(graph)
     }
@@ -730,4 +1015,26 @@ impl<V, E> Graph<V, E> {
         }
         messages
     }
+}
+
+fn write_vertex_checkpoint<V>(
+    graph: &Graph<V, impl Sized>,
+    dir: &std::path::Path,
+    iteration: usize,
+    encode_vertex: &dyn Fn(&V) -> String,
+) -> Result<(), GraphError> {
+    let checkpoint_dir = dir.join(format!("checkpoint-{iteration}"));
+    std::fs::create_dir_all(&checkpoint_dir)
+        .map_err(|e| GraphError::Persistence(format!("create pregel checkpoint dir: {e}")))?;
+    let mut lines = String::new();
+    for (id, attr) in graph.vertices() {
+        let line = serde_json::json!({"id": id, "value": encode_vertex(attr)});
+        lines.push_str(&line.to_string());
+        lines.push('\n');
+    }
+    std::fs::write(checkpoint_dir.join("vertices.jsonl"), lines)
+        .map_err(|e| GraphError::Persistence(format!("write pregel checkpoint: {e}")))?;
+    std::fs::write(checkpoint_dir.join("_SUCCESS"), [])
+        .map_err(|e| GraphError::Persistence(format!("write pregel checkpoint marker: {e}")))?;
+    Ok(())
 }

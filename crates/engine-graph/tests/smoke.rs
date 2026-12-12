@@ -62,8 +62,11 @@ fn triangle_count_counts_the_triangle_once_per_vertex() {
 
 #[test]
 fn page_rank_on_mutual_pair_stays_uniform() {
-    let graph = Graph::<(), ()>::try_new([(1, ()), (2, ())], vec![Edge::new(1, 2, ()), Edge::new(2, 1, ())])
-        .unwrap();
+    let graph = Graph::<(), ()>::try_new(
+        [(1, ()), (2, ())],
+        vec![Edge::new(1, 2, ()), Edge::new(2, 1, ())],
+    )
+    .unwrap();
     let ranks = graph.page_rank(3, 0.15).unwrap();
     assert!((ranks.vertices()[&1] - 1.0).abs() < 1e-12);
     assert!((ranks.vertices()[&2] - 1.0).abs() < 1e-12);
@@ -111,4 +114,141 @@ fn map_and_reverse_transform_the_graph() {
     assert_eq!(reversed.out_degrees()[&1], 1);
     assert_eq!(reversed.in_degrees()[&1], 1);
     let _ = BTreeMap::<i64, i32>::new();
+}
+
+#[test]
+fn edge_partition_1d_matches_spark_assignment() {
+    use engine_graph::PartitionStrategy;
+    let strategy = PartitionStrategy::EdgePartition1D;
+    // Verified against Spark 4.3.0 GraphX partitionBy(EdgePartition1D, 3).
+    let expected = [
+        (0, 0),
+        (1, 1),
+        (2, 2),
+        (3, 0),
+        (4, 1),
+        (5, 2),
+        (-1, 1),
+        (10, 1),
+        (100, 1),
+    ];
+    for (src, partition) in expected {
+        assert_eq!(strategy.edge_partition(src, 3), partition, "src={src}");
+    }
+
+    let graph = Graph::<&str, &str>::try_new(
+        [
+            (0, "a"),
+            (1, "b"),
+            (2, "c"),
+            (3, "d"),
+            (4, "e"),
+            (5, "f"),
+            (-1, "g"),
+            (-2, "h"),
+            (10, "i"),
+            (100, "j"),
+        ],
+        vec![
+            Edge::new(0, 1, "x"),
+            Edge::new(1, 2, "x"),
+            Edge::new(2, 3, "x"),
+            Edge::new(3, 4, "x"),
+            Edge::new(4, 5, "x"),
+            Edge::new(5, 0, "x"),
+            Edge::new(0, 10, "x"),
+            Edge::new(10, 100, "x"),
+            Edge::new(100, 0, "x"),
+            Edge::new(-1, 0, "x"),
+            Edge::new(0, -2, "x"),
+        ],
+    )
+    .unwrap();
+    let partitioned = graph.partition_by(strategy, 3).unwrap();
+    assert_eq!(partitioned.num_partitions(), 3);
+    let edges_of = |index: usize| {
+        let mut pairs: Vec<(i64, i64)> = partitioned
+            .partition(index)
+            .edges()
+            .iter()
+            .map(|e| (e.src_id, e.dst_id))
+            .collect();
+        pairs.sort();
+        pairs
+    };
+    assert_eq!(edges_of(0), [(0, -2), (0, 1), (0, 10), (3, 4)]);
+    assert_eq!(edges_of(1), [(-1, 0), (1, 2), (4, 5), (10, 100), (100, 0)]);
+    assert_eq!(edges_of(2), [(2, 3), (5, 0)]);
+    // Every vertex is replicated into at least one partition and every
+    // edge appears exactly once across partitions.
+    assert_eq!(
+        partitioned
+            .partitions()
+            .iter()
+            .map(|p| p.edge_count())
+            .sum::<usize>(),
+        graph.edge_count()
+    );
+    for vertex in graph.vertices().keys() {
+        assert!(!partitioned.vertex_replicas(*vertex).is_empty());
+    }
+    assert!(graph.partition_by(strategy, 0).is_err());
+}
+
+#[test]
+fn graph_checkpoint_round_trip() {
+    let graph = sample_graph();
+    let dir = std::env::temp_dir().join(format!(
+        "spark_rust_graph_checkpoint_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    graph
+        .checkpoint_to_dir(&dir, |attr| attr.to_string(), |attr| attr.to_string())
+        .unwrap();
+    let restored = Graph::<i32, i32>::from_checkpoint_dir(
+        &dir,
+        |text| text.parse::<i32>().map_err(|e| e.to_string()),
+        |text| text.parse::<i32>().map_err(|e| e.to_string()),
+    )
+    .unwrap();
+    assert_eq!(restored, graph);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pregel_with_checkpoint_matches_plain_pregel() {
+    let graph = sample_graph();
+    let dir = std::env::temp_dir().join(format!(
+        "spark_rust_pregel_checkpoint_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let plain = graph
+        .pregel(
+            0,
+            10,
+            engine_graph::ActiveDirection::Out,
+            |id, attr, message| (*attr).max(*message + id as i32),
+            |triplet| vec![(triplet.dst_id, *triplet.src_attr)],
+            |a, b| a.max(b),
+        )
+        .unwrap();
+    let checkpointed = graph
+        .pregel_with_checkpoint(
+            0,
+            10,
+            engine_graph::ActiveDirection::Out,
+            |id, attr, message| (*attr).max(*message + id as i32),
+            |triplet| vec![(triplet.dst_id, *triplet.src_attr)],
+            |a, b| a.max(b),
+            &dir,
+            1,
+            |attr| attr.to_string(),
+        )
+        .unwrap();
+    assert_eq!(checkpointed, plain);
+    assert!(dir.join("checkpoint-1").join("vertices.jsonl").exists());
+    assert!(dir.join("checkpoint-1").join("_SUCCESS").exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }
