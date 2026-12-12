@@ -4,7 +4,7 @@ use engine_ml::{
     Binarizer, ElementwiseProduct, HashingTF, HashingTerm, IDF, ImputationStrategy, Imputer,
     KMeans, KMeansConfig, MaxAbsScaler, MinMaxScaler, MlVector, Normalizer, PCA, RobustScaler,
     SparseVector, StandardScaler, StringIndexer, StringIndexerHandleInvalid, VectorAssembler,
-    VectorAssemblerHandleInvalid, VectorAssemblerValue,
+    VectorAssemblerHandleInvalid, VectorAssemblerValue, VectorIndexer,
 };
 
 fn dense(values: &[f64]) -> MlVector {
@@ -372,6 +372,53 @@ fn idf_persistence_round_trip_and_spark_fixture() {
     for (value, want) in loaded.idf().iter().zip(expected) {
         assert!((value - want).abs() < 1e-12, "{value} != {want}");
     }
+}
+
+#[test]
+fn vector_indexer_persistence_round_trip_and_spark_fixture() {
+    let rows = [
+        dense(&[1.0, 10.0]),
+        dense(&[2.0, 20.0]),
+        dense(&[1.0, 30.0]),
+    ];
+    let fitted = VectorIndexer::new()
+        .with_max_categories(3)
+        .unwrap()
+        .with_input_col("features")
+        .with_output_col("indexedFeatures")
+        .fit(&rows)
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "spark_rust_vector_indexer_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::VectorIndexerModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(loaded.category_values(), fitted.category_values());
+    assert_eq!(
+        loaded.transform(&rows[1]).unwrap(),
+        Some(dense(&[1.0, 1.0]))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/vector_indexer_4_3_0"
+    );
+    let loaded = engine_ml::VectorIndexerModel::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "VectorIndexer_e4a73817acaf");
+    assert_eq!(loaded.input_col(), "features");
+    assert_eq!(loaded.output_col(), "indexedFeatures");
+    assert_eq!(loaded.max_categories(), 3);
+    assert_eq!(loaded.num_features(), 2);
+    let expected: Vec<Option<&[f64]>> = vec![Some(&[1.0, 2.0]), Some(&[10.0, 20.0, 30.0])];
+    assert_eq!(loaded.category_values(), expected);
+    assert_eq!(
+        loaded.transform(&dense(&[2.0, 30.0])).unwrap(),
+        Some(dense(&[1.0, 2.0]))
+    );
 }
 
 #[test]
