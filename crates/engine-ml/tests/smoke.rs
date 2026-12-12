@@ -1175,3 +1175,48 @@ fn als_persistence_round_trip_and_spark_fixture() {
         "{prediction}"
     );
 }
+
+#[test]
+fn word2vec_persistence_round_trip_and_spark_fixture() {
+    let sentences = vec![
+        vec!["spark".to_string(), "is".to_string(), "fast".to_string()],
+        vec!["spark".to_string(), "is".to_string(), "great".to_string()],
+        vec!["java".to_string(), "is".to_string(), "fast".to_string()],
+        vec!["spark".to_string(), "java".to_string(), "great".to_string()],
+    ];
+    let fitted = engine_ml::Word2Vec::new()
+        .with_vector_size(4)
+        .unwrap()
+        .with_min_count(1)
+        .fit(&sentences)
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("spark_rust_word2vec_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::Word2VecModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(loaded.vocabulary(), fitted.vocabulary());
+    assert_eq!(
+        loaded.transform_word("spark").unwrap(),
+        fitted.transform_word("spark").unwrap()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/word2vec_4_3_0");
+    let loaded = engine_ml::Word2VecModel::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "Word2Vec_73346cfc35d1");
+    assert_eq!(loaded.vector_size(), 4);
+    assert_eq!(loaded.vocabulary_size(), 5);
+    assert_eq!(loaded.input_col(), "sentence");
+    assert_eq!(loaded.output_col(), "features");
+    let spark_vector = loaded.transform_word("spark").unwrap();
+    let expected = [
+        -0.04255402460694313,
+        -0.10665559023618698,
+        -0.11170826107263565,
+        0.11593082547187805,
+    ];
+    for (value, want) in spark_vector.iter().zip(expected) {
+        assert!((value - want).abs() < 1e-6, "{value} != {want}");
+    }
+}

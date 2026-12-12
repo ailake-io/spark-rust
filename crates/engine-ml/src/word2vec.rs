@@ -28,6 +28,9 @@ pub struct Word2Vec {
 /// Trained word vectors, ordered by descending corpus frequency then token.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Word2VecModel {
+    uid: String,
+    input_col: String,
+    output_col: String,
     words: Vec<String>,
     vectors: Vec<Vec<f32>>,
     word_indices: HashMap<String, usize>,
@@ -51,6 +54,7 @@ pub enum Word2VecError {
         expected: usize,
         actual: usize,
     },
+    Persistence(String),
 }
 
 impl fmt::Display for Word2VecError {
@@ -75,6 +79,7 @@ impl fmt::Display for Word2VecError {
                 f,
                 "Word2Vec query vector has size {actual}; expected {expected}"
             ),
+            Self::Persistence(detail) => write!(f, "Word2Vec persistence failed: {detail}"),
         }
     }
 }
@@ -268,6 +273,9 @@ impl Word2Vec {
         // the input-side syn0 vectors, as in Spark's mllib Word2VecModel.
         let _ = tree;
         Ok(Word2VecModel {
+            uid: crate::string_indexer::generate_ml_uid("Word2Vec"),
+            input_col: "sentence".to_string(),
+            output_col: "features".to_string(),
             words,
             vectors: input_vectors,
             word_indices,
@@ -285,6 +293,260 @@ impl Word2VecModel {
     }
     pub fn vocabulary(&self) -> &[String] {
         &self.words
+    }
+
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    pub fn input_col(&self) -> &str {
+        &self.input_col
+    }
+
+    pub fn output_col(&self) -> &str {
+        &self.output_col
+    }
+
+    pub fn with_columns(
+        mut self,
+        input_col: impl Into<String>,
+        output_col: impl Into<String>,
+    ) -> Self {
+        self.input_col = input_col.into();
+        self.output_col = output_col.into();
+        self
+    }
+
+    /// Write in Spark 4.3.0's `Word2VecModel` layout: `(word string,
+    /// vector array<float>)` rows in the data parquet.
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), Word2VecError> {
+        use arrow::array::{ArrayRef, Float32Array, ListArray, StringArray};
+        use arrow::buffer::{OffsetBuffer, ScalarBuffer};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::WriterProperties;
+        use std::sync::Arc;
+
+        let root = path.as_ref();
+        let default_output = format!("{}__output", self.uid);
+        let mut param_map = serde_json::Map::new();
+        param_map.insert(
+            "inputCol".to_string(),
+            serde_json::Value::String(self.input_col.clone()),
+        );
+        if self.output_col != default_output {
+            param_map.insert(
+                "outputCol".to_string(),
+                serde_json::Value::String(self.output_col.clone()),
+            );
+        }
+        param_map.insert(
+            "vectorSize".to_string(),
+            serde_json::json!(self.vector_size as i64),
+        );
+        let mut default_map = serde_json::Map::new();
+        default_map.insert("maxIter".to_string(), serde_json::json!(1_i64));
+        default_map.insert("maxSentenceLength".to_string(), serde_json::json!(1000_i64));
+        default_map.insert("minCount".to_string(), serde_json::json!(5_i64));
+        default_map.insert("numPartitions".to_string(), serde_json::json!(1_i64));
+        default_map.insert(
+            "outputCol".to_string(),
+            serde_json::Value::String(default_output),
+        );
+        default_map.insert("seed".to_string(), serde_json::json!(0_i64));
+        default_map.insert("stepSize".to_string(), serde_json::json!(0.025_f64));
+        default_map.insert("vectorSize".to_string(), serde_json::json!(100_i64));
+        default_map.insert("windowSize".to_string(), serde_json::json!(5_i64));
+        crate::spark_ml_write_metadata(
+            root,
+            "org.apache.spark.ml.feature.Word2VecModel",
+            &self.uid,
+            param_map,
+            default_map,
+        )
+        .map_err(Word2VecError::Persistence)?;
+
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir)
+            .map_err(|e| Word2VecError::Persistence(format!("create data dir: {e}")))?;
+        let row_metadata = serde_json::json!({
+            "type": "struct",
+            "fields": [
+                {"name": "word", "type": "string", "nullable": true, "metadata": {}},
+                {"name": "vector", "type": {"type": "array", "elementType": "float", "containsNull": false}, "nullable": true, "metadata": {}}
+            ]
+        });
+        let mut schema_metadata = std::collections::HashMap::new();
+        schema_metadata.insert("org.apache.spark.version".to_string(), "4.3.0".to_string());
+        schema_metadata.insert(
+            "org.apache.spark.sql.parquet.row.metadata".to_string(),
+            row_metadata.to_string(),
+        );
+        let schema = Schema::new_with_metadata(
+            vec![
+                Field::new("word", DataType::Utf8, true),
+                Field::new(
+                    "vector",
+                    DataType::List(Arc::new(Field::new("element", DataType::Float32, false))),
+                    true,
+                ),
+            ],
+            schema_metadata,
+        );
+        let mut flat: Vec<f32> = Vec::new();
+        let mut offsets: Vec<i32> = vec![0];
+        for values in &self.vectors {
+            flat.extend_from_slice(values);
+            offsets.push(flat.len() as i32);
+        }
+        let vectors = ListArray::new(
+            Arc::new(Field::new("element", DataType::Float32, false)),
+            OffsetBuffer::new(ScalarBuffer::new(offsets.into(), 0, self.vectors.len() + 1)),
+            Arc::new(Float32Array::from(flat)) as ArrayRef,
+            None,
+        );
+        let batch = RecordBatch::try_new(
+            Arc::new(schema.clone()),
+            vec![
+                Arc::new(StringArray::from(self.words.clone())) as ArrayRef,
+                Arc::new(vectors) as ArrayRef,
+            ],
+        )
+        .map_err(|e| Word2VecError::Persistence(format!("build data batch: {e}")))?;
+        let data_path =
+            data_dir.join("part-00000-00000000-0000-0000-0000-000000000000-c000.parquet");
+        let file = std::fs::File::create(&data_path)
+            .map_err(|e| Word2VecError::Persistence(format!("create data file: {e}")))?;
+        let writer_properties = WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![
+                parquet::file::metadata::KeyValue::new(
+                    "org.apache.spark.version".to_string(),
+                    Some("4.3.0".to_string()),
+                ),
+                parquet::file::metadata::KeyValue::new(
+                    "org.apache.spark.sql.parquet.row.metadata".to_string(),
+                    Some(row_metadata.to_string()),
+                ),
+            ]))
+            .build();
+        let mut writer = ArrowWriter::try_new(file, Arc::new(schema), Some(writer_properties))
+            .map_err(|e| Word2VecError::Persistence(format!("create parquet writer: {e}")))?;
+        writer
+            .write(&batch)
+            .map_err(|e| Word2VecError::Persistence(format!("write parquet: {e}")))?;
+        writer
+            .close()
+            .map_err(|e| Word2VecError::Persistence(format!("close parquet writer: {e}")))?;
+        std::fs::write(data_dir.join("_SUCCESS"), [])
+            .map_err(|e| Word2VecError::Persistence(format!("write _SUCCESS: {e}")))?;
+        Ok(())
+    }
+
+    /// Load a model written by Spark 4.3.0 (or by `save` above).
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, Word2VecError> {
+        use arrow::array::{Array, Float32Array, ListArray, StringArray};
+
+        let root = path.as_ref();
+        let (uid, params) =
+            crate::spark_ml_read_metadata(root, "org.apache.spark.ml.feature.Word2VecModel")
+                .map_err(Word2VecError::Persistence)?;
+        let text = |key: &str| params.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        let data_dir = root.join("data");
+        let mut data_files: Vec<_> = std::fs::read_dir(&data_dir)
+            .map_err(|e| Word2VecError::Persistence(format!("read data dir: {e}")))?
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension().is_some_and(|ext| ext == "parquet")
+                    && path
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("part-"))
+            })
+            .collect();
+        data_files.sort();
+        if data_files.is_empty() {
+            return Err(Word2VecError::Persistence(
+                "no data part file found".to_string(),
+            ));
+        }
+        let mut words: Vec<String> = Vec::new();
+        let mut vectors: Vec<Vec<f32>> = Vec::new();
+        for data_path in &data_files {
+            let file = std::fs::File::open(data_path)
+                .map_err(|e| Word2VecError::Persistence(format!("open data file: {e}")))?;
+            let reader =
+                parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+                    .map_err(|e| Word2VecError::Persistence(format!("open parquet: {e}")))?;
+            for batch in reader
+                .build()
+                .map_err(|e| Word2VecError::Persistence(format!("build parquet reader: {e}")))?
+            {
+                let batch =
+                    batch.map_err(|e| Word2VecError::Persistence(format!("read parquet: {e}")))?;
+                let word_index = batch
+                    .schema()
+                    .index_of("word")
+                    .map_err(|e| Word2VecError::Persistence(format!("missing word column: {e}")))?;
+                let words_array = batch
+                    .column(word_index)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or_else(|| {
+                        Word2VecError::Persistence("word column is not a string array".to_string())
+                    })?;
+                let vector_index = batch.schema().index_of("vector").map_err(|e| {
+                    Word2VecError::Persistence(format!("missing vector column: {e}"))
+                })?;
+                let vectors_list = batch
+                    .column(vector_index)
+                    .as_any()
+                    .downcast_ref::<ListArray>()
+                    .ok_or_else(|| {
+                        Word2VecError::Persistence("vector column is not a list".to_string())
+                    })?;
+                for row in 0..batch.num_rows() {
+                    words.push(words_array.value(row).to_string());
+                    let values_array = vectors_list.value(row);
+                    vectors.push(
+                        values_array
+                            .as_any()
+                            .downcast_ref::<Float32Array>()
+                            .ok_or_else(|| {
+                                Word2VecError::Persistence(
+                                    "vector entries are not Float32".to_string(),
+                                )
+                            })?
+                            .values()
+                            .to_vec(),
+                    );
+                }
+            }
+        }
+        let vector_size = params
+            .get("vectorSize")
+            .and_then(|v| v.as_i64())
+            .map(|v| v.max(0) as usize)
+            .filter(|v| *v > 0)
+            .unwrap_or_else(|| vectors.first().map(|v| v.len()).unwrap_or(0));
+        let word_indices = words
+            .iter()
+            .enumerate()
+            .map(|(index, word)| (word.clone(), index))
+            .collect();
+        Ok(Self {
+            uid: if uid.is_empty() {
+                crate::string_indexer::generate_ml_uid("Word2Vec")
+            } else {
+                uid
+            },
+            input_col: text("inputCol").unwrap_or_else(|| "sentence".to_string()),
+            output_col: text("outputCol").unwrap_or_else(|| "features".to_string()),
+            words,
+            vectors,
+            word_indices,
+            vector_size,
+        })
     }
 
     pub fn transform_word(&self, word: &str) -> Result<Vec<f64>, Word2VecError> {
