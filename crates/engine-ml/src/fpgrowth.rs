@@ -40,6 +40,8 @@ pub struct AssociationRule<T> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct FPGrowthModel<T> {
+    uid: String,
+    min_confidence: f64,
     itemsets: Vec<FrequentItemset<T>>,
     rules: Vec<AssociationRule<T>>,
     transaction_count: usize,
@@ -53,6 +55,7 @@ pub enum FPGrowthError {
     InvalidMinConfidence(f64),
     InvalidMaxItemsetSize(usize),
     InvalidColumnName(&'static str),
+    Persistence(String),
 }
 
 impl fmt::Display for FPGrowthError {
@@ -68,6 +71,9 @@ impl fmt::Display for FPGrowthError {
                 write!(f, "maxItemsetSize must be greater than zero, got {value}")
             }
             Self::InvalidColumnName(name) => write!(f, "{name} must be a non-empty column name"),
+            Self::Persistence(detail) => {
+                write!(f, "FPGrowth persistence failed: {detail}")
+            }
         }
     }
 }
@@ -250,6 +256,8 @@ impl FPGrowth {
         });
         let rules = generate_rules(&itemsets, self.min_confidence);
         Ok(FPGrowthModel {
+            uid: crate::string_indexer::generate_ml_uid("FPGrowth"),
+            min_confidence: self.min_confidence,
             itemsets,
             rules,
             transaction_count,
@@ -556,4 +564,349 @@ fn generate_consequents<T>(
         }
         current.pop();
     }
+}
+
+impl FPGrowthModel<i64> {
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    /// Write in Spark 4.3.0's `FPGrowthModel` layout: `(items, freq)`
+    /// rows plus a top-level `numTrainingRecords` metadata field.
+    /// Association rules are not persisted by Spark; they are
+    /// regenerated on load from the itemsets.
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), FPGrowthError> {
+        let itemsets: Vec<(Vec<i64>, u64)> = self
+            .itemsets
+            .iter()
+            .map(|itemset| (itemset.items.clone(), itemset.frequency))
+            .collect();
+        write_fpgrowth_itemsets(
+            path.as_ref(),
+            &self.uid,
+            &self.items_col,
+            &self.prediction_col,
+            self.min_confidence,
+            self.transaction_count,
+            &itemsets,
+        )
+    }
+
+    /// Load a model written by Spark 4.3.0 (or by `save` above).
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, FPGrowthError> {
+        let loaded = read_fpgrowth_itemsets(path.as_ref())?;
+        let itemsets: Vec<FrequentItemset<i64>> = loaded
+            .itemsets
+            .iter()
+            .map(|(items, frequency)| FrequentItemset {
+                items: items.clone(),
+                frequency: *frequency,
+                support: if loaded.transaction_count > 0 {
+                    *frequency as f64 / loaded.transaction_count as f64
+                } else {
+                    0.0
+                },
+            })
+            .collect();
+        let rules = generate_rules(&itemsets, loaded.min_confidence);
+        Ok(Self {
+            uid: loaded.uid,
+            min_confidence: loaded.min_confidence,
+            itemsets,
+            rules,
+            transaction_count: loaded.transaction_count,
+            items_col: target_items_col(&loaded.items_col),
+            prediction_col: loaded.prediction_col,
+        })
+    }
+}
+
+impl FPGrowthModel<i32> {
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    /// Write in Spark 4.3.0's `FPGrowthModel` layout (see i64 impl).
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), FPGrowthError> {
+        let itemsets: Vec<(Vec<i64>, u64)> = self
+            .itemsets
+            .iter()
+            .map(|itemset| {
+                (
+                    itemset.items.iter().map(|item| *item as i64).collect(),
+                    itemset.frequency,
+                )
+            })
+            .collect();
+        write_fpgrowth_itemsets(
+            path.as_ref(),
+            &self.uid,
+            &self.items_col,
+            &self.prediction_col,
+            self.min_confidence,
+            self.transaction_count,
+            &itemsets,
+        )
+    }
+
+    /// Load a model written by Spark 4.3.0 (or by `save` above).
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, FPGrowthError> {
+        let loaded = read_fpgrowth_itemsets(path.as_ref())?;
+        let itemsets: Vec<FrequentItemset<i32>> = loaded
+            .itemsets
+            .iter()
+            .map(|(items, frequency)| FrequentItemset {
+                items: items.iter().map(|item| *item as i32).collect(),
+                frequency: *frequency,
+                support: if loaded.transaction_count > 0 {
+                    *frequency as f64 / loaded.transaction_count as f64
+                } else {
+                    0.0
+                },
+            })
+            .collect();
+        let rules = generate_rules(&itemsets, loaded.min_confidence);
+        Ok(Self {
+            uid: loaded.uid,
+            min_confidence: loaded.min_confidence,
+            itemsets,
+            rules,
+            transaction_count: loaded.transaction_count,
+            items_col: target_items_col(&loaded.items_col),
+            prediction_col: loaded.prediction_col,
+        })
+    }
+}
+
+fn target_items_col(items_col: &str) -> String {
+    items_col.to_string()
+}
+
+struct LoadedFpgrowth {
+    uid: String,
+    itemsets: Vec<(Vec<i64>, u64)>,
+    transaction_count: usize,
+    items_col: String,
+    prediction_col: String,
+    min_confidence: f64,
+}
+
+fn write_fpgrowth_itemsets(
+    root: &std::path::Path,
+    uid: &str,
+    items_col: &str,
+    prediction_col: &str,
+    min_confidence: f64,
+    transaction_count: usize,
+    itemsets: &[(Vec<i64>, u64)],
+) -> Result<(), FPGrowthError> {
+    use arrow::array::{ArrayRef, Int64Array, ListArray};
+    use arrow::buffer::{OffsetBuffer, ScalarBuffer};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::properties::WriterProperties;
+    use std::sync::Arc;
+
+    let mut param_map = serde_json::Map::new();
+    param_map.insert(
+        "itemsCol".to_string(),
+        serde_json::Value::String(items_col.to_string()),
+    );
+    if min_confidence != 0.8 {
+        param_map.insert(
+            "minConfidence".to_string(),
+            serde_json::json!(min_confidence),
+        );
+    }
+    param_map.insert(
+        "predictionCol".to_string(),
+        serde_json::Value::String(prediction_col.to_string()),
+    );
+    let mut default_map = serde_json::Map::new();
+    default_map.insert(
+        "itemsCol".to_string(),
+        serde_json::Value::String("items".to_string()),
+    );
+    default_map.insert("minConfidence".to_string(), serde_json::json!(0.8_f64));
+    default_map.insert("minSupport".to_string(), serde_json::json!(0.3_f64));
+    default_map.insert(
+        "predictionCol".to_string(),
+        serde_json::Value::String("prediction".to_string()),
+    );
+    let mut extra = serde_json::Map::new();
+    extra.insert(
+        "numTrainingRecords".to_string(),
+        serde_json::json!(transaction_count as i64),
+    );
+    crate::spark_ml_write_metadata_with_extra(
+        root,
+        "org.apache.spark.ml.fpm.FPGrowthModel",
+        uid,
+        param_map,
+        default_map,
+        Some(extra),
+    )
+    .map_err(FPGrowthError::Persistence)?;
+
+    let data_dir = root.join("data");
+    std::fs::create_dir_all(&data_dir)
+        .map_err(|e| FPGrowthError::Persistence(format!("create data dir: {e}")))?;
+    let row_metadata = serde_json::json!({
+        "type": "struct",
+        "fields": [
+            {"name": "items", "type": {"type": "array", "elementType": "long", "containsNull": true}, "nullable": false, "metadata": {}},
+            {"name": "freq", "type": "long", "nullable": false, "metadata": {}}
+        ]
+    });
+    let mut schema_metadata = std::collections::HashMap::new();
+    schema_metadata.insert("org.apache.spark.version".to_string(), "4.3.0".to_string());
+    schema_metadata.insert(
+        "org.apache.spark.sql.parquet.row.metadata".to_string(),
+        row_metadata.to_string(),
+    );
+    let schema = Schema::new_with_metadata(
+        vec![
+            Field::new(
+                "items",
+                DataType::List(Arc::new(Field::new("element", DataType::Int64, true))),
+                false,
+            ),
+            Field::new("freq", DataType::Int64, false),
+        ],
+        schema_metadata,
+    );
+    let mut flat: Vec<i64> = Vec::new();
+    let mut offsets: Vec<i32> = vec![0];
+    let mut freqs: Vec<i64> = Vec::with_capacity(itemsets.len());
+    for (items, frequency) in itemsets {
+        flat.extend_from_slice(items);
+        offsets.push(flat.len() as i32);
+        freqs.push(*frequency as i64);
+    }
+    let items_list = ListArray::new(
+        Arc::new(Field::new("element", DataType::Int64, true)),
+        OffsetBuffer::new(ScalarBuffer::new(offsets.into(), 0, itemsets.len() + 1)),
+        Arc::new(Int64Array::from(flat)) as ArrayRef,
+        None,
+    );
+    let batch = RecordBatch::try_new(
+        Arc::new(schema.clone()),
+        vec![
+            Arc::new(items_list) as ArrayRef,
+            Arc::new(Int64Array::from(freqs)) as ArrayRef,
+        ],
+    )
+    .map_err(|e| FPGrowthError::Persistence(format!("build data batch: {e}")))?;
+    let data_path = data_dir.join("part-00000-00000000-0000-0000-0000-000000000000-c000.parquet");
+    let file = std::fs::File::create(&data_path)
+        .map_err(|e| FPGrowthError::Persistence(format!("create data file: {e}")))?;
+    let writer_properties = WriterProperties::builder()
+        .set_key_value_metadata(Some(vec![
+            parquet::file::metadata::KeyValue::new(
+                "org.apache.spark.version".to_string(),
+                Some("4.3.0".to_string()),
+            ),
+            parquet::file::metadata::KeyValue::new(
+                "org.apache.spark.sql.parquet.row.metadata".to_string(),
+                Some(row_metadata.to_string()),
+            ),
+        ]))
+        .build();
+    let mut writer = ArrowWriter::try_new(file, Arc::new(schema), Some(writer_properties))
+        .map_err(|e| FPGrowthError::Persistence(format!("create parquet writer: {e}")))?;
+    writer
+        .write(&batch)
+        .map_err(|e| FPGrowthError::Persistence(format!("write parquet: {e}")))?;
+    writer
+        .close()
+        .map_err(|e| FPGrowthError::Persistence(format!("close parquet writer: {e}")))?;
+    std::fs::write(data_dir.join("_SUCCESS"), [])
+        .map_err(|e| FPGrowthError::Persistence(format!("write _SUCCESS: {e}")))?;
+    Ok(())
+}
+
+fn read_fpgrowth_itemsets(root: &std::path::Path) -> Result<LoadedFpgrowth, FPGrowthError> {
+    use arrow::array::{Array, Int64Array, ListArray};
+
+    let (uid, params, raw) =
+        crate::spark_ml_read_metadata_value(root, "org.apache.spark.ml.fpm.FPGrowthModel")
+            .map_err(FPGrowthError::Persistence)?;
+    let text = |key: &str| params.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+    let data_dir = root.join("data");
+    let mut data_files: Vec<_> = std::fs::read_dir(&data_dir)
+        .map_err(|e| FPGrowthError::Persistence(format!("read data dir: {e}")))?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().is_some_and(|ext| ext == "parquet")
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("part-"))
+        })
+        .collect();
+    data_files.sort();
+    let mut itemsets: Vec<(Vec<i64>, u64)> = Vec::new();
+    for data_path in &data_files {
+        let file = std::fs::File::open(data_path)
+            .map_err(|e| FPGrowthError::Persistence(format!("open data file: {e}")))?;
+        let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+            .map_err(|e| FPGrowthError::Persistence(format!("open parquet: {e}")))?;
+        for batch in reader
+            .build()
+            .map_err(|e| FPGrowthError::Persistence(format!("build parquet reader: {e}")))?
+        {
+            let batch =
+                batch.map_err(|e| FPGrowthError::Persistence(format!("read parquet: {e}")))?;
+            let items_index = batch
+                .schema()
+                .index_of("items")
+                .map_err(|e| FPGrowthError::Persistence(format!("missing items column: {e}")))?;
+            let items_list = batch
+                .column(items_index)
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .ok_or_else(|| FPGrowthError::Persistence("items is not a list".to_string()))?;
+            let freq_index = batch
+                .schema()
+                .index_of("freq")
+                .map_err(|e| FPGrowthError::Persistence(format!("missing freq column: {e}")))?;
+            let freqs = batch
+                .column(freq_index)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or_else(|| FPGrowthError::Persistence("freq is not Int64".to_string()))?;
+            for row in 0..batch.num_rows() {
+                let values = items_list.value(row);
+                let items: Vec<i64> = values
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .ok_or_else(|| {
+                        FPGrowthError::Persistence("items entries are not Int64".to_string())
+                    })?
+                    .values()
+                    .to_vec();
+                itemsets.push((items, freqs.value(row).max(0) as u64));
+            }
+        }
+    }
+    Ok(LoadedFpgrowth {
+        uid: if uid.is_empty() {
+            crate::string_indexer::generate_ml_uid("FPGrowth")
+        } else {
+            uid
+        },
+        itemsets,
+        transaction_count: raw
+            .get("numTrainingRecords")
+            .and_then(|v| v.as_i64())
+            .map(|v| v.max(0) as usize)
+            .unwrap_or(0),
+        items_col: text("itemsCol").unwrap_or_else(|| "items".to_string()),
+        prediction_col: text("predictionCol").unwrap_or_else(|| "prediction".to_string()),
+        min_confidence: params
+            .get("minConfidence")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.8),
+    })
 }

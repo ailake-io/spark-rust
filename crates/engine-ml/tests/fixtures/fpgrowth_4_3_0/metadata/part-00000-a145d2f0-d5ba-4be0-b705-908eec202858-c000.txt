@@ -1,0 +1,1 @@
+{"class":"org.apache.spark.ml.fpm.FPGrowthModel","timestamp":1797090646301,"sparkVersion":"4.3.0","uid":"FPGrowth_f6474b60879d","paramMap":{"itemsCol":"items","minConfidence":0.5,"minSupport":0.5,"predictionCol":"prediction"},"defaultParamMap":{"itemsCol":"items","minConfidence":0.8,"minSupport":0.3,"predictionCol":"prediction"},"numTrainingRecords":3}

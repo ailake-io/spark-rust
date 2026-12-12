@@ -1486,3 +1486,35 @@ fn stateless_transformer_persistence_round_trips_and_fixtures() {
     let loaded = engine_ml::SQLTransformer::load(fixture).unwrap();
     assert_eq!(loaded.uid(), "SQLTransformer_3a5f54d4d653");
 }
+
+#[test]
+fn fpgrowth_persistence_round_trip_and_spark_fixture() {
+    let transactions = vec![vec![1_i64, 2, 3], vec![1, 2, 4], vec![1, 3]];
+    let fitted = engine_ml::FPGrowth::new()
+        .with_min_support(0.5)
+        .unwrap()
+        .with_min_confidence(0.5)
+        .unwrap()
+        .fit(&transactions)
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("spark_rust_fpgrowth_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::FPGrowthModel::<i64>::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(loaded.freq_itemsets(), fitted.freq_itemsets());
+    assert_eq!(loaded.transaction_count(), 3);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fpgrowth_4_3_0");
+    let loaded = engine_ml::FPGrowthModel::<i64>::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "FPGrowth_f6474b60879d");
+    assert_eq!(loaded.transaction_count(), 3);
+    let itemsets: Vec<(Vec<i64>, u64)> = loaded
+        .freq_itemsets()
+        .iter()
+        .map(|itemset| (itemset.items.clone(), itemset.frequency))
+        .collect();
+    assert!(itemsets.contains(&(vec![1], 3)));
+    assert!(itemsets.contains(&(vec![1, 3], 2)) || itemsets.contains(&(vec![3, 1], 2)));
+}
