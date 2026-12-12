@@ -6317,17 +6317,41 @@ impl ConnectSession {
                             field.data_type().clone(),
                         );
                         let input_column = col(name);
-                        let input_without_nan = match field.data_type() {
-                            ArrowDataType::Float32 => datafusion::functions::math::nanvl()
-                                .call(vec![input_column, lit(ScalarValue::Float32(None))]),
-                            ArrowDataType::Float64 => datafusion::functions::math::nanvl()
-                                .call(vec![input_column, lit(ScalarValue::Float64(None))]),
-                            ArrowDataType::Float16 => datafusion::functions::math::nanvl()
-                                .call(vec![input_column, lit(ScalarValue::Float16(None))]),
-                            _ => input_column,
+                        // NOTE: nanvl(col, NULL) is simplified away by
+                        // DataFusion (nanvl(x, NULL) -> x), so express
+                        // "NaN counts as missing" with an explicit CASE.
+                        let expression = match field.data_type() {
+                            // isnan is safe for every numeric type (false
+                            // for ints/decimals); plan-time types can lag
+                            // runtime coercion, so don't restrict to floats.
+                            ArrowDataType::Int8
+                            | ArrowDataType::Int16
+                            | ArrowDataType::Int32
+                            | ArrowDataType::Int64
+                            | ArrowDataType::UInt8
+                            | ArrowDataType::UInt16
+                            | ArrowDataType::UInt32
+                            | ArrowDataType::UInt64
+                            | ArrowDataType::Float16
+                            | ArrowDataType::Float32
+                            | ArrowDataType::Float64
+                            | ArrowDataType::Decimal32(_, _)
+                            | ArrowDataType::Decimal64(_, _)
+                            | ArrowDataType::Decimal128(_, _)
+                            | ArrowDataType::Decimal256(_, _) => {
+                                let is_nan = datafusion::functions::math::isnan()
+                                    .call(vec![input_column.clone()]);
+                                Expr::Case(datafusion::logical_expr::Case::new(
+                                    None,
+                                    vec![(
+                                        Box::new(input_column.clone().is_null().or(is_nan)),
+                                        Box::new(cast_value.clone()),
+                                    )],
+                                    Some(Box::new(input_column)),
+                                ))
+                            }
+                            _ => scalar_functions::coalesce(vec![input_column, cast_value]),
                         };
-                        let expression =
-                            scalar_functions::coalesce(vec![input_without_nan, cast_value]);
                         query = query
                             .with_column(name, expression)
                             .map_err(ConnectError::Sql)?;
@@ -6386,16 +6410,38 @@ impl ConnectSession {
                             .expect("resolved NADrop field must exist");
                         let column =
                             Expr::Column(datafusion::common::Column::new_unqualified(name));
+                        // NOTE: nanvl(col, NULL) is simplified away by
+                        // DataFusion, so spell out "not null and not NaN".
                         let non_null = match field.data_type() {
-                            ArrowDataType::Float16 => datafusion::functions::math::nanvl()
-                                .call(vec![column, lit(ScalarValue::Float16(None))]),
-                            ArrowDataType::Float32 => datafusion::functions::math::nanvl()
-                                .call(vec![column, lit(ScalarValue::Float32(None))]),
-                            ArrowDataType::Float64 => datafusion::functions::math::nanvl()
-                                .call(vec![column, lit(ScalarValue::Float64(None))]),
-                            _ => column,
-                        }
-                        .is_not_null();
+                            // isnan is safe for every numeric type (false
+                            // for ints/decimals); plan-time types can lag
+                            // runtime coercion (e.g. Decimal128 -> Float64
+                            // in UNIONs), so don't restrict to floats.
+                            ArrowDataType::Int8
+                            | ArrowDataType::Int16
+                            | ArrowDataType::Int32
+                            | ArrowDataType::Int64
+                            | ArrowDataType::UInt8
+                            | ArrowDataType::UInt16
+                            | ArrowDataType::UInt32
+                            | ArrowDataType::UInt64
+                            | ArrowDataType::Float16
+                            | ArrowDataType::Float32
+                            | ArrowDataType::Float64
+                            | ArrowDataType::Decimal32(_, _)
+                            | ArrowDataType::Decimal64(_, _)
+                            | ArrowDataType::Decimal128(_, _)
+                            | ArrowDataType::Decimal256(_, _) => {
+                                datafusion::logical_expr::binary_expr(
+                                    column.clone().is_not_null(),
+                                    datafusion::logical_expr::Operator::And,
+                                    Expr::Not(Box::new(
+                                        datafusion::functions::math::isnan().call(vec![column]),
+                                    )),
+                                )
+                            }
+                            _ => column.is_not_null(),
+                        };
                         count
                             + datafusion::logical_expr::expr_fn::cast(
                                 non_null,
@@ -6403,7 +6449,8 @@ impl ConnectSession {
                             )
                     });
                     let condition = non_null_count.gt_eq(lit(i64::from(threshold)));
-                    query.filter(condition).map_err(ConnectError::Sql)
+                    let filtered = query.filter(condition).map_err(ConnectError::Sql)?;
+                    Ok(filtered)
                 }
                 Some(proto::relation::RelType::Replace(replace)) => {
                     let input = replace.input.as_ref().ok_or_else(|| {

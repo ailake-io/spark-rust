@@ -17822,6 +17822,7 @@ impl NativeSession {
             left_right::LeftRightFunction::right(),
         ));
         context.register_udf(ScalarUDF::new_from_impl(ContainsFunction::new()));
+        context.deregister_udf("substring_index");
         context.register_udf(ScalarUDF::new_from_impl(SubstringIndexFunction::new()));
         context.register_udf(ScalarUDF::new_from_impl(InstrFunction::new()));
         context.register_udf(ScalarUDF::new_from_impl(SearchPositionFunction::new(
@@ -18001,6 +18002,7 @@ impl NativeSession {
         context.register_udf(ScalarUDF::new_from_impl(
             array_union::ArrayUnionFunction::new(),
         ));
+        context.deregister_udf("array_remove");
         context.register_udf(ScalarUDF::new_from_impl(SparkArrayRemoveFunction::new()));
         context.deregister_udf("array_repeat");
         context.register_udf(ScalarUDF::new_from_impl(
@@ -18010,8 +18012,11 @@ impl NativeSession {
         context.register_udf(ScalarUDF::new_from_impl(
             array_join::ArrayJoinFunction::new(),
         ));
+        context.deregister_udf("array_append");
         context.register_udf(ScalarUDF::new_from_impl(SparkArrayAppendFunction::new()));
+        context.deregister_udf("array_prepend");
         context.register_udf(ScalarUDF::new_from_impl(SparkArrayPrependFunction::new()));
+        context.deregister_udf("array_insert");
         context.register_udf(ScalarUDF::new_from_impl(SparkArrayInsertFunction::new()));
         context.deregister_udf("array_position");
         context.register_udf(ScalarUDF::new_from_impl(SparkArrayPositionFunction::new(
@@ -18227,6 +18232,21 @@ impl NativeSession {
                 .as_ref()
                 .map(|timezone| timezone.as_str().to_owned());
             let function = date_trunc::udf(Arc::clone(&self.timestamp_type_ntz), session_timezone);
+            return Ok(function.call(arguments));
+        }
+        // Same registry-rebuild nondeterminism as date_trunc: DF defaults
+        // (element-first array_prepend) can overwrite our Spark-order
+        // registrations, so build the Spark providers directly.
+        if name == "array_prepend" {
+            let function = ScalarUDF::new_from_impl(SparkArrayPrependFunction::new());
+            return Ok(function.call(arguments));
+        }
+        if name == "array_append" {
+            let function = ScalarUDF::new_from_impl(SparkArrayAppendFunction::new());
+            return Ok(function.call(arguments));
+        }
+        if name == "substring_index" {
+            let function = ScalarUDF::new_from_impl(SubstringIndexFunction::new());
             return Ok(function.call(arguments));
         }
         if let Ok(function) = self.context.udf(name) {

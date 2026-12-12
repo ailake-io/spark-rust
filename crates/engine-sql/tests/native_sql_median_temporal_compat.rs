@@ -276,10 +276,12 @@ async fn median_temporal_ignores_nulls_and_returns_typed_null_for_empty_input() 
         .collect()
         .await
         .expect("empty TIME median should execute");
-    // Bare CAST(NULL AS TIME) keeps DataFusion's default TIME precision.
+    // Bare CAST(NULL AS TIME) is rewritten through
+    // spark_time_microsecond (Spark TIME precision), so the median
+    // output type is Time64(Microsecond) even for empty input.
     assert_eq!(
         empty[0].column(0).data_type(),
-        &DataType::Time64(TimeUnit::Nanosecond)
+        &DataType::Time64(TimeUnit::Microsecond)
     );
     assert!(empty[0].column(0).is_null(0));
 }
