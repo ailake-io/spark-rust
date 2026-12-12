@@ -52,6 +52,7 @@ mod sql_transformer;
 mod statistics;
 mod stop_words_remover;
 mod string_indexer;
+mod target_encoder;
 mod text_features;
 mod univariate_feature_selector;
 mod variance_threshold_selector;
@@ -135,12 +136,17 @@ pub use regression_evaluator::{RegressionEvaluatorError, RegressionMetric, Regre
 pub use robust_scaler::{RobustScaler, RobustScalerError, RobustScalerModel};
 pub use sql_transformer::{SQLTransformer, SqlTransformerError};
 pub use statistics::{
-    CorrelationMethod, MultivariateStatisticalSummary, Statistics, StatisticsError,
+    ChiSquareTestResult, CorrelationMethod, KsDistribution, KsTestResult,
+    MultivariateStatisticalSummary, Statistics, StatisticsError, SummarizerMetric,
+    SummarizerResult,
 };
 pub use stop_words_remover::{StopWordsRemover, StopWordsRemoverError};
 pub use string_indexer::{
     StringIndexer, StringIndexerError, StringIndexerHandleInvalid, StringIndexerModel,
     StringIndexerOrder,
+};
+pub use target_encoder::{
+    TargetEncoder, TargetEncoderError, TargetEncoderHandleInvalid, TargetEncoderModel, TargetType,
 };
 pub use text_features::{NGram, TextFeatureError, Tokenizer};
 pub use univariate_feature_selector::{

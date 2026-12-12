@@ -186,6 +186,209 @@ impl Statistics {
         })
     }
 
+    /// Spark MLlib `Summarizer`: select named per-column metrics over a
+    /// vector batch. `count` is the sample count; other metrics are
+    /// per-feature vectors. Variance is the unbiased sample variance.
+    pub fn summarize(
+        vectors: &[MlVector],
+        metrics: &[SummarizerMetric],
+    ) -> Result<SummarizerResult, StatisticsError> {
+        let summary = Self::col_stats(vectors)?;
+        let mut values = std::collections::BTreeMap::new();
+        for metric in metrics {
+            let vector = match metric {
+                SummarizerMetric::Count => continue,
+                SummarizerMetric::Mean => summary.mean.clone(),
+                SummarizerMetric::Variance => summary.variance.clone(),
+                SummarizerMetric::Stddev => summary.variance.iter().map(|v| v.sqrt()).collect(),
+                SummarizerMetric::Min => summary.min.clone(),
+                SummarizerMetric::Max => summary.max.clone(),
+                SummarizerMetric::Sum => summary
+                    .mean
+                    .iter()
+                    .map(|mean| mean * summary.count as f64)
+                    .collect(),
+                SummarizerMetric::NormL1 => summary.norm_l1.clone(),
+                SummarizerMetric::NormL2 => summary.norm_l2.clone(),
+                SummarizerMetric::NumNonzeros => {
+                    summary.num_nonzeros.iter().map(|v| *v as f64).collect()
+                }
+            };
+            values.insert(metric.name().to_string(), vector);
+        }
+        Ok(SummarizerResult {
+            count: summary.count,
+            values,
+        })
+    }
+
+    /// Spark MLlib `ChiSquareTest`: Pearson chi-square independence test
+    /// of each feature against the label. P-values come from the
+    /// regularized upper incomplete gamma function.
+    pub fn chi_square_test(
+        vectors: &[MlVector],
+        labels: &[f64],
+    ) -> Result<ChiSquareTestResult, StatisticsError> {
+        if vectors.len() != labels.len() {
+            return Err(StatisticsError::PairCountMismatch {
+                left: vectors.len(),
+                right: labels.len(),
+            });
+        }
+        let first = vectors.first().ok_or(StatisticsError::EmptyInput)?;
+        let dimension = first.size();
+        if dimension == 0 {
+            return Err(StatisticsError::NoFeatures);
+        }
+        for (sample, vector) in vectors.iter().enumerate() {
+            if vector.size() != dimension {
+                return Err(StatisticsError::DimensionMismatch {
+                    sample,
+                    expected: dimension,
+                    actual: vector.size(),
+                });
+            }
+        }
+        let mut distinct_labels: Vec<f64> = Vec::new();
+        for label in labels {
+            if !distinct_labels
+                .iter()
+                .any(|v| v.total_cmp(label) == std::cmp::Ordering::Equal)
+            {
+                distinct_labels.push(*label);
+            }
+        }
+        distinct_labels.sort_by(|a, b| a.total_cmp(b));
+
+        let mut statistics = Vec::with_capacity(dimension);
+        let mut p_values = Vec::with_capacity(dimension);
+        let mut degrees_of_freedom = Vec::with_capacity(dimension);
+        let n = vectors.len() as f64;
+        for feature in 0..dimension {
+            let mut categories: Vec<f64> = Vec::new();
+            for vector in vectors {
+                let value = match vector {
+                    MlVector::Dense(values) => values[feature],
+                    MlVector::Sparse(sparse) => sparse
+                        .indices()
+                        .binary_search(&feature)
+                        .map(|pos| sparse.values()[pos])
+                        .unwrap_or(0.0),
+                };
+                if !categories
+                    .iter()
+                    .any(|v: &f64| v.total_cmp(&value) == std::cmp::Ordering::Equal)
+                {
+                    categories.push(value);
+                }
+            }
+            categories.sort_by(|a, b| a.total_cmp(b));
+            let rows = categories.len();
+            let cols = distinct_labels.len();
+            let mut contingency = vec![vec![0.0_f64; cols]; rows];
+            for (vector, label) in vectors.iter().zip(labels) {
+                let value = match vector {
+                    MlVector::Dense(values) => values[feature],
+                    MlVector::Sparse(sparse) => sparse
+                        .indices()
+                        .binary_search(&feature)
+                        .map(|pos| sparse.values()[pos])
+                        .unwrap_or(0.0),
+                };
+                let r = categories
+                    .iter()
+                    .position(|v| v.total_cmp(&value) == std::cmp::Ordering::Equal)
+                    .unwrap();
+                let c = distinct_labels
+                    .iter()
+                    .position(|v| v.total_cmp(label) == std::cmp::Ordering::Equal)
+                    .unwrap();
+                contingency[r][c] += 1.0;
+            }
+            let row_totals: Vec<f64> = contingency.iter().map(|row| row.iter().sum()).collect();
+            let col_totals: Vec<f64> = (0..cols)
+                .map(|c| contingency.iter().map(|row| row[c]).sum())
+                .collect();
+            let mut stat = 0.0_f64;
+            for r in 0..rows {
+                for c in 0..cols {
+                    let expected = row_totals[r] * col_totals[c] / n;
+                    if expected > 0.0 {
+                        let diff = contingency[r][c] - expected;
+                        stat += diff * diff / expected;
+                    }
+                }
+            }
+            let dof = if rows > 1 && cols > 1 {
+                (rows - 1) * (cols - 1)
+            } else {
+                0
+            };
+            let p_value = if dof == 0 {
+                1.0
+            } else {
+                gamma_q(dof as f64 / 2.0, stat / 2.0)
+            };
+            statistics.push(stat);
+            p_values.push(p_value);
+            degrees_of_freedom.push(dof);
+        }
+        Ok(ChiSquareTestResult {
+            p_values,
+            degrees_of_freedom,
+            statistics,
+        })
+    }
+
+    /// Spark MLlib `KolmogorovSmirnovTest`: one-sample KS test of the
+    /// sample against a theoretical distribution. The p-value uses the
+    /// standard asymptotic Kolmogorov distribution.
+    pub fn kolmogorov_smirnov_test(
+        samples: &[f64],
+        distribution: KsDistribution,
+    ) -> Result<KsTestResult, StatisticsError> {
+        if samples.is_empty() {
+            return Err(StatisticsError::EmptyInput);
+        }
+        for (index, value) in samples.iter().enumerate() {
+            if !value.is_finite() {
+                return Err(StatisticsError::DimensionMismatch {
+                    sample: index,
+                    expected: 0,
+                    actual: 0,
+                });
+            }
+        }
+        let mut sorted: Vec<f64> = samples.to_vec();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let n = sorted.len() as f64;
+        let mut statistic = 0.0_f64;
+        for (i, value) in sorted.iter().enumerate() {
+            let cdf = distribution.cdf(*value);
+            let d_plus = (i as f64 + 1.0) / n - cdf;
+            let d_minus = cdf - i as f64 / n;
+            statistic = statistic.max(d_plus.max(d_minus));
+        }
+        let lambda = (n.sqrt() + 0.12 + 0.11 / n.sqrt()) * statistic;
+        let mut p_value = 0.0_f64;
+        if lambda > 0.0 {
+            let mut term_sign = 1.0_f64;
+            let mut sum = 0.0_f64;
+            for k in 1..=100 {
+                let term = 2.0 * (-2.0 * (k as f64).powi(2) * lambda * lambda).exp();
+                sum += term_sign * term;
+                if term.abs() < 1e-15 {
+                    break;
+                }
+                term_sign = -term_sign;
+            }
+            p_value = sum.clamp(0.0, 1.0);
+        } else {
+            p_value = 1.0;
+        }
+        Ok(KsTestResult { p_value, statistic })
+    }
+
     /// Computes a column-wise correlation matrix. Spearman ranks each column
     /// pair independently, bounding temporary memory to O(sample count).
     pub fn corr(
@@ -362,4 +565,183 @@ fn compare_values(left: f64, right: f64) -> std::cmp::Ordering {
         (false, false) if left == right => std::cmp::Ordering::Equal,
         (false, false) => left.total_cmp(&right),
     }
+}
+
+/// A metric selectable through Spark's `Summarizer`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SummarizerMetric {
+    Count,
+    Mean,
+    Variance,
+    Stddev,
+    Min,
+    Max,
+    Sum,
+    NormL1,
+    NormL2,
+    NumNonzeros,
+}
+
+impl SummarizerMetric {
+    pub fn name(&self) -> &'static str {
+        match self {
+            SummarizerMetric::Count => "count",
+            SummarizerMetric::Mean => "mean",
+            SummarizerMetric::Variance => "variance",
+            SummarizerMetric::Stddev => "stddev",
+            SummarizerMetric::Min => "min",
+            SummarizerMetric::Max => "max",
+            SummarizerMetric::Sum => "sum",
+            SummarizerMetric::NormL1 => "normL1",
+            SummarizerMetric::NormL2 => "normL2",
+            SummarizerMetric::NumNonzeros => "numNonzeros",
+        }
+    }
+}
+
+/// Result of `Summarizer`: scalar count plus per-feature metric vectors.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SummarizerResult {
+    pub count: u64,
+    pub values: std::collections::BTreeMap<String, Vec<f64>>,
+}
+
+/// Result of Spark's chi-square independence test (per feature).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChiSquareTestResult {
+    pub p_values: Vec<f64>,
+    pub degrees_of_freedom: Vec<usize>,
+    pub statistics: Vec<f64>,
+}
+
+/// Theoretical distributions for the one-sample KS test (Spark names).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum KsDistribution {
+    Normal { mean: f64, sigma: f64 },
+    Uniform { min: f64, max: f64 },
+    Exponential { mean: f64 },
+    Logistic { location: f64, scale: f64 },
+    Cauchy { location: f64, scale: f64 },
+}
+
+impl KsDistribution {
+    pub fn cdf(&self, x: f64) -> f64 {
+        match *self {
+            KsDistribution::Normal { mean, sigma } => normal_cdf((x - mean) / sigma),
+            KsDistribution::Uniform { min, max } => {
+                if x <= min {
+                    0.0
+                } else if x >= max {
+                    1.0
+                } else {
+                    (x - min) / (max - min)
+                }
+            }
+            KsDistribution::Exponential { mean } => {
+                if x <= 0.0 {
+                    0.0
+                } else {
+                    1.0 - (-x / mean).exp()
+                }
+            }
+            KsDistribution::Logistic { location, scale } => {
+                1.0 / (1.0 + (-(x - location) / scale).exp())
+            }
+            KsDistribution::Cauchy { location, scale } => {
+                0.5 + ((x - location) / scale).atan() / std::f64::consts::PI
+            }
+        }
+    }
+}
+
+fn normal_cdf(z: f64) -> f64 {
+    // Phi(z) = 0.5 * erfc(-z/sqrt(2)) and erfc(y) = Q(1/2, y^2).
+    let tail = 0.5 * gamma_q(0.5, z * z / 2.0);
+    if z >= 0.0 { 1.0 - tail } else { tail }
+}
+
+/// Regularized upper incomplete gamma Q(a, x) (Numerical Recipes
+/// series/continued-fraction evaluation).
+pub(crate) fn gamma_q(a: f64, x: f64) -> f64 {
+    if x <= 0.0 {
+        return 1.0;
+    }
+    if a <= 0.0 {
+        return 0.0;
+    }
+    let log_factor = -x + a * x.ln() - ln_gamma(a);
+    let result = if x < a + 1.0 {
+        // Series for P(a, x); Q = 1 - P.
+        let mut ap = a;
+        let mut sum = 1.0 / a;
+        let mut delta = sum;
+        for _ in 0..1000 {
+            ap += 1.0;
+            delta *= x / ap;
+            sum += delta;
+            if delta.abs() < sum.abs() * 1e-15 {
+                break;
+            }
+        }
+        1.0 - sum * log_factor.exp()
+    } else {
+        // Continued fraction for Q(a, x) directly.
+        let mut b = x + 1.0 - a;
+        let mut c = 1.0 / 1e-300;
+        let mut d = 1.0 / b;
+        let mut h = d;
+        for i in 1..=1000 {
+            let an = -(i as f64) * (i as f64 - a);
+            b += 2.0;
+            d = an * d + b;
+            if d.abs() < 1e-300 {
+                d = 1e-300;
+            }
+            c = b + an / c;
+            if c.abs() < 1e-300 {
+                c = 1e-300;
+            }
+            d = 1.0 / d;
+            let delta = d * c;
+            h *= delta;
+            if (delta - 1.0).abs() < 1e-15 {
+                break;
+            }
+        }
+        log_factor.exp() * h
+    };
+    result.clamp(0.0, 1.0)
+}
+
+fn ln_gamma(x: f64) -> f64 {
+    // Lanczos approximation (g = 7, n = 9).
+    const COEFF: [f64; 9] = [
+        0.99999999999980993,
+        676.5203681218851,
+        -1259.1392167224028,
+        771.32342877765313,
+        -176.61502916214059,
+        12.507343278686905,
+        -0.13857109526572012,
+        9.9843695780195716e-6,
+        1.5056327351493116e-7,
+    ];
+    if x < 0.5 {
+        (std::f64::consts::PI / (std::f64::consts::PI * x).sin()).ln() - ln_gamma(1.0 - x)
+    } else {
+        let x = x - 1.0;
+        let mut sum = COEFF[0];
+        for (i, coeff) in COEFF.iter().enumerate().skip(1) {
+            sum += coeff / (x + i as f64);
+        }
+        let t = x + 7.5;
+        0.5 * (2.0 * std::f64::consts::PI).ln() + (x + 0.5) * t.ln() - t + sum.ln()
+    }
+}
+
+/// Result of a one-sample Kolmogorov-Smirnov test.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KsTestResult {
+    pub p_value: f64,
+    pub statistic: f64,
 }

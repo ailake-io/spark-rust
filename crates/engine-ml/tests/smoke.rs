@@ -1545,3 +1545,118 @@ fn isotonic_regression_persistence_round_trip_and_spark_fixture() {
     assert_eq!(loaded.predict(0.0), 1.0);
     assert_eq!(loaded.predict(99.0), 5.0);
 }
+
+#[test]
+fn statistics_summarize_chi_square_and_ks_match_spark() {
+    use engine_ml::{KsDistribution, Statistics, SummarizerMetric};
+    let vectors = [
+        dense(&[1.0, 0.0, 2.0]),
+        dense(&[1.0, 1.0, 2.0]),
+        dense(&[0.0, 3.0, 1.0]),
+        dense(&[0.0, 2.0, 1.0]),
+    ];
+    let summary = Statistics::summarize(
+        &vectors,
+        &[
+            SummarizerMetric::Count,
+            SummarizerMetric::Mean,
+            SummarizerMetric::Variance,
+            SummarizerMetric::Min,
+            SummarizerMetric::Max,
+            SummarizerMetric::Sum,
+        ],
+    )
+    .unwrap();
+    assert_eq!(summary.count, 4);
+    assert_eq!(summary.values["mean"], [0.5, 1.5, 1.5]);
+    assert_eq!(summary.values["sum"], [2.0, 6.0, 6.0]);
+    assert_eq!(summary.values["min"], [0.0, 0.0, 1.0]);
+    assert_eq!(summary.values["max"], [1.0, 3.0, 2.0]);
+    for (actual, expected) in
+        summary.values["variance"]
+            .iter()
+            .zip([1.0 / 3.0, 5.0 / 3.0, 1.0 / 3.0])
+    {
+        assert!((actual - expected).abs() < 1e-12, "{actual} != {expected}");
+    }
+
+    // Spark probe: statistics [4, 4, 4], dof [1, 3, 1],
+    // pValues [0.0455, 0.2615, 0.0455].
+    let labels = [0.0, 0.0, 1.0, 1.0];
+    let chi = Statistics::chi_square_test(&vectors, &labels).unwrap();
+    assert_eq!(chi.statistics, [4.0, 4.0, 4.0]);
+    assert_eq!(chi.degrees_of_freedom, [1, 3, 1]);
+    let expected_p = [0.04550026389635842, 0.2614641294492436, 0.04550026389635842];
+    for (actual, expected) in chi.p_values.iter().zip(expected_p) {
+        assert!((actual - expected).abs() < 1e-9, "{actual} != {expected}");
+    }
+
+    // Spark probe: KS statistic 0.8772498680518208 for samples 0..20 vs norm.
+    let samples: Vec<f64> = (0..20).map(|v| v as f64).collect();
+    let ks = Statistics::kolmogorov_smirnov_test(
+        &samples,
+        KsDistribution::Normal {
+            mean: 0.0,
+            sigma: 1.0,
+        },
+    )
+    .unwrap();
+    assert!(
+        (ks.statistic - 0.8772498680518208).abs() < 1e-12,
+        "{}",
+        ks.statistic
+    );
+    assert!(ks.p_value.abs() < 1e-9, "{}", ks.p_value);
+}
+
+#[test]
+fn target_encoder_persistence_round_trip_and_spark_fixture() {
+    let rows: Vec<(Vec<f64>, f64)> = vec![
+        (vec![1.0], 1.0),
+        (vec![1.0], 3.0),
+        (vec![2.0], 10.0),
+        (vec![2.0], 20.0),
+        (vec![3.0], 5.0),
+    ];
+    let fitted = engine_ml::TargetEncoder::new()
+        .with_input_cols(vec!["cat".to_string()])
+        .with_output_cols(vec!["enc".to_string()])
+        .with_target_type(engine_ml::TargetType::Continuous)
+        .fit(&rows)
+        .unwrap();
+    // Smoothing is applied at transform time over raw stored means.
+    let smoothed = engine_ml::TargetEncoder::new()
+        .with_input_cols(vec!["cat".to_string()])
+        .with_output_cols(vec!["enc".to_string()])
+        .with_target_type(engine_ml::TargetType::Continuous)
+        .with_smoothing(10.0)
+        .unwrap()
+        .fit(&rows)
+        .unwrap();
+    assert!((smoothed.transform(&[1.0]).unwrap()[0] - 6.833333333333333).abs() < 1e-12);
+    assert!((smoothed.transform(&[2.0]).unwrap()[0] - 9.0).abs() < 1e-12);
+    assert!((smoothed.transform(&[3.0]).unwrap()[0] - 7.545454545454546).abs() < 1e-12);
+    assert_eq!(fitted.transform(&[1.0]).unwrap(), [2.0]);
+    assert_eq!(fitted.transform(&[2.0]).unwrap(), [15.0]);
+    let dir = std::env::temp_dir().join(format!(
+        "spark_rust_target_encoder_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::TargetEncoderModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(loaded.transform(&[3.0]).unwrap(), [5.0]);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/target_encoder_4_3_0"
+    );
+    let loaded = engine_ml::TargetEncoderModel::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "TargetEncoder_272858851bee");
+    assert_eq!(loaded.target_type(), engine_ml::TargetType::Continuous);
+    assert_eq!(loaded.transform(&[1.0]).unwrap(), [2.0]);
+    assert_eq!(loaded.transform(&[2.0]).unwrap(), [15.0]);
+    assert_eq!(loaded.transform(&[3.0]).unwrap(), [5.0]);
+}
