@@ -261,6 +261,50 @@ struct CachedRelation {
     durable_checkpoint_path: Option<PathBuf>,
 }
 
+/// One V2 partitioning bucket transform (`bucket(n, col)`), resolved to a
+/// computed hash column internally but written as `<col>_bucket(<id>)`
+/// directory segments on path writes (Spark layout).
+#[derive(Clone, Debug)]
+struct V2Bucket {
+    source: String,
+    num_buckets: i32,
+    computed_col: String,
+}
+
+/// One resolved V2 partitioning segment, in `partitionedBy` order.
+#[derive(Clone, Debug)]
+enum V2Segment {
+    Column(String),
+    Bucket(V2Bucket),
+}
+
+struct ResolvedV2Partitioning {
+    relation: proto::Relation,
+    segments: Vec<V2Segment>,
+}
+
+impl ResolvedV2Partitioning {
+    fn buckets(&self) -> Vec<&V2Bucket> {
+        self.segments
+            .iter()
+            .filter_map(|seg| match seg {
+                V2Segment::Bucket(bucket) => Some(bucket),
+                V2Segment::Column(_) => None,
+            })
+            .collect()
+    }
+
+    fn plain_columns(&self) -> Vec<String> {
+        self.segments
+            .iter()
+            .filter_map(|seg| match seg {
+                V2Segment::Column(name) => Some(name.clone()),
+                V2Segment::Bucket(_) => None,
+            })
+            .collect()
+    }
+}
+
 impl ConnectSession {
     pub fn new() -> Self {
         Self {
@@ -1117,13 +1161,38 @@ impl ConnectSession {
                 "clusterBy is not supported by the native table writer yet".into(),
             ));
         }
-        let (input_relation, partitioning_columns) = self.resolve_v2_partitioning(write).await?;
+        let resolved = self.resolve_v2_partitioning(write).await?;
+        let buckets = resolved.buckets();
+        let (input_relation, partitioning_columns, bucket_by) = if buckets.len() > 1 {
+            return Err(ConnectError::UnsupportedPlan(
+                "multiple bucket partitioning transforms are not supported by the native table writer yet"
+                    .into(),
+            ));
+        } else if let Some(bucket) = buckets.first() {
+            // Strip the computed bucket-id column and route through the
+            // legacy bucket_by machinery (Spark bucketed table files).
+            let stripped = self
+                .strip_relation_columns(resolved.relation.clone(), &[bucket.computed_col.clone()])
+                .await?;
+            (
+                stripped,
+                resolved.plain_columns(),
+                Some(proto::write_operation::BucketBy {
+                    num_buckets: bucket.num_buckets,
+                    bucket_column_names: vec![bucket.source.clone()],
+                    ..Default::default()
+                }),
+            )
+        } else {
+            (resolved.relation.clone(), resolved.plain_columns(), None)
+        };
         let legacy = proto::WriteOperation {
             input: Some(input_relation),
             source: write.provider.clone(),
             mode: save_mode as i32,
             partitioning_columns,
             options: write.options.clone(),
+            bucket_by,
             ..Default::default()
         };
         self.save_as_table(&legacy, save_mode, &database, &name)
@@ -1217,16 +1286,21 @@ impl ConnectSession {
                 ));
             }
         };
-        let (input_relation, partitioning_columns) = self.resolve_v2_partitioning(write).await?;
+        let resolved = self.resolve_v2_partitioning(write).await?;
+        if !resolved.buckets().is_empty() {
+            return self
+                .execute_bucketed_path_write_v2(write, &resolved, save_mode)
+                .await;
+        }
         let legacy_write = proto::WriteOperation {
-            input: Some(input_relation),
+            input: Some(resolved.relation.clone()),
             source: write.provider.clone(),
             save_type: Some(proto::write_operation::SaveType::Path(
                 write.table_name.clone(),
             )),
             mode: save_mode as i32,
             sort_column_names: Vec::new(),
-            partitioning_columns,
+            partitioning_columns: resolved.plain_columns(),
             bucket_by: None,
             options: HashMap::new(),
             clustering_columns: Vec::new(),
@@ -1242,9 +1316,17 @@ impl ConnectSession {
     async fn resolve_v2_partitioning(
         &self,
         write: &proto::WriteOperationV2,
-    ) -> Result<(proto::Relation, Vec<String>), ConnectError> {
-        let mut names: Vec<String> = Vec::new();
-        let mut transforms: Vec<(String, String, String)> = Vec::new();
+    ) -> Result<ResolvedV2Partitioning, ConnectError> {
+        enum V2Transform {
+            Extract {
+                fn_name: String,
+                source: String,
+                computed: String,
+            },
+            Bucket(V2Bucket),
+        }
+        let mut segments: Vec<V2Segment> = Vec::new();
+        let mut transforms: Vec<V2Transform> = Vec::new();
         for expression in &write.partitioning_columns {
             match expression.expr_type.as_ref() {
                 Some(proto::expression::ExprType::UnresolvedFunction(function))
@@ -1280,18 +1362,67 @@ impl ConnectSession {
                         .unwrap_or(&attribute.unparsed_identifier)
                         .trim_matches('`')
                         .to_string();
-                    transforms.push((fn_name, source, computed.clone()));
-                    names.push(computed);
+                    transforms.push(V2Transform::Extract {
+                        fn_name,
+                        source,
+                        computed: computed.clone(),
+                    });
+                    segments.push(V2Segment::Column(computed));
                 }
                 Some(proto::expression::ExprType::UnresolvedFunction(function))
                     if function.function_name.eq_ignore_ascii_case("bucket") =>
                 {
-                    return Err(ConnectError::UnsupportedPlan(
-                        "bucket partitioning transform is not supported by the native writer yet"
-                            .into(),
-                    ));
+                    let mut num_buckets: Option<i32> = None;
+                    let mut source: Option<String> = None;
+                    for argument in &function.arguments {
+                        match argument.expr_type.as_ref() {
+                            Some(proto::expression::ExprType::Literal(literal)) => {
+                                match literal.literal_type.as_ref() {
+                                    Some(proto::expression::literal::LiteralType::Integer(
+                                        value,
+                                    )) => {
+                                        num_buckets = Some(*value);
+                                    }
+                                    Some(proto::expression::literal::LiteralType::Long(value)) => {
+                                        num_buckets = i32::try_from(*value).ok();
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Some(proto::expression::ExprType::UnresolvedAttribute(attribute)) => {
+                                source = Some(
+                                    attribute
+                                        .unparsed_identifier
+                                        .rsplit('.')
+                                        .next()
+                                        .unwrap_or(&attribute.unparsed_identifier)
+                                        .trim_matches('`')
+                                        .to_string(),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    let (Some(num_buckets), Some(source)) = (num_buckets, source) else {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "bucket partitioning transform requires (numBuckets, column)".into(),
+                        ));
+                    };
+                    if !(1..=100_000).contains(&num_buckets) {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "[INVALID_BUCKET_COUNT] Number of buckets should be greater than 0. Got `{num_buckets}`."
+                        )));
+                    }
+                    let computed_col = format!("__spark_bucket_{source}");
+                    let bucket = V2Bucket {
+                        source,
+                        num_buckets,
+                        computed_col,
+                    };
+                    transforms.push(V2Transform::Bucket(bucket.clone()));
+                    segments.push(V2Segment::Bucket(bucket));
                 }
-                _ => names.push(connect_named_column(expression)?),
+                _ => segments.push(V2Segment::Column(connect_named_column(expression)?)),
             }
         }
         let Some(input) = write.input.clone() else {
@@ -1300,32 +1431,83 @@ impl ConnectSession {
             ));
         };
         if transforms.is_empty() {
-            return Ok((input, names));
+            return Ok(ResolvedV2Partitioning {
+                relation: input,
+                segments,
+            });
         }
         let mut query = self.plan_relation(&input).await?;
-        for (fn_name, source, computed) in &transforms {
-            let column_expr = Expr::Column(datafusion::common::Column::new_unqualified(source));
-            // Partitioning transforms share semantics with the
-            // extraction functions (years == year, etc.).
-            let extract_name = match fn_name.as_str() {
-                "years" => "year",
-                "months" => "month",
-                "days" => "day",
-                _ => "hour",
-            };
-            let expr = self
-                .sql
-                .call_native_function(extract_name, vec![column_expr])
-                .map_err(ConnectError::Sql)?;
-            query = query
-                .with_column(computed, expr)
-                .map_err(ConnectError::Sql)?;
+        for transform in &transforms {
+            if let V2Transform::Extract {
+                fn_name,
+                source,
+                computed,
+            } = transform
+            {
+                let column_expr = Expr::Column(datafusion::common::Column::new_unqualified(source));
+                // Partitioning transforms share semantics with the
+                // extraction functions (years == year, etc.).
+                let extract_name = match fn_name.as_str() {
+                    "years" => "year",
+                    "months" => "month",
+                    "days" => "day",
+                    _ => "hour",
+                };
+                let expr = self
+                    .sql
+                    .call_native_function(extract_name, vec![column_expr])
+                    .map_err(ConnectError::Sql)?;
+                query = query
+                    .with_column(computed, expr)
+                    .map_err(ConnectError::Sql)?;
+            }
         }
         let schema = query.arrow_schema();
         let batches = query.collect().await.map_err(ConnectError::Sql)?;
+        let bucket_specs: Vec<&V2Bucket> = transforms
+            .iter()
+            .filter_map(|t| match t {
+                V2Transform::Bucket(bucket) => Some(bucket),
+                V2Transform::Extract { .. } => None,
+            })
+            .collect();
+        let (schema, batches) = if bucket_specs.is_empty() {
+            (schema, batches)
+        } else {
+            // Append computed bucket-id columns: Spark HashPartitioning
+            // semantics, Pmod(Murmur3Hash(col, seed=42), numBuckets).
+            use datafusion::arrow::array::Int32Array;
+            let mut fields: Vec<Field> =
+                schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+            for bucket in &bucket_specs {
+                fields.push(Field::new(
+                    bucket.computed_col.clone(),
+                    ArrowDataType::Int32,
+                    false,
+                ));
+            }
+            let new_schema = Arc::new(Schema::new(fields));
+            let mut new_batches = Vec::with_capacity(batches.len());
+            for batch in &batches {
+                let mut columns: Vec<datafusion::arrow::array::ArrayRef> = batch.columns().to_vec();
+                for bucket in &bucket_specs {
+                    let index = schema.index_of(&bucket.source)?;
+                    let mut ids = Vec::with_capacity(batch.num_rows());
+                    for row in 0..batch.num_rows() {
+                        let scalar = ScalarValue::try_from_array(batch.column(index), row)
+                            .map_err(ConnectError::Sql)?;
+                        let hash = spark_murmur3_hash(&scalar, 42)?;
+                        ids.push(hash.rem_euclid(bucket.num_buckets));
+                    }
+                    columns.push(Arc::new(Int32Array::from(ids)));
+                }
+                new_batches.push(RecordBatch::try_new(Arc::clone(&new_schema), columns)?);
+            }
+            (new_schema, new_batches)
+        };
         let encoded = encode_batches(&schema, &batches)?;
-        Ok((
-            proto::Relation {
+        Ok(ResolvedV2Partitioning {
+            relation: proto::Relation {
                 common: None,
                 rel_type: Some(proto::relation::RelType::LocalRelation(
                     proto::LocalRelation {
@@ -1334,8 +1516,203 @@ impl ConnectSession {
                     },
                 )),
             },
-            names,
-        ))
+            segments,
+        })
+    }
+
+    /// Drop the named columns from a relation's batches and re-encode it
+    /// as a LocalRelation (used to strip computed bucket-id columns).
+    async fn strip_relation_columns(
+        &self,
+        relation: proto::Relation,
+        drop: &[String],
+    ) -> Result<proto::Relation, ConnectError> {
+        let query = self.plan_relation(&relation).await?;
+        let schema = query.arrow_schema();
+        let batches = query.collect().await.map_err(ConnectError::Sql)?;
+        let keep: Vec<usize> = schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| !drop.iter().any(|name| name == field.name()))
+            .map(|(index, _)| index)
+            .collect();
+        let new_schema = Arc::new(Schema::new(
+            keep.iter()
+                .map(|&i| schema.field(i).clone())
+                .collect::<Vec<_>>(),
+        ));
+        let mut new_batches = Vec::with_capacity(batches.len());
+        for batch in &batches {
+            let columns: Vec<datafusion::arrow::array::ArrayRef> =
+                keep.iter().map(|&i| batch.column(i).clone()).collect();
+            new_batches.push(RecordBatch::try_new(Arc::clone(&new_schema), columns)?);
+        }
+        let encoded = encode_batches(&new_schema, &new_batches)?;
+        Ok(proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::LocalRelation(
+                proto::LocalRelation {
+                    data: Some(encoded),
+                    schema: None,
+                },
+            )),
+        })
+    }
+
+    /// Path-based V2 write with `bucket(n, col)` transforms: rows are
+    /// routed into `<col>_bucket(<id>)` directories (Spark layout) with
+    /// the bucket-id columns dropped from the files. Parquet only.
+    async fn execute_bucketed_path_write_v2(
+        &self,
+        write: &proto::WriteOperationV2,
+        resolved: &ResolvedV2Partitioning,
+        save_mode: proto::write_operation::SaveMode,
+    ) -> Result<(), ConnectError> {
+        use proto::write_operation::SaveMode;
+        let provider = write.provider.as_deref().unwrap_or("").trim();
+        if !provider.is_empty() && !provider.eq_ignore_ascii_case("parquet") {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "bucket partitioning transform is supported for parquet path writes, got provider {provider:?}"
+            )));
+        }
+        let root = std::path::PathBuf::from(
+            write
+                .table_name
+                .strip_prefix("file://")
+                .unwrap_or(&write.table_name),
+        );
+        match save_mode {
+            SaveMode::ErrorIfExists => {
+                if root.exists()
+                    && std::fs::read_dir(&root)
+                        .map(|mut entries| entries.next().is_some())
+                        .unwrap_or(false)
+                {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "path already exists: {}",
+                        root.display()
+                    )));
+                }
+            }
+            SaveMode::Overwrite => {
+                if root.exists() {
+                    std::fs::remove_dir_all(&root).map_err(|e| {
+                        ConnectError::UnsupportedPlan(format!(
+                            "failed to remove existing path {}: {e}",
+                            root.display()
+                        ))
+                    })?;
+                }
+            }
+            _ => {}
+        }
+        let query = self.plan_relation(&resolved.relation).await?;
+        let schema = query.arrow_schema();
+        let batches = query.collect().await.map_err(ConnectError::Sql)?;
+        let buckets = resolved.buckets();
+        let computed_cols: Vec<String> = buckets.iter().map(|b| b.computed_col.clone()).collect();
+        let plain_cols = resolved.plain_columns();
+        // Materialize all batches concatenated for take() by global row id.
+        use datafusion::arrow::compute::{concat_batches, take};
+        let full = concat_batches(&schema, &batches)?;
+        let drop_names: std::collections::BTreeSet<&str> = computed_cols
+            .iter()
+            .map(|s| s.as_str())
+            .chain(plain_cols.iter().map(|s| s.as_str()))
+            .collect();
+        let keep: Vec<usize> = schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| !drop_names.contains(field.name().as_str()))
+            .map(|(index, _)| index)
+            .collect();
+        let out_schema = Arc::new(Schema::new(
+            keep.iter()
+                .map(|&i| schema.field(i).clone())
+                .collect::<Vec<_>>(),
+        ));
+        let mut row_offset = 0_u32;
+        // groups were built per-batch rows; rebuild global indices.
+        let mut groups: std::collections::BTreeMap<Vec<String>, Vec<u32>> =
+            std::collections::BTreeMap::new();
+        for batch in &batches {
+            for row in 0..batch.num_rows() {
+                let mut segments = Vec::with_capacity(resolved.segments.len());
+                for segment in &resolved.segments {
+                    match segment {
+                        V2Segment::Column(name) => {
+                            let index = schema.index_of(name)?;
+                            let scalar = ScalarValue::try_from_array(batch.column(index), row)
+                                .map_err(ConnectError::Sql)?;
+                            segments.push(format!("{name}={}", partition_dir_value(&scalar)));
+                        }
+                        V2Segment::Bucket(bucket) => {
+                            let index = schema.index_of(&bucket.computed_col)?;
+                            let scalar = ScalarValue::try_from_array(batch.column(index), row)
+                                .map_err(ConnectError::Sql)?;
+                            let id = match scalar {
+                                ScalarValue::Int32(Some(id)) => id,
+                                _ => {
+                                    return Err(ConnectError::UnsupportedPlan(
+                                        "bucket id column has unexpected type".into(),
+                                    ));
+                                }
+                            };
+                            segments.push(format!("{}_bucket({id})", bucket.source));
+                        }
+                    }
+                }
+                groups
+                    .entry(segments)
+                    .or_default()
+                    .push(row_offset + row as u32);
+            }
+            row_offset += batch.num_rows() as u32;
+        }
+        let io_error = |path: &std::path::Path, error: std::io::Error| {
+            ConnectError::UnsupportedPlan(format!(
+                "bucketed path write failed at {}: {error}",
+                path.display()
+            ))
+        };
+        for (segments, indices) in &groups {
+            let mut dir = root.clone();
+            for segment in segments {
+                dir.push(segment);
+            }
+            std::fs::create_dir_all(&dir).map_err(|e| io_error(&dir, e))?;
+            let indices_arr = UInt32Array::from(indices.clone());
+            let columns: Vec<datafusion::arrow::array::ArrayRef> = keep
+                .iter()
+                .map(|&i| take(full.column(i), &indices_arr, None))
+                .collect::<Result<Vec<_>, _>>()?;
+            let part = RecordBatch::try_new(Arc::clone(&out_schema), columns)?;
+            self.execute_write_operation(&proto::WriteOperation {
+                input: Some(proto::Relation {
+                    common: None,
+                    rel_type: Some(proto::relation::RelType::LocalRelation(
+                        proto::LocalRelation {
+                            data: Some(encode_batches(&out_schema, &[part])?),
+                            schema: None,
+                        },
+                    )),
+                }),
+                source: Some("parquet".to_string()),
+                save_type: Some(proto::write_operation::SaveType::Path(
+                    dir.to_string_lossy().into_owned(),
+                )),
+                mode: SaveMode::Overwrite as i32,
+                partitioning_columns: Vec::new(),
+                options: HashMap::new(),
+                ..Default::default()
+            })
+            .await?;
+        }
+        std::fs::create_dir_all(&root).map_err(|e| io_error(&root, e))?;
+        std::fs::write(root.join("_SUCCESS"), []).map_err(|e| io_error(&root, e))?;
+        Ok(())
     }
 
     fn current_database(&self) -> Result<String, ConnectError> {
@@ -10149,6 +10526,30 @@ fn range_keys_equal_at(
 /// previous hash as the next expression's seed. Values outside the primitive
 /// types implemented here are rejected rather than partitioned with a
 /// different hash than Spark.
+/// Hive-style partition directory value formatting (Spark uses
+/// `__HIVE_DEFAULT_PARTITION__` for nulls).
+fn partition_dir_value(value: &ScalarValue) -> String {
+    match value {
+        ScalarValue::Null => "__HIVE_DEFAULT_PARTITION__".to_string(),
+        ScalarValue::Boolean(Some(value)) => value.to_string(),
+        ScalarValue::Int8(Some(value)) => value.to_string(),
+        ScalarValue::Int16(Some(value)) => value.to_string(),
+        ScalarValue::Int32(Some(value)) => value.to_string(),
+        ScalarValue::Int64(Some(value)) => value.to_string(),
+        ScalarValue::UInt8(Some(value)) => value.to_string(),
+        ScalarValue::UInt16(Some(value)) => value.to_string(),
+        ScalarValue::UInt32(Some(value)) => value.to_string(),
+        ScalarValue::UInt64(Some(value)) => value.to_string(),
+        ScalarValue::Float32(Some(value)) => value.to_string(),
+        ScalarValue::Float64(Some(value)) => value.to_string(),
+        ScalarValue::Utf8(Some(value))
+        | ScalarValue::Utf8View(Some(value))
+        | ScalarValue::LargeUtf8(Some(value)) => value.clone(),
+        ScalarValue::Date32(Some(days)) => ScalarValue::Date32(Some(*days)).to_string(),
+        other => other.to_string(),
+    }
+}
+
 fn spark_murmur3_hash(value: &ScalarValue, seed: i32) -> Result<i32, ConnectError> {
     if value.is_null() {
         return Ok(seed);
@@ -10241,13 +10642,10 @@ fn spark_murmur3_hash_bytes(value: &[u8], seed: i32) -> i32 {
             spark_murmur3_mix_k1(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])),
         );
     }
-    let tail = chunks.remainder();
-    if !tail.is_empty() {
-        let mut last = 0_u32;
-        for (index, byte) in tail.iter().enumerate() {
-            last |= u32::from(*byte) << (index * 8);
-        }
-        hash ^= spark_murmur3_mix_k1(last);
+    // Spark's Murmur3_x86_32.hashUnsafeBytes mixes each tail byte
+    // individually (not the standard packed-tail of MurmurHash3 x86_32).
+    for byte in chunks.remainder() {
+        hash = spark_murmur3_mix_h1(hash, spark_murmur3_mix_k1(u32::from(*byte)));
     }
     spark_murmur3_fmix(hash, value.len() as u32) as i32
 }
