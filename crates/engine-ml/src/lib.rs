@@ -100,8 +100,8 @@ pub use count_vectorizer::{CountVectorizer, CountVectorizerError, CountVectorize
 pub use dataframe_ml::{
     DataFrameMlError, DataFramePipeline, DataFramePipelineModel, DfEstimator, DfTransformer,
     LinearRegressionEstimator, LogisticRegressionEstimator, MinMaxScalerEstimator, MlColumn,
-    MlDataFrame, NormalizerStage, PipelineStage, StandardScalerEstimator, StringIndexerEstimator,
-    VectorAssemblerStage,
+    MlDataFrame, NormalizerStage, PipelineStage, RFormulaEstimator, StandardScalerEstimator,
+    StringIndexerEstimator, VectorAssemblerStage,
 };
 pub use dct::{DCT, DCTError};
 pub use decision_tree::{

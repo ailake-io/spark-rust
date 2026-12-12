@@ -3027,3 +3027,50 @@ fn jpeg_decode_matches_ffmpeg_reference() {
         }
     }
 }
+
+#[test]
+fn rformula_dataframe_stage_end_to_end() {
+    use engine_ml::{DataFramePipeline, MlColumn, MlDataFrame, PipelineStage, RFormulaEstimator};
+    let df = MlDataFrame::new(vec![
+        (
+            "y".to_string(),
+            MlColumn::Utf8(vec![
+                Some("y1".to_string()),
+                Some("y2".to_string()),
+                Some("y1".to_string()),
+            ]),
+        ),
+        (
+            "x1".to_string(),
+            MlColumn::Float64(vec![Some(1.0), Some(2.0), Some(3.0)]),
+        ),
+        (
+            "cat".to_string(),
+            MlColumn::Utf8(vec![
+                Some("a".to_string()),
+                Some("b".to_string()),
+                Some("a".to_string()),
+            ]),
+        ),
+    ])
+    .unwrap();
+    let pipeline = DataFramePipeline::new(vec![PipelineStage::Estimator(Box::new(
+        RFormulaEstimator::new("y ~ x1 + cat + x1:cat"),
+    ))]);
+    let model = pipeline.fit(&df).unwrap();
+    let out = model.transform(&df).unwrap();
+    assert_eq!(
+        out.float_column("label").unwrap(),
+        &[Some(0.0), Some(1.0), Some(0.0)]
+    );
+    let features = out.vector_column("features").unwrap();
+    let actual: Vec<Vec<f64>> = features.iter().map(|v| v.to_dense()).collect();
+    assert_eq!(
+        actual,
+        [
+            vec![1.0, 1.0, 1.0, 0.0],
+            vec![2.0, 0.0, 0.0, 2.0],
+            vec![3.0, 1.0, 3.0, 0.0]
+        ]
+    );
+}

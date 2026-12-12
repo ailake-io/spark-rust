@@ -614,3 +614,120 @@ impl DfEstimator for LogisticRegressionEstimator {
         }))
     }
 }
+
+/// `RFormula` estimator stage (DataFrame surface over the typed-column core).
+pub struct RFormulaEstimator {
+    formula: String,
+    features_col: String,
+    label_col: String,
+}
+
+impl RFormulaEstimator {
+    pub fn new(formula: impl Into<String>) -> Self {
+        Self {
+            formula: formula.into(),
+            features_col: "features".to_string(),
+            label_col: "label".to_string(),
+        }
+    }
+
+    pub fn with_features_col(mut self, col: impl Into<String>) -> Self {
+        self.features_col = col.into();
+        self
+    }
+
+    pub fn with_label_col(mut self, col: impl Into<String>) -> Self {
+        self.label_col = col.into();
+        self
+    }
+}
+
+struct RFormulaStageModel {
+    model: crate::RFormulaModel,
+    features_col: String,
+    label_col: String,
+}
+
+impl Clone for RFormulaStageModel {
+    fn clone(&self) -> Self {
+        Self {
+            model: self.model.clone(),
+            features_col: self.features_col.clone(),
+            label_col: self.label_col.clone(),
+        }
+    }
+}
+
+impl std::fmt::Debug for RFormulaStageModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RFormulaStageModel")
+            .field("features_col", &self.features_col)
+            .field("label_col", &self.label_col)
+            .finish()
+    }
+}
+
+impl PartialEq for RFormulaStageModel {
+    fn eq(&self, other: &Self) -> bool {
+        self.model == other.model
+            && self.features_col == other.features_col
+            && self.label_col == other.label_col
+    }
+}
+
+fn formula_columns(
+    df: &MlDataFrame,
+) -> Result<Vec<(String, crate::FormulaColumn)>, DataFrameMlError> {
+    let mut out = Vec::with_capacity(df.column_names().len());
+    for name in df.column_names() {
+        let column = match df.column(name)? {
+            MlColumn::Float64(values) => crate::FormulaColumn::Numeric(values.clone()),
+            MlColumn::Utf8(values) => crate::FormulaColumn::Categorical(values.clone()),
+            MlColumn::Vector(_) => {
+                return Err(DataFrameMlError::WrongColumnType(
+                    "RFormula inputs must be numeric or string columns",
+                ));
+            }
+        };
+        out.push((name.to_string(), column));
+    }
+    Ok(out)
+}
+
+impl DfTransformer for RFormulaStageModel {
+    fn transform(&self, df: &MlDataFrame) -> Result<MlDataFrame, DataFrameMlError> {
+        let owned = formula_columns(df)?;
+        let refs: Vec<(&str, crate::FormulaColumn)> =
+            owned.iter().map(|(n, c)| (n.as_str(), c.clone())).collect();
+        let (features, labels) = self
+            .model
+            .transform(&refs)
+            .map_err(|e| DataFrameMlError::Core(e.to_string()))?;
+        let with_features = df.with_column(
+            self.features_col.clone(),
+            MlColumn::Vector(features.into_iter().map(Some).collect()),
+        )?;
+        with_features.with_column(
+            self.label_col.clone(),
+            MlColumn::Float64(labels.into_iter().map(Some).collect()),
+        )
+    }
+
+    impl_clone_box!(Self);
+}
+
+impl DfEstimator for RFormulaEstimator {
+    fn fit_model(&self, df: &MlDataFrame) -> Result<Box<dyn DfTransformer>, DataFrameMlError> {
+        let owned = formula_columns(df)?;
+        let refs: Vec<(&str, crate::FormulaColumn)> =
+            owned.iter().map(|(n, c)| (n.as_str(), c.clone())).collect();
+        let model = crate::RFormula::new(self.formula.clone())
+            .fit(&refs)
+            .map_err(|e| DataFrameMlError::Core(e.to_string()))?;
+        Ok(Box::new(RFormulaStageModel {
+            model,
+            features_col: self.features_col.clone(),
+            label_col: self.label_col.clone(),
+        }))
+    }
+}

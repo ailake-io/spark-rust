@@ -1272,3 +1272,33 @@ impl<V, E> Graph<V, E> {
         EdgeRDD::from_graph(self, num_partitions)
     }
 }
+
+impl<V> VertexRDD<V>
+where
+    V: PartialEq,
+{
+    /// Spark `VertexRDD.diff`: vertices whose values differ between the
+    /// two collections (or that exist on only one side), as
+    /// `(id, (this, other))` with `None` where missing. Ordered by id.
+    pub fn diff<'a>(
+        &'a self,
+        other: &'a VertexRDD<V>,
+    ) -> Vec<(VertexId, (Option<&'a V>, Option<&'a V>))> {
+        let mut ids: std::collections::BTreeSet<VertexId> = std::collections::BTreeSet::new();
+        ids.extend(self.vertices.keys().copied());
+        ids.extend(other.vertices.keys().copied());
+        let mut out = Vec::new();
+        for id in ids {
+            let mine = self.vertices.get(&id);
+            let theirs = other.vertices.get(&id);
+            let differs = match (mine, theirs) {
+                (Some(a), Some(b)) => a != b,
+                _ => true,
+            };
+            if differs {
+                out.push((id, (mine, theirs)));
+            }
+        }
+        out
+    }
+}

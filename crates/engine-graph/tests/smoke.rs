@@ -293,3 +293,21 @@ fn vertex_and_edge_rdds_and_cache_state() {
     assert_eq!(vertices_back.count(), 4);
     assert_eq!(vertices_back.get(4), Some(&40));
 }
+
+#[test]
+fn vertex_rdd_diff_reports_changed_added_removed() {
+    let a = engine_graph::VertexRDD::from_map(BTreeMap::from([(1, 10), (2, 20), (3, 30)]));
+    let b = engine_graph::VertexRDD::from_map(BTreeMap::from([(1, 10), (2, 99), (4, 40)]));
+    let diff = a.diff(&b);
+    let rendered: Vec<(i64, (Option<i32>, Option<i32>))> =
+        diff.iter().map(|(id, (x, y))| (*id, (*x, *y))).collect();
+    assert_eq!(
+        rendered,
+        [
+            (2, (Some(20), Some(99))),
+            (3, (Some(30), None)),
+            (4, (None, Some(40))),
+        ]
+    );
+    assert!(a.diff(&a).is_empty());
+}
