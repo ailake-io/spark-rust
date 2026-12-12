@@ -2807,3 +2807,94 @@ fn streaming_significance_tests() {
     let results = streamed.run_batches(&batches).unwrap();
     assert_eq!(results.len(), 2);
 }
+
+#[test]
+fn dataframe_ml_pipeline_end_to_end() {
+    use engine_ml::{
+        DataFramePipeline, DfEstimator, LinearRegressionEstimator, LogisticRegressionEstimator,
+        MlColumn, MlDataFrame, PipelineStage, StandardScalerEstimator, StringIndexerEstimator,
+        VectorAssemblerStage,
+    };
+    // Numeric regression target y = 2*x1 - x2 + 1, plus a string category
+    // derived from y for the indexer stage.
+    let mut xs1 = Vec::new();
+    let mut xs2 = Vec::new();
+    let mut ys = Vec::new();
+    let mut cats = Vec::new();
+    for i in 0..20 {
+        let x1 = i as f64 * 0.4;
+        let x2 = (i % 5) as f64 * 0.7;
+        let y = 2.0 * x1 - x2 + 1.0;
+        xs1.push(Some(x1));
+        xs2.push(Some(x2));
+        ys.push(Some(y));
+        cats.push(Some(if y > 8.0 { "high" } else { "low" }.to_string()));
+    }
+    let df = MlDataFrame::new(vec![
+        ("x1".to_string(), MlColumn::Float64(xs1)),
+        ("x2".to_string(), MlColumn::Float64(xs2)),
+        ("y".to_string(), MlColumn::Float64(ys.clone())),
+        ("cat".to_string(), MlColumn::Utf8(cats)),
+    ])
+    .unwrap();
+
+    // StringIndexer estimator stage (frequency-desc order: low appears more).
+    let indexer = StringIndexerEstimator::new("cat", "catIdx");
+    let indexed_model = indexer.fit_model(&df).unwrap();
+    let indexed = indexed_model.transform(&df).unwrap();
+    let cat_idx = indexed.float_column("catIdx").unwrap();
+    assert!(cat_idx.iter().all(|v| *v == Some(0.0) || *v == Some(1.0)));
+
+    let pipeline = DataFramePipeline::new(vec![
+        PipelineStage::Transformer(Box::new(
+            VectorAssemblerStage::new(vec!["x1".to_string(), "x2".to_string()], "features")
+                .unwrap(),
+        )),
+        PipelineStage::Estimator(Box::new(
+            StandardScalerEstimator::new("features", "scaledFeatures").with_mean(true),
+        )),
+        PipelineStage::Estimator(Box::new(LinearRegressionEstimator::new(
+            "scaledFeatures",
+            "y",
+            "prediction",
+        ))),
+    ]);
+    let model = pipeline.fit(&df).unwrap();
+    assert_eq!(model.num_stages(), 3);
+    let transformed = model.transform(&df).unwrap();
+    let predictions = transformed.float_column("prediction").unwrap();
+    let mut max_error = 0.0_f64;
+    for (prediction, label) in predictions.iter().zip(ys.iter()) {
+        let error = (prediction.unwrap() - label.unwrap()).abs();
+        max_error = max_error.max(error);
+    }
+    assert!(max_error < 0.3, "max prediction error {max_error}");
+
+    // Binary logistic pipeline on separable data via indexed labels.
+    let logistic_pipeline = DataFramePipeline::new(vec![
+        PipelineStage::Estimator(Box::new(StringIndexerEstimator::new("cat", "indexedLabel"))),
+        PipelineStage::Transformer(Box::new(
+            VectorAssemblerStage::new(vec!["x1".to_string(), "x2".to_string()], "features")
+                .unwrap(),
+        )),
+        PipelineStage::Estimator(Box::new(StandardScalerEstimator::new(
+            "features",
+            "scaledFeatures",
+        ))),
+        PipelineStage::Estimator(Box::new(LogisticRegressionEstimator::new(
+            "scaledFeatures",
+            "indexedLabel",
+            "prediction",
+        ))),
+    ]);
+    let fitted = logistic_pipeline.fit(&df).unwrap();
+    let out = fitted.transform(&df).unwrap();
+    let predictions = out.float_column("prediction").unwrap();
+    let labels = out.float_column("indexedLabel").unwrap();
+    let correct = predictions
+        .iter()
+        .zip(labels.iter())
+        .filter(|(p, l)| p == l)
+        .count();
+    assert!(correct >= 18, "logistic pipeline correct {correct}/20");
+}

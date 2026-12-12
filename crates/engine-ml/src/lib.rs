@@ -20,6 +20,7 @@ mod bucketizer;
 mod chi_sq_selector;
 mod clustering_evaluator;
 mod count_vectorizer;
+mod dataframe_ml;
 mod dct;
 mod decision_tree;
 mod elementwise_product;
@@ -96,6 +97,12 @@ pub use clustering_evaluator::{
     MAX_CLUSTER_FEATURE_CELLS, MAX_LOCAL_CLUSTERING_ROWS, MAX_SILHOUETTE_OPERATIONS,
 };
 pub use count_vectorizer::{CountVectorizer, CountVectorizerError, CountVectorizerModel};
+pub use dataframe_ml::{
+    DataFrameMlError, DataFramePipeline, DataFramePipelineModel, DfEstimator, DfTransformer,
+    LinearRegressionEstimator, LogisticRegressionEstimator, MinMaxScalerEstimator, MlColumn,
+    MlDataFrame, NormalizerStage, PipelineStage, StandardScalerEstimator, StringIndexerEstimator,
+    VectorAssemblerStage,
+};
 pub use dct::{DCT, DCTError};
 pub use decision_tree::{
     DecisionTreeClassificationModel, DecisionTreeClassifier, DecisionTreeError,
