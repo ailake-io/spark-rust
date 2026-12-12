@@ -1,14 +1,14 @@
 //! Smoke tests for core engine-ml APIs (previously zero test coverage).
 
 use engine_ml::{
-    Binarizer, BisectingKMeans, BisectingKMeansConfig, CountVectorizer, DecisionTreeClassifier,
-    DecisionTreeRegressor, ElementwiseProduct, GaussianMixture, GaussianMixtureConfig, HashingTF,
-    HashingTerm, IDF, ImputationStrategy, Imputer, IndexToString, KMeans, KMeansConfig,
-    LinearRegression, LogisticRegression, LogisticRegressionConfig, MaxAbsScaler, MinMaxScaler,
-    MlVector, NaiveBayes, NaiveBayesConfig, Normalizer, OneHotEncoder, OneHotEncoderHandleInvalid,
-    PCA, RandomForestClassifier, RobustScaler, SparseVector, StandardScaler, StringIndexer,
-    StringIndexerHandleInvalid, VectorAssembler, VectorAssemblerHandleInvalid,
-    VectorAssemblerValue, VectorIndexer,
+    ALS, Binarizer, BisectingKMeans, BisectingKMeansConfig, CountVectorizer,
+    DecisionTreeClassifier, DecisionTreeRegressor, ElementwiseProduct, GaussianMixture,
+    GaussianMixtureConfig, HashingTF, HashingTerm, IDF, ImputationStrategy, Imputer, IndexToString,
+    KMeans, KMeansConfig, LinearRegression, LogisticRegression, LogisticRegressionConfig,
+    MaxAbsScaler, MinMaxScaler, MlVector, NaiveBayes, NaiveBayesConfig, Normalizer, OneHotEncoder,
+    OneHotEncoderHandleInvalid, PCA, RandomForestClassifier, RobustScaler, SparseVector,
+    StandardScaler, StringIndexer, StringIndexerHandleInvalid, VectorAssembler,
+    VectorAssemblerHandleInvalid, VectorAssemblerValue, VectorIndexer,
 };
 
 fn dense(values: &[f64]) -> MlVector {
@@ -1126,4 +1126,52 @@ fn robust_scaler_persistence_round_trip_and_spark_fixture() {
     assert!(loaded.with_scaling_enabled());
     assert_eq!(loaded.quantile_range(), (0.25, 0.75));
     assert_eq!(loaded.relative_error(), 0.001);
+}
+
+#[test]
+fn als_persistence_round_trip_and_spark_fixture() {
+    let ratings = [
+        engine_ml::Rating::new(0, 0, 5.0),
+        engine_ml::Rating::new(0, 1, 3.0),
+        engine_ml::Rating::new(1, 0, 4.0),
+        engine_ml::Rating::new(1, 2, 5.0),
+        engine_ml::Rating::new(2, 1, 2.0),
+        engine_ml::Rating::new(2, 2, 4.0),
+    ];
+    let fitted = ALS::new().with_rank(2).unwrap().fit(&ratings).unwrap();
+    let dir = std::env::temp_dir().join(format!("spark_rust_als_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::ALSModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(loaded.rank(), 2);
+    assert_eq!(loaded.user_factors().len(), 3);
+    for (user, factors) in fitted.user_factors() {
+        let loaded_factors = &loaded.user_factors()[user];
+        for (value, want) in loaded_factors.iter().zip(factors) {
+            assert!((value - (*want as f32 as f64)).abs() < 1e-12);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/als_4_3_0");
+    let loaded = engine_ml::ALSModel::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "ALS_365fa339ffca");
+    assert_eq!(loaded.rank(), 2);
+    assert_eq!(loaded.user_factors().len(), 3);
+    assert_eq!(loaded.item_factors().len(), 3);
+    let expected_user0 = [-0.2933681309223175, -1.4397454261779785];
+    for (value, want) in loaded.user_factors()[&0].iter().zip(expected_user0) {
+        assert!((value - want).abs() < 1e-6, "{value} != {want}");
+    }
+    let prediction = loaded.predict(0, 0);
+    let expected_prediction: f64 = expected_user0
+        .iter()
+        .zip([-0.7976993918418884, -3.2779183387756348])
+        .map(|(u, i)| u * i)
+        .sum();
+    assert!(
+        (prediction - expected_prediction).abs() < 1e-5,
+        "{prediction}"
+    );
 }

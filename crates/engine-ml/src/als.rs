@@ -51,6 +51,10 @@ pub struct ALS {
 /// Trained local ALS factors and observed interactions.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ALSModel {
+    uid: String,
+    user_col: String,
+    item_col: String,
+    prediction_col: String,
     rank: usize,
     user_factors: BTreeMap<i32, Vec<f64>>,
     item_factors: BTreeMap<i32, Vec<f64>>,
@@ -63,6 +67,7 @@ pub enum ALSError {
     InvalidParameter { name: &'static str, value: String },
     EmptyRatings,
     NonFiniteRating { index: usize, rating: f64 },
+    Persistence(String),
     ModelTooLarge { entities: usize, rank: usize },
     LocalRankLimit { requested: usize, maximum: usize },
     NonnegativeUnsupported,
@@ -97,6 +102,7 @@ impl fmt::Display for ALSError {
             Self::NumericalFailure { entity } => {
                 write!(f, "ALS normal equation for entity {entity} is singular")
             }
+            Self::Persistence(detail) => write!(f, "ALS persistence failed: {detail}"),
         }
     }
 }
@@ -285,6 +291,10 @@ impl ALS {
         }
 
         Ok(ALSModel {
+            uid: crate::string_indexer::generate_ml_uid("ALS"),
+            user_col: "user".to_string(),
+            item_col: "item".to_string(),
+            prediction_col: "prediction".to_string(),
             rank: self.rank,
             user_factors,
             item_factors,
@@ -302,6 +312,122 @@ impl ALSModel {
     }
     pub fn item_factors(&self) -> &BTreeMap<i32, Vec<f64>> {
         &self.item_factors
+    }
+
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    pub fn user_col(&self) -> &str {
+        &self.user_col
+    }
+
+    pub fn item_col(&self) -> &str {
+        &self.item_col
+    }
+
+    pub fn prediction_col(&self) -> &str {
+        &self.prediction_col
+    }
+
+    pub fn with_columns(
+        mut self,
+        user_col: impl Into<String>,
+        item_col: impl Into<String>,
+        prediction_col: impl Into<String>,
+    ) -> Self {
+        self.user_col = user_col.into();
+        self.item_col = item_col.into();
+        self.prediction_col = prediction_col.into();
+        self
+    }
+
+    /// Write in Spark 4.3.0's `ALSModel` layout: ML metadata (with a
+    /// top-level `rank` field) plus `userFactors`/`itemFactors`
+    /// parquet datasets of `(id int, features array<float>)` rows.
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), ALSError> {
+        let root = path.as_ref();
+        let mut param_map = serde_json::Map::new();
+        param_map.insert("blockSize".to_string(), serde_json::json!(4096_i64));
+        param_map.insert(
+            "itemCol".to_string(),
+            serde_json::Value::String(self.item_col.clone()),
+        );
+        param_map.insert(
+            "userCol".to_string(),
+            serde_json::Value::String(self.user_col.clone()),
+        );
+        let mut default_map = serde_json::Map::new();
+        default_map.insert("blockSize".to_string(), serde_json::json!(4096_i64));
+        default_map.insert(
+            "coldStartStrategy".to_string(),
+            serde_json::Value::String("nan".to_string()),
+        );
+        default_map.insert(
+            "itemCol".to_string(),
+            serde_json::Value::String("item".to_string()),
+        );
+        default_map.insert(
+            "predictionCol".to_string(),
+            serde_json::Value::String(self.prediction_col.clone()),
+        );
+        default_map.insert(
+            "userCol".to_string(),
+            serde_json::Value::String("user".to_string()),
+        );
+        let mut extra = serde_json::Map::new();
+        extra.insert("rank".to_string(), serde_json::json!(self.rank as i64));
+        crate::spark_ml_write_metadata_with_extra(
+            root,
+            "org.apache.spark.ml.recommendation.ALSModel",
+            &self.uid,
+            param_map,
+            default_map,
+            Some(extra),
+        )
+        .map_err(ALSError::Persistence)?;
+        write_als_factors(&root.join("userFactors"), &self.user_factors)?;
+        write_als_factors(&root.join("itemFactors"), &self.item_factors)?;
+        Ok(())
+    }
+
+    /// Load a model written by Spark 4.3.0 (or by `save` above). Seen
+    /// items are not persisted by Spark and load as empty.
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, ALSError> {
+        let root = path.as_ref();
+        let (uid, params, raw) = crate::spark_ml_read_metadata_value(
+            root,
+            "org.apache.spark.ml.recommendation.ALSModel",
+        )
+        .map_err(ALSError::Persistence)?;
+        let text = |key: &str| params.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        let user_factors = read_als_factors(&root.join("userFactors"))?;
+        let item_factors = read_als_factors(&root.join("itemFactors"))?;
+        let rank = raw
+            .get("rank")
+            .and_then(|v| v.as_i64())
+            .map(|v| v.max(0) as usize)
+            .unwrap_or_else(|| {
+                user_factors
+                    .values()
+                    .next()
+                    .map(|factors| factors.len())
+                    .unwrap_or(0)
+            });
+        Ok(Self {
+            uid: if uid.is_empty() {
+                crate::string_indexer::generate_ml_uid("ALS")
+            } else {
+                uid
+            },
+            user_col: text("userCol").unwrap_or_else(|| "user".to_string()),
+            item_col: text("itemCol").unwrap_or_else(|| "item".to_string()),
+            prediction_col: text("predictionCol").unwrap_or_else(|| "prediction".to_string()),
+            rank,
+            user_factors,
+            item_factors,
+            seen_items: BTreeMap::new(),
+        })
     }
 
     /// Predicts a rating, returning NaN for a cold-start user or item as Spark
@@ -336,7 +462,8 @@ impl ALSModel {
             .user_factors
             .get(&user)
             .ok_or(ALSError::UnknownUser(user))?;
-        let seen = &self.seen_items[&user];
+        let empty_seen = BTreeSet::new();
+        let seen = self.seen_items.get(&user).unwrap_or(&empty_seen);
         let mut recommendations: Vec<_> = self
             .item_factors
             .iter()
@@ -523,4 +650,160 @@ impl SplitMix64 {
     fn next_f64(&mut self) -> f64 {
         (self.next_u64() >> 11) as f64 / (1_u64 << 53) as f64
     }
+}
+
+fn write_als_factors(
+    dir: &std::path::Path,
+    factors: &BTreeMap<i32, Vec<f64>>,
+) -> Result<(), ALSError> {
+    use arrow::array::{ArrayRef, Float32Array, Int32Array, ListArray};
+    use arrow::buffer::{OffsetBuffer, ScalarBuffer};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::properties::WriterProperties;
+    use std::sync::Arc;
+
+    std::fs::create_dir_all(dir)
+        .map_err(|e| ALSError::Persistence(format!("create factors dir: {e}")))?;
+    let row_metadata = serde_json::json!({
+        "type": "struct",
+        "fields": [
+            {"name": "id", "type": "integer", "nullable": false, "metadata": {}},
+            {"name": "features", "type": {"type": "array", "elementType": "float", "containsNull": false}, "nullable": true, "metadata": {}}
+        ]
+    });
+    let mut schema_metadata = std::collections::HashMap::new();
+    schema_metadata.insert("org.apache.spark.version".to_string(), "4.3.0".to_string());
+    schema_metadata.insert(
+        "org.apache.spark.sql.parquet.row.metadata".to_string(),
+        row_metadata.to_string(),
+    );
+    let schema = Schema::new_with_metadata(
+        vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "features",
+                DataType::List(Arc::new(Field::new("element", DataType::Float32, false))),
+                true,
+            ),
+        ],
+        schema_metadata,
+    );
+    if factors.is_empty() {
+        std::fs::write(dir.join("_SUCCESS"), [])
+            .map_err(|e| ALSError::Persistence(format!("write _SUCCESS: {e}")))?;
+        return Ok(());
+    }
+    let mut ids: Vec<i32> = Vec::with_capacity(factors.len());
+    let mut flat: Vec<f32> = Vec::new();
+    let mut offsets: Vec<i32> = vec![0];
+    for (id, values) in factors {
+        ids.push(*id);
+        flat.extend(values.iter().map(|v| *v as f32));
+        offsets.push(flat.len() as i32);
+    }
+    let features = ListArray::new(
+        Arc::new(Field::new("element", DataType::Float32, false)),
+        OffsetBuffer::new(ScalarBuffer::new(offsets.into(), 0, factors.len() + 1)),
+        Arc::new(Float32Array::from(flat)) as ArrayRef,
+        None,
+    );
+    let batch = RecordBatch::try_new(
+        Arc::new(schema.clone()),
+        vec![
+            Arc::new(Int32Array::from(ids)) as ArrayRef,
+            Arc::new(features) as ArrayRef,
+        ],
+    )
+    .map_err(|e| ALSError::Persistence(format!("build factors batch: {e}")))?;
+    let data_path = dir.join("part-00000-00000000-0000-0000-0000-000000000000-c000.parquet");
+    let file = std::fs::File::create(&data_path)
+        .map_err(|e| ALSError::Persistence(format!("create factors file: {e}")))?;
+    let writer_properties = WriterProperties::builder()
+        .set_key_value_metadata(Some(vec![
+            parquet::file::metadata::KeyValue::new(
+                "org.apache.spark.version".to_string(),
+                Some("4.3.0".to_string()),
+            ),
+            parquet::file::metadata::KeyValue::new(
+                "org.apache.spark.sql.parquet.row.metadata".to_string(),
+                Some(row_metadata.to_string()),
+            ),
+        ]))
+        .build();
+    let mut writer = ArrowWriter::try_new(file, Arc::new(schema), Some(writer_properties))
+        .map_err(|e| ALSError::Persistence(format!("create factors writer: {e}")))?;
+    writer
+        .write(&batch)
+        .map_err(|e| ALSError::Persistence(format!("write factors: {e}")))?;
+    writer
+        .close()
+        .map_err(|e| ALSError::Persistence(format!("close factors writer: {e}")))?;
+    std::fs::write(dir.join("_SUCCESS"), [])
+        .map_err(|e| ALSError::Persistence(format!("write _SUCCESS: {e}")))?;
+    Ok(())
+}
+
+fn read_als_factors(dir: &std::path::Path) -> Result<BTreeMap<i32, Vec<f64>>, ALSError> {
+    use arrow::array::{Array, Float32Array, Int32Array, ListArray};
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .map_err(|e| ALSError::Persistence(format!("read factors dir: {e}")))?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().is_some_and(|ext| ext == "parquet")
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("part-"))
+        })
+        .collect();
+    files.sort();
+    let mut out: BTreeMap<i32, Vec<f64>> = BTreeMap::new();
+    for data_path in &files {
+        let file = std::fs::File::open(data_path)
+            .map_err(|e| ALSError::Persistence(format!("open factors file: {e}")))?;
+        let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+            .map_err(|e| ALSError::Persistence(format!("open factors parquet: {e}")))?;
+        for batch in reader
+            .build()
+            .map_err(|e| ALSError::Persistence(format!("build factors reader: {e}")))?
+        {
+            let batch = batch.map_err(|e| ALSError::Persistence(format!("read factors: {e}")))?;
+            let id_index = batch
+                .schema()
+                .index_of("id")
+                .map_err(|e| ALSError::Persistence(format!("missing factors id column: {e}")))?;
+            let ids = batch
+                .column(id_index)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .ok_or_else(|| ALSError::Persistence("factors id is not Int32".to_string()))?;
+            let features_index = batch.schema().index_of("features").map_err(|e| {
+                ALSError::Persistence(format!("missing factors features column: {e}"))
+            })?;
+            let features_list = batch
+                .column(features_index)
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .ok_or_else(|| {
+                    ALSError::Persistence("factors features is not a list".to_string())
+                })?;
+            for row in 0..batch.num_rows() {
+                let values_array = features_list.value(row);
+                let values: Vec<f64> = values_array
+                    .as_any()
+                    .downcast_ref::<Float32Array>()
+                    .ok_or_else(|| {
+                        ALSError::Persistence("factors features are not Float32".to_string())
+                    })?
+                    .values()
+                    .iter()
+                    .map(|v| *v as f64)
+                    .collect();
+                out.insert(ids.value(row), values);
+            }
+        }
+    }
+    Ok(out)
 }
