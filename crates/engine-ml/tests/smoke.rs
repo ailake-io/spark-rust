@@ -2193,3 +2193,47 @@ fn train_validation_split_and_pipeline_transform_chain() {
             .all(|v| *v == 0.0 || *v == 1.0)
     );
 }
+
+#[test]
+fn lda_persistence_round_trip_and_spark_fixture() {
+    let documents = [
+        dense(&[1.0, 2.0]),
+        dense(&[2.0, 1.0]),
+        dense(&[1.5, 2.5]),
+        dense(&[2.5, 1.5]),
+    ];
+    let fitted = engine_ml::LDA::new()
+        .with_k(2)
+        .unwrap()
+        .with_max_iter(20)
+        .unwrap()
+        .with_seed(42)
+        .fit(&documents)
+        .unwrap();
+    assert_eq!(fitted.k(), 2);
+    assert_eq!(fitted.vocab_size(), 2);
+    let topics = fitted.describe_topics(2);
+    assert_eq!(topics.len(), 2);
+    let distribution = fitted.transform(&documents[0]).unwrap().to_dense();
+    assert!((distribution.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+    let dir = std::env::temp_dir().join(format!("spark_rust_lda_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::LocalLDAModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(loaded.topics_matrix(), fitted.topics_matrix());
+    assert_eq!(loaded.doc_concentration(), fitted.doc_concentration());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/lda_4_3_0");
+    let loaded = engine_ml::LocalLDAModel::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "LDA_de4843954475");
+    assert_eq!(loaded.k(), 2);
+    assert_eq!(loaded.vocab_size(), 2);
+    assert_eq!(loaded.doc_concentration().len(), 2);
+    assert_eq!(loaded.topic_concentration(), 0.5);
+    assert_eq!(loaded.gamma_shape(), 100.0);
+    let distribution = loaded.transform(&dense(&[1.0, 2.0])).unwrap().to_dense();
+    assert_eq!(distribution.len(), 2);
+    assert!((distribution.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+}

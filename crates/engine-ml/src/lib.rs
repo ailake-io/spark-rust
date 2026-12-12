@@ -34,6 +34,7 @@ mod imputer;
 mod index_to_string;
 mod interaction;
 mod isotonic_regression;
+mod lda;
 mod linear_regression;
 mod linear_svc;
 mod locale;
@@ -117,6 +118,7 @@ pub use interaction::{Interaction, InteractionError, InteractionInput};
 pub use isotonic_regression::{
     IsotonicRegression, IsotonicRegressionError, IsotonicRegressionModel,
 };
+pub use lda::{LDA, LdaError, LocalLDAModel};
 pub use linear_regression::{LinearRegression, LinearRegressionError, LinearRegressionModel};
 pub use linear_svc::{LinearSVC, LinearSVCModel, LinearSvcError};
 pub use logistic_regression::{
