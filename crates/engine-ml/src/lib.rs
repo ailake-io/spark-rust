@@ -27,6 +27,7 @@ mod feature_hasher;
 mod fm;
 mod fpgrowth;
 mod gaussian_mixture;
+mod gbt;
 mod glr;
 mod hashing_tf;
 mod idf;
@@ -107,6 +108,7 @@ pub use gaussian_mixture::{
     GaussianMixtureModel, MAX_LOCAL_GMM_CELLS, MAX_LOCAL_GMM_DIMENSIONS, MAX_LOCAL_GMM_ITERATIONS,
     MAX_LOCAL_GMM_ROWS,
 };
+pub use gbt::{GBTClassificationModel, GBTClassifier, GBTRegressionModel, GBTRegressor, GbtError};
 pub use glr::{
     GeneralizedLinearRegression, GeneralizedLinearRegressionModel, GlrError, GlrFamily, GlrLink,
 };
@@ -155,6 +157,7 @@ pub use quantile_discretizer::{
 pub use random_forest::{
     MAX_LOCAL_FOREST_TOTAL_CELLS, MAX_LOCAL_FOREST_TREE_CELLS, MAX_LOCAL_FOREST_TREES,
     RandomForestClassificationModel, RandomForestClassifier, RandomForestError,
+    RandomForestRegressionModel, RandomForestRegressor,
 };
 pub use ranking_evaluator::{RankingEvaluatorError, RankingMetrics, RankingQuery};
 pub use regex_tokenizer::{RegexTokenizer, RegexTokenizerError};

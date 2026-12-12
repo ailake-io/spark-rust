@@ -2,13 +2,14 @@
 
 use engine_ml::{
     ALS, Binarizer, BisectingKMeans, BisectingKMeansConfig, CountVectorizer,
-    DecisionTreeClassifier, DecisionTreeRegressor, ElementwiseProduct, GaussianMixture,
-    GaussianMixtureConfig, HashingTF, HashingTerm, IDF, ImputationStrategy, Imputer, IndexToString,
-    KMeans, KMeansConfig, LinearRegression, LogisticRegression, LogisticRegressionConfig,
-    MaxAbsScaler, MinMaxScaler, MlVector, NaiveBayes, NaiveBayesConfig, Normalizer, OneHotEncoder,
-    OneHotEncoderHandleInvalid, PCA, RandomForestClassifier, RobustScaler, SparseVector,
-    StandardScaler, StringIndexer, StringIndexerHandleInvalid, VectorAssembler,
-    VectorAssemblerHandleInvalid, VectorAssemblerValue, VectorIndexer,
+    DecisionTreeClassifier, DecisionTreeRegressor, ElementwiseProduct, GBTClassifier, GBTRegressor,
+    GaussianMixture, GaussianMixtureConfig, HashingTF, HashingTerm, IDF, ImputationStrategy,
+    Imputer, IndexToString, KMeans, KMeansConfig, LinearRegression, LogisticRegression,
+    LogisticRegressionConfig, MaxAbsScaler, MinMaxScaler, MlVector, NaiveBayes, NaiveBayesConfig,
+    Normalizer, OneHotEncoder, OneHotEncoderHandleInvalid, PCA, RandomForestClassifier,
+    RandomForestRegressor, RobustScaler, SparseVector, StandardScaler, StringIndexer,
+    StringIndexerHandleInvalid, VectorAssembler, VectorAssemblerHandleInvalid,
+    VectorAssemblerValue, VectorIndexer,
 };
 
 fn dense(values: &[f64]) -> MlVector {
@@ -917,6 +918,160 @@ fn random_forest_persistence_round_trip_and_spark_fixture() {
     assert_eq!(loaded.num_classes(), 2);
     assert_eq!(loaded.predict(&dense(&[1.0, 2.0])).unwrap(), 0.0);
     assert_eq!(loaded.predict(&dense(&[8.0, 9.0])).unwrap(), 1.0);
+}
+
+#[test]
+fn random_forest_regressor_persistence_round_trip_and_spark_fixture() {
+    let features = [
+        dense(&[1.0, 2.0]),
+        dense(&[2.0, 1.0]),
+        dense(&[1.5, 1.5]),
+        dense(&[8.0, 9.0]),
+        dense(&[9.0, 8.0]),
+        dense(&[8.5, 8.5]),
+    ];
+    let labels = [3.0, 3.0, 3.0, 17.0, 17.0, 17.0];
+    let fitted = RandomForestRegressor::new()
+        .with_num_trees(2)
+        .unwrap()
+        .fit(&features, &labels)
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "spark_rust_random_forest_regressor_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::RandomForestRegressionModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(loaded.trees().len(), 2);
+    for input in &features {
+        assert_eq!(
+            loaded.predict(input).unwrap(),
+            fitted.predict(input).unwrap()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/rf_reg_4_3_0");
+    let loaded = engine_ml::RandomForestRegressionModel::load(fixture).unwrap();
+    assert_eq!(loaded.trees().len(), 3);
+    assert_eq!(loaded.num_features(), 2);
+    // Expected values produced by Spark 4.3.0 on the fixture inputs.
+    for (input, expected) in [
+        (dense(&[0.0, 0.0]), 0.5555555555555556),
+        (dense(&[8.5, 6.5]), 12.11919191919192),
+        (dense(&[7.0, 3.0]), 12.964646464646464),
+    ] {
+        let actual = loaded.predict(&input).unwrap();
+        assert!(
+            (actual - expected).abs() < 1e-9,
+            "{input:?}: {actual} != {expected}"
+        );
+    }
+}
+
+#[test]
+fn gbt_regressor_persistence_round_trip_and_spark_fixture() {
+    let features = [
+        dense(&[1.0, 2.0]),
+        dense(&[2.0, 1.0]),
+        dense(&[1.5, 1.5]),
+        dense(&[8.0, 9.0]),
+        dense(&[9.0, 8.0]),
+        dense(&[8.5, 8.5]),
+    ];
+    let labels = [3.0, 3.0, 3.0, 17.0, 17.0, 17.0];
+    let fitted = GBTRegressor::new()
+        .with_max_iter(3)
+        .unwrap()
+        .with_max_depth(2)
+        .fit(&features, &labels)
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "spark_rust_gbt_regressor_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::GBTRegressionModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(loaded.trees().len(), 3);
+    assert_eq!(loaded.tree_weights(), [1.0, 0.1, 0.1]);
+    for input in &features {
+        assert_eq!(
+            loaded.predict(input).unwrap(),
+            fitted.predict(input).unwrap()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/gbt_reg_4_3_0");
+    let loaded = engine_ml::GBTRegressionModel::load(fixture).unwrap();
+    assert_eq!(loaded.trees().len(), 3);
+    assert_eq!(loaded.tree_weights(), [1.0, 0.1, 0.1]);
+    assert_eq!(loaded.num_features(), 2);
+    for (input, expected) in [
+        (dense(&[0.0, 0.0]), -0.1072698412698414),
+        (dense(&[8.5, 6.5]), 11.336380952380953),
+        (dense(&[7.0, 3.0]), 12.12415873015873),
+    ] {
+        let actual = loaded.predict(&input).unwrap();
+        assert!(
+            (actual - expected).abs() < 1e-9,
+            "{input:?}: {actual} != {expected}"
+        );
+    }
+}
+
+#[test]
+fn gbt_classifier_persistence_round_trip_and_spark_fixture() {
+    let features = [
+        dense(&[1.0, 2.0]),
+        dense(&[2.0, 1.0]),
+        dense(&[1.5, 1.5]),
+        dense(&[8.0, 9.0]),
+        dense(&[9.0, 8.0]),
+        dense(&[8.5, 8.5]),
+    ];
+    let labels = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let fitted = GBTClassifier::new()
+        .with_max_iter(3)
+        .unwrap()
+        .with_max_depth(2)
+        .fit(&features, &labels)
+        .unwrap();
+    assert_eq!(fitted.predict(&dense(&[8.0, 9.0])).unwrap(), 1.0);
+    assert_eq!(fitted.predict(&dense(&[1.0, 2.0])).unwrap(), 0.0);
+    let dir = std::env::temp_dir().join(format!(
+        "spark_rust_gbt_classifier_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::GBTClassificationModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(loaded.trees().len(), 3);
+    assert_eq!(loaded.tree_weights(), [1.0, 0.1, 0.1]);
+    for input in &features {
+        assert_eq!(
+            loaded.predict(input).unwrap(),
+            fitted.predict(input).unwrap()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/gbt_class_4_3_0"
+    );
+    let loaded = engine_ml::GBTClassificationModel::load(fixture).unwrap();
+    assert_eq!(loaded.trees().len(), 3);
+    assert_eq!(loaded.tree_weights(), [1.0, 0.1, 0.1]);
+    assert_eq!(loaded.num_features(), 2);
+    assert_eq!(loaded.predict(&dense(&[0.0, 0.0])).unwrap(), 0.0);
+    assert_eq!(loaded.predict(&dense(&[8.5, 6.5])).unwrap(), 1.0);
+    assert_eq!(loaded.predict(&dense(&[7.0, 3.0])).unwrap(), 0.0);
 }
 
 #[test]
