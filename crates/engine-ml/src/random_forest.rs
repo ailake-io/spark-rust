@@ -83,6 +83,7 @@ pub enum RandomForestError {
     },
     NonFinitePredictionFeature(usize),
     DecisionTree(DecisionTreeError),
+    Persistence(String),
 }
 
 impl fmt::Display for RandomForestError {
@@ -136,6 +137,9 @@ impl fmt::Display for RandomForestError {
                 write!(f, "prediction feature {feature} is not finite")
             }
             Self::DecisionTree(error) => write!(f, "decision tree training failed: {error}"),
+            Self::Persistence(detail) => {
+                write!(f, "random forest persistence failed: {detail}")
+            }
         }
     }
 }
@@ -333,6 +337,10 @@ impl RandomForestClassifier {
         }
 
         Ok(RandomForestClassificationModel {
+            uid: crate::string_indexer::generate_ml_uid("RandomForestClassifier"),
+            features_col: "features".to_string(),
+            label_col: "label".to_string(),
+            prediction_col: "prediction".to_string(),
             trees,
             features_by_tree,
             feature_count,
@@ -344,6 +352,10 @@ impl RandomForestClassifier {
 /// Fitted local random forest. Each tree has equal weight, as in Spark.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RandomForestClassificationModel {
+    uid: String,
+    features_col: String,
+    label_col: String,
+    prediction_col: String,
     trees: Vec<DecisionTreeClassificationModel>,
     features_by_tree: Vec<Vec<usize>>,
     feature_count: usize,
@@ -362,6 +374,360 @@ impl RandomForestClassificationModel {
     }
     pub fn class_labels(&self) -> &[f64] {
         &self.class_labels
+    }
+
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    pub fn features_col(&self) -> &str {
+        &self.features_col
+    }
+
+    pub fn label_col(&self) -> &str {
+        &self.label_col
+    }
+
+    pub fn prediction_col(&self) -> &str {
+        &self.prediction_col
+    }
+
+    pub fn with_columns(
+        mut self,
+        features_col: impl Into<String>,
+        label_col: impl Into<String>,
+        prediction_col: impl Into<String>,
+    ) -> Self {
+        self.features_col = features_col.into();
+        self.label_col = label_col.into();
+        self.prediction_col = prediction_col.into();
+        self
+    }
+
+    /// Write in Spark 4.3.0's `RandomForestClassificationModel` layout:
+    /// `(treeID, nodeData)` node rows plus `numFeatures`/`numClasses`/
+    /// `numTrees` extra metadata fields. Per-tree projected feature
+    /// indices are remapped to the original feature indices.
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), RandomForestError> {
+        let root = path.as_ref();
+        let mut param_map = serde_json::Map::new();
+        param_map.insert(
+            "featuresCol".to_string(),
+            serde_json::Value::String(self.features_col.clone()),
+        );
+        param_map.insert(
+            "labelCol".to_string(),
+            serde_json::Value::String(self.label_col.clone()),
+        );
+        param_map.insert(
+            "numTrees".to_string(),
+            serde_json::json!(self.trees.len() as i64),
+        );
+        param_map.insert(
+            "predictionCol".to_string(),
+            serde_json::Value::String(self.prediction_col.clone()),
+        );
+        let mut default_map = serde_json::Map::new();
+        default_map.insert("bootstrap".to_string(), serde_json::Value::Bool(true));
+        default_map.insert("cacheNodeIds".to_string(), serde_json::Value::Bool(false));
+        default_map.insert("checkpointInterval".to_string(), serde_json::json!(10_i64));
+        default_map.insert(
+            "featureSubsetStrategy".to_string(),
+            serde_json::Value::String("auto".to_string()),
+        );
+        default_map.insert(
+            "featuresCol".to_string(),
+            serde_json::Value::String("features".to_string()),
+        );
+        default_map.insert(
+            "impurity".to_string(),
+            serde_json::Value::String("gini".to_string()),
+        );
+        default_map.insert(
+            "labelCol".to_string(),
+            serde_json::Value::String("label".to_string()),
+        );
+        default_map.insert(
+            "leafCol".to_string(),
+            serde_json::Value::String(String::new()),
+        );
+        default_map.insert("maxBins".to_string(), serde_json::json!(32_i64));
+        default_map.insert("maxDepth".to_string(), serde_json::json!(5_i64));
+        default_map.insert("maxMemoryInMB".to_string(), serde_json::json!(256_i64));
+        default_map.insert("minInfoGain".to_string(), serde_json::json!(0.0_f64));
+        default_map.insert("minInstancesPerNode".to_string(), serde_json::json!(1_i64));
+        default_map.insert(
+            "minWeightFractionPerNode".to_string(),
+            serde_json::json!(0.0_f64),
+        );
+        default_map.insert("numTrees".to_string(), serde_json::json!(20_i64));
+        default_map.insert(
+            "predictionCol".to_string(),
+            serde_json::Value::String("prediction".to_string()),
+        );
+        default_map.insert(
+            "probabilityCol".to_string(),
+            serde_json::Value::String("probability".to_string()),
+        );
+        default_map.insert("pruneTree".to_string(), serde_json::Value::Bool(true));
+        default_map.insert(
+            "rawPredictionCol".to_string(),
+            serde_json::Value::String("rawPrediction".to_string()),
+        );
+        default_map.insert("seed".to_string(), serde_json::json!(0_i64));
+        default_map.insert("subsamplingRate".to_string(), serde_json::json!(1.0_f64));
+        let mut extra = serde_json::Map::new();
+        extra.insert(
+            "numFeatures".to_string(),
+            serde_json::json!(self.feature_count as i64),
+        );
+        extra.insert(
+            "numClasses".to_string(),
+            serde_json::json!(self.class_labels.len() as i64),
+        );
+        extra.insert(
+            "numTrees".to_string(),
+            serde_json::json!(self.trees.len() as i64),
+        );
+        crate::spark_ml_write_metadata_with_extra(
+            root,
+            "org.apache.spark.ml.classification.RandomForestClassificationModel",
+            &self.uid,
+            param_map,
+            default_map,
+            Some(extra),
+        )
+        .map_err(RandomForestError::Persistence)?;
+        let trees_rows: Vec<(i32, Vec<crate::decision_tree::SparkTreeNodeRow>)> = self
+            .trees
+            .iter()
+            .enumerate()
+            .map(|(index, tree)| {
+                let feature_map = self
+                    .features_by_tree
+                    .get(index)
+                    .map(|selected| selected.as_slice());
+                (index as i32, tree.spark_flatten(feature_map))
+            })
+            .collect();
+        crate::decision_tree::spark_write_forest_parquet(&root.join("data"), &trees_rows)
+            .map_err(|e| RandomForestError::Persistence(e.to_string()))?;
+        // Per-tree metadata rows Spark's forest loader requires:
+        // treesMetadata parquet with (_1 tree index, _2 tree metadata
+        // JSON, _3 tree weight).
+        {
+            use arrow::array::{ArrayRef, Float64Array, Int32Array, StringArray};
+            use arrow::datatypes::{DataType, Field, Schema};
+            use arrow::record_batch::RecordBatch;
+            use parquet::arrow::ArrowWriter;
+            use parquet::file::properties::WriterProperties;
+            use std::sync::Arc;
+
+            let trees_meta_dir = root.join("treesMetadata");
+            std::fs::create_dir_all(&trees_meta_dir).map_err(|e| {
+                RandomForestError::Persistence(format!("create treesMetadata dir: {e}"))
+            })?;
+            let timestamp_millis = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_millis() as u64)
+                .unwrap_or(0);
+            let mut indices: Vec<i32> = Vec::new();
+            let mut metadatas: Vec<String> = Vec::new();
+            for (index, tree) in self.trees.iter().enumerate() {
+                indices.push(index as i32);
+                let mut tree_param_map = serde_json::Map::new();
+                tree_param_map.insert(
+                    "featuresCol".to_string(),
+                    serde_json::Value::String(self.features_col.clone()),
+                );
+                tree_param_map.insert(
+                    "labelCol".to_string(),
+                    serde_json::Value::String(self.label_col.clone()),
+                );
+                tree_param_map.insert(
+                    "predictionCol".to_string(),
+                    serde_json::Value::String(self.prediction_col.clone()),
+                );
+                let mut tree_default_map = serde_json::Map::new();
+                tree_default_map.insert("cacheNodeIds".to_string(), serde_json::Value::Bool(false));
+                tree_default_map
+                    .insert("checkpointInterval".to_string(), serde_json::json!(10_i64));
+                tree_default_map.insert(
+                    "featuresCol".to_string(),
+                    serde_json::Value::String("features".to_string()),
+                );
+                tree_default_map.insert(
+                    "impurity".to_string(),
+                    serde_json::Value::String("gini".to_string()),
+                );
+                tree_default_map.insert(
+                    "labelCol".to_string(),
+                    serde_json::Value::String("label".to_string()),
+                );
+                tree_default_map.insert(
+                    "leafCol".to_string(),
+                    serde_json::Value::String(String::new()),
+                );
+                tree_default_map.insert("maxBins".to_string(), serde_json::json!(32_i64));
+                tree_default_map.insert("maxDepth".to_string(), serde_json::json!(5_i64));
+                tree_default_map.insert("maxMemoryInMB".to_string(), serde_json::json!(256_i64));
+                tree_default_map.insert("minInfoGain".to_string(), serde_json::json!(0.0_f64));
+                tree_default_map
+                    .insert("minInstancesPerNode".to_string(), serde_json::json!(1_i64));
+                tree_default_map.insert(
+                    "minWeightFractionPerNode".to_string(),
+                    serde_json::json!(0.0_f64),
+                );
+                tree_default_map.insert(
+                    "predictionCol".to_string(),
+                    serde_json::Value::String("prediction".to_string()),
+                );
+                tree_default_map.insert(
+                    "probabilityCol".to_string(),
+                    serde_json::Value::String("probability".to_string()),
+                );
+                tree_default_map.insert("pruneTree".to_string(), serde_json::Value::Bool(true));
+                tree_default_map.insert(
+                    "rawPredictionCol".to_string(),
+                    serde_json::Value::String("rawPrediction".to_string()),
+                );
+                tree_default_map.insert("seed".to_string(), serde_json::json!(0_i64));
+                let tree_metadata = serde_json::json!({
+                    "class": "org.apache.spark.ml.classification.DecisionTreeClassificationModel",
+                    "timestamp": timestamp_millis,
+                    "sparkVersion": "4.3.0",
+                    "uid": tree.uid(),
+                    "paramMap": tree_param_map,
+                    "defaultParamMap": tree_default_map,
+                });
+                metadatas.push(tree_metadata.to_string());
+            }
+            let row_metadata = serde_json::json!({
+                "type": "struct",
+                "fields": [
+                    {"name": "_1", "type": "integer", "nullable": false, "metadata": {}},
+                    {"name": "_2", "type": "string", "nullable": true, "metadata": {}},
+                    {"name": "_3", "type": "double", "nullable": false, "metadata": {}}
+                ]
+            });
+            let mut schema_metadata = std::collections::HashMap::new();
+            schema_metadata.insert("org.apache.spark.version".to_string(), "4.3.0".to_string());
+            schema_metadata.insert(
+                "org.apache.spark.sql.parquet.row.metadata".to_string(),
+                row_metadata.to_string(),
+            );
+            let schema = Schema::new_with_metadata(
+                vec![
+                    Field::new("_1", DataType::Int32, false),
+                    Field::new("_2", DataType::Utf8, true),
+                    Field::new("_3", DataType::Float64, false),
+                ],
+                schema_metadata,
+            );
+            let batch = RecordBatch::try_new(
+                Arc::new(schema.clone()),
+                vec![
+                    Arc::new(Int32Array::from(indices)) as ArrayRef,
+                    Arc::new(StringArray::from(metadatas)) as ArrayRef,
+                    Arc::new(Float64Array::from(vec![1.0_f64; self.trees.len()])) as ArrayRef,
+                ],
+            )
+            .map_err(|e| {
+                RandomForestError::Persistence(format!("build treesMetadata batch: {e}"))
+            })?;
+            let data_path =
+                trees_meta_dir.join("part-00000-00000000-0000-0000-0000-000000000000-c000.parquet");
+            let file = std::fs::File::create(&data_path).map_err(|e| {
+                RandomForestError::Persistence(format!("create treesMetadata file: {e}"))
+            })?;
+            let writer_properties = WriterProperties::builder()
+                .set_key_value_metadata(Some(vec![
+                    parquet::file::metadata::KeyValue::new(
+                        "org.apache.spark.version".to_string(),
+                        Some("4.3.0".to_string()),
+                    ),
+                    parquet::file::metadata::KeyValue::new(
+                        "org.apache.spark.sql.parquet.row.metadata".to_string(),
+                        Some(row_metadata.to_string()),
+                    ),
+                ]))
+                .build();
+            let mut writer = ArrowWriter::try_new(file, Arc::new(schema), Some(writer_properties))
+                .map_err(|e| {
+                    RandomForestError::Persistence(format!("create treesMetadata writer: {e}"))
+                })?;
+            writer
+                .write(&batch)
+                .map_err(|e| RandomForestError::Persistence(format!("write treesMetadata: {e}")))?;
+            writer.close().map_err(|e| {
+                RandomForestError::Persistence(format!("close treesMetadata writer: {e}"))
+            })?;
+            std::fs::write(trees_meta_dir.join("_SUCCESS"), []).map_err(|e| {
+                RandomForestError::Persistence(format!("write treesMetadata _SUCCESS: {e}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Load a model written by Spark 4.3.0 (or by `save` above).
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, RandomForestError> {
+        let root = path.as_ref();
+        let (uid, params, raw) = crate::spark_ml_read_metadata_value(
+            root,
+            "org.apache.spark.ml.classification.RandomForestClassificationModel",
+        )
+        .map_err(RandomForestError::Persistence)?;
+        let text = |key: &str| params.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        let grouped = crate::decision_tree::spark_read_forest_parquet(&root.join("data"))
+            .map_err(|e| RandomForestError::Persistence(e.to_string()))?;
+        let num_classes = raw
+            .get("numClasses")
+            .and_then(|v| v.as_i64())
+            .map(|v| v.max(0) as usize)
+            .filter(|v| *v > 0)
+            .unwrap_or(0);
+        let max_feature = grouped
+            .values()
+            .flat_map(|rows| rows.iter().map(|r| r.feature_index.max(-1) as i64))
+            .max()
+            .unwrap_or(-1);
+        let num_features = raw
+            .get("numFeatures")
+            .and_then(|v| v.as_i64())
+            .map(|v| v.max(0) as usize)
+            .filter(|v| *v > 0)
+            .unwrap_or((max_feature + 1).max(1) as usize);
+        let class_labels: Vec<f64> = (0..num_classes).map(|v| v as f64).collect();
+        let mut trees = Vec::new();
+        for (_, rows) in &grouped {
+            let (tree_root, importances) = crate::decision_tree::spark_build_classification_tree(
+                rows,
+                num_features,
+                num_classes,
+            )
+            .map_err(|e| RandomForestError::Persistence(e.to_string()))?;
+            trees.push(DecisionTreeClassificationModel::spark_from_nodes(
+                tree_root,
+                num_features,
+                class_labels.clone(),
+                importances,
+            ));
+        }
+        let features_by_tree = vec![(0..num_features).collect::<Vec<usize>>(); trees.len()];
+        Ok(Self {
+            uid: if uid.is_empty() {
+                crate::string_indexer::generate_ml_uid("RandomForestClassifier")
+            } else {
+                uid
+            },
+            features_col: text("featuresCol").unwrap_or_else(|| "features".to_string()),
+            label_col: text("labelCol").unwrap_or_else(|| "label".to_string()),
+            prediction_col: text("predictionCol").unwrap_or_else(|| "prediction".to_string()),
+            trees,
+            features_by_tree,
+            feature_count: num_features,
+            class_labels,
+        })
     }
 
     pub fn predict_raw(&self, features: &MlVector) -> Result<Vec<f64>, RandomForestError> {

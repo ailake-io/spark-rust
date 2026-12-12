@@ -480,7 +480,7 @@ impl DecisionTreeRegressor {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum TreeNode {
+pub(crate) enum TreeNode {
     Leaf {
         counts: Vec<usize>,
         probabilities: Vec<f64>,
@@ -736,6 +736,26 @@ pub(crate) fn spark_flatten_regression_tree(root: &TreeNode) -> Vec<SparkTreeNod
     let mut next_id = 0_i32;
     visit(root, &mut next_id, &mut rows);
     rows
+}
+
+/// Clone a tree remapping split features through `feature_map`
+/// (used to store forest trees trained on projected feature subsets
+/// with their original feature indices, as Spark does).
+pub(crate) fn spark_remap_tree_features(root: &TreeNode, feature_map: &[usize]) -> TreeNode {
+    match root {
+        TreeNode::Split {
+            feature,
+            threshold,
+            left,
+            right,
+        } => TreeNode::Split {
+            feature: feature_map.get(*feature).copied().unwrap_or(*feature),
+            threshold: *threshold,
+            left: Box::new(spark_remap_tree_features(left, feature_map)),
+            right: Box::new(spark_remap_tree_features(right, feature_map)),
+        },
+        other => other.clone(),
+    }
 }
 
 fn spark_tree_importances(rows: &[SparkTreeNodeRow], num_features: usize) -> Vec<f64> {
@@ -1556,6 +1576,38 @@ impl DecisionTreeClassificationModel {
         self.label_col = label_col.into();
         self.prediction_col = prediction_col.into();
         self
+    }
+
+    /// Build a classification model from a loaded Spark tree (used by
+    /// forest loading, where individual trees carry no Spark uid).
+    pub(crate) fn spark_from_nodes(
+        root: TreeNode,
+        feature_count: usize,
+        class_labels: Vec<f64>,
+        feature_importances: Vec<f64>,
+    ) -> Self {
+        Self {
+            uid: crate::string_indexer::generate_ml_uid("DecisionTreeClassifier"),
+            features_col: "features".to_string(),
+            label_col: "label".to_string(),
+            prediction_col: "prediction".to_string(),
+            root,
+            feature_count,
+            class_labels,
+            feature_importances,
+        }
+    }
+
+    /// Flatten this tree to Spark node rows, optionally remapping split
+    /// features through `feature_map` (forest projected subsets).
+    pub(crate) fn spark_flatten(&self, feature_map: Option<&[usize]>) -> Vec<SparkTreeNodeRow> {
+        match feature_map {
+            Some(map) => {
+                let remapped = spark_remap_tree_features(&self.root, map);
+                spark_flatten_classification_tree(&remapped, &self.class_labels)
+            }
+            None => spark_flatten_classification_tree(&self.root, &self.class_labels),
+        }
     }
 
     /// Write in Spark 4.3.0's `DecisionTreeClassificationModel` layout:

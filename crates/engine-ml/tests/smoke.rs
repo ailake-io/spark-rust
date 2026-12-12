@@ -6,8 +6,9 @@ use engine_ml::{
     HashingTerm, IDF, ImputationStrategy, Imputer, IndexToString, KMeans, KMeansConfig,
     LinearRegression, LogisticRegression, LogisticRegressionConfig, MaxAbsScaler, MinMaxScaler,
     MlVector, NaiveBayes, NaiveBayesConfig, Normalizer, OneHotEncoder, OneHotEncoderHandleInvalid,
-    PCA, RobustScaler, SparseVector, StandardScaler, StringIndexer, StringIndexerHandleInvalid,
-    VectorAssembler, VectorAssemblerHandleInvalid, VectorAssemblerValue, VectorIndexer,
+    PCA, RandomForestClassifier, RobustScaler, SparseVector, StandardScaler, StringIndexer,
+    StringIndexerHandleInvalid, VectorAssembler, VectorAssemblerHandleInvalid,
+    VectorAssemblerValue, VectorIndexer,
 };
 
 fn dense(values: &[f64]) -> MlVector {
@@ -873,6 +874,49 @@ fn decision_tree_regression_persistence_round_trip_and_spark_fixture() {
     assert_eq!(loaded.predict(&dense(&[2.0, 1.0])).unwrap(), 5.0);
     assert_eq!(loaded.predict(&dense(&[3.0, 3.0])).unwrap(), 9.0);
     assert_eq!(loaded.predict(&dense(&[4.0, 3.0])).unwrap(), 12.0);
+}
+
+#[test]
+fn random_forest_persistence_round_trip_and_spark_fixture() {
+    let features = [
+        dense(&[1.0, 2.0]),
+        dense(&[2.0, 1.0]),
+        dense(&[1.5, 1.5]),
+        dense(&[8.0, 9.0]),
+        dense(&[9.0, 8.0]),
+        dense(&[8.5, 8.5]),
+    ];
+    let labels = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let fitted = RandomForestClassifier::new()
+        .with_num_trees(2)
+        .unwrap()
+        .fit(&features, &labels)
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "spark_rust_random_forest_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::RandomForestClassificationModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(loaded.trees().len(), 2);
+    for input in &features {
+        assert_eq!(
+            loaded.predict(input).unwrap(),
+            fitted.predict(input).unwrap()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/rf_class_4_3_0");
+    let loaded = engine_ml::RandomForestClassificationModel::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "RandomForestClassifier_5cd8912b517c");
+    assert_eq!(loaded.trees().len(), 2);
+    assert_eq!(loaded.num_features(), 2);
+    assert_eq!(loaded.num_classes(), 2);
+    assert_eq!(loaded.predict(&dense(&[1.0, 2.0])).unwrap(), 0.0);
+    assert_eq!(loaded.predict(&dense(&[8.0, 9.0])).unwrap(), 1.0);
 }
 
 #[test]
