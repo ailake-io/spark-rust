@@ -1,8 +1,8 @@
 //! Smoke tests for core engine-ml APIs (previously zero test coverage).
 
 use engine_ml::{
-    ImputationStrategy, Imputer, KMeans, KMeansConfig, MaxAbsScaler, MinMaxScaler, MlVector,
-    Normalizer, RobustScaler, SparseVector, StandardScaler, StringIndexer,
+    Binarizer, ImputationStrategy, Imputer, KMeans, KMeansConfig, MaxAbsScaler, MinMaxScaler,
+    MlVector, Normalizer, RobustScaler, SparseVector, StandardScaler, StringIndexer,
     StringIndexerHandleInvalid, VectorAssembler, VectorAssemblerHandleInvalid,
     VectorAssemblerValue,
 };
@@ -141,6 +141,67 @@ fn normalizer_scales_to_unit_norms() {
         l2.transform(&dense(&[0.0, 0.0])).unwrap(),
         dense(&[0.0, 0.0])
     );
+}
+
+#[test]
+fn normalizer_persistence_round_trip_and_spark_fixture() {
+    let transformer = Normalizer::new()
+        .with_p(1.0)
+        .unwrap()
+        .with_input_col("features")
+        .with_output_col("normalized");
+    let dir =
+        std::env::temp_dir().join(format!("spark_rust_normalizer_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    transformer.save(&dir).unwrap();
+    let loaded = engine_ml::Normalizer::load(&dir).unwrap();
+    assert_eq!(loaded.p(), 1.0);
+    assert_eq!(loaded.uid(), transformer.uid());
+    assert_eq!(
+        loaded.transform(&dense(&[3.0, 4.0])).unwrap(),
+        dense(&[3.0 / 7.0, 4.0 / 7.0])
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/normalizer_4_3_0"
+    );
+    let loaded = engine_ml::Normalizer::load(fixture).unwrap();
+    assert_eq!(loaded.p(), 1.0);
+    assert_eq!(loaded.input_col(), "features");
+    assert_eq!(loaded.output_col(), "normalized");
+    assert_eq!(loaded.uid(), "Normalizer_3c4a997a550c");
+}
+
+#[test]
+fn binarizer_persistence_round_trip_and_spark_fixture() {
+    let transformer = Binarizer::new()
+        .with_threshold(0.5)
+        .with_input_col("features")
+        .with_output_col("binarized");
+    let dir =
+        std::env::temp_dir().join(format!("spark_rust_binarizer_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    transformer.save(&dir).unwrap();
+    let loaded = engine_ml::Binarizer::load(&dir).unwrap();
+    assert_eq!(loaded.threshold(), 0.5);
+    assert_eq!(loaded.uid(), transformer.uid());
+    assert_eq!(
+        loaded.transform(&dense(&[0.4, 0.6, -1.0])).unwrap(),
+        dense(&[0.0, 1.0, 0.0])
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/binarizer_4_3_0"
+    );
+    let loaded = engine_ml::Binarizer::load(fixture).unwrap();
+    assert_eq!(loaded.threshold(), 0.5);
+    assert_eq!(loaded.input_col(), "features");
+    assert_eq!(loaded.output_col(), "binarized");
+    assert_eq!(loaded.uid(), "Binarizer_5a2d3cbc64b2");
 }
 
 #[test]

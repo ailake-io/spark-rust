@@ -1,0 +1,1 @@
+{"class":"org.apache.spark.ml.feature.Normalizer","timestamp":1797073688098,"sparkVersion":"4.3.0","uid":"Normalizer_3c4a997a550c","paramMap":{"inputCol":"features","outputCol":"normalized","p":1.0},"defaultParamMap":{"outputCol":"Normalizer_3c4a997a550c__output","p":2.0}}

@@ -9,6 +9,7 @@ pub enum BinarizerError {
     InvalidThreshold,
     InvalidColumnName(&'static str),
     Vector(VectorError),
+    Persistence(String),
 }
 
 impl fmt::Display for BinarizerError {
@@ -21,6 +22,9 @@ impl fmt::Display for BinarizerError {
                 write!(f, "Binarizer {param} must be a non-empty column name")
             }
             Self::Vector(error) => write!(f, "Binarizer vector operation failed: {error}"),
+            Self::Persistence(detail) => {
+                write!(f, "Binarizer persistence failed: {detail}")
+            }
         }
     }
 }
@@ -35,6 +39,7 @@ impl std::error::Error for BinarizerError {}
 /// accounts for implicit zeros when the threshold is negative.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Binarizer {
+    uid: String,
     threshold: f64,
     input_col: String,
     output_col: String,
@@ -43,6 +48,7 @@ pub struct Binarizer {
 impl Default for Binarizer {
     fn default() -> Self {
         Self {
+            uid: crate::string_indexer::generate_ml_uid("Binarizer"),
             threshold: 0.0,
             input_col: String::new(),
             output_col: String::new(),
@@ -62,6 +68,67 @@ impl Binarizer {
 
     pub fn threshold(&self) -> f64 {
         self.threshold
+    }
+
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    /// Write in Spark 4.3.0's `Binarizer` transformer layout
+    /// (metadata only, no data dir).
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), BinarizerError> {
+        let default_output = format!("{}__output", self.uid);
+        let mut param_map = serde_json::Map::new();
+        param_map.insert(
+            "inputCol".to_string(),
+            serde_json::Value::String(self.input_col.clone()),
+        );
+        if self.output_col != default_output {
+            param_map.insert(
+                "outputCol".to_string(),
+                serde_json::Value::String(self.output_col.clone()),
+            );
+        }
+        if self.threshold != 0.0 {
+            param_map.insert("threshold".to_string(), serde_json::json!(self.threshold));
+        }
+        let mut default_map = serde_json::Map::new();
+        default_map.insert(
+            "outputCol".to_string(),
+            serde_json::Value::String(default_output),
+        );
+        default_map.insert("threshold".to_string(), serde_json::json!(0.0_f64));
+        crate::spark_ml_write_metadata_only(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.Binarizer",
+            &self.uid,
+            param_map,
+            default_map,
+        )
+        .map_err(BinarizerError::Persistence)
+    }
+
+    /// Load a transformer written by Spark 4.3.0 (or by `save` above).
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, BinarizerError> {
+        let (uid, params) = crate::spark_ml_load_metadata_only(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.Binarizer",
+        )
+        .map_err(BinarizerError::Persistence)?;
+        let text = |key: &str| params.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        Ok(Self {
+            uid: if uid.is_empty() {
+                crate::string_indexer::generate_ml_uid("Binarizer")
+            } else {
+                uid
+            },
+            threshold: params
+                .get("threshold")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            input_col: text("inputCol").unwrap_or_else(|| "features".to_string()),
+            output_col: text("outputCol").unwrap_or_else(|| "binarized".to_string()),
+        })
     }
 
     pub fn with_input_col(mut self, input_col: impl Into<String>) -> Self {

@@ -9,6 +9,7 @@ pub enum NormalizerError {
     InvalidP,
     InvalidColumnName(&'static str),
     Vector(VectorError),
+    Persistence(String),
 }
 
 impl fmt::Display for NormalizerError {
@@ -19,6 +20,9 @@ impl fmt::Display for NormalizerError {
                 write!(f, "Normalizer {param} must be a non-empty column name")
             }
             Self::Vector(error) => write!(f, "Normalizer vector operation failed: {error}"),
+            Self::Persistence(detail) => {
+                write!(f, "Normalizer persistence failed: {detail}")
+            }
         }
     }
 }
@@ -32,6 +36,7 @@ impl std::error::Error for NormalizerError {}
 /// to a DataFrame-like schema.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Normalizer {
+    uid: String,
     p: f64,
     input_col: String,
     output_col: String,
@@ -40,6 +45,7 @@ pub struct Normalizer {
 impl Default for Normalizer {
     fn default() -> Self {
         Self {
+            uid: crate::string_indexer::generate_ml_uid("Normalizer"),
             p: 2.0,
             input_col: String::new(),
             output_col: String::new(),
@@ -64,6 +70,68 @@ impl Normalizer {
 
     pub fn p(&self) -> f64 {
         self.p
+    }
+
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    /// Write in Spark 4.3.0's `Normalizer` transformer layout
+    /// (metadata only, no data dir).
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), NormalizerError> {
+        let default_output = format!("{}__output", self.uid);
+        let mut param_map = serde_json::Map::new();
+        param_map.insert(
+            "inputCol".to_string(),
+            serde_json::Value::String(self.input_col.clone()),
+        );
+        if self.output_col != default_output {
+            param_map.insert(
+                "outputCol".to_string(),
+                serde_json::Value::String(self.output_col.clone()),
+            );
+        }
+        if self.p != 2.0 {
+            param_map.insert("p".to_string(), serde_json::json!(self.p));
+        }
+        let mut default_map = serde_json::Map::new();
+        default_map.insert(
+            "outputCol".to_string(),
+            serde_json::Value::String(default_output),
+        );
+        default_map.insert("p".to_string(), serde_json::json!(2.0_f64));
+        crate::spark_ml_write_metadata_only(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.Normalizer",
+            &self.uid,
+            param_map,
+            default_map,
+        )
+        .map_err(NormalizerError::Persistence)
+    }
+
+    /// Load a transformer written by Spark 4.3.0 (or by `save` above).
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, NormalizerError> {
+        let (uid, params) = crate::spark_ml_load_metadata_only(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.Normalizer",
+        )
+        .map_err(NormalizerError::Persistence)?;
+        let text = |key: &str| params.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        let mut normalizer = Self {
+            uid: if uid.is_empty() {
+                crate::string_indexer::generate_ml_uid("Normalizer")
+            } else {
+                uid
+            },
+            p: 2.0,
+            input_col: text("inputCol").unwrap_or_else(|| "features".to_string()),
+            output_col: text("outputCol").unwrap_or_else(|| "normalized".to_string()),
+        };
+        if let Some(p) = params.get("p").and_then(|v| v.as_f64()) {
+            normalizer.p = p;
+        }
+        Ok(normalizer)
     }
 
     pub fn with_input_col(mut self, input_col: impl Into<String>) -> Self {

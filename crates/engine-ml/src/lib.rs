@@ -853,25 +853,15 @@ impl From<VectorError> for KMeansError {
 // Spark ML persistence helpers (metadata JSON + VectorUDT parquet data)
 // ---------------------------------------------------------------------------
 
-fn spark_ml_write_model(
+fn spark_ml_write_metadata(
     root: &std::path::Path,
     class: &str,
     uid: &str,
     param_map: serde_json::Map<String, serde_json::Value>,
     default_map: serde_json::Map<String, serde_json::Value>,
-    vectors: &[(&str, &[f64])],
 ) -> Result<(), String> {
-    use arrow::array::{ArrayRef, Float64Array, Int8Array, Int32Array, ListArray, StructArray};
-    use arrow::datatypes::{Field, Schema};
-    use arrow::record_batch::RecordBatch;
-    use parquet::arrow::ArrowWriter;
-    use parquet::file::properties::WriterProperties;
-    use std::sync::Arc;
-
     let metadata_dir = root.join("metadata");
-    let data_dir = root.join("data");
     std::fs::create_dir_all(&metadata_dir).map_err(|e| format!("create metadata dir: {e}"))?;
-    std::fs::create_dir_all(&data_dir).map_err(|e| format!("create data dir: {e}"))?;
     let timestamp_millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
@@ -891,6 +881,39 @@ fn spark_ml_write_model(
     .map_err(|e| format!("write metadata: {e}"))?;
     std::fs::write(metadata_dir.join("_SUCCESS"), [])
         .map_err(|e| format!("write _SUCCESS: {e}"))?;
+    Ok(())
+}
+
+/// Write a stateless-transformer model (metadata only, no `data/` dir),
+/// matching Spark's `Transformer.save` layout.
+fn spark_ml_write_metadata_only(
+    root: &std::path::Path,
+    class: &str,
+    uid: &str,
+    param_map: serde_json::Map<String, serde_json::Value>,
+    default_map: serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    spark_ml_write_metadata(root, class, uid, param_map, default_map)
+}
+
+fn spark_ml_write_model(
+    root: &std::path::Path,
+    class: &str,
+    uid: &str,
+    param_map: serde_json::Map<String, serde_json::Value>,
+    default_map: serde_json::Map<String, serde_json::Value>,
+    vectors: &[(&str, &[f64])],
+) -> Result<(), String> {
+    use arrow::array::{ArrayRef, Float64Array, Int8Array, Int32Array, ListArray, StructArray};
+    use arrow::datatypes::{Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::properties::WriterProperties;
+    use std::sync::Arc;
+
+    let data_dir = root.join("data");
+    std::fs::create_dir_all(&data_dir).map_err(|e| format!("create data dir: {e}"))?;
+    spark_ml_write_metadata(root, class, uid, param_map, default_map)?;
 
     let vector_udt_sql_type = |name: &str| {
         serde_json::json!({
@@ -1031,19 +1054,12 @@ fn spark_ml_write_model(
     Ok(())
 }
 
-fn spark_ml_load_model(
+/// Read `metadata/part-*.txt`, verify the class, and merge
+/// `defaultParamMap` under `paramMap`.
+fn spark_ml_read_metadata(
     root: &std::path::Path,
     expected_class: &str,
-) -> Result<
-    (
-        String,
-        serde_json::Map<String, serde_json::Value>,
-        Vec<(String, Vec<f64>)>,
-    ),
-    String,
-> {
-    use arrow::array::{Array, Float64Array, Int8Array, Int32Array, ListArray, StructArray};
-
+) -> Result<(String, serde_json::Map<String, serde_json::Value>), String> {
     let metadata_dir = root.join("metadata");
     let mut metadata_files: Vec<_> = std::fs::read_dir(&metadata_dir)
         .map_err(|e| format!("read metadata dir: {e}"))?
@@ -1086,6 +1102,31 @@ fn spark_ml_load_model(
     if let Some(overrides) = metadata.get("paramMap").and_then(|v| v.as_object()) {
         params.extend(overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
+    Ok((uid, params))
+}
+
+/// Load a stateless-transformer model (metadata only).
+fn spark_ml_load_metadata_only(
+    root: &std::path::Path,
+    expected_class: &str,
+) -> Result<(String, serde_json::Map<String, serde_json::Value>), String> {
+    spark_ml_read_metadata(root, expected_class)
+}
+
+fn spark_ml_load_model(
+    root: &std::path::Path,
+    expected_class: &str,
+) -> Result<
+    (
+        String,
+        serde_json::Map<String, serde_json::Value>,
+        Vec<(String, Vec<f64>)>,
+    ),
+    String,
+> {
+    use arrow::array::{Array, Float64Array, Int8Array, Int32Array, ListArray, StructArray};
+
+    let (uid, params) = spark_ml_read_metadata(root, expected_class)?;
 
     let data_dir = root.join("data");
     let mut data_files: Vec<_> = std::fs::read_dir(&data_dir)
