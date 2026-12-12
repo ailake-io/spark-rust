@@ -741,7 +741,7 @@ fn arrow_schema_to_spark_json(schema: &Schema) -> String {
     serde_json::json!({"type": "struct", "fields": fields}).to_string()
 }
 
-fn scalar_to_partition_string(value: &ScalarValue) -> Result<Option<String>> {
+pub(crate) fn scalar_to_partition_string(value: &ScalarValue) -> Result<Option<String>> {
     if value.is_null() {
         return Ok(None);
     }
@@ -752,7 +752,7 @@ fn scalar_to_partition_string(value: &ScalarValue) -> Result<Option<String>> {
     })
 }
 
-fn urlencode_segment(segment: &str) -> String {
+pub(crate) fn urlencode_segment(segment: &str) -> String {
     let mut encoded = String::with_capacity(segment.len());
     for byte in segment.bytes() {
         match byte {

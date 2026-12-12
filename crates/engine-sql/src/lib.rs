@@ -18563,6 +18563,24 @@ impl NativeSession {
         .await
     }
 
+    /// Append to or overwrite an Iceberg table directory.
+    pub async fn write_iceberg_batches(
+        &self,
+        path: &str,
+        batches: &[RecordBatch],
+        partition_columns: &[String],
+        overwrite: bool,
+    ) -> Result<()> {
+        spark_iceberg::write_iceberg_table(
+            &self.context,
+            std::path::Path::new(path),
+            batches,
+            partition_columns,
+            overwrite,
+        )
+        .await
+    }
+
     /// Read an AI-Lake file (Parquet data + embedded HNSW index section).
     pub async fn read_ailake(&self, path: &str) -> Result<NativeQuery> {
         let (schema, batches) =
