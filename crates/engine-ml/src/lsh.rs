@@ -1015,3 +1015,208 @@ impl BucketedRandomProjectionLSHModel {
         })
     }
 }
+
+/// One approximate-similarity pair: indices into the two datasets and the
+/// exact distance (Spark's `distCol`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LshNeighborPair {
+    pub first: usize,
+    pub second: usize,
+    pub distance: f64,
+}
+
+/// One approximate nearest neighbor: dataset index and exact distance.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LshNearestNeighbor {
+    pub index: usize,
+    pub distance: f64,
+}
+
+fn bucket_key(hash: &MlVector) -> Vec<u64> {
+    hash.to_dense().iter().map(|v| v.to_bits()).collect()
+}
+
+/// Candidate pairs sharing at least one hash bucket in any table.
+fn candidate_pairs(a_hashes: &[Vec<MlVector>], b_hashes: &[Vec<MlVector>]) -> Vec<(usize, usize)> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+    if a_hashes.is_empty() || b_hashes.is_empty() {
+        return Vec::new();
+    }
+    let num_tables = a_hashes[0].len().min(b_hashes[0].len());
+    for table in 0..num_tables {
+        let mut buckets: BTreeMap<Vec<u64>, Vec<usize>> = BTreeMap::new();
+        for (index, hashes) in b_hashes.iter().enumerate() {
+            if let Some(hash) = hashes.get(table) {
+                buckets.entry(bucket_key(hash)).or_default().push(index);
+            }
+        }
+        for (index, hashes) in a_hashes.iter().enumerate() {
+            if let Some(hash) = hashes.get(table) {
+                if let Some(matches) = buckets.get(&bucket_key(hash)) {
+                    for &other in matches {
+                        pairs.insert((index, other));
+                    }
+                }
+            }
+        }
+    }
+    pairs.into_iter().collect()
+}
+
+fn jaccard_distance(a: &MlVector, b: &MlVector) -> f64 {
+    let set_a: std::collections::BTreeSet<usize> = nonzero_indices(a).into_iter().collect();
+    let set_b: std::collections::BTreeSet<usize> = nonzero_indices(b).into_iter().collect();
+    let union = set_a.union(&set_b).count();
+    if union == 0 {
+        return 0.0;
+    }
+    let intersection = set_a.intersection(&set_b).count();
+    1.0 - intersection as f64 / union as f64
+}
+
+fn euclidean_distance(a: &MlVector, b: &MlVector) -> f64 {
+    let dense_a = a.to_dense();
+    let dense_b = b.to_dense();
+    dense_a
+        .iter()
+        .zip(&dense_b)
+        .map(|(x, y)| (x - y) * (x - y))
+        .sum::<f64>()
+        .sqrt()
+}
+
+impl MinHashLSHModel {
+    /// Spark `approxSimilarityJoin`: pairs sharing a bucket whose exact
+    /// Jaccard distance is `<= threshold`. Results are ordered by
+    /// `(first, second)` index for determinism.
+    pub fn approx_similarity_join(
+        &self,
+        dataset_a: &[MlVector],
+        dataset_b: &[MlVector],
+        threshold: f64,
+    ) -> Vec<LshNeighborPair> {
+        let a_hashes: Vec<Vec<MlVector>> =
+            dataset_a.iter().map(|v| self.hash_function(v)).collect();
+        let b_hashes: Vec<Vec<MlVector>> =
+            dataset_b.iter().map(|v| self.hash_function(v)).collect();
+        candidate_pairs(&a_hashes, &b_hashes)
+            .into_iter()
+            .filter_map(|(first, second)| {
+                let distance = jaccard_distance(&dataset_a[first], &dataset_b[second]);
+                (distance <= threshold).then_some(LshNeighborPair {
+                    first,
+                    second,
+                    distance,
+                })
+            })
+            .collect()
+    }
+
+    /// Self-join variant: Spark returns ordered pairs including the
+    /// diagonal `(i, i)` and both `(i, j)` / `(j, i)` directions.
+    pub fn approx_self_similarity_join(
+        &self,
+        dataset: &[MlVector],
+        threshold: f64,
+    ) -> Vec<LshNeighborPair> {
+        self.approx_similarity_join(dataset, dataset, threshold)
+    }
+
+    /// Spark `approxNearestNeighbors`: bucket candidates for the query
+    /// ranked by exact Jaccard distance (ties by dataset index).
+    pub fn approx_nearest_neighbors(
+        &self,
+        dataset: &[MlVector],
+        query: &MlVector,
+        k: usize,
+    ) -> Vec<LshNearestNeighbor> {
+        let query_hashes = self.hash_function(query);
+        let dataset_hashes: Vec<Vec<MlVector>> =
+            dataset.iter().map(|v| self.hash_function(v)).collect();
+        let mut neighbors: Vec<LshNearestNeighbor> =
+            candidate_pairs(std::slice::from_ref(&query_hashes), &dataset_hashes)
+                .into_iter()
+                .map(|(_, index)| LshNearestNeighbor {
+                    index,
+                    distance: jaccard_distance(&dataset[index], query),
+                })
+                .collect();
+        neighbors.sort_by(|x, y| {
+            x.distance
+                .total_cmp(&y.distance)
+                .then_with(|| x.index.cmp(&y.index))
+        });
+        neighbors.truncate(k);
+        neighbors
+    }
+}
+
+impl BucketedRandomProjectionLSHModel {
+    /// Spark `approxSimilarityJoin` for BRP: bucket candidates filtered
+    /// by exact Euclidean distance `<= threshold`.
+    pub fn approx_similarity_join(
+        &self,
+        dataset_a: &[MlVector],
+        dataset_b: &[MlVector],
+        threshold: f64,
+    ) -> Result<Vec<LshNeighborPair>, LshError> {
+        let mut a_hashes = Vec::with_capacity(dataset_a.len());
+        for vector in dataset_a {
+            a_hashes.push(self.hash_function(vector)?);
+        }
+        let mut b_hashes = Vec::with_capacity(dataset_b.len());
+        for vector in dataset_b {
+            b_hashes.push(self.hash_function(vector)?);
+        }
+        Ok(candidate_pairs(&a_hashes, &b_hashes)
+            .into_iter()
+            .filter_map(|(first, second)| {
+                let distance = euclidean_distance(&dataset_a[first], &dataset_b[second]);
+                (distance <= threshold).then_some(LshNeighborPair {
+                    first,
+                    second,
+                    distance,
+                })
+            })
+            .collect())
+    }
+
+    /// Self-join variant returning ordered pairs including the diagonal.
+    pub fn approx_self_similarity_join(
+        &self,
+        dataset: &[MlVector],
+        threshold: f64,
+    ) -> Result<Vec<LshNeighborPair>, LshError> {
+        self.approx_similarity_join(dataset, dataset, threshold)
+    }
+
+    /// Spark `approxNearestNeighbors` for BRP (exact Euclidean ranking).
+    pub fn approx_nearest_neighbors(
+        &self,
+        dataset: &[MlVector],
+        query: &MlVector,
+        k: usize,
+    ) -> Result<Vec<LshNearestNeighbor>, LshError> {
+        let query_hashes = self.hash_function(query)?;
+        let mut dataset_hashes = Vec::with_capacity(dataset.len());
+        for vector in dataset {
+            dataset_hashes.push(self.hash_function(vector)?);
+        }
+        let mut neighbors: Vec<LshNearestNeighbor> =
+            candidate_pairs(std::slice::from_ref(&query_hashes), &dataset_hashes)
+                .into_iter()
+                .map(|(_, index)| LshNearestNeighbor {
+                    index,
+                    distance: euclidean_distance(&dataset[index], query),
+                })
+                .collect();
+        neighbors.sort_by(|x, y| {
+            x.distance
+                .total_cmp(&y.distance)
+                .then_with(|| x.index.cmp(&y.index))
+        });
+        neighbors.truncate(k);
+        Ok(neighbors)
+    }
+}

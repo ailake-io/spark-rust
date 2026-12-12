@@ -2534,3 +2534,74 @@ fn image_schema_png_read_and_validate_matches_spark() {
     jpeg.extend_from_slice(&[0xff, 0xd9]);
     assert_eq!(engine_ml::jpeg_dimensions(&jpeg).unwrap(), (1, 1, 3));
 }
+
+#[test]
+fn lsh_approx_joins_match_spark() {
+    use engine_ml::{BucketedRandomProjectionLSH, MinHashLSH};
+    let sparse = |indices: &[usize]| {
+        MlVector::Sparse(SparseVector::new(6, indices.to_vec(), vec![1.0; indices.len()]).unwrap())
+    };
+    let vecs = [
+        sparse(&[0, 1, 2]),
+        sparse(&[0, 1, 3]),
+        sparse(&[4, 5]),
+        sparse(&[0, 1, 2]),
+    ];
+    let mh = MinHashLSH::new()
+        .with_num_hash_tables(2)
+        .unwrap()
+        .with_seed(42)
+        .fit(&vecs)
+        .unwrap();
+    let pairs = mh.approx_self_similarity_join(&vecs, 0.6);
+    let got: Vec<(usize, usize)> = pairs.iter().map(|p| (p.first, p.second)).collect();
+    assert_eq!(got, [(0, 0), (0, 3), (1, 1), (2, 2), (3, 0), (3, 3)]);
+    assert!(pairs.iter().all(|p| p.distance == 0.0));
+    let nn = mh.approx_nearest_neighbors(&vecs, &sparse(&[0, 1, 2]), 2);
+    let nn_ids: Vec<usize> = nn.iter().map(|n| n.index).collect();
+    assert_eq!(nn_ids, [0, 3]);
+
+    let dfr = [
+        dense(&[0.0, 0.0]),
+        dense(&[0.1, 0.0]),
+        dense(&[5.0, 5.0]),
+        dense(&[0.0, 0.2]),
+    ];
+    let brp = BucketedRandomProjectionLSH::new()
+        .with_bucket_length(1.0)
+        .unwrap()
+        .with_num_hash_tables(2)
+        .unwrap()
+        .with_seed(42)
+        .fit(&dfr)
+        .unwrap();
+    let pairs = brp.approx_self_similarity_join(&dfr, 0.5).unwrap();
+    let got: Vec<(usize, usize)> = pairs.iter().map(|p| (p.first, p.second)).collect();
+    assert_eq!(
+        got,
+        [
+            (0, 0),
+            (0, 1),
+            (0, 3),
+            (1, 0),
+            (1, 1),
+            (1, 3),
+            (2, 2),
+            (3, 0),
+            (3, 1),
+            (3, 3)
+        ]
+    );
+    let dist_1_3 = pairs
+        .iter()
+        .find(|p| p.first == 1 && p.second == 3)
+        .unwrap()
+        .distance;
+    assert!((dist_1_3 - 0.22360679774997896).abs() < 1e-12);
+    let nn = brp
+        .approx_nearest_neighbors(&dfr, &dense(&[0.05, 0.0]), 2)
+        .unwrap();
+    let nn_ids: Vec<usize> = nn.iter().map(|n| n.index).collect();
+    assert_eq!(nn_ids, [0, 1]);
+    assert!(nn.iter().all(|n| (n.distance - 0.05).abs() < 1e-12));
+}

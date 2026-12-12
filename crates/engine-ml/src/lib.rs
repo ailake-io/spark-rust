@@ -133,8 +133,8 @@ pub use logistic_regression::{
     LogisticRegression, LogisticRegressionConfig, LogisticRegressionError, LogisticRegressionModel,
 };
 pub use lsh::{
-    BucketedRandomProjectionLSH, BucketedRandomProjectionLSHModel, LshError, MinHashLSH,
-    MinHashLSHModel,
+    BucketedRandomProjectionLSH, BucketedRandomProjectionLSHModel, LshError, LshNearestNeighbor,
+    LshNeighborPair, MinHashLSH, MinHashLSHModel,
 };
 pub use max_abs_scaler::{MaxAbsScaler, MaxAbsScalerError, MaxAbsScalerModel};
 pub use mlp::{MlpError, MultilayerPerceptronClassificationModel, MultilayerPerceptronClassifier};
