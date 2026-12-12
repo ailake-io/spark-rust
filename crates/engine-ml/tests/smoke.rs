@@ -1,10 +1,10 @@
 //! Smoke tests for core engine-ml APIs (previously zero test coverage).
 
 use engine_ml::{
-    Binarizer, ImputationStrategy, Imputer, KMeans, KMeansConfig, MaxAbsScaler, MinMaxScaler,
-    MlVector, Normalizer, PCA, RobustScaler, SparseVector, StandardScaler, StringIndexer,
-    StringIndexerHandleInvalid, VectorAssembler, VectorAssemblerHandleInvalid,
-    VectorAssemblerValue,
+    Binarizer, ElementwiseProduct, HashingTF, HashingTerm, ImputationStrategy, Imputer, KMeans,
+    KMeansConfig, MaxAbsScaler, MinMaxScaler, MlVector, Normalizer, PCA, RobustScaler,
+    SparseVector, StandardScaler, StringIndexer, StringIndexerHandleInvalid, VectorAssembler,
+    VectorAssemblerHandleInvalid, VectorAssemblerValue,
 };
 
 fn dense(values: &[f64]) -> MlVector {
@@ -262,6 +262,74 @@ fn pca_persistence_round_trip_and_spark_fixture() {
     };
     assert!((values[0] - -3.464101615137756).abs() < 1e-9, "{values:?}");
     assert!((values[1] - 1.3660254037844386).abs() < 1e-9, "{values:?}");
+}
+
+#[test]
+fn hashing_tf_persistence_round_trip_and_spark_fixture() {
+    let transformer = HashingTF::new()
+        .with_num_features(16)
+        .unwrap()
+        .with_binary(true)
+        .with_input_col("words")
+        .with_output_col("featuresTF");
+    let dir =
+        std::env::temp_dir().join(format!("spark_rust_hashing_tf_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    transformer.save(&dir).unwrap();
+    let loaded = engine_ml::HashingTF::load(&dir).unwrap();
+    assert_eq!(loaded.num_features(), 16);
+    assert!(loaded.binary());
+    assert_eq!(loaded.uid(), transformer.uid());
+    assert_eq!(
+        loaded.transform(&[HashingTerm::String("spark")]).unwrap(),
+        transformer
+            .transform(&[HashingTerm::String("spark")])
+            .unwrap()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/hashing_tf_4_3_0"
+    );
+    let loaded = engine_ml::HashingTF::load(fixture).unwrap();
+    assert_eq!(loaded.num_features(), 16);
+    assert!(loaded.binary());
+    assert_eq!(loaded.input_col(), "words");
+    assert_eq!(loaded.output_col(), "featuresTF");
+    assert_eq!(loaded.uid(), "HashingTF_94ebb4e47676");
+}
+
+#[test]
+fn elementwise_product_persistence_round_trip_and_spark_fixture() {
+    let transformer = ElementwiseProduct::new()
+        .with_scaling_vec(dense(&[1.0, 2.0, 3.0]))
+        .with_input_col("features")
+        .with_output_col("productFeatures");
+    let dir = std::env::temp_dir().join(format!(
+        "spark_rust_elementwise_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    transformer.save(&dir).unwrap();
+    let loaded = engine_ml::ElementwiseProduct::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), transformer.uid());
+    assert_eq!(loaded.scaling_vec(), Some(&dense(&[1.0, 2.0, 3.0])));
+    assert_eq!(
+        loaded.transform(&dense(&[4.0, 5.0, 6.0])).unwrap(),
+        dense(&[4.0, 10.0, 18.0])
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/elementwise_4_3_0"
+    );
+    let loaded = engine_ml::ElementwiseProduct::load(fixture).unwrap();
+    assert_eq!(loaded.scaling_vec(), Some(&dense(&[1.0, 2.0, 3.0])));
+    assert_eq!(loaded.input_col(), "features");
+    assert_eq!(loaded.output_col(), "productFeatures");
+    assert_eq!(loaded.uid(), "ElementwiseProduct_971dd107f40b");
 }
 
 #[test]

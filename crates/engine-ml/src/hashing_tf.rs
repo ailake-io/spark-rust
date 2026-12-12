@@ -31,6 +31,7 @@ pub enum HashingTerm<'a> {
 pub enum HashingTFError {
     InvalidNumFeatures(usize),
     Vector(VectorError),
+    Persistence(String),
 }
 
 impl fmt::Display for HashingTFError {
@@ -41,6 +42,9 @@ impl fmt::Display for HashingTFError {
                 "HashingTF numFeatures must be in 1..=INT_MAX, got {size}"
             ),
             Self::Vector(error) => write!(f, "HashingTF vector creation failed: {error}"),
+            Self::Persistence(detail) => {
+                write!(f, "HashingTF persistence failed: {detail}")
+            }
         }
     }
 }
@@ -54,18 +58,24 @@ impl From<VectorError> for HashingTFError {
 }
 
 /// Spark ML HashingTF configuration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HashingTF {
+    uid: String,
     num_features: usize,
     binary: bool,
+    input_col: String,
+    output_col: String,
 }
 
 impl HashingTF {
     /// Creates the Spark ML defaults: 2^18 features and `binary=false`.
     pub fn new() -> Self {
         Self {
+            uid: crate::string_indexer::generate_ml_uid("HashingTF"),
             num_features: 1 << 18,
             binary: false,
+            input_col: String::new(),
+            output_col: String::new(),
         }
     }
 
@@ -88,6 +98,97 @@ impl HashingTF {
 
     pub fn binary(&self) -> bool {
         self.binary
+    }
+
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    pub fn with_input_col(mut self, input_col: impl Into<String>) -> Self {
+        self.input_col = input_col.into();
+        self
+    }
+
+    pub fn with_output_col(mut self, output_col: impl Into<String>) -> Self {
+        self.output_col = output_col.into();
+        self
+    }
+
+    pub fn input_col(&self) -> &str {
+        &self.input_col
+    }
+
+    pub fn output_col(&self) -> &str {
+        &self.output_col
+    }
+
+    /// Write in Spark 4.3.0's `HashingTF` transformer layout
+    /// (metadata only, no data dir).
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), HashingTFError> {
+        let default_output = format!("{}__output", self.uid);
+        let mut param_map = serde_json::Map::new();
+        if self.binary {
+            param_map.insert("binary".to_string(), serde_json::Value::Bool(true));
+        }
+        param_map.insert(
+            "inputCol".to_string(),
+            serde_json::Value::String(self.input_col.clone()),
+        );
+        if self.num_features != 262144 {
+            param_map.insert(
+                "numFeatures".to_string(),
+                serde_json::json!(self.num_features as i64),
+            );
+        }
+        if self.output_col != default_output {
+            param_map.insert(
+                "outputCol".to_string(),
+                serde_json::Value::String(self.output_col.clone()),
+            );
+        }
+        let mut default_map = serde_json::Map::new();
+        default_map.insert("binary".to_string(), serde_json::Value::Bool(false));
+        default_map.insert("numFeatures".to_string(), serde_json::json!(262144_i64));
+        default_map.insert(
+            "outputCol".to_string(),
+            serde_json::Value::String(default_output),
+        );
+        crate::spark_ml_write_metadata_only(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.HashingTF",
+            &self.uid,
+            param_map,
+            default_map,
+        )
+        .map_err(HashingTFError::Persistence)
+    }
+
+    /// Load a transformer written by Spark 4.3.0 (or by `save` above).
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, HashingTFError> {
+        let (uid, params) = crate::spark_ml_load_metadata_only(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.HashingTF",
+        )
+        .map_err(HashingTFError::Persistence)?;
+        let text = |key: &str| params.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        Ok(Self {
+            uid: if uid.is_empty() {
+                crate::string_indexer::generate_ml_uid("HashingTF")
+            } else {
+                uid
+            },
+            num_features: params
+                .get("numFeatures")
+                .and_then(|v| v.as_i64())
+                .map(|v| v.max(0) as usize)
+                .unwrap_or(1 << 18),
+            binary: params
+                .get("binary")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            input_col: text("inputCol").unwrap_or_else(|| "words".to_string()),
+            output_col: text("outputCol").unwrap_or_else(|| "featuresTF".to_string()),
+        })
     }
 
     /// Returns Spark's non-negative feature index for a term.

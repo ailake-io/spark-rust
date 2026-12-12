@@ -10,6 +10,7 @@ pub enum ElementwiseProductError {
     DimensionMismatch { expected: usize, actual: usize },
     InvalidColumnName(&'static str),
     Vector(VectorError),
+    Persistence(String),
 }
 
 impl fmt::Display for ElementwiseProductError {
@@ -24,6 +25,9 @@ impl fmt::Display for ElementwiseProductError {
                 write!(f, "ElementwiseProduct {param} must be a valid column name")
             }
             Self::Vector(error) => write!(f, "ElementwiseProduct vector operation failed: {error}"),
+            Self::Persistence(detail) => {
+                write!(f, "ElementwiseProduct persistence failed: {detail}")
+            }
         }
     }
 }
@@ -37,11 +41,23 @@ impl std::error::Error for ElementwiseProductError {}
 /// local core can be used without column names; `validate_columns` checks the
 /// column part of the DataFrame schema contract. The output feature count is
 /// the weight vector size, matching Spark's output AttributeGroup metadata.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ElementwiseProduct {
+    uid: String,
     scaling_vec: Option<MlVector>,
     input_col: String,
     output_col: String,
+}
+
+impl Default for ElementwiseProduct {
+    fn default() -> Self {
+        Self {
+            uid: crate::string_indexer::generate_ml_uid("ElementwiseProduct"),
+            scaling_vec: None,
+            input_col: String::new(),
+            output_col: String::new(),
+        }
+    }
 }
 
 impl ElementwiseProduct {
@@ -83,6 +99,113 @@ impl ElementwiseProduct {
 
     pub fn output_col(&self) -> &str {
         &self.output_col
+    }
+
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    /// Write in Spark 4.3.0's `ElementwiseProduct` transformer layout
+    /// (metadata only; `scalingVec` is a vector param in the JSON).
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), ElementwiseProductError> {
+        let default_output = format!("{}__output", self.uid);
+        let mut param_map = serde_json::Map::new();
+        param_map.insert(
+            "inputCol".to_string(),
+            serde_json::Value::String(self.input_col.clone()),
+        );
+        if self.output_col != default_output {
+            param_map.insert(
+                "outputCol".to_string(),
+                serde_json::Value::String(self.output_col.clone()),
+            );
+        }
+        if let Some(scaling_vec) = &self.scaling_vec {
+            let encoded = match scaling_vec {
+                MlVector::Dense(values) => serde_json::json!({"type": 1, "values": values}),
+                MlVector::Sparse(vector) => serde_json::json!({
+                    "type": 0,
+                    "size": vector.size(),
+                    "indices": vector.indices(),
+                    "values": vector.values(),
+                }),
+            };
+            param_map.insert("scalingVec".to_string(), encoded);
+        }
+        let mut default_map = serde_json::Map::new();
+        default_map.insert(
+            "outputCol".to_string(),
+            serde_json::Value::String(default_output),
+        );
+        crate::spark_ml_write_metadata_only(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.ElementwiseProduct",
+            &self.uid,
+            param_map,
+            default_map,
+        )
+        .map_err(ElementwiseProductError::Persistence)
+    }
+
+    /// Load a transformer written by Spark 4.3.0 (or by `save` above).
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, ElementwiseProductError> {
+        let (uid, params) = crate::spark_ml_load_metadata_only(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.ElementwiseProduct",
+        )
+        .map_err(ElementwiseProductError::Persistence)?;
+        let text = |key: &str| params.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        let scaling_vec = match params.get("scalingVec") {
+            None => None,
+            Some(encoded) => {
+                let kind = encoded.get("type").and_then(|v| v.as_i64()).unwrap_or(1);
+                let values: Vec<f64> = encoded
+                    .get("values")
+                    .and_then(|v| v.as_array())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item.as_f64())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                if kind == 0 {
+                    let size = encoded
+                        .get("size")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(values.len() as i64) as usize;
+                    let indices: Vec<usize> = encoded
+                        .get("indices")
+                        .and_then(|v| v.as_array())
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(|item| item.as_i64())
+                                .map(|index| index as usize)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    let sparse = SparseVector::new(size, indices, values).map_err(|e| {
+                        ElementwiseProductError::Persistence(format!(
+                            "invalid scalingVec in model metadata: {e}"
+                        ))
+                    })?;
+                    Some(MlVector::Sparse(sparse))
+                } else {
+                    Some(MlVector::Dense(values))
+                }
+            }
+        };
+        Ok(Self {
+            uid: if uid.is_empty() {
+                crate::string_indexer::generate_ml_uid("ElementwiseProduct")
+            } else {
+                uid
+            },
+            scaling_vec,
+            input_col: text("inputCol").unwrap_or_else(|| "features".to_string()),
+            output_col: text("outputCol").unwrap_or_else(|| "productFeatures".to_string()),
+        })
     }
 
     /// Validate input VectorUDT knowledge and Spark's non-overwriting output

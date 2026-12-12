@@ -1,0 +1,1 @@
+{"class":"org.apache.spark.ml.feature.ElementwiseProduct","timestamp":1797073952353,"sparkVersion":"4.3.0","uid":"ElementwiseProduct_971dd107f40b","paramMap":{"inputCol":"features","outputCol":"productFeatures","scalingVec":{"type":1,"values":[1.0,2.0,3.0]}},"defaultParamMap":{"outputCol":"ElementwiseProduct_971dd107f40b__output"}}
