@@ -1758,3 +1758,75 @@ impl datafusion::catalog::TableFunctionImpl for SqlKeywordsFunction {
         )?))
     }
 }
+
+/// `unwrap_udt(col)`: return the underlying SQL representation of a
+/// VectorUDT/MatrixUDT column (the struct Spark exposes). Non-UDT
+/// inputs are rejected at planning, matching Spark's analyzer.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct UnwrapUdtFunction {
+    signature: Signature,
+}
+
+impl UnwrapUdtFunction {
+    pub(crate) fn new() -> Self {
+        Self {
+            signature: Signature::any(1, Volatility::Immutable),
+        }
+    }
+
+    fn is_udt_struct(data_type: &DataType) -> bool {
+        let DataType::Struct(fields) = data_type else {
+            return false;
+        };
+        let names: Vec<&str> = fields.iter().map(|f| f.name().as_str()).collect();
+        names == ["type", "size", "indices", "values"]
+            || names
+                == [
+                    "type",
+                    "numRows",
+                    "numCols",
+                    "colPtrs",
+                    "rowIndices",
+                    "values",
+                    "isTransposed",
+                ]
+    }
+}
+
+impl ScalarUDFImpl for UnwrapUdtFunction {
+    fn name(&self) -> &str {
+        "unwrap_udt"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        if arg_types.len() != 1 || !Self::is_udt_struct(&arg_types[0]) {
+            return Err(datafusion::common::DataFusionError::Plan(format!(
+                "unwrap_udt expects a UDT column, got {}",
+                arg_types
+                    .first()
+                    .map(|t| t.to_string())
+                    .unwrap_or_else(|| "<none>".to_string())
+            )));
+        }
+        Ok(arg_types[0].clone())
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        self.return_type(
+            &args
+                .args
+                .iter()
+                .map(ColumnarValue::data_type)
+                .collect::<Vec<_>>(),
+        )?;
+        Ok(args
+            .args
+            .into_iter()
+            .next()
+            .unwrap_or(ColumnarValue::Scalar(ScalarValue::Null)))
+    }
+}

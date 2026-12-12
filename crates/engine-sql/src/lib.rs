@@ -17824,6 +17824,9 @@ impl NativeSession {
         context.register_udf(ScalarUDF::new_from_impl(ContainsFunction::new()));
         context.deregister_udf("substring_index");
         context.register_udf(ScalarUDF::new_from_impl(SubstringIndexFunction::new()));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_misc::UnwrapUdtFunction::new(),
+        ));
         context.register_udf(ScalarUDF::new_from_impl(InstrFunction::new()));
         context.register_udf(ScalarUDF::new_from_impl(SearchPositionFunction::new(
             "position",
