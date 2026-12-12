@@ -2,7 +2,7 @@
 
 use engine_ml::{
     Binarizer, ImputationStrategy, Imputer, KMeans, KMeansConfig, MaxAbsScaler, MinMaxScaler,
-    MlVector, Normalizer, RobustScaler, SparseVector, StandardScaler, StringIndexer,
+    MlVector, Normalizer, PCA, RobustScaler, SparseVector, StandardScaler, StringIndexer,
     StringIndexerHandleInvalid, VectorAssembler, VectorAssemblerHandleInvalid,
     VectorAssemblerValue,
 };
@@ -202,6 +202,66 @@ fn binarizer_persistence_round_trip_and_spark_fixture() {
     assert_eq!(loaded.input_col(), "features");
     assert_eq!(loaded.output_col(), "binarized");
     assert_eq!(loaded.uid(), "Binarizer_5a2d3cbc64b2");
+}
+
+#[test]
+fn pca_persistence_round_trip_and_spark_fixture() {
+    let rows = [
+        dense(&[1.0, 2.0, 3.0]),
+        dense(&[4.0, 5.0, 6.0]),
+        dense(&[7.0, 8.0, 9.0]),
+        dense(&[10.0, 11.0, 12.0]),
+    ];
+    let fitted = PCA::new(2)
+        .unwrap()
+        .with_input_col("features")
+        .with_output_col("pcaFeatures")
+        .fit(&rows)
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("spark_rust_pca_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::PCAModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(loaded.components(), fitted.components());
+    assert_eq!(loaded.explained_variance(), fitted.explained_variance());
+    assert_eq!(
+        loaded.transform(&rows[0]).unwrap(),
+        fitted.transform(&rows[0]).unwrap()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/pca_model_4_3_0"
+    );
+    let loaded = engine_ml::PCAModel::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "PCA_0d94799e9256");
+    assert_eq!(loaded.input_col(), "features");
+    assert_eq!(loaded.output_col(), "pcaFeatures");
+    assert_eq!(loaded.k(), 2);
+    assert_eq!(loaded.input_dimension(), 3);
+    let expected_components = [
+        [-0.5773502691896262, -0.577350269189626, -0.577350269189626],
+        [
+            -0.5773502691896257,
+            -0.21132486540518708,
+            0.7886751345948129,
+        ],
+    ];
+    for (component, expected) in loaded.components().iter().zip(expected_components) {
+        for (value, want) in component.iter().zip(expected) {
+            assert!((value - want).abs() < 1e-12, "{value} != {want}");
+        }
+    }
+    assert!((loaded.explained_variance()[0] - 1.0).abs() < 1e-9);
+    assert!(loaded.explained_variance()[1].abs() < 1e-9);
+    let projected = loaded.transform(&dense(&[1.0, 2.0, 3.0])).unwrap();
+    let MlVector::Dense(values) = projected else {
+        panic!("expected dense projection");
+    };
+    assert!((values[0] - -3.464101615137756).abs() < 1e-9, "{values:?}");
+    assert!((values[1] - 1.3660254037844386).abs() < 1e-9, "{values:?}");
 }
 
 #[test]
