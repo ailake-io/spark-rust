@@ -1880,3 +1880,64 @@ fn one_vs_rest_persistence_round_trip_and_spark_fixture() {
     assert_eq!(loaded.predict(&dense(&[1.0, 2.0])).unwrap(), 0.0);
     assert_eq!(loaded.predict(&dense(&[8.0, 9.0])).unwrap(), 1.0);
 }
+
+#[test]
+fn fm_persistence_round_trip_and_spark_fixture() {
+    let samples = [
+        dense(&[1.0, 2.0]),
+        dense(&[2.0, 1.0]),
+        dense(&[8.0, 9.0]),
+        dense(&[9.0, 8.0]),
+    ];
+    let labels = [0.0, 0.0, 1.0, 1.0];
+    let fitted = engine_ml::FMClassifier::new()
+        .with_factor_size(2)
+        .unwrap()
+        .with_max_iter(200)
+        .with_seed(42)
+        .fit(&samples, &labels)
+        .unwrap();
+    assert_eq!(fitted.predict(&samples[0]).unwrap(), 0.0);
+    assert_eq!(fitted.predict(&samples[3]).unwrap(), 1.0);
+    let dir = std::env::temp_dir().join(format!("spark_rust_fm_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::FMClassificationModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(loaded.linear(), fitted.linear());
+    assert_eq!(loaded.factors(), fitted.factors());
+    assert_eq!(loaded.predict(&samples[0]).unwrap(), 0.0);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/fm_classifier_4_3_0"
+    );
+    let loaded = engine_ml::FMClassificationModel::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "FMClassifier_6a92b2b429de");
+    assert_eq!(loaded.linear(), [6.441999829366767, 6.441999829366767]);
+    // The Spark fixture was trained with maxIter=20 and underfits:
+    // Spark itself predicts both probe points as class 1 (verified
+    // against the loaded Spark model), and so do we.
+    assert_eq!(loaded.predict(&dense(&[1.0, 2.0])).unwrap(), 1.0);
+    assert_eq!(loaded.predict(&dense(&[8.0, 9.0])).unwrap(), 1.0);
+
+    // Regressor round-trip (local format parity via classifier fixture layout).
+    let regressor = engine_ml::FMRegressor::new()
+        .with_factor_size(2)
+        .unwrap()
+        .with_max_iter(50)
+        .with_seed(42)
+        .fit(&samples, &[1.0, 2.0, 8.0, 9.0])
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "spark_rust_fm_regressor_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    regressor.save(&dir).unwrap();
+    let loaded = engine_ml::FMRegressionModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), regressor.uid());
+    assert_eq!(loaded.factors(), regressor.factors());
+    let _ = std::fs::remove_dir_all(&dir);
+}

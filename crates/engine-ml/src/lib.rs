@@ -23,6 +23,7 @@ mod dct;
 mod decision_tree;
 mod elementwise_product;
 mod feature_hasher;
+mod fm;
 mod fpgrowth;
 mod gaussian_mixture;
 mod hashing_tf;
@@ -92,6 +93,7 @@ pub use decision_tree::{
 };
 pub use elementwise_product::{ElementwiseProduct, ElementwiseProductError};
 pub use feature_hasher::{FeatureHasher, FeatureHasherError, FeatureHasherValue};
+pub use fm::{FMClassificationModel, FMClassifier, FMRegressionModel, FMRegressor, FmError};
 pub use fpgrowth::{AssociationRule, FPGrowth, FPGrowthError, FPGrowthModel, FrequentItemset};
 pub use gaussian_mixture::{
     GaussianCovariance, GaussianMixture, GaussianMixtureConfig, GaussianMixtureError,
