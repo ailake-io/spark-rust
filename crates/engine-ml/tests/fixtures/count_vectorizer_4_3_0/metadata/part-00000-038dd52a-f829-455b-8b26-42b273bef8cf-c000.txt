@@ -1,0 +1,1 @@
+{"class":"org.apache.spark.ml.feature.CountVectorizerModel","timestamp":1797074281335,"sparkVersion":"4.3.0","uid":"CountVectorizer_6d253305dda6","paramMap":{"binary":true,"inputCol":"words","outputCol":"features"},"defaultParamMap":{"binary":false,"maxDF":9.223372036854776E18,"minDF":1.0,"minTF":1.0,"outputCol":"CountVectorizer_6d253305dda6__output","vocabSize":262144}}

@@ -1,8 +1,9 @@
 //! Smoke tests for core engine-ml APIs (previously zero test coverage).
 
 use engine_ml::{
-    Binarizer, ElementwiseProduct, HashingTF, HashingTerm, IDF, ImputationStrategy, Imputer,
-    KMeans, KMeansConfig, MaxAbsScaler, MinMaxScaler, MlVector, Normalizer, PCA, RobustScaler,
+    Binarizer, CountVectorizer, ElementwiseProduct, HashingTF, HashingTerm, IDF,
+    ImputationStrategy, Imputer, IndexToString, KMeans, KMeansConfig, MaxAbsScaler, MinMaxScaler,
+    MlVector, Normalizer, OneHotEncoder, OneHotEncoderHandleInvalid, PCA, RobustScaler,
     SparseVector, StandardScaler, StringIndexer, StringIndexerHandleInvalid, VectorAssembler,
     VectorAssemblerHandleInvalid, VectorAssemblerValue, VectorIndexer,
 };
@@ -419,6 +420,107 @@ fn vector_indexer_persistence_round_trip_and_spark_fixture() {
         loaded.transform(&dense(&[2.0, 30.0])).unwrap(),
         Some(dense(&[1.0, 2.0]))
     );
+}
+
+#[test]
+fn count_vectorizer_persistence_round_trip_and_spark_fixture() {
+    let documents = vec![
+        vec!["a".to_string(), "b".to_string(), "a".to_string()],
+        vec!["b".to_string(), "c".to_string()],
+    ];
+    let fitted = CountVectorizer::new("words", "features")
+        .unwrap()
+        .with_binary(true)
+        .fit(&documents)
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "spark_rust_count_vectorizer_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::CountVectorizerModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(loaded.vocabulary(), ["a", "b", "c"]);
+    assert!(loaded.binary());
+    assert_eq!(
+        loaded.transform(&documents[0]).unwrap(),
+        fitted.transform(&documents[0]).unwrap()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/count_vectorizer_4_3_0"
+    );
+    let loaded = engine_ml::CountVectorizerModel::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "CountVectorizer_6d253305dda6");
+    assert_eq!(loaded.vocabulary(), ["a", "b", "c"]);
+    assert_eq!(loaded.input_col(), "words");
+    assert_eq!(loaded.output_col(), "features");
+    assert!(loaded.binary());
+}
+
+#[test]
+fn index_to_string_persistence_round_trip_and_spark_fixture() {
+    let transformer =
+        IndexToString::new("idx", "label", vec!["x".to_string(), "y".to_string()]).unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "spark_rust_index_to_string_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    transformer.save(&dir).unwrap();
+    let loaded = engine_ml::IndexToString::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), transformer.uid());
+    assert_eq!(loaded.labels(), ["x", "y"]);
+    assert_eq!(
+        loaded.transform(&[Some(1.0), Some(0.0)]).unwrap(),
+        ["y", "x"]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/index_to_string_4_3_0"
+    );
+    let loaded = engine_ml::IndexToString::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "IndexToString_231a2d58b0a6");
+    assert_eq!(loaded.labels(), ["x", "y"]);
+    assert_eq!(loaded.input_col(), "idx");
+    assert_eq!(loaded.output_col(), "label");
+}
+
+#[test]
+fn one_hot_encoder_persistence_round_trip_and_spark_fixture() {
+    let fitted = OneHotEncoder::new()
+        .with_handle_invalid(OneHotEncoderHandleInvalid::Keep)
+        .with_input_col("idx")
+        .with_output_col("idx_ohe")
+        .fit([Some(0.0), Some(1.0), Some(2.0), Some(1.0)])
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("spark_rust_one_hot_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::OneHotEncoderModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(loaded.category_size(), 3);
+    assert_eq!(loaded.handle_invalid(), OneHotEncoderHandleInvalid::Keep);
+    assert_eq!(loaded.input_col(), "idx");
+    assert_eq!(loaded.output_col(), "idx_ohe");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/one_hot_encoder_4_3_0"
+    );
+    let loaded = engine_ml::OneHotEncoderModel::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "OneHotEncoder_075515d436d3");
+    assert_eq!(loaded.category_size(), 3);
+    assert_eq!(loaded.input_col(), "idx");
+    assert_eq!(loaded.output_col(), "idx_ohe");
+    assert_eq!(loaded.handle_invalid(), OneHotEncoderHandleInvalid::Keep);
+    assert!(loaded.drop_last());
 }
 
 #[test]

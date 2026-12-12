@@ -25,6 +25,7 @@ pub struct CountVectorizer {
 /// Fitted vocabulary and per-document transformation settings.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CountVectorizerModel {
+    uid: String,
     vocabulary: Vec<String>,
     input_col: String,
     output_col: String,
@@ -42,6 +43,7 @@ pub enum CountVectorizerError {
     CountOverflow,
     IndexOverflow,
     Vector(VectorError),
+    Persistence(String),
 }
 
 impl fmt::Display for CountVectorizerError {
@@ -66,6 +68,9 @@ impl fmt::Display for CountVectorizerError {
             Self::CountOverflow => write!(f, "CountVectorizer token/document count overflowed"),
             Self::IndexOverflow => write!(f, "CountVectorizer vocabulary index exceeds INT range"),
             Self::Vector(error) => write!(f, "CountVectorizer vector creation failed: {error}"),
+            Self::Persistence(detail) => {
+                write!(f, "CountVectorizer persistence failed: {detail}")
+            }
         }
     }
 }
@@ -237,6 +242,7 @@ impl CountVectorizer {
         let vocabulary = terms.into_iter().map(|(word, _)| word).collect();
 
         Ok(CountVectorizerModel {
+            uid: crate::string_indexer::generate_ml_uid("CountVectorizer"),
             vocabulary,
             input_col: self.input_col.clone(),
             output_col: self.output_col.clone(),
@@ -254,6 +260,7 @@ impl CountVectorizerModel {
             return Err(CountVectorizerError::IndexOverflow);
         }
         Ok(Self {
+            uid: crate::string_indexer::generate_ml_uid("CountVectorizer"),
             vocabulary,
             input_col: "input".into(),
             output_col: "features".into(),
@@ -309,6 +316,208 @@ impl CountVectorizerModel {
 
     pub fn binary(&self) -> bool {
         self.binary
+    }
+
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    /// Write in Spark 4.3.0's `CountVectorizerModel` layout: a single
+    /// `vocabulary` array<string> column.
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), CountVectorizerError> {
+        use arrow::array::{ArrayRef, ListArray, StringArray};
+        use arrow::buffer::{OffsetBuffer, ScalarBuffer};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::WriterProperties;
+        use std::sync::Arc;
+
+        let root = path.as_ref();
+        let default_output = format!("{}__output", self.uid);
+        let mut param_map = serde_json::Map::new();
+        if self.binary {
+            param_map.insert("binary".to_string(), serde_json::Value::Bool(true));
+        }
+        param_map.insert(
+            "inputCol".to_string(),
+            serde_json::Value::String(self.input_col.clone()),
+        );
+        if self.min_tf != 1.0 {
+            param_map.insert("minTF".to_string(), serde_json::json!(self.min_tf));
+        }
+        if self.output_col != default_output {
+            param_map.insert(
+                "outputCol".to_string(),
+                serde_json::Value::String(self.output_col.clone()),
+            );
+        }
+        let mut default_map = serde_json::Map::new();
+        default_map.insert("binary".to_string(), serde_json::Value::Bool(false));
+        default_map.insert("maxDF".to_string(), serde_json::json!(i64::MAX as f64));
+        default_map.insert("minDF".to_string(), serde_json::json!(1.0_f64));
+        default_map.insert("minTF".to_string(), serde_json::json!(1.0_f64));
+        default_map.insert(
+            "outputCol".to_string(),
+            serde_json::Value::String(default_output),
+        );
+        default_map.insert("vocabSize".to_string(), serde_json::json!(262144_i64));
+        crate::spark_ml_write_metadata(
+            root,
+            "org.apache.spark.ml.feature.CountVectorizerModel",
+            &self.uid,
+            param_map,
+            default_map,
+        )
+        .map_err(CountVectorizerError::Persistence)?;
+
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir)
+            .map_err(|e| CountVectorizerError::Persistence(format!("create data dir: {e}")))?;
+        let row_metadata = serde_json::json!({
+            "type": "struct",
+            "fields": [
+                {"name": "vocabulary", "type": {"type": "array", "elementType": "string", "containsNull": true}, "nullable": true, "metadata": {}}
+            ]
+        });
+        let mut schema_metadata = std::collections::HashMap::new();
+        schema_metadata.insert("org.apache.spark.version".to_string(), "4.3.0".to_string());
+        schema_metadata.insert(
+            "org.apache.spark.sql.parquet.row.metadata".to_string(),
+            row_metadata.to_string(),
+        );
+        let schema = Schema::new_with_metadata(
+            vec![Field::new(
+                "vocabulary",
+                DataType::List(Arc::new(Field::new("element", DataType::Utf8, true))),
+                true,
+            )],
+            schema_metadata,
+        );
+        let vocabulary = ListArray::new(
+            Arc::new(Field::new("element", DataType::Utf8, true)),
+            OffsetBuffer::new(ScalarBuffer::new(
+                vec![0_i32, self.vocabulary.len() as i32].into(),
+                0,
+                2,
+            )),
+            Arc::new(StringArray::from(self.vocabulary.clone())) as ArrayRef,
+            None,
+        );
+        let batch = RecordBatch::try_new(
+            Arc::new(schema.clone()),
+            vec![Arc::new(vocabulary) as ArrayRef],
+        )
+        .map_err(|e| CountVectorizerError::Persistence(format!("build data batch: {e}")))?;
+        let data_path =
+            data_dir.join("part-00000-00000000-0000-0000-0000-000000000000-c000.parquet");
+        let file = std::fs::File::create(&data_path)
+            .map_err(|e| CountVectorizerError::Persistence(format!("create data file: {e}")))?;
+        let writer_properties = WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![
+                parquet::file::metadata::KeyValue::new(
+                    "org.apache.spark.version".to_string(),
+                    Some("4.3.0".to_string()),
+                ),
+                parquet::file::metadata::KeyValue::new(
+                    "org.apache.spark.sql.parquet.row.metadata".to_string(),
+                    Some(row_metadata.to_string()),
+                ),
+            ]))
+            .build();
+        let mut writer = ArrowWriter::try_new(file, Arc::new(schema), Some(writer_properties))
+            .map_err(|e| {
+                CountVectorizerError::Persistence(format!("create parquet writer: {e}"))
+            })?;
+        writer
+            .write(&batch)
+            .map_err(|e| CountVectorizerError::Persistence(format!("write parquet: {e}")))?;
+        writer
+            .close()
+            .map_err(|e| CountVectorizerError::Persistence(format!("close parquet writer: {e}")))?;
+        std::fs::write(data_dir.join("_SUCCESS"), [])
+            .map_err(|e| CountVectorizerError::Persistence(format!("write _SUCCESS: {e}")))?;
+        Ok(())
+    }
+
+    /// Load a model written by Spark 4.3.0 (or by `save` above).
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, CountVectorizerError> {
+        use arrow::array::{Array, ListArray, StringArray};
+
+        let root = path.as_ref();
+        let (uid, params) =
+            crate::spark_ml_read_metadata(root, "org.apache.spark.ml.feature.CountVectorizerModel")
+                .map_err(CountVectorizerError::Persistence)?;
+        let text = |key: &str| params.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        let data_dir = root.join("data");
+        let mut data_files: Vec<_> = std::fs::read_dir(&data_dir)
+            .map_err(|e| CountVectorizerError::Persistence(format!("read data dir: {e}")))?
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension().is_some_and(|ext| ext == "parquet")
+                    && path
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("part-"))
+            })
+            .collect();
+        data_files.sort();
+        let data_path = data_files.first().ok_or_else(|| {
+            CountVectorizerError::Persistence("no data part file found".to_string())
+        })?;
+        let file = std::fs::File::open(data_path)
+            .map_err(|e| CountVectorizerError::Persistence(format!("open data file: {e}")))?;
+        let reader =
+            parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+                .map_err(|e| CountVectorizerError::Persistence(format!("open parquet: {e}")))?;
+        let batch = reader
+            .build()
+            .map_err(|e| CountVectorizerError::Persistence(format!("build parquet reader: {e}")))?
+            .next()
+            .ok_or_else(|| CountVectorizerError::Persistence("no data rows".to_string()))?
+            .map_err(|e| CountVectorizerError::Persistence(format!("read parquet: {e}")))?;
+        if batch.num_rows() == 0 {
+            return Err(CountVectorizerError::Persistence(
+                "no data rows".to_string(),
+            ));
+        }
+        let index = batch
+            .schema()
+            .index_of("vocabulary")
+            .map_err(|e| CountVectorizerError::Persistence(format!("missing vocabulary: {e}")))?;
+        let list = batch
+            .column(index)
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .ok_or_else(|| {
+                CountVectorizerError::Persistence("vocabulary is not a list".to_string())
+            })?;
+        let values = list.value(0);
+        let strings = values
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| {
+                CountVectorizerError::Persistence("vocabulary entries are not strings".to_string())
+            })?;
+        let vocabulary: Vec<String> = strings
+            .iter()
+            .map(|v| v.unwrap_or_default().to_string())
+            .collect();
+        Ok(Self {
+            uid: if uid.is_empty() {
+                crate::string_indexer::generate_ml_uid("CountVectorizer")
+            } else {
+                uid
+            },
+            vocabulary,
+            input_col: text("inputCol").unwrap_or_else(|| "input".to_string()),
+            output_col: text("outputCol").unwrap_or_else(|| "features".to_string()),
+            min_tf: params.get("minTF").and_then(|v| v.as_f64()).unwrap_or(1.0),
+            binary: params
+                .get("binary")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        })
     }
 
     /// Counts vocabulary terms in one document and returns Spark's sparse

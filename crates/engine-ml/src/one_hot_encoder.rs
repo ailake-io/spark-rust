@@ -19,10 +19,12 @@ pub enum OneHotEncoderHandleInvalid {
 }
 
 /// Local Spark `OneHotEncoder` configuration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OneHotEncoder {
     drop_last: bool,
     handle_invalid: OneHotEncoderHandleInvalid,
+    input_col: String,
+    output_col: String,
 }
 
 impl OneHotEncoder {
@@ -31,7 +33,27 @@ impl OneHotEncoder {
         Self {
             drop_last: true,
             handle_invalid: OneHotEncoderHandleInvalid::Error,
+            input_col: String::new(),
+            output_col: String::new(),
         }
+    }
+
+    pub fn with_input_col(mut self, input_col: impl Into<String>) -> Self {
+        self.input_col = input_col.into();
+        self
+    }
+
+    pub fn with_output_col(mut self, output_col: impl Into<String>) -> Self {
+        self.output_col = output_col.into();
+        self
+    }
+
+    pub fn input_col(&self) -> &str {
+        &self.input_col
+    }
+
+    pub fn output_col(&self) -> &str {
+        &self.output_col
     }
 
     pub fn with_drop_last(mut self, drop_last: bool) -> Self {
@@ -74,7 +96,11 @@ impl OneHotEncoder {
                 .ok_or(OneHotEncoderError::CategorySizeOverflow)?,
         )
         .map_err(|_| OneHotEncoderError::CategorySizeOverflow)?;
-        OneHotEncoderModel::new(category_size, self.drop_last, self.handle_invalid)
+        let mut model =
+            OneHotEncoderModel::new(category_size, self.drop_last, self.handle_invalid)?;
+        model.input_col = self.input_col.clone();
+        model.output_col = self.output_col.clone();
+        Ok(model)
     }
 }
 
@@ -87,9 +113,12 @@ impl Default for OneHotEncoder {
 /// Fitted local model retaining the original number of categories.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OneHotEncoderModel {
+    uid: String,
     category_size: usize,
     drop_last: bool,
     handle_invalid: OneHotEncoderHandleInvalid,
+    input_col: String,
+    output_col: String,
 }
 
 impl OneHotEncoderModel {
@@ -106,14 +135,252 @@ impl OneHotEncoderModel {
             return Err(OneHotEncoderError::CategorySizeOverflow);
         }
         Ok(Self {
+            uid: crate::string_indexer::generate_ml_uid("OneHotEncoder"),
             category_size,
             drop_last,
             handle_invalid,
+            input_col: String::new(),
+            output_col: String::new(),
         })
     }
 
     pub fn category_size(&self) -> usize {
         self.category_size
+    }
+
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    pub fn input_col(&self) -> &str {
+        &self.input_col
+    }
+
+    pub fn output_col(&self) -> &str {
+        &self.output_col
+    }
+
+    pub fn drop_last(&self) -> bool {
+        self.drop_last
+    }
+
+    pub fn handle_invalid(&self) -> OneHotEncoderHandleInvalid {
+        self.handle_invalid
+    }
+
+    pub fn with_columns(
+        mut self,
+        input_col: impl Into<String>,
+        output_col: impl Into<String>,
+    ) -> Self {
+        self.input_col = input_col.into();
+        self.output_col = output_col.into();
+        self
+    }
+
+    /// Write in Spark 4.3.0's `OneHotEncoderModel` layout: a single
+    /// `categorySizes` array<int> column.
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), OneHotEncoderError> {
+        use arrow::array::{ArrayRef, Int32Array, ListArray};
+        use arrow::buffer::{OffsetBuffer, ScalarBuffer};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::WriterProperties;
+        use std::sync::Arc;
+
+        let root = path.as_ref();
+        let default_output = format!("{}__output", self.uid);
+        let mut param_map = serde_json::Map::new();
+        if !self.drop_last {
+            param_map.insert("dropLast".to_string(), serde_json::Value::Bool(false));
+        }
+        if self.handle_invalid != OneHotEncoderHandleInvalid::Error {
+            param_map.insert(
+                "handleInvalid".to_string(),
+                serde_json::Value::String("keep".to_string()),
+            );
+        }
+        if !self.input_col.is_empty() {
+            param_map.insert(
+                "inputCols".to_string(),
+                serde_json::json!([self.input_col.clone()]),
+            );
+        }
+        if !self.output_col.is_empty() {
+            param_map.insert(
+                "outputCols".to_string(),
+                serde_json::json!([self.output_col.clone()]),
+            );
+        }
+        let mut default_map = serde_json::Map::new();
+        default_map.insert("dropLast".to_string(), serde_json::Value::Bool(true));
+        default_map.insert(
+            "handleInvalid".to_string(),
+            serde_json::Value::String("error".to_string()),
+        );
+        default_map.insert(
+            "outputCol".to_string(),
+            serde_json::Value::String(default_output),
+        );
+        crate::spark_ml_write_metadata(
+            root,
+            "org.apache.spark.ml.feature.OneHotEncoderModel",
+            &self.uid,
+            param_map,
+            default_map,
+        )
+        .map_err(OneHotEncoderError::Persistence)?;
+
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir)
+            .map_err(|e| OneHotEncoderError::Persistence(format!("create data dir: {e}")))?;
+        let row_metadata = serde_json::json!({
+            "type": "struct",
+            "fields": [
+                {"name": "categorySizes", "type": {"type": "array", "elementType": "integer", "containsNull": false}, "nullable": true, "metadata": {}}
+            ]
+        });
+        let mut schema_metadata = std::collections::HashMap::new();
+        schema_metadata.insert("org.apache.spark.version".to_string(), "4.3.0".to_string());
+        schema_metadata.insert(
+            "org.apache.spark.sql.parquet.row.metadata".to_string(),
+            row_metadata.to_string(),
+        );
+        let schema = Schema::new_with_metadata(
+            vec![Field::new(
+                "categorySizes",
+                DataType::List(Arc::new(Field::new("element", DataType::Int32, false))),
+                true,
+            )],
+            schema_metadata,
+        );
+        let sizes = ListArray::new(
+            Arc::new(Field::new("element", DataType::Int32, false)),
+            OffsetBuffer::new(ScalarBuffer::new(vec![0_i32, 1_i32].into(), 0, 2)),
+            Arc::new(Int32Array::from(vec![self.category_size as i32])) as ArrayRef,
+            None,
+        );
+        let batch =
+            RecordBatch::try_new(Arc::new(schema.clone()), vec![Arc::new(sizes) as ArrayRef])
+                .map_err(|e| OneHotEncoderError::Persistence(format!("build data batch: {e}")))?;
+        let data_path =
+            data_dir.join("part-00000-00000000-0000-0000-0000-000000000000-c000.parquet");
+        let file = std::fs::File::create(&data_path)
+            .map_err(|e| OneHotEncoderError::Persistence(format!("create data file: {e}")))?;
+        let writer_properties = WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![
+                parquet::file::metadata::KeyValue::new(
+                    "org.apache.spark.version".to_string(),
+                    Some("4.3.0".to_string()),
+                ),
+                parquet::file::metadata::KeyValue::new(
+                    "org.apache.spark.sql.parquet.row.metadata".to_string(),
+                    Some(row_metadata.to_string()),
+                ),
+            ]))
+            .build();
+        let mut writer = ArrowWriter::try_new(file, Arc::new(schema), Some(writer_properties))
+            .map_err(|e| OneHotEncoderError::Persistence(format!("create parquet writer: {e}")))?;
+        writer
+            .write(&batch)
+            .map_err(|e| OneHotEncoderError::Persistence(format!("write parquet: {e}")))?;
+        writer
+            .close()
+            .map_err(|e| OneHotEncoderError::Persistence(format!("close parquet writer: {e}")))?;
+        std::fs::write(data_dir.join("_SUCCESS"), [])
+            .map_err(|e| OneHotEncoderError::Persistence(format!("write _SUCCESS: {e}")))?;
+        Ok(())
+    }
+
+    /// Load a model written by Spark 4.3.0 (or by `save` above). Only the
+    /// single-feature case is represented by this local core.
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, OneHotEncoderError> {
+        use arrow::array::{Array, Int32Array, ListArray};
+
+        let root = path.as_ref();
+        let (uid, params) =
+            crate::spark_ml_read_metadata(root, "org.apache.spark.ml.feature.OneHotEncoderModel")
+                .map_err(OneHotEncoderError::Persistence)?;
+        let first_col = |key: &str| -> String {
+            params
+                .get(key)
+                .and_then(|v| v.as_array())
+                .and_then(|items| items.first())
+                .and_then(|item| item.as_str())
+                .map(str::to_owned)
+                .unwrap_or_default()
+        };
+        let data_dir = root.join("data");
+        let mut data_files: Vec<_> = std::fs::read_dir(&data_dir)
+            .map_err(|e| OneHotEncoderError::Persistence(format!("read data dir: {e}")))?
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension().is_some_and(|ext| ext == "parquet")
+                    && path
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("part-"))
+            })
+            .collect();
+        data_files.sort();
+        let data_path = data_files.first().ok_or_else(|| {
+            OneHotEncoderError::Persistence("no data part file found".to_string())
+        })?;
+        let file = std::fs::File::open(data_path)
+            .map_err(|e| OneHotEncoderError::Persistence(format!("open data file: {e}")))?;
+        let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+            .map_err(|e| OneHotEncoderError::Persistence(format!("open parquet: {e}")))?;
+        let batch = reader
+            .build()
+            .map_err(|e| OneHotEncoderError::Persistence(format!("build parquet reader: {e}")))?
+            .next()
+            .ok_or_else(|| OneHotEncoderError::Persistence("no data rows".to_string()))?
+            .map_err(|e| OneHotEncoderError::Persistence(format!("read parquet: {e}")))?;
+        if batch.num_rows() == 0 {
+            return Err(OneHotEncoderError::Persistence("no data rows".to_string()));
+        }
+        let index = batch
+            .schema()
+            .index_of("categorySizes")
+            .map_err(|e| OneHotEncoderError::Persistence(format!("missing categorySizes: {e}")))?;
+        let list = batch
+            .column(index)
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .ok_or_else(|| {
+                OneHotEncoderError::Persistence("categorySizes is not a list".to_string())
+            })?;
+        let values = list.value(0);
+        let sizes = values
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .ok_or_else(|| {
+                OneHotEncoderError::Persistence("categorySizes entries are not Int32".to_string())
+            })?;
+        let category_size = sizes.values().first().copied().ok_or_else(|| {
+            OneHotEncoderError::Persistence("empty categorySizes in model data".to_string())
+        })? as usize;
+        let mut model = Self::new(
+            category_size,
+            params
+                .get("dropLast")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+            if params.get("handleInvalid").and_then(|v| v.as_str()) == Some("keep") {
+                OneHotEncoderHandleInvalid::Keep
+            } else {
+                OneHotEncoderHandleInvalid::Error
+            },
+        )?;
+        model.uid = if uid.is_empty() {
+            crate::string_indexer::generate_ml_uid("OneHotEncoder")
+        } else {
+            uid
+        };
+        model.input_col = first_col("inputCols");
+        model.output_col = first_col("outputCols");
+        Ok(model)
     }
 
     /// Number of output features after applying Spark's `dropLast`/`keep` rules.
@@ -197,6 +464,7 @@ pub enum OneHotEncoderError {
     UnseenCategory(f64),
     UnexpectedNullOutput,
     Vector(VectorError),
+    Persistence(String),
 }
 
 impl fmt::Display for OneHotEncoderError {
@@ -223,6 +491,9 @@ impl fmt::Display for OneHotEncoderError {
             ),
             Self::UnexpectedNullOutput => write!(f, "unexpected null result for non-null input"),
             Self::Vector(error) => write!(f, "{error}"),
+            Self::Persistence(detail) => {
+                write!(f, "OneHotEncoder persistence failed: {detail}")
+            }
         }
     }
 }

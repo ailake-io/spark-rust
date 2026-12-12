@@ -14,6 +14,7 @@ use std::fmt;
 /// Local `IndexToString` transformer with labels supplied in index order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexToString {
+    uid: String,
     input_col: String,
     output_col: String,
     labels: Vec<String>,
@@ -26,6 +27,7 @@ pub enum IndexToStringError {
     SameInputOutputColumn,
     LabelsRequired,
     UnseenIndex { row: usize, index: Option<i32> },
+    Persistence(String),
 }
 
 impl fmt::Display for IndexToStringError {
@@ -45,6 +47,9 @@ impl fmt::Display for IndexToStringError {
                 index: Some(index), ..
             } => write!(f, "Unseen index: {index} ??"),
             Self::UnseenIndex { index: None, .. } => write!(f, "Unseen index: null ??"),
+            Self::Persistence(detail) => {
+                write!(f, "IndexToString persistence failed: {detail}")
+            }
         }
     }
 }
@@ -77,6 +82,7 @@ impl IndexToString {
             return Err(IndexToStringError::LabelsRequired);
         }
         Ok(Self {
+            uid: crate::string_indexer::generate_ml_uid("IndexToString"),
             input_col,
             output_col,
             labels,
@@ -93,6 +99,84 @@ impl IndexToString {
 
     pub fn labels(&self) -> &[String] {
         &self.labels
+    }
+
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    /// Write in Spark 4.3.0's `IndexToString` transformer layout
+    /// (metadata only; `labels` is an array param in the JSON).
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), IndexToStringError> {
+        let default_output = format!("{}__output", self.uid);
+        let mut param_map = serde_json::Map::new();
+        param_map.insert(
+            "inputCol".to_string(),
+            serde_json::Value::String(self.input_col.clone()),
+        );
+        param_map.insert(
+            "labels".to_string(),
+            serde_json::Value::Array(
+                self.labels
+                    .iter()
+                    .map(|label| serde_json::Value::String(label.clone()))
+                    .collect(),
+            ),
+        );
+        if self.output_col != default_output {
+            param_map.insert(
+                "outputCol".to_string(),
+                serde_json::Value::String(self.output_col.clone()),
+            );
+        }
+        let mut default_map = serde_json::Map::new();
+        default_map.insert(
+            "outputCol".to_string(),
+            serde_json::Value::String(default_output),
+        );
+        crate::spark_ml_write_metadata_only(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.IndexToString",
+            &self.uid,
+            param_map,
+            default_map,
+        )
+        .map_err(IndexToStringError::Persistence)
+    }
+
+    /// Load a transformer written by Spark 4.3.0 (or by `save` above).
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, IndexToStringError> {
+        let (uid, params) = crate::spark_ml_load_metadata_only(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.IndexToString",
+        )
+        .map_err(IndexToStringError::Persistence)?;
+        let text = |key: &str| params.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        let labels: Vec<String> = params
+            .get("labels")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if labels.is_empty() {
+            return Err(IndexToStringError::Persistence(
+                "missing labels in model metadata".to_string(),
+            ));
+        }
+        Ok(Self {
+            uid: if uid.is_empty() {
+                crate::string_indexer::generate_ml_uid("IndexToString")
+            } else {
+                uid
+            },
+            input_col: text("inputCol").unwrap_or_else(|| "predictionIdx".to_string()),
+            output_col: text("outputCol").unwrap_or_else(|| "predictedLabel".to_string()),
+            labels,
+        })
     }
 
     /// Convert nullable numeric indices into labels.
