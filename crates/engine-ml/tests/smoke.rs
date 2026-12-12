@@ -2949,3 +2949,81 @@ fn r_formula_loads_spark_nested_pipeline_fixture() {
         ]
     );
 }
+
+#[test]
+fn jpeg_decode_matches_ffmpeg_reference() {
+    use engine_ml::read_image;
+    // Grayscale 16x16.
+    let gray_jpg = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/jpeg_gray_4_3_0/image.jpg"
+    ))
+    .unwrap();
+    let gray_expected = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/jpeg_gray_4_3_0/expected_gray.raw"
+    ))
+    .unwrap();
+    let decoded = read_image(Some("gray.jpg".to_string()), &gray_jpg).unwrap();
+    assert_eq!(
+        (
+            decoded.width,
+            decoded.height,
+            decoded.n_channels,
+            decoded.mode
+        ),
+        (16, 16, 1, 0)
+    );
+    assert_eq!(decoded.data.len(), gray_expected.len());
+    for (i, (a, b)) in decoded.data.iter().zip(&gray_expected).enumerate() {
+        assert!(
+            (*a as i32 - *b as i32).abs() <= 3,
+            "gray sample {i}: {} vs {b}",
+            a
+        );
+    }
+
+    for fixture in ["jpeg_rgb444_4_3_0", "jpeg_rgb420_4_3_0"] {
+        let jpg = std::fs::read(format!(
+            "{}/tests/fixtures/{fixture}/image.jpg",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let expected_rgb = std::fs::read(format!(
+            "{}/tests/fixtures/{fixture}/expected_rgb.raw",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let decoded = read_image(Some("img.jpg".to_string()), &jpg).unwrap();
+        assert_eq!(
+            (
+                decoded.width,
+                decoded.height,
+                decoded.n_channels,
+                decoded.mode
+            ),
+            (16, 16, 3, 16),
+            "{fixture}"
+        );
+        assert_eq!(decoded.data.len(), expected_rgb.len(), "{fixture}");
+        // Decoder emits BGR (OpenCV/Spark order); reference is RGB.
+        for pixel in 0..decoded.width as usize * decoded.height as usize {
+            let (b, g, r) = (
+                decoded.data[pixel * 3],
+                decoded.data[pixel * 3 + 1],
+                decoded.data[pixel * 3 + 2],
+            );
+            let (er, eg, eb) = (
+                expected_rgb[pixel * 3],
+                expected_rgb[pixel * 3 + 1],
+                expected_rgb[pixel * 3 + 2],
+            );
+            assert!(
+                (r as i32 - er as i32).abs() <= 4
+                    && (g as i32 - eg as i32).abs() <= 4
+                    && (b as i32 - eb as i32).abs() <= 4,
+                "{fixture} pixel {pixel}: got rgb({r},{g},{b}) expected rgb({er},{eg},{eb})"
+            );
+        }
+    }
+}
