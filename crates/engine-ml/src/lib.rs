@@ -48,6 +48,7 @@ mod one_hot_encoder;
 mod one_vs_rest;
 mod pca;
 mod pic;
+mod pipeline;
 mod polynomial_expansion;
 mod prefix_span;
 mod quantile_discretizer;
@@ -62,6 +63,7 @@ mod stop_words_remover;
 mod string_indexer;
 mod target_encoder;
 mod text_features;
+mod tuning;
 mod univariate_feature_selector;
 mod variance_threshold_selector;
 mod vector_assembler;
@@ -137,6 +139,7 @@ pub use one_hot_encoder::{
 pub use one_vs_rest::{OneVsRest, OneVsRestError, OneVsRestModel};
 pub use pca::{PCA, PCAError, PCAModel};
 pub use pic::{PicError, PicInitMode, PowerIterationClustering};
+pub use pipeline::{Pipeline, PipelineError, PipelineModel};
 pub use polynomial_expansion::{PolynomialExpansion, PolynomialExpansionError};
 pub use prefix_span::{
     FrequentSequence, MAX_LOCAL_FREQUENT_PATTERNS, MAX_LOCAL_INPUT_ITEMS,
@@ -170,6 +173,10 @@ pub use target_encoder::{
     TargetEncoder, TargetEncoderError, TargetEncoderHandleInvalid, TargetEncoderModel, TargetType,
 };
 pub use text_features::{NGram, TextFeatureError, Tokenizer};
+pub use tuning::{
+    CrossValidationResult, CrossValidator, ParamGridBuilder, ParamMap, ParamValue,
+    TrainValidationSplit, TuningError,
+};
 pub use univariate_feature_selector::{
     UnivariateFeatureSelector, UnivariateFeatureSelectorError, UnivariateFeatureSelectorModel,
     UnivariateFeatureType, UnivariateLabelType, UnivariateSelectionMode,

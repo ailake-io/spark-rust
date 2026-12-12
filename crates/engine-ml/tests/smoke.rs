@@ -2045,3 +2045,151 @@ fn power_iteration_clustering_assigns_two_groups() {
     }
     assert!(PowerIterationClustering::new().with_k(0).is_err());
 }
+
+#[test]
+fn param_grid_and_cross_validation_pick_best_logistic_regressor() {
+    use engine_ml::{CrossValidator, ParamGridBuilder, ParamValue};
+    let mut samples: Vec<(MlVector, f64)> = Vec::new();
+    for i in 0..12 {
+        let offset = i as f64 * 0.01;
+        samples.push((dense(&[1.0 + offset, 2.0 - offset]), 0.0));
+        samples.push((dense(&[8.0 + offset, 9.0 - offset]), 1.0));
+    }
+    let param_maps = ParamGridBuilder::new()
+        .add_grid("regParam", vec![0.0_f64, 0.1, 1.0])
+        .build()
+        .unwrap();
+    assert_eq!(param_maps.len(), 3);
+    assert_eq!(param_maps[1]["regParam"], ParamValue::F64(0.1));
+
+    let result = CrossValidator::new()
+        .with_num_folds(3)
+        .unwrap()
+        .with_seed(42)
+        .evaluate(
+            &samples,
+            &param_maps,
+            |params, train| {
+                let reg = match params.get("regParam") {
+                    Some(ParamValue::F64(v)) => *v,
+                    _ => 0.0,
+                };
+                let vectors: Vec<MlVector> = train.iter().map(|(x, _)| x.clone()).collect();
+                let labels: Vec<f64> = train.iter().map(|(_, y)| *y).collect();
+                engine_ml::LogisticRegression::fit(
+                    &vectors,
+                    &labels,
+                    None,
+                    engine_ml::LogisticRegressionConfig::new()
+                        .with_reg_param(reg)
+                        .map_err(|e| engine_ml::TuningError::Persistence(e.to_string()))?,
+                )
+                .map_err(|e| engine_ml::TuningError::Persistence(e.to_string()))
+            },
+            |model, test| {
+                let mut correct = 0.0;
+                for (x, y) in test {
+                    if model
+                        .predict(x)
+                        .map_err(|e| engine_ml::TuningError::Persistence(e.to_string()))?
+                        == *y
+                    {
+                        correct += 1.0;
+                    }
+                }
+                Ok(correct / test.len().max(1) as f64)
+            },
+        )
+        .unwrap();
+    assert_eq!(result.param_maps.len(), 3);
+    assert_eq!(result.avg_metrics.len(), 3);
+    assert!(
+        result.avg_metrics[result.best_index] >= 0.75,
+        "{:?}",
+        result.avg_metrics
+    );
+    let best_predictions: Vec<f64> = samples
+        .iter()
+        .map(|(x, _)| result.best_model.predict(x).unwrap())
+        .collect();
+    assert!(
+        best_predictions
+            .iter()
+            .zip(samples.iter().map(|(_, y)| y))
+            .all(|(prediction, label)| prediction == label)
+    );
+}
+
+#[test]
+fn train_validation_split_and_pipeline_transform_chain() {
+    use engine_ml::{ParamGridBuilder, TrainValidationSplit};
+    let samples: Vec<(MlVector, f64)> = [
+        (dense(&[1.0, 2.0]), 0.0),
+        (dense(&[2.0, 1.0]), 0.0),
+        (dense(&[8.0, 9.0]), 1.0),
+        (dense(&[9.0, 8.0]), 1.0),
+    ]
+    .into_iter()
+    .collect();
+    let param_maps = ParamGridBuilder::new()
+        .add_grid("maxIter", vec![10_i64, 50])
+        .build()
+        .unwrap();
+    let result = TrainValidationSplit::new()
+        .with_train_ratio(0.75)
+        .unwrap()
+        .with_seed(7)
+        .evaluate(
+            &samples,
+            &param_maps,
+            |params, train| {
+                let iters = match params.get("maxIter") {
+                    Some(engine_ml::ParamValue::I64(v)) => *v as usize,
+                    _ => 100,
+                };
+                let vectors: Vec<MlVector> = train.iter().map(|(x, _)| x.clone()).collect();
+                let labels: Vec<f64> = train.iter().map(|(_, y)| *y).collect();
+                engine_ml::LogisticRegression::fit(
+                    &vectors,
+                    &labels,
+                    None,
+                    engine_ml::LogisticRegressionConfig::new()
+                        .with_max_iter(iters)
+                        .map_err(|e| engine_ml::TuningError::Persistence(e.to_string()))?,
+                )
+                .map_err(|e| engine_ml::TuningError::Persistence(e.to_string()))
+            },
+            |model, test| {
+                let mut correct = 0.0;
+                for (x, y) in test {
+                    if model
+                        .predict(x)
+                        .map_err(|e| engine_ml::TuningError::Persistence(e.to_string()))?
+                        == *y
+                    {
+                        correct += 1.0;
+                    }
+                }
+                Ok(correct / test.len().max(1) as f64)
+            },
+        )
+        .unwrap();
+    assert_eq!(result.param_maps.len(), 2);
+    assert!(result.best_index < 2);
+
+    // Pipeline: StandardScaler (fit) -> Binarizer (stateless).
+    let pipeline = engine_ml::Pipeline::new()
+        .add_stage(engine_ml::StandardScaler::new())
+        .add_stage(engine_ml::Binarizer::new().with_threshold(0.0));
+    let vectors: Vec<MlVector> = samples.iter().map(|(x, _)| x.clone()).collect();
+    let model = pipeline.fit(&vectors).unwrap();
+    assert_eq!(model.len(), 2);
+    let transformed = model.transform(&vectors).unwrap();
+    assert_eq!(transformed.len(), 4);
+    assert!(
+        transformed[0]
+            .to_dense()
+            .iter()
+            .all(|v| *v == 0.0 || *v == 1.0)
+    );
+}
