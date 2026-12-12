@@ -24,6 +24,7 @@ pub struct RobustScaler {
 /// Fitted medians and quantile ranges.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RobustScalerModel {
+    uid: String,
     input_col: String,
     output_col: String,
     lower: f64,
@@ -56,6 +57,7 @@ pub enum RobustScalerError {
     },
     InvalidColumnName(&'static str),
     Vector(VectorError),
+    Persistence(String),
 }
 
 impl fmt::Display for RobustScalerError {
@@ -90,6 +92,9 @@ impl fmt::Display for RobustScalerError {
                 write!(f, "RobustScaler {param} must be a non-empty column name")
             }
             Self::Vector(error) => write!(f, "RobustScaler vector operation failed: {error}"),
+            Self::Persistence(detail) => {
+                write!(f, "RobustScaler persistence failed: {detail}")
+            }
         }
     }
 }
@@ -268,6 +273,7 @@ impl RobustScaler {
         }
 
         Ok(RobustScalerModel {
+            uid: crate::string_indexer::generate_ml_uid("RobustScaler"),
             input_col: self.input_col.clone(),
             output_col: self.output_col.clone(),
             lower: self.lower,
@@ -282,6 +288,100 @@ impl RobustScaler {
 }
 
 impl RobustScalerModel {
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    /// Write in Spark 4.3.0's `RobustScalerModel` layout.
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), RobustScalerError> {
+        let default_output = format!("{}__output", self.uid);
+        let mut param_map = serde_json::Map::new();
+        param_map.insert(
+            "inputCol".to_string(),
+            serde_json::Value::String(self.input_col.clone()),
+        );
+        if self.output_col != default_output {
+            param_map.insert(
+                "outputCol".to_string(),
+                serde_json::Value::String(self.output_col.clone()),
+            );
+        }
+        if self.with_centering {
+            param_map.insert("withCentering".to_string(), serde_json::Value::Bool(true));
+        }
+        if !self.with_scaling {
+            param_map.insert("withScaling".to_string(), serde_json::Value::Bool(false));
+        }
+        let mut default_map = serde_json::Map::new();
+        default_map.insert("lower".to_string(), serde_json::json!(self.lower));
+        default_map.insert(
+            "outputCol".to_string(),
+            serde_json::Value::String(default_output),
+        );
+        default_map.insert(
+            "relativeError".to_string(),
+            serde_json::json!(self.relative_error),
+        );
+        default_map.insert("upper".to_string(), serde_json::json!(self.upper));
+        default_map.insert("withCentering".to_string(), serde_json::Value::Bool(false));
+        default_map.insert("withScaling".to_string(), serde_json::Value::Bool(true));
+        crate::spark_ml_write_model(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.RobustScalerModel",
+            &self.uid,
+            param_map,
+            default_map,
+            &[
+                ("range", self.ranges.as_slice()),
+                ("median", self.medians.as_slice()),
+            ],
+        )
+        .map_err(RobustScalerError::Persistence)
+    }
+
+    /// Load a model written by Spark 4.3.0 (or by `save` above).
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, RobustScalerError> {
+        let (uid, params, vectors) = crate::spark_ml_load_model(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.RobustScalerModel",
+        )
+        .map_err(RobustScalerError::Persistence)?;
+        let text = |key: &str| params.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        let number =
+            |key: &str, default: f64| params.get(key).and_then(|v| v.as_f64()).unwrap_or(default);
+        let flag = |key: &str, default: bool| {
+            params
+                .get(key)
+                .and_then(|value| value.as_bool())
+                .unwrap_or(default)
+        };
+        let find = |name: &str| {
+            vectors
+                .iter()
+                .find(|(column, _)| column == name)
+                .map(|(_, values)| values.clone())
+                .ok_or_else(|| {
+                    RobustScalerError::Persistence(format!("missing {name} column in model data"))
+                })
+        };
+        Ok(Self {
+            uid: if uid.is_empty() {
+                crate::string_indexer::generate_ml_uid("RobustScaler")
+            } else {
+                uid
+            },
+            input_col: text("inputCol").unwrap_or_else(|| "features".to_string()),
+            output_col: text("outputCol").unwrap_or_else(|| "scaled".to_string()),
+            lower: number("lower", 0.25),
+            upper: number("upper", 0.75),
+            relative_error: number("relativeError", 0.001),
+            medians: find("median")?,
+            ranges: find("range")?,
+            with_centering: flag("withCentering", false),
+            with_scaling: flag("withScaling", true),
+        })
+    }
+
     pub fn input_col(&self) -> &str {
         &self.input_col
     }

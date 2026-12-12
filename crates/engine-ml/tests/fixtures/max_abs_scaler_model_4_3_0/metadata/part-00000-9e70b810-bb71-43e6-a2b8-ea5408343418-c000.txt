@@ -1,0 +1,1 @@
+{"class":"org.apache.spark.ml.feature.MaxAbsScalerModel","timestamp":1797073585009,"sparkVersion":"4.3.0","uid":"MaxAbsScaler_3e7d9045f762","paramMap":{"inputCol":"features","outputCol":"scaled"},"defaultParamMap":{"outputCol":"MaxAbsScaler_3e7d9045f762__output"}}

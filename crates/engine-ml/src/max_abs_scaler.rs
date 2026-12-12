@@ -20,6 +20,7 @@ pub enum MaxAbsScalerError {
     },
     InvalidColumnName(&'static str),
     Vector(VectorError),
+    Persistence(String),
 }
 
 impl fmt::Display for MaxAbsScalerError {
@@ -41,6 +42,7 @@ impl fmt::Display for MaxAbsScalerError {
                 write!(f, "MaxAbsScaler {param} must be a non-empty column name")
             }
             Self::Vector(error) => write!(f, "MaxAbsScaler vector operation failed: {error}"),
+            Self::Persistence(detail) => write!(f, "MaxAbsScaler persistence failed: {detail}"),
         }
     }
 }
@@ -169,6 +171,7 @@ impl MaxAbsScaler {
             .collect();
 
         Ok(MaxAbsScalerModel {
+            uid: crate::string_indexer::generate_ml_uid("MaxAbsScaler"),
             max_abs,
             input_col: self.input_col.clone(),
             output_col: self.output_col.clone(),
@@ -179,12 +182,74 @@ impl MaxAbsScaler {
 /// Fitted local MaxAbsScaler statistics and transform parameters.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MaxAbsScalerModel {
+    uid: String,
     max_abs: Vec<f64>,
     input_col: String,
     output_col: String,
 }
 
 impl MaxAbsScalerModel {
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    /// Write in Spark 4.3.0's `MaxAbsScalerModel` layout.
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), MaxAbsScalerError> {
+        let default_output = format!("{}__output", self.uid);
+        let mut param_map = serde_json::Map::new();
+        param_map.insert(
+            "inputCol".to_string(),
+            serde_json::Value::String(self.input_col.clone()),
+        );
+        if self.output_col != default_output {
+            param_map.insert(
+                "outputCol".to_string(),
+                serde_json::Value::String(self.output_col.clone()),
+            );
+        }
+        let mut default_map = serde_json::Map::new();
+        default_map.insert(
+            "outputCol".to_string(),
+            serde_json::Value::String(default_output),
+        );
+        crate::spark_ml_write_model(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.MaxAbsScalerModel",
+            &self.uid,
+            param_map,
+            default_map,
+            &[("maxAbs", self.max_abs.as_slice())],
+        )
+        .map_err(MaxAbsScalerError::Persistence)
+    }
+
+    /// Load a model written by Spark 4.3.0 (or by `save` above).
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, MaxAbsScalerError> {
+        let (uid, params, vectors) = crate::spark_ml_load_model(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.MaxAbsScalerModel",
+        )
+        .map_err(MaxAbsScalerError::Persistence)?;
+        let text = |key: &str| params.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        let max_abs = vectors
+            .iter()
+            .find(|(column, _)| column == "maxAbs")
+            .map(|(_, values)| values.clone())
+            .ok_or_else(|| {
+                MaxAbsScalerError::Persistence("missing maxAbs column in model data".to_string())
+            })?;
+        Ok(Self {
+            uid: if uid.is_empty() {
+                crate::string_indexer::generate_ml_uid("MaxAbsScaler")
+            } else {
+                uid
+            },
+            max_abs,
+            input_col: text("inputCol").unwrap_or_else(|| "features".to_string()),
+            output_col: text("outputCol").unwrap_or_else(|| "scaled".to_string()),
+        })
+    }
+
     /// Per-feature maximum absolute value learned by `fit`.
     pub fn max_abs(&self) -> &[f64] {
         &self.max_abs

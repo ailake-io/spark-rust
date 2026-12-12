@@ -1,9 +1,10 @@
 //! Smoke tests for core engine-ml APIs (previously zero test coverage).
 
 use engine_ml::{
-    ImputationStrategy, Imputer, KMeans, KMeansConfig, MinMaxScaler, MlVector, Normalizer,
-    SparseVector, StandardScaler, StringIndexer, StringIndexerHandleInvalid, VectorAssembler,
-    VectorAssemblerHandleInvalid, VectorAssemblerValue,
+    ImputationStrategy, Imputer, KMeans, KMeansConfig, MaxAbsScaler, MinMaxScaler, MlVector,
+    Normalizer, RobustScaler, SparseVector, StandardScaler, StringIndexer,
+    StringIndexerHandleInvalid, VectorAssembler, VectorAssemblerHandleInvalid,
+    VectorAssemblerValue,
 };
 
 fn dense(values: &[f64]) -> MlVector {
@@ -269,4 +270,84 @@ fn minmax_scaler_persistence_round_trip_and_spark_fixture() {
     assert_eq!(loaded.maxima(), [5.0, 30.0]);
     assert_eq!(loaded.input_col(), "features");
     assert_eq!(loaded.output_col(), "scaled");
+}
+
+#[test]
+fn max_abs_scaler_persistence_round_trip_and_spark_fixture() {
+    let fitted = MaxAbsScaler::new()
+        .with_input_col("features")
+        .with_output_col("scaled")
+        .fit(&[
+            dense(&[1.0, 2.0, -3.0]),
+            dense(&[4.0, -5.0, 6.0]),
+            dense(&[-7.0, 8.0, 9.0]),
+        ])
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "spark_rust_max_abs_scaler_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::MaxAbsScalerModel::load(&dir).unwrap();
+    assert_eq!(loaded.max_abs(), [7.0, 8.0, 9.0]);
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(
+        loaded.transform(&dense(&[7.0, -8.0, 4.5])).unwrap(),
+        dense(&[1.0, -1.0, 0.5])
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/max_abs_scaler_model_4_3_0"
+    );
+    let loaded = engine_ml::MaxAbsScalerModel::load(fixture).unwrap();
+    assert_eq!(loaded.max_abs(), [7.0, 8.0, 9.0]);
+    assert_eq!(loaded.input_col(), "features");
+    assert_eq!(loaded.output_col(), "scaled");
+    assert_eq!(loaded.uid(), "MaxAbsScaler_3e7d9045f762");
+}
+
+#[test]
+fn robust_scaler_persistence_round_trip_and_spark_fixture() {
+    let fitted = RobustScaler::new()
+        .with_input_col("features")
+        .with_output_col("scaled")
+        .with_centering(true)
+        .fit(&[
+            dense(&[1.0, 2.0, -3.0]),
+            dense(&[4.0, -5.0, 6.0]),
+            dense(&[-7.0, 8.0, 9.0]),
+        ])
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "spark_rust_robust_scaler_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::RobustScalerModel::load(&dir).unwrap();
+    assert_eq!(loaded.medians(), [1.0, 2.0, 6.0]);
+    assert_eq!(loaded.ranges(), [11.0, 13.0, 12.0]);
+    assert!(loaded.with_centering_enabled());
+    assert_eq!(
+        loaded.transform(&dense(&[1.0, 2.0, 6.0])).unwrap(),
+        dense(&[0.0, 0.0, 0.0])
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/robust_scaler_model_4_3_0"
+    );
+    let loaded = engine_ml::RobustScalerModel::load(fixture).unwrap();
+    assert_eq!(loaded.medians(), [1.0, 2.0, 6.0]);
+    assert_eq!(loaded.ranges(), [11.0, 13.0, 12.0]);
+    assert_eq!(loaded.input_col(), "features");
+    assert_eq!(loaded.output_col(), "scaled");
+    assert!(loaded.with_centering_enabled());
+    assert!(loaded.with_scaling_enabled());
+    assert_eq!(loaded.quantile_range(), (0.25, 0.75));
+    assert_eq!(loaded.relative_error(), 0.001);
 }
