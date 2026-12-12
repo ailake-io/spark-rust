@@ -58,6 +58,7 @@ mod quantile_discretizer;
 mod r_formula;
 mod random_forest;
 mod ranking_evaluator;
+mod rdd_utilities;
 mod regex_tokenizer;
 mod regression_evaluator;
 mod robust_scaler;
@@ -167,6 +168,12 @@ pub use random_forest::{
     RandomForestRegressionModel, RandomForestRegressor,
 };
 pub use ranking_evaluator::{RankingEvaluatorError, RankingMetrics, RankingQuery};
+pub use rdd_utilities::{
+    lbfgs_minimize, random_normal_vector, random_poisson_vector, random_uniform_vector,
+    sample_by_key, LabeledPoint, LinearRegressionWithSgd, LogisticRegressionWithLbfgs,
+    RddBinaryClassificationMetrics, RddModelError, RddMulticlassMetrics, RddRegressionMetrics,
+    SvmWithSgd,
+};
 pub use regex_tokenizer::{RegexTokenizer, RegexTokenizerError};
 pub use regression_evaluator::{RegressionEvaluatorError, RegressionMetric, RegressionMetrics};
 pub use robust_scaler::{RobustScaler, RobustScalerError, RobustScalerModel};

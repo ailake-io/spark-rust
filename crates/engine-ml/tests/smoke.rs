@@ -2605,3 +2605,126 @@ fn lsh_approx_joins_match_spark() {
     assert_eq!(nn_ids, [0, 1]);
     assert!(nn.iter().all(|n| (n.distance - 0.05).abs() < 1e-12));
 }
+
+#[test]
+fn rdd_metrics_match_spark() {
+    use engine_ml::{RddBinaryClassificationMetrics, RddMulticlassMetrics, RddRegressionMetrics};
+    // (score, label); Spark 4.3.0 BinaryClassificationMetrics probe values.
+    let bm = RddBinaryClassificationMetrics::new(&[
+        (0.9, 1.0),
+        (0.8, 1.0),
+        (0.6, 0.0),
+        (0.4, 1.0),
+        (0.3, 0.0),
+        (0.1, 0.0),
+    ]);
+    assert!((bm.area_under_roc() - 0.888888888888889).abs() < 1e-12);
+    assert!((bm.area_under_pr() - 0.9027777777777777).abs() < 1e-12);
+    let pr = bm.precision_by_threshold();
+    assert_eq!(pr.len(), 6);
+    assert!((pr[0].1 - 1.0).abs() < 1e-12);
+
+    // (label, prediction); Spark 4.3.0 MulticlassMetrics probe values.
+    let mm = RddMulticlassMetrics::new(&[
+        (0.0, 0.0),
+        (1.0, 0.0),
+        (1.0, 1.0),
+        (2.0, 1.0),
+        (2.0, 2.0),
+        (2.0, 2.0),
+    ]);
+    assert!((mm.accuracy() - 0.6666666666666666).abs() < 1e-12);
+    assert!((mm.precision(0.0) - 1.0).abs() < 1e-12);
+    assert!((mm.precision(1.0) - 0.5).abs() < 1e-12);
+    assert!((mm.precision(2.0) - 0.6666666666666666).abs() < 1e-12);
+    assert!((mm.recall(0.0) - 0.5).abs() < 1e-12);
+    assert!((mm.recall(2.0) - 1.0).abs() < 1e-12);
+    assert!((mm.f_measure(2.0) - 0.8).abs() < 1e-12);
+    assert!((mm.weighted_precision() - 0.7222222222222222).abs() < 1e-12);
+    assert!((mm.weighted_recall() - 0.6666666666666666).abs() < 1e-12);
+    assert!((mm.weighted_f_measure() - 0.6555555555555554).abs() < 1e-12);
+    assert_eq!(
+        mm.confusion_matrix(),
+        &[
+            vec![1.0, 1.0, 0.0],
+            vec![0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 2.0]
+        ]
+    );
+
+    // (prediction, label) hand-computed regression metrics.
+    let rm = RddRegressionMetrics::new(&[(2.5, 3.0), (5.0, 5.0), (0.0, -1.0), (9.0, 10.0)]);
+    assert!((rm.mse() - 0.5625).abs() < 1e-12);
+    assert!((rm.rmse() - 0.75).abs() < 1e-12);
+    assert!((rm.mae() - 0.625).abs() < 1e-12);
+    assert!((rm.variance() - 15.6875).abs() < 1e-12);
+    assert_eq!(rm.num_examples(), 4);
+}
+
+#[test]
+fn rdd_sampling_and_random_generation_are_deterministic() {
+    use engine_ml::{random_normal_vector, random_uniform_vector, sample_by_key};
+    use std::collections::BTreeMap;
+    let data: Vec<(i32, i32)> = (0..200).map(|i| (i % 2, i)).collect();
+    let fractions: BTreeMap<i32, f64> = [(0, 0.5), (1, 0.25)].into_iter().collect();
+    let first = sample_by_key(&data, &fractions, 42, false);
+    let second = sample_by_key(&data, &fractions, 42, false);
+    assert_eq!(first, second);
+    let kept_0 = first.iter().filter(|(k, _)| *k == 0).count();
+    let kept_1 = first.iter().filter(|(k, _)| *k == 1).count();
+    assert!((40..=60).contains(&kept_0), "key0 kept {kept_0}");
+    assert!((12..=38).contains(&kept_1), "key1 kept {kept_1}");
+    let all = sample_by_key(&data, &BTreeMap::from([(0, 1.0), (1, 1.0)]), 7, false);
+    assert_eq!(all.len(), 200);
+
+    let normal = random_normal_vector(4, 42);
+    assert_eq!(normal, random_normal_vector(4, 42));
+    assert_eq!(normal.len(), 4);
+    let uniform = random_uniform_vector(100, 7);
+    assert!(uniform.iter().all(|v| *v >= 0.0 && *v < 1.0));
+    let poisson = engine_ml::random_poisson_vector(50, 3.0, 7);
+    let mean = poisson.iter().sum::<f64>() / 50.0;
+    assert!((mean - 3.0).abs() < 1.0, "poisson mean {mean}");
+}
+
+#[test]
+fn rdd_sgd_and_lbfgs_models_converge() {
+    use engine_ml::{
+        LabeledPoint, LinearRegressionWithSgd, LogisticRegressionWithLbfgs, SvmWithSgd,
+    };
+    // y = 2*x0 - x1 + 1 (noiseless grid)
+    let mut linear_points = Vec::new();
+    for i in 0..40 {
+        let x0 = (i % 10) as f64 * 0.5;
+        let x1 = (i / 10) as f64 * 0.5;
+        linear_points.push(LabeledPoint::new(2.0 * x0 - x1 + 1.0, dense(&[x0, x1])));
+    }
+    let lin = LinearRegressionWithSgd::train(&linear_points, 600, 0.1, 0.001, 0.25, 42).unwrap();
+    assert!((lin.weights[0] - 2.0).abs() < 0.15, "w0 {}", lin.weights[0]);
+    assert!((lin.weights[1] + 1.0).abs() < 0.15, "w1 {}", lin.weights[1]);
+    assert!((lin.intercept - 1.0).abs() < 0.3, "b {}", lin.intercept);
+
+    // Separable binary data.
+    let mut svm_points = Vec::new();
+    let mut log_points = Vec::new();
+    for i in 0..40 {
+        let negative = i < 20;
+        let x0 = if negative {
+            (i % 10) as f64 * 0.1
+        } else {
+            5.0 + (i % 10) as f64 * 0.1
+        };
+        let x1 = (i % 7) as f64 * 0.2;
+        let (svm_label, log_label) = if negative { (-1.0, 0.0) } else { (1.0, 1.0) };
+        svm_points.push(LabeledPoint::new(svm_label, dense(&[x0, x1])));
+        log_points.push(LabeledPoint::new(log_label, dense(&[x0, x1])));
+    }
+    let svm = SvmWithSgd::train(&svm_points, 400, 0.1, 0.01, 0.25, 42).unwrap();
+    assert_eq!(svm.predict(&dense(&[0.0, 0.0])), -1.0);
+    assert_eq!(svm.predict(&dense(&[9.0, 0.0])), 1.0);
+
+    let lr = LogisticRegressionWithLbfgs::train(&log_points, 100, 0.01, 1e-6).unwrap();
+    assert_eq!(lr.predict(&dense(&[0.0, 0.0])), 0.0);
+    assert_eq!(lr.predict(&dense(&[9.0, 0.0])), 1.0);
+    assert!(lr.weights[0] > 0.0);
+}
