@@ -1,0 +1,1 @@
+{"class":"org.apache.spark.ml.feature.Interaction","timestamp":1797110295902,"sparkVersion":"4.3.0","uid":"interaction_086c5e68bb4f","paramMap":{"inputCols":["x1","stridx_2e32df0e8b1a"],"outputCol":"interaction_ccba3199601b"},"defaultParamMap":{"outputCol":"interaction_086c5e68bb4f__output"}}

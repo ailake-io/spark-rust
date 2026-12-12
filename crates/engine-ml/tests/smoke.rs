@@ -2898,3 +2898,54 @@ fn dataframe_ml_pipeline_end_to_end() {
         .count();
     assert!(correct >= 18, "logistic pipeline correct {correct}/20");
 }
+
+#[test]
+fn r_formula_loads_spark_nested_pipeline_fixture() {
+    use engine_ml::{FormulaColumn, RFormulaModel};
+    let columns: Vec<(&str, FormulaColumn)> = vec![
+        (
+            "y",
+            FormulaColumn::Categorical(vec![
+                Some("y1".to_string()),
+                Some("y2".to_string()),
+                Some("y1".to_string()),
+            ]),
+        ),
+        (
+            "x1",
+            FormulaColumn::Numeric(vec![Some(1.0), Some(2.0), Some(3.0)]),
+        ),
+        (
+            "x2",
+            FormulaColumn::Numeric(vec![Some(10.0), Some(20.0), Some(30.0)]),
+        ),
+        (
+            "cat",
+            FormulaColumn::Categorical(vec![
+                Some("a".to_string()),
+                Some("b".to_string()),
+                Some("a".to_string()),
+            ]),
+        ),
+    ];
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/rformula_4_3_0");
+    let loaded = RFormulaModel::load(fixture).unwrap();
+    assert_eq!(loaded.formula(), "y ~ x1 + cat + x1:cat");
+    let (features, labels) = loaded.transform(&columns).unwrap();
+    assert_eq!(labels, [0.0, 1.0, 0.0]);
+    let actual: Vec<Vec<f64>> = features
+        .iter()
+        .map(|v| match v {
+            MlVector::Dense(values) => values.clone(),
+            _ => panic!("expected dense"),
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            vec![1.0, 1.0, 1.0, 0.0],
+            vec![2.0, 0.0, 0.0, 2.0],
+            vec![3.0, 1.0, 3.0, 0.0]
+        ]
+    );
+}

@@ -1,0 +1,1 @@
+{"class":"org.apache.spark.ml.feature.RFormulaModel","timestamp":1797110294198,"sparkVersion":"4.3.0","uid":"RFormula_645f5373ef4b","paramMap":{"formula":"y ~ x1 + cat + x1:cat"},"defaultParamMap":{"featuresCol":"features","forceIndexLabel":false,"handleInvalid":"error","labelCol":"label","stringIndexerOrderType":"frequencyDesc"}}

@@ -1,0 +1,1 @@
+{"class":"org.apache.spark.ml.feature.ColumnPruner","timestamp":1797110296752,"sparkVersion":"4.3.0","uid":"columnPruner_e45f01a3e2f4","paramMap":{},"defaultParamMap":{}}
