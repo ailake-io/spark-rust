@@ -1,8 +1,8 @@
 //! Smoke tests for core engine-ml APIs (previously zero test coverage).
 
 use engine_ml::{
-    Binarizer, ElementwiseProduct, HashingTF, HashingTerm, ImputationStrategy, Imputer, KMeans,
-    KMeansConfig, MaxAbsScaler, MinMaxScaler, MlVector, Normalizer, PCA, RobustScaler,
+    Binarizer, ElementwiseProduct, HashingTF, HashingTerm, IDF, ImputationStrategy, Imputer,
+    KMeans, KMeansConfig, MaxAbsScaler, MinMaxScaler, MlVector, Normalizer, PCA, RobustScaler,
     SparseVector, StandardScaler, StringIndexer, StringIndexerHandleInvalid, VectorAssembler,
     VectorAssemblerHandleInvalid, VectorAssemblerValue,
 };
@@ -330,6 +330,48 @@ fn elementwise_product_persistence_round_trip_and_spark_fixture() {
     assert_eq!(loaded.input_col(), "features");
     assert_eq!(loaded.output_col(), "productFeatures");
     assert_eq!(loaded.uid(), "ElementwiseProduct_971dd107f40b");
+}
+
+#[test]
+fn idf_persistence_round_trip_and_spark_fixture() {
+    let sparse = |indices: &[usize], values: &[f64]| {
+        MlVector::Sparse(SparseVector::new(4, indices.to_vec(), values.to_vec()).unwrap())
+    };
+    let fitted = IDF::new()
+        .with_input_col("featuresTF")
+        .with_output_col("featuresIDF")
+        .fit(&[
+            sparse(&[0, 1], &[1.0, 1.0]),
+            sparse(&[0, 1, 2], &[1.0, 1.0, 1.0]),
+            sparse(&[0], &[1.0]),
+        ])
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("spark_rust_idf_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::IDFModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(loaded.idf(), fitted.idf());
+    assert_eq!(loaded.doc_freq(), [3, 2, 1, 0]);
+    assert_eq!(loaded.num_docs(), 3);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/idf_4_3_0");
+    let loaded = engine_ml::IDFModel::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "IDF_5a4ea4c98281");
+    assert_eq!(loaded.input_col(), "featuresTF");
+    assert_eq!(loaded.output_col(), "featuresIDF");
+    assert_eq!(loaded.doc_freq(), [3, 2, 1, 0]);
+    assert_eq!(loaded.num_docs(), 3);
+    let expected = [
+        0.0,
+        0.28768207245178085,
+        0.6931471805599453,
+        1.3862943611198906,
+    ];
+    for (value, want) in loaded.idf().iter().zip(expected) {
+        assert!((value - want).abs() < 1e-12, "{value} != {want}");
+    }
 }
 
 #[test]
