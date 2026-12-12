@@ -169,7 +169,9 @@ impl Sketch {
         if self.theta == u64::MAX {
             1.0
         } else {
-            self.theta as f64 / u64::MAX as f64
+            // DataSketches hashes live in [0, 2^63) (>>> 1 applied), so
+            // theta is a fraction of 2^63 of the hash space.
+            self.theta as f64 / 9223372036854775808.0_f64
         }
     }
 
@@ -212,6 +214,9 @@ impl Sketch {
     }
 
     fn encode(&self) -> Vec<u8> {
+        if self.family == Family::Theta {
+            return self.encode_ds_theta();
+        }
         let mut bytes = Vec::with_capacity(16 + self.entries.len() * 16);
         bytes.extend_from_slice(&[b'K', self.family.tag(), self.lgk, self.mode.code()]);
         bytes.extend_from_slice(&self.theta.to_le_bytes());
@@ -223,7 +228,84 @@ impl Sketch {
         bytes
     }
 
+    /// DataSketches theta sketch binary format (preamble v3):
+    /// [preambleLongs=3, serVer=3, family=3, lgNomLongs, lgArrLongs,
+    /// flags, seedHash i16 LE, retainedEntries i32 LE, p f32 LE,
+    /// thetaLong u64 LE] followed by sorted retained hash longs.
+    fn encode_ds_theta(&self) -> Vec<u8> {
+        // Mirrors DataSketches compact serialization exactly:
+        // empty sketch -> 1-long preamble (8 bytes, flags 30);
+        // exact sketch -> 2-long preamble (thetaLong omitted, implied 1.0);
+        // trimmed sketch -> 3-long preamble with thetaLong at offset 16.
+        if self.entries.is_empty() {
+            return vec![1, 3, 3, 0, 0, 30, 0, 0];
+        }
+        let trimmed = self.theta != u64::MAX;
+        let mut bytes = Vec::with_capacity(if trimmed { 24 } else { 16 } + self.entries.len() * 8);
+        bytes.push(if trimmed { 3 } else { 2 }); // preamble longs
+        bytes.push(3); // serialization version
+        bytes.push(3); // family QUICKSELECT
+        bytes.push(0); // lgNomLongs (unused for compact sketches)
+        bytes.push(0); // lgArrLongs
+        bytes.push(26); // compact | ordered | seeded flags
+        bytes.extend_from_slice(&ds_seed_hash().to_le_bytes());
+        bytes.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&1.0_f32.to_le_bytes());
+        if trimmed {
+            bytes.extend_from_slice(&self.theta.to_le_bytes());
+        }
+        for hash in self.entries.keys() {
+            bytes.extend_from_slice(&hash.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn decode_ds_theta(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < 8 || bytes[1] != 3 || bytes[2] != 3 {
+            return Err(corrupt());
+        }
+        let preamble_longs = usize::from(bytes[0]);
+        if !(1..=8).contains(&preamble_longs) {
+            return Err(corrupt());
+        }
+        let preamble_bytes = preamble_longs * 8;
+        if bytes.len() < preamble_bytes {
+            return Err(corrupt());
+        }
+        let retained = if preamble_longs >= 2 {
+            u32::from_le_bytes(bytes[8..12].try_into().map_err(|_| corrupt())?) as usize
+        } else {
+            0
+        };
+        if bytes.len() != preamble_bytes + retained * 8 {
+            return Err(corrupt());
+        }
+        // thetaLong slot present only when preamble has >= 3 longs;
+        // 1-2 long preambles are empty/exact sketches (theta = 1.0).
+        let theta = if preamble_longs >= 3 {
+            u64::from_le_bytes(bytes[16..24].try_into().map_err(|_| corrupt())?)
+        } else {
+            u64::MAX
+        };
+        let lgk = if bytes[3] >= 4 {
+            bytes[3]
+        } else {
+            let needed = retained.next_power_of_two().max(16);
+            needed.trailing_zeros().clamp(4, 26) as u8
+        };
+        let mut sketch = Self::new(Family::Theta, lgk, Mode::AlwaysOne)?;
+        sketch.theta = theta;
+        for chunk in bytes[preamble_bytes..].chunks_exact(8) {
+            let hash = u64::from_le_bytes(chunk.try_into().map_err(|_| corrupt())?);
+            sketch.entries.insert(hash, 1.0);
+        }
+        Ok(sketch)
+    }
+
     fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() >= 8 && bytes[1] == 3 && bytes[2] == 3 && (1..=8).contains(&bytes[0]) {
+            return Self::decode_ds_theta(bytes);
+        }
         let header = bytes.get(..16).ok_or_else(corrupt)?;
         let family = match header[1] {
             b'H' => Family::Hll,
@@ -273,32 +355,145 @@ impl Sketch {
 // ---------------------------------------------------------------------------
 
 /// Stable 64-bit hash (FNV-1a + splitmix64 finaliser) of a type-tagged value.
-fn hash_bytes(tag: u8, bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64 ^ u64::from(tag);
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+/// DataSketches MurmurHash3 x64-128 (seed 9001) first long, matching
+/// `org.apache.datasketches.hash.MurmurHash3` exactly.
+fn murmur3_x64_128(data: &[u8], seed: u64) -> (u64, u64) {
+    const C1: u64 = 0x87c3_7b91_1142_53d5;
+    const C2: u64 = 0x4cf5_ad43_2745_937f;
+    let mut h1 = seed;
+    let mut h2 = seed;
+    let mut blocks = data.chunks_exact(16);
+    for block in &mut blocks {
+        let mut k1 = u64::from_le_bytes(block[0..8].try_into().unwrap());
+        let mut k2 = u64::from_le_bytes(block[8..16].try_into().unwrap());
+        k1 = k1.wrapping_mul(C1);
+        k1 = k1.rotate_left(31);
+        k1 = k1.wrapping_mul(C2);
+        h1 ^= k1;
+        h1 = h1.rotate_left(27);
+        h1 = h1.wrapping_add(h2);
+        h1 = h1.wrapping_mul(5).wrapping_add(0x52dc_e729);
+        k2 = k2.wrapping_mul(C2);
+        k2 = k2.rotate_left(33);
+        k2 = k2.wrapping_mul(C1);
+        h2 ^= k2;
+        h2 = h2.rotate_left(31);
+        h2 = h2.wrapping_add(h1);
+        h2 = h2.wrapping_mul(5).wrapping_add(0x3849_5ab5);
     }
-    hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    hash ^= hash >> 31;
-    // Keep u64::MAX free: it is the "exact" theta marker.
-    hash.min(u64::MAX - 1)
+    let tail = blocks.remainder();
+    let mut k1: u64 = 0;
+    let mut k2: u64 = 0;
+    let tl = tail.len();
+    if tl >= 15 {
+        k2 ^= u64::from(tail[14]) << 48;
+    }
+    if tl >= 14 {
+        k2 ^= u64::from(tail[13]) << 40;
+    }
+    if tl >= 13 {
+        k2 ^= u64::from(tail[12]) << 32;
+    }
+    if tl >= 12 {
+        k2 ^= u64::from(tail[11]) << 24;
+    }
+    if tl >= 11 {
+        k2 ^= u64::from(tail[10]) << 16;
+    }
+    if tl >= 10 {
+        k2 ^= u64::from(tail[9]) << 8;
+    }
+    if tl >= 9 {
+        k2 ^= u64::from(tail[8]);
+        k2 = k2.wrapping_mul(C2);
+        k2 = k2.rotate_left(33);
+        k2 = k2.wrapping_mul(C1);
+        h2 ^= k2;
+    }
+    if tl >= 8 {
+        k1 ^= u64::from(tail[7]) << 56;
+    }
+    if tl >= 7 {
+        k1 ^= u64::from(tail[6]) << 48;
+    }
+    if tl >= 6 {
+        k1 ^= u64::from(tail[5]) << 40;
+    }
+    if tl >= 5 {
+        k1 ^= u64::from(tail[4]) << 32;
+    }
+    if tl >= 4 {
+        k1 ^= u64::from(tail[3]) << 24;
+    }
+    if tl >= 3 {
+        k1 ^= u64::from(tail[2]) << 16;
+    }
+    if tl >= 2 {
+        k1 ^= u64::from(tail[1]) << 8;
+    }
+    if tl >= 1 {
+        k1 ^= u64::from(tail[0]);
+        k1 = k1.wrapping_mul(C1);
+        k1 = k1.rotate_left(31);
+        k1 = k1.wrapping_mul(C2);
+        h1 ^= k1;
+    }
+    let len = data.len() as u64;
+    h1 ^= len;
+    h2 ^= len;
+    h1 = h1.wrapping_add(h2);
+    h2 = h2.wrapping_add(h1);
+    let fmix = |mut k: u64| {
+        k ^= k >> 33;
+        k = k.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        k ^= k >> 33;
+        k = k.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        k ^= k >> 33;
+        k
+    };
+    h1 = fmix(h1);
+    h2 = fmix(h2);
+    h1 = h1.wrapping_add(h2);
+    h2 = h2.wrapping_add(h1);
+    (h1, h2)
+}
+
+/// DataSketches theta hash: murmur3 x64-128 first long (seed 9001), logical-shifted right by 1.
+fn ds_hash64(data: &[u8]) -> u64 {
+    murmur3_x64_128(data, 9001).0 >> 1
+}
+
+/// DataSketches seed hash for the default theta seed (9001):
+/// `(short)(MurmurHash3.hash(new long[]{seed}, 0)[0] & 0xFFFF)`.
+fn ds_seed_hash() -> u16 {
+    (murmur3_x64_128(&9001_i64.to_le_bytes(), 0).0 & 0xFFFF) as u16
 }
 
 /// Per-row hashes of an input column; NULLs (and empty strings, like
 /// DataSketches) are skipped.
-fn row_hashes(array: &ArrayRef) -> Result<Vec<Option<u64>>> {
+fn row_hashes(array: &ArrayRef, _family: Family) -> Result<Vec<Option<u64>>> {
+    // All sketch families share DataSketches' MurmurHash3 hashing in
+    // Spark's integration (cross-family intersections require it).
+    ds_row_hashes(array)
+}
+
+/// DataSketches-compatible per-row hashes for theta sketches.
+fn ds_row_hashes(array: &ArrayRef) -> Result<Vec<Option<u64>>> {
     let data_type = array.data_type();
-    if data_type == &DataType::Null {
-        return Ok(vec![None; array.len()]);
+    if data_type == &DataType::Boolean {
+        let values = cast(array, &DataType::Int64)?;
+        return Ok(values
+            .as_primitive::<datafusion::arrow::datatypes::Int64Type>()
+            .iter()
+            .map(|value| value.map(|value| ds_hash64(&value.to_le_bytes())))
+            .collect());
     }
     if data_type.is_integer() {
         let values = cast(array, &DataType::Int64)?;
         return Ok(values
             .as_primitive::<datafusion::arrow::datatypes::Int64Type>()
             .iter()
-            .map(|value| value.map(|value| hash_bytes(0, &value.to_le_bytes())))
+            .map(|value| value.map(|value| ds_hash64(&value.to_le_bytes())))
             .collect());
     }
     if data_type.is_floating() || matches!(data_type, DataType::Decimal128(..)) {
@@ -308,8 +503,13 @@ fn row_hashes(array: &ArrayRef) -> Result<Vec<Option<u64>>> {
             .iter()
             .map(|value| {
                 value.map(|value| {
-                    let canonical = if value == 0.0 { 0.0 } else { value };
-                    hash_bytes(1, &canonical.to_bits().to_le_bytes())
+                    // Java Double.doubleToLongBits canonicalizes NaN.
+                    let bits = if value.is_nan() {
+                        0x7ff8_0000_0000_0000_u64
+                    } else {
+                        value.to_bits()
+                    };
+                    ds_hash64(&bits.to_le_bytes())
                 })
             })
             .collect());
@@ -326,7 +526,7 @@ fn row_hashes(array: &ArrayRef) -> Result<Vec<Option<u64>>> {
         .map(|value| {
             value
                 .filter(|value| !value.is_empty())
-                .map(|value| hash_bytes(2, value))
+                .map(|value| ds_hash64(value))
         })
         .collect())
 }
@@ -553,7 +753,7 @@ impl Accumulator for SketchAccumulator {
                 } else {
                     Mode::Sum
                 };
-                let hashes = row_hashes(&values[0])?;
+                let hashes = row_hashes(&values[0], self.family)?;
                 let summaries = if tuple {
                     summaries(&values[1])?
                 } else {
@@ -822,7 +1022,7 @@ mod tests {
     fn build(family: Family, values: &[i64]) -> Sketch {
         let mut sketch = Sketch::new(family, 12, Mode::Sum).unwrap();
         for value in values {
-            sketch.insert(hash_bytes(0, &value.to_le_bytes()), *value as f64);
+            sketch.insert(ds_hash64(&value.to_le_bytes()), *value as f64);
         }
         sketch
     }
@@ -841,17 +1041,21 @@ mod tests {
         let mut only = left.clone();
         only.difference(&right);
         assert_eq!(only.estimate(), 1.0);
+        // DataSketches theta sketches are sets: the binary format carries
+        // no weights, so a round trip preserves hashes with weight 1.0.
+        let decoded = Sketch::decode(&union.encode()).unwrap();
         assert_eq!(
-            Sketch::decode(&union.encode()).unwrap().entries,
-            union.entries
+            decoded.entries.keys().collect::<Vec<_>>(),
+            union.entries.keys().collect::<Vec<_>>()
         );
+        assert!(decoded.entries.values().all(|&w| w == 1.0));
     }
 
     #[test]
     fn estimates_above_k_stay_close() {
         let mut sketch = Sketch::new(Family::Hll, 10, Mode::Sum).unwrap();
         for value in 0..100_000_i64 {
-            sketch.insert(hash_bytes(0, &value.to_le_bytes()), 0.0);
+            sketch.insert(ds_hash64(&value.to_le_bytes()), 0.0);
         }
         let error = (sketch.estimate() - 100_000.0).abs() / 100_000.0;
         assert!(error < 0.1, "relative error {error}");
