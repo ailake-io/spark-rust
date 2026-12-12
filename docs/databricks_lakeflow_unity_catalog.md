@@ -193,7 +193,77 @@ engine e definem o trabalho novo, faseado, com critérios de aceite.
 - Erro de credencial/configuração aparece como erro de pipeline com
   causa raiz, sem estado parcial silencioso.
 
-## 5. Fases de entrega
+
+## 5. Jobs (orquestração e agendamento)
+
+### 5.1 Modelo
+- **Job** = workflow com N **tasks** em DAG (`depends_on`), cada uma
+  com tipo: `spark_python_task`, `sql_task`, `pipeline_task`
+  (Lakeflow §3), `notebook_task` ou `spark_submit_task`.
+- Cada task roda isolada (cluster dedicado/serverless no Databricks),
+  com parâmetros (`base_parameters`, parâmetros nomeados por task),
+  **timeout**, **max retries** com backoff, e timeout global do job.
+- **Agendamento**: cron Quartz (`quartz_cron_expression` + timezone),
+  ou trigger por evento (`continuous` para pipelines), ou sob demanda
+  via API (`/api/2.2/jobs/run-now`).
+- **Concorrência**: `max_concurrent_runs` (política `single`/`max`
+  concorrentes), fila quando uma run já está ativa.
+- **Notificações**: e-mail/webhook em eventos (`on_success/on_failure/
+  on_duration_warning`), com threshold de duração.
+- **Histórico**: cada run gera registro com tasks, tentativas,
+  duração e estado terminal (`SUCCESS/FAILED/SKIPPED/TIMEDOUT`),
+  consultável pela API de runs.
+
+### 5.2 Implementação no spark-rust
+1. **Modelo de job** (`crates/engine-connect/src/jobs.rs`):
+   structs `JobDefinition { name, tasks, schedule, parameters,
+   max_concurrent_runs, timeout_seconds, tags }` e
+   `TaskDefinition { task_key, depends_on, kind, parameters,
+   timeout_seconds, max_retries }`, serializáveis (JSON versionado
+   em `<jobs_dir>/<job_id>/definition.json`), espelhando os campos
+   da API Jobs 2.2 do Databricks relevantes à execução local.
+2. **Scheduler**: thread dedicada no servidor Connect com relógio
+   monotônico + parser cron de 5 campos (minuto hora dia mês
+   dia-da-semana) com timezone da sessão; a cada tick, jobs vencidos
+   entram na fila respeitando `max_concurrent_runs` (política
+   `single`: vencimento durante run ativa marca `SKIPPED` com evento
+   registrado, como no Databricks).
+3. **Executor de tasks** (por tipo, reusa o engine existente):
+   - `sql_task`: executa a query via `NativeSession::sql` (com
+     `{{job.parameters.*}}` substituídos pelos parâmetros efetivos);
+   - `spark_python_task`: roda o script via worker Python com os
+     parâmetros como argv/`dbutils`-equivalente mínimo
+     (`spark_connect` apontando para o próprio servidor);
+   - `pipeline_task`: dispara update do pipeline Lakeflow (§3) e
+     aguarda o estado terminal do update;
+   - `notebook_task`: **não suportado** inicialmente (erro claro de
+     configuração), pois notebooks exigem o runtime Databricks.
+4. **Retries/timeout**: cada task com `max_retries` e backoff
+   exponencial (base 10s, teto 5min, jitter determinístico por
+   run-id); timeout por task via `tokio::time::timeout` com cancelamento
+   do future (workers Python recebem SIGTERM no mesmo caminho).
+5. **Estado e histórico**: runs gravados como linhas Delta/JSON em
+   `<jobs_dir>/runs.jsonl` (append atômico por run) com
+   `(job_id, run_id, task_key, attempt, state, started_at,
+   finished_at, error)` — base para `SHOW JOB RUNS`-equivalente via
+   comandos do servidor Connect (`GET_JOB_RUNS`/`CANCEL_JOB_RUN`).
+6. **Notificações**: hooks opcionais por job (`on_failure` webhook
+   URL via HTTP do stdlib — cliente HTTP mínimo com `ureq` se
+   adicionado como dependência, senão apenas log estruturado na
+   Fase 1).
+
+### 5.3 Aceite
+- Job com 3 tasks em cadeia (sql → python → sql) agendado por cron
+  `* * * * *` produz 3 runs com histórico completo em 3 minutos.
+- Task que falha 2 vezes e passa na 3ª termina `SUCCESS` com
+  `attempts=3` registrados; task que estoura timeout termina
+  `TIMEDOUT` sem afetar dependentes marcadas `SKIPPED`.
+- `max_concurrent_runs=1`: segundo disparo no mesmo minuto é
+  registrado como `SKIPPED (concurrent)`, nunca executa em paralelo.
+- Cancelamento via API interrompe a task em execução (worker Python
+  recebe SIGTERM) e marca a run `CANCELED`.
+
+## 6. Fases de entrega
 
 | Fase | Escopo | Critério |
 |---|---|---|
@@ -202,8 +272,9 @@ engine e definem o trabalho novo, faseado, com critérios de aceite.
 | 2 | Lakeflow `once`: ST/MV, expectations, APPLY CHANGES SCD1 | Pipeline de exemplo ponta-a-ponta local |
 | 3 | Lakeflow Connect: object storage + 1 conector relacional watermark | Ingestão incremental idempotente |
 | 4 | Contínuo/cron, SCD2, linhagem, enforcement de privilégios default-on | Updates contínuos e auditoria em teste live/manual |
+| 5 | Jobs: scheduler, retries/timeouts, histórico de runs (§5) | Job agendado de 3 tasks roda sozinho com retries observáveis |
 
-## 6. Riscos e decisões em aberto
+## 7. Riscos e decisões em aberto
 
 - **API UC real vs. mock**: specs públicas da API UC mudam entre
   versões do Databricks; fixar a versão da API no cliente e testar
