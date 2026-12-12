@@ -2,9 +2,10 @@
 //!
 //! A small KLL sketch: level `i` holds items of weight `2^i`; when a level
 //! exceeds `k` items it is sorted and every other item moves up one level.
-//! Exact while fewer than `k` items were added. ponytail: the binary is not
-//! Apache DataSketches' format (no interop with real Spark sketches), and
-//! bigint values are held as f64 (exact up to 2^53).
+//! Exact while fewer than `k` items were added. The binary format is
+//! Apache DataSketches' compact KLL format (family 15), interoperable
+//! with real Spark sketches; bigint values are held as f64 internally
+//! (exact up to 2^53).
 
 use std::sync::Arc;
 
@@ -63,6 +64,75 @@ struct Kll {
     flip: bool,
 }
 
+fn item_size(item: ItemType) -> usize {
+    match item {
+        ItemType::Float => 4,
+        ItemType::Bigint | ItemType::Double => 8,
+    }
+}
+
+fn encode_item(item: ItemType, value: f64, out: &mut Vec<u8>) {
+    match item {
+        ItemType::Bigint => out.extend_from_slice(&(value as i64).to_le_bytes()),
+        ItemType::Float => out.extend_from_slice(&(value as f32).to_le_bytes()),
+        ItemType::Double => out.extend_from_slice(&value.to_le_bytes()),
+    }
+}
+
+fn decode_item(item: ItemType, bytes: &[u8]) -> f64 {
+    match item {
+        ItemType::Bigint => i64::from_le_bytes(bytes.try_into().expect("8-byte item")) as f64,
+        ItemType::Float => f32::from_le_bytes(bytes.try_into().expect("4-byte item")) as f64,
+        ItemType::Double => f64::from_le_bytes(bytes.try_into().expect("8-byte item")),
+    }
+}
+
+/// DataSketches KLL level capacity: max(m=8, round(k * (2/3)^level)).
+fn ds_level_cap(k: u16, level: usize) -> usize {
+    let cap = (f64::from(k) * (2.0_f64 / 3.0).powi(level as i32)).round() as usize;
+    cap.max(8)
+}
+
+/// DataSketches `computeTotalItemCapacity(k, m=8, numLevels)`.
+fn ds_total_cap(k: u16, num_levels: usize) -> usize {
+    (0..num_levels).map(|i| ds_level_cap(k, i)).sum()
+}
+
+/// One compaction pass over `levels` using DS level capacities.
+/// Sorting a level over capacity, the largest item stays (odd sizes)
+/// or the smallest and largest stay (even sizes); every other item
+/// (alternating by `flip`) is promoted, the rest discarded. Total
+/// represented weight is conserved and no level is emptied.
+fn compact_levels(levels: &mut Vec<Vec<f64>>, flip: &mut bool, cap_of: &dyn Fn(usize) -> usize) {
+    let mut level = 0;
+    while level < levels.len() {
+        if levels[level].len() > cap_of(level) {
+            let mut items = std::mem::take(&mut levels[level]);
+            items.sort_by(f64::total_cmp);
+            if items.len() % 2 == 1 {
+                levels[level].push(items.pop().expect("level over capacity is non-empty"));
+            } else {
+                let largest = items.pop().expect("level over capacity is non-empty");
+                let smallest = items.remove(0);
+                levels[level].push(smallest);
+                levels[level].push(largest);
+            }
+            let offset = usize::from(*flip);
+            *flip = !*flip;
+            let promoted = items
+                .into_iter()
+                .skip(offset)
+                .step_by(2)
+                .collect::<Vec<_>>();
+            if level + 1 == levels.len() {
+                levels.push(Vec::new());
+            }
+            levels[level + 1].extend(promoted);
+        }
+        level += 1;
+    }
+}
+
 impl Kll {
     fn new(item: ItemType, k: i64) -> Result<Self> {
         let Ok(k) = u16::try_from(k) else {
@@ -90,29 +160,10 @@ impl Kll {
     }
 
     fn compact(&mut self) {
-        let mut level = 0;
-        while level < self.levels.len() {
-            if self.levels[level].len() > usize::from(self.k) {
-                let mut items = std::mem::take(&mut self.levels[level]);
-                items.sort_by(f64::total_cmp);
-                // An odd item stays at this level so total weight is conserved.
-                if items.len() % 2 == 1 {
-                    self.levels[level].push(items.pop().expect("odd length is non-empty"));
-                }
-                let offset = usize::from(self.flip);
-                self.flip = !self.flip;
-                let promoted = items
-                    .into_iter()
-                    .skip(offset)
-                    .step_by(2)
-                    .collect::<Vec<_>>();
-                if level + 1 == self.levels.len() {
-                    self.levels.push(Vec::new());
-                }
-                self.levels[level + 1].extend(promoted);
-            }
-            level += 1;
-        }
+        // Internal compaction uses a uniform per-level capacity of k
+        // (better retention than DS's decreasing schedule); the DS
+        // schedule is applied only when serializing, if needed.
+        compact_levels(&mut self.levels, &mut self.flip, &|_| usize::from(self.k));
     }
 
     fn merge(&mut self, other: &Self) {
@@ -198,15 +249,78 @@ impl Kll {
         }
     }
 
+    /// Apache DataSketches compact KLL serialization:
+    /// header(20B: preInts, serVer, family=15, flags, k, m=8, N, minK,
+    /// numLevels), levelsArr ints, min item, max item, then packed items
+    /// level by level. Empty and single-item sketches use the short
+    /// 8-byte-header forms (serVer 1/2) exactly as DS writes them.
     fn encode(&self) -> Vec<u8> {
-        let mut bytes = vec![b'L', self.item.tag(), u8::from(self.flip)];
-        bytes.extend_from_slice(&self.k.to_le_bytes());
+        let mut bytes = Vec::new();
+        let header = |bytes: &mut Vec<u8>, pre_ints: u8, ser_ver: u8, flags: u8| {
+            bytes.push(pre_ints);
+            bytes.push(ser_ver);
+            bytes.push(15); // KLL family id
+            bytes.push(flags);
+            bytes.extend_from_slice(&self.k.to_le_bytes());
+            bytes.push(8); // m (minimum level capacity)
+            bytes.push(0);
+        };
+        if self.n == 0 {
+            header(&mut bytes, 2, 1, 1); // EMPTY flag
+            return bytes;
+        }
+        let retained: usize = self.levels.iter().map(Vec::len).sum();
+        if self.n == 1 && retained == 1 {
+            header(&mut bytes, 2, 2, 4); // SINGLE_ITEM flag
+            let item = self.levels.iter().flatten().next().copied().unwrap_or(0.0);
+            encode_item(self.item, item, &mut bytes);
+            return bytes;
+        }
+        header(&mut bytes, 5, 1, 0);
         bytes.extend_from_slice(&self.n.to_le_bytes());
-        bytes.push(self.levels.len() as u8);
-        for level in &self.levels {
-            bytes.extend_from_slice(&(level.len() as u32).to_le_bytes());
-            for item in level {
-                bytes.extend_from_slice(&item.to_le_bytes());
+        bytes.extend_from_slice(&self.k.to_le_bytes()); // minK
+        // DataSketches' compact reader derives the item count from
+        // levelsArr and computeTotalItemCapacity(k, m, numLevels):
+        // retained must equal totalCap - levelsArr[0]. Choose levelsArr[0]
+        // accordingly (this also reproduces the exact-single-level
+        // offset k - retained). If our levels hold more than DS capacity
+        // allows (only possible for decoded foreign sketches), compact
+        // the clone further until they fit.
+        let mut owned: Vec<Vec<f64>> = self
+            .levels
+            .iter()
+            .filter(|l| !l.is_empty())
+            .cloned()
+            .collect();
+        let mut flip = self.flip;
+        while owned.iter().map(Vec::len).sum::<usize>()
+            > ds_total_cap(self.k, owned.len()).saturating_sub(1).max(1)
+            && owned.len() > 1
+        {
+            let before: usize = owned.iter().map(Vec::len).sum();
+            compact_levels(&mut owned, &mut flip, &|i| ds_level_cap(self.k, i));
+            owned.retain(|l| !l.is_empty());
+            if owned.iter().map(Vec::len).sum::<usize>() >= before {
+                break;
+            }
+        }
+        let levels: Vec<&Vec<f64>> = owned.iter().collect();
+        let retained: usize = levels.iter().map(|l| l.len()).sum();
+        bytes.push(levels.len() as u8);
+        bytes.push(0);
+        let mut offset = (ds_total_cap(self.k, levels.len()) - retained) as i32;
+        for level in &levels {
+            bytes.extend_from_slice(&offset.to_le_bytes());
+            offset += level.len() as i32;
+        }
+        let items = self.weighted();
+        let min = items.first().map_or(0.0, |(v, _)| *v);
+        let max = items.last().map_or(0.0, |(v, _)| *v);
+        encode_item(self.item, min, &mut bytes);
+        encode_item(self.item, max, &mut bytes);
+        for level in &levels {
+            for item in level.iter() {
+                encode_item(self.item, *item, &mut bytes);
             }
         }
         bytes
@@ -214,37 +328,82 @@ impl Kll {
 
     fn decode(bytes: &[u8], item: ItemType) -> Result<Self> {
         let take = |range: std::ops::Range<usize>| bytes.get(range).ok_or_else(corrupt);
-        let header = take(0..14)?;
-        if header[0] != b'L' || header[1] != item.tag() {
+        let head = take(0..8)?;
+        if head[2] != 15 {
             return Err(corrupt());
         }
-        let k = u16::from_le_bytes([header[3], header[4]]);
-        let n = u64::from_le_bytes(header[5..13].try_into().map_err(|_| corrupt())?);
+        let pre_ints = head[0];
+        let ser_ver = head[1];
+        let flags = head[3];
+        let k = u16::from_le_bytes([head[4], head[5]]);
         let mut sketch = Self::new(item, i64::from(k))?;
-        sketch.n = n;
-        sketch.flip = header[2] != 0;
-        sketch.levels.clear();
-        let mut offset = 14;
-        for _ in 0..header[13] {
-            let count = u32::from_le_bytes(
-                take(offset..offset + 4)?
+        if flags & 1 != 0 {
+            // EMPTY
+            return Ok(sketch);
+        }
+        if ser_ver == 2 {
+            // SINGLE_ITEM: item immediately after the 8-byte header.
+            let size = item_size(item);
+            if bytes.len() != 8 + size {
+                return Err(corrupt());
+            }
+            sketch.n = 1;
+            sketch.levels = vec![vec![decode_item(item, &bytes[8..])]];
+            return Ok(sketch);
+        }
+        if pre_ints != 5 || ser_ver != 1 {
+            return Err(corrupt());
+        }
+        let header20 = take(0..20)?;
+        sketch.n = u64::from_le_bytes(header20[8..16].try_into().map_err(|_| corrupt())?);
+        let num_levels = usize::from(header20[18]);
+        if num_levels == 0 {
+            return Err(corrupt());
+        }
+        let size = item_size(item);
+        let levels_start = 20 + num_levels * 4;
+        let items_start = levels_start + 2 * size;
+        if bytes.len() < items_start || (bytes.len() - items_start) % size != 0 {
+            return Err(corrupt());
+        }
+        let retained = (bytes.len() - items_start) / size;
+        let mut offsets = Vec::with_capacity(num_levels);
+        for i in 0..num_levels {
+            offsets.push(i32::from_le_bytes(
+                take(20 + i * 4..24 + i * 4)?
                     .try_into()
                     .map_err(|_| corrupt())?,
-            ) as usize;
-            offset += 4;
-            let end = offset
-                .checked_add(count.checked_mul(8).ok_or_else(corrupt)?)
-                .ok_or_else(corrupt)?;
-            let level = take(offset..end)?
-                .chunks_exact(8)
-                .map(|chunk| f64::from_le_bytes(chunk.try_into().expect("8-byte chunk")))
-                .collect();
-            sketch.levels.push(level);
-            offset = end;
+            ));
         }
-        if offset != bytes.len() || sketch.levels.is_empty() {
+        // Packed level sizes derived from internal offsets: consecutive
+        // differences, last level takes the remainder.
+        let base = offsets.first().copied().ok_or_else(corrupt)?;
+        let mut sizes = Vec::with_capacity(num_levels);
+        for i in 0..num_levels {
+            let size_i = if i + 1 < num_levels {
+                offsets[i + 1] - offsets[i]
+            } else {
+                retained as i32 - (offsets[i] - base)
+            };
+            if size_i < 0 {
+                return Err(corrupt());
+            }
+            sizes.push(size_i as usize);
+        }
+        if sizes.iter().sum::<usize>() != retained {
             return Err(corrupt());
         }
+        let mut sketch_levels = Vec::with_capacity(num_levels);
+        let mut at = items_start;
+        for size_i in sizes {
+            let mut level = Vec::with_capacity(size_i);
+            for _ in 0..size_i {
+                level.push(decode_item(item, &bytes[at..at + size]));
+                at += size;
+            }
+            sketch_levels.push(level);
+        }
+        sketch.levels = sketch_levels;
         Ok(sketch)
     }
 }
