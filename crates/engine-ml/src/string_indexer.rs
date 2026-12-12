@@ -209,6 +209,21 @@ impl StringIndexer {
 }
 
 impl StringIndexerModel {
+    /// Rebuild a fitted model from persisted labels (used by RFormula).
+    pub(crate) fn spark_from_labels(
+        input_col: String,
+        output_col: String,
+        labels: Vec<String>,
+    ) -> Self {
+        Self {
+            uid: generate_ml_uid("StringIndexer"),
+            labels,
+            input_col,
+            output_col,
+            handle_invalid: StringIndexerHandleInvalid::default(),
+        }
+    }
+
     pub fn labels(&self) -> &[String] {
         &self.labels
     }

@@ -2392,3 +2392,145 @@ fn lda_persistence_round_trip_and_spark_fixture() {
     assert_eq!(distribution.len(), 2);
     assert!((distribution.iter().sum::<f64>() - 1.0).abs() < 1e-9);
 }
+
+#[test]
+fn r_formula_matches_spark_semantics() {
+    use engine_ml::{FormulaColumn, RFormula};
+    let columns: Vec<(&str, FormulaColumn)> = vec![
+        (
+            "y",
+            FormulaColumn::Categorical(vec![
+                Some("y1".to_string()),
+                Some("y2".to_string()),
+                Some("y1".to_string()),
+            ]),
+        ),
+        (
+            "x1",
+            FormulaColumn::Numeric(vec![Some(1.0), Some(2.0), Some(3.0)]),
+        ),
+        (
+            "x2",
+            FormulaColumn::Numeric(vec![Some(10.0), Some(20.0), Some(30.0)]),
+        ),
+        (
+            "cat",
+            FormulaColumn::Categorical(vec![
+                Some("a".to_string()),
+                Some("b".to_string()),
+                Some("a".to_string()),
+            ]),
+        ),
+    ];
+    // Expected outputs verified against Spark 4.3.0 RFormula.
+    let cases: Vec<(&str, Vec<Vec<f64>>)> = vec![
+        (
+            "y ~ x1 + x2",
+            vec![vec![1.0, 10.0], vec![2.0, 20.0], vec![3.0, 30.0]],
+        ),
+        (
+            "y ~ x1 + cat",
+            vec![vec![1.0, 1.0], vec![2.0, 0.0], vec![3.0, 1.0]],
+        ),
+        ("y ~ x1:x2", vec![vec![10.0], vec![40.0], vec![90.0]]),
+        (
+            "y ~ .",
+            vec![
+                vec![1.0, 10.0, 1.0],
+                vec![2.0, 20.0, 0.0],
+                vec![3.0, 30.0, 1.0],
+            ],
+        ),
+        (
+            "y ~ x1 + cat + x1:cat",
+            vec![
+                vec![1.0, 1.0, 1.0, 0.0],
+                vec![2.0, 0.0, 0.0, 2.0],
+                vec![3.0, 1.0, 3.0, 0.0],
+            ],
+        ),
+    ];
+    for (formula, expected_features) in cases {
+        let model = RFormula::new(formula).fit(&columns).unwrap();
+        let (features, labels) = model.transform(&columns).unwrap();
+        assert_eq!(labels, [0.0, 1.0, 0.0], "formula {formula}");
+        let actual: Vec<Vec<f64>> = features
+            .iter()
+            .map(|v| match v {
+                MlVector::Dense(values) => values.clone(),
+                _ => panic!("expected dense features"),
+            })
+            .collect();
+        assert_eq!(actual, expected_features, "formula {formula}");
+    }
+    // Persistence round trip (local layout; see r_formula module docs).
+    let model = RFormula::new("y ~ x1 + cat + x1:cat")
+        .fit(&columns)
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("spark_rust_rformula_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    model.save(&dir).unwrap();
+    let loaded = engine_ml::RFormulaModel::load(&dir).unwrap();
+    assert_eq!(loaded.formula(), model.formula());
+    let (features, labels) = loaded.transform(&columns).unwrap();
+    assert_eq!(labels, [0.0, 1.0, 0.0]);
+    assert_eq!(features.len(), 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn image_schema_png_read_and_validate_matches_spark() {
+    use engine_ml::{ImageData, read_image, read_png};
+    let hex = |s: &str| -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    };
+    // 2x1 RGB PNG, pixels (255,0,0),(0,255,0); Spark/OpenCV yields BGR data.
+    let rgb = read_png(
+        Some("rgb.png".to_string()),
+        &hex("89504e470d0a1a0a0000000d49484452000000020000000108020000007b40e8dd0000000f49444154789c63f8cfc0c0f09f010007ff01ff017f89a70000000049454e44ae426082"),
+    )
+    .unwrap();
+    assert_eq!(rgb.width, 2);
+    assert_eq!(rgb.height, 1);
+    assert_eq!(rgb.n_channels, 3);
+    assert_eq!(rgb.mode, 16);
+    assert_eq!(rgb.data, [0, 0, 255, 0, 255, 0]);
+    rgb.validate().unwrap();
+
+    let gray = read_image(
+        Some("gray.png".to_string()),
+        &hex("89504e470d0a1a0a0000000d49484452000000010000000108000000003a7e9b550000000a49444154789c636800000082008177cd72b60000000049454e44ae426082"),
+    )
+    .unwrap();
+    assert_eq!(gray.n_channels, 1);
+    assert_eq!(gray.mode, 0);
+    assert_eq!(gray.data, [128]);
+
+    let rgba = read_png(
+        Some("rgba.png".to_string()),
+        &hex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63e01291fb0f0001a4013c938b0eb70000000049454e44ae426082"),
+    )
+    .unwrap();
+    assert_eq!(rgba.n_channels, 4);
+    assert_eq!(rgba.mode, 24);
+    assert_eq!(rgba.data, [30, 20, 10, 255]);
+
+    // Validation mirrors Spark: data length must equal w*h*nChannels.
+    let bad = ImageData::new(None, 2, 2, 3, vec![0_u8; 5]);
+    assert!(bad.validate().is_err());
+    let bad_mode = ImageData {
+        mode: 0,
+        ..ImageData::new(None, 1, 1, 3, vec![0_u8; 3])
+    };
+    assert!(bad_mode.validate().is_err());
+
+    // JPEG dimensions come from SOF0 (1x1, 3 channels here).
+    let mut jpeg = vec![
+        0xff_u8, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 8, 0, 1, 0, 1, 3, 1, 0x11, 0,
+    ];
+    jpeg.extend_from_slice(&[0xff, 0xd9]);
+    assert_eq!(engine_ml::jpeg_dimensions(&jpeg).unwrap(), (1, 1, 3));
+}

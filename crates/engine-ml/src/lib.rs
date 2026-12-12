@@ -31,6 +31,7 @@ mod gbt;
 mod glr;
 mod hashing_tf;
 mod idf;
+mod image_schema;
 mod imputer;
 mod index_to_string;
 mod interaction;
@@ -54,6 +55,7 @@ mod pipeline;
 mod polynomial_expansion;
 mod prefix_span;
 mod quantile_discretizer;
+mod r_formula;
 mod random_forest;
 mod ranking_evaluator;
 mod regex_tokenizer;
@@ -114,6 +116,10 @@ pub use glr::{
 };
 pub use hashing_tf::{HashingTF, HashingTFError, HashingTerm, murmur3_hash};
 pub use idf::{IDF, IDFError, IDFModel};
+pub use image_schema::{
+    ImageData, ImageSchemaError, MODE_BGR, MODE_BGRA, MODE_GRAYSCALE, MODE_UNDEFINED,
+    jpeg_dimensions, mode_for_channels, ocv_types, read_image, read_png,
+};
 pub use imputer::{ImputationStrategy, Imputer, ImputerError, ImputerModel};
 pub use index_to_string::{IndexToString, IndexToStringError};
 pub use interaction::{Interaction, InteractionError, InteractionInput};
@@ -154,6 +160,7 @@ pub use quantile_discretizer::{
     QuantileDiscretizer, QuantileDiscretizerError, QuantileDiscretizerHandleInvalid,
     QuantileDiscretizerModel,
 };
+pub use r_formula::{FormulaColumn, RFormula, RFormulaError, RFormulaModel};
 pub use random_forest::{
     MAX_LOCAL_FOREST_TOTAL_CELLS, MAX_LOCAL_FOREST_TREE_CELLS, MAX_LOCAL_FOREST_TREES,
     RandomForestClassificationModel, RandomForestClassifier, RandomForestError,
