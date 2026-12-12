@@ -169,10 +169,10 @@ pub use random_forest::{
 };
 pub use ranking_evaluator::{RankingEvaluatorError, RankingMetrics, RankingQuery};
 pub use rdd_utilities::{
-    lbfgs_minimize, random_normal_vector, random_poisson_vector, random_uniform_vector,
-    sample_by_key, LabeledPoint, LinearRegressionWithSgd, LogisticRegressionWithLbfgs,
+    BinarySample, LabeledPoint, LinearRegressionWithSgd, LogisticRegressionWithLbfgs,
     RddBinaryClassificationMetrics, RddModelError, RddMulticlassMetrics, RddRegressionMetrics,
-    SvmWithSgd,
+    StreamingTest, StreamingTestMethod, StreamingTestResult, SvmWithSgd, lbfgs_minimize,
+    random_normal_vector, random_poisson_vector, random_uniform_vector, sample_by_key,
 };
 pub use regex_tokenizer::{RegexTokenizer, RegexTokenizerError};
 pub use regression_evaluator::{RegressionEvaluatorError, RegressionMetric, RegressionMetrics};

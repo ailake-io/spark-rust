@@ -2728,3 +2728,82 @@ fn rdd_sgd_and_lbfgs_models_converge() {
     assert_eq!(lr.predict(&dense(&[9.0, 0.0])), 1.0);
     assert!(lr.weights[0] > 0.0);
 }
+
+#[test]
+fn streaming_significance_tests() {
+    use engine_ml::{BinarySample, StreamingTest, StreamingTestMethod};
+    // KS: completely separated samples vs identical samples.
+    let mut ks = StreamingTest::new(StreamingTestMethod::KolmogorovSmirnov);
+    for value in [1.0, 2.0, 3.0, 4.0] {
+        ks.register_sample(BinarySample::new(0, value)).unwrap();
+    }
+    for value in [5.0, 6.0, 7.0, 8.0] {
+        ks.register_sample(BinarySample::new(1, value)).unwrap();
+    }
+    let result = ks.test().unwrap();
+    assert_eq!(result.statistic, 1.0);
+    assert!(result.p_value < 0.05, "p={}", result.p_value);
+    assert_eq!(result.method, "Kolmogorov-Smirnov test");
+
+    let mut same = StreamingTest::new(StreamingTestMethod::KolmogorovSmirnov);
+    for value in [1.0, 2.0, 3.0, 4.0] {
+        same.register_sample(BinarySample::new(0, value)).unwrap();
+        same.register_sample(BinarySample::new(1, value)).unwrap();
+    }
+    let result = same.test().unwrap();
+    assert_eq!(result.statistic, 0.0);
+    assert_eq!(result.p_value, 1.0);
+
+    // Student's t: same means -> p near 1; shifted means -> small p.
+    let mut t_test = StreamingTest::new(StreamingTestMethod::StudentT);
+    let batch1: Vec<BinarySample> = [1.0, 2.0, 3.0, 4.0, 5.0]
+        .iter()
+        .map(|v| BinarySample::new(0, *v))
+        .chain(
+            [1.0, 2.0, 3.0, 4.0, 5.0]
+                .iter()
+                .map(|v| BinarySample::new(1, *v)),
+        )
+        .collect();
+    t_test.register_batch(&batch1).unwrap();
+    let result = t_test.test().unwrap();
+    assert!(result.statistic.abs() < 1e-12);
+    assert!(result.p_value > 0.99, "p={}", result.p_value);
+    assert_eq!(result.method, "Student's 2-sample t-test");
+
+    let mut shifted = StreamingTest::new(StreamingTestMethod::StudentT);
+    for i in 0..20 {
+        shifted
+            .register_sample(BinarySample::new(0, i as f64 * 0.1))
+            .unwrap();
+        shifted
+            .register_sample(BinarySample::new(1, 10.0 + i as f64 * 0.1))
+            .unwrap();
+    }
+    let result = shifted.test().unwrap();
+    assert!(result.statistic < -10.0, "t={}", result.statistic);
+    assert!(result.p_value < 1e-6, "p={}", result.p_value);
+    assert!(result.degrees_of_freedom > 30.0);
+
+    // Chi-square independence: perfectly dependent split vs independent.
+    let mut chi = StreamingTest::new(StreamingTestMethod::ChiSquare);
+    for i in 0..20 {
+        chi.register_sample(BinarySample::new(0, -1.0 - i as f64 * 0.01))
+            .unwrap();
+        chi.register_sample(BinarySample::new(1, 1.0 + i as f64 * 0.01))
+            .unwrap();
+    }
+    let result = chi.test().unwrap();
+    assert!(result.statistic > 30.0, "stat={}", result.statistic);
+    assert!(result.p_value < 1e-6, "p={}", result.p_value);
+
+    // run_batches drops the first (peace-period) result like Spark.
+    let mut streamed = StreamingTest::new(StreamingTestMethod::KolmogorovSmirnov);
+    let batches = vec![
+        vec![BinarySample::new(0, 1.0), BinarySample::new(1, 9.0)],
+        vec![BinarySample::new(0, 2.0), BinarySample::new(1, 8.0)],
+        vec![BinarySample::new(0, 3.0), BinarySample::new(1, 7.0)],
+    ];
+    let results = streamed.run_batches(&batches).unwrap();
+    assert_eq!(results.len(), 2);
+}

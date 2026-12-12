@@ -828,3 +828,379 @@ impl LogisticRegressionWithLbfgs {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Streaming significance testing (Spark `StreamingTest`)
+// ---------------------------------------------------------------------------
+
+/// One streamed observation: label 0 = first sample, 1 = second sample
+/// (Spark `BinarySample`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BinarySample {
+    pub label: i32,
+    pub value: f64,
+}
+
+impl BinarySample {
+    pub fn new(label: i32, value: f64) -> Self {
+        Self { label, value }
+    }
+}
+
+/// Spark streaming test methods.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamingTestMethod {
+    KolmogorovSmirnov,
+    StudentT,
+    ChiSquare,
+}
+
+impl StreamingTestMethod {
+    pub fn method_name(&self) -> &'static str {
+        match self {
+            StreamingTestMethod::KolmogorovSmirnov => "Kolmogorov-Smirnov test",
+            StreamingTestMethod::StudentT => "Student's 2-sample t-test",
+            StreamingTestMethod::ChiSquare => "Chi-squared independence test",
+        }
+    }
+
+    pub fn null_hypothesis(&self) -> &'static str {
+        match self {
+            StreamingTestMethod::KolmogorovSmirnov => "Two samples belong to the same distribution",
+            StreamingTestMethod::StudentT => "Both groups have same mean",
+            StreamingTestMethod::ChiSquare => {
+                "the occurrence of the outcomes is statistically independent."
+            }
+        }
+    }
+}
+
+/// Spark `StreamingTestResult(pValue, degreesOfFreedom, statistic, method, nullHypothesis)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StreamingTestResult {
+    pub p_value: f64,
+    pub degrees_of_freedom: f64,
+    pub statistic: f64,
+    pub method: String,
+    pub null_hypothesis: String,
+}
+
+/// Accumulates a two-sample stream and runs significance tests on demand,
+/// mirroring Spark's `StreamingTest.registerStream` semantics over local
+/// batches (the first batch's result is dropped, as in Spark's peace period).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StreamingTest {
+    method: StreamingTestMethod,
+    sample0: Vec<f64>,
+    sample1: Vec<f64>,
+}
+
+impl StreamingTest {
+    pub fn new(method: StreamingTestMethod) -> Self {
+        Self {
+            method,
+            sample0: Vec::new(),
+            sample1: Vec::new(),
+        }
+    }
+
+    pub fn method(&self) -> StreamingTestMethod {
+        self.method
+    }
+
+    pub fn register_sample(&mut self, sample: BinarySample) -> Result<(), RddModelError> {
+        if !sample.value.is_finite() {
+            return Err(RddModelError::InvalidLabel {
+                label: sample.value,
+            });
+        }
+        match sample.label {
+            0 => self.sample0.push(sample.value),
+            1 => self.sample1.push(sample.value),
+            label => {
+                return Err(RddModelError::InvalidLabel {
+                    label: label as f64,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn register_batch(&mut self, batch: &[BinarySample]) -> Result<(), RddModelError> {
+        for sample in batch {
+            self.register_sample(*sample)?;
+        }
+        Ok(())
+    }
+
+    /// Feed batches like a DStream; returns one result per batch after the
+    /// first (Spark drops the first result as a "peace period").
+    pub fn run_batches(
+        &mut self,
+        batches: &[Vec<BinarySample>],
+    ) -> Result<Vec<StreamingTestResult>, RddModelError> {
+        let mut results = Vec::new();
+        for (index, batch) in batches.iter().enumerate() {
+            self.register_batch(batch)?;
+            if index > 0 {
+                results.push(self.test()?);
+            }
+        }
+        Ok(results)
+    }
+
+    pub fn test(&self) -> Result<StreamingTestResult, RddModelError> {
+        if self.sample0.len() < 2 || self.sample1.len() < 2 {
+            return Err(RddModelError::InvalidParameter(
+                "streaming test requires at least 2 samples per group".to_string(),
+            ));
+        }
+        let (statistic, degrees_of_freedom, p_value) = match self.method {
+            StreamingTestMethod::KolmogorovSmirnov => {
+                let (d, p) = two_sample_ks(&self.sample0, &self.sample1);
+                (d, f64::NAN, p)
+            }
+            StreamingTestMethod::StudentT => welch_t_test(&self.sample0, &self.sample1),
+            StreamingTestMethod::ChiSquare => self.chi_square_2x2(),
+        };
+        Ok(StreamingTestResult {
+            p_value: p_value.clamp(0.0, 1.0),
+            degrees_of_freedom,
+            statistic,
+            method: self.method.method_name().to_string(),
+            null_hypothesis: self.method.null_hypothesis().to_string(),
+        })
+    }
+
+    fn chi_square_2x2(&self) -> (f64, f64, f64) {
+        // Local interpretation: independence of label and (value <= overall mean).
+        let all: Vec<f64> = self.sample0.iter().chain(&self.sample1).copied().collect();
+        let mean = all.iter().sum::<f64>() / all.len() as f64;
+        let count = |sample: &[f64], below: bool| {
+            sample.iter().filter(|v| (**v <= mean) == below).count() as f64
+        };
+        let table = [
+            [count(&self.sample0, true), count(&self.sample0, false)],
+            [count(&self.sample1, true), count(&self.sample1, false)],
+        ];
+        let row_totals: Vec<f64> = table.iter().map(|r| r.iter().sum()).collect();
+        let col_totals: Vec<f64> = (0..2).map(|c| table[0][c] + table[1][c]).collect();
+        let total: f64 = row_totals.iter().sum();
+        let mut statistic = 0.0;
+        for i in 0..2 {
+            for j in 0..2 {
+                let expected = row_totals[i] * col_totals[j] / total.max(1.0);
+                if expected > 0.0 {
+                    let diff = table[i][j] - expected;
+                    statistic += diff * diff / expected;
+                }
+            }
+        }
+        let p_value = gamma_q(0.5, statistic / 2.0);
+        (statistic, 1.0, p_value)
+    }
+}
+
+fn two_sample_ks(a: &[f64], b: &[f64]) -> (f64, f64) {
+    let mut sorted_a = a.to_vec();
+    let mut sorted_b = b.to_vec();
+    sorted_a.sort_by(|x, y| x.total_cmp(y));
+    sorted_b.sort_by(|x, y| x.total_cmp(y));
+    let mut pooled: Vec<f64> = sorted_a.iter().chain(&sorted_b).copied().collect();
+    pooled.sort_by(|x, y| x.total_cmp(y));
+    pooled.dedup_by(|x, y| *x == *y);
+    let mut d = 0.0_f64;
+    for &value in &pooled {
+        let fa = sorted_a.partition_point(|x| *x <= value) as f64 / sorted_a.len() as f64;
+        let fb = sorted_b.partition_point(|x| *x <= value) as f64 / sorted_b.len() as f64;
+        d = d.max((fa - fb).abs());
+    }
+    // Asymptotic Kolmogorov distribution with Stephens' correction
+    // (Apache Commons Math uses exact recursions for small samples;
+    // this is the standard large-sample form).
+    let n_eff = (a.len() * b.len()) as f64 / (a.len() + b.len()) as f64;
+    let root = n_eff.sqrt();
+    let lambda = (root + 0.12 + 0.11 / root) * d;
+    (d, kolmogorov_q(lambda))
+}
+
+fn kolmogorov_q(lambda: f64) -> f64 {
+    if lambda <= 0.0 {
+        return 1.0;
+    }
+    let mut sum = 0.0;
+    for k in 1..=100 {
+        let term =
+            2.0 * (-1.0f64).powi(k - 1) * (-2.0 * (k as f64).powi(2) * lambda * lambda).exp();
+        sum += term;
+        if term.abs() < 1e-15 {
+            break;
+        }
+    }
+    sum.clamp(0.0, 1.0)
+}
+
+fn welch_t_test(a: &[f64], b: &[f64]) -> (f64, f64, f64) {
+    let mean = |xs: &[f64]| xs.iter().sum::<f64>() / xs.len() as f64;
+    let variance = |xs: &[f64], m: f64| {
+        xs.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (xs.len() - 1) as f64
+    };
+    let (mean_a, mean_b) = (mean(a), mean(b));
+    let (var_a, var_b) = (variance(a, mean_a), variance(b, mean_b));
+    let (n_a, n_b) = (a.len() as f64, b.len() as f64);
+    let denominator = (var_a / n_a + var_b / n_b).sqrt();
+    if denominator == 0.0 {
+        return (
+            mean_a - mean_b,
+            f64::INFINITY,
+            if mean_a == mean_b { 1.0 } else { 0.0 },
+        );
+    }
+    let t = (mean_a - mean_b) / denominator;
+    let numerator = (var_a / n_a + var_b / n_b).powi(2);
+    let df =
+        numerator / ((var_a / n_a).powi(2) / (n_a - 1.0) + (var_b / n_b).powi(2) / (n_b - 1.0));
+    // Two-sided p-value via regularized incomplete beta: I_{df/(df+t^2)}(df/2, 1/2).
+    let x = df / (df + t * t);
+    let p_value = regularized_incomplete_beta(df / 2.0, 0.5, x);
+    (t, df, p_value)
+}
+
+fn regularized_incomplete_beta(a: f64, b: f64, x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let bt = (ln_gamma(a + b) - ln_gamma(a) - ln_gamma(b) + a * x.ln() + b * (1.0 - x).ln()).exp();
+    if x < (a + 1.0) / (a + b + 2.0) {
+        bt * beta_continued_fraction(a, b, x) / a
+    } else {
+        1.0 - bt * beta_continued_fraction(b, a, 1.0 - x) / b
+    }
+}
+
+fn beta_continued_fraction(a: f64, b: f64, x: f64) -> f64 {
+    let max_iter = 200;
+    let eps = 3e-14;
+    let fp_min = 1e-300;
+    let mut qab = a + b;
+    let mut qap = a + 1.0;
+    let mut qam = a - 1.0;
+    let mut c = 1.0;
+    let mut d = 1.0 - qab * x / qap;
+    if d.abs() < fp_min {
+        d = fp_min;
+    }
+    d = 1.0 / d;
+    let mut h = d;
+    for m in 1..=max_iter {
+        let m_f = m as f64;
+        let mut del = h;
+        // even step
+        let aa = m_f * (b - m_f) * x / ((qam + 2.0 * m_f) * (a + 2.0 * m_f));
+        d = 1.0 + aa * d;
+        if d.abs() < fp_min {
+            d = fp_min;
+        }
+        c = 1.0 + aa / c;
+        if c.abs() < fp_min {
+            c = fp_min;
+        }
+        d = 1.0 / d;
+        del = d * c;
+        h *= del;
+        // odd step
+        let aa = -(a + m_f) * (qab + m_f) * x / ((a + 2.0 * m_f) * (qap + 2.0 * m_f));
+        d = 1.0 + aa * d;
+        if d.abs() < fp_min {
+            d = fp_min;
+        }
+        c = 1.0 + aa / c;
+        if c.abs() < fp_min {
+            c = fp_min;
+        }
+        d = 1.0 / d;
+        del = d * c;
+        h *= del;
+        if (del - 1.0).abs() < eps {
+            break;
+        }
+    }
+    h
+}
+
+fn ln_gamma(x: f64) -> f64 {
+    // Lanczos approximation.
+    const COEFF: [f64; 9] = [
+        0.99999999999980993,
+        676.5203681218851,
+        -1259.1392167224028,
+        771.32342877765313,
+        -176.61502916214059,
+        12.507343278686905,
+        -0.13857109526572012,
+        9.9843695780195716e-6,
+        1.5056327351493116e-7,
+    ];
+    if x < 0.5 {
+        // Reflection formula.
+        return (std::f64::consts::PI / (std::f64::consts::PI * x).sin()).ln() - ln_gamma(1.0 - x);
+    }
+    let x = x - 1.0;
+    let mut acc = COEFF[0];
+    for (i, coeff) in COEFF.iter().enumerate().skip(1) {
+        acc += coeff / (x + i as f64);
+    }
+    let t = x + 7.5;
+    0.5 * (2.0 * std::f64::consts::PI).ln() + (x + 0.5) * t.ln() - t + acc.ln()
+}
+
+fn gamma_q(s: f64, x: f64) -> f64 {
+    if x <= 0.0 {
+        return 1.0;
+    }
+    if x < s + 1.0 {
+        // Series representation for P(s, x); Q = 1 - P.
+        let mut ap = s;
+        let mut sum = 1.0 / s;
+        let mut del = sum;
+        for _ in 0..1000 {
+            ap += 1.0;
+            del *= x / ap;
+            sum += del;
+            if del.abs() < sum.abs() * 1e-14 {
+                break;
+            }
+        }
+        let p = sum * (-x + s * x.ln() - ln_gamma(s)).exp();
+        (1.0 - p).clamp(0.0, 1.0)
+    } else {
+        // Continued fraction for Q(s, x) directly.
+        let fp_min = 1e-300;
+        let mut b = x + 1.0 - s;
+        let mut c = 1.0 / fp_min;
+        let mut d = 1.0 / b.max(fp_min);
+        let mut h = d;
+        for i in 1..1000 {
+            let an = -(i as f64) * (i as f64 - s);
+            b += 2.0;
+            d = an * d + b;
+            if d.abs() < fp_min {
+                d = fp_min;
+            }
+            c = b + an / c;
+            if c.abs() < fp_min {
+                c = fp_min;
+            }
+            d = 1.0 / d;
+            let del = d * c;
+            h *= del;
+            if (del - 1.0).abs() < 1e-14 {
+                break;
+            }
+        }
+        ((-x + s * x.ln() - ln_gamma(s)).exp() * h).clamp(0.0, 1.0)
+    }
+}
