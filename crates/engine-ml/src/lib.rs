@@ -32,14 +32,17 @@ mod index_to_string;
 mod interaction;
 mod isotonic_regression;
 mod linear_regression;
+mod linear_svc;
 mod locale;
 mod logistic_regression;
 mod lsh;
 mod max_abs_scaler;
+mod mlp;
 mod multiclass_evaluator;
 mod multilabel_evaluator;
 mod normalizer;
 mod one_hot_encoder;
+mod one_vs_rest;
 mod pca;
 mod polynomial_expansion;
 mod prefix_span;
@@ -104,6 +107,7 @@ pub use isotonic_regression::{
     IsotonicRegression, IsotonicRegressionError, IsotonicRegressionModel,
 };
 pub use linear_regression::{LinearRegression, LinearRegressionError, LinearRegressionModel};
+pub use linear_svc::{LinearSVC, LinearSVCModel, LinearSvcError};
 pub use logistic_regression::{
     LogisticRegression, LogisticRegressionConfig, LogisticRegressionError, LogisticRegressionModel,
 };
@@ -112,6 +116,7 @@ pub use lsh::{
     MinHashLSHModel,
 };
 pub use max_abs_scaler::{MaxAbsScaler, MaxAbsScalerError, MaxAbsScalerModel};
+pub use mlp::{MlpError, MultilayerPerceptronClassificationModel, MultilayerPerceptronClassifier};
 pub use multiclass_evaluator::{MulticlassClassificationError, MulticlassClassificationMetrics};
 pub use multilabel_evaluator::{
     MultilabelClassificationError, MultilabelClassificationMetrics, MultilabelExample,
@@ -120,6 +125,7 @@ pub use normalizer::{Normalizer, NormalizerError};
 pub use one_hot_encoder::{
     OneHotEncoder, OneHotEncoderError, OneHotEncoderHandleInvalid, OneHotEncoderModel,
 };
+pub use one_vs_rest::{OneVsRest, OneVsRestError, OneVsRestModel};
 pub use pca::{PCA, PCAError, PCAModel};
 pub use polynomial_expansion::{PolynomialExpansion, PolynomialExpansionError};
 pub use prefix_span::{

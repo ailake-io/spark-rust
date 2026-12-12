@@ -1759,3 +1759,124 @@ fn bucketed_random_projection_lsh_matches_spark_generation() {
         }
     }
 }
+
+#[test]
+fn linear_svc_persistence_round_trip_and_spark_fixture() {
+    let samples = [
+        dense(&[1.0, 2.0]),
+        dense(&[2.0, 1.0]),
+        dense(&[1.5, 1.5]),
+        dense(&[8.0, 9.0]),
+        dense(&[9.0, 8.0]),
+        dense(&[8.5, 8.5]),
+    ];
+    let labels = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let fitted = engine_ml::LinearSVC::new()
+        .with_max_iter(50)
+        .unwrap()
+        .with_reg_param(0.1)
+        .unwrap()
+        .fit(&samples, &labels)
+        .unwrap();
+    let dir =
+        std::env::temp_dir().join(format!("spark_rust_linear_svc_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::LinearSVCModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(loaded.coefficients(), fitted.coefficients());
+    assert_eq!(loaded.intercept(), fitted.intercept());
+    assert_eq!(loaded.predict(&samples[0]).unwrap(), 0.0);
+    assert_eq!(loaded.predict(&samples[5]).unwrap(), 1.0);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/linear_svc_4_3_0"
+    );
+    let loaded = engine_ml::LinearSVCModel::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "LinearSVC_228656acac1f");
+    assert_eq!(
+        loaded.coefficients(),
+        [0.14285687065181238, 0.14285687065181238]
+    );
+    assert!((loaded.intercept() - -1.4285687065181236).abs() < 1e-12);
+    assert_eq!(loaded.predict(&dense(&[1.0, 2.0])).unwrap(), 0.0);
+    assert_eq!(loaded.predict(&dense(&[8.0, 9.0])).unwrap(), 1.0);
+}
+
+#[test]
+fn mlp_persistence_round_trip_and_spark_fixture() {
+    let samples = [
+        dense(&[1.0, 2.0]),
+        dense(&[2.0, 1.0]),
+        dense(&[1.5, 1.5]),
+        dense(&[8.0, 9.0]),
+        dense(&[9.0, 8.0]),
+        dense(&[8.5, 8.5]),
+    ];
+    let labels = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let fitted = engine_ml::MultilayerPerceptronClassifier::new()
+        .with_layers(vec![2, 4, 2])
+        .unwrap()
+        .with_max_iter(200)
+        .with_seed(42)
+        .fit(&samples, &labels)
+        .unwrap();
+    assert_eq!(fitted.predict(&samples[0]).unwrap(), 0.0);
+    assert_eq!(fitted.predict(&samples[5]).unwrap(), 1.0);
+    let dir = std::env::temp_dir().join(format!("spark_rust_mlp_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::MultilayerPerceptronClassificationModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(loaded.weights(), fitted.weights());
+    assert_eq!(loaded.predict(&samples[0]).unwrap(), 0.0);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mlp_4_3_0");
+    let loaded = engine_ml::MultilayerPerceptronClassificationModel::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "MultilayerPerceptronClassifier_62d4b063f4d9");
+    assert_eq!(loaded.layers(), [2, 4, 2]);
+    assert_eq!(loaded.weights().len(), 22);
+    assert_eq!(loaded.predict(&dense(&[1.0, 2.0])).unwrap(), 0.0);
+    assert_eq!(loaded.predict(&dense(&[8.0, 9.0])).unwrap(), 1.0);
+}
+
+#[test]
+fn one_vs_rest_persistence_round_trip_and_spark_fixture() {
+    let samples = [
+        dense(&[1.0, 2.0]),
+        dense(&[2.0, 1.0]),
+        dense(&[1.5, 1.5]),
+        dense(&[8.0, 9.0]),
+        dense(&[9.0, 8.0]),
+        dense(&[8.5, 8.5]),
+    ];
+    let labels = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let fitted = engine_ml::OneVsRest::new().fit(&samples, &labels).unwrap();
+    assert_eq!(fitted.num_classes(), 2);
+    assert_eq!(fitted.predict(&samples[0]).unwrap(), 0.0);
+    assert_eq!(fitted.predict(&samples[5]).unwrap(), 1.0);
+    let dir = std::env::temp_dir().join(format!(
+        "spark_rust_one_vs_rest_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::OneVsRestModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(loaded.num_classes(), 2);
+    assert_eq!(loaded.predict(&samples[0]).unwrap(), 0.0);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/one_vs_rest_4_3_0"
+    );
+    let loaded = engine_ml::OneVsRestModel::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "OneVsRestModel_624ba73109f6");
+    assert_eq!(loaded.num_classes(), 2);
+    assert_eq!(loaded.predict(&dense(&[1.0, 2.0])).unwrap(), 0.0);
+    assert_eq!(loaded.predict(&dense(&[8.0, 9.0])).unwrap(), 1.0);
+}
