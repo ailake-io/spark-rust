@@ -18271,6 +18271,31 @@ impl NativeSession {
             "spark.sql.caseSensitive" => {
                 Some(self.case_sensitive.load(Ordering::Relaxed).to_string())
             }
+            "spark.sql.execution.pythonUDF.arrow.enabled" => Some("true".to_string()),
+            // Spark's default is true; this engine implements the
+            // row-based UDTF transport (eval_type 300), so it negotiates
+            // arrow UDTFs off (results are identical).
+            "spark.sql.execution.pythonUDTF.arrow.enabled" => Some("false".to_string()),
+            // Spark 4.3.0 registered defaults (probed from a real
+            // SparkSession); the Connect client queries these in batch
+            // when building local relations and registering UDFs.
+            "spark.sql.session.localRelationCacheThreshold" => Some("1048576".to_string()),
+            "spark.sql.session.localRelationSizeLimit" => Some("3221225472".to_string()),
+            "spark.sql.session.localRelationChunkSizeRows" => Some("10000".to_string()),
+            "spark.sql.session.localRelationChunkSizeBytes" => Some("16777216".to_string()),
+            "spark.sql.session.localRelationBatchOfChunksSizeBytes" => {
+                Some("1073741824".to_string())
+            }
+            "spark.sql.execution.pandas.convertToArrowArraySafely" => Some("true".to_string()),
+            "spark.sql.execution.pandas.inferPandasDictAsMap" => Some("false".to_string()),
+            "spark.sql.pyspark.inferNestedDictAsStruct.enabled" => Some("false".to_string()),
+            "spark.sql.pyspark.legacy.inferArrayTypeFromFirstElement.enabled" => {
+                Some("false".to_string())
+            }
+            "spark.sql.pyspark.legacy.inferMapTypeFromFirstPair.enabled" => {
+                Some("false".to_string())
+            }
+            "spark.sql.execution.arrow.useLargeVarTypes" => Some("false".to_string()),
             "spark.sql.ansi.enabled" => Some(
                 state
                     .config()
@@ -18337,6 +18362,37 @@ impl NativeSession {
 
     /// Atualiza configurações Spark que o executor nativo implementa.
     pub fn set_spark_config(&self, key: &str, value: &str) -> Result<()> {
+        if key == "spark.sql.execution.pythonUDF.arrow.enabled"
+            || key == "spark.sql.execution.pythonUDTF.arrow.enabled"
+        {
+            // The Connect server retains the value in its session config
+            // map; the engine always supports Arrow-batched Python UDFs.
+            return match value.to_ascii_lowercase().as_str() {
+                "true" | "false" => Ok(()),
+                _ => Err(DataFusionError::Configuration(format!(
+                    "Invalid boolean value for {key}: {value}"
+                ))),
+            };
+        }
+        // Known Spark configs with no native engine effect: accept and
+        // let the Connect server retain them in its session config map
+        // (probed Spark 4.3.0 defaults are served by get_spark_config).
+        if matches!(
+            key,
+            "spark.sql.session.localRelationCacheThreshold"
+                | "spark.sql.session.localRelationSizeLimit"
+                | "spark.sql.session.localRelationChunkSizeRows"
+                | "spark.sql.session.localRelationChunkSizeBytes"
+                | "spark.sql.session.localRelationBatchOfChunksSizeBytes"
+                | "spark.sql.execution.pandas.convertToArrowArraySafely"
+                | "spark.sql.execution.pandas.inferPandasDictAsMap"
+                | "spark.sql.pyspark.inferNestedDictAsStruct.enabled"
+                | "spark.sql.pyspark.legacy.inferArrayTypeFromFirstElement.enabled"
+                | "spark.sql.pyspark.legacy.inferMapTypeFromFirstPair.enabled"
+                | "spark.sql.execution.arrow.useLargeVarTypes"
+        ) {
+            return Ok(());
+        }
         if key == "spark.sql.caseSensitive" {
             let enabled = match value.to_ascii_lowercase().as_str() {
                 "true" => true,
@@ -18599,6 +18655,14 @@ impl NativeSession {
     /// Nenhum arquivo intermediário ou runtime JVM é necessário.
     pub fn register_batch(&self, table: &str, batch: RecordBatch) -> Result<()> {
         self.context.register_batch(table, batch).map(|_| ())
+    }
+
+    /// Register (or replace) a scalar UDF by name in this session, used
+    /// for named Python UDFs registered through Spark Connect.
+    pub fn register_scalar_udf(&self, udf: datafusion::logical_expr::ScalarUDF) -> Result<()> {
+        self.context.deregister_udf(udf.name());
+        self.context.register_udf(udf);
+        Ok(())
     }
 
     /// Cria a relação `range` do Spark em partições locais Arrow.

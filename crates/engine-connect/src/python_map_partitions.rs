@@ -341,7 +341,7 @@ fn run_worker(
 ) -> Result<Vec<u8>, ConnectError> {
     let executable =
         std::env::var_os("SPARK_RUST_PYTHON_EXECUTABLE").unwrap_or_else(|| "python3".into());
-    let mut child = Command::new(&executable)
+    let mut child = crate::python_udf::worker_command(&executable)
         .arg("-c")
         .arg(PYTHON_MAP_PARTITIONS_SCRIPT)
         .arg(python_version)

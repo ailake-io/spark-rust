@@ -248,6 +248,8 @@ pub struct ConnectSession {
     current_database: Arc<std::sync::Mutex<String>>,
     /// Views temporárias locais, que têm precedência sobre tabelas do catálogo.
     temp_views: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    /// Python UDTFs registered by name through Spark Connect.
+    registered_udtf: Arc<RwLock<HashMap<String, python_udf::RegisteredUdtf>>>,
 }
 
 #[derive(Clone)]
@@ -270,6 +272,7 @@ impl ConnectSession {
             catalog_registered: Arc::default(),
             current_database: Arc::new(std::sync::Mutex::new(catalog::DEFAULT_DATABASE.to_owned())),
             temp_views: Arc::default(),
+            registered_udtf: Arc::default(),
         }
     }
 
@@ -283,6 +286,7 @@ impl ConnectSession {
             catalog_registered: Arc::default(),
             current_database: Arc::new(std::sync::Mutex::new(catalog::DEFAULT_DATABASE.to_owned())),
             temp_views: Arc::default(),
+            registered_udtf: Arc::default(),
         }
     }
 
@@ -803,6 +807,90 @@ impl ConnectSession {
     pub async fn execute_command(&self, command: &proto::Command) -> Result<(), ConnectError> {
         self.sync_catalog_tables().await?;
         match command.command_type.as_ref() {
+            Some(proto::command::CommandType::RegisterFunction(function)) => {
+                let Some(proto::common_inline_user_defined_function::Function::PythonUdf(python)) =
+                    function.function.as_ref()
+                else {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "inline Java/Scala UDF registration requires the postponed JVM bridge"
+                            .into(),
+                    ));
+                };
+                if !matches!(python.eval_type, 100 | 101 | 200 | 250) {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "Python UDF eval_type {} cannot be registered by name yet; SQL_BATCHED_UDF (100), SQL_ARROW_BATCHED_UDF (101), SQL_SCALAR_PANDAS_UDF (200), and SQL_SCALAR_ARROW_UDF (250) are supported",
+                        python.eval_type
+                    )));
+                }
+                if !python.additional_includes.is_empty() {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "Python UDF additional_includes are not supported by the local worker yet"
+                            .into(),
+                    ));
+                }
+                let output_type = python
+                    .output_type
+                    .as_ref()
+                    .ok_or_else(|| {
+                        ConnectError::UnsupportedPlan(
+                            "registered Python UDF has no output type".into(),
+                        )
+                    })
+                    .and_then(connect_data_type)?;
+                let udf = std::sync::Arc::new(datafusion::logical_expr::ScalarUDF::new_from_impl(
+                    python_udf::PythonUdfFunction::new(
+                        function.function_name.clone(),
+                        python.command.clone(),
+                        output_type,
+                        python.python_ver.clone(),
+                        usize::MAX,
+                        python.eval_type,
+                        function.deterministic,
+                    ),
+                ));
+                self.sql
+                    .register_scalar_udf((*udf).clone())
+                    .map_err(ConnectError::Sql)?;
+                Ok(())
+            }
+            Some(proto::command::CommandType::RegisterTableFunction(function)) => {
+                let Some(proto::common_inline_user_defined_table_function::Function::PythonUdtf(
+                    python,
+                )) = function.function.as_ref()
+                else {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "only Python UDTFs can be registered by the native Connect engine".into(),
+                    ));
+                };
+                if python.eval_type != 300 {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "Python UDTF eval_type {} is not supported by the local worker; SQL_TABLE_UDF (300) is supported",
+                        python.eval_type
+                    )));
+                }
+                let return_type = python
+                    .return_type
+                    .as_ref()
+                    .ok_or_else(|| {
+                        ConnectError::UnsupportedPlan(
+                            "registered Python UDTF has no return type".into(),
+                        )
+                    })
+                    .and_then(connect_data_type)?;
+                let registered = python_udf::RegisteredUdtf {
+                    command: python.command.clone(),
+                    python_ver: python.python_ver.clone(),
+                    eval_type: python.eval_type,
+                    return_type,
+                };
+                self.registered_udtf
+                    .write()
+                    .map_err(|_| {
+                        ConnectError::UnsupportedPlan("UDTF registry lock is poisoned".into())
+                    })?
+                    .insert(function.function_name.to_ascii_lowercase(), registered);
+                Ok(())
+            }
             Some(proto::command::CommandType::SqlCommand(sql_command)) => {
                 if let Some(input) = &sql_command.input {
                     self.plan_relation(input)
@@ -1163,9 +1251,212 @@ impl ConnectSession {
             .clone())
     }
 
+    /// Execute `SELECT * FROM <registered_udtf>(<literal args>)` through
+    /// the local Python worker. Other SQL shapes (including lateral
+    /// joins over UDTFs) fall through to the engine planner.
+    fn try_run_registered_udtf_sql(
+        &self,
+        query: &str,
+    ) -> Result<Option<NativeQuery>, ConnectError> {
+        use datafusion::arrow::array::{
+            ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, StringArray,
+        };
+        use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use std::sync::Arc;
+
+        fn split_top_level_args(args: &str) -> Option<Vec<String>> {
+            let mut parts = Vec::new();
+            let mut depth = 0_i32;
+            let mut in_string = false;
+            let mut current = String::new();
+            let mut chars = args.chars().peekable();
+            while let Some(ch) = chars.next() {
+                if in_string {
+                    current.push(ch);
+                    if ch == '\'' {
+                        if chars.peek() == Some(&'\'') {
+                            current.push(chars.next().unwrap());
+                        } else {
+                            in_string = false;
+                        }
+                    }
+                    continue;
+                }
+                match ch {
+                    '\'' => {
+                        in_string = true;
+                        current.push(ch);
+                    }
+                    '(' | '[' => {
+                        depth += 1;
+                        current.push(ch);
+                    }
+                    ')' | ']' => {
+                        depth -= 1;
+                        current.push(ch);
+                    }
+                    ',' if depth == 0 => {
+                        parts.push(current.trim().to_string());
+                        current = String::new();
+                    }
+                    _ => current.push(ch),
+                }
+            }
+            if in_string || depth != 0 {
+                return None;
+            }
+            let trimmed = current.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed.to_string());
+            }
+            Some(parts)
+        }
+
+        fn parse_literal(token: &str) -> Option<serde_json::Value> {
+            let token = token.trim();
+            if token.len() >= 2 && token.starts_with('\'') && token.ends_with('\'') {
+                let inner = &token[1..token.len() - 1];
+                return Some(serde_json::Value::String(inner.replace("''", "'")));
+            }
+            match token.to_ascii_lowercase().as_str() {
+                "null" => return Some(serde_json::Value::Null),
+                "true" => return Some(serde_json::Value::Bool(true)),
+                "false" => return Some(serde_json::Value::Bool(false)),
+                _ => {}
+            }
+            if let Ok(value) = token.parse::<i64>() {
+                return Some(serde_json::json!(value));
+            }
+            if let Ok(value) = token.parse::<f64>() {
+                return serde_json::Number::from_f64(value).map(serde_json::Value::Number);
+            }
+            None
+        }
+
+        let trimmed = query.trim().trim_end_matches(';').trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let Some(rest) = lower.strip_prefix("select * from ") else {
+            return Ok(None);
+        };
+        let rest = &trimmed[trimmed.len() - rest.len()..];
+        let Some(open) = rest.find('(') else {
+            return Ok(None);
+        };
+        let name = rest[..open].trim();
+        if name.is_empty()
+            || !rest.ends_with(')')
+            || !name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        {
+            return Ok(None);
+        }
+        let registered = {
+            let registry = self.registered_udtf.read().map_err(|_| {
+                ConnectError::UnsupportedPlan("UDTF registry lock is poisoned".into())
+            })?;
+            registry
+                .get(&name.to_ascii_lowercase())
+                .map(|udtf| python_udf::RegisteredUdtf {
+                    command: udtf.command.clone(),
+                    python_ver: udtf.python_ver.clone(),
+                    eval_type: udtf.eval_type,
+                    return_type: udtf.return_type.clone(),
+                })
+        };
+        let Some(udtf) = registered else {
+            return Ok(None);
+        };
+        let args_text = &rest[open + 1..rest.len() - 1];
+        let tokens = split_top_level_args(args_text).ok_or_else(|| {
+            ConnectError::UnsupportedPlan("malformed UDTF arguments in SQL".into())
+        })?;
+        let mut literal_args: Vec<serde_json::Value> = Vec::with_capacity(tokens.len());
+        for token in &tokens {
+            literal_args.push(parse_literal(token).ok_or_else(|| {
+                ConnectError::UnsupportedPlan(format!(
+                    "only literal UDTF arguments are supported by the local worker; got {token:?}"
+                ))
+            })?);
+        }
+        let output_rows = python_udf::run_python_udtf_rows(&udtf, &[literal_args])
+            .map_err(|error| ConnectError::Sql(error))?;
+        let DataType::Struct(fields) = &udtf.return_type else {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "Python UDTF return type must be a struct, got {}",
+                udtf.return_type
+            )));
+        };
+        let fields: Fields = fields.clone();
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(fields.len());
+        for (index, field) in fields.iter().enumerate() {
+            let column: ArrayRef = match field.data_type() {
+                DataType::Int32 => Arc::new(Int32Array::from(
+                    output_rows
+                        .iter()
+                        .map(|row| row.get(index).and_then(|v| v.as_i64()).map(|v| v as i32))
+                        .collect::<Vec<_>>(),
+                )),
+                DataType::Int64 => Arc::new(Int64Array::from(
+                    output_rows
+                        .iter()
+                        .map(|row| row.get(index).and_then(|v| v.as_i64()))
+                        .collect::<Vec<_>>(),
+                )),
+                DataType::Float64 => Arc::new(Float64Array::from(
+                    output_rows
+                        .iter()
+                        .map(|row| row.get(index).and_then(|v| v.as_f64()))
+                        .collect::<Vec<_>>(),
+                )),
+                DataType::Utf8 => Arc::new(StringArray::from(
+                    output_rows
+                        .iter()
+                        .map(|row| row.get(index).and_then(|v| v.as_str()).map(str::to_owned))
+                        .collect::<Vec<_>>(),
+                )),
+                DataType::Boolean => Arc::new(BooleanArray::from(
+                    output_rows
+                        .iter()
+                        .map(|row| row.get(index).and_then(|v| v.as_bool()))
+                        .collect::<Vec<_>>(),
+                )),
+                other => {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "Python UDTF output field {} has unsupported type {other}",
+                        field.name()
+                    )));
+                }
+            };
+            columns.push(column);
+        }
+        let schema = Arc::new(Schema::new(
+            fields
+                .iter()
+                .map(|field| {
+                    Field::new(field.name(), field.data_type().clone(), field.is_nullable())
+                })
+                .collect::<Vec<_>>(),
+        ));
+        let batch = RecordBatch::try_new(schema.clone(), columns).map_err(|error| {
+            ConnectError::Sql(datafusion::common::DataFusionError::Execution(format!(
+                "build Python UDTF output batch: {error}"
+            )))
+        })?;
+        let query = self
+            .sql
+            .read_batches(schema, vec![vec![batch]])
+            .map_err(ConnectError::Sql)?;
+        Ok(Some(query))
+    }
+
     /// `spark.sql`: comandos de catálogo rodam no catálogo de sessão; o resto
     /// segue ao DataFusion.
     async fn run_sql(&self, query: &str) -> Result<NativeQuery, ConnectError> {
+        if let Some(udtf_query) = self.try_run_registered_udtf_sql(query)? {
+            return Ok(udtf_query);
+        }
         let Some(statement) = catalog::parse_catalog_statement(query) else {
             return Ok(self.sql.sql(query).await?);
         };
@@ -9011,6 +9302,27 @@ fn parse_spark_ddl_type(type_text: &str) -> Result<ArrowDataType, ConnectError> 
     if lower == "decimal" || lower == "numeric" {
         return Ok(ArrowDataType::Decimal128(10, 0));
     }
+    // Bare struct field list form sent by Connect clients for UDTF
+    // return types: `a: int, b: string` (no `struct<...>` wrapper).
+    if find_top_level_delimiter(type_text, ':').is_some() {
+        let fields = split_top_level(type_text, ',')?
+            .iter()
+            .map(|field| {
+                let colon = find_top_level_delimiter(field, ':').ok_or_else(|| {
+                    ConnectError::UnsupportedPlan(format!(
+                        "invalid struct field in DDL type: {field}"
+                    ))
+                })?;
+                let name = field[..colon].trim().trim_matches('`').trim_matches('"');
+                Ok(Arc::new(Field::new(
+                    name,
+                    parse_spark_ddl_type(field[colon + 1..].trim())?,
+                    true,
+                )))
+            })
+            .collect::<Result<Vec<_>, ConnectError>>()?;
+        return Ok(ArrowDataType::Struct(fields.into()));
+    }
     parse_spark_json_type(&serde_json::Value::String(lower))
 }
 
@@ -10483,9 +10795,9 @@ fn connect_expression(
                     "inline Java/Scala UDFs require the postponed JVM bridge".into(),
                 ));
             };
-            if !matches!(python.eval_type, 100 | 101 | 200 | 202) {
+            if !matches!(python.eval_type, 100 | 101 | 200 | 202 | 250) {
                 return Err(ConnectError::UnsupportedPlan(format!(
-                    "Python UDF eval_type {} is not supported by the local worker; SQL_BATCHED_UDF (100), SQL_ARROW_BATCHED_UDF (101), SQL_SCALAR_PANDAS_UDF (200), and SQL_GROUPED_AGG_PANDAS_UDF (202) are supported for bounded local batches",
+                    "Python UDF eval_type {} is not supported by the local worker; SQL_BATCHED_UDF (100), SQL_ARROW_BATCHED_UDF (101), SQL_SCALAR_PANDAS_UDF (200), and SQL_GROUPED_AGG_PANDAS_UDF (202), and SQL_SCALAR_ARROW_UDF (250) are supported for bounded local batches",
                     python.eval_type
                 )));
             }

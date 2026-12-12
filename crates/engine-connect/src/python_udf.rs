@@ -369,6 +369,20 @@ try:
             result_array = pa.Array.from_pandas(result, type=output_type)
         else:
             result_array = pa.array([result], type=output_type, from_pandas=True)
+    elif eval_type == 250:
+        # SQL_SCALAR_ARROW_UDF: function receives one ChunkedArray per
+        # input column and returns a ChunkedArray/Array result.
+        with contextlib.redirect_stdout(sys.stderr):
+            result = function(*table.columns)
+        if isinstance(result, pa.ChunkedArray):
+            combined = result.combine_chunks()
+            result_array = combined if combined.type == output_type else combined.cast(output_type)
+        elif isinstance(result, pa.Array):
+            result_array = result if result.type == output_type else result.cast(output_type)
+        else:
+            result_array = pa.array(result, type=output_type)
+        if result_array is not None and len(result_array) != table.num_rows:
+            raise ValueError(f"SQL_SCALAR_ARROW_UDF returned {len(result_array)} rows for {table.num_rows} input rows")
     elif eval_type == 101:
         # SQL_ARROW_BATCHED_UDF uses Arrow for transport, but keeps ordinary
         # Python UDF call semantics: invoke the callable once per input row.
@@ -395,6 +409,195 @@ if len(output_bytes) > max_bytes:
 restore_worker_stdout()
 sys.stdout.buffer.write(output_bytes)
 "#;
+
+/// Build a worker command inheriting the server environment, with
+/// `$SPARK_HOME/python` prepended to PYTHONPATH when SPARK_HOME is set
+/// (cloudpickled callables may reference pyspark modules, as under a
+/// real Spark Connect server launcher).
+pub(crate) fn worker_command(executable: &std::ffi::OsStr) -> Command {
+    let mut command = Command::new(executable);
+    if let Some(spark_home) = std::env::var_os("SPARK_HOME") {
+        let spark_python = std::path::Path::new(&spark_home).join("python");
+        if spark_python.is_dir() {
+            let existing = std::env::var_os("PYTHONPATH").unwrap_or_default();
+            let mut paths: Vec<std::path::PathBuf> = vec![spark_python];
+            if !existing.is_empty() {
+                paths.extend(std::env::split_paths(&existing));
+            }
+            if let Ok(joined) = std::env::join_paths(&paths) {
+                command.env("PYTHONPATH", joined);
+            }
+        }
+    }
+    command
+}
+
+const PYTHON_UDTF_SCRIPT: &str = r#"
+import atexit
+import contextlib
+import json
+import os
+import sys
+
+_original_stdout = sys.stdout
+_original_dunder_stdout = sys.__stdout__
+_saved_stdout_fd = os.dup(1)
+def restore_worker_stdout():
+    global _saved_stdout_fd
+    if _saved_stdout_fd is None:
+        return
+    saved_fd = _saved_stdout_fd
+    os.dup2(saved_fd, 1)
+    _saved_stdout_fd = None
+    try:
+        os.close(saved_fd)
+    finally:
+        sys.stdout = _original_stdout
+        sys.__stdout__ = _original_dunder_stdout
+
+atexit.register(restore_worker_stdout)
+os.dup2(2, 1)
+sys.stdout = sys.stderr
+sys.__stdout__ = sys.stderr
+
+expected = sys.argv[1]
+actual = f"{sys.version_info.major}.{sys.version_info.minor}"
+if actual != expected:
+    raise RuntimeError(f"Python version mismatch: client uses {expected}, worker uses {actual}")
+import cloudpickle
+
+command_hex = sys.stdin.readline().rstrip("\n")
+arg_rows = json.loads(sys.stdin.readline())
+loaded = cloudpickle.loads(bytes.fromhex(command_hex))
+func = loaded[0] if isinstance(loaded, tuple) else loaded
+
+def _eval_callable(f):
+    if isinstance(f, type):
+        return f().eval
+    if hasattr(f, "eval"):
+        return f.eval
+    return f
+
+eval_fn = _eval_callable(func)
+
+def _jsonable(value):
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    if isinstance(value, dict):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    return str(value)
+
+results = []
+with contextlib.redirect_stdout(sys.stderr):
+    for row_index, row in enumerate(arg_rows):
+        for produced in eval_fn(*row):
+            if isinstance(produced, (list, tuple)):
+                values = list(produced)
+            else:
+                values = [produced]
+            results.append({"input": row_index, "values": [_jsonable(v) for v in values]})
+output_bytes = json.dumps(results).encode("utf-8")
+restore_worker_stdout()
+sys.stdout.buffer.write(output_bytes)
+"#;
+
+/// A Python UDTF registered through Spark Connect (eval_type 300 only).
+pub(crate) struct RegisteredUdtf {
+    pub command: Vec<u8>,
+    pub python_ver: String,
+    pub eval_type: i32,
+    pub return_type: DataType,
+}
+
+/// Execute a registered row-based Python UDTF (eval_type 300) over the
+/// given argument rows, returning output rows grouped by input row.
+pub(crate) fn run_python_udtf_rows(
+    udtf: &RegisteredUdtf,
+    arg_rows: &[Vec<serde_json::Value>],
+) -> Result<Vec<Vec<serde_json::Value>>, DataFusionError> {
+    let executable =
+        std::env::var_os("SPARK_RUST_PYTHON_EXECUTABLE").unwrap_or_else(|| "python3".into());
+    let mut child = worker_command(&executable)
+        .arg("-c")
+        .arg(PYTHON_UDTF_SCRIPT)
+        .arg(&udtf.python_ver)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| {
+            DataFusionError::Execution(format!(
+                "could not start Python UDTF worker using {executable:?}: {error}; set SPARK_RUST_PYTHON_EXECUTABLE to the matching Python interpreter"
+            ))
+        })?;
+    {
+        let mut stdin = child.stdin.take().ok_or_else(|| {
+            DataFusionError::Execution("Python UDTF worker stdin unavailable".to_string())
+        })?;
+        for byte in &udtf.command {
+            write!(stdin, "{byte:02x}").map_err(|error| {
+                DataFusionError::Execution(format!(
+                    "could not send Python UDTF command to worker: {error}"
+                ))
+            })?;
+        }
+        writeln!(stdin).map_err(|error| {
+            DataFusionError::Execution(format!(
+                "could not send Python UDTF command to worker: {error}"
+            ))
+        })?;
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::to_string(arg_rows).map_err(|error| {
+                DataFusionError::Execution(format!("encode UDTF argument rows: {error}"))
+            })?
+        )
+        .map_err(|error| {
+            DataFusionError::Execution(format!(
+                "could not send Python UDTF arguments to worker: {error}"
+            ))
+        })?;
+    }
+    let output = child.wait_with_output().map_err(|error| {
+        DataFusionError::Execution(format!("Python UDTF worker failed: {error}"))
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(DataFusionError::Execution(format!(
+            "Python UDTF worker failed ({}): {}",
+            output.status,
+            stderr.trim()
+        )));
+    }
+    let parsed: Vec<serde_json::Value> =
+        serde_json::from_slice(&output.stdout).map_err(|error| {
+            DataFusionError::Execution(format!("decode Python UDTF worker output: {error}"))
+        })?;
+    let mut grouped: Vec<Vec<serde_json::Value>> = vec![Vec::new(); arg_rows.len()];
+    for entry in parsed {
+        let input_index = entry.get("input").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let values = entry
+            .get("values")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if input_index < grouped.len() {
+            grouped[input_index].push(serde_json::Value::Array(values));
+        }
+    }
+    Ok(grouped
+        .into_iter()
+        .flat_map(|rows| {
+            rows.into_iter().map(|row| match row {
+                serde_json::Value::Array(values) => values,
+                other => vec![other],
+            })
+        })
+        .collect())
+}
 
 const MAX_PYTHON_UDF_BATCH_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PYTHON_UDF_BATCH_ROWS: usize = 10_000;
@@ -709,14 +912,23 @@ impl PythonUdfFunction {
             python_version,
             input_count,
             eval_type,
-            signature: Signature::any(
-                input_count,
-                if deterministic {
+            signature: if input_count == usize::MAX {
+                // Registered (named) UDFs: arity is only known at call time.
+                Signature::variadic_any(if deterministic {
                     Volatility::Immutable
                 } else {
                     Volatility::Volatile
-                },
-            ),
+                })
+            } else {
+                Signature::any(
+                    input_count,
+                    if deterministic {
+                        Volatility::Immutable
+                    } else {
+                        Volatility::Volatile
+                    },
+                )
+            },
         }
     }
 }
@@ -731,7 +943,7 @@ impl ScalarUDFImpl for PythonUdfFunction {
     }
 
     fn return_type(&self, argument_types: &[DataType]) -> Result<DataType> {
-        if argument_types.len() != self.input_count {
+        if self.input_count != usize::MAX && argument_types.len() != self.input_count {
             return Err(DataFusionError::Plan(format!(
                 "Python UDF {} expects {} arguments, got {}",
                 self.name,
@@ -771,7 +983,7 @@ impl ScalarUDFImpl for PythonUdfFunction {
                 self.name
             )));
         }
-        if self.eval_type == 101 || self.eval_type == 200 {
+        if self.eval_type == 101 || self.eval_type == 200 || self.eval_type == 250 {
             if self.eval_type == 200 && self.input_count == 0 {
                 return Err(DataFusionError::Plan(format!(
                     "SQL_SCALAR_PANDAS_UDF {} requires at least one input column",
@@ -828,7 +1040,7 @@ impl ScalarUDFImpl for PythonUdfFunction {
             .map(|value| value.clone().into_array(row_count))
             .collect::<Result<Vec<_>>>()?;
 
-        if self.eval_type == 101 || self.eval_type == 200 {
+        if self.eval_type == 101 || self.eval_type == 200 || self.eval_type == 250 {
             if !is_arrow_batch_compatible(&self.output_type)
                 || arrays
                     .iter()
@@ -1204,7 +1416,7 @@ fn run_arrow_python_worker(
     }
     let executable =
         std::env::var_os("SPARK_RUST_PYTHON_EXECUTABLE").unwrap_or_else(|| "python3".into());
-    let mut child = Command::new(&executable)
+    let mut child = worker_command(&executable)
         .arg("-c")
         .arg(PYTHON_ARROW_UDF_SCRIPT)
         .arg(python_version)
@@ -1734,7 +1946,7 @@ fn run_python_worker(
     }
     let executable =
         std::env::var_os("SPARK_RUST_PYTHON_EXECUTABLE").unwrap_or_else(|| "python3".into());
-    let mut child = Command::new(&executable)
+    let mut child = worker_command(&executable)
         .arg("-c")
         .arg(PYTHON_UDF_SCRIPT)
         .arg(python_version)
