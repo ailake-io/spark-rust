@@ -461,6 +461,7 @@ sys.stdout = sys.stderr
 sys.__stdout__ = sys.stderr
 
 expected = sys.argv[1]
+eval_type = int(sys.argv[2]) if len(sys.argv) > 2 else 300
 actual = f"{sys.version_info.major}.{sys.version_info.minor}"
 if actual != expected:
     raise RuntimeError(f"Python version mismatch: client uses {expected}, worker uses {actual}")
@@ -490,20 +491,42 @@ def _jsonable(value):
     return str(value)
 
 results = []
-with contextlib.redirect_stdout(sys.stderr):
-    for row_index, row in enumerate(arg_rows):
-        for produced in eval_fn(*row):
-            if isinstance(produced, (list, tuple)):
-                values = list(produced)
+if eval_type == 302:
+    import pyarrow as pa
+    _obj = func() if isinstance(func, type) else func
+    _arrow_eval = _obj.eval if hasattr(_obj, "eval") else _obj
+    def _collect_arrow(produced, row_index):
+        for item in produced:
+            if isinstance(item, pa.Table):
+                batches = item.to_batches()
+            elif isinstance(item, pa.RecordBatch):
+                batches = [item]
             else:
-                values = [produced]
-            results.append({"input": row_index, "values": [_jsonable(v) for v in values]})
+                raise TypeError(f"Arrow UDTF must yield pa.Table/pa.RecordBatch, got {type(item).__name__}")
+            for batch in batches:
+                for r in batch.to_pylist():
+                    results.append({"input": row_index, "values": [_jsonable(r[k]) for k in batch.schema.names]})
+    with contextlib.redirect_stdout(sys.stderr):
+        for row_index, row in enumerate(arg_rows):
+            arg_batches = [pa.RecordBatch.from_arrays([[v]], names=[f"arg_{i}"]) for i, v in enumerate(row)]
+            _collect_arrow(_arrow_eval(*arg_batches), row_index)
+        if hasattr(_obj, "terminate"):
+            _collect_arrow(_obj.terminate(), len(arg_rows) - 1 if arg_rows else 0)
+else:
+    with contextlib.redirect_stdout(sys.stderr):
+        for row_index, row in enumerate(arg_rows):
+            for produced in eval_fn(*row):
+                if isinstance(produced, (list, tuple)):
+                    values = list(produced)
+                else:
+                    values = [produced]
+                results.append({"input": row_index, "values": [_jsonable(v) for v in values]})
 output_bytes = json.dumps(results).encode("utf-8")
 restore_worker_stdout()
 sys.stdout.buffer.write(output_bytes)
 "#;
 
-/// A Python UDTF registered through Spark Connect (eval_type 300 only).
+/// A Python UDTF registered through Spark Connect (eval_type 300 row-based or 302 Arrow).
 pub(crate) struct RegisteredUdtf {
     pub command: Vec<u8>,
     pub python_ver: String,
@@ -511,7 +534,7 @@ pub(crate) struct RegisteredUdtf {
     pub return_type: DataType,
 }
 
-/// Execute a registered row-based Python UDTF (eval_type 300) over the
+/// Execute a registered Python UDTF (eval_type 300 or 302) over the
 /// given argument rows, returning output rows grouped by input row.
 pub(crate) fn run_python_udtf_rows(
     udtf: &RegisteredUdtf,
@@ -523,6 +546,7 @@ pub(crate) fn run_python_udtf_rows(
         .arg("-c")
         .arg(PYTHON_UDTF_SCRIPT)
         .arg(&udtf.python_ver)
+        .arg(udtf.eval_type.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

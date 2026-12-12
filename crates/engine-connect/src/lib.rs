@@ -906,9 +906,9 @@ impl ConnectSession {
                         "only Python UDTFs can be registered by the native Connect engine".into(),
                     ));
                 };
-                if python.eval_type != 300 {
+                if python.eval_type != 300 && python.eval_type != 302 {
                     return Err(ConnectError::UnsupportedPlan(format!(
-                        "Python UDTF eval_type {} is not supported by the local worker; SQL_TABLE_UDF (300) is supported",
+                        "Python UDTF eval_type {} is not supported by the local worker; SQL_TABLE_UDF (300, row-based) and SQL_ARROW_UDTF (302) are supported",
                         python.eval_type
                     )));
                 }
