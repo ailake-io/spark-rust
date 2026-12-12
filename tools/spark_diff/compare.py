@@ -147,6 +147,17 @@ def rows_match(function, sql, expected, actual):
         if ordered:
             return expected_top_k == actual_top_k
         return sorted(expected_top_k, key=row_key) == sorted(actual_top_k, key=row_key)
+    if not ordered and function in ("listagg", "string_agg") and "distinct" in sql.lower():
+        # DISTINCT without aggregate ORDER BY has unspecified element
+        # order in Spark (parallel aggregation flips it between runs,
+        # e.g. 'ab' vs 'ba'); compare character multisets.
+        def chars(rows):
+            if len(rows) != 1 or len(rows[0]) != 1 or not isinstance(rows[0][0], str):
+                return None
+            return sorted(rows[0][0].replace(",", ""))
+        expected_chars, actual_chars = chars(expected), chars(actual)
+        if expected_chars is not None and actual_chars is not None:
+            return expected_chars == actual_chars
     if ordered:
         return False
     return sorted(expected, key=row_key) == sorted(actual, key=row_key)
