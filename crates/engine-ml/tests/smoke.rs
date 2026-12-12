@@ -3,10 +3,10 @@
 use engine_ml::{
     Binarizer, CountVectorizer, ElementwiseProduct, HashingTF, HashingTerm, IDF,
     ImputationStrategy, Imputer, IndexToString, KMeans, KMeansConfig, LinearRegression,
-    MaxAbsScaler, MinMaxScaler, MlVector, NaiveBayes, NaiveBayesConfig, Normalizer, OneHotEncoder,
-    OneHotEncoderHandleInvalid, PCA, RobustScaler, SparseVector, StandardScaler, StringIndexer,
-    StringIndexerHandleInvalid, VectorAssembler, VectorAssemblerHandleInvalid,
-    VectorAssemblerValue, VectorIndexer,
+    LogisticRegression, LogisticRegressionConfig, MaxAbsScaler, MinMaxScaler, MlVector, NaiveBayes,
+    NaiveBayesConfig, Normalizer, OneHotEncoder, OneHotEncoderHandleInvalid, PCA, RobustScaler,
+    SparseVector, StandardScaler, StringIndexer, StringIndexerHandleInvalid, VectorAssembler,
+    VectorAssemblerHandleInvalid, VectorAssemblerValue, VectorIndexer,
 };
 
 fn dense(values: &[f64]) -> MlVector {
@@ -656,6 +656,53 @@ fn naive_bayes_persistence_round_trip_and_spark_fixture() {
             assert!((value - -0.6931471805599452).abs() < 1e-12, "{value}");
         }
     }
+}
+
+#[test]
+fn logistic_regression_persistence_round_trip_and_spark_fixture() {
+    let samples = [
+        dense(&[1.0, 2.0]),
+        dense(&[2.0, 1.0]),
+        dense(&[1.5, 1.5]),
+        dense(&[8.0, 9.0]),
+        dense(&[9.0, 8.0]),
+        dense(&[8.5, 8.5]),
+    ];
+    let labels = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let fitted =
+        LogisticRegression::fit(&samples, &labels, None, LogisticRegressionConfig::default())
+            .unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "spark_rust_logistic_regression_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::LogisticRegressionModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(loaded.coefficients(), fitted.coefficients());
+    assert_eq!(loaded.intercept(), fitted.intercept());
+    assert_eq!(loaded.predict(&samples[0]).unwrap(), 0.0);
+    assert_eq!(loaded.predict(&samples[5]).unwrap(), 1.0);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/logistic_regression_4_3_0"
+    );
+    let loaded = engine_ml::LogisticRegressionModel::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "LogisticRegression_77e631b04f9e");
+    assert!(
+        (loaded.intercept() - -21.259839179442665).abs() < 1e-9,
+        "{}",
+        loaded.intercept()
+    );
+    let expected = [2.1259839179426465, 2.1259839179426465];
+    for (value, want) in loaded.coefficients().iter().zip(expected) {
+        assert!((value - want).abs() < 1e-9, "{value} != {want}");
+    }
+    assert_eq!(loaded.predict(&dense(&[1.0, 2.0])).unwrap(), 0.0);
+    assert_eq!(loaded.predict(&dense(&[8.0, 9.0])).unwrap(), 1.0);
 }
 
 #[test]
