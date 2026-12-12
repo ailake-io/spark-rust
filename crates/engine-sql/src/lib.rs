@@ -113,6 +113,7 @@ mod spark_time_window;
 mod spark_time_window_rewrite;
 mod spark_timestamp_add_diff;
 mod spark_delta;
+mod spark_iceberg;
 mod spark_timestamp_cast;
 mod spark_timestamp_precision;
 mod spark_timestamp_types;
@@ -18537,6 +18538,13 @@ impl NativeSession {
     pub async fn read_delta(&self, path: &str) -> Result<NativeQuery> {
         let (schema, batches) =
             spark_delta::read_delta_table(&self.context, std::path::Path::new(path)).await?;
+        self.read_batches(schema, vec![batches])
+    }
+
+    /// Read an Iceberg table directory (Hadoop-style layout).
+    pub async fn read_iceberg(&self, path: &str) -> Result<NativeQuery> {
+        let (schema, batches) =
+            spark_iceberg::read_iceberg_table(&self.context, std::path::Path::new(path)).await?;
         self.read_batches(schema, vec![batches])
     }
 
