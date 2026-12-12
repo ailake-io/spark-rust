@@ -1117,13 +1117,9 @@ impl ConnectSession {
                 "clusterBy is not supported by the native table writer yet".into(),
             ));
         }
-        let partitioning_columns = write
-            .partitioning_columns
-            .iter()
-            .map(connect_named_column)
-            .collect::<Result<Vec<_>, _>>()?;
+        let (input_relation, partitioning_columns) = self.resolve_v2_partitioning(write).await?;
         let legacy = proto::WriteOperation {
-            input: write.input.clone(),
+            input: Some(input_relation),
             source: write.provider.clone(),
             mode: save_mode as i32,
             partitioning_columns,
@@ -1221,13 +1217,9 @@ impl ConnectSession {
                 ));
             }
         };
-        let partitioning_columns = write
-            .partitioning_columns
-            .iter()
-            .map(connect_named_column)
-            .collect::<Result<Vec<_>, _>>()?;
+        let (input_relation, partitioning_columns) = self.resolve_v2_partitioning(write).await?;
         let legacy_write = proto::WriteOperation {
-            input: write.input.clone(),
+            input: Some(input_relation),
             source: write.provider.clone(),
             save_type: Some(proto::write_operation::SaveType::Path(
                 write.table_name.clone(),
@@ -1241,6 +1233,109 @@ impl ConnectSession {
             with_schema_evolution: false,
         };
         self.execute_write_operation(&legacy_write).await
+    }
+
+    /// Resolve DataFrameWriterV2 partitioning specifications: plain
+    /// columns pass through; partitioning transforms
+    /// (years/months/days/hours) materialize computed columns via a
+    /// LocalRelation so the legacy writer sees plain partition names.
+    async fn resolve_v2_partitioning(
+        &self,
+        write: &proto::WriteOperationV2,
+    ) -> Result<(proto::Relation, Vec<String>), ConnectError> {
+        let mut names: Vec<String> = Vec::new();
+        let mut transforms: Vec<(String, String, String)> = Vec::new();
+        for expression in &write.partitioning_columns {
+            match expression.expr_type.as_ref() {
+                Some(proto::expression::ExprType::UnresolvedFunction(function))
+                    if matches!(
+                        function.function_name.to_ascii_lowercase().as_str(),
+                        "years" | "months" | "days" | "hours"
+                    ) =>
+                {
+                    let fn_name = function.function_name.to_ascii_lowercase();
+                    let computed = match fn_name.as_str() {
+                        "years" => "year",
+                        "months" => "month",
+                        "days" => "day",
+                        _ => "hour",
+                    }
+                    .to_string();
+                    let Some(argument) = function.arguments.first() else {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "{fn_name} partitioning transform requires one argument"
+                        )));
+                    };
+                    let Some(proto::expression::ExprType::UnresolvedAttribute(attribute)) =
+                        argument.expr_type.as_ref()
+                    else {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "{fn_name} partitioning transform requires a column reference"
+                        )));
+                    };
+                    let source = attribute
+                        .unparsed_identifier
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(&attribute.unparsed_identifier)
+                        .trim_matches('`')
+                        .to_string();
+                    transforms.push((fn_name, source, computed.clone()));
+                    names.push(computed);
+                }
+                Some(proto::expression::ExprType::UnresolvedFunction(function))
+                    if function.function_name.eq_ignore_ascii_case("bucket") =>
+                {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "bucket partitioning transform is not supported by the native writer yet"
+                            .into(),
+                    ));
+                }
+                _ => names.push(connect_named_column(expression)?),
+            }
+        }
+        let Some(input) = write.input.clone() else {
+            return Err(ConnectError::UnsupportedPlan(
+                "DataFrameWriterV2 write has no input".into(),
+            ));
+        };
+        if transforms.is_empty() {
+            return Ok((input, names));
+        }
+        let mut query = self.plan_relation(&input).await?;
+        for (fn_name, source, computed) in &transforms {
+            let column_expr = Expr::Column(datafusion::common::Column::new_unqualified(source));
+            // Partitioning transforms share semantics with the
+            // extraction functions (years == year, etc.).
+            let extract_name = match fn_name.as_str() {
+                "years" => "year",
+                "months" => "month",
+                "days" => "day",
+                _ => "hour",
+            };
+            let expr = self
+                .sql
+                .call_native_function(extract_name, vec![column_expr])
+                .map_err(ConnectError::Sql)?;
+            query = query
+                .with_column(computed, expr)
+                .map_err(ConnectError::Sql)?;
+        }
+        let schema = query.arrow_schema();
+        let batches = query.collect().await.map_err(ConnectError::Sql)?;
+        let encoded = encode_batches(&schema, &batches)?;
+        Ok((
+            proto::Relation {
+                common: None,
+                rel_type: Some(proto::relation::RelType::LocalRelation(
+                    proto::LocalRelation {
+                        data: Some(encoded),
+                        schema: None,
+                    },
+                )),
+            },
+            names,
+        ))
     }
 
     fn current_database(&self) -> Result<String, ConnectError> {
@@ -10402,6 +10497,20 @@ fn connect_expression(
                         "Cast has no target type".into(),
                     ));
                 }
+            };
+            // Spark's TIMESTAMP (LTZ) casts interpret literals in the
+            // session timezone; connect_data_type defaults to UTC, so
+            // retarget tz-aware timestamps to the session timezone.
+            let target = match target {
+                ArrowDataType::Timestamp(unit, Some(_)) => ArrowDataType::Timestamp(
+                    unit,
+                    session
+                        .get_spark_config("spark.sql.session.timeZone")
+                        .filter(|tz| !tz.is_empty())
+                        .map(|tz| std::sync::Arc::<str>::from(tz.as_str()))
+                        .or_else(|| Some(std::sync::Arc::<str>::from("UTC"))),
+                ),
+                other => other,
             };
             let child = connect_expression(child, session)?;
             if cast.eval_mode == 3 {
