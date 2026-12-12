@@ -252,3 +252,44 @@ fn pregel_with_checkpoint_matches_plain_pregel() {
     assert!(dir.join("checkpoint-1").join("_SUCCESS").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn vertex_and_edge_rdds_and_cache_state() {
+    let mut graph = sample_graph();
+    assert!(!graph.is_cached());
+    graph.cache();
+    assert!(graph.is_cached());
+    graph.unpersist();
+    assert!(!graph.is_cached());
+    graph.persist();
+    assert!(graph.is_cached());
+
+    let vertex_rdd = graph.vertex_rdd();
+    assert_eq!(vertex_rdd.count(), 4);
+    assert_eq!(vertex_rdd.get(3), Some(&30));
+    let mapped = vertex_rdd.map_values(|_id, value| value * 2);
+    assert_eq!(mapped.get(2), Some(&40));
+    let filtered = vertex_rdd.filter(|id, _| id % 2 == 0);
+    assert_eq!(filtered.count(), 2);
+
+    // Inner join on overlapping ids.
+    let other = engine_graph::VertexRDD::from_map(BTreeMap::from([(2, "b"), (9, "z")]));
+    let joined = vertex_rdd.join(&other);
+    assert_eq!(joined, [(2, (20, "b"))]);
+
+    // EdgeRDD partitioning must agree with Graph::partition_by.
+    let edge_rdd = graph.edge_rdd(2).unwrap();
+    assert_eq!(edge_rdd.count(), 4);
+    assert_eq!(edge_rdd.num_partitions(), 2);
+    let partitioned = graph
+        .partition_by(engine_graph::PartitionStrategy::EdgePartition1D, 2)
+        .unwrap();
+    let from_partitioned = engine_graph::EdgeRDD::from_partitioned(&partitioned);
+    assert_eq!(from_partitioned.partitions(), edge_rdd.partitions());
+    let remapped = edge_rdd.map_edges(|edge| Edge::new(edge.src_id, edge.dst_id, edge.attr * 10));
+    assert_eq!(remapped.collect().iter().map(|e| e.attr).sum::<i32>(), 40);
+
+    let vertices_back = engine_graph::VertexRDD::from_partitioned(&partitioned);
+    assert_eq!(vertices_back.count(), 4);
+    assert_eq!(vertices_back.get(4), Some(&40));
+}

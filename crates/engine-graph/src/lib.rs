@@ -67,6 +67,10 @@ impl<E> Edge<E> {
 pub struct Graph<V, E> {
     vertices: BTreeMap<VertexId, V>,
     edges: Vec<Edge<E>>,
+    /// Local cache state (Spark `cache()`/`persist()` vs `unpersist()`):
+    /// materialization is implicit locally, this tracks the RDD-level
+    /// persistence intent for API parity.
+    cached: bool,
 }
 
 /// GraphX partition strategies. Only `EdgePartition1D` is implemented;
@@ -199,6 +203,7 @@ impl<V, E> Graph<V, E> {
         Ok(Self {
             vertices: vertex_map,
             edges,
+            cached: false,
         })
     }
 
@@ -377,6 +382,7 @@ impl<V, E> Graph<V, E> {
                 .map(|(&id, value)| (id, map(id, value)))
                 .collect(),
             edges: self.edges.clone(),
+            cached: false,
         }
     }
 
@@ -393,6 +399,7 @@ impl<V, E> Graph<V, E> {
                 .iter()
                 .map(|edge| Edge::new(edge.src_id, edge.dst_id, map(edge)))
                 .collect(),
+            cached: false,
         }
     }
 
@@ -409,6 +416,7 @@ impl<V, E> Graph<V, E> {
                 .into_iter()
                 .map(|triplet| Edge::new(triplet.src_id, triplet.dst_id, map(triplet)))
                 .collect(),
+            cached: false,
         }
     }
 
@@ -457,6 +465,7 @@ impl<V, E> Graph<V, E> {
                 .into_iter()
                 .map(|((src, dst), attr)| Edge::new(src, dst, attr))
                 .collect(),
+            cached: false,
         }
     }
 
@@ -490,6 +499,7 @@ impl<V, E> Graph<V, E> {
                 .map(|(&id, attr)| (id, join(id, attr, updates.get(&id))))
                 .collect(),
             edges: self.edges.clone(),
+            cached: false,
         }
     }
 
@@ -506,6 +516,7 @@ impl<V, E> Graph<V, E> {
                 .iter()
                 .map(|edge| Edge::new(edge.dst_id, edge.src_id, edge.attr.clone()))
                 .collect(),
+            cached: false,
         }
     }
 
@@ -534,7 +545,11 @@ impl<V, E> Graph<V, E> {
             })
             .cloned()
             .collect();
-        Self { vertices, edges }
+        Self {
+            vertices,
+            edges,
+            cached: false,
+        }
     }
 
     /// Keeps this graph's vertices and edges also present in `other`, matching
@@ -562,7 +577,11 @@ impl<V, E> Graph<V, E> {
             .filter(|edge| other_edges.contains(&(edge.src_id, edge.dst_id)))
             .cloned()
             .collect();
-        Self { vertices, edges }
+        Self {
+            vertices,
+            edges,
+            cached: false,
+        }
     }
 
     /// Returns nonzero incoming edge counts, matching GraphX's degree view.
@@ -658,6 +677,7 @@ impl<V, E> Graph<V, E> {
         Ok(Graph {
             vertices: ranks,
             edges: self.edges.clone(),
+            cached: false,
         })
     }
 
@@ -714,6 +734,7 @@ impl<V, E> Graph<V, E> {
         Ok(Graph {
             vertices: ranks,
             edges: self.edges.clone(),
+            cached: false,
         })
     }
 
@@ -748,6 +769,7 @@ impl<V, E> Graph<V, E> {
         Ok(Graph {
             vertices: labels,
             edges: self.edges.clone(),
+            cached: false,
         })
     }
 
@@ -803,6 +825,7 @@ impl<V, E> Graph<V, E> {
         Ok(Graph {
             vertices: labels,
             edges: self.edges.clone(),
+            cached: false,
         })
     }
 
@@ -847,6 +870,7 @@ impl<V, E> Graph<V, E> {
         Graph {
             vertices: counts,
             edges: self.edges.clone(),
+            cached: false,
         }
     }
 
@@ -1037,4 +1061,214 @@ fn write_vertex_checkpoint<V>(
     std::fs::write(checkpoint_dir.join("_SUCCESS"), [])
         .map_err(|e| GraphError::Persistence(format!("write pregel checkpoint marker: {e}")))?;
     Ok(())
+}
+
+/// Local `VertexRDD` representation: the graph's vertex attributes as a
+/// partitioned-by-id collection (Spark GraphX `VertexRDD` analogue).
+/// Values are materialized locally; there is no RDD lineage or
+/// partition-level recomputation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VertexRDD<V> {
+    vertices: BTreeMap<VertexId, V>,
+}
+
+impl<V> VertexRDD<V> {
+    pub fn from_map(vertices: BTreeMap<VertexId, V>) -> Self {
+        Self { vertices }
+    }
+
+    /// Merge a partitioned graph's vertex replicas (first replica wins;
+    /// replicas of a vertex carry identical values by construction).
+    pub fn from_partitioned<E>(partitioned: &PartitionedGraph<V, E>) -> Self
+    where
+        V: Clone,
+    {
+        let mut merged: BTreeMap<VertexId, V> = BTreeMap::new();
+        for partition in partitioned.partitions() {
+            for (id, value) in partition.vertices() {
+                merged.entry(*id).or_insert_with(|| value.clone());
+            }
+        }
+        Self { vertices: merged }
+    }
+
+    pub fn vertices(&self) -> &BTreeMap<VertexId, V> {
+        &self.vertices
+    }
+
+    pub fn count(&self) -> usize {
+        self.vertices.len()
+    }
+
+    pub fn get(&self, id: VertexId) -> Option<&V> {
+        self.vertices.get(&id)
+    }
+
+    pub fn collect(&self) -> Vec<(VertexId, &V)> {
+        self.vertices
+            .iter()
+            .map(|(id, value)| (*id, value))
+            .collect()
+    }
+
+    pub fn map_values<W, F>(&self, mut map: F) -> VertexRDD<W>
+    where
+        F: FnMut(VertexId, &V) -> W,
+    {
+        VertexRDD {
+            vertices: self
+                .vertices
+                .iter()
+                .map(|(&id, value)| (id, map(id, value)))
+                .collect(),
+        }
+    }
+
+    pub fn filter<F>(&self, mut predicate: F) -> VertexRDD<V>
+    where
+        V: Clone,
+        F: FnMut(VertexId, &V) -> bool,
+    {
+        VertexRDD {
+            vertices: self
+                .vertices
+                .iter()
+                .filter(|(&id, value)| predicate(id, value))
+                .map(|(&id, value)| (id, value.clone()))
+                .collect(),
+        }
+    }
+
+    /// Inner join on vertex id (Spark `VertexRDD.join`).
+    pub fn join<W: Clone>(&self, other: &VertexRDD<W>) -> Vec<(VertexId, (V, W))>
+    where
+        V: Clone,
+    {
+        self.vertices
+            .iter()
+            .filter_map(|(&id, value)| {
+                other
+                    .vertices
+                    .get(&id)
+                    .map(|other_value| (id, (value.clone(), other_value.clone())))
+            })
+            .collect()
+    }
+}
+
+/// Local `EdgeRDD` representation: edges assigned to partitions by
+/// Spark's `EdgePartition1D` strategy (vertex-cut by source vertex).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EdgeRDD<E> {
+    partitions: Vec<Vec<Edge<E>>>,
+}
+
+impl<E> EdgeRDD<E> {
+    /// Partition edges of a graph with `EdgePartition1D`.
+    pub fn from_graph<V>(graph: &Graph<V, E>, num_partitions: usize) -> Result<Self, GraphError>
+    where
+        E: Clone,
+    {
+        if num_partitions == 0 {
+            return Err(GraphError::InvalidPartitionCount);
+        }
+        let strategy = PartitionStrategy::EdgePartition1D;
+        let mut partitions: Vec<Vec<Edge<E>>> = vec![Vec::new(); num_partitions];
+        for edge in graph.edges() {
+            let index = strategy.edge_partition(edge.src_id, num_partitions);
+            partitions[index].push(edge.clone());
+        }
+        Ok(Self { partitions })
+    }
+
+    pub fn from_partitioned<V>(partitioned: &PartitionedGraph<V, E>) -> Self
+    where
+        E: Clone,
+    {
+        Self {
+            partitions: partitioned
+                .partitions()
+                .iter()
+                .map(|partition| partition.edges().to_vec())
+                .collect(),
+        }
+    }
+
+    pub fn num_partitions(&self) -> usize {
+        self.partitions.len()
+    }
+
+    pub fn partition(&self, index: usize) -> &[Edge<E>] {
+        &self.partitions[index]
+    }
+
+    pub fn partitions(&self) -> &[Vec<Edge<E>>] {
+        &self.partitions
+    }
+
+    pub fn count(&self) -> usize {
+        self.partitions.iter().map(Vec::len).sum()
+    }
+
+    pub fn collect(&self) -> Vec<Edge<E>>
+    where
+        E: Clone,
+    {
+        self.partitions.iter().flatten().cloned().collect()
+    }
+
+    pub fn map_edges<F, M>(&self, mut map: F) -> EdgeRDD<M>
+    where
+        F: FnMut(&Edge<E>) -> Edge<M>,
+    {
+        EdgeRDD {
+            partitions: self
+                .partitions
+                .iter()
+                .map(|partition| partition.iter().map(&mut map).collect())
+                .collect(),
+        }
+    }
+}
+
+impl<V, E> Graph<V, E> {
+    /// Mark the graph cached (Spark `cache()`), returning `&mut Self` for chaining.
+    pub fn cache(&mut self) -> &mut Self {
+        self.cached = true;
+        self
+    }
+
+    /// Mark the graph persisted at the default level (Spark `persist()`).
+    pub fn persist(&mut self) -> &mut Self {
+        self.cached = true;
+        self
+    }
+
+    /// Drop the cached state (Spark `unpersist()`).
+    pub fn unpersist(&mut self) -> &mut Self {
+        self.cached = false;
+        self
+    }
+
+    pub fn is_cached(&self) -> bool {
+        self.cached
+    }
+
+    /// The graph's vertices as a local `VertexRDD`.
+    pub fn vertex_rdd(&self) -> VertexRDD<V>
+    where
+        V: Clone,
+    {
+        VertexRDD {
+            vertices: self.vertices.clone(),
+        }
+    }
+
+    /// The graph's edges as a local `EdgeRDD` under `EdgePartition1D`.
+    pub fn edge_rdd(&self, num_partitions: usize) -> Result<EdgeRDD<E>, GraphError>
+    where
+        E: Clone,
+    {
+        EdgeRDD::from_graph(self, num_partitions)
+    }
 }
