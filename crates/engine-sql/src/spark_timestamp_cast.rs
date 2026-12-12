@@ -48,14 +48,6 @@ impl VisitorMut for BareTimestampCastRewriter {
 }
 
 fn normalize_timestamp_precision(data_type: &mut DataType, timestamp_type_ntz: bool) -> bool {
-    if let DataType::Time(precision, TimezoneInfo::None) = data_type {
-        // Spark's unparameterized TIME also uses precision 6.
-        if precision.is_none() {
-            *precision = Some(6);
-            return true;
-        }
-        return false;
-    }
     if let DataType::Timestamp(precision, timezone @ TimezoneInfo::None) = data_type {
         if precision.is_none() {
             *precision = Some(6);

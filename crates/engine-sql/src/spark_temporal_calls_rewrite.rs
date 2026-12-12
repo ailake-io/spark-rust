@@ -32,6 +32,30 @@ impl VisitorMut for TemporalCallRewriter {
     type Break = ();
 
     fn pre_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Self::Break> {
+        // Bare or TIME(6) casts: Spark TIME defaults to microsecond
+        // precision; DF rejects TIME(6) cast targets and defaults bare TIME
+        // to nanoseconds, so route through spark_time_microsecond over a
+        // bare TIME cast (which DF accepts and parses as nanoseconds).
+        if let Expr::Cast {
+            data_type: DataType::Time(precision, TimezoneInfo::None),
+            ..
+        } = expression
+        {
+            if self.skip_time_literal_once {
+                self.skip_time_literal_once = false;
+                return ControlFlow::Continue(());
+            }
+            if matches!(precision, None | Some(6)) {
+                let mut original = expression.clone();
+                if let Expr::Cast { data_type, .. } = &mut original {
+                    *data_type = DataType::Time(None, TimezoneInfo::None);
+                }
+                self.skip_time_literal_once = true;
+                *expression = function_call("spark_time_microsecond", original);
+                self.changed = true;
+                return ControlFlow::Continue(());
+            }
+        }
         if let Expr::TypedString(literal) = expression {
             if self.skip_time_literal_once {
                 self.skip_time_literal_once = false;
