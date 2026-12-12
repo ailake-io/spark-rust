@@ -1,0 +1,1 @@
+{"class":"org.apache.spark.ml.feature.VarianceThresholdSelectorModel","timestamp":1797090579779,"sparkVersion":"4.3.0","uid":"VarianceThresholdSelector_a67f63b8f198","paramMap":{"featuresCol":"features","outputCol":"selected","varianceThreshold":0.1},"defaultParamMap":{"featuresCol":"features","outputCol":"VarianceThresholdSelector_a67f63b8f198__output","varianceThreshold":0.0}}

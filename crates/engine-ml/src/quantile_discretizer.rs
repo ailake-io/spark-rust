@@ -28,6 +28,7 @@ pub struct QuantileDiscretizer {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuantileDiscretizerModel {
+    uid: String,
     input_col: String,
     output_col: String,
     splits: Vec<f64>,
@@ -43,6 +44,7 @@ pub enum QuantileDiscretizerError {
     EmptyColumnName(&'static str),
     NaNInput,
     Bucketizer(BucketizerError),
+    Persistence(String),
 }
 
 impl fmt::Display for QuantileDiscretizerError {
@@ -66,6 +68,9 @@ impl fmt::Display for QuantileDiscretizerError {
                 "QuantileDiscretizer encountered NaN with handleInvalid=error"
             ),
             Self::Bucketizer(e) => write!(f, "QuantileDiscretizer bucket mapping failed: {e}"),
+            Self::Persistence(detail) => {
+                write!(f, "QuantileDiscretizer persistence failed: {detail}")
+            }
         }
     }
 }
@@ -194,6 +199,7 @@ impl QuantileDiscretizer {
             return Err(QuantileDiscretizerError::TooFewDistinctValues(distinct));
         }
         Ok(QuantileDiscretizerModel {
+            uid: crate::string_indexer::generate_ml_uid("QuantileDiscretizer"),
             input_col: self.input_col.clone(),
             output_col: self.output_col.clone(),
             splits: quantiles,
@@ -212,6 +218,95 @@ impl QuantileDiscretizerModel {
     pub fn splits(&self) -> &[f64] {
         &self.splits
     }
+
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    /// Write in Spark 4.3.0's `Bucketizer` layout (QuantileDiscretizer
+    /// fits return Bucketizer models in Spark; metadata only, splits
+    /// in the param map with "-Inf"/"Inf" sentinels).
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), QuantileDiscretizerError> {
+        let default_output = format!("{}__output", self.uid);
+        let mut param_map = serde_json::Map::new();
+        let handle_name = match self.handle_invalid {
+            QuantileDiscretizerHandleInvalid::Error => "error",
+            QuantileDiscretizerHandleInvalid::Skip => "skip",
+            QuantileDiscretizerHandleInvalid::Keep => "keep",
+        };
+        if self.handle_invalid != QuantileDiscretizerHandleInvalid::Error {
+            param_map.insert(
+                "handleInvalid".to_string(),
+                serde_json::Value::String(handle_name.to_string()),
+            );
+        }
+        param_map.insert(
+            "inputCol".to_string(),
+            serde_json::Value::String(self.input_col.clone()),
+        );
+        if self.output_col != default_output {
+            param_map.insert(
+                "outputCol".to_string(),
+                serde_json::Value::String(self.output_col.clone()),
+            );
+        }
+        param_map.insert(
+            "splits".to_string(),
+            serde_json::Value::Array(crate::spark_splits_to_json(&self.splits)),
+        );
+        let mut default_map = serde_json::Map::new();
+        default_map.insert(
+            "handleInvalid".to_string(),
+            serde_json::Value::String("error".to_string()),
+        );
+        default_map.insert(
+            "outputCol".to_string(),
+            serde_json::Value::String(default_output),
+        );
+        crate::spark_ml_write_metadata_only(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.Bucketizer",
+            &self.uid,
+            param_map,
+            default_map,
+        )
+        .map_err(QuantileDiscretizerError::Persistence)
+    }
+
+    /// Load a model written by Spark 4.3.0 (or by `save` above).
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, QuantileDiscretizerError> {
+        let (uid, params) = crate::spark_ml_load_metadata_only(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.Bucketizer",
+        )
+        .map_err(QuantileDiscretizerError::Persistence)?;
+        let text = |key: &str| params.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        let splits_json = params
+            .get("splits")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| {
+                QuantileDiscretizerError::Persistence("missing splits param".to_string())
+            })?;
+        let splits = crate::spark_splits_from_json(splits_json)
+            .map_err(QuantileDiscretizerError::Persistence)?;
+        let handle_invalid = match text("handleInvalid").as_deref() {
+            Some("skip") => QuantileDiscretizerHandleInvalid::Skip,
+            Some("keep") => QuantileDiscretizerHandleInvalid::Keep,
+            _ => QuantileDiscretizerHandleInvalid::Error,
+        };
+        Ok(Self {
+            uid: if uid.is_empty() {
+                crate::string_indexer::generate_ml_uid("QuantileDiscretizer")
+            } else {
+                uid
+            },
+            input_col: text("inputCol").unwrap_or_else(|| "input".to_string()),
+            output_col: text("outputCol").unwrap_or_else(|| "bucket".to_string()),
+            splits,
+            handle_invalid,
+        })
+    }
+
     pub fn num_buckets(&self) -> usize {
         self.splits.len() - 1
     }

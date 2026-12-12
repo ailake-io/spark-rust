@@ -23,6 +23,7 @@ pub enum BucketizerHandleInvalid {
 /// Local Spark `Bucketizer` parameters for one numeric input column.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bucketizer {
+    uid: String,
     input_col: String,
     output_col: String,
     splits: Vec<f64>,
@@ -38,6 +39,7 @@ pub enum BucketizerError {
     NaNInput,
     OutOfBounds { value: f64, lower: f64, upper: f64 },
     EmptyColumnName(&'static str),
+    Persistence(String),
 }
 
 impl fmt::Display for BucketizerError {
@@ -69,6 +71,9 @@ impl fmt::Display for BucketizerError {
             Self::EmptyColumnName(which) => {
                 write!(f, "Bucketizer {which} column name must not be empty")
             }
+            Self::Persistence(detail) => {
+                write!(f, "Bucketizer persistence failed: {detail}")
+            }
         }
     }
 }
@@ -80,11 +85,101 @@ impl Bucketizer {
     pub fn new(splits: Vec<f64>) -> Result<Self, BucketizerError> {
         validate_splits(&splits)?;
         Ok(Self {
+            uid: crate::string_indexer::generate_ml_uid("Bucketizer"),
             input_col: String::new(),
             output_col: String::new(),
             splits,
             handle_invalid: BucketizerHandleInvalid::Error,
         })
+    }
+
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    pub fn handle_invalid(&self) -> BucketizerHandleInvalid {
+        self.handle_invalid
+    }
+
+    fn handle_invalid_name(&self) -> &'static str {
+        match self.handle_invalid {
+            BucketizerHandleInvalid::Error => "error",
+            BucketizerHandleInvalid::Skip => "skip",
+            BucketizerHandleInvalid::Keep => "keep",
+        }
+    }
+
+    /// Write in Spark 4.3.0's `Bucketizer` layout (metadata only).
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), BucketizerError> {
+        let default_output = format!("{}__output", self.uid);
+        let mut param_map = serde_json::Map::new();
+        if self.handle_invalid != BucketizerHandleInvalid::Error {
+            param_map.insert(
+                "handleInvalid".to_string(),
+                serde_json::Value::String(self.handle_invalid_name().to_string()),
+            );
+        }
+        param_map.insert(
+            "inputCol".to_string(),
+            serde_json::Value::String(self.input_col.clone()),
+        );
+        if self.output_col != default_output {
+            param_map.insert(
+                "outputCol".to_string(),
+                serde_json::Value::String(self.output_col.clone()),
+            );
+        }
+        param_map.insert(
+            "splits".to_string(),
+            serde_json::Value::Array(crate::spark_splits_to_json(&self.splits)),
+        );
+        let mut default_map = serde_json::Map::new();
+        default_map.insert(
+            "handleInvalid".to_string(),
+            serde_json::Value::String("error".to_string()),
+        );
+        default_map.insert(
+            "outputCol".to_string(),
+            serde_json::Value::String(default_output),
+        );
+        crate::spark_ml_write_metadata_only(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.Bucketizer",
+            &self.uid,
+            param_map,
+            default_map,
+        )
+        .map_err(BucketizerError::Persistence)
+    }
+
+    /// Load a transformer written by Spark 4.3.0 (or by `save` above).
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, BucketizerError> {
+        let (uid, params) = crate::spark_ml_load_metadata_only(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.Bucketizer",
+        )
+        .map_err(BucketizerError::Persistence)?;
+        let text = |key: &str| params.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        let splits_json = params
+            .get("splits")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| BucketizerError::Persistence("missing splits param".to_string()))?;
+        let splits =
+            crate::spark_splits_from_json(splits_json).map_err(BucketizerError::Persistence)?;
+        let mut bucketizer = Self::new(splits)?;
+        bucketizer.uid = if uid.is_empty() {
+            crate::string_indexer::generate_ml_uid("Bucketizer")
+        } else {
+            uid
+        };
+        bucketizer.input_col = text("inputCol").unwrap_or_else(|| "input".to_string());
+        bucketizer.output_col = text("outputCol").unwrap_or_else(|| "bucket".to_string());
+        bucketizer.handle_invalid = match text("handleInvalid").as_deref() {
+            Some("skip") => BucketizerHandleInvalid::Skip,
+            Some("keep") => BucketizerHandleInvalid::Keep,
+            _ => BucketizerHandleInvalid::Error,
+        };
+        Ok(bucketizer)
     }
 
     pub fn with_input_col(mut self, input_col: impl Into<String>) -> Self {
@@ -112,10 +207,6 @@ impl Bucketizer {
 
     pub fn splits(&self) -> &[f64] {
         &self.splits
-    }
-
-    pub fn handle_invalid(&self) -> BucketizerHandleInvalid {
-        self.handle_invalid
     }
 
     /// Checks that configured column names can be used with a DataFrame.

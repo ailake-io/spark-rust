@@ -10,21 +10,26 @@ use std::fmt;
 use crate::MlVector;
 
 /// Local DCT configuration. Spark defaults to forward DCT-II.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DCT {
+    uid: String,
     inverse: bool,
+    input_col: String,
+    output_col: String,
 }
 
 /// Error returned when a vector cannot be transformed by DCT.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DCTError {
     EmptyInput,
+    Persistence(String),
 }
 
 impl fmt::Display for DCTError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyInput => write!(f, "DCT requires a vector with at least one value"),
+            Self::Persistence(detail) => write!(f, "DCT persistence failed: {detail}"),
         }
     }
 }
@@ -34,7 +39,88 @@ impl std::error::Error for DCTError {}
 impl DCT {
     /// Creates a forward DCT-II transformer, matching Spark's default.
     pub fn new() -> Self {
-        Self { inverse: false }
+        Self {
+            uid: crate::string_indexer::generate_ml_uid("DCT"),
+            inverse: false,
+            input_col: String::new(),
+            output_col: String::new(),
+        }
+    }
+
+    pub fn with_input_col(mut self, input_col: impl Into<String>) -> Self {
+        self.input_col = input_col.into();
+        self
+    }
+
+    pub fn with_output_col(mut self, output_col: impl Into<String>) -> Self {
+        self.output_col = output_col.into();
+        self
+    }
+
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    pub fn input_col(&self) -> &str {
+        &self.input_col
+    }
+
+    pub fn output_col(&self) -> &str {
+        &self.output_col
+    }
+
+    /// Write in Spark 4.3.0's `DCT` transformer layout (metadata only).
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), DCTError> {
+        let default_output = format!("{}__output", self.uid);
+        let mut param_map = serde_json::Map::new();
+        param_map.insert(
+            "inputCol".to_string(),
+            serde_json::Value::String(self.input_col.clone()),
+        );
+        if self.inverse {
+            param_map.insert("inverse".to_string(), serde_json::Value::Bool(true));
+        }
+        if self.output_col != default_output {
+            param_map.insert(
+                "outputCol".to_string(),
+                serde_json::Value::String(self.output_col.clone()),
+            );
+        }
+        let mut default_map = serde_json::Map::new();
+        default_map.insert("inverse".to_string(), serde_json::Value::Bool(false));
+        default_map.insert(
+            "outputCol".to_string(),
+            serde_json::Value::String(default_output),
+        );
+        crate::spark_ml_write_metadata_only(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.DCT",
+            &self.uid,
+            param_map,
+            default_map,
+        )
+        .map_err(DCTError::Persistence)
+    }
+
+    /// Load a transformer written by Spark 4.3.0 (or by `save` above).
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, DCTError> {
+        let (uid, params) =
+            crate::spark_ml_load_metadata_only(path.as_ref(), "org.apache.spark.ml.feature.DCT")
+                .map_err(DCTError::Persistence)?;
+        let text = |key: &str| params.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        Ok(Self {
+            uid: if uid.is_empty() {
+                crate::string_indexer::generate_ml_uid("DCT")
+            } else {
+                uid
+            },
+            inverse: params
+                .get("inverse")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            input_col: text("inputCol").unwrap_or_else(|| "features".to_string()),
+            output_col: text("outputCol").unwrap_or_else(|| "dctFeatures".to_string()),
+        })
     }
 
     pub fn with_inverse(mut self, inverse: bool) -> Self {

@@ -1,0 +1,1 @@
+{"class":"org.apache.spark.ml.feature.Tokenizer","timestamp":1797090608870,"sparkVersion":"4.3.0","uid":"Tokenizer_39e860c72ecc","paramMap":{"inputCol":"sentence","outputCol":"words"},"defaultParamMap":{"outputCol":"Tokenizer_39e860c72ecc__output"}}

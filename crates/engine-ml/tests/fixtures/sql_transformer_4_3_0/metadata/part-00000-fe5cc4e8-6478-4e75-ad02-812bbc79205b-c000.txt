@@ -1,0 +1,1 @@
+{"class":"org.apache.spark.ml.feature.SQLTransformer","timestamp":1797090645625,"sparkVersion":"4.3.0","uid":"SQLTransformer_3a5f54d4d653","paramMap":{"statement":"SELECT *, a + b AS c FROM __THIS__"},"defaultParamMap":{}}

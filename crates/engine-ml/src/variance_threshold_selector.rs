@@ -18,6 +18,7 @@ pub struct VarianceThresholdSelector {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct VarianceThresholdSelectorModel {
+    uid: String,
     selected_features: Vec<usize>,
     input_dimension: usize,
     variance_threshold: f64,
@@ -41,6 +42,7 @@ pub enum VarianceThresholdSelectorError {
     },
     InvalidColumnName(&'static str),
     Vector(VectorError),
+    Persistence(String),
 }
 
 impl fmt::Display for VarianceThresholdSelectorError {
@@ -75,6 +77,12 @@ impl fmt::Display for VarianceThresholdSelectorError {
                 "VarianceThresholdSelector {param} must be a non-empty column name"
             ),
             Self::Vector(error) => write!(f, "{error}"),
+            Self::Persistence(detail) => {
+                write!(
+                    f,
+                    "variance threshold selector persistence failed: {detail}"
+                )
+            }
         }
     }
 }
@@ -205,6 +213,7 @@ impl VarianceThresholdSelector {
             .collect();
 
         Ok(VarianceThresholdSelectorModel {
+            uid: crate::string_indexer::generate_ml_uid("VarianceThresholdSelector"),
             selected_features,
             input_dimension: dimension,
             variance_threshold: self.variance_threshold,
@@ -217,6 +226,77 @@ impl VarianceThresholdSelector {
 impl VarianceThresholdSelectorModel {
     pub fn selected_features(&self) -> &[usize] {
         &self.selected_features
+    }
+
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    /// Write in Spark 4.3.0's `VarianceThresholdSelectorModel` layout.
+    pub fn save(
+        &self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<(), VarianceThresholdSelectorError> {
+        let mut param_map = serde_json::Map::new();
+        param_map.insert(
+            "featuresCol".to_string(),
+            serde_json::Value::String(self.features_col.clone()),
+        );
+        param_map.insert(
+            "outputCol".to_string(),
+            serde_json::Value::String(self.output_col.clone()),
+        );
+        if self.variance_threshold != 0.0 {
+            param_map.insert(
+                "varianceThreshold".to_string(),
+                serde_json::json!(self.variance_threshold),
+            );
+        }
+        let mut default_map = serde_json::Map::new();
+        default_map.insert(
+            "featuresCol".to_string(),
+            serde_json::Value::String("features".to_string()),
+        );
+        default_map.insert(
+            "outputCol".to_string(),
+            serde_json::Value::String(format!("{}__output", self.uid)),
+        );
+        default_map.insert("varianceThreshold".to_string(), serde_json::json!(0.0_f64));
+        crate::spark_ml_write_selected_features(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.VarianceThresholdSelectorModel",
+            &self.uid,
+            param_map,
+            default_map,
+            &self.selected_features,
+        )
+        .map_err(VarianceThresholdSelectorError::Persistence)
+    }
+
+    /// Load a model written by Spark 4.3.0 (or by `save` above).
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, VarianceThresholdSelectorError> {
+        let (uid, params, selected_features) = crate::spark_ml_read_selected_features(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.VarianceThresholdSelectorModel",
+        )
+        .map_err(VarianceThresholdSelectorError::Persistence)?;
+        let text = |key: &str| params.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        let dimension = selected_features.iter().max().map(|v| v + 1).unwrap_or(0);
+        Ok(Self {
+            uid: if uid.is_empty() {
+                crate::string_indexer::generate_ml_uid("VarianceThresholdSelector")
+            } else {
+                uid
+            },
+            selected_features,
+            input_dimension: dimension,
+            variance_threshold: params
+                .get("varianceThreshold")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            features_col: text("featuresCol").unwrap_or_else(|| "features".to_string()),
+            output_col: text("outputCol").unwrap_or_else(|| "selectedFeatures".to_string()),
+        })
     }
 
     pub fn input_dimension(&self) -> usize {

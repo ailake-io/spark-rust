@@ -33,6 +33,7 @@ pub enum ImputerError {
     FeatureAllMissing {
         feature: usize,
     },
+    Persistence(String),
 }
 
 impl fmt::Display for ImputerError {
@@ -51,6 +52,7 @@ impl fmt::Display for ImputerError {
                 f,
                 "Imputer sample {sample} has dimension {actual}, expected {expected}"
             ),
+            Self::Persistence(detail) => write!(f, "Imputer persistence failed: {detail}"),
             Self::FeatureAllMissing { feature } => write!(
                 f,
                 "Imputer surrogate cannot be computed: feature {feature} is entirely missing"
@@ -67,6 +69,8 @@ pub struct Imputer {
     strategy: ImputationStrategy,
     missing_value: f64,
     relative_error: f64,
+    input_cols: Vec<String>,
+    output_cols: Vec<String>,
 }
 
 impl Default for Imputer {
@@ -75,6 +79,8 @@ impl Default for Imputer {
             strategy: ImputationStrategy::Mean,
             missing_value: f64::NAN,
             relative_error: 0.001,
+            input_cols: Vec::new(),
+            output_cols: Vec::new(),
         }
     }
 }
@@ -93,6 +99,19 @@ impl Imputer {
     /// replaces NaN when this marker is also NaN.
     pub fn with_missing_value(mut self, missing_value: f64) -> Self {
         self.missing_value = missing_value;
+        self
+    }
+
+    /// Set input column names (recorded in the model for Spark
+    /// persistence; local fitting operates on vectors directly).
+    pub fn with_input_cols(mut self, input_cols: Vec<String>) -> Self {
+        self.input_cols = input_cols;
+        self
+    }
+
+    /// Set output column names (see `with_input_cols`).
+    pub fn with_output_cols(mut self, output_cols: Vec<String>) -> Self {
+        self.output_cols = output_cols;
         self
     }
 
@@ -175,10 +194,13 @@ impl Imputer {
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(ImputerModel {
+            uid: crate::string_indexer::generate_ml_uid("Imputer"),
             strategy: self.strategy,
             missing_value: self.missing_value,
             relative_error: self.relative_error,
             surrogates,
+            input_cols: self.input_cols.clone(),
+            output_cols: self.output_cols.clone(),
         })
     }
 
@@ -190,10 +212,13 @@ impl Imputer {
 /// Fitted per-feature replacement values and a local vector transformer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImputerModel {
+    uid: String,
     strategy: ImputationStrategy,
     missing_value: f64,
     relative_error: f64,
     surrogates: Vec<f64>,
+    input_cols: Vec<String>,
+    output_cols: Vec<String>,
 }
 
 impl ImputerModel {
@@ -211,6 +236,253 @@ impl ImputerModel {
 
     pub fn surrogates(&self) -> &[f64] {
         &self.surrogates
+    }
+
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    pub fn input_cols(&self) -> &[String] {
+        &self.input_cols
+    }
+
+    pub fn output_cols(&self) -> &[String] {
+        &self.output_cols
+    }
+
+    fn effective_cols(&self) -> (Vec<String>, Vec<String>) {
+        let count = self.surrogates.len();
+        let inputs = if self.input_cols.len() == count && !self.input_cols.is_empty() {
+            self.input_cols.clone()
+        } else {
+            (0..count).map(|i| format!("col{i}")).collect()
+        };
+        let outputs = if self.output_cols.len() == count && !self.output_cols.is_empty() {
+            self.output_cols.clone()
+        } else {
+            inputs.iter().map(|name| format!("{name}_imp")).collect()
+        };
+        (inputs, outputs)
+    }
+
+    /// Write in Spark 4.3.0's `ImputerModel` layout: one double column
+    /// per input column holding the surrogate value.
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), ImputerError> {
+        use arrow::array::{ArrayRef, Float64Array};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::WriterProperties;
+        use std::sync::Arc;
+
+        let root = path.as_ref();
+        let (input_cols, output_cols) = self.effective_cols();
+        let strategy_name = match self.strategy {
+            ImputationStrategy::Mean => "mean",
+            ImputationStrategy::Median => "median",
+            ImputationStrategy::Mode => "mode",
+        };
+        let mut param_map = serde_json::Map::new();
+        param_map.insert(
+            "inputCols".to_string(),
+            serde_json::Value::Array(
+                input_cols
+                    .iter()
+                    .map(|c| serde_json::Value::String(c.clone()))
+                    .collect(),
+            ),
+        );
+        param_map.insert(
+            "outputCols".to_string(),
+            serde_json::Value::Array(
+                output_cols
+                    .iter()
+                    .map(|c| serde_json::Value::String(c.clone()))
+                    .collect(),
+            ),
+        );
+        param_map.insert(
+            "strategy".to_string(),
+            serde_json::Value::String(strategy_name.to_string()),
+        );
+        if !self.missing_value.is_nan() {
+            param_map.insert(
+                "missingValue".to_string(),
+                serde_json::json!(self.missing_value),
+            );
+        }
+        let mut default_map = serde_json::Map::new();
+        default_map.insert(
+            "missingValue".to_string(),
+            serde_json::Value::String("NaN".to_string()),
+        );
+        default_map.insert(
+            "outputCol".to_string(),
+            serde_json::Value::String(format!("{}__output", self.uid)),
+        );
+        default_map.insert(
+            "relativeError".to_string(),
+            serde_json::json!(self.relative_error),
+        );
+        default_map.insert(
+            "strategy".to_string(),
+            serde_json::Value::String("mean".to_string()),
+        );
+        crate::spark_ml_write_metadata(
+            root,
+            "org.apache.spark.ml.feature.ImputerModel",
+            &self.uid,
+            param_map,
+            default_map,
+        )
+        .map_err(ImputerError::Persistence)?;
+
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir)
+            .map_err(|e| ImputerError::Persistence(format!("create data dir: {e}")))?;
+        let fields: Vec<Field> = input_cols
+            .iter()
+            .map(|name| Field::new(name.clone(), DataType::Float64, false))
+            .collect();
+        let row_metadata = serde_json::json!({
+            "type": "struct",
+            "fields": input_cols.iter().map(|name| serde_json::json!({
+                "name": name, "type": "double", "nullable": false, "metadata": {}
+            })).collect::<Vec<_>>()
+        });
+        let mut schema_metadata = std::collections::HashMap::new();
+        schema_metadata.insert("org.apache.spark.version".to_string(), "4.3.0".to_string());
+        schema_metadata.insert(
+            "org.apache.spark.sql.parquet.row.metadata".to_string(),
+            row_metadata.to_string(),
+        );
+        let schema = Schema::new_with_metadata(fields, schema_metadata);
+        let columns: Vec<ArrayRef> = self
+            .surrogates
+            .iter()
+            .map(|value| Arc::new(Float64Array::from(vec![*value])) as ArrayRef)
+            .collect();
+        let batch = RecordBatch::try_new(Arc::new(schema.clone()), columns)
+            .map_err(|e| ImputerError::Persistence(format!("build data batch: {e}")))?;
+        let data_path =
+            data_dir.join("part-00000-00000000-0000-0000-0000-000000000000-c000.parquet");
+        let file = std::fs::File::create(&data_path)
+            .map_err(|e| ImputerError::Persistence(format!("create data file: {e}")))?;
+        let writer_properties = WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![
+                parquet::file::metadata::KeyValue::new(
+                    "org.apache.spark.version".to_string(),
+                    Some("4.3.0".to_string()),
+                ),
+                parquet::file::metadata::KeyValue::new(
+                    "org.apache.spark.sql.parquet.row.metadata".to_string(),
+                    Some(row_metadata.to_string()),
+                ),
+            ]))
+            .build();
+        let mut writer = ArrowWriter::try_new(file, Arc::new(schema), Some(writer_properties))
+            .map_err(|e| ImputerError::Persistence(format!("create parquet writer: {e}")))?;
+        writer
+            .write(&batch)
+            .map_err(|e| ImputerError::Persistence(format!("write parquet: {e}")))?;
+        writer
+            .close()
+            .map_err(|e| ImputerError::Persistence(format!("close parquet writer: {e}")))?;
+        std::fs::write(data_dir.join("_SUCCESS"), [])
+            .map_err(|e| ImputerError::Persistence(format!("write _SUCCESS: {e}")))?;
+        Ok(())
+    }
+
+    /// Load a model written by Spark 4.3.0 (or by `save` above).
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, ImputerError> {
+        use arrow::array::{Array, Float64Array};
+
+        let root = path.as_ref();
+        let (uid, params) =
+            crate::spark_ml_read_metadata(root, "org.apache.spark.ml.feature.ImputerModel")
+                .map_err(ImputerError::Persistence)?;
+        let string_list = |key: &str| -> Vec<String> {
+            params
+                .get(key)
+                .and_then(|v| v.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let input_cols = string_list("inputCols");
+        let output_cols = string_list("outputCols");
+        let strategy = match params.get("strategy").and_then(|v| v.as_str()) {
+            Some("median") => ImputationStrategy::Median,
+            Some("mode") => ImputationStrategy::Mode,
+            _ => ImputationStrategy::Mean,
+        };
+        let missing_value = match params.get("missingValue") {
+            Some(serde_json::Value::String(text)) if text == "NaN" => f64::NAN,
+            Some(value) => value.as_f64().unwrap_or(f64::NAN),
+            None => f64::NAN,
+        };
+        let relative_error = params
+            .get("relativeError")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.001);
+        let data_dir = root.join("data");
+        let mut data_files: Vec<_> = std::fs::read_dir(&data_dir)
+            .map_err(|e| ImputerError::Persistence(format!("read data dir: {e}")))?
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension().is_some_and(|ext| ext == "parquet")
+                    && path
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("part-"))
+            })
+            .collect();
+        data_files.sort();
+        let data_path = data_files
+            .first()
+            .ok_or_else(|| ImputerError::Persistence("no data part file found".to_string()))?;
+        let file = std::fs::File::open(data_path)
+            .map_err(|e| ImputerError::Persistence(format!("open data file: {e}")))?;
+        let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+            .map_err(|e| ImputerError::Persistence(format!("open parquet: {e}")))?;
+        let batch = reader
+            .build()
+            .map_err(|e| ImputerError::Persistence(format!("build parquet reader: {e}")))?
+            .next()
+            .ok_or_else(|| ImputerError::Persistence("no data rows".to_string()))?
+            .map_err(|e| ImputerError::Persistence(format!("read parquet: {e}")))?;
+        if batch.num_rows() == 0 {
+            return Err(ImputerError::Persistence("no data rows".to_string()));
+        }
+        let mut surrogates: Vec<f64> = Vec::with_capacity(batch.num_columns());
+        for (index, field) in batch.schema().fields().iter().enumerate() {
+            let _ = field;
+            let column = batch
+                .column(index)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or_else(|| {
+                    ImputerError::Persistence("surrogate column is not Float64".to_string())
+                })?;
+            surrogates.push(column.value(0));
+        }
+        Ok(Self {
+            uid: if uid.is_empty() {
+                crate::string_indexer::generate_ml_uid("Imputer")
+            } else {
+                uid
+            },
+            strategy,
+            missing_value,
+            relative_error,
+            surrogates,
+            input_cols,
+            output_cols,
+        })
     }
 
     /// Transform a dense or sparse vector while preserving its representation.

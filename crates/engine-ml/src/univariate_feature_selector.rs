@@ -47,6 +47,8 @@ pub struct UnivariateFeatureSelector {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct UnivariateFeatureSelectorModel {
+    uid: String,
+    label_col: String,
     selected_features: Vec<usize>,
     input_dimension: usize,
     features_col: String,
@@ -84,6 +86,7 @@ pub enum UnivariateFeatureSelectorError {
         actual: usize,
     },
     Vector(VectorError),
+    Persistence(String),
 }
 
 impl fmt::Display for UnivariateFeatureSelectorError {
@@ -128,6 +131,9 @@ impl fmt::Display for UnivariateFeatureSelectorError {
                 "transform vector has dimension {actual}, expected {expected}"
             ),
             Self::Vector(error) => write!(f, "vector operation failed: {error}"),
+            Self::Persistence(detail) => {
+                write!(f, "UnivariateFeatureSelector persistence failed: {detail}")
+            }
         }
     }
 }
@@ -316,6 +322,8 @@ impl UnivariateFeatureSelector {
         }
         let selected_features = select(&scores, self.selection_mode, threshold);
         Ok(UnivariateFeatureSelectorModel {
+            uid: crate::string_indexer::generate_ml_uid("UnivariateFeatureSelector"),
+            label_col: self.label_col.clone(),
             selected_features,
             input_dimension: dimension,
             features_col: self.features_col.clone(),
@@ -327,6 +335,83 @@ impl UnivariateFeatureSelector {
 impl UnivariateFeatureSelectorModel {
     pub fn selected_features(&self) -> &[usize] {
         &self.selected_features
+    }
+
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    pub fn label_col(&self) -> &str {
+        &self.label_col
+    }
+
+    /// Write in Spark 4.3.0's `UnivariateFeatureSelectorModel` layout.
+    pub fn save(
+        &self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<(), UnivariateFeatureSelectorError> {
+        let mut param_map = serde_json::Map::new();
+        param_map.insert(
+            "featuresCol".to_string(),
+            serde_json::Value::String(self.features_col.clone()),
+        );
+        param_map.insert(
+            "labelCol".to_string(),
+            serde_json::Value::String(self.label_col.clone()),
+        );
+        param_map.insert(
+            "outputCol".to_string(),
+            serde_json::Value::String(self.output_col.clone()),
+        );
+        let mut default_map = serde_json::Map::new();
+        default_map.insert(
+            "featuresCol".to_string(),
+            serde_json::Value::String("features".to_string()),
+        );
+        default_map.insert(
+            "labelCol".to_string(),
+            serde_json::Value::String("label".to_string()),
+        );
+        default_map.insert(
+            "outputCol".to_string(),
+            serde_json::Value::String(format!("{}__output", self.uid)),
+        );
+        default_map.insert(
+            "selectionMode".to_string(),
+            serde_json::Value::String("numTopFeatures".to_string()),
+        );
+        crate::spark_ml_write_selected_features(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.UnivariateFeatureSelectorModel",
+            &self.uid,
+            param_map,
+            default_map,
+            &self.selected_features,
+        )
+        .map_err(UnivariateFeatureSelectorError::Persistence)
+    }
+
+    /// Load a model written by Spark 4.3.0 (or by `save` above).
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, UnivariateFeatureSelectorError> {
+        let (uid, params, selected_features) = crate::spark_ml_read_selected_features(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.UnivariateFeatureSelectorModel",
+        )
+        .map_err(UnivariateFeatureSelectorError::Persistence)?;
+        let text = |key: &str| params.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        let dimension = selected_features.iter().max().map(|v| v + 1).unwrap_or(0);
+        Ok(Self {
+            uid: if uid.is_empty() {
+                crate::string_indexer::generate_ml_uid("UnivariateFeatureSelector")
+            } else {
+                uid
+            },
+            label_col: text("labelCol").unwrap_or_else(|| "label".to_string()),
+            selected_features,
+            input_dimension: dimension,
+            features_col: text("featuresCol").unwrap_or_else(|| "features".to_string()),
+            output_col: text("outputCol").unwrap_or_else(|| "selectedFeatures".to_string()),
+        })
     }
     pub fn input_dimension(&self) -> usize {
         self.input_dimension

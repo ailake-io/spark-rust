@@ -47,6 +47,7 @@ mod ranking_evaluator;
 mod regex_tokenizer;
 mod regression_evaluator;
 mod robust_scaler;
+mod sql_transformer;
 mod statistics;
 mod stop_words_remover;
 mod string_indexer;
@@ -128,6 +129,7 @@ pub use ranking_evaluator::{RankingEvaluatorError, RankingMetrics, RankingQuery}
 pub use regex_tokenizer::{RegexTokenizer, RegexTokenizerError};
 pub use regression_evaluator::{RegressionEvaluatorError, RegressionMetric, RegressionMetrics};
 pub use robust_scaler::{RobustScaler, RobustScalerError, RobustScalerModel};
+pub use sql_transformer::{SQLTransformer, SqlTransformerError};
 pub use statistics::{
     CorrelationMethod, MultivariateStatisticalSummary, Statistics, StatisticsError,
 };
@@ -1093,7 +1095,11 @@ fn spark_ml_read_metadata_value(
     root: &std::path::Path,
     expected_class: &str,
 ) -> Result<
-    (String, serde_json::Map<String, serde_json::Value>, serde_json::Value),
+    (
+        String,
+        serde_json::Map<String, serde_json::Value>,
+        serde_json::Value,
+    ),
     String,
 > {
     let metadata_dir = root.join("metadata");
@@ -1252,6 +1258,191 @@ fn spark_ml_load_model(
         Ok(out)
     })();
     Ok((uid, params, vectors_result?))
+}
+
+/// Write a selector model: metadata plus a single-row data parquet
+/// with a `selectedFeatures` array<int> column (Spark selector layout).
+pub(crate) fn spark_ml_write_selected_features(
+    root: &std::path::Path,
+    class: &str,
+    uid: &str,
+    param_map: serde_json::Map<String, serde_json::Value>,
+    default_map: serde_json::Map<String, serde_json::Value>,
+    selected: &[usize],
+) -> Result<(), String> {
+    use arrow::array::{ArrayRef, Int32Array, ListArray};
+    use arrow::buffer::{OffsetBuffer, ScalarBuffer};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::properties::WriterProperties;
+    use std::sync::Arc;
+
+    spark_ml_write_metadata(root, class, uid, param_map, default_map)?;
+    let data_dir = root.join("data");
+    std::fs::create_dir_all(&data_dir).map_err(|e| format!("create data dir: {e}"))?;
+    let row_metadata = serde_json::json!({
+        "type": "struct",
+        "fields": [
+            {"name": "selectedFeatures", "type": {"type": "array", "elementType": "integer", "containsNull": false}, "nullable": true, "metadata": {}}
+        ]
+    });
+    let mut schema_metadata = std::collections::HashMap::new();
+    schema_metadata.insert("org.apache.spark.version".to_string(), "4.3.0".to_string());
+    schema_metadata.insert(
+        "org.apache.spark.sql.parquet.row.metadata".to_string(),
+        row_metadata.to_string(),
+    );
+    let schema = Schema::new_with_metadata(
+        vec![Field::new(
+            "selectedFeatures",
+            DataType::List(Arc::new(Field::new("element", DataType::Int32, false))),
+            true,
+        )],
+        schema_metadata,
+    );
+    let selected_i32: Vec<i32> = selected.iter().map(|v| *v as i32).collect();
+    let list = ListArray::new(
+        Arc::new(Field::new("element", DataType::Int32, false)),
+        OffsetBuffer::new(ScalarBuffer::new(
+            vec![0_i32, selected_i32.len() as i32].into(),
+            0,
+            2,
+        )),
+        Arc::new(Int32Array::from(selected_i32)) as ArrayRef,
+        None,
+    );
+    let batch = RecordBatch::try_new(Arc::new(schema.clone()), vec![Arc::new(list) as ArrayRef])
+        .map_err(|e| format!("build data batch: {e}"))?;
+    let data_path = data_dir.join("part-00000-00000000-0000-0000-0000-000000000000-c000.parquet");
+    let file = std::fs::File::create(&data_path).map_err(|e| format!("create data file: {e}"))?;
+    let writer_properties = WriterProperties::builder()
+        .set_key_value_metadata(Some(vec![
+            parquet::file::metadata::KeyValue::new(
+                "org.apache.spark.version".to_string(),
+                Some("4.3.0".to_string()),
+            ),
+            parquet::file::metadata::KeyValue::new(
+                "org.apache.spark.sql.parquet.row.metadata".to_string(),
+                Some(row_metadata.to_string()),
+            ),
+        ]))
+        .build();
+    let mut writer = ArrowWriter::try_new(file, Arc::new(schema), Some(writer_properties))
+        .map_err(|e| format!("create parquet writer: {e}"))?;
+    writer
+        .write(&batch)
+        .map_err(|e| format!("write parquet: {e}"))?;
+    writer
+        .close()
+        .map_err(|e| format!("close parquet writer: {e}"))?;
+    std::fs::write(data_dir.join("_SUCCESS"), []).map_err(|e| format!("write _SUCCESS: {e}"))?;
+    Ok(())
+}
+
+/// Read a selector model written by `spark_ml_write_selected_features`.
+pub(crate) fn spark_ml_read_selected_features(
+    root: &std::path::Path,
+    expected_class: &str,
+) -> Result<
+    (
+        String,
+        serde_json::Map<String, serde_json::Value>,
+        Vec<usize>,
+    ),
+    String,
+> {
+    use arrow::array::{Array, Int32Array, ListArray};
+
+    let (uid, params) = spark_ml_read_metadata(root, expected_class)?;
+    let data_dir = root.join("data");
+    let mut data_files: Vec<_> = std::fs::read_dir(&data_dir)
+        .map_err(|e| format!("read data dir: {e}"))?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().is_some_and(|ext| ext == "parquet")
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("part-"))
+        })
+        .collect();
+    data_files.sort();
+    let data_path = data_files
+        .first()
+        .ok_or_else(|| "no data part file found".to_string())?;
+    let file = std::fs::File::open(data_path).map_err(|e| format!("open data file: {e}"))?;
+    let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+        .map_err(|e| format!("open parquet: {e}"))?;
+    let batch = reader
+        .build()
+        .map_err(|e| format!("build parquet reader: {e}"))?
+        .next()
+        .ok_or_else(|| "no data rows".to_string())?
+        .map_err(|e| format!("read parquet: {e}"))?;
+    if batch.num_rows() == 0 {
+        return Err("no data rows".to_string());
+    }
+    let index = batch
+        .schema()
+        .index_of("selectedFeatures")
+        .map_err(|e| format!("missing selectedFeatures column: {e}"))?;
+    let list = batch
+        .column(index)
+        .as_any()
+        .downcast_ref::<ListArray>()
+        .ok_or_else(|| "selectedFeatures is not a list".to_string())?;
+    let values = list.value(0);
+    let selected: Vec<usize> = values
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .ok_or_else(|| "selectedFeatures entries are not Int32".to_string())?
+        .values()
+        .iter()
+        .map(|v| *v as usize)
+        .collect();
+    Ok((uid, params, selected))
+}
+
+/// Encode Bucketizer splits as Spark's JSON param array: infinities
+/// become the strings "-Inf"/"Inf", finite values stay numbers.
+pub(crate) fn spark_splits_to_json(splits: &[f64]) -> Vec<serde_json::Value> {
+    splits
+        .iter()
+        .map(|value| {
+            if value.is_infinite() {
+                if value.is_sign_positive() {
+                    serde_json::json!("Inf")
+                } else {
+                    serde_json::json!("-Inf")
+                }
+            } else {
+                serde_json::json!(value)
+            }
+        })
+        .collect()
+}
+
+/// Inverse of `spark_splits_to_json`.
+pub(crate) fn spark_splits_from_json(values: &[serde_json::Value]) -> Result<Vec<f64>, String> {
+    let mut splits = Vec::with_capacity(values.len());
+    for value in values {
+        let parsed = match value {
+            serde_json::Value::String(text) => match text.as_str() {
+                "-Inf" => f64::NEG_INFINITY,
+                "Inf" | "+Inf" => f64::INFINITY,
+                other => other
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid split value {other:?}"))?,
+            },
+            serde_json::Value::Number(number) => number
+                .as_f64()
+                .ok_or_else(|| format!("invalid split value {number}"))?,
+            other => return Err(format!("invalid split value {other}")),
+        };
+        splits.push(parsed);
+    }
+    Ok(splits)
 }
 
 impl FittedMinMaxScaler {

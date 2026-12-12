@@ -1,0 +1,1 @@
+{"class":"org.apache.spark.ml.feature.Bucketizer","timestamp":1797090575840,"sparkVersion":"4.3.0","uid":"Bucketizer_c57976781c46","paramMap":{"handleInvalid":"keep","inputCol":"value","outputCol":"buckets","splits":["-Inf",2.0,10.0,"Inf"]},"defaultParamMap":{"handleInvalid":"error","outputCol":"QuantileDiscretizer_3febdecd2349__output"}}

@@ -1,0 +1,1 @@
+{"class":"org.apache.spark.ml.feature.DCT","timestamp":1797090608684,"sparkVersion":"4.3.0","uid":"DCT_0560f94fc7b2","paramMap":{"inputCol":"features","inverse":true,"outputCol":"dctFeatures"},"defaultParamMap":{"inverse":false,"outputCol":"DCT_0560f94fc7b2__output"}}

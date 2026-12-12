@@ -35,6 +35,7 @@ fn normalize(word: &str, case_sensitive: bool, locale: Option<&str>) -> String {
 pub enum StopWordsRemoverError {
     InvalidColumnName(&'static str),
     UnsupportedLanguage(String),
+    Persistence(String),
 }
 
 impl fmt::Display for StopWordsRemoverError {
@@ -45,6 +46,9 @@ impl fmt::Display for StopWordsRemoverError {
                     f,
                     "StopWordsRemover {param} must be a non-empty column name"
                 )
+            }
+            Self::Persistence(detail) => {
+                write!(f, "StopWordsRemover persistence failed: {detail}")
             }
             Self::UnsupportedLanguage(language) => write!(
                 f,
@@ -67,6 +71,7 @@ impl std::error::Error for StopWordsRemoverError {}
 /// Spark persistence remain outside this local core.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StopWordsRemover {
+    uid: String,
     stop_words: Vec<String>,
     case_sensitive: bool,
     locale: Option<String>,
@@ -77,6 +82,7 @@ pub struct StopWordsRemover {
 impl Default for StopWordsRemover {
     fn default() -> Self {
         Self {
+            uid: crate::string_indexer::generate_ml_uid("StopWordsRemover"),
             stop_words: ENGLISH_STOP_WORDS.lines().map(str::to_owned).collect(),
             case_sensitive: false,
             locale: None,
@@ -131,6 +137,111 @@ impl StopWordsRemover {
     pub fn with_language(mut self, language: &str) -> Result<Self, StopWordsRemoverError> {
         self.stop_words = Self::load_default_stop_words(language)?;
         Ok(self)
+    }
+
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    /// Write in Spark 4.3.0's `StopWordsRemover` layout (metadata only).
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), StopWordsRemoverError> {
+        let default_output = format!("{}__output", self.uid);
+        let mut param_map = serde_json::Map::new();
+        if self.case_sensitive {
+            param_map.insert("caseSensitive".to_string(), serde_json::Value::Bool(true));
+        }
+        param_map.insert(
+            "inputCol".to_string(),
+            serde_json::Value::String(self.input_col.clone()),
+        );
+        if let Some(locale) = &self.locale {
+            param_map.insert(
+                "locale".to_string(),
+                serde_json::Value::String(locale.clone()),
+            );
+        }
+        if self.output_col != default_output {
+            param_map.insert(
+                "outputCol".to_string(),
+                serde_json::Value::String(self.output_col.clone()),
+            );
+        }
+        param_map.insert(
+            "stopWords".to_string(),
+            serde_json::Value::Array(
+                self.stop_words
+                    .iter()
+                    .map(|word| serde_json::Value::String(word.clone()))
+                    .collect(),
+            ),
+        );
+        let mut default_map = serde_json::Map::new();
+        default_map.insert("caseSensitive".to_string(), serde_json::Value::Bool(false));
+        default_map.insert(
+            "locale".to_string(),
+            serde_json::Value::String("en_US".to_string()),
+        );
+        default_map.insert(
+            "outputCol".to_string(),
+            serde_json::Value::String(default_output),
+        );
+        default_map.insert(
+            "stopWords".to_string(),
+            serde_json::Value::Array(
+                ENGLISH_STOP_WORDS
+                    .lines()
+                    .map(|word| serde_json::Value::String(word.to_string()))
+                    .collect(),
+            ),
+        );
+        crate::spark_ml_write_metadata_only(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.StopWordsRemover",
+            &self.uid,
+            param_map,
+            default_map,
+        )
+        .map_err(StopWordsRemoverError::Persistence)
+    }
+
+    /// Load a transformer written by Spark 4.3.0 (or by `save` above).
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, StopWordsRemoverError> {
+        let (uid, params) = crate::spark_ml_load_metadata_only(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.StopWordsRemover",
+        )
+        .map_err(StopWordsRemoverError::Persistence)?;
+        let text = |key: &str| params.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        let stop_words = params
+            .get("stopWords")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_else(|| {
+                ENGLISH_STOP_WORDS
+                    .lines()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            });
+        Ok(Self {
+            uid: if uid.is_empty() {
+                crate::string_indexer::generate_ml_uid("StopWordsRemover")
+            } else {
+                uid
+            },
+            stop_words,
+            case_sensitive: params
+                .get("caseSensitive")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            locale: text("locale"),
+            input_col: text("inputCol").unwrap_or_else(|| "words".to_string()),
+            output_col: text("outputCol").unwrap_or_else(|| "filteredWords".to_string()),
+        })
     }
 
     pub fn stop_words(&self) -> &[String] {

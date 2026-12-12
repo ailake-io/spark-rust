@@ -9,6 +9,7 @@ use crate::locale::lowercase;
 pub enum TextFeatureError {
     InvalidN(usize),
     InvalidColumnName(&'static str),
+    Persistence(String),
 }
 
 impl fmt::Display for TextFeatureError {
@@ -17,6 +18,9 @@ impl fmt::Display for TextFeatureError {
             Self::InvalidN(n) => write!(f, "NGram n must be at least 1, received {n}"),
             Self::InvalidColumnName(param) => {
                 write!(f, "text feature {param} must be a non-empty column name")
+            }
+            Self::Persistence(detail) => {
+                write!(f, "text feature persistence failed: {detail}")
             }
         }
     }
@@ -30,6 +34,7 @@ impl std::error::Error for TextFeatureError {}
 /// and non-Turkic JDK locale-specific lowercasing are outside this local string core.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tokenizer {
+    uid: String,
     input_col: String,
     output_col: String,
     locale: Option<String>,
@@ -38,6 +43,7 @@ pub struct Tokenizer {
 impl Default for Tokenizer {
     fn default() -> Self {
         Self {
+            uid: crate::string_indexer::generate_ml_uid("Tokenizer"),
             input_col: String::new(),
             output_col: String::new(),
             locale: None,
@@ -58,6 +64,59 @@ impl Tokenizer {
     pub fn with_output_col(mut self, output_col: impl Into<String>) -> Self {
         self.output_col = output_col.into();
         self
+    }
+
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    /// Write in Spark 4.3.0's `Tokenizer` transformer layout (metadata only).
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), TextFeatureError> {
+        let default_output = format!("{}__output", self.uid);
+        let mut param_map = serde_json::Map::new();
+        param_map.insert(
+            "inputCol".to_string(),
+            serde_json::Value::String(self.input_col.clone()),
+        );
+        if self.output_col != default_output {
+            param_map.insert(
+                "outputCol".to_string(),
+                serde_json::Value::String(self.output_col.clone()),
+            );
+        }
+        let mut default_map = serde_json::Map::new();
+        default_map.insert(
+            "outputCol".to_string(),
+            serde_json::Value::String(default_output),
+        );
+        crate::spark_ml_write_metadata_only(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.Tokenizer",
+            &self.uid,
+            param_map,
+            default_map,
+        )
+        .map_err(TextFeatureError::Persistence)
+    }
+
+    /// Load a transformer written by Spark 4.3.0 (or by `save` above).
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, TextFeatureError> {
+        let (uid, params) = crate::spark_ml_load_metadata_only(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.Tokenizer",
+        )
+        .map_err(TextFeatureError::Persistence)?;
+        let text = |key: &str| params.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        Ok(Self {
+            uid: if uid.is_empty() {
+                crate::string_indexer::generate_ml_uid("Tokenizer")
+            } else {
+                uid
+            },
+            input_col: text("inputCol").unwrap_or_else(|| "sentence".to_string()),
+            output_col: text("outputCol").unwrap_or_else(|| "words".to_string()),
+            locale: None,
+        })
     }
 
     /// Set the locale used for lowercase conversion. Turkish and Azerbaijani
@@ -108,6 +167,7 @@ impl Tokenizer {
 /// The DataFrame transformer and output metadata remain outside this core.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NGram {
+    uid: String,
     n: usize,
     input_col: String,
     output_col: String,
@@ -116,6 +176,7 @@ pub struct NGram {
 impl Default for NGram {
     fn default() -> Self {
         Self {
+            uid: crate::string_indexer::generate_ml_uid("NGram"),
             n: 2,
             input_col: String::new(),
             output_col: String::new(),
@@ -156,6 +217,61 @@ impl NGram {
 
     pub fn output_col(&self) -> &str {
         &self.output_col
+    }
+
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    /// Write in Spark 4.3.0's `NGram` transformer layout (metadata only).
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), TextFeatureError> {
+        let default_output = format!("{}__output", self.uid);
+        let mut param_map = serde_json::Map::new();
+        param_map.insert(
+            "inputCol".to_string(),
+            serde_json::Value::String(self.input_col.clone()),
+        );
+        if self.n != 2 {
+            param_map.insert("n".to_string(), serde_json::json!(self.n as i64));
+        }
+        if self.output_col != default_output {
+            param_map.insert(
+                "outputCol".to_string(),
+                serde_json::Value::String(self.output_col.clone()),
+            );
+        }
+        let mut default_map = serde_json::Map::new();
+        default_map.insert("n".to_string(), serde_json::json!(2_i64));
+        default_map.insert(
+            "outputCol".to_string(),
+            serde_json::Value::String(default_output),
+        );
+        crate::spark_ml_write_metadata_only(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.NGram",
+            &self.uid,
+            param_map,
+            default_map,
+        )
+        .map_err(TextFeatureError::Persistence)
+    }
+
+    /// Load a transformer written by Spark 4.3.0 (or by `save` above).
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, TextFeatureError> {
+        let (uid, params) =
+            crate::spark_ml_load_metadata_only(path.as_ref(), "org.apache.spark.ml.feature.NGram")
+                .map_err(TextFeatureError::Persistence)?;
+        let text = |key: &str| params.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        Ok(Self {
+            uid: if uid.is_empty() {
+                crate::string_indexer::generate_ml_uid("NGram")
+            } else {
+                uid
+            },
+            n: params.get("n").and_then(|v| v.as_i64()).unwrap_or(2).max(1) as usize,
+            input_col: text("inputCol").unwrap_or_else(|| "words".to_string()),
+            output_col: text("outputCol").unwrap_or_else(|| "ngrams".to_string()),
+        })
     }
 
     /// Produce all complete adjacent windows of `n` tokens.

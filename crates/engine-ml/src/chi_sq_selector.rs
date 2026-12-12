@@ -41,6 +41,7 @@ pub struct ChiSqSelector {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChiSqSelectorModel {
+    uid: String,
     selected_features: Vec<usize>,
     input_dimension: usize,
     features_col: String,
@@ -75,6 +76,7 @@ pub enum ChiSqSelectorError {
         actual: usize,
     },
     Vector(VectorError),
+    Persistence(String),
 }
 
 impl fmt::Display for ChiSqSelectorError {
@@ -123,6 +125,9 @@ impl fmt::Display for ChiSqSelectorError {
                 "ChiSqSelector transform vector has dimension {actual}, expected {expected}"
             ),
             Self::Vector(error) => write!(f, "ChiSqSelector vector operation failed: {error}"),
+            Self::Persistence(detail) => {
+                write!(f, "ChiSqSelector persistence failed: {detail}")
+            }
         }
     }
 }
@@ -365,6 +370,7 @@ impl ChiSqSelector {
 
         let selected_features = self.select(&p_values);
         Ok(ChiSqSelectorModel {
+            uid: crate::string_indexer::generate_ml_uid("ChiSqSelector"),
             selected_features,
             input_dimension: dimension,
             features_col: self.features_col.clone(),
@@ -419,6 +425,76 @@ impl ChiSqSelector {
 impl ChiSqSelectorModel {
     pub fn selected_features(&self) -> &[usize] {
         &self.selected_features
+    }
+
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    /// Write in Spark 4.3.0's `ChiSqSelectorModel` layout.
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), ChiSqSelectorError> {
+        let mut param_map = serde_json::Map::new();
+        param_map.insert(
+            "featuresCol".to_string(),
+            serde_json::Value::String(self.features_col.clone()),
+        );
+        param_map.insert(
+            "outputCol".to_string(),
+            serde_json::Value::String(self.output_col.clone()),
+        );
+        let mut default_map = serde_json::Map::new();
+        default_map.insert("fdr".to_string(), serde_json::json!(0.05_f64));
+        default_map.insert(
+            "featuresCol".to_string(),
+            serde_json::Value::String("features".to_string()),
+        );
+        default_map.insert("fpr".to_string(), serde_json::json!(0.05_f64));
+        default_map.insert("fwe".to_string(), serde_json::json!(0.05_f64));
+        default_map.insert(
+            "labelCol".to_string(),
+            serde_json::Value::String("label".to_string()),
+        );
+        default_map.insert("numTopFeatures".to_string(), serde_json::json!(50_i64));
+        default_map.insert(
+            "outputCol".to_string(),
+            serde_json::Value::String(format!("{}__output", self.uid)),
+        );
+        default_map.insert("percentile".to_string(), serde_json::json!(0.1_f64));
+        default_map.insert(
+            "selectorType".to_string(),
+            serde_json::Value::String("numTopFeatures".to_string()),
+        );
+        crate::spark_ml_write_selected_features(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.ChiSqSelectorModel",
+            &self.uid,
+            param_map,
+            default_map,
+            &self.selected_features,
+        )
+        .map_err(ChiSqSelectorError::Persistence)
+    }
+
+    /// Load a model written by Spark 4.3.0 (or by `save` above).
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, ChiSqSelectorError> {
+        let (uid, params, selected_features) = crate::spark_ml_read_selected_features(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.ChiSqSelectorModel",
+        )
+        .map_err(ChiSqSelectorError::Persistence)?;
+        let text = |key: &str| params.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        let dimension = selected_features.iter().max().map(|v| v + 1).unwrap_or(0);
+        Ok(Self {
+            uid: if uid.is_empty() {
+                crate::string_indexer::generate_ml_uid("ChiSqSelector")
+            } else {
+                uid
+            },
+            selected_features,
+            input_dimension: dimension,
+            features_col: text("featuresCol").unwrap_or_else(|| "features".to_string()),
+            output_col: text("outputCol").unwrap_or_else(|| "selectedFeatures".to_string()),
+        })
     }
 
     pub fn input_dimension(&self) -> usize {

@@ -12,6 +12,7 @@ pub enum RegexTokenizerError {
     InvalidColumnName(&'static str),
     InvalidPattern(String),
     RegexExecution(String),
+    Persistence(String),
 }
 
 impl fmt::Display for RegexTokenizerError {
@@ -30,6 +31,9 @@ impl fmt::Display for RegexTokenizerError {
             Self::RegexExecution(error) => {
                 write!(f, "RegexTokenizer pattern execution failed: {error}")
             }
+            Self::Persistence(detail) => {
+                write!(f, "RegexTokenizer persistence failed: {detail}")
+            }
         }
     }
 }
@@ -44,6 +48,7 @@ impl std::error::Error for RegexTokenizerError {}
 /// locale-specific lowercasing remain outside this local core.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegexTokenizer {
+    uid: String,
     pattern: String,
     gaps: bool,
     min_token_length: usize,
@@ -56,6 +61,7 @@ pub struct RegexTokenizer {
 impl Default for RegexTokenizer {
     fn default() -> Self {
         Self {
+            uid: crate::string_indexer::generate_ml_uid("RegexTokenizer"),
             pattern: r"\s+".to_owned(),
             gaps: true,
             min_token_length: 1,
@@ -99,17 +105,9 @@ impl RegexTokenizer {
         Ok(self)
     }
 
-    pub fn min_token_length(&self) -> usize {
-        self.min_token_length
-    }
-
     pub fn with_to_lowercase(mut self, to_lowercase: bool) -> Self {
         self.to_lowercase = to_lowercase;
         self
-    }
-
-    pub fn to_lowercase(&self) -> bool {
-        self.to_lowercase
     }
 
     /// Set the locale used when `toLowercase` is enabled. Turkish and
@@ -131,6 +129,101 @@ impl RegexTokenizer {
     pub fn with_output_col(mut self, output_col: impl Into<String>) -> Self {
         self.output_col = output_col.into();
         self
+    }
+
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    pub fn min_token_length(&self) -> usize {
+        self.min_token_length
+    }
+
+    pub fn to_lowercase(&self) -> bool {
+        self.to_lowercase
+    }
+
+    /// Write in Spark 4.3.0's `RegexTokenizer` layout (metadata only).
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), RegexTokenizerError> {
+        let default_output = format!("{}__output", self.uid);
+        let mut param_map = serde_json::Map::new();
+        if !self.gaps {
+            param_map.insert("gaps".to_string(), serde_json::Value::Bool(false));
+        }
+        param_map.insert(
+            "inputCol".to_string(),
+            serde_json::Value::String(self.input_col.clone()),
+        );
+        if self.min_token_length != 1 {
+            param_map.insert(
+                "minTokenLength".to_string(),
+                serde_json::json!(self.min_token_length as i64),
+            );
+        }
+        if self.output_col != default_output {
+            param_map.insert(
+                "outputCol".to_string(),
+                serde_json::Value::String(self.output_col.clone()),
+            );
+        }
+        param_map.insert(
+            "pattern".to_string(),
+            serde_json::Value::String(self.pattern.clone()),
+        );
+        if !self.to_lowercase {
+            param_map.insert("toLowercase".to_string(), serde_json::Value::Bool(false));
+        }
+        let mut default_map = serde_json::Map::new();
+        default_map.insert("gaps".to_string(), serde_json::Value::Bool(true));
+        default_map.insert("minTokenLength".to_string(), serde_json::json!(1_i64));
+        default_map.insert(
+            "outputCol".to_string(),
+            serde_json::Value::String(default_output),
+        );
+        default_map.insert(
+            "pattern".to_string(),
+            serde_json::Value::String("\\s+".to_string()),
+        );
+        default_map.insert("toLowercase".to_string(), serde_json::Value::Bool(true));
+        crate::spark_ml_write_metadata_only(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.RegexTokenizer",
+            &self.uid,
+            param_map,
+            default_map,
+        )
+        .map_err(RegexTokenizerError::Persistence)
+    }
+
+    /// Load a transformer written by Spark 4.3.0 (or by `save` above).
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, RegexTokenizerError> {
+        let (uid, params) = crate::spark_ml_load_metadata_only(
+            path.as_ref(),
+            "org.apache.spark.ml.feature.RegexTokenizer",
+        )
+        .map_err(RegexTokenizerError::Persistence)?;
+        let text = |key: &str| params.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        Ok(Self {
+            uid: if uid.is_empty() {
+                crate::string_indexer::generate_ml_uid("RegexTokenizer")
+            } else {
+                uid
+            },
+            pattern: text("pattern").unwrap_or_else(|| r"\s+".to_string()),
+            gaps: params.get("gaps").and_then(|v| v.as_bool()).unwrap_or(true),
+            min_token_length: params
+                .get("minTokenLength")
+                .and_then(|v| v.as_i64())
+                .map(|v| v.max(0) as usize)
+                .unwrap_or(1),
+            to_lowercase: params
+                .get("toLowercase")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+            input_col: text("inputCol").unwrap_or_else(|| "sentence".to_string()),
+            output_col: text("outputCol").unwrap_or_else(|| "words".to_string()),
+            locale: None,
+        })
     }
 
     pub fn input_col(&self) -> &str {

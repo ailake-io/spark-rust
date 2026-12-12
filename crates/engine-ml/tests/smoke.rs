@@ -1220,3 +1220,269 @@ fn word2vec_persistence_round_trip_and_spark_fixture() {
         assert!((value - want).abs() < 1e-6, "{value} != {want}");
     }
 }
+
+#[test]
+fn quantile_discretizer_and_bucketizer_persistence() {
+    let values: Vec<Option<f64>> = [1.0, 2.0, 3.0, 10.0, 20.0, 30.0]
+        .into_iter()
+        .map(Some)
+        .collect();
+    let fitted = engine_ml::QuantileDiscretizer::new()
+        .with_input_col("value")
+        .with_output_col("buckets")
+        .with_num_buckets(3)
+        .unwrap()
+        .fit(&values)
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "spark_rust_quantile_discretizer_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::QuantileDiscretizerModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(loaded.splits(), fitted.splits());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/quantile_discretizer_4_3_0"
+    );
+    let loaded = engine_ml::QuantileDiscretizerModel::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "Bucketizer_c57976781c46");
+    assert_eq!(loaded.input_col(), "value");
+    assert_eq!(loaded.output_col(), "buckets");
+    assert_eq!(
+        loaded.splits(),
+        [f64::NEG_INFINITY, 2.0, 10.0, f64::INFINITY]
+    );
+    assert_eq!(loaded.transform(Some(1.0)).unwrap(), Some(0.0));
+    assert_eq!(loaded.transform(Some(30.0)).unwrap(), Some(2.0));
+
+    // Bucketizer transformer itself round-trips in the same layout.
+    let bucketizer = engine_ml::Bucketizer::new(vec![f64::NEG_INFINITY, 2.0, 10.0, f64::INFINITY])
+        .unwrap()
+        .with_input_col("value")
+        .with_output_col("buckets");
+    let dir =
+        std::env::temp_dir().join(format!("spark_rust_bucketizer_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    bucketizer.save(&dir).unwrap();
+    let loaded = engine_ml::Bucketizer::load(&fixture).unwrap();
+    assert_eq!(
+        loaded.splits(),
+        [f64::NEG_INFINITY, 2.0, 10.0, f64::INFINITY]
+    );
+    assert_eq!(loaded.transform(1.0).unwrap(), Some(0.0));
+    let own = engine_ml::Bucketizer::load(&dir).unwrap();
+    assert_eq!(own.uid(), bucketizer.uid());
+    assert_eq!(own.splits(), bucketizer.splits());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn selectors_persistence_round_trip_and_spark_fixtures() {
+    let vectors = [
+        dense(&[1.0, 2.0, 3.0]),
+        dense(&[2.0, 1.0, 4.0]),
+        dense(&[1.5, 2.5, 3.5]),
+        dense(&[2.5, 1.5, 4.5]),
+    ];
+    let labels = [1.0, 2.0, 1.0, 2.0];
+
+    let chi = engine_ml::ChiSqSelector::new()
+        .fit(&vectors, &labels)
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("spark_rust_chi_sq_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    chi.save(&dir).unwrap();
+    let loaded_chi = engine_ml::ChiSqSelectorModel::load(&dir).unwrap();
+    assert_eq!(loaded_chi.selected_features(), chi.selected_features());
+    let _ = std::fs::remove_dir_all(&dir);
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/chi_sq_selector_4_3_0"
+    );
+    let loaded_chi = engine_ml::ChiSqSelectorModel::load(fixture).unwrap();
+    assert_eq!(loaded_chi.uid(), "ChiSqSelector_6a3901448dc7");
+    assert_eq!(loaded_chi.selected_features(), [0, 1]);
+
+    let variance = engine_ml::VarianceThresholdSelector::new()
+        .fit(&vectors)
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "spark_rust_variance_selector_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    variance.save(&dir).unwrap();
+    let loaded_var = engine_ml::VarianceThresholdSelectorModel::load(&dir).unwrap();
+    assert_eq!(loaded_var.selected_features(), variance.selected_features());
+    let _ = std::fs::remove_dir_all(&dir);
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/variance_threshold_selector_4_3_0"
+    );
+    let loaded_var = engine_ml::VarianceThresholdSelectorModel::load(fixture).unwrap();
+    assert_eq!(loaded_var.uid(), "VarianceThresholdSelector_a67f63b8f198");
+    assert_eq!(loaded_var.selected_features(), [0, 1, 2]);
+
+    let univariate = engine_ml::UnivariateFeatureSelector::new()
+        .fit(&vectors, &labels)
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "spark_rust_univariate_selector_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    univariate.save(&dir).unwrap();
+    let loaded_uni = engine_ml::UnivariateFeatureSelectorModel::load(&dir).unwrap();
+    assert_eq!(
+        loaded_uni.selected_features(),
+        univariate.selected_features()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/univariate_selector_4_3_0"
+    );
+    let loaded_uni = engine_ml::UnivariateFeatureSelectorModel::load(fixture).unwrap();
+    assert_eq!(loaded_uni.uid(), "UnivariateFeatureSelector_45266e3fa20c");
+    assert_eq!(loaded_uni.selected_features(), [0, 1, 2]);
+    assert_eq!(loaded_uni.label_col(), "label");
+}
+
+#[test]
+fn imputer_persistence_round_trip_and_spark_fixture() {
+    let samples = [
+        dense(&[1.0, 2.0]),
+        dense(&[f64::NAN, 3.0]),
+        dense(&[1.5, f64::NAN]),
+    ];
+    let fitted = engine_ml::Imputer::new(engine_ml::ImputationStrategy::Mean)
+        .with_input_cols(vec!["a".to_string(), "b".to_string()])
+        .with_output_cols(vec!["a_imp".to_string(), "b_imp".to_string()])
+        .fit(&samples)
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("spark_rust_imputer_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::ImputerModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(loaded.surrogates(), [1.25, 2.5]);
+    assert_eq!(loaded.input_cols(), ["a", "b"]);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/imputer_4_3_0");
+    let loaded = engine_ml::ImputerModel::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "Imputer_41bf1c7b246b");
+    assert_eq!(loaded.surrogates(), [1.25, 2.5]);
+    assert_eq!(loaded.input_cols(), ["a", "b"]);
+    assert_eq!(loaded.output_cols(), ["a_imp", "b_imp"]);
+    assert_eq!(loaded.strategy(), engine_ml::ImputationStrategy::Mean);
+}
+
+#[test]
+fn stateless_transformer_persistence_round_trips_and_fixtures() {
+    let dir = |name: &str| {
+        std::env::temp_dir().join(format!("spark_rust_{name}_test_{}", std::process::id()))
+    };
+
+    let dct = engine_ml::DCT::new()
+        .with_inverse(true)
+        .with_input_col("features")
+        .with_output_col("dctFeatures");
+    let path = dir("dct");
+    let _ = std::fs::remove_dir_all(&path);
+    dct.save(&path).unwrap();
+    let loaded = engine_ml::DCT::load(&path).unwrap();
+    assert!(loaded.inverse());
+    assert_eq!(loaded.uid(), dct.uid());
+    let _ = std::fs::remove_dir_all(&path);
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/dct_4_3_0");
+    let loaded = engine_ml::DCT::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "DCT_0560f94fc7b2");
+    assert!(loaded.inverse());
+
+    let tokenizer = engine_ml::Tokenizer::new()
+        .with_input_col("sentence")
+        .with_output_col("words");
+    let path = dir("tokenizer");
+    let _ = std::fs::remove_dir_all(&path);
+    tokenizer.save(&path).unwrap();
+    let loaded = engine_ml::Tokenizer::load(&path).unwrap();
+    assert_eq!(loaded.uid(), tokenizer.uid());
+    assert_eq!(loaded.transform("Hello World"), ["hello", "world"]);
+    let _ = std::fs::remove_dir_all(&path);
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/tokenizer_4_3_0"
+    );
+    let loaded = engine_ml::Tokenizer::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "Tokenizer_39e860c72ecc");
+
+    let regex = engine_ml::RegexTokenizer::new()
+        .with_input_col("sentence")
+        .with_output_col("words");
+    let path = dir("regex_tokenizer");
+    let _ = std::fs::remove_dir_all(&path);
+    regex.save(&path).unwrap();
+    let loaded = engine_ml::RegexTokenizer::load(&path).unwrap();
+    assert_eq!(loaded.pattern(), r"\s+");
+    let _ = std::fs::remove_dir_all(&path);
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/regex_tokenizer_4_3_0"
+    );
+    let loaded = engine_ml::RegexTokenizer::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "RegexTokenizer_fc604cdf8f62");
+    assert_eq!(loaded.pattern(), r"\s+");
+
+    let remover = engine_ml::StopWordsRemover::new()
+        .with_stop_words(vec!["is".to_string()])
+        .with_input_col("words")
+        .with_output_col("filtered");
+    let path = dir("stopwords");
+    let _ = std::fs::remove_dir_all(&path);
+    remover.save(&path).unwrap();
+    let loaded = engine_ml::StopWordsRemover::load(&path).unwrap();
+    assert_eq!(loaded.stop_words(), ["is"]);
+    let _ = std::fs::remove_dir_all(&path);
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/stopwords_4_3_0"
+    );
+    let loaded = engine_ml::StopWordsRemover::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "StopWordsRemover_65578d22f94d");
+    assert_eq!(loaded.stop_words(), ["is"]);
+
+    let ngram = engine_ml::NGram::new()
+        .with_input_col("words")
+        .with_output_col("ngrams");
+    let path = dir("ngram");
+    let _ = std::fs::remove_dir_all(&path);
+    ngram.save(&path).unwrap();
+    let loaded = engine_ml::NGram::load(&path).unwrap();
+    assert_eq!(loaded.n(), 2);
+    let _ = std::fs::remove_dir_all(&path);
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ngram_4_3_0");
+    let loaded = engine_ml::NGram::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "NGram_b1576a76daf4");
+
+    let sql_transformer =
+        engine_ml::SQLTransformer::new("SELECT *, a + b AS c FROM __THIS__").unwrap();
+    let path = dir("sql_transformer");
+    let _ = std::fs::remove_dir_all(&path);
+    sql_transformer.save(&path).unwrap();
+    let loaded = engine_ml::SQLTransformer::load(&path).unwrap();
+    assert_eq!(loaded.statement(), "SELECT *, a + b AS c FROM __THIS__");
+    assert_eq!(loaded.transform_sql("t"), "SELECT *, a + b AS c FROM t");
+    let _ = std::fs::remove_dir_all(&path);
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/sql_transformer_4_3_0"
+    );
+    let loaded = engine_ml::SQLTransformer::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "SQLTransformer_3a5f54d4d653");
+}
