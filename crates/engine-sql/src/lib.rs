@@ -113,6 +113,7 @@ mod spark_time_window;
 mod spark_time_window_rewrite;
 mod spark_timestamp_add_diff;
 mod spark_delta;
+mod spark_file_tables;
 mod spark_iceberg;
 mod spark_timestamp_cast;
 mod spark_timestamp_precision;
@@ -19224,6 +19225,9 @@ impl NativeSession {
         let query = spark_variant_rewrite::rewrite_variant_explode_args(&query).unwrap_or(query);
         let query = spark_call_args::rewrite_call_args(&query).unwrap_or(query);
         let query = spark_typeof::rewrite_integer_literals(&query).unwrap_or(query);
+        let query = spark_file_tables::register_file_tables(self, &query)
+            .await?
+            .unwrap_or(query);
         let rewritten = sql_generator::rewrite_select_generators(&query, registered_map_columns);
         // `SessionState::create_logical_plan` com o dialeto Spark estendido
         // para `<<`, `>>`, `>>>` e `~`.
