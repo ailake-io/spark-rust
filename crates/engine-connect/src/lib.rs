@@ -3162,12 +3162,12 @@ impl ConnectSession {
         }
         let format = write.source.as_deref().unwrap_or("parquet");
         let format = format.to_ascii_lowercase();
-        if !["parquet", "csv", "json", "text", "orc"]
+        if !["parquet", "csv", "json", "text", "orc", "delta"]
             .iter()
             .any(|supported| format == *supported)
         {
             return Err(ConnectError::UnsupportedPlan(format!(
-                "native file writer supports parquet, csv, json, and text; got {format:?}"
+                "native file writer supports parquet, csv, json, text, orc, and delta; got {format:?}"
             )));
         }
 
@@ -3236,6 +3236,39 @@ impl ConnectSession {
             SaveMode::Unspecified | SaveMode::ErrorIfExists => SaveMode::ErrorIfExists,
             mode => mode,
         };
+        if format == "delta" {
+            if !write.options.is_empty() {
+                return Err(ConnectError::UnsupportedPlan(
+                    "native Delta writer does not yet support per-write options".into(),
+                ));
+            }
+            let path_obj = std::path::Path::new(local_path);
+            let exists = path_obj.exists();
+            match mode {
+                SaveMode::ErrorIfExists if exists => {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "output path already exists: {local_path}"
+                    )));
+                }
+                SaveMode::Ignore if exists => return Ok(()),
+                _ => {}
+            }
+            let input = write.input.as_ref().ok_or_else(|| {
+                ConnectError::UnsupportedPlan("WriteOperation has no input relation".into())
+            })?;
+            let query = self.plan_relation(input).await?;
+            let batches = query.collect().await.map_err(ConnectError::Sql)?;
+            self.sql
+                .write_delta_batches(
+                    local_path,
+                    &batches,
+                    &write.partitioning_columns,
+                    mode == SaveMode::Overwrite,
+                )
+                .await
+                .map_err(ConnectError::Sql)?;
+            return Ok(());
+        }
         let path_obj = std::path::Path::new(local_path);
         let exists = path_obj.exists();
         match mode {

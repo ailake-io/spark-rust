@@ -19,6 +19,7 @@ struct AddFile {
 
 #[derive(Default)]
 struct DeltaState {
+    table_id: Option<String>,
     schema_string: Option<String>,
     partition_columns: Vec<String>,
     active: HashMap<String, AddFile>,
@@ -40,6 +41,9 @@ impl DeltaState {
     }
 
     fn apply_metadata(&mut self, value: &serde_json::Value) {
+        if let Some(id) = value.get("id").and_then(|v| v.as_str()) {
+            self.table_id = Some(id.to_string());
+        }
         if let Some(schema) = value.get("schemaString").and_then(|v| v.as_str()) {
             self.schema_string = Some(schema.to_string());
         }
@@ -468,10 +472,10 @@ fn partition_value_scalar(text: Option<&str>, data_type: &DataType) -> Result<Sc
 
 /// Read a Delta table at `root` (local path) using the session context for
 /// the underlying parquet files.
-pub(crate) async fn read_delta_table(
+pub(crate) async fn load_delta_state(
     context: &SessionContext,
     root: &Path,
-) -> Result<(SchemaRef, Vec<RecordBatch>)> {
+) -> Result<(DeltaState, u64)> {
     let log_dir = root.join("_delta_log");
     let mut json_logs: Vec<(u64, PathBuf)> = Vec::new();
     let mut checkpoints: Vec<(u64, PathBuf)> = Vec::new();
@@ -526,7 +530,21 @@ pub(crate) async fn read_delta_table(
             }
         }
     }
+    let next_version = json_logs
+        .iter()
+        .map(|(version, _)| *version)
+        .chain(checkpoints.iter().map(|(version, _)| *version))
+        .max()
+        .map(|version| version + 1)
+        .unwrap_or(0);
+    Ok((state, next_version))
+}
 
+pub(crate) async fn read_delta_table(
+    context: &SessionContext,
+    root: &Path,
+) -> Result<(SchemaRef, Vec<RecordBatch>)> {
+    let (state, _) = load_delta_state(context, root).await?;
     let schema_string = state
         .schema_string
         .clone()
@@ -614,4 +632,545 @@ fn project_to_delta_schema(
     }
     RecordBatch::try_new(schema.clone(), columns)
         .map_err(|error| DataFusionError::Execution(format!("cannot build Delta batch: {error}")))
+}
+
+// ---------------------------------------------------------------------------
+// Delta writing (append / overwrite)
+// ---------------------------------------------------------------------------
+
+fn new_uuid() -> String {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).expect("getrandom available");
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    )
+}
+
+fn arrow_type_to_spark_json(data_type: &DataType) -> serde_json::Value {
+    match data_type {
+        DataType::Boolean => serde_json::json!("boolean"),
+        DataType::Int8 => serde_json::json!("byte"),
+        DataType::Int16 => serde_json::json!("short"),
+        DataType::Int32 => serde_json::json!("integer"),
+        DataType::Int64 => serde_json::json!("long"),
+        DataType::Float32 => serde_json::json!("float"),
+        DataType::Float64 => serde_json::json!("double"),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+            serde_json::json!("string")
+        }
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
+            serde_json::json!("binary")
+        }
+        DataType::FixedSizeBinary(size) => serde_json::json!(format!("fixed[{size}]")),
+        DataType::Date32 | DataType::Date64 => serde_json::json!("date"),
+        DataType::Timestamp(_, None) => serde_json::json!("timestamp_ntz"),
+        DataType::Timestamp(_, Some(_)) => serde_json::json!("timestamp"),
+        DataType::Decimal128(precision, scale) => {
+            serde_json::json!(format!("decimal({precision},{scale})"))
+        }
+        DataType::List(field) => serde_json::json!({
+            "type": "array",
+            "elementType": arrow_type_to_spark_json(field.data_type()),
+            "containsNull": field.is_nullable(),
+        }),
+        DataType::FixedSizeList(field, _) => serde_json::json!({
+            "type": "array",
+            "elementType": arrow_type_to_spark_json(field.data_type()),
+            "containsNull": field.is_nullable(),
+        }),
+        DataType::Map(field, _) => {
+            let DataType::Struct(entries) = field.data_type() else {
+                unreachable!("map entries are struct");
+            };
+            serde_json::json!({
+                "type": "map",
+                "keyType": arrow_type_to_spark_json(entries[0].data_type()),
+                "valueType": arrow_type_to_spark_json(entries[1].data_type()),
+                "valueContainsNull": entries[1].is_nullable(),
+            })
+        }
+        DataType::Struct(fields) => serde_json::json!({
+            "type": "struct",
+            "fields": fields
+                .iter()
+                .map(|field| {
+                    serde_json::json!({
+                        "name": field.name(),
+                        "type": arrow_type_to_spark_json(field.data_type()),
+                        "nullable": field.is_nullable(),
+                        "metadata": {},
+                    })
+                })
+                .collect::<Vec<_>>(),
+        }),
+        other => serde_json::json!(other.to_string()),
+    }
+}
+
+fn arrow_schema_to_spark_json(schema: &Schema) -> String {
+    let fields: Vec<serde_json::Value> = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            serde_json::json!({
+                "name": field.name(),
+                "type": arrow_type_to_spark_json(field.data_type()),
+                "nullable": field.is_nullable(),
+                "metadata": {},
+            })
+        })
+        .collect();
+    serde_json::json!({"type": "struct", "fields": fields}).to_string()
+}
+
+fn scalar_to_partition_string(value: &ScalarValue) -> Result<Option<String>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let casted = value.cast_to(&DataType::Utf8)?;
+    Ok(match casted {
+        ScalarValue::Utf8(Some(text)) => Some(text),
+        _ => None,
+    })
+}
+
+fn urlencode_segment(segment: &str) -> String {
+    let mut encoded = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char)
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
+fn stats_json(batch: &RecordBatch) -> String {
+    let mut min_values = serde_json::Map::new();
+    let mut max_values = serde_json::Map::new();
+    let mut null_counts = serde_json::Map::new();
+    let to_json_value = |scalar: &ScalarValue| -> Option<serde_json::Value> {
+        match scalar {
+            ScalarValue::Boolean(Some(v)) => Some(serde_json::json!(v)),
+            ScalarValue::Int8(Some(v)) => Some(serde_json::json!(v)),
+            ScalarValue::Int16(Some(v)) => Some(serde_json::json!(v)),
+            ScalarValue::Int32(Some(v)) => Some(serde_json::json!(v)),
+            ScalarValue::Int64(Some(v)) => Some(serde_json::json!(v)),
+            ScalarValue::Float32(Some(v)) => Some(serde_json::json!(v)),
+            ScalarValue::Float64(Some(v)) => Some(serde_json::json!(v)),
+            ScalarValue::Utf8(Some(v)) | ScalarValue::Utf8View(Some(v)) => {
+                Some(serde_json::json!(v))
+            }
+            _ => None,
+        }
+    };
+    for field in batch.schema().fields() {
+        let column = batch.column(
+            batch
+                .schema()
+                .index_of(field.name())
+                .expect("field in batch"),
+        );
+        let mut nulls = 0_i64;
+        let mut min: Option<ScalarValue> = None;
+        let mut max: Option<ScalarValue> = None;
+        for row in 0..batch.num_rows() {
+            let scalar = ScalarValue::try_from_array(column, row).expect("row scalar");
+            if scalar.is_null() {
+                nulls += 1;
+                continue;
+            }
+            let replace_min = match (
+                &min,
+                scalar.partial_cmp(&min.clone().unwrap_or(scalar.clone())),
+            ) {
+                (None, _) => true,
+                (Some(current), _) => scalar.partial_cmp(current) == Some(std::cmp::Ordering::Less),
+            };
+            if replace_min {
+                min = Some(scalar.clone());
+            }
+            let replace_max = match (
+                &max,
+                scalar.partial_cmp(&max.clone().unwrap_or(scalar.clone())),
+            ) {
+                (None, _) => true,
+                (Some(current), _) => {
+                    scalar.partial_cmp(current) == Some(std::cmp::Ordering::Greater)
+                }
+            };
+            if replace_max {
+                max = Some(scalar.clone());
+            }
+        }
+        null_counts.insert(field.name().clone(), serde_json::json!(nulls));
+        if let Some(value) = min.as_ref().and_then(to_json_value) {
+            min_values.insert(field.name().clone(), value);
+        }
+        if let Some(value) = max.as_ref().and_then(to_json_value) {
+            max_values.insert(field.name().clone(), value);
+        }
+    }
+    serde_json::json!({
+        "numRecords": batch.num_rows(),
+        "minValues": min_values,
+        "maxValues": max_values,
+        "nullCount": null_counts,
+    })
+    .to_string()
+}
+
+/// Append or overwrite a Delta table at `root` with `batches` (full schema
+/// rows). Existing schema is preserved on overwrite unless the table is new.
+pub(crate) async fn write_delta_table(
+    context: &SessionContext,
+    root: &Path,
+    batches: &[RecordBatch],
+    partition_columns: &[String],
+    overwrite: bool,
+) -> Result<()> {
+    use datafusion::arrow::array::BooleanArray;
+    use datafusion::arrow::compute::filter_record_batch;
+    use parquet::arrow::ArrowWriter;
+    use parquet::basic::Compression;
+    use parquet::file::properties::WriterProperties;
+
+    let log_dir = root.join("_delta_log");
+    let (state, mut next_version) = if log_dir.is_dir() {
+        load_delta_state(context, root).await?
+    } else {
+        (DeltaState::default(), 0)
+    };
+    let is_new_table = state.schema_string.is_none();
+    let schema: SchemaRef = if is_new_table {
+        let Some(first) = batches.first() else {
+            return Err(DataFusionError::Plan(
+                "Delta write requires at least one batch".into(),
+            ));
+        };
+        first.schema()
+    } else {
+        delta_schema_from_string(state.schema_string.as_deref().expect("checked above"))?
+    };
+    for column in partition_columns {
+        if schema.field_with_name(column).is_err() {
+            return Err(DataFusionError::Plan(format!(
+                "Delta partition column {column:?} is not in the schema"
+            )));
+        }
+    }
+
+    // Group rows by partition signature.
+    let mut groups: Vec<(Vec<(String, Option<String>)>, Vec<usize>)> = Vec::new();
+    let mut group_index: HashMap<Vec<(String, Option<String>)>, usize> = HashMap::new();
+    for batch in batches {
+        for row in 0..batch.num_rows() {
+            let mut signature: Vec<(String, Option<String>)> =
+                Vec::with_capacity(partition_columns.len());
+            for column in partition_columns {
+                let index = batch.schema().index_of(column).map_err(|_| {
+                    DataFusionError::Plan(format!(
+                        "Delta batch is missing partition column {column:?}"
+                    ))
+                })?;
+                let scalar = ScalarValue::try_from_array(batch.column(index), row)?;
+                signature.push((column.clone(), scalar_to_partition_string(&scalar)?));
+            }
+            match group_index.get(&signature) {
+                Some(&index) => groups[index].1.push(row),
+                None => {
+                    group_index.insert(signature.clone(), groups.len());
+                    groups.push((signature, vec![row]));
+                }
+            }
+        }
+    }
+
+    std::fs::create_dir_all(root)
+        .map_err(|e| DataFusionError::Execution(format!("cannot create Delta table dir: {e}")))?;
+    std::fs::create_dir_all(&log_dir)
+        .map_err(|e| DataFusionError::Execution(format!("cannot create Delta log dir: {e}")))?;
+    let now_millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let mut actions: Vec<serde_json::Value> = Vec::new();
+    let operation = if overwrite { "WRITE" } else { "WRITE" };
+    actions.push(serde_json::json!({
+        "commitInfo": {
+            "timestamp": now_millis,
+            "operation": operation,
+            "operationParameters": {
+                "mode": if overwrite { "Overwrite" } else { "Append" },
+                "partitionBy": serde_json::to_string(&partition_columns).unwrap_or_default(),
+            },
+            "engineInfo": "spark-rust",
+            "txnId": new_uuid(),
+        }
+    }));
+    if is_new_table {
+        actions.push(serde_json::json!({
+            "protocol": {"minReaderVersion": 1, "minWriterVersion": 2}
+        }));
+        actions.push(serde_json::json!({
+            "metaData": {
+                "id": new_uuid(),
+                "name": serde_json::Value::Null,
+                "description": serde_json::Value::Null,
+                "format": {"provider": "parquet", "options": {}},
+                "schemaString": arrow_schema_to_spark_json(&schema),
+                "partitionColumns": partition_columns,
+                "configuration": {},
+                "createdTime": now_millis,
+            }
+        }));
+    }
+
+    let mut removers: Vec<serde_json::Value> = Vec::new();
+    if overwrite && !is_new_table {
+        for path in &state.order {
+            let Some(add) = state.active.get(path) else {
+                continue;
+            };
+            let mut partition_values = serde_json::Map::new();
+            for (key, value) in &add.partition_values {
+                partition_values.insert(
+                    key.clone(),
+                    value.as_ref().map_or(serde_json::Value::Null, |v| {
+                        serde_json::Value::String(v.clone())
+                    }),
+                );
+            }
+            removers.push(serde_json::json!({
+                "remove": {
+                    "path": path,
+                    "dataChange": true,
+                    "deletionTimestamp": now_millis,
+                    "extendedFileMetadata": true,
+                    "partitionValues": partition_values,
+                }
+            }));
+        }
+    }
+
+    let mut add_actions: Vec<serde_json::Value> = Vec::new();
+    let mut batch_offset = 0_usize;
+    for (signature, rows) in &groups {
+        let mut mask: Vec<bool> = vec![false; batches.iter().map(|b| b.num_rows()).sum()];
+        for &row in rows {
+            mask[batch_offset + row] = true;
+        }
+        let _ = mask;
+        // Rows come from possibly several batches; filter per batch below.
+        let _ = &signature;
+        break;
+    }
+    // Per-batch filtering keeps row indices local to each batch.
+    let mut global_row = 0_usize;
+    let signature_of_row =
+        |batch: &RecordBatch, row: usize| -> Result<Vec<(String, Option<String>)>> {
+            let mut signature = Vec::with_capacity(partition_columns.len());
+            for column in partition_columns {
+                let index = batch
+                    .schema()
+                    .index_of(column)
+                    .expect("partition column validated");
+                let scalar = ScalarValue::try_from_array(batch.column(index), row)?;
+                signature.push((column.clone(), scalar_to_partition_string(&scalar)?));
+            }
+            Ok(signature)
+        };
+    let mut group_rows: HashMap<Vec<(String, Option<String>)>, Vec<(usize, usize)>> =
+        HashMap::new();
+    for (batch_index, batch) in batches.iter().enumerate() {
+        for row in 0..batch.num_rows() {
+            let signature = signature_of_row(batch, row)?;
+            group_rows
+                .entry(signature)
+                .or_default()
+                .push((batch_index, row));
+        }
+        global_row += batch.num_rows();
+    }
+    let _ = global_row;
+    let mut signatures: Vec<Vec<(String, Option<String>)>> = group_rows.keys().cloned().collect();
+    signatures.sort();
+    for signature in &signatures {
+        let members = &group_rows[signature];
+        let mut partition_dir = root.to_path_buf();
+        for (column, value) in signature {
+            let segment = format!(
+                "{}={}",
+                column,
+                urlencode_segment(value.as_deref().unwrap_or("__HIVE_DEFAULT_PARTITION__"))
+            );
+            partition_dir.push(segment);
+        }
+        std::fs::create_dir_all(&partition_dir).map_err(|e| {
+            DataFusionError::Execution(format!("cannot create Delta partition dir: {e}"))
+        })?;
+        let file_name = format!(
+            "part-00000-{}-c000.snappy.parquet",
+            new_uuid().replace('-', "")
+        );
+        let relative_path = partition_dir
+            .strip_prefix(root)
+            .unwrap_or(&partition_dir)
+            .join(&file_name)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let relative_encoded = relative_path
+            .split('/')
+            .map(urlencode_segment)
+            .collect::<Vec<_>>()
+            .join("/");
+        let file_path = partition_dir.join(&file_name);
+        let mut written_batches: Vec<RecordBatch> = Vec::new();
+        for (batch_index, _) in members.iter().map(|(batch_index, _)| (*batch_index, ())) {
+            match written_batches.iter().position(|_| false) {
+                _ => {}
+            }
+            let _ = batch_index;
+        }
+        // Materialize this partition's rows batch by batch.
+        let mut by_batch: HashMap<usize, Vec<bool>> = HashMap::new();
+        for (batch_index, row) in members {
+            let entry = by_batch.entry(*batch_index).or_default();
+            if entry.is_empty() {
+                entry.resize(batches[*batch_index].num_rows(), false);
+            }
+            entry[*row] = true;
+        }
+        let mut total_rows = 0_usize;
+        let mut first_batch: Option<RecordBatch> = None;
+        for (batch_index, mask) in &by_batch {
+            let mask_array = BooleanArray::from(mask.clone());
+            let filtered =
+                filter_record_batch(&batches[*batch_index], &mask_array).map_err(|error| {
+                    DataFusionError::Execution(format!("cannot filter Delta partition: {error}"))
+                })?;
+            total_rows += filtered.num_rows();
+            match &mut first_batch {
+                None => first_batch = Some(filtered),
+                Some(accumulated) => {
+                    let first = accumulated.clone();
+                    *accumulated = datafusion::arrow::compute::concat_batches(
+                        &first.schema(),
+                        &[first, filtered],
+                    )
+                    .map_err(|error| {
+                        DataFusionError::Execution(format!("cannot concat Delta batches: {error}"))
+                    })?;
+                }
+            }
+        }
+        let partition_batch = first_batch
+            .ok_or_else(|| DataFusionError::Plan("Delta partition group has no rows".into()))?;
+        let schema_for_write = partition_batch.schema();
+        let file = std::fs::File::create(&file_path).map_err(|error| {
+            DataFusionError::Execution(format!("cannot create Delta data file: {error}"))
+        })?;
+        let props = WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .build();
+        let mut writer = ArrowWriter::try_new(file, schema_for_write.clone(), Some(props))
+            .map_err(|error| {
+                DataFusionError::Execution(format!("cannot create Delta parquet writer: {error}"))
+            })?;
+        writer.write(&partition_batch).map_err(|error| {
+            DataFusionError::Execution(format!("cannot write Delta parquet: {error}"))
+        })?;
+        writer.close().map_err(|error| {
+            DataFusionError::Execution(format!("cannot close Delta parquet writer: {error}"))
+        })?;
+        let size = std::fs::metadata(&file_path)
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+        let mut partition_values = serde_json::Map::new();
+        for (column, value) in signature {
+            partition_values.insert(
+                column.clone(),
+                value.as_ref().map_or(serde_json::Value::Null, |v| {
+                    serde_json::Value::String(v.clone())
+                }),
+            );
+        }
+        add_actions.push(serde_json::json!({
+            "add": {
+                "path": relative_encoded,
+                "partitionValues": partition_values,
+                "size": size,
+                "modificationTime": now_millis,
+                "dataChange": true,
+                "stats": stats_json(&partition_batch),
+                "tags": null,
+                "baseRowId": null,
+                "defaultRowCommitVersion": null,
+                "clusteringProvider": null,
+            }
+        }));
+        let _ = total_rows;
+    }
+
+    actions.extend(removers);
+    actions.extend(add_actions);
+    let content = actions
+        .iter()
+        .map(|action| action.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+
+    // Atomic commit: hard-link a temp log file into place, retrying the
+    // next version on contention.
+    for _attempt in 0..16 {
+        let version = next_version;
+        let tmp_path = log_dir.join(format!(
+            "{version:020}.json.tmp-{}",
+            new_uuid().replace('-', "")
+        ));
+        std::fs::write(&tmp_path, &content)
+            .map_err(|e| DataFusionError::Execution(format!("cannot write Delta log: {e}")))?;
+        let final_path = log_dir.join(format!("{version:020}.json"));
+        match std::fs::hard_link(&tmp_path, &final_path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&tmp_path);
+                next_version += 1;
+                continue;
+            }
+            Err(error) => {
+                return Err(DataFusionError::Execution(format!(
+                    "cannot commit Delta log: {error}"
+                )));
+            }
+        }
+    }
+    Err(DataFusionError::Execution(
+        "cannot commit Delta log after retries".into(),
+    ))
 }

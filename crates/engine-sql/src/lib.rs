@@ -18545,6 +18545,24 @@ impl NativeSession {
         self.read_batches(schema, vec![batches])
     }
 
+    /// Append to or overwrite a Delta Lake table directory.
+    pub async fn write_delta_batches(
+        &self,
+        path: &str,
+        batches: &[RecordBatch],
+        partition_columns: &[String],
+        overwrite: bool,
+    ) -> Result<()> {
+        spark_delta::write_delta_table(
+            &self.context,
+            std::path::Path::new(path),
+            batches,
+            partition_columns,
+            overwrite,
+        )
+        .await
+    }
+
     /// Read an AI-Lake file (Parquet data + embedded HNSW index section).
     pub async fn read_ailake(&self, path: &str) -> Result<NativeQuery> {
         let (schema, batches) =
