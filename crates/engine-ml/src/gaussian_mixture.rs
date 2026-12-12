@@ -56,6 +56,7 @@ pub enum GaussianMixtureError {
     },
     SingularCovariance,
     NonFiniteResult,
+    Persistence(String),
 }
 impl fmt::Display for GaussianMixtureError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -248,6 +249,10 @@ impl GaussianMixture {
             last_ll = ll;
         }
         Ok(GaussianMixtureModel {
+            uid: crate::string_indexer::generate_ml_uid("GaussianMixture"),
+            features_col: "features".to_string(),
+            prediction_col: "prediction".to_string(),
+            seed: config.seed,
             weights: mix,
             means,
             covariances: covs,
@@ -260,6 +265,10 @@ impl GaussianMixture {
 
 #[derive(Clone, Debug)]
 pub struct GaussianMixtureModel {
+    uid: String,
+    features_col: String,
+    prediction_col: String,
+    seed: u64,
     weights: Vec<f64>,
     means: Vec<Vec<f64>>,
     covariances: Vec<Vec<f64>>,
@@ -287,6 +296,594 @@ impl GaussianMixtureModel {
     }
     pub fn iterations(&self) -> usize {
         self.iterations
+    }
+
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    pub fn features_col(&self) -> &str {
+        &self.features_col
+    }
+
+    pub fn prediction_col(&self) -> &str {
+        &self.prediction_col
+    }
+
+    pub fn with_columns(
+        mut self,
+        features_col: impl Into<String>,
+        prediction_col: impl Into<String>,
+    ) -> Self {
+        self.features_col = features_col.into();
+        self.prediction_col = prediction_col.into();
+        self
+    }
+
+    /// Write in Spark 4.3.0's `GaussianMixtureModel` layout: `weights`
+    /// array<double>, `mus` array<VectorUDT> and `sigmas`
+    /// array<MatrixUDT> (full covariances, column-major values) columns.
+    /// Spark 4.3 supports full covariance only; diagonal models are
+    /// written as equivalent full matrices.
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), GaussianMixtureError> {
+        use arrow::array::{
+            ArrayRef, BooleanArray, Float64Array, Int8Array, Int32Array, ListArray, StructArray,
+        };
+        use arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::WriterProperties;
+        use std::sync::Arc;
+
+        let root = path.as_ref();
+        let k = self.weights.len();
+        let mut param_map = serde_json::Map::new();
+        param_map.insert(
+            "featuresCol".to_string(),
+            serde_json::Value::String(self.features_col.clone()),
+        );
+        param_map.insert("k".to_string(), serde_json::json!(k as i64));
+        param_map.insert(
+            "predictionCol".to_string(),
+            serde_json::Value::String(self.prediction_col.clone()),
+        );
+        param_map.insert("seed".to_string(), serde_json::json!(self.seed as i64));
+        let mut default_map = serde_json::Map::new();
+        default_map.insert("aggregationDepth".to_string(), serde_json::json!(2_i64));
+        default_map.insert(
+            "featuresCol".to_string(),
+            serde_json::Value::String("features".to_string()),
+        );
+        default_map.insert("k".to_string(), serde_json::json!(2_i64));
+        default_map.insert("maxIter".to_string(), serde_json::json!(100_i64));
+        default_map.insert(
+            "predictionCol".to_string(),
+            serde_json::Value::String("prediction".to_string()),
+        );
+        default_map.insert(
+            "probabilityCol".to_string(),
+            serde_json::Value::String("probability".to_string()),
+        );
+        default_map.insert("seed".to_string(), serde_json::json!(self.seed as i64));
+        default_map.insert("tol".to_string(), serde_json::json!(0.01_f64));
+        crate::spark_ml_write_metadata(
+            root,
+            "org.apache.spark.ml.clustering.GaussianMixtureModel",
+            &self.uid,
+            param_map,
+            default_map,
+        )
+        .map_err(GaussianMixtureError::Persistence)?;
+
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir)
+            .map_err(|e| GaussianMixtureError::Persistence(format!("create data dir: {e}")))?;
+
+        let dimension = self.means.first().map(|mean| mean.len()).unwrap_or(0);
+        let list_offsets = |count: usize| {
+            OffsetBuffer::new(ScalarBuffer::new(vec![0_i32, count as i32].into(), 0, 2))
+        };
+        let multi_f64_list = |rows: &[Vec<f64>]| {
+            let mut flat: Vec<f64> = Vec::new();
+            let mut offsets: Vec<i32> = vec![0];
+            for row in rows {
+                flat.extend_from_slice(row);
+                offsets.push(flat.len() as i32);
+            }
+            ListArray::new(
+                Arc::new(Field::new("element", DataType::Float64, false)),
+                OffsetBuffer::new(ScalarBuffer::new(offsets.into(), 0, rows.len() + 1)),
+                Arc::new(Float64Array::from(flat)) as ArrayRef,
+                None,
+            )
+        };
+        let null_i32_lists = |rows: usize| {
+            ListArray::new(
+                Arc::new(Field::new("element", DataType::Int32, false)),
+                OffsetBuffer::new(ScalarBuffer::new(vec![0_i32; rows + 1].into(), 0, rows + 1)),
+                Arc::new(Int32Array::from(Vec::<i32>::new())) as ArrayRef,
+                Some(NullBuffer::new(BooleanBuffer::from(vec![false; rows]))),
+            )
+        };
+        let vector_fields: Vec<Field> = vec![
+            Field::new("type", DataType::Int8, false),
+            Field::new("size", DataType::Int32, true),
+            Field::new(
+                "indices",
+                DataType::List(Arc::new(Field::new("element", DataType::Int32, false))),
+                true,
+            ),
+            Field::new(
+                "values",
+                DataType::List(Arc::new(Field::new("element", DataType::Float64, false))),
+                true,
+            ),
+        ];
+        let matrix_fields: Vec<Field> = vec![
+            Field::new("type", DataType::Int8, false),
+            Field::new("numRows", DataType::Int32, false),
+            Field::new("numCols", DataType::Int32, false),
+            Field::new(
+                "colPtrs",
+                DataType::List(Arc::new(Field::new("element", DataType::Int32, false))),
+                true,
+            ),
+            Field::new(
+                "rowIndices",
+                DataType::List(Arc::new(Field::new("element", DataType::Int32, false))),
+                true,
+            ),
+            Field::new(
+                "values",
+                DataType::List(Arc::new(Field::new("element", DataType::Float64, false))),
+                true,
+            ),
+            Field::new("isTransposed", DataType::Boolean, false),
+        ];
+        let vector_sql = serde_json::json!({
+            "type": "struct",
+            "fields": [
+                {"name": "type", "type": "byte", "nullable": false, "metadata": {}},
+                {"name": "size", "type": "integer", "nullable": true, "metadata": {}},
+                {"name": "indices", "type": {"type": "array", "elementType": "integer", "containsNull": false}, "nullable": true, "metadata": {}},
+                {"name": "values", "type": {"type": "array", "elementType": "double", "containsNull": false}, "nullable": true, "metadata": {}}
+            ]
+        });
+        let matrix_sql = serde_json::json!({
+            "type": "struct",
+            "fields": [
+                {"name": "type", "type": "byte", "nullable": false, "metadata": {}},
+                {"name": "numRows", "type": "integer", "nullable": false, "metadata": {}},
+                {"name": "numCols", "type": "integer", "nullable": false, "metadata": {}},
+                {"name": "colPtrs", "type": {"type": "array", "elementType": "integer", "containsNull": false}, "nullable": true, "metadata": {}},
+                {"name": "rowIndices", "type": {"type": "array", "elementType": "integer", "containsNull": false}, "nullable": true, "metadata": {}},
+                {"name": "values", "type": {"type": "array", "elementType": "double", "containsNull": false}, "nullable": true, "metadata": {}},
+                {"name": "isTransposed", "type": "boolean", "nullable": false, "metadata": {}}
+            ]
+        });
+        let row_metadata = serde_json::json!({
+            "type": "struct",
+            "fields": [
+                {"name": "weights", "type": {"type": "array", "elementType": "double", "containsNull": false}, "nullable": true, "metadata": {}},
+                {
+                    "name": "mus",
+                    "type": {"type": "array", "elementType": {"type": "udt", "class": "org.apache.spark.mllib.linalg.VectorUDT", "pyClass": "pyspark.mllib.linalg.VectorUDT", "sqlType": vector_sql}, "containsNull": true},
+                    "nullable": true,
+                    "metadata": {}
+                },
+                {
+                    "name": "sigmas",
+                    "type": {"type": "array", "elementType": {"type": "udt", "class": "org.apache.spark.mllib.linalg.MatrixUDT", "pyClass": "pyspark.mllib.linalg.MatrixUDT", "sqlType": matrix_sql}, "containsNull": true},
+                    "nullable": true,
+                    "metadata": {}
+                }
+            ]
+        });
+        let mut schema_metadata = std::collections::HashMap::new();
+        schema_metadata.insert("org.apache.spark.version".to_string(), "4.3.0".to_string());
+        schema_metadata.insert(
+            "org.apache.spark.sql.parquet.row.metadata".to_string(),
+            row_metadata.to_string(),
+        );
+        let fields = vec![
+            Field::new(
+                "weights",
+                DataType::List(Arc::new(Field::new("element", DataType::Float64, false))),
+                true,
+            ),
+            Field::new(
+                "mus",
+                DataType::List(Arc::new(Field::new(
+                    "element",
+                    DataType::Struct(vector_fields.clone().into()),
+                    true,
+                ))),
+                true,
+            ),
+            Field::new(
+                "sigmas",
+                DataType::List(Arc::new(Field::new(
+                    "element",
+                    DataType::Struct(matrix_fields.clone().into()),
+                    true,
+                ))),
+                true,
+            ),
+        ];
+        let schema = Schema::new_with_metadata(fields, schema_metadata);
+
+        let weights = ListArray::new(
+            Arc::new(Field::new("element", DataType::Float64, false)),
+            list_offsets(k),
+            Arc::new(Float64Array::from(self.weights.clone())) as ArrayRef,
+            None,
+        );
+        let mus_struct = StructArray::new(
+            vector_fields.clone().into(),
+            vec![
+                Arc::new(Int8Array::from(vec![1_i8; k])) as ArrayRef,
+                Arc::new(Int32Array::new_null(k)) as ArrayRef,
+                Arc::new(null_i32_lists(k)) as ArrayRef,
+                Arc::new(multi_f64_list(&self.means)) as ArrayRef,
+            ],
+            None,
+        );
+        let mus = ListArray::new(
+            Arc::new(Field::new(
+                "element",
+                DataType::Struct(vector_fields.clone().into()),
+                true,
+            )),
+            list_offsets(k),
+            Arc::new(mus_struct) as ArrayRef,
+            None,
+        );
+        // Covariances are stored row-major; Spark writes column-major values.
+        let sigma_rows: Vec<Vec<f64>> = self
+            .covariances
+            .iter()
+            .map(|cov| {
+                let mut values = vec![0.0_f64; dimension * dimension];
+                for row in 0..dimension {
+                    for col in 0..dimension {
+                        values[col * dimension + row] = cov[row * dimension + col];
+                    }
+                }
+                values
+            })
+            .collect();
+        let sigmas_struct = StructArray::new(
+            matrix_fields.clone().into(),
+            vec![
+                Arc::new(Int8Array::from(vec![1_i8; k])) as ArrayRef,
+                Arc::new(Int32Array::from(vec![dimension as i32; k])) as ArrayRef,
+                Arc::new(Int32Array::from(vec![dimension as i32; k])) as ArrayRef,
+                Arc::new(null_i32_lists(k)) as ArrayRef,
+                Arc::new(null_i32_lists(k)) as ArrayRef,
+                Arc::new(multi_f64_list(&sigma_rows)) as ArrayRef,
+                Arc::new(BooleanArray::from(vec![false; k])) as ArrayRef,
+            ],
+            None,
+        );
+        let sigmas = ListArray::new(
+            Arc::new(Field::new(
+                "element",
+                DataType::Struct(matrix_fields.clone().into()),
+                true,
+            )),
+            list_offsets(k),
+            Arc::new(sigmas_struct) as ArrayRef,
+            None,
+        );
+        let batch = RecordBatch::try_new(
+            Arc::new(schema.clone()),
+            vec![
+                Arc::new(weights) as ArrayRef,
+                Arc::new(mus) as ArrayRef,
+                Arc::new(sigmas) as ArrayRef,
+            ],
+        )
+        .map_err(|e| GaussianMixtureError::Persistence(format!("build data batch: {e}")))?;
+        let data_path =
+            data_dir.join("part-00000-00000000-0000-0000-0000-000000000000-c000.parquet");
+        let file = std::fs::File::create(&data_path)
+            .map_err(|e| GaussianMixtureError::Persistence(format!("create data file: {e}")))?;
+        let writer_properties = WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![
+                parquet::file::metadata::KeyValue::new(
+                    "org.apache.spark.version".to_string(),
+                    Some("4.3.0".to_string()),
+                ),
+                parquet::file::metadata::KeyValue::new(
+                    "org.apache.spark.sql.parquet.row.metadata".to_string(),
+                    Some(row_metadata.to_string()),
+                ),
+            ]))
+            .build();
+        let mut writer = ArrowWriter::try_new(file, Arc::new(schema), Some(writer_properties))
+            .map_err(|e| {
+                GaussianMixtureError::Persistence(format!("create parquet writer: {e}"))
+            })?;
+        writer
+            .write(&batch)
+            .map_err(|e| GaussianMixtureError::Persistence(format!("write parquet: {e}")))?;
+        writer
+            .close()
+            .map_err(|e| GaussianMixtureError::Persistence(format!("close parquet writer: {e}")))?;
+        std::fs::write(data_dir.join("_SUCCESS"), [])
+            .map_err(|e| GaussianMixtureError::Persistence(format!("write _SUCCESS: {e}")))?;
+        Ok(())
+    }
+
+    /// Load a model written by Spark 4.3.0 (or by `save` above). Spark 4.3
+    /// models are full-covariance; log-likelihood/iterations are not
+    /// persisted and load as zero.
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, GaussianMixtureError> {
+        use arrow::array::{Array, Float64Array, Int8Array, Int32Array, ListArray, StructArray};
+
+        let root = path.as_ref();
+        let (uid, params) = crate::spark_ml_read_metadata(
+            root,
+            "org.apache.spark.ml.clustering.GaussianMixtureModel",
+        )
+        .map_err(GaussianMixtureError::Persistence)?;
+        let text = |key: &str| params.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        let data_dir = root.join("data");
+        let mut data_files: Vec<_> = std::fs::read_dir(&data_dir)
+            .map_err(|e| GaussianMixtureError::Persistence(format!("read data dir: {e}")))?
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension().is_some_and(|ext| ext == "parquet")
+                    && path
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("part-"))
+            })
+            .collect();
+        data_files.sort();
+        let data_path = data_files.first().ok_or_else(|| {
+            GaussianMixtureError::Persistence("no data part file found".to_string())
+        })?;
+        let file = std::fs::File::open(data_path)
+            .map_err(|e| GaussianMixtureError::Persistence(format!("open data file: {e}")))?;
+        let reader =
+            parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+                .map_err(|e| GaussianMixtureError::Persistence(format!("open parquet: {e}")))?;
+        let batch = reader
+            .build()
+            .map_err(|e| GaussianMixtureError::Persistence(format!("build parquet reader: {e}")))?
+            .next()
+            .ok_or_else(|| GaussianMixtureError::Persistence("no data rows".to_string()))?
+            .map_err(|e| GaussianMixtureError::Persistence(format!("read parquet: {e}")))?;
+        if batch.num_rows() == 0 {
+            return Err(GaussianMixtureError::Persistence(
+                "no data rows".to_string(),
+            ));
+        }
+        let column = |name: &str| -> Result<arrow::array::ArrayRef, GaussianMixtureError> {
+            let index = batch
+                .schema()
+                .index_of(name)
+                .map_err(|e| GaussianMixtureError::Persistence(format!("missing {name}: {e}")))?;
+            Ok(batch.column(index).clone())
+        };
+        let weights_array = column("weights")?;
+        let weights_list = weights_array
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .ok_or_else(|| {
+                GaussianMixtureError::Persistence("weights is not a list".to_string())
+            })?;
+        let weights_values = weights_list.value(0);
+        let weights = weights_values
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .ok_or_else(|| {
+                GaussianMixtureError::Persistence("weights entries are not Float64".to_string())
+            })?
+            .values()
+            .to_vec();
+        let k = weights.len();
+
+        let mus_array = column("mus")?;
+        let mus_list = mus_array
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .ok_or_else(|| GaussianMixtureError::Persistence("mus is not a list".to_string()))?;
+        let mus_struct = mus_list
+            .value(0)
+            .as_any()
+            .downcast_ref::<arrow::array::StructArray>()
+            .ok_or_else(|| {
+                GaussianMixtureError::Persistence("mus entries are not structs".to_string())
+            })?
+            .clone();
+        let mus_kinds = mus_struct
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int8Array>()
+            .ok_or_else(|| GaussianMixtureError::Persistence("mu type is not Int8".to_string()))?;
+        let mus_values_list = mus_struct
+            .column(3)
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .ok_or_else(|| {
+                GaussianMixtureError::Persistence("mu values is not a list".to_string())
+            })?;
+        let mut means: Vec<Vec<f64>> = Vec::with_capacity(k);
+        for component in 0..k {
+            let values_array = mus_values_list.value(component);
+            let values = values_array
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or_else(|| {
+                    GaussianMixtureError::Persistence("mu values are not Float64".to_string())
+                })?
+                .values()
+                .to_vec();
+            if mus_kinds.value(component) == 1 {
+                means.push(values);
+            } else {
+                let size = mus_struct
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .ok_or_else(|| {
+                        GaussianMixtureError::Persistence("mu size is not Int32".to_string())
+                    })?
+                    .value(component) as usize;
+                let indices_list = mus_struct
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<ListArray>()
+                    .ok_or_else(|| {
+                        GaussianMixtureError::Persistence("mu indices is not a list".to_string())
+                    })?;
+                let indices_array = indices_list.value(component);
+                let indices = indices_array
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .ok_or_else(|| {
+                        GaussianMixtureError::Persistence("mu indices are not Int32".to_string())
+                    })?;
+                let mut dense = vec![0.0_f64; size];
+                for (position, &value) in values.iter().enumerate() {
+                    dense[indices.value(position) as usize] = value;
+                }
+                means.push(dense);
+            }
+        }
+        let dimension = means.first().map(|mean| mean.len()).unwrap_or(0);
+
+        let sigmas_array = column("sigmas")?;
+        let sigmas_list = sigmas_array
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .ok_or_else(|| GaussianMixtureError::Persistence("sigmas is not a list".to_string()))?;
+        let sigmas_struct = sigmas_list
+            .value(0)
+            .as_any()
+            .downcast_ref::<arrow::array::StructArray>()
+            .ok_or_else(|| {
+                GaussianMixtureError::Persistence("sigmas entries are not structs".to_string())
+            })?
+            .clone();
+        let sigma_types = sigmas_struct
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int8Array>()
+            .ok_or_else(|| {
+                GaussianMixtureError::Persistence("sigma type is not Int8".to_string())
+            })?;
+        let sigma_values_list = sigmas_struct
+            .column(5)
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .ok_or_else(|| {
+                GaussianMixtureError::Persistence("sigma values is not a list".to_string())
+            })?;
+        let mut covariances: Vec<Vec<f64>> = Vec::with_capacity(k);
+        for component in 0..k {
+            let values_array = sigma_values_list.value(component);
+            let values = values_array
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or_else(|| {
+                    GaussianMixtureError::Persistence("sigma values are not Float64".to_string())
+                })?
+                .values()
+                .to_vec();
+            if sigma_types.value(component) == 1 {
+                // Column-major dense values -> row-major covariance.
+                let mut row_major = vec![0.0_f64; dimension * dimension];
+                for row in 0..dimension {
+                    for col in 0..dimension {
+                        row_major[row * dimension + col] = values[col * dimension + row];
+                    }
+                }
+                covariances.push(row_major);
+            } else {
+                let num_rows = sigmas_struct
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .ok_or_else(|| {
+                        GaussianMixtureError::Persistence("sigma numRows is not Int32".to_string())
+                    })?
+                    .value(component) as usize;
+                let num_cols = sigmas_struct
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .ok_or_else(|| {
+                        GaussianMixtureError::Persistence("sigma numCols is not Int32".to_string())
+                    })?
+                    .value(component) as usize;
+                let col_ptrs_list = sigmas_struct
+                    .column(3)
+                    .as_any()
+                    .downcast_ref::<ListArray>()
+                    .ok_or_else(|| {
+                        GaussianMixtureError::Persistence("sigma colPtrs is not a list".to_string())
+                    })?;
+                let row_indices_list = sigmas_struct
+                    .column(4)
+                    .as_any()
+                    .downcast_ref::<ListArray>()
+                    .ok_or_else(|| {
+                        GaussianMixtureError::Persistence(
+                            "sigma rowIndices is not a list".to_string(),
+                        )
+                    })?;
+                let col_ptrs_array = col_ptrs_list.value(component);
+                let col_ptrs = col_ptrs_array
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .ok_or_else(|| {
+                        GaussianMixtureError::Persistence("sigma colPtrs are not Int32".to_string())
+                    })?
+                    .values()
+                    .to_vec();
+                let row_indices_array = row_indices_list.value(component);
+                let row_indices = row_indices_array
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .ok_or_else(|| {
+                        GaussianMixtureError::Persistence(
+                            "sigma rowIndices are not Int32".to_string(),
+                        )
+                    })?
+                    .values()
+                    .to_vec();
+                let mut row_major = vec![0.0_f64; num_rows * num_cols];
+                for col in 0..num_cols {
+                    let start = col_ptrs[col] as usize;
+                    let end = col_ptrs[col + 1] as usize;
+                    for position in start..end {
+                        row_major[row_indices[position] as usize * num_cols + col] =
+                            values[position];
+                    }
+                }
+                covariances.push(row_major);
+            }
+        }
+        Ok(Self {
+            uid: if uid.is_empty() {
+                crate::string_indexer::generate_ml_uid("GaussianMixture")
+            } else {
+                uid
+            },
+            features_col: text("featuresCol").unwrap_or_else(|| "features".to_string()),
+            prediction_col: text("predictionCol").unwrap_or_else(|| "prediction".to_string()),
+            seed: params.get("seed").and_then(|v| v.as_i64()).unwrap_or(0) as u64,
+            weights,
+            means,
+            covariances,
+            covariance: GaussianCovariance::Full,
+            log_likelihood: 0.0,
+            iterations: 0,
+        })
     }
     pub fn predict_probability(&self, vector: &MlVector) -> Result<Vec<f64>, GaussianMixtureError> {
         let x = vector.to_dense();

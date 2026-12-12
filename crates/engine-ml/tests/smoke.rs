@@ -1,12 +1,12 @@
 //! Smoke tests for core engine-ml APIs (previously zero test coverage).
 
 use engine_ml::{
-    Binarizer, CountVectorizer, ElementwiseProduct, HashingTF, HashingTerm, IDF,
-    ImputationStrategy, Imputer, IndexToString, KMeans, KMeansConfig, LinearRegression,
-    LogisticRegression, LogisticRegressionConfig, MaxAbsScaler, MinMaxScaler, MlVector, NaiveBayes,
-    NaiveBayesConfig, Normalizer, OneHotEncoder, OneHotEncoderHandleInvalid, PCA, RobustScaler,
-    SparseVector, StandardScaler, StringIndexer, StringIndexerHandleInvalid, VectorAssembler,
-    VectorAssemblerHandleInvalid, VectorAssemblerValue, VectorIndexer,
+    Binarizer, CountVectorizer, ElementwiseProduct, GaussianMixture, GaussianMixtureConfig,
+    HashingTF, HashingTerm, IDF, ImputationStrategy, Imputer, IndexToString, KMeans, KMeansConfig,
+    LinearRegression, LogisticRegression, LogisticRegressionConfig, MaxAbsScaler, MinMaxScaler,
+    MlVector, NaiveBayes, NaiveBayesConfig, Normalizer, OneHotEncoder, OneHotEncoderHandleInvalid,
+    PCA, RobustScaler, SparseVector, StandardScaler, StringIndexer, StringIndexerHandleInvalid,
+    VectorAssembler, VectorAssemblerHandleInvalid, VectorAssemblerValue, VectorIndexer,
 };
 
 fn dense(values: &[f64]) -> MlVector {
@@ -703,6 +703,50 @@ fn logistic_regression_persistence_round_trip_and_spark_fixture() {
     }
     assert_eq!(loaded.predict(&dense(&[1.0, 2.0])).unwrap(), 0.0);
     assert_eq!(loaded.predict(&dense(&[8.0, 9.0])).unwrap(), 1.0);
+}
+
+#[test]
+fn gaussian_mixture_persistence_round_trip_and_spark_fixture() {
+    let points = [
+        dense(&[0.0, 0.0]),
+        dense(&[0.1, 0.2]),
+        dense(&[0.2, 0.1]),
+        dense(&[0.0, 0.3]),
+        dense(&[10.0, 10.0]),
+        dense(&[10.1, 10.2]),
+        dense(&[10.2, 10.1]),
+        dense(&[10.0, 10.3]),
+    ];
+    let config = GaussianMixtureConfig {
+        seed: 42,
+        ..Default::default()
+    };
+    let fitted = GaussianMixture::fit(&points, config).unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "spark_rust_gaussian_mixture_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::GaussianMixtureModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(loaded.weights(), fitted.weights());
+    assert_eq!(loaded.means(), fitted.means());
+    assert_eq!(loaded.covariances(), fitted.covariances());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/gaussian_mixture_4_3_0"
+    );
+    let loaded = engine_ml::GaussianMixtureModel::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "GaussianMixture_a7879af28716");
+    assert_eq!(loaded.weights().len(), 2);
+    assert!((loaded.weights()[0] - 0.5017602919398547).abs() < 1e-12);
+    assert!((loaded.means()[0][0] - 4.986160649827303).abs() < 1e-9);
+    assert!((loaded.means()[1][1] - 5.239468057389896).abs() < 1e-9);
+    assert_eq!(loaded.covariances()[0].len(), 4);
+    assert!((loaded.covariances()[0][0] - 24.99917141352821).abs() < 1e-9);
 }
 
 #[test]
