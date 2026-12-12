@@ -3,9 +3,10 @@
 use engine_ml::{
     Binarizer, CountVectorizer, ElementwiseProduct, HashingTF, HashingTerm, IDF,
     ImputationStrategy, Imputer, IndexToString, KMeans, KMeansConfig, LinearRegression,
-    MaxAbsScaler, MinMaxScaler, MlVector, Normalizer, OneHotEncoder, OneHotEncoderHandleInvalid,
-    PCA, RobustScaler, SparseVector, StandardScaler, StringIndexer, StringIndexerHandleInvalid,
-    VectorAssembler, VectorAssemblerHandleInvalid, VectorAssemblerValue, VectorIndexer,
+    MaxAbsScaler, MinMaxScaler, MlVector, NaiveBayes, NaiveBayesConfig, Normalizer, OneHotEncoder,
+    OneHotEncoderHandleInvalid, PCA, RobustScaler, SparseVector, StandardScaler, StringIndexer,
+    StringIndexerHandleInvalid, VectorAssembler, VectorAssemblerHandleInvalid,
+    VectorAssemblerValue, VectorIndexer,
 };
 
 fn dense(values: &[f64]) -> MlVector {
@@ -598,6 +599,63 @@ fn linear_regression_persistence_round_trip_and_spark_fixture() {
     }
     let prediction = loaded.predict(&dense(&[1.0, 2.0])).unwrap();
     assert!((prediction - 3.0).abs() < 1e-9, "{prediction}");
+}
+
+#[test]
+fn naive_bayes_persistence_round_trip_and_spark_fixture() {
+    let samples = [
+        dense(&[1.0, 2.0]),
+        dense(&[2.0, 1.0]),
+        dense(&[8.0, 9.0]),
+        dense(&[9.0, 8.0]),
+    ];
+    let labels = [0.0, 0.0, 1.0, 1.0];
+    let fitted = NaiveBayes::fit(
+        &samples,
+        &labels,
+        NaiveBayesConfig::new().with_smoothing(0.5).unwrap(),
+    )
+    .unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "spark_rust_naive_bayes_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::NaiveBayesModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(loaded.log_priors(), fitted.log_priors());
+    assert_eq!(
+        loaded.log_feature_probabilities(),
+        fitted.log_feature_probabilities()
+    );
+    assert_eq!(
+        loaded.predict(&samples[0]).unwrap(),
+        fitted.predict(&samples[0]).unwrap()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/naive_bayes_4_3_0"
+    );
+    let loaded = engine_ml::NaiveBayesModel::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "NaiveBayes_1997a38b929a");
+    assert_eq!(loaded.class_labels(), [0.0, 1.0]);
+    assert_eq!(loaded.smoothing(), 0.5);
+    assert_eq!(loaded.feature_count(), 2);
+    for value in loaded.log_priors() {
+        assert!((value - -0.6931471805599452).abs() < 1e-12, "{value}");
+    }
+    // The fixture's classes are symmetric (every log-probability is
+    // -log 2), so both class scores tie for any input.
+    let scores = loaded.predict_log_scores(&dense(&[1.0, 2.0])).unwrap();
+    assert!((scores[0] - scores[1]).abs() < 1e-12, "{scores:?}");
+    for row in loaded.log_feature_probabilities() {
+        for value in row {
+            assert!((value - -0.6931471805599452).abs() < 1e-12, "{value}");
+        }
+    }
 }
 
 #[test]

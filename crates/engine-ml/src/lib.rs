@@ -2065,6 +2065,7 @@ pub enum NaiveBayesError {
     NonFiniteCounts,
     NonFiniteScore,
     AllClassesImpossible,
+    Persistence(String),
 }
 
 impl fmt::Display for NaiveBayesError {
@@ -2107,6 +2108,9 @@ impl fmt::Display for NaiveBayesError {
                 f,
                 "NaiveBayes cannot normalize probabilities because all class scores are negative infinity"
             ),
+            Self::Persistence(detail) => {
+                write!(f, "NaiveBayes persistence failed: {detail}")
+            }
         }
     }
 }
@@ -2208,6 +2212,10 @@ impl NaiveBayes {
             .collect::<Result<Vec<_>, NaiveBayesError>>()?;
 
         Ok(NaiveBayesModel {
+            uid: string_indexer::generate_ml_uid("NaiveBayes"),
+            features_col: "features".to_string(),
+            label_col: "label".to_string(),
+            prediction_col: "prediction".to_string(),
             class_labels,
             log_priors,
             log_feature_probabilities,
@@ -2220,6 +2228,10 @@ impl NaiveBayes {
 /// Fitted multinomial Naive Bayes parameters and local prediction methods.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NaiveBayesModel {
+    uid: String,
+    features_col: String,
+    label_col: String,
+    prediction_col: String,
     class_labels: Vec<f64>,
     log_priors: Vec<f64>,
     log_feature_probabilities: Vec<Vec<f64>>,
@@ -2246,6 +2258,517 @@ impl NaiveBayesModel {
 
     pub fn smoothing(&self) -> f64 {
         self.smoothing
+    }
+
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    pub fn features_col(&self) -> &str {
+        &self.features_col
+    }
+
+    pub fn label_col(&self) -> &str {
+        &self.label_col
+    }
+
+    pub fn prediction_col(&self) -> &str {
+        &self.prediction_col
+    }
+
+    pub fn with_columns(
+        mut self,
+        features_col: impl Into<String>,
+        label_col: impl Into<String>,
+        prediction_col: impl Into<String>,
+    ) -> Self {
+        self.features_col = features_col.into();
+        self.label_col = label_col.into();
+        self.prediction_col = prediction_col.into();
+        self
+    }
+
+    /// Write in Spark 4.3.0's `NaiveBayesModel` layout: `pi` VectorUDT,
+    /// `theta` MatrixUDT (row-major values, transposed storage) and an
+    /// empty `sigma` MatrixUDT (multinomial). Spark does not persist the
+    /// class labels; on load they are reconstructed as `0..numClasses`.
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), NaiveBayesError> {
+        use arrow::array::{
+            ArrayRef, BooleanArray, Float64Array, Int8Array, Int32Array, ListArray, StructArray,
+        };
+        use arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::WriterProperties;
+        use std::sync::Arc;
+
+        let root = path.as_ref();
+        let mut param_map = serde_json::Map::new();
+        param_map.insert(
+            "featuresCol".to_string(),
+            serde_json::Value::String(self.features_col.clone()),
+        );
+        param_map.insert(
+            "labelCol".to_string(),
+            serde_json::Value::String(self.label_col.clone()),
+        );
+        param_map.insert(
+            "predictionCol".to_string(),
+            serde_json::Value::String(self.prediction_col.clone()),
+        );
+        if self.smoothing != 1.0 {
+            param_map.insert("smoothing".to_string(), serde_json::json!(self.smoothing));
+        }
+        let mut default_map = serde_json::Map::new();
+        default_map.insert(
+            "featuresCol".to_string(),
+            serde_json::Value::String("features".to_string()),
+        );
+        default_map.insert(
+            "labelCol".to_string(),
+            serde_json::Value::String("label".to_string()),
+        );
+        default_map.insert(
+            "modelType".to_string(),
+            serde_json::Value::String("multinomial".to_string()),
+        );
+        default_map.insert(
+            "predictionCol".to_string(),
+            serde_json::Value::String("prediction".to_string()),
+        );
+        default_map.insert(
+            "probabilityCol".to_string(),
+            serde_json::Value::String("probability".to_string()),
+        );
+        default_map.insert(
+            "rawPredictionCol".to_string(),
+            serde_json::Value::String("rawPrediction".to_string()),
+        );
+        default_map.insert("smoothing".to_string(), serde_json::json!(1.0_f64));
+        spark_ml_write_metadata(
+            root,
+            "org.apache.spark.ml.classification.NaiveBayesModel",
+            &self.uid,
+            param_map,
+            default_map,
+        )
+        .map_err(NaiveBayesError::Persistence)?;
+
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir)
+            .map_err(|e| NaiveBayesError::Persistence(format!("create data dir: {e}")))?;
+
+        let f64_list = |values: &[f64]| {
+            ListArray::new(
+                Arc::new(Field::new("element", DataType::Float64, false)),
+                OffsetBuffer::new(ScalarBuffer::new(
+                    vec![0_i32, values.len() as i32].into(),
+                    0,
+                    2,
+                )),
+                Arc::new(Float64Array::from(values.to_vec())) as ArrayRef,
+                None,
+            )
+        };
+        let null_i32_list = || {
+            ListArray::new(
+                Arc::new(Field::new("element", DataType::Int32, false)),
+                OffsetBuffer::new(ScalarBuffer::new(vec![0_i32, 0_i32].into(), 0, 2)),
+                Arc::new(Int32Array::from(Vec::<i32>::new())) as ArrayRef,
+                Some(NullBuffer::new(BooleanBuffer::from(vec![false]))),
+            )
+        };
+        let vector_fields: Vec<Field> = vec![
+            Field::new("type", DataType::Int8, false),
+            Field::new("size", DataType::Int32, true),
+            Field::new(
+                "indices",
+                DataType::List(Arc::new(Field::new("element", DataType::Int32, false))),
+                true,
+            ),
+            Field::new(
+                "values",
+                DataType::List(Arc::new(Field::new("element", DataType::Float64, false))),
+                true,
+            ),
+        ];
+        let matrix_fields: Vec<Field> = vec![
+            Field::new("type", DataType::Int8, false),
+            Field::new("numRows", DataType::Int32, false),
+            Field::new("numCols", DataType::Int32, false),
+            Field::new(
+                "colPtrs",
+                DataType::List(Arc::new(Field::new("element", DataType::Int32, false))),
+                true,
+            ),
+            Field::new(
+                "rowIndices",
+                DataType::List(Arc::new(Field::new("element", DataType::Int32, false))),
+                true,
+            ),
+            Field::new(
+                "values",
+                DataType::List(Arc::new(Field::new("element", DataType::Float64, false))),
+                true,
+            ),
+            Field::new("isTransposed", DataType::Boolean, false),
+        ];
+        let vector_sql = serde_json::json!({
+            "type": "struct",
+            "fields": [
+                {"name": "type", "type": "byte", "nullable": false, "metadata": {}},
+                {"name": "size", "type": "integer", "nullable": true, "metadata": {}},
+                {"name": "indices", "type": {"type": "array", "elementType": "integer", "containsNull": false}, "nullable": true, "metadata": {}},
+                {"name": "values", "type": {"type": "array", "elementType": "double", "containsNull": false}, "nullable": true, "metadata": {}}
+            ]
+        });
+        let matrix_sql = serde_json::json!({
+            "type": "struct",
+            "fields": [
+                {"name": "type", "type": "byte", "nullable": false, "metadata": {}},
+                {"name": "numRows", "type": "integer", "nullable": false, "metadata": {}},
+                {"name": "numCols", "type": "integer", "nullable": false, "metadata": {}},
+                {"name": "colPtrs", "type": {"type": "array", "elementType": "integer", "containsNull": false}, "nullable": true, "metadata": {}},
+                {"name": "rowIndices", "type": {"type": "array", "elementType": "integer", "containsNull": false}, "nullable": true, "metadata": {}},
+                {"name": "values", "type": {"type": "array", "elementType": "double", "containsNull": false}, "nullable": true, "metadata": {}},
+                {"name": "isTransposed", "type": "boolean", "nullable": false, "metadata": {}}
+            ]
+        });
+        let udt = |class: &str, py_class: &str, sql: serde_json::Value, name: &str| {
+            serde_json::json!({
+                "name": name,
+                "type": {"type": "udt", "class": class, "pyClass": py_class, "sqlType": sql},
+                "nullable": true,
+                "metadata": {}
+            })
+        };
+        let row_metadata = serde_json::json!({
+            "type": "struct",
+            "fields": [
+                udt("org.apache.spark.ml.linalg.VectorUDT", "pyspark.ml.linalg.VectorUDT", vector_sql, "pi"),
+                udt("org.apache.spark.ml.linalg.MatrixUDT", "pyspark.ml.linalg.MatrixUDT", matrix_sql.clone(), "theta"),
+                udt("org.apache.spark.ml.linalg.MatrixUDT", "pyspark.ml.linalg.MatrixUDT", matrix_sql, "sigma"),
+            ]
+        });
+        let mut schema_metadata = std::collections::HashMap::new();
+        schema_metadata.insert("org.apache.spark.version".to_string(), "4.3.0".to_string());
+        schema_metadata.insert(
+            "org.apache.spark.sql.parquet.row.metadata".to_string(),
+            row_metadata.to_string(),
+        );
+        let fields = vec![
+            Field::new("pi", DataType::Struct(vector_fields.clone().into()), true),
+            Field::new(
+                "theta",
+                DataType::Struct(matrix_fields.clone().into()),
+                true,
+            ),
+            Field::new(
+                "sigma",
+                DataType::Struct(matrix_fields.clone().into()),
+                true,
+            ),
+        ];
+        let schema = Schema::new_with_metadata(fields, schema_metadata);
+        let pi_array = StructArray::new(
+            vector_fields.clone().into(),
+            vec![
+                Arc::new(Int8Array::from(vec![1_i8])) as ArrayRef,
+                Arc::new(Int32Array::new_null(1)) as ArrayRef,
+                Arc::new(null_i32_list()) as ArrayRef,
+                Arc::new(f64_list(&self.log_priors)) as ArrayRef,
+            ],
+            None,
+        );
+        let theta_values: Vec<f64> = self
+            .log_feature_probabilities
+            .iter()
+            .flat_map(|row| row.iter().copied())
+            .collect();
+        let theta_array = StructArray::new(
+            matrix_fields.clone().into(),
+            vec![
+                Arc::new(Int8Array::from(vec![1_i8])) as ArrayRef,
+                Arc::new(Int32Array::from(vec![self.class_labels.len() as i32])) as ArrayRef,
+                Arc::new(Int32Array::from(vec![self.feature_count as i32])) as ArrayRef,
+                Arc::new(null_i32_list()) as ArrayRef,
+                Arc::new(null_i32_list()) as ArrayRef,
+                Arc::new(f64_list(&theta_values)) as ArrayRef,
+                Arc::new(BooleanArray::from(vec![true])) as ArrayRef,
+            ],
+            None,
+        );
+        let sigma_array = StructArray::new(
+            matrix_fields.clone().into(),
+            vec![
+                Arc::new(Int8Array::from(vec![1_i8])) as ArrayRef,
+                Arc::new(Int32Array::from(vec![0_i32])) as ArrayRef,
+                Arc::new(Int32Array::from(vec![0_i32])) as ArrayRef,
+                Arc::new(null_i32_list()) as ArrayRef,
+                Arc::new(null_i32_list()) as ArrayRef,
+                Arc::new(f64_list(&[])) as ArrayRef,
+                Arc::new(BooleanArray::from(vec![false])) as ArrayRef,
+            ],
+            None,
+        );
+        let batch = RecordBatch::try_new(
+            Arc::new(schema.clone()),
+            vec![
+                Arc::new(pi_array) as ArrayRef,
+                Arc::new(theta_array) as ArrayRef,
+                Arc::new(sigma_array) as ArrayRef,
+            ],
+        )
+        .map_err(|e| NaiveBayesError::Persistence(format!("build data batch: {e}")))?;
+        let data_path =
+            data_dir.join("part-00000-00000000-0000-0000-0000-000000000000-c000.parquet");
+        let file = std::fs::File::create(&data_path)
+            .map_err(|e| NaiveBayesError::Persistence(format!("create data file: {e}")))?;
+        let writer_properties = WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![
+                parquet::file::metadata::KeyValue::new(
+                    "org.apache.spark.version".to_string(),
+                    Some("4.3.0".to_string()),
+                ),
+                parquet::file::metadata::KeyValue::new(
+                    "org.apache.spark.sql.parquet.row.metadata".to_string(),
+                    Some(row_metadata.to_string()),
+                ),
+            ]))
+            .build();
+        let mut writer = ArrowWriter::try_new(file, Arc::new(schema), Some(writer_properties))
+            .map_err(|e| NaiveBayesError::Persistence(format!("create parquet writer: {e}")))?;
+        writer
+            .write(&batch)
+            .map_err(|e| NaiveBayesError::Persistence(format!("write parquet: {e}")))?;
+        writer
+            .close()
+            .map_err(|e| NaiveBayesError::Persistence(format!("close parquet writer: {e}")))?;
+        std::fs::write(data_dir.join("_SUCCESS"), [])
+            .map_err(|e| NaiveBayesError::Persistence(format!("write _SUCCESS: {e}")))?;
+        Ok(())
+    }
+
+    /// Load a model written by Spark 4.3.0 (or by `save` above).
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, NaiveBayesError> {
+        use arrow::array::{Array, Float64Array, Int8Array, Int32Array, ListArray, StructArray};
+
+        let root = path.as_ref();
+        let (uid, params) =
+            spark_ml_read_metadata(root, "org.apache.spark.ml.classification.NaiveBayesModel")
+                .map_err(NaiveBayesError::Persistence)?;
+        let text = |key: &str| params.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        let data_dir = root.join("data");
+        let mut data_files: Vec<_> = std::fs::read_dir(&data_dir)
+            .map_err(|e| NaiveBayesError::Persistence(format!("read data dir: {e}")))?
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension().is_some_and(|ext| ext == "parquet")
+                    && path
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("part-"))
+            })
+            .collect();
+        data_files.sort();
+        let data_path = data_files
+            .first()
+            .ok_or_else(|| NaiveBayesError::Persistence("no data part file found".to_string()))?;
+        let file = std::fs::File::open(data_path)
+            .map_err(|e| NaiveBayesError::Persistence(format!("open data file: {e}")))?;
+        let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+            .map_err(|e| NaiveBayesError::Persistence(format!("open parquet: {e}")))?;
+        let batch = reader
+            .build()
+            .map_err(|e| NaiveBayesError::Persistence(format!("build parquet reader: {e}")))?
+            .next()
+            .ok_or_else(|| NaiveBayesError::Persistence("no data rows".to_string()))?
+            .map_err(|e| NaiveBayesError::Persistence(format!("read parquet: {e}")))?;
+        if batch.num_rows() == 0 {
+            return Err(NaiveBayesError::Persistence("no data rows".to_string()));
+        }
+        let column = |name: &str| -> Result<arrow::array::ArrayRef, NaiveBayesError> {
+            let index = batch
+                .schema()
+                .index_of(name)
+                .map_err(|e| NaiveBayesError::Persistence(format!("missing {name}: {e}")))?;
+            Ok(batch.column(index).clone())
+        };
+        let decode_vector = |array: &arrow::array::ArrayRef| -> Result<Vec<f64>, NaiveBayesError> {
+            let struct_array = array
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .ok_or_else(|| {
+                    NaiveBayesError::Persistence("column is not a VectorUDT struct".to_string())
+                })?;
+            let kind = struct_array
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int8Array>()
+                .ok_or_else(|| NaiveBayesError::Persistence("vector type is not Int8".to_string()))?
+                .value(0);
+            let values_list = struct_array
+                .column(3)
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .ok_or_else(|| {
+                    NaiveBayesError::Persistence("vector values is not a list".to_string())
+                })?;
+            let values_array = values_list.value(0);
+            let values = values_array
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or_else(|| {
+                    NaiveBayesError::Persistence("vector values are not Float64".to_string())
+                })?
+                .values()
+                .to_vec();
+            if kind == 1 {
+                return Ok(values);
+            }
+            let size = struct_array
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .ok_or_else(|| {
+                    NaiveBayesError::Persistence("vector size is not Int32".to_string())
+                })?
+                .value(0) as usize;
+            let indices_list = struct_array
+                .column(2)
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .ok_or_else(|| {
+                    NaiveBayesError::Persistence("vector indices is not a list".to_string())
+                })?;
+            let indices_array = indices_list.value(0);
+            let indices = indices_array
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .ok_or_else(|| {
+                    NaiveBayesError::Persistence("vector indices are not Int32".to_string())
+                })?;
+            let mut dense = vec![0.0_f64; size];
+            for (position, &value) in values.iter().enumerate() {
+                dense[indices.value(position) as usize] = value;
+            }
+            Ok(dense)
+        };
+        let log_priors = decode_vector(&column("pi")?)?;
+        let theta_array = column("theta")?;
+        let theta_struct = theta_array
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .ok_or_else(|| {
+                NaiveBayesError::Persistence("theta is not a MatrixUDT struct".to_string())
+            })?;
+        let theta_type = theta_struct
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int8Array>()
+            .ok_or_else(|| NaiveBayesError::Persistence("theta type is not Int8".to_string()))?
+            .value(0);
+        let num_rows = theta_struct
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .ok_or_else(|| NaiveBayesError::Persistence("theta numRows is not Int32".to_string()))?
+            .value(0) as usize;
+        let num_cols = theta_struct
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .ok_or_else(|| NaiveBayesError::Persistence("theta numCols is not Int32".to_string()))?
+            .value(0) as usize;
+        let theta_values_list = theta_struct
+            .column(5)
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .ok_or_else(|| {
+                NaiveBayesError::Persistence("theta values is not a list".to_string())
+            })?;
+        let theta_values_array = theta_values_list.value(0);
+        let theta_values = theta_values_array
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .ok_or_else(|| {
+                NaiveBayesError::Persistence("theta values are not Float64".to_string())
+            })?
+            .values()
+            .to_vec();
+        let log_feature_probabilities: Vec<Vec<f64>> = if theta_type == 1 {
+            if theta_values.len() != num_rows * num_cols {
+                return Err(NaiveBayesError::Persistence(format!(
+                    "theta has {} values for {num_rows}x{num_cols}",
+                    theta_values.len()
+                )));
+            }
+            (0..num_rows)
+                .map(|row| theta_values[row * num_cols..(row + 1) * num_cols].to_vec())
+                .collect()
+        } else {
+            let col_ptrs_list = theta_struct
+                .column(3)
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .ok_or_else(|| {
+                    NaiveBayesError::Persistence("theta colPtrs is not a list".to_string())
+                })?;
+            let row_indices_list = theta_struct
+                .column(4)
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .ok_or_else(|| {
+                    NaiveBayesError::Persistence("theta rowIndices is not a list".to_string())
+                })?;
+            let col_ptrs_array = col_ptrs_list.value(0);
+            let col_ptrs = col_ptrs_array
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .ok_or_else(|| {
+                    NaiveBayesError::Persistence("theta colPtrs are not Int32".to_string())
+                })?
+                .values()
+                .to_vec();
+            let row_indices_array = row_indices_list.value(0);
+            let row_indices = row_indices_array
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .ok_or_else(|| {
+                    NaiveBayesError::Persistence("theta rowIndices are not Int32".to_string())
+                })?
+                .values()
+                .to_vec();
+            let mut rows = vec![vec![0.0_f64; num_cols]; num_rows];
+            for col in 0..num_cols {
+                let start = col_ptrs[col] as usize;
+                let end = col_ptrs[col + 1] as usize;
+                for position in start..end {
+                    rows[row_indices[position] as usize][col] = theta_values[position];
+                }
+            }
+            rows
+        };
+        let num_classes = log_priors.len();
+        Ok(Self {
+            uid: if uid.is_empty() {
+                string_indexer::generate_ml_uid("NaiveBayes")
+            } else {
+                uid
+            },
+            features_col: text("featuresCol").unwrap_or_else(|| "features".to_string()),
+            label_col: text("labelCol").unwrap_or_else(|| "label".to_string()),
+            prediction_col: text("predictionCol").unwrap_or_else(|| "prediction".to_string()),
+            class_labels: (0..num_classes).map(|value| value as f64).collect(),
+            log_priors,
+            log_feature_probabilities,
+            feature_count: num_cols,
+            smoothing: params
+                .get("smoothing")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0),
+        })
     }
 
     /// Return unnormalized multinomial log scores in `class_labels` order.
