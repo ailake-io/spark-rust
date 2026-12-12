@@ -1660,3 +1660,102 @@ fn target_encoder_persistence_round_trip_and_spark_fixture() {
     assert_eq!(loaded.transform(&[2.0]).unwrap(), [15.0]);
     assert_eq!(loaded.transform(&[3.0]).unwrap(), [5.0]);
 }
+
+#[test]
+fn minhash_lsh_matches_spark_coefficients_and_hashes() {
+    let vectors = [
+        MlVector::Sparse(engine_ml::SparseVector::new(3, vec![0, 1], vec![1.0, 1.0]).unwrap()),
+        MlVector::Sparse(engine_ml::SparseVector::new(3, vec![1, 2], vec![1.0, 1.0]).unwrap()),
+    ];
+    let fitted = engine_ml::MinHashLSH::new()
+        .with_num_hash_tables(2)
+        .unwrap()
+        .with_seed(42)
+        .fit(&vectors)
+        .unwrap();
+    // Spark probe (seed 42): coefficients and signature values are exact.
+    assert_eq!(
+        fitted.rand_coefficients(),
+        [1562431131, 117392763, 1467211249, 102948884]
+    );
+    let signature: Vec<Vec<f64>> = fitted
+        .hash_function(&vectors[0])
+        .iter()
+        .map(|v| v.to_dense())
+        .collect();
+    assert_eq!(signature, [[1204180282.0], [999296639.0]]);
+    let signature2: Vec<Vec<f64>> = fitted
+        .hash_function(&vectors[1])
+        .iter()
+        .map(|v| v.to_dense())
+        .collect();
+    assert_eq!(signature2, [[728536670.0], [428433145.0]]);
+
+    let dir = std::env::temp_dir().join(format!(
+        "spark_rust_minhash_lsh_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::MinHashLSHModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(loaded.rand_coefficients(), fitted.rand_coefficients());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/minhash_lsh_4_3_0"
+    );
+    let loaded = engine_ml::MinHashLSHModel::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "MinHashLSH_4fb707c552df");
+    assert_eq!(loaded.rand_coefficients(), fitted.rand_coefficients());
+    let sig: Vec<Vec<f64>> = loaded
+        .hash_function(&vectors[0])
+        .iter()
+        .map(|v| v.to_dense())
+        .collect();
+    assert_eq!(sig, [[1204180282.0], [999296639.0]]);
+}
+
+#[test]
+fn bucketed_random_projection_lsh_matches_spark_generation() {
+    let vectors = [dense(&[1.0, 2.0, 3.0]), dense(&[4.0, 5.0, 6.0])];
+    let fitted = engine_ml::BucketedRandomProjectionLSH::new()
+        .with_bucket_length(2.0)
+        .unwrap()
+        .with_num_hash_tables(2)
+        .unwrap()
+        .with_seed(42)
+        .fit(&vectors)
+        .unwrap();
+    let expected_rows = [
+        [0.653691783850334, 0.5263215908647878, -0.5437578824404543],
+        [-0.8313408438515228, 0.21101195702323194, 0.5141462392524756],
+    ];
+    for (row, expected) in fitted.rand_unit_vectors().iter().zip(expected_rows) {
+        for (value, want) in row.iter().zip(expected) {
+            assert!((value - want).abs() < 1e-12, "{value} != {want}");
+        }
+    }
+    let hashes = fitted.hash_function(&vectors[0]).unwrap();
+    assert_eq!(hashes[0].to_dense(), [0.0]);
+    assert_eq!(hashes[1].to_dense(), [0.0]);
+
+    let dir = std::env::temp_dir().join(format!("spark_rust_brp_lsh_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::BucketedRandomProjectionLSHModel::load(&dir).unwrap();
+    assert_eq!(loaded.uid(), fitted.uid());
+    assert_eq!(loaded.rand_unit_vectors(), fitted.rand_unit_vectors());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/brp_lsh_4_3_0");
+    let loaded = engine_ml::BucketedRandomProjectionLSHModel::load(fixture).unwrap();
+    assert_eq!(loaded.uid(), "BucketedRandomProjectionLSH_7ae57ee874fc");
+    assert_eq!(loaded.bucket_length(), 2.0);
+    for (row, expected) in loaded.rand_unit_vectors().iter().zip(expected_rows) {
+        for (value, want) in row.iter().zip(expected) {
+            assert!((value - want).abs() < 1e-12, "{value} != {want}");
+        }
+    }
+}

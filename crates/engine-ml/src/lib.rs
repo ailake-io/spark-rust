@@ -34,6 +34,7 @@ mod isotonic_regression;
 mod linear_regression;
 mod locale;
 mod logistic_regression;
+mod lsh;
 mod max_abs_scaler;
 mod multiclass_evaluator;
 mod multilabel_evaluator;
@@ -105,6 +106,10 @@ pub use isotonic_regression::{
 pub use linear_regression::{LinearRegression, LinearRegressionError, LinearRegressionModel};
 pub use logistic_regression::{
     LogisticRegression, LogisticRegressionConfig, LogisticRegressionError, LogisticRegressionModel,
+};
+pub use lsh::{
+    BucketedRandomProjectionLSH, BucketedRandomProjectionLSHModel, LshError, MinHashLSH,
+    MinHashLSHModel,
 };
 pub use max_abs_scaler::{MaxAbsScaler, MaxAbsScalerError, MaxAbsScalerModel};
 pub use multiclass_evaluator::{MulticlassClassificationError, MulticlassClassificationMetrics};
