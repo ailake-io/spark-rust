@@ -212,11 +212,6 @@ pub fn read_png(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Image
             "PNG bit depth {bit_depth} with color type {color_type} is invalid"
         )));
     }
-    if interlaced != 0 {
-        return Err(ImageSchemaError::UnsupportedFormat(
-            "interlaced PNG".to_string(),
-        ));
-    }
     let in_channels: usize = match color_type {
         0 => 1,
         2 => 3,
@@ -242,56 +237,32 @@ pub fn read_png(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Image
     } else {
         width_usize * in_channels * bytes_per_sample
     };
-    if raw.len() < height_usize * (stride + 1) {
-        return Err(ImageSchemaError::Corrupt(
-            "short decompressed data".to_string(),
-        ));
-    }
-    // Undo scanline filters (None/Sub/Up/Average/Paeth), bpp = bytes per pixel.
-    let mut pixels = vec![0_u8; height_usize * stride];
     let bpp = if bit_depth < 8 {
         1
     } else {
         in_channels * bytes_per_sample
     };
-    for y in 0..height_usize {
-        let row_start = y * (stride + 1);
-        let filter = raw[row_start];
-        let src = &raw[row_start + 1..row_start + 1 + stride];
-        let dst_start = y * stride;
-        for x in 0..stride {
-            let left = if x >= bpp {
-                pixels[dst_start + x - bpp]
-            } else {
-                0
-            };
-            let up = if y > 0 {
-                pixels[dst_start - stride + x]
-            } else {
-                0
-            };
-            let up_left = if y > 0 && x >= bpp {
-                pixels[dst_start - stride + x - bpp]
-            } else {
-                0
-            };
-            let predictor = match filter {
-                0 => 0,
-                1 => left,
-                2 => up,
-                3 => ((left as u16 + up as u16) / 2) as u8,
-                4 => paeth(left, up, up_left),
-                other => {
-                    return Err(ImageSchemaError::Corrupt(format!(
-                        "unknown PNG filter {other}"
-                    )));
-                }
-            };
-            pixels[dst_start + x] = src[x].wrapping_add(predictor);
+    let interlaced_flag = interlaced == 1;
+    let pixels = if interlaced_flag {
+        adam7_scatter(
+            &raw,
+            width_usize,
+            height_usize,
+            in_channels,
+            bit_depth,
+            color_type,
+        )?
+    } else {
+        if raw.len() < height_usize * (stride + 1) {
+            return Err(ImageSchemaError::Corrupt(
+                "short decompressed data".to_string(),
+            ));
         }
-    }
+        let mut offset = 0_usize;
+        unfilter_rows(&raw, &mut offset, stride, bpp, height_usize)?
+    };
     // Sub-byte samples (1/2/4-bit gray or palette): unpack MSB-first.
-    let pixels = if bit_depth < 8 {
+    let pixels = if bit_depth < 8 && !interlaced_flag {
         let mask = ((1_u16 << bit_depth) - 1) as u8;
         let mut out = Vec::with_capacity(width_usize * height_usize * in_channels);
         for row in 0..height_usize {
@@ -309,7 +280,7 @@ pub fn read_png(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Image
     };
     // 16-bit samples: Spark/OpenCV presents grayscale via the low byte and
     // color via a 16->8 rescale (round(v * 255 / 65535)).
-    let pixels = if bit_depth == 16 {
+    let pixels = if bit_depth == 16 && !interlaced_flag {
         let mut out = Vec::with_capacity(pixels.len() / 2);
         match color_type {
             0 | 4 => {
@@ -365,6 +336,129 @@ pub fn read_png(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Image
     let image = ImageData::new(origin, height, width, n_channels, data);
     image.validate()?;
     Ok(image)
+}
+
+fn unfilter_rows(
+    raw: &[u8],
+    offset: &mut usize,
+    stride: usize,
+    bpp: usize,
+    rows: usize,
+) -> Result<Vec<u8>, ImageSchemaError> {
+    if raw.len() < *offset + rows * (stride + 1) {
+        return Err(ImageSchemaError::Corrupt(
+            "short decompressed data".to_string(),
+        ));
+    }
+    let mut out = vec![0_u8; rows * stride];
+    for y in 0..rows {
+        let filter = raw[*offset];
+        *offset += 1;
+        let src_start = *offset;
+        let dst_start = y * stride;
+        for x in 0..stride {
+            let left = if x >= bpp {
+                out[dst_start + x - bpp]
+            } else {
+                0
+            };
+            let up = if y > 0 {
+                out[dst_start - stride + x]
+            } else {
+                0
+            };
+            let up_left = if y > 0 && x >= bpp {
+                out[dst_start - stride + x - bpp]
+            } else {
+                0
+            };
+            let predictor = match filter {
+                0 => 0,
+                1 => left,
+                2 => up,
+                3 => ((left as u16 + up as u16) / 2) as u8,
+                4 => paeth(left, up, up_left),
+                other => {
+                    return Err(ImageSchemaError::Corrupt(format!(
+                        "unknown PNG filter {other}"
+                    )));
+                }
+            };
+            out[dst_start + x] = raw[src_start + x].wrapping_add(predictor);
+        }
+        *offset += stride;
+    }
+    Ok(out)
+}
+
+/// Adam7 interlace reconstruction: unfilters each pass independently and
+/// scatters its samples into the full raster, applying the same 16-bit
+/// sample conversion as the non-interlaced path.
+fn adam7_scatter(
+    raw: &[u8],
+    width: usize,
+    height: usize,
+    in_channels: usize,
+    bit_depth: u8,
+    color_type: u8,
+) -> Result<Vec<u8>, ImageSchemaError> {
+    const PASSES: [(usize, usize, usize, usize); 7] = [
+        (0, 0, 8, 8),
+        (4, 0, 8, 8),
+        (0, 4, 4, 8),
+        (2, 0, 4, 4),
+        (0, 2, 2, 4),
+        (1, 0, 2, 2),
+        (0, 1, 1, 2),
+    ];
+    let mut out = vec![0_u8; width * height * in_channels];
+    let mut offset = 0_usize;
+    for &(x0, y0, dx, dy) in &PASSES {
+        if width <= x0 || height <= y0 {
+            continue;
+        }
+        let pw = (width - x0 + dx - 1) / dx;
+        let ph = (height - y0 + dy - 1) / dy;
+        let stride = (pw * in_channels * bit_depth as usize + 7) / 8;
+        let bpp = if bit_depth < 8 {
+            1
+        } else {
+            in_channels * (bit_depth as usize / 8)
+        };
+        let pass = unfilter_rows(raw, &mut offset, stride, bpp, ph)?;
+        for py in 0..ph {
+            for px in 0..pw {
+                for ch in 0..in_channels {
+                    let sample_idx = px * in_channels + ch;
+                    let value: u32 = if bit_depth == 16 {
+                        let at = py * stride + sample_idx * 2;
+                        u32::from(u16::from_be_bytes([pass[at], pass[at + 1]]))
+                    } else if bit_depth == 8 {
+                        u32::from(pass[py * stride + sample_idx])
+                    } else {
+                        let bit_pos = sample_idx * bit_depth as usize;
+                        let byte = pass[py * stride + bit_pos / 8];
+                        let shift = 8 - bit_depth as usize - (bit_pos % 8);
+                        let mask = (1_u16 << bit_depth) - 1;
+                        u32::from((byte >> shift) & mask as u8)
+                    };
+                    let converted: u8 = if bit_depth == 16 {
+                        if matches!(color_type, 0 | 4) {
+                            (value & 0xff) as u8
+                        } else {
+                            ((value * 255 + 32767) / 65535) as u8
+                        }
+                    } else {
+                        value as u8
+                    };
+                    let x = x0 + px * dx;
+                    let y = y0 + py * dy;
+                    out[(y * width + x) * in_channels + ch] = converted;
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn paeth(a: u8, b: u8, c: u8) -> u8 {

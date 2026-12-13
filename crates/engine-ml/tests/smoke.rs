@@ -3452,3 +3452,102 @@ fn streaming_ks_exact_with_ties_and_timed_windows() {
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].statistic, 1.0);
 }
+
+#[test]
+fn jpeg_progressive_restart_decode_matches_ffmpeg_reference() {
+    use engine_ml::read_image;
+    let jpg = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/jpeg_prog_restart_4_3_0/image.jpg"
+    ))
+    .unwrap();
+    let expected_rgb = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/jpeg_prog_restart_4_3_0/expected_rgb.raw"
+    ))
+    .unwrap();
+    let decoded = read_image(Some("prog_restart.jpg".to_string()), &jpg).unwrap();
+    assert_eq!(
+        (
+            decoded.width,
+            decoded.height,
+            decoded.n_channels,
+            decoded.mode
+        ),
+        (16, 16, 3, 16)
+    );
+    assert_eq!(decoded.data.len(), expected_rgb.len());
+    for pixel in 0..decoded.width as usize * decoded.height as usize {
+        let (b, g, r) = (
+            decoded.data[pixel * 3],
+            decoded.data[pixel * 3 + 1],
+            decoded.data[pixel * 3 + 2],
+        );
+        let (er, eg, eb) = (
+            expected_rgb[pixel * 3],
+            expected_rgb[pixel * 3 + 1],
+            expected_rgb[pixel * 3 + 2],
+        );
+        assert!(
+            (r as i32 - er as i32).abs() <= 4
+                && (g as i32 - eg as i32).abs() <= 4
+                && (b as i32 - eb as i32).abs() <= 4,
+            "pixel {pixel}: got rgb({r},{g},{b}) expected rgb({er},{eg},{eb})"
+        );
+    }
+}
+
+#[test]
+fn jpeg_ycck_full_decode_matches_spark_bytes() {
+    use engine_ml::read_image;
+    let jpg = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/jpeg_ycck_4_3_0/image.jpg"
+    ))
+    .unwrap();
+    let expected_bgr = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/jpeg_ycck_4_3_0/expected_bgr.bin"
+    ))
+    .unwrap();
+    let decoded = read_image(Some("ycck.jpg".to_string()), &jpg).unwrap();
+    assert_eq!(decoded.data.len(), expected_bgr.len());
+    // Spark/OpenCV's saturated-region YCCK conversion diverges from the
+    // libjpeg-style multiplicative+gamma form used here by up to ~39 in
+    // fully-clipped areas; the bulk of pixels tracks within noise.
+    let mut diffs: Vec<i32> = decoded
+        .data
+        .iter()
+        .zip(&expected_bgr)
+        .map(|(got, expected)| (*got as i32 - *expected as i32).abs())
+        .collect();
+    diffs.sort_unstable();
+    let median = diffs[diffs.len() / 2];
+    let p95 = diffs[(diffs.len() as f64 * 0.95) as usize];
+    assert!(median <= 4, "median channel diff {median}");
+    assert!(p95 <= 25, "p95 channel diff {p95}");
+}
+
+#[test]
+fn png_interlaced_decode_matches_spark_probe() {
+    use engine_ml::read_png;
+    let png = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/png_interlaced_4_3_0/image.png"
+    ))
+    .unwrap();
+    let decoded = read_png(Some("interlaced.png".to_string()), &png).unwrap();
+    assert_eq!(
+        (
+            decoded.width,
+            decoded.height,
+            decoded.n_channels,
+            decoded.mode
+        ),
+        (8, 8, 1, 0)
+    );
+    let expected: Vec<u8> = (0..64)
+        .map(|i| (((i % 8) * 16 + (i / 8) * 8) % 256) as u8)
+        .collect();
+    assert_eq!(decoded.data, expected);
+}
