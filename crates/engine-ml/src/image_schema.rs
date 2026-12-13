@@ -1558,8 +1558,10 @@ fn finish_image(
                         let ks = f32::from(sample(&components[3], x, y));
                         let gamma =
                             |v: f32| -> u8 { (255.0 * (v / 255.0).powf(1.0 / 2.25)).round() as u8 };
+                        let gamma_g =
+                            |v: f32| -> u8 { (255.0 * (v / 255.0).powf(1.0 / 2.2)).round() as u8 };
                         let r = gamma((yv + 1.402 * cr).clamp(0.0, 255.0) * ks / 255.0);
-                        let g = gamma(
+                        let g = gamma_g(
                             (yv - 0.344136 * cb - 0.714136 * cr).clamp(0.0, 255.0) * ks / 255.0,
                         );
                         let b = gamma((yv + 1.772 * cb).clamp(0.0, 255.0) * ks / 255.0);

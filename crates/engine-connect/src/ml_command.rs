@@ -63,6 +63,13 @@ pub(crate) enum FittedMlModel {
 /// regression rmse/mse/mae/r2 depending on the model kind).
 #[derive(Clone, Debug)]
 pub(crate) struct MlSummaryData {
+    pub(crate) classes: Vec<f64>,
+    pub(crate) precision_by_label: Vec<f64>,
+    pub(crate) recall_by_label: Vec<f64>,
+    pub(crate) f_measure_by_label: Vec<f64>,
+    pub(crate) weighted_precision: Option<f64>,
+    pub(crate) weighted_recall: Option<f64>,
+    pub(crate) weighted_f_measure: Option<f64>,
     pub(crate) label_distribution: Vec<(f64, f64)>,
     pub(crate) prediction_distribution: Vec<(f64, f64)>,
     pub(crate) confusion_matrix: Vec<Vec<f64>>,
@@ -2337,7 +2344,47 @@ impl ConnectSession {
             }
             out
         };
+        let num_summary_classes = all_labels.len();
+        let mut precision_by_label = vec![0.0; num_summary_classes];
+        let mut recall_by_label = vec![0.0; num_summary_classes];
+        let mut f_measure_by_label = vec![0.0; num_summary_classes];
+        let mut weighted_precision = 0.0;
+        let mut weighted_recall = 0.0;
+        let mut weighted_f_measure = 0.0;
+        for idx in 0..num_summary_classes {
+            let tp = confusion[idx][idx];
+            let col_sum: f64 = confusion.iter().map(|row| row[idx]).sum();
+            let row_sum: f64 = confusion[idx].iter().sum();
+            let precision = if col_sum > 0.0 { tp / col_sum } else { 0.0 };
+            let recall = if row_sum > 0.0 { tp / row_sum } else { 0.0 };
+            let f1 = if precision + recall > 0.0 {
+                2.0 * precision * recall / (precision + recall)
+            } else {
+                0.0
+            };
+            precision_by_label[idx] = precision;
+            recall_by_label[idx] = recall;
+            f_measure_by_label[idx] = f1;
+            weighted_precision += precision * row_sum / n;
+            weighted_recall += recall * row_sum / n;
+            weighted_f_measure += f1 * row_sum / n;
+        }
+        let has_class_metrics = !matches!(
+            model,
+            FittedMlModel::LinearRegression(_)
+                | FittedMlModel::DecisionTreeRegressor(_)
+                | FittedMlModel::RandomForestRegressor(_)
+                | FittedMlModel::FMRegressor(_)
+                | FittedMlModel::GBTRegressor(_)
+        );
         let summary = MlSummaryData {
+            classes: all_labels.clone(),
+            precision_by_label,
+            recall_by_label,
+            f_measure_by_label,
+            weighted_precision: has_class_metrics.then_some(weighted_precision),
+            weighted_recall: has_class_metrics.then_some(weighted_recall),
+            weighted_f_measure: has_class_metrics.then_some(weighted_f_measure),
             label_distribution: distribution(&labels),
             prediction_distribution: distribution(&predictions),
             confusion_matrix: confusion,
@@ -2384,17 +2431,35 @@ impl ConnectSession {
             if let Some(summary) = summaries.get(&reference.id) {
                 let scalar = match method.as_str() {
                     "accuracy" => summary.accuracy,
-                    "logLoss" => summary.log_loss,
+                    "logLoss" | "weightedLogLoss" => summary.log_loss,
                     "rmse" => summary.rmse,
                     "mse" => summary.mse,
                     "mae" => summary.mae,
                     "r2" => summary.r2,
+                    "weightedPrecision" => summary.weighted_precision,
+                    "weightedRecall" | "weightedTruePositiveRate" => summary.weighted_recall,
+                    "weightedFMeasure" | "f1" => summary.weighted_f_measure,
+                    "precision" => summary.precision_by_label.last().copied(),
+                    "recall" => summary.recall_by_label.last().copied(),
+                    "fMeasure" => summary.f_measure_by_label.last().copied(),
                     _ => None,
                 };
                 if let Some(value) = scalar {
                     return Ok(param_result(ScalarValue::Float64(Some(value)))?);
                 }
                 let json_value = match method.as_str() {
+                    "classes" => serde_json::to_string(&summary.classes).map_err(|e| {
+                        ConnectError::Sql(datafusion::common::DataFusionError::Execution(e.to_string()))
+                    })?,
+                    "precisionByLabel" => serde_json::to_string(&summary.precision_by_label).map_err(|e| {
+                        ConnectError::Sql(datafusion::common::DataFusionError::Execution(e.to_string()))
+                    })?,
+                    "recallByLabel" => serde_json::to_string(&summary.recall_by_label).map_err(|e| {
+                        ConnectError::Sql(datafusion::common::DataFusionError::Execution(e.to_string()))
+                    })?,
+                    "fMeasureByLabel" => serde_json::to_string(&summary.f_measure_by_label).map_err(|e| {
+                        ConnectError::Sql(datafusion::common::DataFusionError::Execution(e.to_string()))
+                    })?,
                     "labelDistribution" => serde_json::to_string(&summary.label_distribution).map_err(|e| {
                         ConnectError::Sql(datafusion::common::DataFusionError::Execution(e.to_string()))
                     })?,
@@ -2406,7 +2471,7 @@ impl ConnectSession {
                     })?,
                     _ => {
                         return Err(ConnectError::UnsupportedPlan(format!(
-                            "ML summary fetch method {method:?} is not supported (accuracy/logLoss/rmse/mse/mae/r2/labelDistribution/predictedLabelDistribution/confusionMatrix)"
+                            "ML summary fetch method {method:?} is not supported (accuracy/logLoss/weightedLogLoss/weightedPrecision/weightedRecall/weightedFMeasure/precision/recall/fMeasure/rmse/mse/mae/r2/classes/labelDistribution/predictedLabelDistribution/confusionMatrix/precisionByLabel/recallByLabel/fMeasureByLabel)"
                         )));
                     }
                 };
@@ -2471,6 +2536,15 @@ impl ConnectSession {
                 }
                 FittedMlModel::NaiveBayes(m) => {
                     Ok(param_result(ScalarValue::Int64(Some(m.class_labels().len() as i64)))?)
+                }
+                FittedMlModel::MultilayerPerceptronClassifier(m) => {
+                    Ok(param_result(ScalarValue::Int64(Some(m.layers().last().copied().unwrap_or(0) as i64)))?)
+                }
+                FittedMlModel::FMClassifier(_) => {
+                    Ok(param_result(ScalarValue::Int64(Some(2)))?)
+                }
+                FittedMlModel::OneVsRest(m) => {
+                    Ok(param_result(ScalarValue::Int64(Some(m.num_classes() as i64)))?)
                 }
                 _ => Err(ConnectError::UnsupportedPlan(format!(
                     "fetch method {method:?} is not supported for this model kind"
