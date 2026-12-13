@@ -604,6 +604,111 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                     ])));
                 }
             }
+            if let Some(proto::command::CommandType::WriteStreamOperationStart(start)) =
+                command.command_type.as_ref()
+            {
+                let result = session
+                    .connect
+                    .start_streaming_query(start)
+                    .await
+                    .map_err(connect_status)?;
+                let response = proto::ExecutePlanResponse {
+                    session_id: request.session_id.clone(),
+                    server_side_session_id: session.server_side_session_id.clone(),
+                    operation_id: request
+                        .operation_id
+                        .clone()
+                        .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                    response_id: Uuid::new_v4().to_string(),
+                    metrics: None,
+                    observed_metrics: Vec::new(),
+                    schema: None,
+                    response_type: Some(
+                        proto::execute_plan_response::ResponseType::WriteStreamOperationStartResult(
+                            result,
+                        ),
+                    ),
+                };
+                let complete = result_complete_response(
+                    &response.session_id,
+                    &session.server_side_session_id,
+                    &response.operation_id,
+                );
+                return Ok(Response::new(tokio_stream::iter(vec![
+                    Ok(response),
+                    Ok(complete),
+                ])));
+            }
+            if let Some(proto::command::CommandType::StreamingQueryCommand(query_command)) =
+                command.command_type.as_ref()
+            {
+                let result = session
+                    .connect
+                    .execute_streaming_query_command(query_command)
+                    .await
+                    .map_err(connect_status)?;
+                let response = proto::ExecutePlanResponse {
+                    session_id: request.session_id.clone(),
+                    server_side_session_id: session.server_side_session_id.clone(),
+                    operation_id: request
+                        .operation_id
+                        .clone()
+                        .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                    response_id: Uuid::new_v4().to_string(),
+                    metrics: None,
+                    observed_metrics: Vec::new(),
+                    schema: None,
+                    response_type: Some(
+                        proto::execute_plan_response::ResponseType::StreamingQueryCommandResult(
+                            result,
+                        ),
+                    ),
+                };
+                let complete = result_complete_response(
+                    &response.session_id,
+                    &session.server_side_session_id,
+                    &response.operation_id,
+                );
+                return Ok(Response::new(tokio_stream::iter(vec![
+                    Ok(response),
+                    Ok(complete),
+                ])));
+            }
+            if let Some(proto::command::CommandType::StreamingQueryManagerCommand(manager_command)) =
+                command.command_type.as_ref()
+            {
+                let result = session
+                    .connect
+                    .execute_streaming_query_manager_command(manager_command)
+                    .await
+                    .map_err(connect_status)?;
+                let response = proto::ExecutePlanResponse {
+                    session_id: request.session_id.clone(),
+                    server_side_session_id: session.server_side_session_id.clone(),
+                    operation_id: request
+                        .operation_id
+                        .clone()
+                        .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                    response_id: Uuid::new_v4().to_string(),
+                    metrics: None,
+                    observed_metrics: Vec::new(),
+                    schema: None,
+                    response_type: Some(
+                        proto::execute_plan_response::ResponseType::StreamingQueryManagerCommandResult(
+                            result,
+                        ),
+                    ),
+                };
+                let complete = result_complete_response(
+                    &response.session_id,
+                    &session.server_side_session_id,
+                    &response.operation_id,
+                );
+                return Ok(Response::new(tokio_stream::iter(vec![
+                    Ok(response),
+                    Ok(complete),
+                ])));
+            }
             session
                 .connect
                 .execute_command(command)
@@ -791,11 +896,19 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                     proto::analyze_plan_response::IsLocal { is_local },
                 )
             }
-            Some(proto::analyze_plan_request::Analyze::IsStreaming(_)) => {
+            Some(proto::analyze_plan_request::Analyze::IsStreaming(query)) => {
+                let is_streaming = query
+                    .plan
+                    .as_ref()
+                    .and_then(|plan| match &plan.op_type {
+                        Some(proto::plan::OpType::Root(relation)) => {
+                            Some(crate::streaming::contains_streaming(relation))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(false);
                 proto::analyze_plan_response::Result::IsStreaming(
-                    proto::analyze_plan_response::IsStreaming {
-                        is_streaming: false,
-                    },
+                    proto::analyze_plan_response::IsStreaming { is_streaming },
                 )
             }
             Some(proto::analyze_plan_request::Analyze::Persist(query)) => {

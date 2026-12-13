@@ -23,6 +23,7 @@ mod python_udf;
 mod spark_builtin_functions;
 mod spark_first_last;
 mod spark_quantile;
+mod streaming;
 
 use datafusion::arrow::array::{
     Float64Array, Float64Builder, Int64Array, ListArray, ListBuilder, StringArray, UInt32Array,
@@ -260,6 +261,9 @@ pub struct ConnectSession {
     ml_models: Arc<RwLock<HashMap<String, ml_command::FittedMlModel>>>,
     /// ML summaries by ObjectRef id (Spark Connect MLCommand cache).
     ml_summaries: Arc<RwLock<HashMap<String, ml_command::MlSummaryData>>>,
+    /// Active structured-streaming queries by instance id.
+    streaming_queries:
+        Arc<RwLock<HashMap<String, Arc<streaming::StreamingQueryHandle>>>>,
 }
 
 #[derive(Clone)]
@@ -369,6 +373,7 @@ impl ConnectSession {
             registered_udtf: Arc::default(),
             ml_models: Arc::default(),
             ml_summaries: Arc::default(),
+            streaming_queries: Arc::default(),
         }
     }
 
@@ -385,6 +390,7 @@ impl ConnectSession {
             registered_udtf: Arc::default(),
             ml_models: Arc::default(),
             ml_summaries: Arc::default(),
+            streaming_queries: Arc::default(),
         }
     }
 

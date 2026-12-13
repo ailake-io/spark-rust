@@ -19017,6 +19017,11 @@ impl NativeSession {
     }
 
     /// Registra lotes Arrow particionados no catálogo temporário da sessão.
+    pub fn deregister_table(&self, table: &str) -> Result<()> {
+        self.context.deregister_table(table)?;
+        Ok(())
+    }
+
     pub fn register_batches(
         &self,
         table: &str,
