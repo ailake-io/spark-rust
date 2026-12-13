@@ -1203,6 +1203,7 @@ pub(crate) async fn write_iceberg_table(
     root: &Path,
     batches: &[RecordBatch],
     partition_columns: &[String],
+    clustering_columns: &[String],
     overwrite: bool,
 ) -> Result<()> {
     use datafusion::arrow::array::BooleanArray;
@@ -1783,7 +1784,17 @@ pub(crate) async fn write_iceberg_table(
             "properties": {},
             "current-snapshot-id": null,
             "refs": {},
-            "sort-orders": [{"order-id": 0, "fields": []}],
+            "sort-orders": [{"order-id": 0, "fields": clustering_columns.iter().filter_map(|column| {
+                schema.fields().iter().position(|f| f.name() == column).map(|idx| {
+                    serde_json::json!({
+                        "name": column,
+                        "transform": "identity",
+                        "direction": "asc",
+                        "null-order": "nulls-last",
+                        "field-id": idx as i64 + 1,
+                    })
+                })
+            }).collect::<Vec<_>>()}],
             "default-sort-order-id": 0,
             "snapshots": [],
             "statistics": [],

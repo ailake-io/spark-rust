@@ -847,6 +847,7 @@ pub(crate) async fn write_delta_table(
     root: &Path,
     batches: &[RecordBatch],
     partition_columns: &[String],
+    clustering_columns: &[String],
     overwrite: bool,
 ) -> Result<()> {
     use datafusion::arrow::array::BooleanArray;
@@ -933,6 +934,13 @@ pub(crate) async fn write_delta_table(
         actions.push(serde_json::json!({
             "protocol": {"minReaderVersion": 1, "minWriterVersion": 2}
         }));
+        let mut configuration = serde_json::Map::new();
+        if !clustering_columns.is_empty() {
+            configuration.insert(
+                "delta.clusteringColumn".to_string(),
+                serde_json::Value::String(clustering_columns.join(",")),
+            );
+        }
         actions.push(serde_json::json!({
             "metaData": {
                 "id": new_uuid(),
@@ -941,7 +949,7 @@ pub(crate) async fn write_delta_table(
                 "format": {"provider": "parquet", "options": {}},
                 "schemaString": arrow_schema_to_spark_json(&schema),
                 "partitionColumns": partition_columns,
-                "configuration": {},
+                "configuration": configuration,
                 "createdTime": now_millis,
             }
         }));

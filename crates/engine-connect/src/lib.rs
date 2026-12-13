@@ -1307,11 +1307,7 @@ impl ConnectSession {
                 "[UNSUPPORTED_FEATURE.SCHEMA_EVOLUTION] withSchemaEvolution is not supported for create/replace table writes".into(),
             ));
         }
-        if !write.clustering_columns.is_empty() {
-            return Err(ConnectError::UnsupportedPlan(
-                "clusterBy is not supported by the native table writer yet".into(),
-            ));
-        }
+
         let resolved = self.resolve_v2_partitioning(write).await?;
         let buckets = resolved.buckets();
         let (input_relation, partitioning_columns, bucket_by) = if buckets.len() > 1 {
@@ -1344,6 +1340,7 @@ impl ConnectSession {
             partitioning_columns,
             options: write.options.clone(),
             bucket_by,
+            clustering_columns: write.clustering_columns.clone(),
             ..Default::default()
         };
         self.save_as_table(&legacy, save_mode, &database, &name)
@@ -1393,10 +1390,9 @@ impl ConnectSession {
                 "native path-backed DataFrameWriterV2 does not support table properties".into(),
             ));
         }
-        if !write.clustering_columns.is_empty() || write.with_schema_evolution {
+        if write.with_schema_evolution {
             return Err(ConnectError::UnsupportedPlan(
-                "native path-backed DataFrameWriterV2 does not support clustering or schema evolution"
-                    .into(),
+                "native path-backed DataFrameWriterV2 does not support schema evolution".into(),
             ));
         }
         if write.overwrite_condition.is_some() {
@@ -1454,7 +1450,7 @@ impl ConnectSession {
             partitioning_columns: resolved.plain_columns(),
             bucket_by: None,
             options: HashMap::new(),
-            clustering_columns: Vec::new(),
+            clustering_columns: write.clustering_columns.clone(),
             with_schema_evolution: false,
         };
         self.execute_write_operation(&legacy_write).await
@@ -4095,10 +4091,9 @@ impl ConnectSession {
             assert_not_bucketed(write, "insertInto")?;
         }
         requested_bucket_spec(write)?;
-        if !write.clustering_columns.is_empty() || write.with_schema_evolution {
+        if write.with_schema_evolution {
             return Err(ConnectError::UnsupportedPlan(
-                "clusterBy and schema evolution are not supported by the native table writer yet"
-                    .into(),
+                "schema evolution is not supported by the native table writer yet".into(),
             ));
         }
         match method {
@@ -4761,9 +4756,9 @@ impl ConnectSession {
             )));
         }
         assert_not_bucketed(write, "save")?;
-        if !write.clustering_columns.is_empty() || write.with_schema_evolution {
+        if write.with_schema_evolution {
             return Err(ConnectError::UnsupportedPlan(
-                "clustering and schema evolution require a table writer".into(),
+                "schema evolution requires a table writer".into(),
             ));
         }
         let format = write.source.as_deref().unwrap_or("parquet");
@@ -4869,6 +4864,7 @@ impl ConnectSession {
                     local_path,
                     &batches,
                     &write.partitioning_columns,
+                    &write.clustering_columns,
                     mode == SaveMode::Overwrite,
                 )
                 .await
@@ -4902,6 +4898,7 @@ impl ConnectSession {
                     local_path,
                     &batches,
                     &write.partitioning_columns,
+                    &write.clustering_columns,
                     mode == SaveMode::Overwrite,
                 )
                 .await

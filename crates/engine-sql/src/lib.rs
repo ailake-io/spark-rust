@@ -17231,6 +17231,39 @@ fn register_charset_functions(
     )));
 }
 
+/// Physically cluster batches by sorting rows on the clustering
+/// columns (Spark `clusterBy` write semantics for file tables).
+fn sort_batches_by_clustering(
+    batches: &[RecordBatch],
+    clustering_columns: &[String],
+) -> Result<Vec<RecordBatch>> {
+    use datafusion::arrow::compute::{SortColumn, concat_batches, lexsort_to_indices, take};
+    if clustering_columns.is_empty() || batches.is_empty() {
+        return Ok(batches.to_vec());
+    }
+    let schema = batches[0].schema();
+    let batch = concat_batches(&schema, batches)
+        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+    let keys: Vec<SortColumn> = clustering_columns
+        .iter()
+        .map(|column| {
+            Ok(SortColumn {
+                values: std::sync::Arc::clone(batch.column(schema.index_of(column)?)),
+                options: None,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let order = lexsort_to_indices(&keys, None)
+        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+    let columns: Vec<datafusion::arrow::array::ArrayRef> = batch
+        .columns()
+        .iter()
+        .map(|column| take(column.as_ref(), &order, None))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+    Ok(vec![RecordBatch::try_new(schema, columns)?])
+}
+
 impl NativeSession {
     pub fn new() -> Self {
         Self::with_options(SparkSessionOptions::default())
@@ -18633,13 +18666,16 @@ impl NativeSession {
         path: &str,
         batches: &[RecordBatch],
         partition_columns: &[String],
+        clustering_columns: &[String],
         overwrite: bool,
     ) -> Result<()> {
+        let sorted = sort_batches_by_clustering(batches, clustering_columns)?;
         spark_delta::write_delta_table(
             &self.context,
             std::path::Path::new(path),
-            batches,
+            &sorted,
             partition_columns,
+            clustering_columns,
             overwrite,
         )
         .await
@@ -18651,13 +18687,16 @@ impl NativeSession {
         path: &str,
         batches: &[RecordBatch],
         partition_columns: &[String],
+        clustering_columns: &[String],
         overwrite: bool,
     ) -> Result<()> {
+        let sorted = sort_batches_by_clustering(batches, clustering_columns)?;
         spark_iceberg::write_iceberg_table(
             &self.context,
             std::path::Path::new(path),
-            batches,
+            &sorted,
             partition_columns,
+            clustering_columns,
             overwrite,
         )
         .await
