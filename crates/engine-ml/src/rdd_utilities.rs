@@ -1010,18 +1010,66 @@ fn two_sample_ks(a: &[f64], b: &[f64]) -> (f64, f64) {
     pooled.sort_by(|x, y| x.total_cmp(y));
     pooled.dedup_by(|x, y| *x == *y);
     let mut d = 0.0_f64;
+    let mut d_int: i64 = 0;
     for &value in &pooled {
-        let fa = sorted_a.partition_point(|x| *x <= value) as f64 / sorted_a.len() as f64;
-        let fb = sorted_b.partition_point(|x| *x <= value) as f64 / sorted_b.len() as f64;
+        let ca = sorted_a.partition_point(|x| *x <= value) as i64;
+        let cb = sorted_b.partition_point(|x| *x <= value) as i64;
+        let fa = ca as f64 / sorted_a.len() as f64;
+        let fb = cb as f64 / sorted_b.len() as f64;
         d = d.max((fa - fb).abs());
+        d_int = d_int.max((ca * b.len() as i64 - cb * a.len() as i64).abs());
     }
-    // Asymptotic Kolmogorov distribution with Stephens' correction
-    // (Apache Commons Math uses exact recursions for small samples;
-    // this is the standard large-sample form).
+    // Exact finite-sample p-value (no ties, moderate sizes) via the
+    // lattice-path DP over empirical-CDF walks, mirroring Apache
+    // Commons Math's exact two-sample KS computation; falls back to
+    // the asymptotic Kolmogorov distribution with Stephens' correction
+    // when ties are present or samples are large.
+    let has_ties = pooled.len() < a.len() + b.len();
+    if !has_ties && a.len() <= 200 && b.len() <= 200 {
+        if let Some(p) = exact_two_sample_ks_p(a.len(), b.len(), d_int) {
+            return (d, p);
+        }
+    }
     let n_eff = (a.len() * b.len()) as f64 / (a.len() + b.len()) as f64;
     let root = n_eff.sqrt();
     let lambda = (root + 0.12 + 0.11 / root) * d;
     (d, kolmogorov_q(lambda))
+}
+
+/// Exact two-sample KS p-value P(D* >= d) by lattice-path DP over
+/// empirical CDF walks. Paths are counted with the strict boundary
+/// |i/n - j/m| < d (compared in integer arithmetic as
+/// |i*m - j*n| < d*n*m), which matches brute-force enumeration.
+fn exact_two_sample_ks_p(n: usize, m: usize, d_int: i64) -> Option<f64> {
+    if n == 0 || m == 0 {
+        return None;
+    }
+    let threshold = d_int;
+    let mut prev = vec![0.0_f64; m + 1];
+    let mut curr = vec![0.0_f64; m + 1];
+    for i in 0..=n {
+        for j in 0..=m {
+            let inside = ((i * m) as i64 - (j * n) as i64).abs() < threshold;
+            let value = if !inside {
+                0.0
+            } else if i == 0 && j == 0 {
+                1.0
+            } else {
+                let total = (i + j) as f64;
+                let mut p = 0.0;
+                if i > 0 {
+                    p += (i as f64 / total) * prev[j];
+                }
+                if j > 0 {
+                    p += (j as f64 / total) * curr[j - 1];
+                }
+                p
+            };
+            curr[j] = value;
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    Some((1.0 - prev[m]).clamp(0.0, 1.0))
 }
 
 fn kolmogorov_q(lambda: f64) -> f64 {

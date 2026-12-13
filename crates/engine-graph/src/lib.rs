@@ -1070,11 +1070,20 @@ fn write_vertex_checkpoint<V>(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VertexRDD<V> {
     vertices: BTreeMap<VertexId, V>,
+    /// Number of partitions when a HashPartitioner has been applied.
+    num_partitions: Option<usize>,
+    /// Local lineage trail (operation names), mirroring Spark RDD
+    /// dependency tracking at the API level only.
+    lineage: Vec<String>,
 }
 
 impl<V> VertexRDD<V> {
     pub fn from_map(vertices: BTreeMap<VertexId, V>) -> Self {
-        Self { vertices }
+        Self {
+            vertices,
+            num_partitions: None,
+            lineage: vec!["VertexRDD".to_string()],
+        }
     }
 
     /// Merge a partitioned graph's vertex replicas (first replica wins;
@@ -1089,7 +1098,11 @@ impl<V> VertexRDD<V> {
                 merged.entry(*id).or_insert_with(|| value.clone());
             }
         }
-        Self { vertices: merged }
+        Self {
+            vertices: merged,
+            num_partitions: Some(partitioned.num_partitions()),
+            lineage: vec!["VertexRDD.fromPartitioned".to_string()],
+        }
     }
 
     pub fn vertices(&self) -> &BTreeMap<VertexId, V> {
@@ -1121,6 +1134,13 @@ impl<V> VertexRDD<V> {
                 .iter()
                 .map(|(&id, value)| (id, map(id, value)))
                 .collect(),
+            num_partitions: self.num_partitions,
+            lineage: self
+                .lineage
+                .iter()
+                .cloned()
+                .chain(std::iter::once("mapValues".to_string()))
+                .collect(),
         }
     }
 
@@ -1135,6 +1155,13 @@ impl<V> VertexRDD<V> {
                 .iter()
                 .filter(|(&id, value)| predicate(id, value))
                 .map(|(&id, value)| (id, value.clone()))
+                .collect(),
+            num_partitions: self.num_partitions,
+            lineage: self
+                .lineage
+                .iter()
+                .cloned()
+                .chain(std::iter::once("filter".to_string()))
                 .collect(),
         }
     }
@@ -1161,6 +1188,7 @@ impl<V> VertexRDD<V> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EdgeRDD<E> {
     partitions: Vec<Vec<Edge<E>>>,
+    lineage: Vec<String>,
 }
 
 impl<E> EdgeRDD<E> {
@@ -1178,7 +1206,10 @@ impl<E> EdgeRDD<E> {
             let index = strategy.edge_partition(edge.src_id, num_partitions);
             partitions[index].push(edge.clone());
         }
-        Ok(Self { partitions })
+        Ok(Self {
+            partitions,
+            lineage: vec!["Graph.edgeRDD".to_string()],
+        })
     }
 
     pub fn from_partitioned<V>(partitioned: &PartitionedGraph<V, E>) -> Self
@@ -1191,6 +1222,7 @@ impl<E> EdgeRDD<E> {
                 .iter()
                 .map(|partition| partition.edges().to_vec())
                 .collect(),
+            lineage: vec!["EdgeRDD.fromPartitioned".to_string()],
         }
     }
 
@@ -1227,6 +1259,12 @@ impl<E> EdgeRDD<E> {
                 .iter()
                 .map(|partition| partition.iter().map(&mut map).collect())
                 .collect(),
+            lineage: self
+                .lineage
+                .iter()
+                .cloned()
+                .chain(std::iter::once("mapEdges".to_string()))
+                .collect(),
         }
     }
 }
@@ -1261,6 +1299,8 @@ impl<V, E> Graph<V, E> {
     {
         VertexRDD {
             vertices: self.vertices.clone(),
+            num_partitions: None,
+            lineage: vec!["Graph.vertexRDD".to_string()],
         }
     }
 
@@ -1300,5 +1340,67 @@ where
             }
         }
         out
+    }
+}
+
+impl<V> VertexRDD<V> {
+    /// Spark `HashPartitioner` assignment for long vertex ids:
+    /// `(key.hashCode & Int.MaxValue) % numPartitions` with Java
+    /// `Long.hashCode` semantics `(int)(id ^ (id >>> 32))`.
+    pub fn partition_id(vertex_id: VertexId, num_partitions: usize) -> usize {
+        let hash = (vertex_id as i64 ^ (vertex_id as u64 >> 32) as i64) as i32;
+        (hash & i32::MAX) as usize % num_partitions.max(1)
+    }
+
+    /// Number of partitions when a partitioner has been applied
+    /// (`from_partitioned` or `repartition`).
+    pub fn num_partitions(&self) -> Option<usize> {
+        self.num_partitions
+    }
+
+    /// Partition index of a vertex under the applied partitioner.
+    pub fn partition_of(&self, vertex_id: VertexId) -> Option<usize> {
+        self.num_partitions
+            .map(|num| Self::partition_id(vertex_id, num))
+    }
+
+    /// Repartition vertices with Spark HashPartitioner semantics,
+    /// returning the vertex groups per partition in partition order.
+    pub fn repartition(&self, num_partitions: usize) -> Vec<Vec<(VertexId, &V)>> {
+        let mut parts: Vec<Vec<(VertexId, &V)>> = vec![Vec::new(); num_partitions.max(1)];
+        for (id, value) in &self.vertices {
+            parts[Self::partition_id(*id, num_partitions.max(1))].push((*id, value));
+        }
+        parts
+    }
+
+    /// Apply a HashPartitioner: records the partition count in lineage
+    /// terms (local materialization stays id-ordered).
+    pub fn partitioned_by_hash(&self, num_partitions: usize) -> VertexRDD<V>
+    where
+        V: Clone,
+    {
+        VertexRDD {
+            vertices: self.vertices.clone(),
+            num_partitions: Some(num_partitions.max(1)),
+            lineage: self
+                .lineage
+                .iter()
+                .cloned()
+                .chain(std::iter::once("partitionByHash".to_string()))
+                .collect(),
+        }
+    }
+
+    /// Local lineage trail of operations applied to this VertexRDD.
+    pub fn lineage(&self) -> &[String] {
+        &self.lineage
+    }
+}
+
+impl<E> EdgeRDD<E> {
+    /// Local lineage trail of operations applied to this EdgeRDD.
+    pub fn lineage(&self) -> &[String] {
+        &self.lineage
     }
 }

@@ -3210,3 +3210,41 @@ fn jpeg_cmyk_decode_matches_spark_probe() {
     // Spark probe: solid 188 gray.
     assert!(decoded.data.iter().all(|v| (*v as i32 - 188).abs() <= 4));
 }
+
+#[test]
+fn streaming_ks_exact_p_values() {
+    use engine_ml::{BinarySample, StreamingTest, StreamingTestMethod};
+    // No-tie samples with D=1.0, n=m=4: exact p = 2/70 (brute-force verified).
+    let mut separated = StreamingTest::new(StreamingTestMethod::KolmogorovSmirnov);
+    for value in [1.0, 2.0, 3.0, 4.0] {
+        separated
+            .register_sample(BinarySample::new(0, value))
+            .unwrap();
+    }
+    for value in [5.0, 6.0, 7.0, 8.0] {
+        separated
+            .register_sample(BinarySample::new(1, value))
+            .unwrap();
+    }
+    let result = separated.test().unwrap();
+    assert!(
+        (result.p_value - 2.0 / 70.0).abs() < 1e-12,
+        "p={}",
+        result.p_value
+    );
+
+    // Tied samples fall back to the asymptotic form (still sane p in (0,1)).
+    let mut tied = StreamingTest::new(StreamingTestMethod::KolmogorovSmirnov);
+    for value in [1.0, 1.0, 2.0, 3.0] {
+        tied.register_sample(BinarySample::new(0, value)).unwrap();
+    }
+    for value in [4.0, 4.0, 5.0, 6.0] {
+        tied.register_sample(BinarySample::new(1, value)).unwrap();
+    }
+    let result = tied.test().unwrap();
+    assert!(
+        result.p_value > 0.0 && result.p_value < 0.1,
+        "p={}",
+        result.p_value
+    );
+}

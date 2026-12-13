@@ -313,3 +313,28 @@ fn vertex_rdd_diff_reports_changed_added_removed() {
     );
     assert!(a.diff(&a).is_empty());
 }
+
+#[test]
+fn vertex_rdd_partitioner_and_lineage() {
+    let graph = sample_graph();
+    // Spark HashPartitioner: (Long.hashCode(id) & Int.MaxValue) % n.
+    let expected_id_3 = {
+        let hashed = (3_i64 ^ (3_i64 >> 32)) as i32;
+        (hashed & i32::MAX) as usize % 2
+    };
+    assert_eq!(
+        engine_graph::VertexRDD::<i32>::partition_id(3, 2),
+        expected_id_3
+    );
+    let rdd = graph.vertex_rdd().partitioned_by_hash(2);
+    assert_eq!(rdd.num_partitions(), Some(2));
+    assert_eq!(rdd.partition_of(3), Some(expected_id_3));
+    let parts = rdd.repartition(2);
+    assert_eq!(parts.iter().map(|p| p.len()).sum::<usize>(), 4);
+    assert_eq!(rdd.lineage(), ["Graph.vertexRDD", "partitionByHash"]);
+    let mapped = rdd.map_values(|_id, value| value + 1);
+    assert_eq!(
+        mapped.lineage(),
+        ["Graph.vertexRDD", "partitionByHash", "mapValues"]
+    );
+}
