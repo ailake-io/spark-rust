@@ -4732,12 +4732,89 @@ impl ConnectSession {
         result
     }
 
+    async fn execute_jdbc_write(
+        &self,
+        write: &proto::WriteOperation,
+    ) -> Result<(), ConnectError> {
+        use proto::write_operation::SaveMode;
+        let options_ci: std::collections::HashMap<String, String> = write
+            .options
+            .iter()
+            .map(|(key, value)| (key.to_ascii_lowercase(), value.clone()))
+            .collect();
+        let get = |key: &str| options_ci.get(key).cloned();
+        let url = get("url").ok_or_else(|| {
+            ConnectError::UnsupportedPlan("JDBC writer requires the url option".into())
+        })?;
+        let dbtable = get("dbtable").ok_or_else(|| {
+            ConnectError::UnsupportedPlan("JDBC writer requires the dbtable option".into())
+        })?;
+        let mode = match SaveMode::try_from(write.mode).unwrap_or(SaveMode::ErrorIfExists) {
+            SaveMode::Overwrite => "overwrite",
+            SaveMode::Append => "append",
+            SaveMode::Ignore => "ignore",
+            _ => "errorifexists",
+        };
+        let config = serde_json::json!({
+            "url": url,
+            "dbtable": dbtable,
+            "user": get("user"),
+            "password": get("password"),
+            "driver": get("driver"),
+            "mode": mode,
+        });
+        let endpoint = jvm_plugin::bridge_endpoint();
+        jvm_plugin::check_bridge(&endpoint).await.map_err(|error| {
+            ConnectError::UnsupportedPlan(format!(
+                "JVM bridge unavailable at {endpoint}: {error}"
+            ))
+        })?;
+        let input = write.input.as_ref().ok_or_else(|| {
+            ConnectError::UnsupportedPlan("JDBC write has no input relation".into())
+        })?;
+        let query = self.plan_relation(input).await?;
+        let batches = query.collect().await.map_err(ConnectError::Sql)?;
+        let schema = query.arrow_schema();
+        let mut ipc = Vec::new();
+        {
+            use datafusion::arrow::ipc::writer::StreamWriter;
+            let mut writer = StreamWriter::try_new(&mut ipc, &schema)
+                .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?;
+            for batch in &batches {
+                writer
+                    .write(batch)
+                    .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?;
+            }
+            writer
+                .finish()
+                .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?;
+        }
+        jvm_plugin::invoke_bridge_aux(
+            &endpoint,
+            "jdbc_write:",
+            ipc,
+            serde_json::to_vec(&config).unwrap_or_default(),
+        )
+        .await
+        .map_err(|error| {
+            ConnectError::UnsupportedPlan(format!("JVM bridge JDBC write failed: {error}"))
+        })?;
+        Ok(())
+    }
+
     async fn execute_write_operation(
         &self,
         write: &proto::WriteOperation,
     ) -> Result<(), ConnectError> {
         use proto::write_operation::{SaveMode, SaveType};
 
+        if write
+            .source
+            .as_deref()
+            .is_some_and(|source| source.eq_ignore_ascii_case("jdbc"))
+        {
+            return self.execute_jdbc_write(write).await;
+        }
         let path = match write.save_type.as_ref() {
             Some(SaveType::Path(path)) => path,
             Some(SaveType::Table(table)) => {
@@ -5548,6 +5625,65 @@ impl ConnectSession {
         self.sql
             .register_batches(table, schema, partitions)
             .map_err(ConnectError::Sql)
+    }
+
+    async fn read_jdbc(
+        &self,
+        source: &proto::read::DataSource,
+    ) -> Result<NativeQuery, ConnectError> {
+        let options_ci: std::collections::HashMap<String, String> = source
+            .options
+            .iter()
+            .map(|(key, value)| (key.to_ascii_lowercase(), value.clone()))
+            .collect();
+        let get = |key: &str| options_ci.get(key).cloned();
+        let url = get("url").ok_or_else(|| {
+            ConnectError::UnsupportedPlan("JDBC data source requires the url option".into())
+        })?;
+        let dbtable = get("dbtable").ok_or_else(|| {
+            ConnectError::UnsupportedPlan("JDBC data source requires the dbtable option".into())
+        })?;
+        let config = serde_json::json!({
+            "url": url,
+            "dbtable": dbtable,
+            "user": get("user"),
+            "password": get("password"),
+            "driver": get("driver"),
+            "predicates": source.predicates.clone(),
+        });
+        let endpoint = jvm_plugin::bridge_endpoint();
+        jvm_plugin::check_bridge(&endpoint).await.map_err(|error| {
+            ConnectError::UnsupportedPlan(format!(
+                "JVM bridge unavailable at {endpoint}: {error}"
+            ))
+        })?;
+        let empty_schema = std::sync::Arc::new(datafusion::arrow::datatypes::Schema::empty());
+        let mut ipc = Vec::new();
+        {
+            use datafusion::arrow::ipc::writer::StreamWriter;
+            let mut writer =
+                StreamWriter::try_new(&mut ipc, &empty_schema).map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?;
+            writer.finish().map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?;
+        }
+        let output_ipc = jvm_plugin::invoke_bridge_aux(
+            &endpoint,
+            "jdbc_read:",
+            ipc,
+            serde_json::to_vec(&config).unwrap_or_default(),
+        )
+        .await
+        .map_err(|error| {
+            ConnectError::UnsupportedPlan(format!("JVM bridge JDBC read failed: {error}"))
+        })?;
+        let reader =
+            datafusion::arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(output_ipc), None)
+                .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?;
+        let schema = reader.schema();
+        let mut batches = Vec::new();
+        for batch in reader {
+            batches.push(batch.map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?);
+        }
+        Ok(self.sql.read_batches(schema, vec![batches])?)
     }
 
     async fn read_data_source(
@@ -6571,6 +6707,9 @@ impl ConnectSession {
                             .as_deref()
                             .unwrap_or("parquet")
                             .to_ascii_lowercase();
+                        if format == "jdbc" {
+                            return self.read_jdbc(source).await;
+                        }
                         let schema = source
                             .schema
                             .as_deref()

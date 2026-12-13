@@ -60,7 +60,7 @@ async fn invoke_bridge(endpoint: &str, operation: &str, ipc: Vec<u8>) -> Result<
     invoke_bridge_aux(endpoint, operation, ipc, Vec::new()).await
 }
 
-async fn invoke_bridge_aux(
+pub(crate) async fn invoke_bridge_aux(
     endpoint: &str,
     operation: &str,
     ipc: Vec<u8>,
