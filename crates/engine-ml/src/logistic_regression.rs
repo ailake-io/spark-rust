@@ -131,6 +131,9 @@ pub enum LogisticRegressionError {
     InvalidTolerance(f64),
     InvalidThreshold(f64),
     NumericalFailure,
+    TooFewClasses {
+        classes: usize,
+    },
     Persistence(String),
 }
 
@@ -174,6 +177,10 @@ impl fmt::Display for LogisticRegressionError {
                 write!(f, "threshold must be finite and in [0, 1], got {value}")
             }
             Self::NumericalFailure => write!(f, "logistic-regression optimization diverged"),
+            Self::TooFewClasses { classes } => write!(
+                f,
+                "multinomial logistic regression requires at least 2 classes, got {classes}"
+            ),
             Self::Persistence(detail) => {
                 write!(f, "logistic regression persistence failed: {detail}")
             }
@@ -978,11 +985,772 @@ impl LogisticRegressionModel {
     }
 }
 
+/// Fitted multinomial (softmax) logistic regression model, mirroring
+/// Spark's `LogisticRegressionModel` with `isMultinomial=true`:
+/// `coefficientMatrix` is classes x features (row-major
+/// `[class][feature]` here, Spark's transposed storage) and
+/// `interceptVector` holds one intercept
+/// per class. Class labels are the sorted distinct training labels
+/// mapped to indices `0..num_classes` (Spark requires labels already
+/// encoded `0..k-1`; prediction returns the original label value).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MulticlassLogisticRegressionModel {
+    uid: String,
+    features_col: String,
+    label_col: String,
+    prediction_col: String,
+    num_classes: usize,
+    classes: Vec<f64>,
+    coefficients: Vec<f64>,
+    intercepts: Vec<f64>,
+    iterations: usize,
+    converged: bool,
+}
+
+impl MulticlassLogisticRegressionModel {
+    pub fn coefficients(&self) -> &[f64] {
+        &self.coefficients
+    }
+
+    pub fn intercepts(&self) -> &[f64] {
+        &self.intercepts
+    }
+
+    pub fn num_classes(&self) -> usize {
+        self.num_classes
+    }
+
+    pub fn classes(&self) -> &[f64] {
+        &self.classes
+    }
+
+    pub fn iterations(&self) -> usize {
+        self.iterations
+    }
+
+    pub fn converged(&self) -> bool {
+        self.converged
+    }
+
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    pub fn features_col(&self) -> &str {
+        &self.features_col
+    }
+
+    pub fn label_col(&self) -> &str {
+        &self.label_col
+    }
+
+    pub fn prediction_col(&self) -> &str {
+        &self.prediction_col
+    }
+
+    pub fn with_columns(
+        mut self,
+        features_col: impl Into<String>,
+        label_col: impl Into<String>,
+        prediction_col: impl Into<String>,
+    ) -> Self {
+        self.features_col = features_col.into();
+        self.label_col = label_col.into();
+        self.prediction_col = prediction_col.into();
+        self
+    }
+
+    fn num_features(&self) -> usize {
+        if self.num_classes == 0 {
+            0
+        } else {
+            self.coefficients.len() / self.num_classes
+        }
+    }
+
+    pub fn margins(&self, vector: &MlVector) -> Result<Vec<f64>, LogisticRegressionError> {
+        let num_features = self.num_features();
+        if vector.size() != num_features {
+            return Err(LogisticRegressionError::DimensionMismatch {
+                sample: 0,
+                expected: num_features,
+                actual: vector.size(),
+            });
+        }
+        validate_vector(vector, 0)?;
+        let dense = vector.to_dense();
+        let mut margins = self.intercepts.clone();
+        for f in 0..num_features {
+            let x = dense[f];
+            if x != 0.0 {
+                for k in 0..self.num_classes {
+                    margins[k] += x * self.coefficients[k * num_features + f];
+                }
+            }
+        }
+        Ok(margins)
+    }
+
+    pub fn probabilities(&self, vector: &MlVector) -> Result<Vec<f64>, LogisticRegressionError> {
+        let margins = self.margins(vector)?;
+        let max_margin = margins.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let exps: Vec<f64> = margins.iter().map(|m| (m - max_margin).exp()).collect();
+        let sum: f64 = exps.iter().sum();
+        Ok(exps.iter().map(|e| e / sum).collect())
+    }
+
+    pub fn predict(&self, vector: &MlVector) -> Result<f64, LogisticRegressionError> {
+        let margins = self.margins(vector)?;
+        let mut best = 0_usize;
+        for k in 1..self.num_classes {
+            if margins[k] > margins[best] {
+                best = k;
+            }
+        }
+        Ok(self.classes[best])
+    }
+
+    /// Write in Spark 4.3.0's multinomial `LogisticRegressionModel`
+    /// layout (`isMultinomial=true`, transposed dense coefficient
+    /// matrix `numClasses x numFeatures`).
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), LogisticRegressionError> {
+        use arrow::array::{
+            ArrayRef, BooleanArray, Float64Array, Int8Array, Int32Array, ListArray, StructArray,
+        };
+        use arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::WriterProperties;
+        use std::sync::Arc;
+
+        let root = path.as_ref();
+        let mut param_map = serde_json::Map::new();
+        param_map.insert(
+            "featuresCol".to_string(),
+            serde_json::Value::String(self.features_col.clone()),
+        );
+        param_map.insert(
+            "labelCol".to_string(),
+            serde_json::Value::String(self.label_col.clone()),
+        );
+        param_map.insert(
+            "predictionCol".to_string(),
+            serde_json::Value::String(self.prediction_col.clone()),
+        );
+        let mut default_map = serde_json::Map::new();
+        default_map.insert("aggregationDepth".to_string(), serde_json::json!(2_i64));
+        default_map.insert("elasticNetParam".to_string(), serde_json::json!(0.0_f64));
+        default_map.insert(
+            "family".to_string(),
+            serde_json::Value::String("auto".to_string()),
+        );
+        default_map.insert(
+            "featuresCol".to_string(),
+            serde_json::Value::String("features".to_string()),
+        );
+        default_map.insert("fitIntercept".to_string(), serde_json::Value::Bool(true));
+        default_map.insert(
+            "labelCol".to_string(),
+            serde_json::Value::String("label".to_string()),
+        );
+        default_map.insert("maxBlockSizeInMB".to_string(), serde_json::json!(0.0_f64));
+        default_map.insert("maxIter".to_string(), serde_json::json!(100_i64));
+        default_map.insert(
+            "predictionCol".to_string(),
+            serde_json::Value::String("prediction".to_string()),
+        );
+        default_map.insert(
+            "probabilityCol".to_string(),
+            serde_json::Value::String("probability".to_string()),
+        );
+        default_map.insert(
+            "rawPredictionCol".to_string(),
+            serde_json::Value::String("rawPrediction".to_string()),
+        );
+        default_map.insert("regParam".to_string(), serde_json::json!(0.0_f64));
+        default_map.insert("standardization".to_string(), serde_json::Value::Bool(true));
+        default_map.insert("threshold".to_string(), serde_json::json!(0.5_f64));
+        default_map.insert("tol".to_string(), serde_json::json!(0.000001_f64));
+        crate::spark_ml_write_metadata(
+            root,
+            "org.apache.spark.ml.classification.LogisticRegressionModel",
+            &self.uid,
+            param_map,
+            default_map,
+        )
+        .map_err(LogisticRegressionError::Persistence)?;
+
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir)
+            .map_err(|e| LogisticRegressionError::Persistence(format!("create data dir: {e}")))?;
+        let f64_list = |values: &[f64]| {
+            ListArray::new(
+                Arc::new(Field::new("element", DataType::Float64, false)),
+                OffsetBuffer::new(ScalarBuffer::new(
+                    vec![0_i32, values.len() as i32].into(),
+                    0,
+                    2,
+                )),
+                Arc::new(Float64Array::from(values.to_vec())) as ArrayRef,
+                None,
+            )
+        };
+        let null_i32_list = || {
+            ListArray::new(
+                Arc::new(Field::new("element", DataType::Int32, false)),
+                OffsetBuffer::new(ScalarBuffer::new(vec![0_i32, 0_i32].into(), 0, 2)),
+                Arc::new(Int32Array::from(Vec::<i32>::new())) as ArrayRef,
+                Some(NullBuffer::new(BooleanBuffer::from(vec![false]))),
+            )
+        };
+        let vector_fields: Vec<Field> = vec![
+            Field::new("type", DataType::Int8, false),
+            Field::new("size", DataType::Int32, true),
+            Field::new(
+                "indices",
+                DataType::List(Arc::new(Field::new("element", DataType::Int32, false))),
+                true,
+            ),
+            Field::new(
+                "values",
+                DataType::List(Arc::new(Field::new("element", DataType::Float64, false))),
+                true,
+            ),
+        ];
+        let matrix_fields: Vec<Field> = vec![
+            Field::new("type", DataType::Int8, false),
+            Field::new("numRows", DataType::Int32, false),
+            Field::new("numCols", DataType::Int32, false),
+            Field::new(
+                "colPtrs",
+                DataType::List(Arc::new(Field::new("element", DataType::Int32, false))),
+                true,
+            ),
+            Field::new(
+                "rowIndices",
+                DataType::List(Arc::new(Field::new("element", DataType::Int32, false))),
+                true,
+            ),
+            Field::new(
+                "values",
+                DataType::List(Arc::new(Field::new("element", DataType::Float64, false))),
+                true,
+            ),
+            Field::new("isTransposed", DataType::Boolean, false),
+        ];
+        let vector_sql = serde_json::json!({
+            "type": "struct",
+            "fields": [
+                {"name": "type", "type": "byte", "nullable": false, "metadata": {}},
+                {"name": "size", "type": "integer", "nullable": true, "metadata": {}},
+                {"name": "indices", "type": {"type": "array", "elementType": "integer", "containsNull": false}, "nullable": true, "metadata": {}},
+                {"name": "values", "type": {"type": "array", "elementType": "double", "containsNull": false}, "nullable": true, "metadata": {}}
+            ]
+        });
+        let matrix_sql = serde_json::json!({
+            "type": "struct",
+            "fields": [
+                {"name": "type", "type": "byte", "nullable": false, "metadata": {}},
+                {"name": "numRows", "type": "integer", "nullable": false, "metadata": {}},
+                {"name": "numCols", "type": "integer", "nullable": false, "metadata": {}},
+                {"name": "colPtrs", "type": {"type": "array", "elementType": "integer", "containsNull": false}, "nullable": true, "metadata": {}},
+                {"name": "rowIndices", "type": {"type": "array", "elementType": "integer", "containsNull": false}, "nullable": true, "metadata": {}},
+                {"name": "values", "type": {"type": "array", "elementType": "double", "containsNull": false}, "nullable": true, "metadata": {}},
+                {"name": "isTransposed", "type": "boolean", "nullable": false, "metadata": {}}
+            ]
+        });
+        let udt = |class: &str, py_class: &str, sql: serde_json::Value, name: &str| {
+            serde_json::json!({
+                "name": name,
+                "type": {"type": "udt", "class": class, "pyClass": py_class, "sqlType": sql},
+                "nullable": true,
+                "metadata": {}
+            })
+        };
+        let row_metadata = serde_json::json!({
+            "type": "struct",
+            "fields": [
+                {"name": "numClasses", "type": "integer", "nullable": false, "metadata": {}},
+                {"name": "numFeatures", "type": "integer", "nullable": false, "metadata": {}},
+                udt("org.apache.spark.ml.linalg.VectorUDT", "pyspark.ml.linalg.VectorUDT", vector_sql, "interceptVector"),
+                udt("org.apache.spark.ml.linalg.MatrixUDT", "pyspark.ml.linalg.MatrixUDT", matrix_sql, "coefficientMatrix"),
+                {"name": "isMultinomial", "type": "boolean", "nullable": false, "metadata": {}}
+            ]
+        });
+        let mut schema_metadata = std::collections::HashMap::new();
+        schema_metadata.insert("org.apache.spark.version".to_string(), "4.3.0".to_string());
+        schema_metadata.insert(
+            "org.apache.spark.sql.parquet.row.metadata".to_string(),
+            row_metadata.to_string(),
+        );
+        let fields = vec![
+            Field::new("numClasses", DataType::Int32, false),
+            Field::new("numFeatures", DataType::Int32, false),
+            Field::new(
+                "interceptVector",
+                DataType::Struct(vector_fields.clone().into()),
+                true,
+            ),
+            Field::new(
+                "coefficientMatrix",
+                DataType::Struct(matrix_fields.clone().into()),
+                true,
+            ),
+            Field::new("isMultinomial", DataType::Boolean, false),
+        ];
+        let schema = Schema::new_with_metadata(fields, schema_metadata);
+        let intercept_array = StructArray::new(
+            vector_fields.clone().into(),
+            vec![
+                Arc::new(Int8Array::from(vec![1_i8])) as ArrayRef,
+                Arc::new(Int32Array::new_null(1)) as ArrayRef,
+                Arc::new(null_i32_list()) as ArrayRef,
+                Arc::new(f64_list(&self.intercepts)) as ArrayRef,
+            ],
+            None,
+        );
+        let matrix_array = StructArray::new(
+            matrix_fields.clone().into(),
+            vec![
+                Arc::new(Int8Array::from(vec![1_i8])) as ArrayRef,
+                Arc::new(Int32Array::from(vec![self.num_classes as i32])) as ArrayRef,
+                Arc::new(Int32Array::from(vec![self.num_features() as i32])) as ArrayRef,
+                Arc::new(null_i32_list()) as ArrayRef,
+                Arc::new(null_i32_list()) as ArrayRef,
+                Arc::new(f64_list(&self.coefficients)) as ArrayRef,
+                Arc::new(BooleanArray::from(vec![true])) as ArrayRef,
+            ],
+            None,
+        );
+        let batch = RecordBatch::try_new(
+            Arc::new(schema.clone()),
+            vec![
+                Arc::new(Int32Array::from(vec![self.num_classes as i32])) as ArrayRef,
+                Arc::new(Int32Array::from(vec![self.num_features() as i32])) as ArrayRef,
+                Arc::new(intercept_array) as ArrayRef,
+                Arc::new(matrix_array) as ArrayRef,
+                Arc::new(BooleanArray::from(vec![true])) as ArrayRef,
+            ],
+        )
+        .map_err(|e| LogisticRegressionError::Persistence(format!("build data batch: {e}")))?;
+        let data_path =
+            data_dir.join("part-00000-00000000-0000-0000-0000-000000000000-c000.parquet");
+        let file = std::fs::File::create(&data_path)
+            .map_err(|e| LogisticRegressionError::Persistence(format!("create data file: {e}")))?;
+        let writer_properties = WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![
+                parquet::file::metadata::KeyValue::new(
+                    "org.apache.spark.version".to_string(),
+                    Some("4.3.0".to_string()),
+                ),
+                parquet::file::metadata::KeyValue::new(
+                    "org.apache.spark.sql.parquet.row.metadata".to_string(),
+                    Some(row_metadata.to_string()),
+                ),
+            ]))
+            .build();
+        let mut writer = ArrowWriter::try_new(file, Arc::new(schema), Some(writer_properties))
+            .map_err(|e| LogisticRegressionError::Persistence(format!("create parquet writer: {e}")))?;
+        writer
+            .write(&batch)
+            .map_err(|e| LogisticRegressionError::Persistence(format!("write parquet: {e}")))?;
+        writer.close().map_err(|e| LogisticRegressionError::Persistence(format!("close parquet writer: {e}")))?;
+        std::fs::write(data_dir.join("_SUCCESS"), [])
+            .map_err(|e| LogisticRegressionError::Persistence(format!("write _SUCCESS: {e}")))?;
+        Ok(())
+    }
+
+    /// Load a Spark-written multinomial model (`isMultinomial=true`).
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, LogisticRegressionError> {
+        use arrow::array::{
+            Array, BooleanArray, Float64Array, Int8Array, Int32Array, ListArray, StructArray,
+        };
+
+        let root = path.as_ref();
+        let (uid, params) = crate::spark_ml_read_metadata(
+            root,
+            "org.apache.spark.ml.classification.LogisticRegressionModel",
+        )
+        .map_err(LogisticRegressionError::Persistence)?;
+        let text = |key: &str| params.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        let data_dir = root.join("data");
+        let mut data_files: Vec<_> = std::fs::read_dir(&data_dir)
+            .map_err(|e| LogisticRegressionError::Persistence(format!("read data dir: {e}")))?
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension().is_some_and(|ext| ext == "parquet")
+                    && path
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("part-"))
+            })
+            .collect();
+        data_files.sort();
+        let data_path = data_files.first().ok_or_else(|| {
+            LogisticRegressionError::Persistence("no data part file found".to_string())
+        })?;
+        let file = std::fs::File::open(data_path)
+            .map_err(|e| LogisticRegressionError::Persistence(format!("open data file: {e}")))?;
+        let reader =
+            parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+                .map_err(|e| LogisticRegressionError::Persistence(format!("open parquet: {e}")))?;
+        let batch = reader
+            .build()
+            .map_err(|e| LogisticRegressionError::Persistence(format!("build parquet reader: {e}")))?
+            .next()
+            .ok_or_else(|| LogisticRegressionError::Persistence("no data rows".to_string()))?
+            .map_err(|e| LogisticRegressionError::Persistence(format!("read parquet: {e}")))?;
+        if batch.num_rows() == 0 {
+            return Err(LogisticRegressionError::Persistence("no data rows".to_string()));
+        }
+        let column = |name: &str| -> Result<arrow::array::ArrayRef, LogisticRegressionError> {
+            let index = batch.schema().index_of(name).map_err(|e| {
+                LogisticRegressionError::Persistence(format!("missing {name}: {e}"))
+            })?;
+            Ok(batch.column(index).clone())
+        };
+        let int_value = |name: &str| -> Result<i32, LogisticRegressionError> {
+            let array = column(name)?;
+            Ok(array
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .ok_or_else(|| LogisticRegressionError::Persistence(format!("{name} is not Int32")))?
+                .value(0))
+        };
+        let num_classes = int_value("numClasses")?;
+        let num_features = int_value("numFeatures")?;
+        if num_classes < 2 {
+            return Err(LogisticRegressionError::Persistence(format!(
+                "invalid numClasses={num_classes} for multinomial model"
+            )));
+        }
+        let is_multinomial = column("isMultinomial")?
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .ok_or_else(|| LogisticRegressionError::Persistence("isMultinomial is not Boolean".to_string()))?
+            .value(0);
+        if !is_multinomial {
+            return Err(LogisticRegressionError::Persistence(
+                "expected a multinomial model (isMultinomial=true); use LogisticRegressionModel::load for binary models".to_string(),
+            ));
+        }
+        let decode_dense_vector =
+            |array: &arrow::array::ArrayRef| -> Result<Vec<f64>, LogisticRegressionError> {
+                let struct_array = array
+                    .as_any()
+                    .downcast_ref::<StructArray>()
+                    .ok_or_else(|| LogisticRegressionError::Persistence("column is not a VectorUDT struct".to_string()))?;
+                let kind = struct_array
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int8Array>()
+                    .ok_or_else(|| LogisticRegressionError::Persistence("vector type is not Int8".to_string()))?
+                    .value(0);
+                if kind != 1 {
+                    return Err(LogisticRegressionError::Persistence(format!(
+                        "expected dense vector (type=1), found type={kind}"
+                    )));
+                }
+                let values_list = struct_array
+                    .column(3)
+                    .as_any()
+                    .downcast_ref::<ListArray>()
+                    .ok_or_else(|| LogisticRegressionError::Persistence("vector values is not a list".to_string()))?;
+                let values_array = values_list.value(0);
+                Ok(values_array
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .ok_or_else(|| LogisticRegressionError::Persistence("vector values are not Float64".to_string()))?
+                    .values()
+                    .to_vec())
+            };
+        let intercepts = decode_dense_vector(&column("interceptVector")?)?;
+        if intercepts.len() != num_classes as usize {
+            return Err(LogisticRegressionError::Persistence(format!(
+                "interceptVector length {} != numClasses {num_classes}",
+                intercepts.len()
+            )));
+        }
+        let matrix_struct = column("coefficientMatrix")?;
+        let matrix_struct = matrix_struct
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .ok_or_else(|| LogisticRegressionError::Persistence("coefficientMatrix is not a MatrixUDT struct".to_string()))?;
+        let matrix_type = matrix_struct
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int8Array>()
+            .ok_or_else(|| LogisticRegressionError::Persistence("coefficientMatrix type is not Int8".to_string()))?
+            .value(0);
+        if matrix_type != 1 {
+            return Err(LogisticRegressionError::Persistence(format!(
+                "expected dense coefficientMatrix (type=1), found type={matrix_type}"
+            )));
+        }
+        let num_rows = matrix_struct
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .ok_or_else(|| LogisticRegressionError::Persistence("coefficientMatrix numRows is not Int32".to_string()))?
+            .value(0);
+        let num_cols = matrix_struct
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .ok_or_else(|| LogisticRegressionError::Persistence("coefficientMatrix numCols is not Int32".to_string()))?
+            .value(0);
+        if num_rows != num_classes || num_cols != num_features {
+            return Err(LogisticRegressionError::Persistence(format!(
+                "coefficientMatrix is {num_rows}x{num_cols}, expected {num_classes}x{num_features} (transposed)"
+            )));
+        }
+        let values_list = matrix_struct
+            .column(5)
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .ok_or_else(|| LogisticRegressionError::Persistence("coefficientMatrix values is not a list".to_string()))?;
+        let values_array = values_list.value(0);
+        let coefficients = values_array
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .ok_or_else(|| LogisticRegressionError::Persistence("coefficientMatrix values are not Float64".to_string()))?
+            .values()
+            .to_vec();
+        if coefficients.len() != num_classes as usize * num_features as usize {
+            return Err(LogisticRegressionError::Persistence(format!(
+                "coefficientMatrix values length {} != numClasses*numFeatures",
+                coefficients.len()
+            )));
+        }
+        Ok(Self {
+            uid: if uid.is_empty() {
+                crate::string_indexer::generate_ml_uid("LogisticRegression")
+            } else {
+                uid
+            },
+            features_col: text("featuresCol").unwrap_or_else(|| "features".to_string()),
+            label_col: text("labelCol").unwrap_or_else(|| "label".to_string()),
+            prediction_col: text("predictionCol").unwrap_or_else(|| "prediction".to_string()),
+            num_classes: num_classes as usize,
+            classes: (0..num_classes).map(|k| k as f64).collect(),
+            coefficients,
+            intercepts,
+            iterations: 0,
+            converged: false,
+        })
+    }
+}
+
+impl LogisticRegression {
+    /// Fit multinomial (softmax) logistic regression. Labels are mapped
+    /// from their sorted distinct values to class indices `0..k-1`.
+    pub fn fit_multiclass(
+        samples: &[MlVector],
+        labels: &[f64],
+        weights: Option<&[f64]>,
+        config: LogisticRegressionConfig,
+    ) -> Result<MulticlassLogisticRegressionModel, LogisticRegressionError> {
+        validate_inputs_inner(samples, labels, weights, &config, false)?;
+        let feature_count = samples[0].size();
+        let weight_sum = weights.map_or(samples.len() as f64, |values| values.iter().sum());
+        if !weight_sum.is_finite() || weight_sum <= 0.0 {
+            return Err(LogisticRegressionError::ZeroTotalWeight);
+        }
+        let mut classes: Vec<f64> = labels.to_vec();
+        classes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        classes.dedup();
+        let num_classes = classes.len();
+        if num_classes < 2 {
+            return Err(LogisticRegressionError::TooFewClasses { classes: num_classes });
+        }
+        let class_indexes: Vec<usize> = labels
+            .iter()
+            .map(|label| {
+                classes
+                    .iter()
+                    .position(|c| c == label)
+                    .expect("label from distinct set")
+            })
+            .collect();
+        let fit_intercept = config.fit_intercept;
+        let parameter_count = feature_count * num_classes + if fit_intercept { num_classes } else { 0 };
+        let mut parameters = vec![0.0; parameter_count];
+        if fit_intercept {
+            let mut freq = vec![0.0; num_classes];
+            for (i, &k) in class_indexes.iter().enumerate() {
+                freq[k] += weights.map_or(1.0, |values| values[i]);
+            }
+            for k in 0..num_classes {
+                parameters[feature_count * num_classes + k] = (freq[k] / weight_sum).ln();
+            }
+        }
+        let dense_samples: Vec<Vec<f64>> = samples.iter().map(|v| v.to_dense()).collect();
+        let (mut objective, mut gradient) = multiclass_objective_and_gradient(
+            &dense_samples,
+            &class_indexes,
+            weights,
+            weight_sum,
+            config.reg_param,
+            feature_count,
+            num_classes,
+            fit_intercept,
+            &parameters,
+        )?;
+        let mut history = Vec::<(Vec<f64>, Vec<f64>, f64)>::new();
+        let mut converged =
+            gradient_norm(&gradient) <= config.tol * parameter_norm(&parameters).max(1.0);
+        let mut iterations = 0;
+        while !converged && iterations < config.max_iter {
+            let mut direction = lbfgs_direction(&gradient, &history);
+            if !dot(&gradient, &direction).is_finite() || dot(&gradient, &direction) >= 0.0 {
+                direction = gradient.iter().map(|value| -value).collect();
+            }
+            let descent = dot(&gradient, &direction);
+            let mut step = 1.0;
+            let mut candidate = None;
+            for _ in 0..MAX_LINE_SEARCH {
+                let trial = parameters
+                    .iter()
+                    .zip(&direction)
+                    .map(|(parameter, delta)| parameter + step * delta)
+                    .collect::<Vec<_>>();
+                match multiclass_objective_and_gradient(
+                    &dense_samples,
+                    &class_indexes,
+                    weights,
+                    weight_sum,
+                    config.reg_param,
+                    feature_count,
+                    num_classes,
+                    fit_intercept,
+                    &trial,
+                ) {
+                    Ok((trial_objective, trial_gradient))
+                        if trial_objective <= objective + 1e-4 * step * descent =>
+                    {
+                        candidate = Some((trial, trial_objective, trial_gradient));
+                        break;
+                    }
+                    _ => step *= 0.5,
+                }
+            }
+            let Some((next_parameters, next_objective, next_gradient)) = candidate else {
+                break;
+            };
+            let s = subtract(&next_parameters, &parameters);
+            let y = subtract(&next_gradient, &gradient);
+            let sy = dot(&s, &y);
+            if sy > 0.0 && sy.is_finite() {
+                if history.len() == LBFGS_MEMORY {
+                    history.remove(0);
+                }
+                history.push((s, y, 1.0 / sy));
+            }
+            parameters = next_parameters;
+            objective = next_objective;
+            gradient = next_gradient;
+            iterations += 1;
+            converged =
+                gradient_norm(&gradient) <= config.tol * parameter_norm(&parameters).max(1.0);
+        }
+        if parameters.iter().any(|parameter| !parameter.is_finite()) {
+            return Err(LogisticRegressionError::NumericalFailure);
+        }
+        let coefficients = parameters[..feature_count * num_classes].to_vec();
+        let intercepts = if fit_intercept {
+            parameters[feature_count * num_classes..].to_vec()
+        } else {
+            vec![0.0; num_classes]
+        };
+        Ok(MulticlassLogisticRegressionModel {
+            uid: crate::string_indexer::generate_ml_uid("LogisticRegression"),
+            features_col: "features".to_string(),
+            label_col: "label".to_string(),
+            prediction_col: "prediction".to_string(),
+            num_classes,
+            classes,
+            coefficients,
+            intercepts,
+            iterations,
+            converged,
+        })
+    }
+}
+
+fn multiclass_objective_and_gradient(
+    dense_samples: &[Vec<f64>],
+    class_indexes: &[usize],
+    weights: Option<&[f64]>,
+    weight_sum: f64,
+    reg_param: f64,
+    feature_count: usize,
+    num_classes: usize,
+    fit_intercept: bool,
+    parameters: &[f64],
+) -> Result<(f64, Vec<f64>), LogisticRegressionError> {
+    let coefficients = &parameters[..feature_count * num_classes];
+    let mut objective = 0.0;
+    let mut gradient = vec![0.0; parameters.len()];
+    for sample in 0..dense_samples.len() {
+        let weight = weights.map_or(1.0, |values| values[sample]);
+        if weight == 0.0 {
+            continue;
+        }
+        let x = &dense_samples[sample];
+        let mut margins = vec![0.0_f64; num_classes];
+        for f in 0..feature_count {
+            if x[f] != 0.0 {
+                for k in 0..num_classes {
+                    margins[k] += x[f] * coefficients[k * feature_count + f];
+                }
+            }
+        }
+        if fit_intercept {
+            for k in 0..num_classes {
+                margins[k] += parameters[feature_count * num_classes + k];
+            }
+        }
+        let max_margin = margins.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let exps: Vec<f64> = margins.iter().map(|m| (m - max_margin).exp()).collect();
+        let sum: f64 = exps.iter().sum();
+        let target = class_indexes[sample];
+        objective += weight * (max_margin + sum.ln() - margins[target]) / weight_sum;
+        for k in 0..num_classes {
+            let residual = weight * (exps[k] / sum - if k == target { 1.0 } else { 0.0 }) / weight_sum;
+            for f in 0..feature_count {
+                gradient[k * feature_count + f] += residual * x[f];
+            }
+            if fit_intercept {
+                gradient[feature_count * num_classes + k] += residual;
+            }
+        }
+    }
+    for index in 0..feature_count * num_classes {
+        objective += 0.5 * reg_param * coefficients[index] * coefficients[index];
+        gradient[index] += reg_param * coefficients[index];
+    }
+    if !objective.is_finite() || gradient.iter().any(|value| !value.is_finite()) {
+        return Err(LogisticRegressionError::NumericalFailure);
+    }
+    Ok((objective, gradient))
+}
+
 fn validate_inputs(
     samples: &[MlVector],
     labels: &[f64],
     weights: Option<&[f64]>,
     config: &LogisticRegressionConfig,
+) -> Result<(), LogisticRegressionError> {
+    validate_inputs_inner(samples, labels, weights, config, true)
+}
+
+fn validate_inputs_inner(
+    samples: &[MlVector],
+    labels: &[f64],
+    weights: Option<&[f64]>,
+    config: &LogisticRegressionConfig,
+    require_binary_labels: bool,
 ) -> Result<(), LogisticRegressionError> {
     if samples.is_empty() {
         return Err(LogisticRegressionError::EmptyInput);
@@ -1023,7 +1791,7 @@ fn validate_inputs(
             });
         }
         validate_vector(vector, sample)?;
-        if labels[sample] != 0.0 && labels[sample] != 1.0 {
+        if require_binary_labels && labels[sample] != 0.0 && labels[sample] != 1.0 {
             return Err(LogisticRegressionError::InvalidLabel {
                 sample,
                 label: labels[sample],

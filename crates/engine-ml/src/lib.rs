@@ -139,6 +139,7 @@ pub use linear_regression::{LinearRegression, LinearRegressionError, LinearRegre
 pub use linear_svc::{LinearSVC, LinearSVCModel, LinearSvcError};
 pub use logistic_regression::{
     LogisticRegression, LogisticRegressionConfig, LogisticRegressionError, LogisticRegressionModel,
+    MulticlassLogisticRegressionModel,
 };
 pub use lsh::{
     BucketedRandomProjectionLSH, BucketedRandomProjectionLSHModel, LshError, LshNearestNeighbor,

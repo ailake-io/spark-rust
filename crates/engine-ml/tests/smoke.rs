@@ -709,6 +709,71 @@ fn logistic_regression_persistence_round_trip_and_spark_fixture() {
 }
 
 #[test]
+fn logistic_regression_multiclass_fit_and_spark_fixture() {
+    // Same separable 3-class data the Spark fixture was trained on.
+    let mut samples = Vec::new();
+    let mut labels = Vec::new();
+    for i in 0..30 {
+        let c = (i % 3) as f64;
+        let x1 = c * 3.0 + (i % 5) as f64 * 0.1;
+        let x2 = (2.0 - c) * 3.0 + (i % 7) as f64 * 0.1;
+        samples.push(dense(&[x1, x2]));
+        labels.push(c);
+    }
+    let fitted = LogisticRegression::fit_multiclass(
+        &samples,
+        &labels,
+        None,
+        LogisticRegressionConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(fitted.num_classes(), 3);
+    assert_eq!(fitted.classes(), &[0.0, 1.0, 2.0]);
+    for (sample, label) in samples.iter().zip(&labels) {
+        assert_eq!(fitted.predict(sample).unwrap(), *label);
+        let probs = fitted.probabilities(sample).unwrap();
+        assert!((probs.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "spark_rust_logistic_multiclass_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    fitted.save(&dir).unwrap();
+    let loaded = engine_ml::MulticlassLogisticRegressionModel::load(&dir).unwrap();
+    assert_eq!(loaded.coefficients(), fitted.coefficients());
+    assert_eq!(loaded.intercepts(), fitted.intercepts());
+    assert_eq!(loaded.predict(&samples[0]).unwrap(), labels[0]);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/logistic_multiclass_4_3_0"
+    );
+    let loaded = engine_ml::MulticlassLogisticRegressionModel::load(fixture).unwrap();
+    assert_eq!(loaded.num_classes(), 3);
+    let expected_coefs = [
+        -6.551375872508963,
+        6.407978937863283,
+        -0.23531667492092517,
+        -0.09688881891343645,
+        6.786692547429888,
+        -6.311090118949847,
+    ];
+    for (value, want) in loaded.coefficients().iter().zip(expected_coefs) {
+        assert!((value - want).abs() < 1e-9, "{value} != {want}");
+    }
+    let expected_intercepts = [-6.365806783239291, 13.950976975943648, -7.585170192704357];
+    for (value, want) in loaded.intercepts().iter().zip(expected_intercepts) {
+        assert!((value - want).abs() < 1e-9, "{value} != {want}");
+    }
+    for (sample, label) in samples.iter().zip(&labels) {
+        assert_eq!(loaded.predict(sample).unwrap(), *label);
+    }
+}
+
+#[test]
 fn gaussian_mixture_persistence_round_trip_and_spark_fixture() {
     let points = [
         dense(&[0.0, 0.0]),
