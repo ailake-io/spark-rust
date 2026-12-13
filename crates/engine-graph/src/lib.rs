@@ -1067,30 +1067,80 @@ fn write_vertex_checkpoint<V>(
 /// partitioned-by-id collection (Spark GraphX `VertexRDD` analogue).
 /// Values are materialized locally; there is no RDD lineage or
 /// partition-level recomputation.
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VertexRDD<V> {
-    vertices: BTreeMap<VertexId, V>,
+    compute: std::rc::Rc<dyn Fn() -> BTreeMap<VertexId, V>>,
+    memo: std::cell::RefCell<Option<BTreeMap<VertexId, V>>>,
+    cached: std::cell::RefCell<bool>,
     /// Number of partitions when a HashPartitioner has been applied.
     num_partitions: Option<usize>,
-    /// Local lineage trail (operation names), mirroring Spark RDD
-    /// dependency tracking at the API level only.
+    /// Lineage trail (operation names), mirroring Spark RDD dependencies:
+    /// transformations build lazy nodes over their parents and actions
+    /// recompute through the lineage unless the RDD is cached.
     lineage: Vec<String>,
 }
 
-impl<V> VertexRDD<V> {
-    pub fn from_map(vertices: BTreeMap<VertexId, V>) -> Self {
+impl<V> std::fmt::Debug for VertexRDD<V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VertexRDD")
+            .field("num_partitions", &self.num_partitions)
+            .field("lineage", &self.lineage)
+            .field("cached", &self.is_cached())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<V> Clone for VertexRDD<V> {
+    fn clone(&self) -> Self {
         Self {
-            vertices,
-            num_partitions: None,
-            lineage: vec!["VertexRDD".to_string()],
+            compute: self.compute.clone(),
+            memo: std::cell::RefCell::new(None),
+            cached: std::cell::RefCell::new(*self.cached.borrow()),
+            num_partitions: self.num_partitions,
+            lineage: self.lineage.clone(),
         }
+    }
+}
+
+impl<V: Clone + PartialEq> PartialEq for VertexRDD<V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.materialize_owned() == other.materialize_owned()
+    }
+}
+
+impl<V: Clone + Eq> Eq for VertexRDD<V> {}
+
+impl<V> VertexRDD<V> {
+    fn from_thunk(
+        compute: std::rc::Rc<dyn Fn() -> BTreeMap<VertexId, V>>,
+        num_partitions: Option<usize>,
+        lineage: Vec<String>,
+    ) -> Self {
+        Self {
+            compute,
+            memo: std::cell::RefCell::new(None),
+            cached: std::cell::RefCell::new(false),
+            num_partitions,
+            lineage,
+        }
+    }
+
+    pub fn from_map(vertices: BTreeMap<VertexId, V>) -> Self
+    where
+        V: Clone + 'static,
+    {
+        let shared = std::rc::Rc::new(vertices);
+        Self::from_thunk(
+            std::rc::Rc::new(move || (*shared).clone()),
+            None,
+            vec!["VertexRDD".to_string()],
+        )
     }
 
     /// Merge a partitioned graph's vertex replicas (first replica wins;
     /// replicas of a vertex carry identical values by construction).
     pub fn from_partitioned<E>(partitioned: &PartitionedGraph<V, E>) -> Self
     where
-        V: Clone,
+        V: Clone + 'static,
     {
         let mut merged: BTreeMap<VertexId, V> = BTreeMap::new();
         for partition in partitioned.partitions() {
@@ -1098,94 +1148,215 @@ impl<V> VertexRDD<V> {
                 merged.entry(*id).or_insert_with(|| value.clone());
             }
         }
-        Self {
-            vertices: merged,
-            num_partitions: Some(partitioned.num_partitions()),
-            lineage: vec!["VertexRDD.fromPartitioned".to_string()],
-        }
+        Self::from_thunk(
+            std::rc::Rc::new(move || merged.clone()),
+            Some(partitioned.num_partitions()),
+            vec!["VertexRDD.fromPartitioned".to_string()],
+        )
     }
 
-    pub fn vertices(&self) -> &BTreeMap<VertexId, V> {
-        &self.vertices
+    /// Spark `HashPartitioner` assignment for long vertex ids:
+    /// `(key.hashCode & Int.MaxValue) % numPartitions` with Java
+    /// `Long.hashCode` semantics `(int)(id ^ (id >>> 32))`.
+    pub fn partition_id(vertex_id: VertexId, num_partitions: usize) -> usize {
+        let hash = (vertex_id as i64 ^ (vertex_id as u64 >> 32) as i64) as i32;
+        (hash & i32::MAX) as usize % num_partitions.max(1)
     }
 
-    pub fn count(&self) -> usize {
-        self.vertices.len()
+    /// Number of partitions when a partitioner has been applied.
+    pub fn num_partitions(&self) -> Option<usize> {
+        self.num_partitions
     }
 
-    pub fn get(&self, id: VertexId) -> Option<&V> {
-        self.vertices.get(&id)
+    /// Partition index of a vertex under the applied partitioner.
+    pub fn partition_of(&self, vertex_id: VertexId) -> Option<usize> {
+        self.num_partitions
+            .map(|num| Self::partition_id(vertex_id, num))
     }
 
-    pub fn collect(&self) -> Vec<(VertexId, &V)> {
-        self.vertices
+    /// Local lineage trail of operations applied to this VertexRDD.
+    pub fn lineage(&self) -> &[String] {
+        &self.lineage
+    }
+
+    /// Mark cached (Spark `cache()`/`persist()`): actions memoize the
+    /// materialized map until `unpersist()`.
+    pub fn cache(&self) -> &Self {
+        *self.cached.borrow_mut() = true;
+        self
+    }
+
+    pub fn persist(&self) -> &Self {
+        *self.cached.borrow_mut() = true;
+        self
+    }
+
+    /// Drop the memoized materialization (Spark `unpersist()`); the next
+    /// action recomputes through the lineage.
+    pub fn unpersist(&self) -> &Self {
+        *self.cached.borrow_mut() = false;
+        *self.memo.borrow_mut() = None;
+        self
+    }
+
+    pub fn is_cached(&self) -> bool {
+        *self.cached.borrow()
+    }
+
+    fn child_lineage(&self, op: &str) -> Vec<String> {
+        self.lineage
             .iter()
-            .map(|(id, value)| (*id, value))
-            .collect()
-    }
-
-    pub fn map_values<W, F>(&self, mut map: F) -> VertexRDD<W>
-    where
-        F: FnMut(VertexId, &V) -> W,
-    {
-        VertexRDD {
-            vertices: self
-                .vertices
-                .iter()
-                .map(|(&id, value)| (id, map(id, value)))
-                .collect(),
-            num_partitions: self.num_partitions,
-            lineage: self
-                .lineage
-                .iter()
-                .cloned()
-                .chain(std::iter::once("mapValues".to_string()))
-                .collect(),
-        }
-    }
-
-    pub fn filter<F>(&self, mut predicate: F) -> VertexRDD<V>
-    where
-        V: Clone,
-        F: FnMut(VertexId, &V) -> bool,
-    {
-        VertexRDD {
-            vertices: self
-                .vertices
-                .iter()
-                .filter(|(&id, value)| predicate(id, value))
-                .map(|(&id, value)| (id, value.clone()))
-                .collect(),
-            num_partitions: self.num_partitions,
-            lineage: self
-                .lineage
-                .iter()
-                .cloned()
-                .chain(std::iter::once("filter".to_string()))
-                .collect(),
-        }
-    }
-
-    /// Inner join on vertex id (Spark `VertexRDD.join`).
-    pub fn join<W: Clone>(&self, other: &VertexRDD<W>) -> Vec<(VertexId, (V, W))>
-    where
-        V: Clone,
-    {
-        self.vertices
-            .iter()
-            .filter_map(|(&id, value)| {
-                other
-                    .vertices
-                    .get(&id)
-                    .map(|other_value| (id, (value.clone(), other_value.clone())))
-            })
+            .cloned()
+            .chain(std::iter::once(op.to_string()))
             .collect()
     }
 }
 
-/// Local `EdgeRDD` representation: edges assigned to partitions by
-/// Spark's `EdgePartition1D` strategy (vertex-cut by source vertex).
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl<V: Clone> VertexRDD<V> {
+    fn materialize_owned(&self) -> BTreeMap<VertexId, V> {
+        if let Some(map) = self.memo.borrow().as_ref() {
+            return map.clone();
+        }
+        let map = (self.compute)();
+        if *self.cached.borrow() {
+            *self.memo.borrow_mut() = Some(map.clone());
+        }
+        map
+    }
+
+    pub fn vertices(&self) -> BTreeMap<VertexId, V> {
+        self.materialize_owned()
+    }
+
+    pub fn count(&self) -> usize {
+        self.materialize_owned().len()
+    }
+
+    pub fn get(&self, id: VertexId) -> Option<V> {
+        self.materialize_owned().get(&id).cloned()
+    }
+
+    pub fn collect(&self) -> Vec<(VertexId, V)> {
+        self.materialize_owned().into_iter().collect()
+    }
+
+    pub fn map_values<W, F>(&self, map: F) -> VertexRDD<W>
+    where
+        V: 'static,
+        W: Clone + 'static,
+        F: Fn(VertexId, &V) -> W + 'static,
+    {
+        let parent = self.clone_shallow();
+        let compute: std::rc::Rc<dyn Fn() -> BTreeMap<VertexId, W>> = std::rc::Rc::new(move || {
+            parent
+                .materialize_owned()
+                .iter()
+                .map(|(&id, value)| (id, map(id, value)))
+                .collect()
+        });
+        VertexRDD::from_thunk(
+            compute,
+            self.num_partitions,
+            self.child_lineage("mapValues"),
+        )
+    }
+
+    pub fn filter<F>(&self, predicate: F) -> VertexRDD<V>
+    where
+        V: 'static,
+        F: Fn(VertexId, &V) -> bool + 'static,
+    {
+        let parent = self.clone_shallow();
+        let compute: std::rc::Rc<dyn Fn() -> BTreeMap<VertexId, V>> = std::rc::Rc::new(move || {
+            parent
+                .materialize_owned()
+                .into_iter()
+                .filter(|(id, value)| predicate(*id, value))
+                .collect()
+        });
+        VertexRDD::from_thunk(compute, self.num_partitions, self.child_lineage("filter"))
+    }
+
+    /// Inner join on vertex id (Spark `VertexRDD.join`).
+    pub fn join<W: Clone>(&self, other: &VertexRDD<W>) -> Vec<(VertexId, (V, W))> {
+        let mine = self.materialize_owned();
+        let theirs = other.materialize_owned();
+        mine.into_iter()
+            .filter_map(|(id, value)| {
+                theirs
+                    .get(&id)
+                    .map(|other_value| (id, (value, other_value.clone())))
+            })
+            .collect()
+    }
+
+    /// Repartition vertices with Spark HashPartitioner semantics,
+    /// returning the vertex groups per partition in partition order.
+    pub fn repartition(&self, num_partitions: usize) -> Vec<Vec<(VertexId, V)>> {
+        let n = num_partitions.max(1);
+        let mut parts: Vec<Vec<(VertexId, V)>> = vec![Vec::new(); n];
+        for (id, value) in self.materialize_owned() {
+            parts[Self::partition_id(id, n)].push((id, value));
+        }
+        parts
+    }
+
+    /// Apply a HashPartitioner (lazy: records the partition count and
+    /// appends to the lineage without changing values).
+    pub fn partitioned_by_hash(&self, num_partitions: usize) -> VertexRDD<V>
+    where
+        V: 'static,
+    {
+        let parent = self.clone_shallow();
+        let compute: std::rc::Rc<dyn Fn() -> BTreeMap<VertexId, V>> =
+            std::rc::Rc::new(move || parent.materialize_owned());
+        VertexRDD::from_thunk(
+            compute,
+            Some(num_partitions.max(1)),
+            self.child_lineage("partitionByHash"),
+        )
+    }
+
+    fn clone_shallow(&self) -> VertexRDD<V> {
+        VertexRDD {
+            compute: self.compute.clone(),
+            memo: std::cell::RefCell::new(None),
+            cached: std::cell::RefCell::new(false),
+            num_partitions: self.num_partitions,
+            lineage: self.lineage.clone(),
+        }
+    }
+}
+
+impl<V> VertexRDD<V>
+where
+    V: PartialEq + Clone,
+{
+    /// Spark `VertexRDD.diff`: vertices whose values differ between the
+    /// two collections (or that exist on only one side), as
+    /// `(id, (this, other))` with `None` where missing. Ordered by id.
+    pub fn diff(&self, other: &VertexRDD<V>) -> Vec<(VertexId, (Option<V>, Option<V>))> {
+        let mine = self.materialize_owned();
+        let theirs = other.materialize_owned();
+        let mut ids: std::collections::BTreeSet<VertexId> = std::collections::BTreeSet::new();
+        ids.extend(mine.keys().copied());
+        ids.extend(theirs.keys().copied());
+        let mut out = Vec::new();
+        for id in ids {
+            let a = mine.get(&id).cloned();
+            let b = theirs.get(&id).cloned();
+            let differs = match (&a, &b) {
+                (Some(x), Some(y)) => x != y,
+                _ => true,
+            };
+            if differs {
+                out.push((id, (a, b)));
+            }
+        }
+        out
+    }
+}
+
 pub struct EdgeRDD<E> {
     partitions: Vec<Vec<Edge<E>>>,
     lineage: Vec<String>,
@@ -1295,13 +1466,11 @@ impl<V, E> Graph<V, E> {
     /// The graph's vertices as a local `VertexRDD`.
     pub fn vertex_rdd(&self) -> VertexRDD<V>
     where
-        V: Clone,
+        V: Clone + 'static,
     {
-        VertexRDD {
-            vertices: self.vertices.clone(),
-            num_partitions: None,
-            lineage: vec!["Graph.vertexRDD".to_string()],
-        }
+        let mut rdd = VertexRDD::from_map(self.vertices.clone());
+        rdd.lineage = vec!["Graph.vertexRDD".to_string()];
+        rdd
     }
 
     /// The graph's edges as a local `EdgeRDD` under `EdgePartition1D`.
@@ -1313,94 +1482,30 @@ impl<V, E> Graph<V, E> {
     }
 }
 
-impl<V> VertexRDD<V>
-where
-    V: PartialEq,
-{
-    /// Spark `VertexRDD.diff`: vertices whose values differ between the
-    /// two collections (or that exist on only one side), as
-    /// `(id, (this, other))` with `None` where missing. Ordered by id.
-    pub fn diff<'a>(
-        &'a self,
-        other: &'a VertexRDD<V>,
-    ) -> Vec<(VertexId, (Option<&'a V>, Option<&'a V>))> {
-        let mut ids: std::collections::BTreeSet<VertexId> = std::collections::BTreeSet::new();
-        ids.extend(self.vertices.keys().copied());
-        ids.extend(other.vertices.keys().copied());
-        let mut out = Vec::new();
-        for id in ids {
-            let mine = self.vertices.get(&id);
-            let theirs = other.vertices.get(&id);
-            let differs = match (mine, theirs) {
-                (Some(a), Some(b)) => a != b,
-                _ => true,
-            };
-            if differs {
-                out.push((id, (mine, theirs)));
-            }
-        }
-        out
-    }
-}
-
-impl<V> VertexRDD<V> {
-    /// Spark `HashPartitioner` assignment for long vertex ids:
-    /// `(key.hashCode & Int.MaxValue) % numPartitions` with Java
-    /// `Long.hashCode` semantics `(int)(id ^ (id >>> 32))`.
-    pub fn partition_id(vertex_id: VertexId, num_partitions: usize) -> usize {
-        let hash = (vertex_id as i64 ^ (vertex_id as u64 >> 32) as i64) as i32;
-        (hash & i32::MAX) as usize % num_partitions.max(1)
-    }
-
-    /// Number of partitions when a partitioner has been applied
-    /// (`from_partitioned` or `repartition`).
-    pub fn num_partitions(&self) -> Option<usize> {
-        self.num_partitions
-    }
-
-    /// Partition index of a vertex under the applied partitioner.
-    pub fn partition_of(&self, vertex_id: VertexId) -> Option<usize> {
-        self.num_partitions
-            .map(|num| Self::partition_id(vertex_id, num))
-    }
-
-    /// Repartition vertices with Spark HashPartitioner semantics,
-    /// returning the vertex groups per partition in partition order.
-    pub fn repartition(&self, num_partitions: usize) -> Vec<Vec<(VertexId, &V)>> {
-        let mut parts: Vec<Vec<(VertexId, &V)>> = vec![Vec::new(); num_partitions.max(1)];
-        for (id, value) in &self.vertices {
-            parts[Self::partition_id(*id, num_partitions.max(1))].push((*id, value));
-        }
-        parts
-    }
-
-    /// Apply a HashPartitioner: records the partition count in lineage
-    /// terms (local materialization stays id-ordered).
-    pub fn partitioned_by_hash(&self, num_partitions: usize) -> VertexRDD<V>
-    where
-        V: Clone,
-    {
-        VertexRDD {
-            vertices: self.vertices.clone(),
-            num_partitions: Some(num_partitions.max(1)),
-            lineage: self
-                .lineage
-                .iter()
-                .cloned()
-                .chain(std::iter::once("partitionByHash".to_string()))
-                .collect(),
-        }
-    }
-
-    /// Local lineage trail of operations applied to this VertexRDD.
+impl<E> EdgeRDD<E> {
+    /// Local lineage trail of operations applied to this EdgeRDD.
     pub fn lineage(&self) -> &[String] {
         &self.lineage
     }
 }
 
 impl<E> EdgeRDD<E> {
-    /// Local lineage trail of operations applied to this EdgeRDD.
-    pub fn lineage(&self) -> &[String] {
-        &self.lineage
+    /// Replication factor: average number of partitions containing a
+    /// replica of each vertex (distinct endpoints per partition summed,
+    /// divided by the vertex count).
+    pub fn replication_factor(&self, num_vertices: usize) -> f64 {
+        if num_vertices == 0 {
+            return 0.0;
+        }
+        let mut total_replicas = 0_usize;
+        for partition in &self.partitions {
+            let mut endpoints = std::collections::BTreeSet::new();
+            for edge in partition {
+                endpoints.insert(edge.src_id);
+                endpoints.insert(edge.dst_id);
+            }
+            total_replicas += endpoints.len();
+        }
+        total_replicas as f64 / num_vertices as f64
     }
 }

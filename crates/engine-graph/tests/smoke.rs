@@ -266,9 +266,9 @@ fn vertex_and_edge_rdds_and_cache_state() {
 
     let vertex_rdd = graph.vertex_rdd();
     assert_eq!(vertex_rdd.count(), 4);
-    assert_eq!(vertex_rdd.get(3), Some(&30));
+    assert_eq!(vertex_rdd.get(3), Some(30));
     let mapped = vertex_rdd.map_values(|_id, value| value * 2);
-    assert_eq!(mapped.get(2), Some(&40));
+    assert_eq!(mapped.get(2), Some(40));
     let filtered = vertex_rdd.filter(|id, _| id % 2 == 0);
     assert_eq!(filtered.count(), 2);
 
@@ -291,7 +291,7 @@ fn vertex_and_edge_rdds_and_cache_state() {
 
     let vertices_back = engine_graph::VertexRDD::from_partitioned(&partitioned);
     assert_eq!(vertices_back.count(), 4);
-    assert_eq!(vertices_back.get(4), Some(&40));
+    assert_eq!(vertices_back.get(4), Some(40));
 }
 
 #[test]
@@ -299,10 +299,8 @@ fn vertex_rdd_diff_reports_changed_added_removed() {
     let a = engine_graph::VertexRDD::from_map(BTreeMap::from([(1, 10), (2, 20), (3, 30)]));
     let b = engine_graph::VertexRDD::from_map(BTreeMap::from([(1, 10), (2, 99), (4, 40)]));
     let diff = a.diff(&b);
-    let rendered: Vec<(i64, (Option<i32>, Option<i32>))> = diff
-        .iter()
-        .map(|(id, (x, y))| (*id, (x.copied(), y.copied())))
-        .collect();
+    let rendered: Vec<(i64, (Option<i32>, Option<i32>))> =
+        diff.iter().map(|(id, (x, y))| (*id, (*x, *y))).collect();
     assert_eq!(
         rendered,
         [
@@ -337,4 +335,37 @@ fn vertex_rdd_partitioner_and_lineage() {
         mapped.lineage(),
         ["Graph.vertexRDD", "partitionByHash", "mapValues"]
     );
+}
+
+#[test]
+fn vertex_rdd_lazy_lineage_recomputes_after_unpersist() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let counter = Rc::new(Cell::new(0_usize));
+    let source = engine_graph::VertexRDD::from_map(BTreeMap::from([(1, 10), (2, 20)]));
+    let cloned_counter = counter.clone();
+    let mapped = source.map_values(move |_id, value| {
+        cloned_counter.set(cloned_counter.get() + 1);
+        value * 2
+    });
+    // Lazy: no evaluation yet.
+    assert_eq!(counter.get(), 0);
+    assert_eq!(mapped.collect(), [(1, 20), (2, 40)]);
+    assert_eq!(counter.get(), 2);
+    // Not cached: a second action recomputes through the lineage.
+    assert_eq!(mapped.count(), 2);
+    assert_eq!(counter.get(), 4);
+    // Cached: memoization stops recomputation.
+    mapped.cache();
+    assert!(mapped.is_cached());
+    assert_eq!(mapped.collect(), [(1, 20), (2, 40)]);
+    let after_cache = counter.get();
+    assert_eq!(mapped.collect(), [(1, 20), (2, 40)]);
+    assert_eq!(counter.get(), after_cache);
+    // Unpersist drops the memo: next action recomputes.
+    mapped.unpersist();
+    assert!(!mapped.is_cached());
+    assert_eq!(mapped.collect(), [(1, 20), (2, 40)]);
+    assert!(counter.get() > after_cache);
+    assert_eq!(mapped.lineage(), ["VertexRDD", "mapValues"]);
 }
