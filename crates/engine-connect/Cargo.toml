@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 engine-sql = { path = "../engine-sql" }
+engine-ml = { path = "../engine-ml" }
 datafusion.workspace = true
 datafusion-functions-window-common.workspace = true
 arrow-json.workspace = true

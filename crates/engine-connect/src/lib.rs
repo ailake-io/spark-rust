@@ -15,6 +15,7 @@ pub mod plugin_proto {
 
 mod catalog;
 mod jvm_plugin;
+mod ml_command;
 mod python_cogroup_map;
 mod python_group_map;
 mod python_map_partitions;
@@ -255,6 +256,8 @@ pub struct ConnectSession {
     temp_views: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     /// Python UDTFs registered by name through Spark Connect.
     registered_udtf: Arc<RwLock<HashMap<String, python_udf::RegisteredUdtf>>>,
+    /// Fitted ML models by ObjectRef id (Spark Connect MLCommand cache).
+    ml_models: Arc<RwLock<HashMap<String, ml_command::FittedMlModel>>>,
 }
 
 #[derive(Clone)]
@@ -362,6 +365,7 @@ impl ConnectSession {
             current_database: Arc::new(std::sync::Mutex::new(catalog::DEFAULT_DATABASE.to_owned())),
             temp_views: Arc::default(),
             registered_udtf: Arc::default(),
+            ml_models: Arc::default(),
         }
     }
 
@@ -376,6 +380,7 @@ impl ConnectSession {
             current_database: Arc::new(std::sync::Mutex::new(catalog::DEFAULT_DATABASE.to_owned())),
             temp_views: Arc::default(),
             registered_udtf: Arc::default(),
+            ml_models: Arc::default(),
         }
     }
 
@@ -1046,9 +1051,16 @@ impl ConnectSession {
                 Ok(())
             }
             Some(proto::command::CommandType::MlCommand(ml_command)) => match &ml_command.command {
-                Some(proto::ml_command::Command::CleanCache(_)) => Ok(()),
+                Some(proto::ml_command::Command::CleanCache(_)) => {
+                    self.ml_clean_cache()?;
+                    Ok(())
+                }
+                Some(proto::ml_command::Command::Delete(delete)) => {
+                    self.ml_delete(&delete.obj_refs)?;
+                    Ok(())
+                }
                 _ => Err(ConnectError::UnsupportedPlan(
-                    "ML commands are not implemented by the native Connect engine".into(),
+                    "ML commands other than Fit/Transform/Delete/CleanCache are not implemented by the native Connect engine yet".into(),
                 )),
             },
             Some(proto::command::CommandType::CreateDataframeView(view)) => {
@@ -6536,6 +6548,14 @@ impl ConnectSession {
                     }
                     None => Err(ConnectError::UnsupportedPlan(
                         "Read relation has no source".into(),
+                    )),
+                },
+                Some(proto::relation::RelType::MlRelation(ml)) => match ml.ml_type.as_ref() {
+                    Some(proto::ml_relation::MlType::Transform(transform)) => {
+                        self.ml_transform_query(transform).await
+                    }
+                    _ => Err(ConnectError::UnsupportedPlan(
+                        "ML relation Fetch is not supported by the native engine yet".into(),
                     )),
                 },
                 Some(proto::relation::RelType::ShowString(show)) => {

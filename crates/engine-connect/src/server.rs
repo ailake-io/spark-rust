@@ -556,6 +556,41 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                     Ok(complete),
                 ])));
             }
+            if let Some(proto::command::CommandType::MlCommand(ml_command)) =
+                command.command_type.as_ref()
+            {
+                if let Some(proto::ml_command::Command::Fit(fit)) = &ml_command.command {
+                    let result = session
+                        .connect
+                        .execute_ml_fit(fit)
+                        .await
+                        .map_err(connect_status)?;
+                    let response = proto::ExecutePlanResponse {
+                        session_id: request.session_id.clone(),
+                        server_side_session_id: session.server_side_session_id.clone(),
+                        operation_id: request
+                            .operation_id
+                            .clone()
+                            .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                        response_id: Uuid::new_v4().to_string(),
+                        metrics: None,
+                        observed_metrics: Vec::new(),
+                        schema: None,
+                        response_type: Some(
+                            proto::execute_plan_response::ResponseType::MlCommandResult(result),
+                        ),
+                    };
+                    let complete = result_complete_response(
+                        &response.session_id,
+                        &session.server_side_session_id,
+                        &response.operation_id,
+                    );
+                    return Ok(Response::new(tokio_stream::iter(vec![
+                        Ok(response),
+                        Ok(complete),
+                    ])));
+                }
+            }
             session
                 .connect
                 .execute_command(command)
