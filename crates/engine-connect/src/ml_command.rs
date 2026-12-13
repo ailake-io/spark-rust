@@ -17,8 +17,13 @@ use datafusion::arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::ScalarValue;
 use engine_ml::{
-    LinearRegression, LinearRegressionModel, LogisticRegression, LogisticRegressionConfig,
-    LogisticRegressionModel, MlVector, MulticlassLogisticRegressionModel, SparseVector,
+    DecisionTreeClassificationModel, DecisionTreeClassifier, DecisionTreeImpurity,
+    DecisionTreeRegressionModel, DecisionTreeRegressor, GBTClassificationModel, GBTClassifier,
+    GBTRegressionModel, GBTRegressor, KMeans, KMeansConfig, KMeansModel, LinearRegression,
+    LinearRegressionModel, LinearSVC, LinearSVCModel, LogisticRegression,
+    LogisticRegressionConfig, LogisticRegressionModel, MlVector, MulticlassLogisticRegressionModel,
+    NaiveBayes, NaiveBayesConfig, NaiveBayesModel, RandomForestClassificationModel,
+    RandomForestClassifier, RandomForestRegressionModel, RandomForestRegressor, SparseVector,
 };
 use std::sync::Arc;
 
@@ -27,6 +32,15 @@ pub(crate) enum FittedMlModel {
     LinearRegression(LinearRegressionModel),
     LogisticRegression(LogisticRegressionModel),
     MulticlassLogisticRegression(MulticlassLogisticRegressionModel),
+    DecisionTreeClassifier(DecisionTreeClassificationModel),
+    DecisionTreeRegressor(DecisionTreeRegressionModel),
+    RandomForestClassifier(RandomForestClassificationModel),
+    RandomForestRegressor(RandomForestRegressionModel),
+    GBTClassifier(GBTClassificationModel),
+    GBTRegressor(GBTRegressionModel),
+    LinearSVC(LinearSVCModel),
+    NaiveBayes(NaiveBayesModel),
+    KMeans(KMeansModel),
 }
 
 /// Cached model summary (Spark Connect `CreateSummary`): label and
@@ -69,6 +83,199 @@ fn param_f64(params: Option<&proto::MlParams>, key: &str) -> Option<f64> {
         Some(ScalarValue::Int64(Some(v))) => Some(v as f64),
         _ => None,
     }
+}
+
+fn sql_exec_err(detail: String) -> ConnectError {
+    ConnectError::Sql(datafusion::common::DataFusionError::Execution(detail))
+}
+
+fn param_i64(params: Option<&proto::MlParams>, key: &str) -> Option<i64> {
+    match param_scalar(params, key) {
+        Some(ScalarValue::Int32(Some(v))) => Some(i64::from(v)),
+        Some(ScalarValue::Int64(Some(v))) => Some(v),
+        _ => None,
+    }
+}
+
+fn parse_impurity(value: &str) -> Result<DecisionTreeImpurity, ConnectError> {
+    match value {
+        "gini" => Ok(DecisionTreeImpurity::Gini),
+        "entropy" => Ok(DecisionTreeImpurity::Entropy),
+        other => Err(ConnectError::UnsupportedPlan(format!(
+            "impurity {other:?} is not supported by the native engine yet (gini/entropy only)"
+        ))),
+    }
+}
+
+fn apply_dt_classifier_params(
+    mut est: DecisionTreeClassifier,
+    params: Option<&proto::MlParams>,
+) -> Result<DecisionTreeClassifier, ConnectError> {
+    if let Some(v) = param_usize(params, "maxDepth") {
+        est = est.with_max_depth(v).map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    if let Some(v) = param_usize(params, "maxBins") {
+        est = est.with_max_bins(v).map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    if let Some(v) = param_usize(params, "minInstancesPerNode") {
+        est = est.with_min_instances_per_node(v).map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    if let Some(v) = param_f64(params, "minInfoGain") {
+        est = est.with_min_info_gain(v).map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    Ok(est)
+}
+
+fn apply_dt_regressor_params(
+    mut est: DecisionTreeRegressor,
+    params: Option<&proto::MlParams>,
+) -> Result<DecisionTreeRegressor, ConnectError> {
+    if let Some(v) = param_usize(params, "maxDepth") {
+        est = est.with_max_depth(v).map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    if let Some(v) = param_usize(params, "maxBins") {
+        est = est.with_max_bins(v).map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    if let Some(v) = param_usize(params, "minInstancesPerNode") {
+        est = est.with_min_instances_per_node(v).map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    if let Some(v) = param_f64(params, "minInfoGain") {
+        est = est.with_min_info_gain(v).map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    Ok(est)
+}
+
+fn apply_forest_classifier_params(
+    mut est: RandomForestClassifier,
+    params: Option<&proto::MlParams>,
+) -> Result<RandomForestClassifier, ConnectError> {
+    if let Some(v) = param_usize(params, "numTrees") {
+        est = est.with_num_trees(v).map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    if let Some(v) = param_usize(params, "maxDepth") {
+        est = est.with_max_depth(v).map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    if let Some(v) = param_usize(params, "maxBins") {
+        est = est.with_max_bins(v).map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    if let Some(v) = param_usize(params, "minInstancesPerNode") {
+        est = est.with_min_instances_per_node(v).map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    if let Some(v) = param_f64(params, "minInfoGain") {
+        est = est.with_min_info_gain(v).map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    if let Some(v) = param_string(params, "impurity") {
+        est = est.with_impurity(parse_impurity(&v)?);
+    }
+    if let Some(v) = param_string(params, "featureSubsetStrategy") {
+        est = est.with_feature_subset_strategy(v).map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    if let Some(v) = param_bool(params, "bootstrap") {
+        est = est.with_bootstrap(v);
+    }
+    if let Some(v) = param_f64(params, "subsamplingRate") {
+        est = est.with_subsampling_rate(v).map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    if let Some(v) = param_i64(params, "seed") {
+        est = est.with_seed(v);
+    }
+    Ok(est)
+}
+
+fn apply_forest_regressor_params(
+    mut est: RandomForestRegressor,
+    params: Option<&proto::MlParams>,
+) -> Result<RandomForestRegressor, ConnectError> {
+    if let Some(v) = param_usize(params, "numTrees") {
+        est = est.with_num_trees(v).map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    if let Some(v) = param_usize(params, "maxDepth") {
+        est = est.with_max_depth(v).map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    if let Some(v) = param_usize(params, "maxBins") {
+        est = est.with_max_bins(v).map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    if let Some(v) = param_usize(params, "minInstancesPerNode") {
+        est = est.with_min_instances_per_node(v).map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    if let Some(v) = param_f64(params, "minInfoGain") {
+        est = est.with_min_info_gain(v).map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    if let Some(v) = param_string(params, "featureSubsetStrategy") {
+        est = est.with_feature_subset_strategy(v).map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    if let Some(v) = param_bool(params, "bootstrap") {
+        est = est.with_bootstrap(v);
+    }
+    if let Some(v) = param_f64(params, "subsamplingRate") {
+        est = est.with_subsampling_rate(v).map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    if let Some(v) = param_i64(params, "seed") {
+        est = est.with_seed(v);
+    }
+    Ok(est)
+}
+
+fn apply_gbt_classifier_params(
+    mut est: GBTClassifier,
+    params: Option<&proto::MlParams>,
+) -> Result<GBTClassifier, ConnectError> {
+    if let Some(v) = param_usize(params, "maxIter") {
+        est = est.with_max_iter(v).map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    if let Some(v) = param_usize(params, "maxDepth") {
+        est = est.with_max_depth(v);
+    }
+    if let Some(v) = param_usize(params, "maxBins") {
+        est = est.with_max_bins(v);
+    }
+    if let Some(v) = param_f64(params, "learningRate") {
+        est = est.with_learning_rate(v).map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    if let Some(v) = param_f64(params, "subsamplingRate") {
+        est = est.with_subsampling_rate(v).map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    if let Some(v) = param_usize(params, "minInstancesPerNode") {
+        est = est.with_min_instances_per_node(v);
+    }
+    if let Some(v) = param_f64(params, "minInfoGain") {
+        est = est.with_min_info_gain(v);
+    }
+    if let Some(v) = param_i64(params, "seed") {
+        est = est.with_seed(v);
+    }
+    Ok(est)
+}
+
+fn apply_gbt_regressor_params(
+    mut est: GBTRegressor,
+    params: Option<&proto::MlParams>,
+) -> Result<GBTRegressor, ConnectError> {
+    if let Some(v) = param_usize(params, "maxIter") {
+        est = est.with_max_iter(v).map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    if let Some(v) = param_usize(params, "maxDepth") {
+        est = est.with_max_depth(v);
+    }
+    if let Some(v) = param_usize(params, "maxBins") {
+        est = est.with_max_bins(v);
+    }
+    if let Some(v) = param_f64(params, "learningRate") {
+        est = est.with_learning_rate(v).map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    if let Some(v) = param_f64(params, "subsamplingRate") {
+        est = est.with_subsampling_rate(v).map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    if let Some(v) = param_usize(params, "minInstancesPerNode") {
+        est = est.with_min_instances_per_node(v);
+    }
+    if let Some(v) = param_f64(params, "minInfoGain") {
+        est = est.with_min_info_gain(v);
+    }
+    if let Some(v) = param_i64(params, "seed") {
+        est = est.with_seed(v);
+    }
+    Ok(est)
 }
 
 fn param_bool(params: Option<&proto::MlParams>, key: &str) -> Option<bool> {
@@ -234,7 +441,11 @@ impl ConnectSession {
         let schema = query.arrow_schema();
         let batches = query.collect().await.map_err(ConnectError::Sql)?;
         let features = extract_features(&schema, &batches, &features_col)?;
-        let labels = extract_labels(&schema, &batches, &label_col)?;
+        let labels = if estimator.name == "org.apache.spark.ml.clustering.KMeans" {
+            Vec::new()
+        } else {
+            extract_labels(&schema, &batches, &label_col)?
+        };
         let model = match estimator.name.as_str() {
             "org.apache.spark.ml.regression.LinearRegression" => {
                 let mut lr = LinearRegression::new();
@@ -311,9 +522,125 @@ impl ConnectSession {
                     )
                 }
             }
+            "org.apache.spark.ml.classification.DecisionTreeClassifier" => {
+                let mut est = DecisionTreeClassifier::new();
+                est = apply_dt_classifier_params(est, params)?;
+                if let Some(impurity) = param_string(params, "impurity") {
+                    est = est.with_impurity(parse_impurity(&impurity)?);
+                }
+                FittedMlModel::DecisionTreeClassifier(
+                    est.fit(&features, &labels).map_err(|e| sql_exec_err(e.to_string()))?,
+                )
+            }
+            "org.apache.spark.ml.regression.DecisionTreeRegressor" => {
+                let mut est = DecisionTreeRegressor::new();
+                est = apply_dt_regressor_params(est, params)?;
+                FittedMlModel::DecisionTreeRegressor(
+                    est.fit(&features, &labels).map_err(|e| sql_exec_err(e.to_string()))?,
+                )
+            }
+            "org.apache.spark.ml.classification.RandomForestClassifier" => {
+                let mut est = RandomForestClassifier::new();
+                est = apply_forest_classifier_params(est, params)?;
+                FittedMlModel::RandomForestClassifier(
+                    est.fit(&features, &labels).map_err(|e| sql_exec_err(e.to_string()))?,
+                )
+            }
+            "org.apache.spark.ml.regression.RandomForestRegressor" => {
+                let mut est = RandomForestRegressor::new();
+                est = apply_forest_regressor_params(est, params)?;
+                FittedMlModel::RandomForestRegressor(
+                    est.fit(&features, &labels).map_err(|e| sql_exec_err(e.to_string()))?,
+                )
+            }
+            "org.apache.spark.ml.classification.GBTClassifier" => {
+                if let Some(loss) = param_string(params, "loss") {
+                    if loss != "log_loss" {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "GBTClassifier loss {loss:?} is not supported by the native engine yet (log_loss only)"
+                        )));
+                    }
+                }
+                let mut est = GBTClassifier::new();
+                est = apply_gbt_classifier_params(est, params)?;
+                FittedMlModel::GBTClassifier(
+                    est.fit(&features, &labels).map_err(|e| sql_exec_err(e.to_string()))?,
+                )
+            }
+            "org.apache.spark.ml.regression.GBTRegressor" => {
+                let mut est = GBTRegressor::new();
+                est = apply_gbt_regressor_params(est, params)?;
+                FittedMlModel::GBTRegressor(
+                    est.fit(&features, &labels).map_err(|e| sql_exec_err(e.to_string()))?,
+                )
+            }
+            "org.apache.spark.ml.classification.LinearSVC" => {
+                if param_bool(params, "fitIntercept") == Some(false) {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "LinearSVC fitIntercept=false is not supported by the native core (intercept always fitted)".into(),
+                    ));
+                }
+                let mut est = LinearSVC::new();
+                if let Some(max_iter) = param_usize(params, "maxIter") {
+                    est = est.with_max_iter(max_iter).map_err(|e| sql_exec_err(e.to_string()))?;
+                }
+                if let Some(reg) = param_f64(params, "regParam") {
+                    est = est.with_reg_param(reg).map_err(|e| sql_exec_err(e.to_string()))?;
+                }
+                if let Some(threshold) = param_f64(params, "threshold") {
+                    est = est.with_threshold(threshold);
+                }
+                FittedMlModel::LinearSVC(
+                    est.fit(&features, &labels).map_err(|e| sql_exec_err(e.to_string()))?,
+                )
+            }
+            "org.apache.spark.ml.classification.NaiveBayes" => {
+                if let Some(model_type) = param_string(params, "modelType") {
+                    if model_type != "multinomial" {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "NaiveBayes modelType {model_type:?} is not supported by the native engine yet (multinomial only)"
+                        )));
+                    }
+                }
+                let mut config = NaiveBayesConfig::default();
+                if let Some(smoothing) = param_f64(params, "smoothing") {
+                    config = config
+                        .with_smoothing(smoothing)
+                        .map_err(|e| sql_exec_err(e.to_string()))?;
+                }
+                FittedMlModel::NaiveBayes(
+                    NaiveBayes::fit(&features, &labels, config)
+                        .map_err(|e| sql_exec_err(e.to_string()))?,
+                )
+            }
+            "org.apache.spark.ml.clustering.KMeans" => {
+                if let Some(distance) = param_string(params, "distanceMeasure") {
+                    if distance != "euclidean" {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "KMeans distanceMeasure {distance:?} is not supported by the native engine yet (euclidean only)"
+                        )));
+                    }
+                }
+                let k = param_usize(params, "k").unwrap_or(2);
+                let mut config = KMeansConfig::new(k).map_err(|e| sql_exec_err(e.to_string()))?;
+                if let Some(max_iter) = param_usize(params, "maxIter") {
+                    config = config
+                        .with_max_iterations(max_iter)
+                        .map_err(|e| sql_exec_err(e.to_string()))?;
+                }
+                if let Some(tol) = param_f64(params, "tol") {
+                    config = config.with_tolerance(tol).map_err(|e| sql_exec_err(e.to_string()))?;
+                }
+                if let Some(seed) = param_i64(params, "seed") {
+                    config = config.with_seed(seed as u64);
+                }
+                FittedMlModel::KMeans(
+                    KMeans::fit(&features, config).map_err(|e| sql_exec_err(e.to_string()))?,
+                )
+            }
             other => {
                 return Err(ConnectError::UnsupportedPlan(format!(
-                    "ML estimator {other:?} is not supported by the native engine yet (LinearRegression/LogisticRegression only)"
+                    "ML estimator {other:?} is not supported by the native engine yet (LinearRegression/LogisticRegression/DecisionTreeClassifier/DecisionTreeRegressor/RandomForestClassifier/RandomForestRegressor/GBTClassifier/GBTRegressor/LinearSVC/NaiveBayes/KMeans only)"
                 )));
             }
         };
@@ -549,6 +876,186 @@ impl ConnectSession {
                     )?);
                 }
             }
+            FittedMlModel::DecisionTreeClassifier(model) => {
+                let probability_col =
+                    param_string(params, "probabilityCol").unwrap_or_else(|| "probability".into());
+                let raw_col = param_string(params, "rawPredictionCol")
+                    .unwrap_or_else(|| "rawPrediction".into());
+                out_fields.push(Field::new(raw_col.clone(), vector_udt_field_type(), true));
+                out_fields.push(Field::new(probability_col.clone(), vector_udt_field_type(), true));
+                out_fields.push(Field::new(prediction_col.clone(), ArrowDataType::Float64, true));
+                for batch in &batches {
+                    let mut preds = Vec::with_capacity(batch.num_rows());
+                    let mut raw_rows = Vec::with_capacity(batch.num_rows());
+                    let mut prob_rows = Vec::with_capacity(batch.num_rows());
+                    for row in 0..batch.num_rows() {
+                        let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
+                        preds.push(model.predict(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
+                        raw_rows.push(model.predict_raw(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
+                        prob_rows.push(model.predict_probabilities(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
+                    }
+                    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+                    columns.push(dense_vector_udt_array(&raw_rows));
+                    columns.push(dense_vector_udt_array(&prob_rows));
+                    columns.push(Arc::new(Float64Array::from(preds)));
+                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                }
+            }
+            FittedMlModel::RandomForestClassifier(model) => {
+                let probability_col =
+                    param_string(params, "probabilityCol").unwrap_or_else(|| "probability".into());
+                let raw_col = param_string(params, "rawPredictionCol")
+                    .unwrap_or_else(|| "rawPrediction".into());
+                out_fields.push(Field::new(raw_col.clone(), vector_udt_field_type(), true));
+                out_fields.push(Field::new(probability_col.clone(), vector_udt_field_type(), true));
+                out_fields.push(Field::new(prediction_col.clone(), ArrowDataType::Float64, true));
+                for batch in &batches {
+                    let mut preds = Vec::with_capacity(batch.num_rows());
+                    let mut raw_rows = Vec::with_capacity(batch.num_rows());
+                    let mut prob_rows = Vec::with_capacity(batch.num_rows());
+                    for row in 0..batch.num_rows() {
+                        let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
+                        preds.push(model.predict(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
+                        raw_rows.push(model.predict_raw(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
+                        prob_rows.push(model.predict_probabilities(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
+                    }
+                    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+                    columns.push(dense_vector_udt_array(&raw_rows));
+                    columns.push(dense_vector_udt_array(&prob_rows));
+                    columns.push(Arc::new(Float64Array::from(preds)));
+                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                }
+            }
+            FittedMlModel::GBTClassifier(model) => {
+                let probability_col =
+                    param_string(params, "probabilityCol").unwrap_or_else(|| "probability".into());
+                let raw_col = param_string(params, "rawPredictionCol")
+                    .unwrap_or_else(|| "rawPrediction".into());
+                out_fields.push(Field::new(raw_col.clone(), vector_udt_field_type(), true));
+                out_fields.push(Field::new(probability_col.clone(), vector_udt_field_type(), true));
+                out_fields.push(Field::new(prediction_col.clone(), ArrowDataType::Float64, true));
+                for batch in &batches {
+                    let mut preds = Vec::with_capacity(batch.num_rows());
+                    let mut raw_rows = Vec::with_capacity(batch.num_rows());
+                    let mut prob_rows = Vec::with_capacity(batch.num_rows());
+                    for row in 0..batch.num_rows() {
+                        let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
+                        preds.push(model.predict(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
+                        raw_rows.push(model.predict_raw(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
+                        let p = model.predict_probability(&vector).map_err(|e| sql_exec_err(e.to_string()))?;
+                        prob_rows.push(vec![1.0 - p, p]);
+                    }
+                    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+                    columns.push(dense_vector_udt_array(&raw_rows));
+                    columns.push(dense_vector_udt_array(&prob_rows));
+                    columns.push(Arc::new(Float64Array::from(preds)));
+                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                }
+            }
+            FittedMlModel::NaiveBayes(model) => {
+                let probability_col =
+                    param_string(params, "probabilityCol").unwrap_or_else(|| "probability".into());
+                let raw_col = param_string(params, "rawPredictionCol")
+                    .unwrap_or_else(|| "rawPrediction".into());
+                out_fields.push(Field::new(raw_col.clone(), vector_udt_field_type(), true));
+                out_fields.push(Field::new(probability_col.clone(), vector_udt_field_type(), true));
+                out_fields.push(Field::new(prediction_col.clone(), ArrowDataType::Float64, true));
+                for batch in &batches {
+                    let mut preds = Vec::with_capacity(batch.num_rows());
+                    let mut raw_rows = Vec::with_capacity(batch.num_rows());
+                    let mut prob_rows = Vec::with_capacity(batch.num_rows());
+                    for row in 0..batch.num_rows() {
+                        let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
+                        preds.push(model.predict(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
+                        raw_rows.push(model.predict_log_scores(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
+                        prob_rows.push(model.predict_proba(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
+                    }
+                    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+                    columns.push(dense_vector_udt_array(&raw_rows));
+                    columns.push(dense_vector_udt_array(&prob_rows));
+                    columns.push(Arc::new(Float64Array::from(preds)));
+                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                }
+            }
+            FittedMlModel::LinearSVC(model) => {
+                let raw_col = param_string(params, "rawPredictionCol")
+                    .unwrap_or_else(|| "rawPrediction".into());
+                out_fields.push(Field::new(raw_col.clone(), vector_udt_field_type(), true));
+                out_fields.push(Field::new(prediction_col.clone(), ArrowDataType::Float64, true));
+                for batch in &batches {
+                    let mut preds = Vec::with_capacity(batch.num_rows());
+                    let mut raw_rows = Vec::with_capacity(batch.num_rows());
+                    for row in 0..batch.num_rows() {
+                        let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
+                        preds.push(model.predict(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
+                        let dense = vector.to_dense();
+                        let margin: f64 = model
+                            .coefficients()
+                            .iter()
+                            .zip(&dense)
+                            .map(|(w, x)| w * x)
+                            .sum::<f64>()
+                            + model.intercept();
+                        raw_rows.push(vec![-margin, margin]);
+                    }
+                    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+                    columns.push(dense_vector_udt_array(&raw_rows));
+                    columns.push(Arc::new(Float64Array::from(preds)));
+                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                }
+            }
+            FittedMlModel::DecisionTreeRegressor(model) => {
+                out_fields.push(Field::new(prediction_col.clone(), ArrowDataType::Float64, true));
+                for batch in &batches {
+                    let mut preds = Vec::with_capacity(batch.num_rows());
+                    for row in 0..batch.num_rows() {
+                        let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
+                        preds.push(model.predict(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
+                    }
+                    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+                    columns.push(Arc::new(Float64Array::from(preds)));
+                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                }
+            }
+            FittedMlModel::RandomForestRegressor(model) => {
+                out_fields.push(Field::new(prediction_col.clone(), ArrowDataType::Float64, true));
+                for batch in &batches {
+                    let mut preds = Vec::with_capacity(batch.num_rows());
+                    for row in 0..batch.num_rows() {
+                        let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
+                        preds.push(model.predict(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
+                    }
+                    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+                    columns.push(Arc::new(Float64Array::from(preds)));
+                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                }
+            }
+            FittedMlModel::GBTRegressor(model) => {
+                out_fields.push(Field::new(prediction_col.clone(), ArrowDataType::Float64, true));
+                for batch in &batches {
+                    let mut preds = Vec::with_capacity(batch.num_rows());
+                    for row in 0..batch.num_rows() {
+                        let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
+                        preds.push(model.predict(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
+                    }
+                    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+                    columns.push(Arc::new(Float64Array::from(preds)));
+                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                }
+            }
+            FittedMlModel::KMeans(model) => {
+                out_fields.push(Field::new(prediction_col.clone(), ArrowDataType::Float64, true));
+                for batch in &batches {
+                    let mut preds = Vec::with_capacity(batch.num_rows());
+                    for row in 0..batch.num_rows() {
+                        let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
+                        preds.push(model.predict(&vector).map_err(|e| sql_exec_err(e.to_string()))? as f64);
+                    }
+                    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+                    columns.push(Arc::new(Float64Array::from(preds)));
+                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                }
+            }
         }
         let out_schema = Arc::new(Schema::new(out_fields));
         self.sql
@@ -643,6 +1150,33 @@ impl ConnectSession {
                     FittedMlModel::MulticlassLogisticRegression(model) => {
                         model.save(path).map_err(|e| exec_err(e.to_string()))?
                     }
+                    FittedMlModel::DecisionTreeClassifier(model) => {
+                        model.save(path).map_err(|e| exec_err(e.to_string()))?
+                    }
+                    FittedMlModel::DecisionTreeRegressor(model) => {
+                        model.save(path).map_err(|e| exec_err(e.to_string()))?
+                    }
+                    FittedMlModel::RandomForestClassifier(model) => {
+                        model.save(path).map_err(|e| exec_err(e.to_string()))?
+                    }
+                    FittedMlModel::RandomForestRegressor(model) => {
+                        model.save(path).map_err(|e| exec_err(e.to_string()))?
+                    }
+                    FittedMlModel::GBTClassifier(model) => {
+                        model.save(path).map_err(|e| exec_err(e.to_string()))?
+                    }
+                    FittedMlModel::GBTRegressor(model) => {
+                        model.save(path).map_err(|e| exec_err(e.to_string()))?
+                    }
+                    FittedMlModel::LinearSVC(model) => {
+                        model.save(path).map_err(|e| exec_err(e.to_string()))?
+                    }
+                    FittedMlModel::NaiveBayes(model) => {
+                        model.save(path).map_err(|e| exec_err(e.to_string()))?
+                    }
+                    FittedMlModel::KMeans(model) => {
+                        model.save(path).map_err(|e| exec_err(e.to_string()))?
+                    }
                 }
                 Ok(proto::MlCommandResult { result_type: None })
             }
@@ -711,9 +1245,69 @@ impl ConnectSession {
                     },
                 }
             }
+            "org.apache.spark.ml.classification.DecisionTreeClassificationModel" => {
+                let model = DecisionTreeClassificationModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let uid = model.uid().to_string();
+                let params = model_params_proto(model.features_col(), model.label_col(), model.prediction_col(), None);
+                (FittedMlModel::DecisionTreeClassifier(model), uid, params)
+            }
+            "org.apache.spark.ml.regression.DecisionTreeRegressionModel" => {
+                let model = DecisionTreeRegressionModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let uid = model.uid().to_string();
+                let params = model_params_proto(model.features_col(), model.label_col(), model.prediction_col(), None);
+                (FittedMlModel::DecisionTreeRegressor(model), uid, params)
+            }
+            "org.apache.spark.ml.classification.RandomForestClassificationModel" => {
+                let model = RandomForestClassificationModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let uid = model.uid().to_string();
+                let params = model_params_proto(model.features_col(), model.label_col(), model.prediction_col(), None);
+                (FittedMlModel::RandomForestClassifier(model), uid, params)
+            }
+            "org.apache.spark.ml.regression.RandomForestRegressionModel" => {
+                let model = RandomForestRegressionModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let uid = model.uid().to_string();
+                let params = model_params_proto(model.features_col(), model.label_col(), model.prediction_col(), None);
+                (FittedMlModel::RandomForestRegressor(model), uid, params)
+            }
+            "org.apache.spark.ml.classification.GBTClassificationModel" => {
+                let model = GBTClassificationModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let uid = model.uid().to_string();
+                let params = model_params_proto(model.features_col(), model.label_col(), model.prediction_col(), None);
+                (FittedMlModel::GBTClassifier(model), uid, params)
+            }
+            "org.apache.spark.ml.regression.GBTRegressionModel" => {
+                let model = GBTRegressionModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let uid = model.uid().to_string();
+                let params = model_params_proto(model.features_col(), model.label_col(), model.prediction_col(), None);
+                (FittedMlModel::GBTRegressor(model), uid, params)
+            }
+            "org.apache.spark.ml.classification.LinearSVCModel" => {
+                let model = LinearSVCModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let uid = model.uid().to_string();
+                let params = model_params_proto(model.features_col(), model.label_col(), model.prediction_col(), None);
+                (FittedMlModel::LinearSVC(model), uid, params)
+            }
+            "org.apache.spark.ml.classification.NaiveBayesModel" => {
+                let model = NaiveBayesModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let uid = model.uid().to_string();
+                let params = model_params_proto(model.features_col(), model.label_col(), model.prediction_col(), None);
+                (FittedMlModel::NaiveBayes(model), uid, params)
+            }
+            "org.apache.spark.ml.clustering.KMeansModel" => {
+                let model = KMeansModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let uid = model.uid().to_string();
+                let mut params_map = std::collections::HashMap::new();
+                if let Ok(lit) = scalar_to_connect_literal(ScalarValue::Utf8(Some(model.features_col().to_string()))) {
+                    params_map.insert("featuresCol".to_string(), lit);
+                }
+                if let Ok(lit) = scalar_to_connect_literal(ScalarValue::Utf8(Some(model.prediction_col().to_string()))) {
+                    params_map.insert("predictionCol".to_string(), lit);
+                }
+                (FittedMlModel::KMeans(model), uid, proto::MlParams { params: params_map })
+            }
             other => {
                 return Err(ConnectError::UnsupportedPlan(format!(
-                    "ML Read for model {other:?} is not supported by the native engine yet (LinearRegressionModel/LogisticRegressionModel only)"
+                    "ML Read for model {other:?} is not supported by the native engine yet (LinearRegressionModel/LogisticRegressionModel/DecisionTreeClassificationModel/DecisionTreeRegressionModel/RandomForestClassificationModel/RandomForestRegressionModel/GBTClassificationModel/GBTRegressionModel/LinearSVCModel/NaiveBayesModel/KMeansModel only)"
                 )));
             }
         };
@@ -816,6 +1410,15 @@ impl ConnectSession {
             FittedMlModel::LinearRegression(m) => (m.features_col().to_string(), m.label_col().to_string()),
             FittedMlModel::LogisticRegression(m) => (m.features_col().to_string(), m.label_col().to_string()),
             FittedMlModel::MulticlassLogisticRegression(m) => (m.features_col().to_string(), m.label_col().to_string()),
+            FittedMlModel::DecisionTreeClassifier(m) => (m.features_col().to_string(), m.label_col().to_string()),
+            FittedMlModel::DecisionTreeRegressor(m) => (m.features_col().to_string(), m.label_col().to_string()),
+            FittedMlModel::RandomForestClassifier(m) => (m.features_col().to_string(), m.label_col().to_string()),
+            FittedMlModel::RandomForestRegressor(m) => (m.features_col().to_string(), m.label_col().to_string()),
+            FittedMlModel::GBTClassifier(m) => (m.features_col().to_string(), m.label_col().to_string()),
+            FittedMlModel::GBTRegressor(m) => (m.features_col().to_string(), m.label_col().to_string()),
+            FittedMlModel::LinearSVC(m) => (m.features_col().to_string(), m.label_col().to_string()),
+            FittedMlModel::NaiveBayes(m) => (m.features_col().to_string(), m.label_col().to_string()),
+            FittedMlModel::KMeans(m) => (m.features_col().to_string(), m.prediction_col().to_string()),
         };
         let features = extract_features(&schema, &batches, &features_col)?;
         let labels = extract_labels(&schema, &batches, &label_col)?;
@@ -847,6 +1450,50 @@ impl ConnectSession {
                         .unwrap_or(0);
                     log_loss_sum += -probs[class_index].clamp(1e-15, 1.0).ln();
                 }
+                FittedMlModel::DecisionTreeClassifier(m) => {
+                    predictions.push(m.predict(vector).map_err(|e| exec_err(e.to_string()))?);
+                    let probs = m.predict_probabilities(vector).map_err(|e| exec_err(e.to_string()))?;
+                    let class_index = m.class_labels().iter().position(|c| c == label).unwrap_or(0);
+                    log_loss_sum += -probs.get(class_index).copied().unwrap_or(0.0).clamp(1e-15, 1.0).ln();
+                }
+                FittedMlModel::RandomForestClassifier(m) => {
+                    predictions.push(m.predict(vector).map_err(|e| exec_err(e.to_string()))?);
+                    let probs = m.predict_probabilities(vector).map_err(|e| exec_err(e.to_string()))?;
+                    let class_index = m.class_labels().iter().position(|c| c == label).unwrap_or(0);
+                    log_loss_sum += -probs.get(class_index).copied().unwrap_or(0.0).clamp(1e-15, 1.0).ln();
+                }
+                FittedMlModel::GBTClassifier(m) => {
+                    predictions.push(m.predict(vector).map_err(|e| exec_err(e.to_string()))?);
+                    let p1 = m.predict_probability(vector).map_err(|e| exec_err(e.to_string()))?;
+                    let p_true = if *label == 1.0 { p1 } else { 1.0 - p1 };
+                    log_loss_sum += -p_true.clamp(1e-15, 1.0).ln();
+                }
+                FittedMlModel::NaiveBayes(m) => {
+                    predictions.push(m.predict(vector).map_err(|e| exec_err(e.to_string()))?);
+                    let probs = m.predict_proba(vector).map_err(|e| exec_err(e.to_string()))?;
+                    let class_index = m.class_labels().iter().position(|c| c == label).unwrap_or(0);
+                    log_loss_sum += -probs.get(class_index).copied().unwrap_or(0.0).clamp(1e-15, 1.0).ln();
+                }
+                FittedMlModel::DecisionTreeRegressor(m) => {
+                    predictions.push(m.predict(vector).map_err(|e| exec_err(e.to_string()))?);
+                    has_log_loss = false;
+                }
+                FittedMlModel::RandomForestRegressor(m) => {
+                    predictions.push(m.predict(vector).map_err(|e| exec_err(e.to_string()))?);
+                    has_log_loss = false;
+                }
+                FittedMlModel::GBTRegressor(m) => {
+                    predictions.push(m.predict(vector).map_err(|e| exec_err(e.to_string()))?);
+                    has_log_loss = false;
+                }
+                FittedMlModel::LinearSVC(m) => {
+                    predictions.push(m.predict(vector).map_err(|e| exec_err(e.to_string()))?);
+                    has_log_loss = false;
+                }
+                FittedMlModel::KMeans(m) => {
+                    predictions.push(m.predict(vector).map_err(|e| exec_err(e.to_string()))? as f64);
+                    has_log_loss = false;
+                }
             }
         }
         let n = labels.len().max(1) as f64;
@@ -857,7 +1504,10 @@ impl ConnectSession {
             .count() as f64
             / n;
         let (rmse, mse, mae, r2) = match &model {
-            FittedMlModel::LinearRegression(_) => {
+            FittedMlModel::LinearRegression(_)
+            | FittedMlModel::DecisionTreeRegressor(_)
+            | FittedMlModel::RandomForestRegressor(_)
+            | FittedMlModel::GBTRegressor(_) => {
                 let mse_v = labels.iter().zip(&predictions).map(|(l, p)| (l - p) * (l - p)).sum::<f64>() / n;
                 let mae_v = labels.iter().zip(&predictions).map(|(l, p)| (l - p).abs()).sum::<f64>() / n;
                 let mean = labels.iter().sum::<f64>() / n;
@@ -895,7 +1545,12 @@ impl ConnectSession {
             prediction_distribution: distribution(&predictions),
             confusion_matrix: confusion,
             accuracy: match &model {
-                FittedMlModel::LinearRegression(_) => None,
+                FittedMlModel::LinearRegression(_)
+                | FittedMlModel::DecisionTreeRegressor(_)
+                | FittedMlModel::RandomForestRegressor(_)
+                | FittedMlModel::GBTRegressor(_)
+                | FittedMlModel::LinearSVC(_)
+                | FittedMlModel::KMeans(_) => None,
                 _ => Some(accuracy_value),
             },
             log_loss: if has_log_loss { Some(log_loss_sum / n) } else { None },
@@ -974,6 +1629,12 @@ impl ConnectSession {
                             .collect();
                         serde_json::to_string(&rows).unwrap()
                     }
+                    FittedMlModel::LinearSVC(m) => serde_json::to_string(m.coefficients()).unwrap(),
+                    _ => {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "fetch method coefficients is only supported for LinearRegression/LogisticRegression/LinearSVC models".into(),
+                        ));
+                    }
                 };
                 Ok(param_result(ScalarValue::Utf8(Some(json_value)))?)
             }
@@ -987,6 +1648,12 @@ impl ConnectSession {
                 FittedMlModel::MulticlassLogisticRegression(m) => Ok(param_result(
                     ScalarValue::Utf8(Some(serde_json::to_string(m.intercepts()).unwrap())),
                 )?),
+                FittedMlModel::LinearSVC(m) => {
+                    Ok(param_result(ScalarValue::Float64(Some(m.intercept())))?)
+                }
+                _ => Err(ConnectError::UnsupportedPlan(format!(
+                    "fetch method {method:?} is not supported for this model kind"
+                ))),
             },
             "numClasses" => match &model {
                 FittedMlModel::LogisticRegression(_) => {
@@ -994,6 +1661,18 @@ impl ConnectSession {
                 }
                 FittedMlModel::MulticlassLogisticRegression(m) => {
                     Ok(param_result(ScalarValue::Int64(Some(m.num_classes() as i64)))?)
+                }
+                FittedMlModel::DecisionTreeClassifier(m) => {
+                    Ok(param_result(ScalarValue::Int64(Some(m.num_classes() as i64)))?)
+                }
+                FittedMlModel::RandomForestClassifier(m) => {
+                    Ok(param_result(ScalarValue::Int64(Some(m.num_classes() as i64)))?)
+                }
+                FittedMlModel::GBTClassifier(_) => {
+                    Ok(param_result(ScalarValue::Int64(Some(2)))?)
+                }
+                FittedMlModel::NaiveBayes(m) => {
+                    Ok(param_result(ScalarValue::Int64(Some(m.class_labels().len() as i64)))?)
                 }
                 _ => Err(ConnectError::UnsupportedPlan(format!(
                     "fetch method {method:?} is not supported for this model kind"
@@ -1006,6 +1685,15 @@ impl ConnectSession {
                     FittedMlModel::MulticlassLogisticRegression(m) => {
                         m.coefficients().len() / m.num_classes().max(1)
                     }
+                    FittedMlModel::DecisionTreeClassifier(m) => m.num_features(),
+                    FittedMlModel::DecisionTreeRegressor(m) => m.num_features(),
+                    FittedMlModel::RandomForestClassifier(m) => m.num_features(),
+                    FittedMlModel::RandomForestRegressor(m) => m.num_features(),
+                    FittedMlModel::GBTClassifier(m) => m.num_features(),
+                    FittedMlModel::GBTRegressor(m) => m.num_features(),
+                    FittedMlModel::LinearSVC(m) => m.coefficients().len(),
+                    FittedMlModel::NaiveBayes(m) => m.feature_count(),
+                    FittedMlModel::KMeans(m) => m.centroids().first().map(|c| c.size()).unwrap_or(0),
                 };
                 Ok(param_result(ScalarValue::Int64(Some(num_features as i64)))?)
             }
@@ -1051,6 +1739,15 @@ fn ml_model_class_name(model: &FittedMlModel) -> String {
         FittedMlModel::LogisticRegression(_) | FittedMlModel::MulticlassLogisticRegression(_) => {
             "org.apache.spark.ml.classification.LogisticRegressionModel".to_string()
         }
+        FittedMlModel::DecisionTreeClassifier(_) => "org.apache.spark.ml.classification.DecisionTreeClassificationModel".to_string(),
+        FittedMlModel::DecisionTreeRegressor(_) => "org.apache.spark.ml.regression.DecisionTreeRegressionModel".to_string(),
+        FittedMlModel::RandomForestClassifier(_) => "org.apache.spark.ml.classification.RandomForestClassificationModel".to_string(),
+        FittedMlModel::RandomForestRegressor(_) => "org.apache.spark.ml.regression.RandomForestRegressionModel".to_string(),
+        FittedMlModel::GBTClassifier(_) => "org.apache.spark.ml.classification.GBTClassificationModel".to_string(),
+        FittedMlModel::GBTRegressor(_) => "org.apache.spark.ml.regression.GBTRegressionModel".to_string(),
+        FittedMlModel::LinearSVC(_) => "org.apache.spark.ml.classification.LinearSVCModel".to_string(),
+        FittedMlModel::NaiveBayes(_) => "org.apache.spark.ml.classification.NaiveBayesModel".to_string(),
+        FittedMlModel::KMeans(_) => "org.apache.spark.ml.clustering.KMeansModel".to_string(),
     }
 }
 
@@ -1063,7 +1760,36 @@ fn ml_model_size_bytes(model: &FittedMlModel) -> usize {
         FittedMlModel::MulticlassLogisticRegression(m) => {
             8 * (m.coefficients().len() + m.intercepts().len()) + 256
         }
+        FittedMlModel::DecisionTreeClassifier(m) => 4096 + m.num_nodes() * 96,
+        FittedMlModel::DecisionTreeRegressor(m) => 4096 + m.num_nodes() * 96,
+        FittedMlModel::RandomForestClassifier(m) => 4096 + forest_node_count(m) * 96,
+        FittedMlModel::RandomForestRegressor(m) => 4096 + forest_regression_node_count(m) * 96,
+        FittedMlModel::GBTClassifier(m) => 4096 + gbt_node_count(m) * 96,
+        FittedMlModel::GBTRegressor(m) => 4096 + gbt_regression_node_count(m) * 96,
+        FittedMlModel::LinearSVC(m) => 8 * (m.coefficients().len() + 1) + 256,
+        FittedMlModel::NaiveBayes(m) => {
+            8 * (m.log_feature_probabilities().iter().map(|v| v.len()).sum::<usize>() + m.log_priors().len()) + 256
+        }
+        FittedMlModel::KMeans(m) => {
+            8 * m.centroids().iter().map(|c| c.size()).sum::<usize>() + 256
+        }
     }
+}
+
+fn forest_node_count(m: &RandomForestClassificationModel) -> usize {
+    m.trees().iter().map(|t| t.num_nodes()).sum()
+}
+
+fn forest_regression_node_count(m: &RandomForestRegressionModel) -> usize {
+    m.trees().iter().map(|t| t.num_nodes()).sum()
+}
+
+fn gbt_node_count(m: &GBTClassificationModel) -> usize {
+    m.trees().iter().map(|t| t.num_nodes()).sum()
+}
+
+fn gbt_regression_node_count(m: &GBTRegressionModel) -> usize {
+    m.trees().iter().map(|t| t.num_nodes()).sum()
 }
 
 fn params_to_json_map(
