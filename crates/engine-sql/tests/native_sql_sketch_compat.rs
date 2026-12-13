@@ -75,3 +75,21 @@ async fn quantile_frequency_and_bitmap_sketches_match_spark() {
         assert_eq!(value(sql).await, expected, "{sql}");
     }
 }
+
+#[tokio::test]
+async fn theta_sketch_trim_matches_datasketches_retention() {
+    // DS6 UpdateSketch (nominal=16) over longs 0..100 retains 23 entries
+    // with estimate 136.1583366568041 (probed from datasketches-java);
+    // our DS-exact trim must reproduce the retained set size and estimate.
+    let sketch = value("SELECT hex(theta_sketch_agg(col, 4)) FROM range(100) tab(col)").await;
+    // First bytes: preamble 03 03 03 00 00 1a cc93, retained=23 (0x17).
+    assert!(sketch.starts_with("03030300001ACC9317000000"), "{sketch}");
+    // Full byte-identical serialization vs datasketches-java (probe2.out).
+    let ds_hex = "03030300001ACC93170000000000803FCA0361AAE7339F150A22DBB71C875F01FB38798913248F010F5D1190DC88B103E8A7BD68FE0B8604E2DACF9FCDEABE04ED0B4D6D52BA060515F97DCBBD86A105F7CE79D2837FC9056AA9CADE240AED0563319A572B2DE60740DE2EE1C9DB3D08698BB991B8685708B21E8B1C4525480B614ECD35427F6F0BB26F45601710360C83B932CCF95B7F0D6A918B0B0BE72C0F435B5536EEF09B0FFE162113FB98BC106F2BBCE0F96B5D11919DF55CF66FBA11F328775E8C381F13BD3273724691CC14";
+    assert_eq!(sketch, ds_hex);
+    // Spark SQL theta_sketch_estimate returns BIGINT (truncated estimate).
+    let estimate =
+        value("SELECT theta_sketch_estimate(theta_sketch_agg(col, 4)) FROM range(100) tab(col)")
+            .await;
+    assert_eq!(estimate, "136");
+}

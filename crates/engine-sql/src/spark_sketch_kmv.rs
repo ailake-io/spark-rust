@@ -151,7 +151,27 @@ impl Sketch {
             } else {
                 summary
             });
-        self.trim();
+        if self.family == Family::Theta {
+            self.ds_trim_if_needed();
+        } else {
+            self.trim();
+        }
+    }
+
+    /// DataSketches theta-sketch trimming: the update sketch holds up to
+    /// `2 * nominalEntries` hashes and, once occupancy passes 15/16 of
+    /// capacity, trims to the `nominalEntries` smallest hashes with
+    /// theta set to the next-smallest retained hash. This reproduces
+    /// DS retained sets (and serialized bytes) for sequential updates.
+    fn ds_trim_if_needed(&mut self) {
+        let nominal = 1_usize << self.lgk;
+        let capacity = nominal * 2;
+        if self.entries.len() > capacity * 15 / 16 {
+            if let Some((&theta_new, _)) = self.entries.iter().nth(nominal) {
+                self.theta = theta_new;
+                self.entries.retain(|hash, _| *hash < theta_new);
+            }
+        }
     }
 
     /// Keeps the `k` smallest hashes; the smallest dropped hash becomes theta.
