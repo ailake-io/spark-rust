@@ -986,6 +986,18 @@ fn spark_ml_write_metadata_only(
     spark_ml_write_metadata(root, class, uid, param_map, default_map)
 }
 
+/// Write estimator/operator metadata only (no `data/` dir), for
+/// Spark Connect `MLCommand.Write` of unfitted operators.
+pub fn spark_write_estimator_metadata(
+    root: &std::path::Path,
+    class: &str,
+    uid: &str,
+    param_map: serde_json::Map<String, serde_json::Value>,
+    default_map: serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    spark_ml_write_metadata_only(root, class, uid, param_map, default_map)
+}
+
 fn spark_ml_write_model(
     root: &std::path::Path,
     class: &str,

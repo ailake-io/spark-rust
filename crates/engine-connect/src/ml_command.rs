@@ -5,7 +5,10 @@
 //! remaining MLCommand variants (Write/Read/Evaluate/CreateSummary/
 //! GetModelSize) return a clear unsupported error.
 
-use super::{ConnectError, ConnectSession, NativeQuery, connect_literal_scalar, proto};
+use super::{
+    ConnectError, ConnectSession, NativeQuery, connect_literal_scalar, proto,
+    scalar_to_connect_literal,
+};
 use datafusion::arrow::array::{
     Array, ArrayRef, Float64Array, Int8Array, Int32Array, Int64Array, ListArray, StringArray,
     StructArray,
@@ -15,7 +18,7 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::ScalarValue;
 use engine_ml::{
     LinearRegression, LinearRegressionModel, LogisticRegression, LogisticRegressionConfig,
-    LogisticRegressionModel, MlVector, SparseVector,
+    LogisticRegressionModel, MlVector, MulticlassLogisticRegressionModel, SparseVector,
 };
 use std::sync::Arc;
 
@@ -23,6 +26,24 @@ use std::sync::Arc;
 pub(crate) enum FittedMlModel {
     LinearRegression(LinearRegressionModel),
     LogisticRegression(LogisticRegressionModel),
+    MulticlassLogisticRegression(MulticlassLogisticRegressionModel),
+}
+
+/// Cached model summary (Spark Connect `CreateSummary`): label and
+/// prediction distributions, confusion matrix over the sorted union
+/// of labels, and scalar metrics (classification accuracy/log loss or
+/// regression rmse/mse/mae/r2 depending on the model kind).
+#[derive(Clone, Debug)]
+pub(crate) struct MlSummaryData {
+    pub(crate) label_distribution: Vec<(f64, f64)>,
+    pub(crate) prediction_distribution: Vec<(f64, f64)>,
+    pub(crate) confusion_matrix: Vec<Vec<f64>>,
+    pub(crate) accuracy: Option<f64>,
+    pub(crate) log_loss: Option<f64>,
+    pub(crate) rmse: Option<f64>,
+    pub(crate) mse: Option<f64>,
+    pub(crate) mae: Option<f64>,
+    pub(crate) r2: Option<f64>,
 }
 
 fn param_scalar(params: Option<&proto::MlParams>, key: &str) -> Option<ScalarValue> {
@@ -268,13 +289,27 @@ impl ConnectSession {
                         ))
                     })?;
                 }
-                FittedMlModel::LogisticRegression(
-                    LogisticRegression::fit(&features, &labels, None, config).map_err(|e| {
-                        ConnectError::Sql(datafusion::common::DataFusionError::Execution(
-                            e.to_string(),
-                        ))
-                    })?,
-                )
+                let mut distinct_labels: Vec<f64> = labels.clone();
+                distinct_labels.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                distinct_labels.dedup();
+                if distinct_labels.len() > 2 {
+                    FittedMlModel::MulticlassLogisticRegression(
+                        LogisticRegression::fit_multiclass(&features, &labels, None, config)
+                            .map_err(|e| {
+                                ConnectError::Sql(datafusion::common::DataFusionError::Execution(
+                                    e.to_string(),
+                                ))
+                            })?,
+                    )
+                } else {
+                    FittedMlModel::LogisticRegression(
+                        LogisticRegression::fit(&features, &labels, None, config).map_err(|e| {
+                            ConnectError::Sql(datafusion::common::DataFusionError::Execution(
+                                e.to_string(),
+                            ))
+                        })?,
+                    )
+                }
             }
             other => {
                 return Err(ConnectError::UnsupportedPlan(format!(
@@ -314,6 +349,13 @@ impl ConnectSession {
         for reference in refs {
             registry.remove(&reference.id);
         }
+        drop(registry);
+        let mut summaries = self.ml_summaries.write().map_err(|_| {
+            ConnectError::UnsupportedPlan("ML summary registry lock is poisoned".into())
+        })?;
+        for reference in refs {
+            summaries.remove(&reference.id);
+        }
         Ok(())
     }
 
@@ -322,6 +364,12 @@ impl ConnectSession {
             .write()
             .map_err(|_| {
                 ConnectError::UnsupportedPlan("ML model registry lock is poisoned".into())
+            })?
+            .clear();
+        self.ml_summaries
+            .write()
+            .map_err(|_| {
+                ConnectError::UnsupportedPlan("ML summary registry lock is poisoned".into())
             })?
             .clear();
         Ok(())
@@ -453,11 +501,766 @@ impl ConnectSession {
                     )?);
                 }
             }
+            FittedMlModel::MulticlassLogisticRegression(model) => {
+                let probability_col =
+                    param_string(params, "probabilityCol").unwrap_or_else(|| "probability".into());
+                let raw_col = param_string(params, "rawPredictionCol")
+                    .unwrap_or_else(|| "rawPrediction".into());
+                out_fields.push(Field::new(raw_col.clone(), vector_udt_field_type(), true));
+                out_fields.push(Field::new(
+                    probability_col.clone(),
+                    vector_udt_field_type(),
+                    true,
+                ));
+                out_fields.push(Field::new(
+                    prediction_col.clone(),
+                    ArrowDataType::Float64,
+                    true,
+                ));
+                for batch in &batches {
+                    let mut preds = Vec::with_capacity(batch.num_rows());
+                    let mut raw_rows = Vec::with_capacity(batch.num_rows());
+                    let mut prob_rows = Vec::with_capacity(batch.num_rows());
+                    for row in 0..batch.num_rows() {
+                        let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
+                        preds.push(model.predict(&vector).map_err(|e| {
+                            ConnectError::Sql(datafusion::common::DataFusionError::Execution(
+                                e.to_string(),
+                            ))
+                        })?);
+                        raw_rows.push(model.margins(&vector).map_err(|e| {
+                            ConnectError::Sql(datafusion::common::DataFusionError::Execution(
+                                e.to_string(),
+                            ))
+                        })?);
+                        prob_rows.push(model.probabilities(&vector).map_err(|e| {
+                            ConnectError::Sql(datafusion::common::DataFusionError::Execution(
+                                e.to_string(),
+                            ))
+                        })?);
+                    }
+                    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+                    columns.push(dense_vector_udt_array(&raw_rows));
+                    columns.push(dense_vector_udt_array(&prob_rows));
+                    columns.push(Arc::new(Float64Array::from(preds)));
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
+                }
+            }
         }
         let out_schema = Arc::new(Schema::new(out_fields));
         self.sql
             .read_batches(out_schema, vec![new_batches])
             .map_err(ConnectError::Sql)
+    }
+
+    fn ml_get_model(&self, id: &str) -> Result<FittedMlModel, ConnectError> {
+        let registry = self.ml_models.read().map_err(|_| {
+            ConnectError::UnsupportedPlan("ML model registry lock is poisoned".into())
+        })?;
+        registry.get(id).cloned().ok_or_else(|| {
+            ConnectError::UnsupportedPlan(format!("unknown ML model object id {id:?}"))
+        })
+    }
+
+    pub(crate) async fn execute_ml_command(
+        &self,
+        cmd: &proto::MlCommand,
+    ) -> Result<proto::MlCommandResult, ConnectError> {
+        match &cmd.command {
+            Some(proto::ml_command::Command::Fit(fit)) => self.execute_ml_fit(fit).await,
+            Some(proto::ml_command::Command::Write(write)) => self.ml_write(write),
+            Some(proto::ml_command::Command::Read(read)) => self.ml_read(read),
+            Some(proto::ml_command::Command::Evaluate(evaluate)) => {
+                self.ml_evaluate(evaluate).await
+            }
+            Some(proto::ml_command::Command::CreateSummary(create)) => {
+                self.ml_create_summary(create).await
+            }
+            Some(proto::ml_command::Command::GetModelSize(get_size)) => {
+                let model = self.ml_get_model(&get_size.model_ref.as_ref().map(|r| r.id.clone()).unwrap_or_default())?;
+                Ok(param_result(ScalarValue::Int64(Some(ml_model_size_bytes(&model) as i64)))?)
+            }
+            Some(proto::ml_command::Command::GetCacheInfo(_)) => {
+                let models = self.ml_models.read().map_err(|_| {
+                    ConnectError::UnsupportedPlan("ML model registry lock is poisoned".into())
+                })?;
+                let summaries = self.ml_summaries.read().map_err(|_| {
+                    ConnectError::UnsupportedPlan("ML summary registry lock is poisoned".into())
+                })?;
+                let info = serde_json::json!({
+                    "models": models.iter().map(|(id, m)| (id.clone(), serde_json::Value::String(ml_model_class_name(m)))).collect::<serde_json::Map<String, serde_json::Value>>(),
+                    "summaries": summaries.keys().cloned().collect::<Vec<_>>(),
+                });
+                Ok(param_result(ScalarValue::Utf8(Some(info.to_string())))?)
+            }
+            Some(proto::ml_command::Command::Fetch(fetch)) => self.ml_fetch(fetch),
+            Some(proto::ml_command::Command::Delete(delete)) => {
+                self.ml_delete(&delete.obj_refs)?;
+                Ok(proto::MlCommandResult { result_type: None })
+            }
+            Some(proto::ml_command::Command::CleanCache(_)) => {
+                self.ml_clean_cache()?;
+                Ok(proto::MlCommandResult { result_type: None })
+            }
+            _ => Err(ConnectError::UnsupportedPlan(
+                "unknown ML command variant".into(),
+            )),
+        }
+    }
+
+    fn ml_write(&self, write: &proto::ml_command::Write) -> Result<proto::MlCommandResult, ConnectError> {
+        let path = std::path::Path::new(&write.path);
+        let overwrite = write.should_overwrite.unwrap_or(false);
+        if path.exists() && !overwrite {
+            return Err(ConnectError::Sql(datafusion::common::DataFusionError::Execution(
+                format!("path {} already exists and should_overwrite is false", write.path),
+            )));
+        }
+        if overwrite && path.exists() {
+            std::fs::remove_dir_all(path).map_err(|e| {
+                ConnectError::Sql(datafusion::common::DataFusionError::Execution(format!(
+                    "failed to remove existing path {}: {e}",
+                    write.path
+                )))
+            })?;
+        }
+        let exec_err = |e: String| {
+            ConnectError::Sql(datafusion::common::DataFusionError::Execution(e))
+        };
+        match write.r#type.as_ref() {
+            Some(proto::ml_command::write::Type::ObjRef(reference)) => {
+                let model = self.ml_get_model(&reference.id)?;
+                match &model {
+                    FittedMlModel::LinearRegression(model) => {
+                        model.save(path).map_err(|e| exec_err(e.to_string()))?
+                    }
+                    FittedMlModel::LogisticRegression(model) => {
+                        model.save(path).map_err(|e| exec_err(e.to_string()))?
+                    }
+                    FittedMlModel::MulticlassLogisticRegression(model) => {
+                        model.save(path).map_err(|e| exec_err(e.to_string()))?
+                    }
+                }
+                Ok(proto::MlCommandResult { result_type: None })
+            }
+            Some(proto::ml_command::write::Type::Operator(operator)) => {
+                let (param_map, default_map) = ml_operator_write_maps(operator, write.params.as_ref());
+                let uid = if operator.uid.is_empty() {
+                    uuid::Uuid::new_v4().to_string()
+                } else {
+                    operator.uid.clone()
+                };
+                engine_ml::spark_write_estimator_metadata(path, &operator.name, &uid, param_map, default_map)
+                    .map_err(exec_err)?;
+                Ok(proto::MlCommandResult { result_type: None })
+            }
+            None => Err(ConnectError::UnsupportedPlan(
+                "ML Write has no operator or object reference".into(),
+            )),
+        }
+    }
+
+    fn ml_read(&self, read: &proto::ml_command::Read) -> Result<proto::MlCommandResult, ConnectError> {
+        let path = std::path::Path::new(&read.path);
+        let operator = read.operator.as_ref().ok_or_else(|| {
+            ConnectError::UnsupportedPlan("ML Read has no operator".into())
+        })?;
+        let (model, uid, params) = match operator.name.as_str() {
+            "org.apache.spark.ml.regression.LinearRegressionModel" => {
+                let model = LinearRegressionModel::load(path).map_err(|e| {
+                    ConnectError::Sql(datafusion::common::DataFusionError::Execution(
+                        e.to_string(),
+                    ))
+                })?;
+                let uid = model.uid().to_string();
+                let params = model_params_proto(model.features_col(), model.label_col(), model.prediction_col(), None);
+                (FittedMlModel::LinearRegression(model), uid, params)
+            }
+            "org.apache.spark.ml.classification.LogisticRegressionModel" => {
+                match LogisticRegressionModel::load(path) {
+                    Ok(model) => {
+                        let uid = model.uid().to_string();
+                        let params = model_params_proto(
+                            model.features_col(),
+                            model.label_col(),
+                            model.prediction_col(),
+                            if model.threshold() != 0.5 {
+                                Some(model.threshold())
+                            } else {
+                                None
+                            },
+                        );
+                        (FittedMlModel::LogisticRegression(model), uid, params)
+                    }
+                    Err(binary_err) => match MulticlassLogisticRegressionModel::load(path) {
+                        Ok(model) => {
+                            let uid = model.uid().to_string();
+                            let params = model_params_proto(model.features_col(), model.label_col(), model.prediction_col(), None);
+                            (FittedMlModel::MulticlassLogisticRegression(model), uid, params)
+                        }
+                        Err(_) => {
+                            return Err(ConnectError::Sql(
+                                datafusion::common::DataFusionError::Execution(
+                                    binary_err.to_string(),
+                                ),
+                            ));
+                        }
+                    },
+                }
+            }
+            other => {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "ML Read for model {other:?} is not supported by the native engine yet (LinearRegressionModel/LogisticRegressionModel only)"
+                )));
+            }
+        };
+        let object_id = uuid::Uuid::new_v4().to_string();
+        self.ml_models
+            .write()
+            .map_err(|_| ConnectError::UnsupportedPlan("ML model registry lock is poisoned".into()))?
+            .insert(object_id.clone(), model);
+        Ok(proto::MlCommandResult {
+            result_type: Some(proto::ml_command_result::ResultType::OperatorInfo(
+                proto::ml_command_result::MlOperatorInfo {
+                    uid: Some(uid),
+                    params: Some(params),
+                    warning_message: None,
+                    r#type: Some(proto::ml_command_result::ml_operator_info::Type::ObjRef(
+                        proto::ObjectRef { id: object_id },
+                    )),
+                },
+            )),
+        })
+    }
+
+    async fn ml_evaluate(
+        &self,
+        evaluate: &proto::ml_command::Evaluate,
+    ) -> Result<proto::MlCommandResult, ConnectError> {
+        let evaluator = evaluate.evaluator.as_ref().ok_or_else(|| {
+            ConnectError::UnsupportedPlan("ML Evaluate has no evaluator".into())
+        })?;
+        let dataset = evaluate.dataset.as_ref().ok_or_else(|| {
+            ConnectError::UnsupportedPlan("ML Evaluate has no dataset".into())
+        })?;
+        let params = evaluate.params.as_ref();
+        let query = self.plan_relation(dataset).await?;
+        let schema = query.arrow_schema();
+        let batches = query.collect().await.map_err(ConnectError::Sql)?;
+        let label_col = param_string(params, "labelCol").unwrap_or_else(|| "label".into());
+        let metric_name = param_string(params, "metricName");
+        let value = match evaluator.name.as_str() {
+            "org.apache.spark.ml.evaluation.BinaryClassificationEvaluator" => {
+                let raw_col = param_string(params, "rawPredictionCol")
+                    .unwrap_or_else(|| "rawPrediction".into());
+                let score_col = if schema.index_of(&raw_col).is_ok() {
+                    raw_col
+                } else {
+                    param_string(params, "predictionCol").unwrap_or_else(|| "prediction".into())
+                };
+                let labels = extract_labels(&schema, &batches, &label_col)?;
+                let scores = extract_scores(&schema, &batches, &score_col)?;
+                let pairs: Vec<(f64, f64)> = scores.into_iter().zip(labels).collect();
+                let metrics = engine_ml::RddBinaryClassificationMetrics::new(&pairs);
+                match metric_name.as_deref().unwrap_or("areaUnderROC") {
+                    "areaUnderROC" => metrics.area_under_roc(),
+                    "areaUnderPR" => metrics.area_under_pr(),
+                    other => {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "BinaryClassificationEvaluator metric {other:?} is not supported (areaUnderROC/areaUnderPR only)"
+                        )));
+                    }
+                }
+            }
+            "org.apache.spark.ml.evaluation.MulticlassClassificationEvaluator" => {
+                let prediction_col =
+                    param_string(params, "predictionCol").unwrap_or_else(|| "prediction".into());
+                let labels = extract_labels(&schema, &batches, &label_col)?;
+                let predictions = extract_labels(&schema, &batches, &prediction_col)?;
+                multiclass_metric(&labels, &predictions, metric_name.as_deref().unwrap_or("accuracy"))?
+            }
+            "org.apache.spark.ml.evaluation.RegressionEvaluator" => {
+                let prediction_col =
+                    param_string(params, "predictionCol").unwrap_or_else(|| "prediction".into());
+                let labels = extract_labels(&schema, &batches, &label_col)?;
+                let predictions = extract_labels(&schema, &batches, &prediction_col)?;
+                regression_metric(&labels, &predictions, metric_name.as_deref().unwrap_or("rmse"))?
+            }
+            other => {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "ML evaluator {other:?} is not supported by the native engine yet (BinaryClassificationEvaluator/MulticlassClassificationEvaluator/RegressionEvaluator only)"
+                )));
+            }
+        };
+        Ok(param_result(ScalarValue::Float64(Some(value)))?)
+    }
+
+    async fn ml_create_summary(
+        &self,
+        create: &proto::ml_command::CreateSummary,
+    ) -> Result<proto::MlCommandResult, ConnectError> {
+        let model_ref = create.model_ref.as_ref().ok_or_else(|| {
+            ConnectError::UnsupportedPlan("ML CreateSummary has no model reference".into())
+        })?;
+        let model = self.ml_get_model(&model_ref.id)?;
+        let dataset = create.dataset.as_ref().ok_or_else(|| {
+            ConnectError::UnsupportedPlan("ML CreateSummary has no dataset".into())
+        })?;
+        let query = self.plan_relation(dataset).await?;
+        let schema = query.arrow_schema();
+        let batches = query.collect().await.map_err(ConnectError::Sql)?;
+        let (features_col, label_col) = match &model {
+            FittedMlModel::LinearRegression(m) => (m.features_col().to_string(), m.label_col().to_string()),
+            FittedMlModel::LogisticRegression(m) => (m.features_col().to_string(), m.label_col().to_string()),
+            FittedMlModel::MulticlassLogisticRegression(m) => (m.features_col().to_string(), m.label_col().to_string()),
+        };
+        let features = extract_features(&schema, &batches, &features_col)?;
+        let labels = extract_labels(&schema, &batches, &label_col)?;
+        let mut predictions = Vec::with_capacity(features.len());
+        let mut log_loss_sum = 0.0_f64;
+        let mut has_log_loss = true;
+        for (vector, label) in features.iter().zip(&labels) {
+            let exec_err = |e: String| {
+                ConnectError::Sql(datafusion::common::DataFusionError::Execution(e))
+            };
+            match &model {
+                FittedMlModel::LinearRegression(m) => {
+                    predictions.push(m.predict(vector).map_err(|e| exec_err(e.to_string()))?);
+                    has_log_loss = false;
+                }
+                FittedMlModel::LogisticRegression(m) => {
+                    predictions.push(m.predict(vector).map_err(|e| exec_err(e.to_string()))?);
+                    let p1 = m.predict_probability(vector).map_err(|e| exec_err(e.to_string()))?;
+                    let p_true = if *label == 1.0 { p1 } else { 1.0 - p1 };
+                    log_loss_sum += -p_true.clamp(1e-15, 1.0).ln();
+                }
+                FittedMlModel::MulticlassLogisticRegression(m) => {
+                    predictions.push(m.predict(vector).map_err(|e| exec_err(e.to_string()))?);
+                    let probs = m.probabilities(vector).map_err(|e| exec_err(e.to_string()))?;
+                    let class_index = m
+                        .classes()
+                        .iter()
+                        .position(|c| c == label)
+                        .unwrap_or(0);
+                    log_loss_sum += -probs[class_index].clamp(1e-15, 1.0).ln();
+                }
+            }
+        }
+        let n = labels.len().max(1) as f64;
+        let accuracy_value = labels
+            .iter()
+            .zip(&predictions)
+            .filter(|(l, p)| l == p)
+            .count() as f64
+            / n;
+        let (rmse, mse, mae, r2) = match &model {
+            FittedMlModel::LinearRegression(_) => {
+                let mse_v = labels.iter().zip(&predictions).map(|(l, p)| (l - p) * (l - p)).sum::<f64>() / n;
+                let mae_v = labels.iter().zip(&predictions).map(|(l, p)| (l - p).abs()).sum::<f64>() / n;
+                let mean = labels.iter().sum::<f64>() / n;
+                let ss_tot: f64 = labels.iter().map(|l| (l - mean) * (l - mean)).sum();
+                let ss_res: f64 = labels.iter().zip(&predictions).map(|(l, p)| (l - p) * (l - p)).sum();
+                let r2_v = if ss_tot > 0.0 { 1.0 - ss_res / ss_tot } else { 0.0 };
+                (Some(mse_v.sqrt()), Some(mse_v), Some(mae_v), Some(r2_v))
+            }
+            _ => (None, None, None, None),
+        };
+        let mut all_labels: Vec<f64> = labels.iter().chain(&predictions).copied().collect();
+        all_labels.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        all_labels.dedup();
+        let mut confusion = vec![vec![0.0; all_labels.len()]; all_labels.len()];
+        for (label, prediction) in labels.iter().zip(&predictions) {
+            let row = all_labels.iter().position(|v| v == label).unwrap_or(0);
+            let col = all_labels.iter().position(|v| v == prediction).unwrap_or(0);
+            confusion[row][col] += 1.0;
+        }
+        let distribution = |values: &[f64]| -> Vec<(f64, f64)> {
+            let mut sorted = values.to_vec();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let mut out: Vec<(f64, f64)> = Vec::new();
+            for v in sorted {
+                if let Some(last) = out.last_mut().filter(|(k, _)| *k == v) {
+                    last.1 += 1.0;
+                } else {
+                    out.push((v, 1.0));
+                }
+            }
+            out
+        };
+        let summary = MlSummaryData {
+            label_distribution: distribution(&labels),
+            prediction_distribution: distribution(&predictions),
+            confusion_matrix: confusion,
+            accuracy: match &model {
+                FittedMlModel::LinearRegression(_) => None,
+                _ => Some(accuracy_value),
+            },
+            log_loss: if has_log_loss { Some(log_loss_sum / n) } else { None },
+            rmse,
+            mse,
+            mae,
+            r2,
+        };
+        let summary_id = uuid::Uuid::new_v4().to_string();
+        self.ml_summaries
+            .write()
+            .map_err(|_| ConnectError::UnsupportedPlan("ML summary registry lock is poisoned".into()))?
+            .insert(summary_id.clone(), summary);
+        Ok(proto::MlCommandResult {
+            result_type: Some(proto::ml_command_result::ResultType::Summary(summary_id)),
+        })
+    }
+
+    fn ml_fetch(&self, fetch: &proto::Fetch) -> Result<proto::MlCommandResult, ConnectError> {
+        let reference = fetch.obj_ref.as_ref().ok_or_else(|| {
+            ConnectError::UnsupportedPlan("ML Fetch has no object reference".into())
+        })?;
+        let method = fetch
+            .methods
+            .last()
+            .map(|m| m.method.clone())
+            .unwrap_or_default();
+        // Summary attribute fetch.
+        {
+            let summaries = self.ml_summaries.read().map_err(|_| {
+                ConnectError::UnsupportedPlan("ML summary registry lock is poisoned".into())
+            })?;
+            if let Some(summary) = summaries.get(&reference.id) {
+                let scalar = match method.as_str() {
+                    "accuracy" => summary.accuracy,
+                    "logLoss" => summary.log_loss,
+                    "rmse" => summary.rmse,
+                    "mse" => summary.mse,
+                    "mae" => summary.mae,
+                    "r2" => summary.r2,
+                    _ => None,
+                };
+                if let Some(value) = scalar {
+                    return Ok(param_result(ScalarValue::Float64(Some(value)))?);
+                }
+                let json_value = match method.as_str() {
+                    "labelDistribution" => serde_json::to_string(&summary.label_distribution).map_err(|e| {
+                        ConnectError::Sql(datafusion::common::DataFusionError::Execution(e.to_string()))
+                    })?,
+                    "predictedLabelDistribution" => serde_json::to_string(&summary.prediction_distribution).map_err(|e| {
+                        ConnectError::Sql(datafusion::common::DataFusionError::Execution(e.to_string()))
+                    })?,
+                    "confusionMatrix" => serde_json::to_string(&summary.confusion_matrix).map_err(|e| {
+                        ConnectError::Sql(datafusion::common::DataFusionError::Execution(e.to_string()))
+                    })?,
+                    _ => {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "ML summary fetch method {method:?} is not supported (accuracy/logLoss/rmse/mse/mae/r2/labelDistribution/predictedLabelDistribution/confusionMatrix)"
+                        )));
+                    }
+                };
+                return Ok(param_result(ScalarValue::Utf8(Some(json_value)))?);
+            }
+        }
+        // Model attribute fetch (subset).
+        let model = self.ml_get_model(&reference.id)?;
+        match method.as_str() {
+            "coefficients" => {
+                let json_value = match &model {
+                    FittedMlModel::LinearRegression(m) => serde_json::to_string(m.coefficients()).unwrap(),
+                    FittedMlModel::LogisticRegression(m) => serde_json::to_string(m.coefficients()).unwrap(),
+                    FittedMlModel::MulticlassLogisticRegression(m) => {
+                        let num_features = m.coefficients().len() / m.num_classes().max(1);
+                        let rows: Vec<Vec<f64>> = (0..m.num_classes())
+                            .map(|k| m.coefficients()[k * num_features..(k + 1) * num_features].to_vec())
+                            .collect();
+                        serde_json::to_string(&rows).unwrap()
+                    }
+                };
+                Ok(param_result(ScalarValue::Utf8(Some(json_value)))?)
+            }
+            "intercept" => match &model {
+                FittedMlModel::LinearRegression(m) => {
+                    Ok(param_result(ScalarValue::Float64(Some(m.intercept())))?)
+                }
+                FittedMlModel::LogisticRegression(m) => {
+                    Ok(param_result(ScalarValue::Float64(Some(m.intercept())))?)
+                }
+                FittedMlModel::MulticlassLogisticRegression(m) => Ok(param_result(
+                    ScalarValue::Utf8(Some(serde_json::to_string(m.intercepts()).unwrap())),
+                )?),
+            },
+            "numClasses" => match &model {
+                FittedMlModel::LogisticRegression(_) => {
+                    Ok(param_result(ScalarValue::Int64(Some(2)))?)
+                }
+                FittedMlModel::MulticlassLogisticRegression(m) => {
+                    Ok(param_result(ScalarValue::Int64(Some(m.num_classes() as i64)))?)
+                }
+                _ => Err(ConnectError::UnsupportedPlan(format!(
+                    "fetch method {method:?} is not supported for this model kind"
+                ))),
+            },
+            "numFeatures" => {
+                let num_features = match &model {
+                    FittedMlModel::LinearRegression(m) => m.coefficients().len(),
+                    FittedMlModel::LogisticRegression(m) => m.coefficients().len(),
+                    FittedMlModel::MulticlassLogisticRegression(m) => {
+                        m.coefficients().len() / m.num_classes().max(1)
+                    }
+                };
+                Ok(param_result(ScalarValue::Int64(Some(num_features as i64)))?)
+            }
+            other => Err(ConnectError::UnsupportedPlan(format!(
+                "ML fetch method {other:?} is not supported by the native engine yet (coefficients/intercept/numClasses/numFeatures on models; summary metrics on summaries)"
+            ))),
+        }
+    }
+}
+
+fn param_result(value: ScalarValue) -> Result<proto::MlCommandResult, ConnectError> {
+    Ok(proto::MlCommandResult {
+        result_type: Some(proto::ml_command_result::ResultType::Param(
+            scalar_to_connect_literal(value)?,
+        )),
+    })
+}
+
+fn model_params_proto(
+    features_col: &str,
+    label_col: &str,
+    prediction_col: &str,
+    threshold: Option<f64>,
+) -> proto::MlParams {
+    let mut params = std::collections::HashMap::new();
+    let mut insert = |key: &str, value: ScalarValue| {
+        if let Ok(literal) = scalar_to_connect_literal(value) {
+            params.insert(key.to_string(), literal);
+        }
+    };
+    insert("featuresCol", ScalarValue::Utf8(Some(features_col.to_string())));
+    insert("labelCol", ScalarValue::Utf8(Some(label_col.to_string())));
+    insert("predictionCol", ScalarValue::Utf8(Some(prediction_col.to_string())));
+    if let Some(threshold) = threshold {
+        insert("threshold", ScalarValue::Float64(Some(threshold)));
+    }
+    proto::MlParams { params }
+}
+
+fn ml_model_class_name(model: &FittedMlModel) -> String {
+    match model {
+        FittedMlModel::LinearRegression(_) => "org.apache.spark.ml.regression.LinearRegressionModel".to_string(),
+        FittedMlModel::LogisticRegression(_) | FittedMlModel::MulticlassLogisticRegression(_) => {
+            "org.apache.spark.ml.classification.LogisticRegressionModel".to_string()
+        }
+    }
+}
+
+fn ml_model_size_bytes(model: &FittedMlModel) -> usize {
+    // Estimated in-memory size (coefficient/intercept storage plus a
+    // fixed per-model overhead), mirroring GetModelSize semantics.
+    match model {
+        FittedMlModel::LinearRegression(m) => 8 * (m.coefficients().len() + 1) + 256,
+        FittedMlModel::LogisticRegression(m) => 8 * (m.coefficients().len() + 1) + 256,
+        FittedMlModel::MulticlassLogisticRegression(m) => {
+            8 * (m.coefficients().len() + m.intercepts().len()) + 256
+        }
+    }
+}
+
+fn params_to_json_map(
+    params: Option<&proto::MlParams>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut map = serde_json::Map::new();
+    if let Some(params) = params {
+        for (key, literal) in &params.params {
+            let value = match connect_literal_scalar(literal) {
+                Ok(ScalarValue::Utf8(Some(s))) => serde_json::Value::String(s),
+                Ok(ScalarValue::Float64(Some(v))) => serde_json::json!(v),
+                Ok(ScalarValue::Float32(Some(v))) => serde_json::json!(f64::from(v)),
+                Ok(ScalarValue::Int32(Some(v))) => serde_json::json!(v),
+                Ok(ScalarValue::Int64(Some(v))) => serde_json::json!(v),
+                Ok(ScalarValue::Boolean(Some(v))) => serde_json::Value::Bool(v),
+                _ => continue,
+            };
+            map.insert(key.clone(), value);
+        }
+    }
+    map
+}
+
+fn ml_operator_write_maps(
+    operator: &proto::MlOperator,
+    params: Option<&proto::MlParams>,
+) -> (serde_json::Map<String, serde_json::Value>, serde_json::Map<String, serde_json::Value>) {
+    let param_map = params_to_json_map(params);
+    let default_map = match operator.name.as_str() {
+        "org.apache.spark.ml.regression.LinearRegression" => serde_json::json!({
+            "aggregationDepth": 2,
+            "elasticNetParam": 0.0,
+            "featuresCol": "features",
+            "fitIntercept": true,
+            "labelCol": "label",
+            "predictionCol": "prediction",
+            "regParam": 0.0,
+            "solver": "auto",
+            "standardization": true,
+            "tol": 0.0001
+        }),
+        "org.apache.spark.ml.classification.LogisticRegression" => serde_json::json!({
+            "aggregationDepth": 2,
+            "elasticNetParam": 0.0,
+            "family": "auto",
+            "featuresCol": "features",
+            "fitIntercept": true,
+            "labelCol": "label",
+            "maxBlockSizeInMB": 0.0,
+            "maxIter": 100,
+            "predictionCol": "prediction",
+            "probabilityCol": "probability",
+            "rawPredictionCol": "rawPrediction",
+            "regParam": 0.0,
+            "standardization": true,
+            "threshold": 0.5,
+            "tol": 0.000001
+        }),
+        "org.apache.spark.ml.evaluation.BinaryClassificationEvaluator" => serde_json::json!({
+            "labelCol": "label",
+            "rawPredictionCol": "rawPrediction",
+            "metricName": "areaUnderROC"
+        }),
+        "org.apache.spark.ml.evaluation.MulticlassClassificationEvaluator" => serde_json::json!({
+            "labelCol": "label",
+            "predictionCol": "prediction",
+            "metricName": "accuracy"
+        }),
+        "org.apache.spark.ml.evaluation.RegressionEvaluator" => serde_json::json!({
+            "labelCol": "label",
+            "predictionCol": "prediction",
+            "metricName": "rmse"
+        }),
+        _ => serde_json::json!({}),
+    }
+    .as_object()
+    .cloned()
+    .unwrap_or_default();
+    (param_map, default_map)
+}
+
+fn extract_scores(
+    schema: &Arc<Schema>,
+    batches: &[RecordBatch],
+    column: &str,
+) -> Result<Vec<f64>, ConnectError> {
+    let index = schema.index_of(column)?;
+    let mut out = Vec::new();
+    for batch in batches {
+        for row in 0..batch.num_rows() {
+            let array = batch.column(index);
+            let value = match array.data_type() {
+                ArrowDataType::Float64 | ArrowDataType::Float32 | ArrowDataType::Int32 | ArrowDataType::Int64 => {
+                    let scalar = ScalarValue::try_from_array(array, row).map_err(ConnectError::Sql)?;
+                    match scalar {
+                        ScalarValue::Float64(Some(v)) => v,
+                        ScalarValue::Float32(Some(v)) => f64::from(v),
+                        ScalarValue::Int32(Some(v)) => f64::from(v),
+                        ScalarValue::Int64(Some(v)) => v as f64,
+                        _ => {
+                            return Err(ConnectError::UnsupportedPlan(format!(
+                                "score column {column:?} must be numeric or vector"
+                            )));
+                        }
+                    }
+                }
+                _ => {
+                    let dense = arrow_row_to_ml_vector(array, row)?.to_dense();
+                    match dense.len() {
+                        0 => 0.0,
+                        1 => dense[0],
+                        2 => dense[1] - dense[0],
+                        _ => dense[dense.len() - 1] - dense[0],
+                    }
+                }
+            };
+            out.push(value);
+        }
+    }
+    Ok(out)
+}
+
+fn multiclass_metric(labels: &[f64], predictions: &[f64], metric: &str) -> Result<f64, ConnectError> {
+    if labels.len() != predictions.len() || labels.is_empty() {
+        return Err(ConnectError::UnsupportedPlan(
+            "ML evaluator dataset must be non-empty with matching label/prediction counts".into(),
+        ));
+    }
+    let mut all_labels: Vec<f64> = labels.iter().chain(predictions).copied().collect();
+    all_labels.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    all_labels.dedup();
+    let n = labels.len() as f64;
+    let correct = labels.iter().zip(predictions).filter(|(l, p)| l == p).count() as f64;
+    match metric {
+        "accuracy" => Ok(correct / n),
+        "weightedPrecision" | "weightedRecall" | "weightedF1" | "f1" | "weightedTruePositiveRate" => {
+            let mut weighted_precision = 0.0;
+            let mut weighted_recall = 0.0;
+            let mut weighted_f1 = 0.0;
+            for &label in &all_labels {
+                let mut tp = 0.0;
+                let mut fp = 0.0;
+                let mut fn_ = 0.0;
+                for (l, p) in labels.iter().zip(predictions) {
+                    if *l == label && *p == label {
+                        tp += 1.0;
+                    } else if *p == label {
+                        fp += 1.0;
+                    } else if *l == label {
+                        fn_ += 1.0;
+                    }
+                }
+                let support = tp + fn_;
+                let precision = if tp + fp > 0.0 { tp / (tp + fp) } else { 0.0 };
+                let recall = if support > 0.0 { tp / support } else { 0.0 };
+                let f1 = if precision + recall > 0.0 {
+                    2.0 * precision * recall / (precision + recall)
+                } else {
+                    0.0
+                };
+                weighted_precision += precision * support / n;
+                weighted_recall += recall * support / n;
+                weighted_f1 += f1 * support / n;
+            }
+            Ok(match metric {
+                "weightedPrecision" => weighted_precision,
+                "weightedRecall" | "weightedTruePositiveRate" => weighted_recall,
+                _ => weighted_f1,
+            })
+        }
+        other => Err(ConnectError::UnsupportedPlan(format!(
+            "MulticlassClassificationEvaluator metric {other:?} is not supported (accuracy/f1/weightedPrecision/weightedRecall/weightedF1/weightedTruePositiveRate only)"
+        ))),
+    }
+}
+
+fn regression_metric(labels: &[f64], predictions: &[f64], metric: &str) -> Result<f64, ConnectError> {
+    if labels.len() != predictions.len() || labels.is_empty() {
+        return Err(ConnectError::UnsupportedPlan(
+            "ML evaluator dataset must be non-empty with matching label/prediction counts".into(),
+        ));
+    }
+    let n = labels.len() as f64;
+    let mse = labels.iter().zip(predictions).map(|(l, p)| (l - p) * (l - p)).sum::<f64>() / n;
+    match metric {
+        "mse" => Ok(mse),
+        "rmse" => Ok(mse.sqrt()),
+        "mae" => Ok(labels.iter().zip(predictions).map(|(l, p)| (l - p).abs()).sum::<f64>() / n),
+        "r2" => {
+            let mean = labels.iter().sum::<f64>() / n;
+            let ss_tot: f64 = labels.iter().map(|l| (l - mean) * (l - mean)).sum();
+            let ss_res: f64 = labels.iter().zip(predictions).map(|(l, p)| (l - p) * (l - p)).sum();
+            Ok(if ss_tot > 0.0 { 1.0 - ss_res / ss_tot } else { 0.0 })
+        }
+        other => Err(ConnectError::UnsupportedPlan(format!(
+            "RegressionEvaluator metric {other:?} is not supported (rmse/mse/mae/r2 only)"
+        ))),
     }
 }
 

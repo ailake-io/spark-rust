@@ -559,10 +559,23 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
             if let Some(proto::command::CommandType::MlCommand(ml_command)) =
                 command.command_type.as_ref()
             {
-                if let Some(proto::ml_command::Command::Fit(fit)) = &ml_command.command {
+                let needs_result = matches!(
+                    ml_command.command,
+                    Some(
+                        proto::ml_command::Command::Fit(_)
+                            | proto::ml_command::Command::Fetch(_)
+                            | proto::ml_command::Command::Write(_)
+                            | proto::ml_command::Command::Read(_)
+                            | proto::ml_command::Command::Evaluate(_)
+                            | proto::ml_command::Command::GetCacheInfo(_)
+                            | proto::ml_command::Command::CreateSummary(_)
+                            | proto::ml_command::Command::GetModelSize(_)
+                    )
+                );
+                if needs_result {
                     let result = session
                         .connect
-                        .execute_ml_fit(fit)
+                        .execute_ml_command(ml_command)
                         .await
                         .map_err(connect_status)?;
                     let response = proto::ExecutePlanResponse {

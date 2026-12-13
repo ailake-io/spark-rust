@@ -258,6 +258,8 @@ pub struct ConnectSession {
     registered_udtf: Arc<RwLock<HashMap<String, python_udf::RegisteredUdtf>>>,
     /// Fitted ML models by ObjectRef id (Spark Connect MLCommand cache).
     ml_models: Arc<RwLock<HashMap<String, ml_command::FittedMlModel>>>,
+    /// ML summaries by ObjectRef id (Spark Connect MLCommand cache).
+    ml_summaries: Arc<RwLock<HashMap<String, ml_command::MlSummaryData>>>,
 }
 
 #[derive(Clone)]
@@ -366,6 +368,7 @@ impl ConnectSession {
             temp_views: Arc::default(),
             registered_udtf: Arc::default(),
             ml_models: Arc::default(),
+            ml_summaries: Arc::default(),
         }
     }
 
@@ -381,6 +384,7 @@ impl ConnectSession {
             temp_views: Arc::default(),
             registered_udtf: Arc::default(),
             ml_models: Arc::default(),
+            ml_summaries: Arc::default(),
         }
     }
 
