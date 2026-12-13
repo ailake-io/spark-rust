@@ -3524,6 +3524,10 @@ fn jpeg_ycck_full_decode_matches_spark_bytes() {
     diffs.sort_unstable();
     let median = diffs[diffs.len() / 2];
     let p95 = diffs[(diffs.len() as f64 * 0.95) as usize];
+    eprintln!(
+        "YCCKSTATS median={median} p95={p95} max={}",
+        diffs[diffs.len() - 1]
+    );
     assert!(median <= 4, "median channel diff {median}");
     assert!(p95 <= 25, "p95 channel diff {p95}");
 }
