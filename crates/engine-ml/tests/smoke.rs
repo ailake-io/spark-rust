@@ -3619,6 +3619,114 @@ fn jpeg_ycck_full_decode_matches_spark_bytes() {
 }
 
 #[test]
+fn png_la16_interlaced_decode_matches_spark_probe() {
+    use engine_ml::read_png;
+    let png = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/png_la16_interlaced_4_3_0/image.png"
+    ))
+    .unwrap();
+    let decoded = read_png(Some("la16i.png".to_string()), &png).unwrap();
+    assert_eq!(
+        (
+            decoded.width,
+            decoded.height,
+            decoded.n_channels,
+            decoded.mode
+        ),
+        (8, 8, 1, 0)
+    );
+    // Spark presents LA as 1-channel grayscale (low byte of gray16).
+    let expected: Vec<u8> = (0..64)
+        .map(|i| {
+            let (x, y) = (i % 8, i / 8);
+            (((x * 8000 + y * 3000) & 0xffff) & 0xff) as u8
+        })
+        .collect();
+    assert_eq!(decoded.data, expected);
+}
+
+#[test]
+fn png_la8_interlaced_decode_matches_spark_probe() {
+    use engine_ml::read_png;
+    let png = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/png_la8_interlaced_4_3_0/image.png"
+    ))
+    .unwrap();
+    let decoded = read_png(Some("la8i.png".to_string()), &png).unwrap();
+    assert_eq!(
+        (
+            decoded.width,
+            decoded.height,
+            decoded.n_channels,
+            decoded.mode
+        ),
+        (8, 8, 1, 0)
+    );
+    let expected: Vec<u8> = (0..64)
+        .map(|i| (((i % 8) * 30 + (i / 8) * 10) & 0xff) as u8)
+        .collect();
+    assert_eq!(decoded.data, expected);
+}
+
+#[test]
+fn png_rgb16_interlaced_decode_matches_spark_probe() {
+    use engine_ml::read_png;
+    let png = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/png_rgb16_interlaced_4_3_0/image.png"
+    ))
+    .unwrap();
+    let decoded = read_png(Some("rgb16i.png".to_string()), &png).unwrap();
+    assert_eq!(
+        (
+            decoded.width,
+            decoded.height,
+            decoded.n_channels,
+            decoded.mode
+        ),
+        (8, 8, 3, 16)
+    );
+    let rescale = |v: u32| ((v * 255 + 32767) / 65535) as u8;
+    let mut expected = Vec::with_capacity(64 * 3);
+    for i in 0..64 {
+        let (x, y) = (i % 8, i / 8);
+        let r = rescale(((x * 9000 + y * 1000) & 0xffff) as u32);
+        let g = rescale(((y * 9000 + x * 1000) & 0xffff) as u32);
+        let b = rescale((((x + y) * 5000) & 0xffff) as u32);
+        expected.extend_from_slice(&[b, g, r]);
+    }
+    assert_eq!(decoded.data, expected);
+}
+
+#[test]
+fn png_gray2_interlaced_decode_matches_spark_probe() {
+    use engine_ml::read_png;
+    let png = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/png_gray2_interlaced_4_3_0/image.png"
+    ))
+    .unwrap();
+    let decoded = read_png(Some("gray2i.png".to_string()), &png).unwrap();
+    assert_eq!(
+        (
+            decoded.width,
+            decoded.height,
+            decoded.n_channels,
+            decoded.mode
+        ),
+        (8, 8, 3, 16)
+    );
+    let mut expected = Vec::with_capacity(64 * 3);
+    for i in 0..64 {
+        let v = (((i % 8) + (i / 8)) % 4) as u8 * 85;
+        expected.extend_from_slice(&[v, v, v]);
+    }
+    assert_eq!(decoded.data, expected);
+}
+
+#[test]
 fn png_interlaced_decode_matches_spark_probe() {
     use engine_ml::read_png;
     let png = std::fs::read(concat!(

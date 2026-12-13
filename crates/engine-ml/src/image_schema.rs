@@ -323,13 +323,14 @@ pub fn read_png(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Image
             (3, out)
         }
         4 => {
-            // Gray+alpha: OpenCV reports 2 channels, which Spark does not
-            // accept (no CV_8UC2 mode); expand to BGRA like IMREAD_COLOR.
-            let mut out = Vec::with_capacity(pixels.len() * 2);
+            // Gray+alpha: Spark/OpenCV presents single-channel grayscale
+            // (alpha dropped), verified against Spark 4.3.0 probes for
+            // both 8-bit and 16-bit LA, interlaced and not.
+            let mut out = Vec::with_capacity(pixels.len() / 2);
             for px in pixels.chunks_exact(2) {
-                out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+                out.push(px[0]);
             }
-            (4, out)
+            (1, out)
         }
         _ => unreachable!(),
     };
@@ -1556,7 +1557,7 @@ fn finish_image(
                         let cr = f32::from(255 - sample(&components[2], x, y)) - 128.0;
                         let ks = f32::from(sample(&components[3], x, y));
                         let gamma =
-                            |v: f32| -> u8 { (255.0 * (v / 255.0).powf(1.0 / 2.3)).round() as u8 };
+                            |v: f32| -> u8 { (255.0 * (v / 255.0).powf(1.0 / 2.25)).round() as u8 };
                         let r = gamma((yv + 1.402 * cr).clamp(0.0, 255.0) * ks / 255.0);
                         let g = gamma(
                             (yv - 0.344136 * cb - 0.714136 * cr).clamp(0.0, 255.0) * ks / 255.0,
