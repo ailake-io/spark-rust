@@ -18,3 +18,28 @@ handler deve ser empacotado no classpath e registrado em
 O sidecar ainda não fornece Arrow Flight, carregamento dinâmico/isolation de
 JARs, limites de memória, health checks ou timeouts. Nada no motor inicia o
 plugin automaticamente; a integração cliente Rust ainda será implementada.
+
+## Providers incluídos
+
+- `JavaScalarUdfProvider` (operação `scalar_udf:<fqcn>`): carrega a classe
+  por reflexão (classpath do bridge + jars em
+  `SPARK_RUST_PLUGIN_CLASSPATH`), instancia via construtor sem argumentos e
+  invoca o método `call` (estilo `UDF0`–`UDF3` do Spark) por linha sobre
+  lotes Arrow IPC, retornando um lote de uma coluna `output`.
+- `samples.AddUDF`: UDF2 de soma usado nos testes.
+
+O roteamento no `BridgeMain` aceita match exato e, para operações
+parametrizadas, o provider cujo `operation()` é o prefixo mais longo.
+
+## Build e execução
+
+Requer `SPARK_HOME` apontando para uma distribuição Spark (os jars
+`arrow-*`, `spark-sql-api_*`, `netty-*`, `slf4j-*`, `flatbuffers-*` e
+`jackson-*` são lidos de `$SPARK_HOME/jars`):
+
+    SPARK_HOME=~/spark-4.3.0-bin-hadoop3 gradle installDist
+    SPARK_RUST_PLUGIN_PORT=15053 build/install/jvm-bridge/bin/jvm-bridge
+
+O motor Rust se conecta em `SPARK_RUST_PLUGIN_ADDR`
+(padrão `http://127.0.0.1:15053`) somente quando um UDF Java é registrado.
+UDFs agregados e UDFs Scala serializados não são suportados.

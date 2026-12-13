@@ -4,5 +4,5 @@ package org.spark.rust.bridge;
 public interface OperationProvider {
     String operation();
 
-    byte[] invoke(byte[] arrowIpc) throws Exception;
+    byte[] invoke(String operation, byte[] arrowIpc) throws Exception;
 }

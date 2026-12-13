@@ -20,6 +20,17 @@ dependencies {
     implementation "io.grpc:grpc-stub:${grpcVersion}"
     implementation "com.google.protobuf:protobuf-java:${protobufVersion}"
     compileOnly 'javax.annotation:javax.annotation-api:1.3.2'
+    // Arrow + Spark APIs come from a local Spark distribution (already
+    // vendored on disk) via SPARK_HOME; without it the generic providers
+    // will not resolve their UDF interfaces at runtime.
+    def sparkHome = System.getenv('SPARK_HOME')
+    if (sparkHome) {
+        def sparkJarDir = file(sparkHome + '/jars')
+        def sparkJarFiles = sparkJarDir.listFiles().findAll { f ->
+            f.name.startsWith('arrow-') || f.name.startsWith('spark-sql-api') || f.name.startsWith('netty-') || f.name.startsWith('slf4j-') || f.name.startsWith('flatbuffers-') || f.name.startsWith('jackson-')
+        }
+        implementation files(sparkJarFiles)
+    }
 }
 
 java {
@@ -52,4 +63,13 @@ protobuf {
 
 application {
     mainClass = 'org.spark.rust.bridge.BridgeMain'
+    // Arrow memory allocation needs reflective access on Java 17+.
+    applicationDefaultJvmArgs = [
+        '--add-opens=java.base/java.nio=ALL-UNNAMED',
+        '--add-opens=java.base/sun.nio.ch=ALL-UNNAMED',
+        '--add-opens=java.base/java.lang=ALL-UNNAMED',
+        '--add-opens=java.base/java.lang.invoke=ALL-UNNAMED',
+        '--add-opens=java.base/java.io=ALL-UNNAMED',
+        '--add-opens=java.base/java.util=ALL-UNNAMED',
+    ]
 }

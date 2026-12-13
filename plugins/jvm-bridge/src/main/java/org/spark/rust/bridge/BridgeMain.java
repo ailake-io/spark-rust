@@ -49,20 +49,33 @@ public final class BridgeMain {
 
         @Override
         public void invoke(InvokeRequest request, StreamObserver<InvokeResponse> response) {
-            OperationProvider provider = providers.get(request.getOperation());
+            String operation = request.getOperation();
+            OperationProvider provider = providers.get(operation);
+            if (provider == null) {
+                // Longest-prefix routing lets parameterized operations such as
+                // "scalar_udf:<class-name>" reach the generic UDF provider.
+                int bestLength = -1;
+                for (Map.Entry<String, OperationProvider> entry : providers.entrySet()) {
+                    String prefix = entry.getKey();
+                    if (operation.startsWith(prefix) && prefix.length() > bestLength) {
+                        bestLength = prefix.length();
+                        provider = entry.getValue();
+                    }
+                }
+            }
             if (provider == null) {
                 response.onNext(InvokeResponse.newBuilder()
-                        .setError("unsupported operation: " + request.getOperation())
+                        .setError("unsupported operation: " + operation)
                         .build());
                 response.onCompleted();
                 return;
             }
             try {
-                byte[] output = provider.invoke(request.getArrowIpc().toByteArray());
+                byte[] output = provider.invoke(operation, request.getArrowIpc().toByteArray());
                 response.onNext(InvokeResponse.newBuilder()
                         .setArrowIpc(com.google.protobuf.ByteString.copyFrom(output))
                         .build());
-            } catch (Exception error) {
+            } catch (Throwable error) {
                 response.onNext(InvokeResponse.newBuilder()
                         .setError(error.getMessage() == null ? error.getClass().getName() : error.getMessage())
                         .build());
