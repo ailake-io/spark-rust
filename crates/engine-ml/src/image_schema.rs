@@ -197,15 +197,20 @@ pub fn read_png(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Image
     if !seen_ihdr {
         return Err(ImageSchemaError::Corrupt("missing IHDR".to_string()));
     }
-    if bit_depth != 8 && bit_depth != 16 {
+    if bit_depth != 8 && bit_depth != 16 && !matches!(bit_depth, 1 | 2 | 4) {
         return Err(ImageSchemaError::UnsupportedFormat(format!(
-            "PNG bit depth {bit_depth} (only 8-bit and 16-bit supported)"
+            "PNG bit depth {bit_depth} (only 1/2/4/8/16-bit supported)"
         )));
     }
     if bit_depth == 16 && color_type == 3 {
         return Err(ImageSchemaError::UnsupportedFormat(
             "16-bit palette PNG is invalid".to_string(),
         ));
+    }
+    if bit_depth < 8 && !matches!(color_type, 0 | 3) {
+        return Err(ImageSchemaError::UnsupportedFormat(format!(
+            "PNG bit depth {bit_depth} with color type {color_type} is invalid"
+        )));
     }
     if interlaced != 0 {
         return Err(ImageSchemaError::UnsupportedFormat(
@@ -232,7 +237,11 @@ pub fn read_png(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Image
     let width_usize = width as usize;
     let height_usize = height as usize;
     let bytes_per_sample = (bit_depth / 8) as usize;
-    let stride = width_usize * in_channels * bytes_per_sample;
+    let stride = if bit_depth < 8 {
+        (width_usize * in_channels * bit_depth as usize + 7) / 8
+    } else {
+        width_usize * in_channels * bytes_per_sample
+    };
     if raw.len() < height_usize * (stride + 1) {
         return Err(ImageSchemaError::Corrupt(
             "short decompressed data".to_string(),
@@ -240,7 +249,11 @@ pub fn read_png(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Image
     }
     // Undo scanline filters (None/Sub/Up/Average/Paeth), bpp = bytes per pixel.
     let mut pixels = vec![0_u8; height_usize * stride];
-    let bpp = in_channels * bytes_per_sample;
+    let bpp = if bit_depth < 8 {
+        1
+    } else {
+        in_channels * bytes_per_sample
+    };
     for y in 0..height_usize {
         let row_start = y * (stride + 1);
         let filter = raw[row_start];
@@ -277,6 +290,23 @@ pub fn read_png(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Image
             pixels[dst_start + x] = src[x].wrapping_add(predictor);
         }
     }
+    // Sub-byte samples (1/2/4-bit gray or palette): unpack MSB-first.
+    let pixels = if bit_depth < 8 {
+        let mask = ((1_u16 << bit_depth) - 1) as u8;
+        let mut out = Vec::with_capacity(width_usize * height_usize * in_channels);
+        for row in 0..height_usize {
+            let row_start = row * stride;
+            for i in 0..width_usize * in_channels {
+                let bit_pos = i * bit_depth as usize;
+                let byte = pixels[row_start + bit_pos / 8];
+                let shift = 8 - bit_depth as usize - (bit_pos % 8);
+                out.push((byte >> shift) & mask);
+            }
+        }
+        out
+    } else {
+        pixels
+    };
     // 16-bit samples: Spark/OpenCV presents grayscale via the low byte and
     // color via a 16->8 rescale (round(v * 255 / 65535)).
     let pixels = if bit_depth == 16 {
@@ -300,6 +330,16 @@ pub fn read_png(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Image
     };
     // Convert to OpenCV/Spark channel order and count.
     let (n_channels, data) = match color_type {
+        0 if bit_depth < 8 => {
+            // libpng/OpenCV expands sub-byte gray to 8-bit BGR (scaled).
+            let max_val = (1_u32 << bit_depth) - 1;
+            let mut out = Vec::with_capacity(pixels.len() * 3);
+            for &v in &pixels {
+                let scaled = (u32::from(v) * 255 / max_val) as u8;
+                out.extend_from_slice(&[scaled, scaled, scaled]);
+            }
+            (3, out)
+        }
         0 => (1, pixels),
         2 => (3, swap_rb(&pixels, 3)),
         6 => (4, swap_rb(&pixels, 4)),
@@ -1383,20 +1423,26 @@ fn finish_image(
             let mut data = Vec::with_capacity(width_usize * height_usize * 3);
             for y in 0..height_usize {
                 for x in 0..width_usize {
-                    let (c, m, yy, k) = if adobe_transform == Some(2) {
+                    // YCCK (transform 2): Spark/OpenCV converts YCbCr to RGB
+                    // then multiplies by the stored (inverted) K sample
+                    // before the gamma expansion below (verified against
+                    // Spark 4.3.0 probe pixels).
+                    if adobe_transform == Some(2) {
                         let yv = f32::from(255 - sample(&components[0], x, y));
                         let cb = f32::from(255 - sample(&components[1], x, y)) - 128.0;
                         let cr = f32::from(255 - sample(&components[2], x, y)) - 128.0;
-                        let r = yv + 1.402 * cr;
-                        let g = yv - 0.344136 * cb - 0.714136 * cr;
-                        let b = yv + 1.772 * cb;
-                        (
-                            255.0 - r.round().clamp(0.0, 255.0),
-                            255.0 - g.round().clamp(0.0, 255.0),
-                            255.0 - b.round().clamp(0.0, 255.0),
-                            f32::from(255 - sample(&components[3], x, y)),
-                        )
-                    } else {
+                        let ks = f32::from(sample(&components[3], x, y));
+                        let gamma =
+                            |v: f32| -> u8 { (255.0 * (v / 255.0).powf(1.0 / 2.3)).round() as u8 };
+                        let r = gamma((yv + 1.402 * cr).clamp(0.0, 255.0) * ks / 255.0);
+                        let g = gamma(
+                            (yv - 0.344136 * cb - 0.714136 * cr).clamp(0.0, 255.0) * ks / 255.0,
+                        );
+                        let b = gamma((yv + 1.772 * cb).clamp(0.0, 255.0) * ks / 255.0);
+                        data.extend_from_slice(&[b, g, r]);
+                        continue;
+                    }
+                    let (c, m, yy, k) = {
                         (
                             f32::from(255 - sample(&components[0], x, y)),
                             f32::from(255 - sample(&components[1], x, y)),

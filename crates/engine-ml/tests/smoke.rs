@@ -3248,3 +3248,139 @@ fn streaming_ks_exact_p_values() {
         result.p_value
     );
 }
+
+#[test]
+fn jpeg_restart_interval_decode_matches_ffmpeg_reference() {
+    use engine_ml::read_image;
+    let jpg = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/jpeg_restart_4_3_0/image.jpg"
+    ))
+    .unwrap();
+    let expected_rgb = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/jpeg_restart_4_3_0/expected_rgb.raw"
+    ))
+    .unwrap();
+    let decoded = read_image(Some("restart.jpg".to_string()), &jpg).unwrap();
+    assert_eq!(
+        (
+            decoded.width,
+            decoded.height,
+            decoded.n_channels,
+            decoded.mode
+        ),
+        (32, 16, 3, 16)
+    );
+    assert_eq!(decoded.data.len(), expected_rgb.len());
+    for pixel in 0..decoded.width as usize * decoded.height as usize {
+        let (b, g, r) = (
+            decoded.data[pixel * 3],
+            decoded.data[pixel * 3 + 1],
+            decoded.data[pixel * 3 + 2],
+        );
+        let (er, eg, eb) = (
+            expected_rgb[pixel * 3],
+            expected_rgb[pixel * 3 + 1],
+            expected_rgb[pixel * 3 + 2],
+        );
+        assert!(
+            (r as i32 - er as i32).abs() <= 4
+                && (g as i32 - eg as i32).abs() <= 4
+                && (b as i32 - eb as i32).abs() <= 4,
+            "pixel {pixel}: got rgb({r},{g},{b}) expected rgb({er},{eg},{eb})"
+        );
+    }
+}
+
+#[test]
+fn jpeg_ycck_decode_matches_spark_probe() {
+    use engine_ml::read_image;
+    let jpg = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/jpeg_ycck_4_3_0/image.jpg"
+    ))
+    .unwrap();
+    let decoded = read_image(Some("ycck.jpg".to_string()), &jpg).unwrap();
+    assert_eq!(
+        (
+            decoded.width,
+            decoded.height,
+            decoded.n_channels,
+            decoded.mode
+        ),
+        (16, 16, 3, 16)
+    );
+    // Spark 4.3.0 probe (BGR): p0 (197,197,197), p1 (193,196,190),
+    // p2 (188,196,180), p3 (184,196,172), p4 (180,197,166).
+    for (pixel, expected_bgr) in [
+        (0_usize, (197_u8, 197_u8, 197_u8)),
+        (1, (193, 196, 190)),
+        (2, (188, 196, 180)),
+        (3, (184, 196, 172)),
+        (4, (180, 197, 166)),
+    ] {
+        let (b, g, r) = (
+            decoded.data[pixel * 3],
+            decoded.data[pixel * 3 + 1],
+            decoded.data[pixel * 3 + 2],
+        );
+        for (got, expected) in [
+            (b, expected_bgr.0),
+            (g, expected_bgr.1),
+            (r, expected_bgr.2),
+        ] {
+            assert!(
+                (got as i32 - expected as i32).abs() <= 5,
+                "pixel {pixel}: got bgr({b},{g},{r}) expected {expected_bgr:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn png_subbyte_decoding_matches_spark_probe() {
+    use engine_ml::read_png;
+    let gray2 = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/png_gray2_4_3_0/image.png"
+    ))
+    .unwrap();
+    let decoded = read_png(Some("gray2.png".to_string()), &gray2).unwrap();
+    // Spark/OpenCV: scaled x85 and expanded to BGR 3-channel.
+    assert_eq!(
+        (
+            decoded.width,
+            decoded.height,
+            decoded.n_channels,
+            decoded.mode
+        ),
+        (8, 1, 3, 16)
+    );
+    let expected: Vec<u8> = [0_u8, 85, 170, 255, 255, 170, 85, 0]
+        .iter()
+        .flat_map(|v| [*v, *v, *v])
+        .collect();
+    assert_eq!(decoded.data, expected);
+
+    let pal4 = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/png_pal4_4_3_0/image.png"
+    ))
+    .unwrap();
+    let decoded = read_png(Some("pal4.png".to_string()), &pal4).unwrap();
+    assert_eq!(
+        (
+            decoded.width,
+            decoded.height,
+            decoded.n_channels,
+            decoded.mode
+        ),
+        (4, 1, 3, 16)
+    );
+    // BGR order: red, green, blue, white.
+    assert_eq!(
+        decoded.data,
+        [0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255]
+    );
+}
