@@ -50,6 +50,13 @@ fn param_f64(params: Option<&proto::MlParams>, key: &str) -> Option<f64> {
     }
 }
 
+fn param_bool(params: Option<&proto::MlParams>, key: &str) -> Option<bool> {
+    match param_scalar(params, key) {
+        Some(ScalarValue::Boolean(Some(v))) => Some(v),
+        _ => None,
+    }
+}
+
 fn param_usize(params: Option<&proto::MlParams>, key: &str) -> Option<usize> {
     match param_scalar(params, key) {
         Some(ScalarValue::Int32(Some(v))) if v >= 0 => Some(v as usize),
@@ -217,6 +224,9 @@ impl ConnectSession {
                         ))
                     })?;
                 }
+                if let Some(fit_intercept) = param_bool(params, "fitIntercept") {
+                    lr = lr.with_fit_intercept(fit_intercept);
+                }
                 FittedMlModel::LinearRegression(lr.fit(&features, &labels, None).map_err(|e| {
                     ConnectError::Sql(datafusion::common::DataFusionError::Execution(
                         e.to_string(),
@@ -240,6 +250,23 @@ impl ConnectSession {
                             ))
                         })?;
                     }
+                }
+                if let Some(tol) = param_f64(params, "tol") {
+                    config = config.with_tolerance(tol).map_err(|e| {
+                        ConnectError::Sql(datafusion::common::DataFusionError::Execution(
+                            e.to_string(),
+                        ))
+                    })?;
+                }
+                if let Some(fit_intercept) = param_bool(params, "fitIntercept") {
+                    config = config.with_fit_intercept(fit_intercept);
+                }
+                if let Some(threshold) = param_f64(params, "threshold") {
+                    config = config.with_threshold(threshold).map_err(|e| {
+                        ConnectError::Sql(datafusion::common::DataFusionError::Execution(
+                            e.to_string(),
+                        ))
+                    })?;
                 }
                 FittedMlModel::LogisticRegression(
                     LogisticRegression::fit(&features, &labels, None, config).map_err(|e| {
