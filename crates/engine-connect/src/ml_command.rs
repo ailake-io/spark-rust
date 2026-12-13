@@ -18,15 +18,18 @@ use datafusion::arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::ScalarValue;
 use engine_ml::{
-    ALS, ALSModel, DecisionTreeClassificationModel, DecisionTreeClassifier, DecisionTreeImpurity,
+    ALS, ALSModel, BisectingDistanceMeasure, BisectingKMeans, BisectingKMeansConfig,
+    BisectingKMeansModel, DecisionTreeClassificationModel, DecisionTreeClassifier, DecisionTreeImpurity,
     DecisionTreeRegressionModel, DecisionTreeRegressor, FMClassificationModel, FMClassifier,
     FMRegressionModel, FMRegressor, FittedStandardScaler, GBTClassificationModel, GBTClassifier,
+    GaussianCovariance, GaussianMixture, GaussianMixtureConfig, GaussianMixtureModel,
     GBTRegressionModel, GBTRegressor, KMeans, KMeansConfig, KMeansModel, LinearRegression,
     LinearRegressionModel, LinearSVC, LinearSVCModel, LocalLDAModel, LogisticRegression,
     LogisticRegressionConfig, LogisticRegressionModel, MaxAbsScaler, MaxAbsScalerModel, MlVector,
     MulticlassLogisticRegressionModel, MultilayerPerceptronClassificationModel,
     MultilayerPerceptronClassifier, NaiveBayes, NaiveBayesConfig, NaiveBayesModel, OneVsRest,
-    OneVsRestModel, RandomForestClassificationModel, RandomForestClassifier,
+    OneVsRestModel, PicInitMode, PowerIterationClustering,
+    RandomForestClassificationModel, RandomForestClassifier,
     RandomForestRegressionModel, RandomForestRegressor, Rating, SparseVector, StandardScaler,
     StringIndexer, StringIndexerHandleInvalid, StringIndexerModel, StringIndexerOrder,
 };
@@ -55,6 +58,20 @@ pub(crate) enum FittedMlModel {
     StringIndexer(StringIndexerModel),
     StandardScaler(FittedStandardScaler),
     MaxAbsScaler(MaxAbsScalerModel),
+    GaussianMixture(GaussianMixtureModel),
+    BisectingKMeans(BisectingKMeansModel),
+    PowerIterationClustering(PicFittedModel),
+}
+
+/// Fitted PowerIterationClustering assignment (vertex -> cluster index),
+/// kept in the session registry; persistence is not supported for this
+/// model kind (the engine-ml core has no PIC model save/load).
+#[derive(Clone, Debug)]
+pub(crate) struct PicFittedModel {
+    pub(crate) assignment: std::collections::BTreeMap<i64, usize>,
+    pub(crate) src_col: String,
+    pub(crate) dst_col: String,
+    pub(crate) weight_col: String,
 }
 
 /// Cached model summary (Spark Connect `CreateSummary`): label and
@@ -487,6 +504,29 @@ fn extract_labels(
     Ok(out)
 }
 
+fn extract_pic_edges(
+    schema: &Arc<Schema>,
+    batches: &[RecordBatch],
+    params: Option<&proto::MlParams>,
+) -> Result<Vec<(i64, i64, f64)>, ConnectError> {
+    let src_col = param_string(params, "srcCol").unwrap_or_else(|| "src".into());
+    let dst_col = param_string(params, "dstCol").unwrap_or_else(|| "dst".into());
+    let weight_col = param_string(params, "weightCol").unwrap_or_else(|| "weight".into());
+    let srcs = extract_labels(schema, batches, &src_col)?;
+    let dsts = extract_labels(schema, batches, &dst_col)?;
+    let weights = if schema.index_of(&weight_col).is_ok() {
+        extract_labels(schema, batches, &weight_col)?
+    } else {
+        vec![1.0; srcs.len()]
+    };
+    Ok(srcs
+        .into_iter()
+        .zip(dsts)
+        .zip(weights)
+        .map(|((src, dst), weight)| (src.round() as i64, dst.round() as i64, weight))
+        .collect())
+}
+
 fn extract_concat_features(
     schema: &Arc<Schema>,
     batches: &[RecordBatch],
@@ -544,19 +584,23 @@ fn extract_ratings(
     let user_col = param_string(params, "userCol").unwrap_or_else(|| "user".into());
     let item_col = param_string(params, "itemCol").unwrap_or_else(|| "item".into());
     let rating_col = param_string(params, "ratingCol").unwrap_or_else(|| "rating".into());
-    let weight_col = param_string(params, "weightCol");
-    let users = extract_labels(schema, batches, &user_col)?;
-    let items = extract_labels(schema, batches, &item_col)?;
-    let ratings = extract_labels(schema, batches, &rating_col)?;
-    let weights: Vec<f64> = match &weight_col {
-        Some(col) => extract_labels(schema, batches, col)?,
-        None => vec![1.0; ratings.len()],
-    };
+    extract_ratings_cols(schema, batches, &user_col, &item_col, &rating_col)
+}
+
+fn extract_ratings_cols(
+    schema: &Arc<Schema>,
+    batches: &[RecordBatch],
+    user_col: &str,
+    item_col: &str,
+    rating_col: &str,
+) -> Result<Vec<Rating>, ConnectError> {
+    let users = extract_labels(schema, batches, user_col)?;
+    let items = extract_labels(schema, batches, item_col)?;
+    let ratings = extract_labels(schema, batches, rating_col)?;
     let mut out = Vec::with_capacity(ratings.len());
     for ((user, item), rating) in users.into_iter().zip(items).zip(ratings) {
         out.push(Rating::new(user as i32, item as i32, rating));
     }
-    let _ = weights;
     Ok(out)
 }
 
@@ -580,9 +624,16 @@ impl ConnectSession {
         let schema = query.arrow_schema();
         let batches = query.collect().await.map_err(ConnectError::Sql)?;
         let is_als = estimator.name == "org.apache.spark.ml.recommendation.ALS";
+        let is_pic =
+            estimator.name == "org.apache.spark.ml.clustering.PowerIterationClustering";
         let is_string_indexer = estimator.name == "org.apache.spark.ml.feature.StringIndexer";
         let als_ratings: Vec<Rating> = if is_als {
             extract_ratings(&schema, &batches, params)?
+        } else {
+            Vec::new()
+        };
+        let pic_edges: Vec<(i64, i64, f64)> = if is_pic {
+            extract_pic_edges(&schema, &batches, params)?
         } else {
             Vec::new()
         };
@@ -592,7 +643,7 @@ impl ConnectSession {
         } else {
             Vec::new()
         };
-        let features = if is_als || is_string_indexer {
+        let features = if is_als || is_string_indexer || is_pic {
             Vec::new()
         } else if estimator.name == "org.apache.spark.ml.classification.FMClassifier"
             || estimator.name == "org.apache.spark.ml.regression.FMRegressor"
@@ -605,6 +656,9 @@ impl ConnectSession {
             extract_features(&schema, &batches, &features_col)?
         };
         let labels = if estimator.name == "org.apache.spark.ml.clustering.KMeans"
+            || estimator.name == "org.apache.spark.ml.clustering.GaussianMixture"
+            || estimator.name == "org.apache.spark.ml.clustering.BisectingKMeans"
+            || is_pic
             || estimator.name == "org.apache.spark.ml.clustering.LDA"
             || estimator.name == "org.apache.spark.ml.feature.StandardScaler"
             || estimator.name == "org.apache.spark.ml.feature.MaxAbsScaler"
@@ -1015,9 +1069,98 @@ impl ConnectSession {
                     est.fit(&features).map_err(|e| sql_exec_err(e.to_string()))?,
                 )
             }
+            "org.apache.spark.ml.clustering.GaussianMixture" => {
+                let covariance = match param_string(params, "covarianceType").as_deref() {
+                    None | Some("full") => GaussianCovariance::Full,
+                    Some("diag") => GaussianCovariance::Diagonal,
+                    Some(other) => {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "GaussianMixture covarianceType {other:?} is not supported by the native engine yet (full/diag only)"
+                        )));
+                    }
+                };
+                let mut config = GaussianMixtureConfig {
+                    k: param_usize(params, "k").unwrap_or(2),
+                    covariance,
+                    ..GaussianMixtureConfig::default()
+                };
+                if let Some(max_iter) = param_usize(params, "maxIter") {
+                    config.max_iter = max_iter;
+                }
+                if let Some(tol) = param_f64(params, "tol") {
+                    config.tol = tol;
+                }
+                if let Some(seed) = param_i64(params, "seed") {
+                    config.seed = seed as u64;
+                }
+                FittedMlModel::GaussianMixture(
+                    GaussianMixture::fit(&features, config).map_err(|e| sql_exec_err(e.to_string()))?,
+                )
+            }
+            "org.apache.spark.ml.clustering.BisectingKMeans" => {
+                let distance_measure = match param_string(params, "distanceMeasure").as_deref() {
+                    None | Some("euclidean") => BisectingDistanceMeasure::Euclidean,
+                    Some("cosine") => BisectingDistanceMeasure::Cosine,
+                    Some(other) => {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "BisectingKMeans distanceMeasure {other:?} is not supported (euclidean/cosine only)"
+                        )));
+                    }
+                };
+                let config = BisectingKMeansConfig {
+                    k: param_usize(params, "k").unwrap_or(4),
+                    max_iter: param_usize(params, "maxIterations").unwrap_or(20),
+                    min_divisible_cluster_size: param_f64(params, "minDivisibleClusterSize")
+                        .unwrap_or(1.0),
+                    seed: param_i64(params, "seed").map(|s| s as u64).unwrap_or(0),
+                    distance_measure,
+                };
+                FittedMlModel::BisectingKMeans(
+                    BisectingKMeans::fit(&features, config).map_err(|e| sql_exec_err(e.to_string()))?,
+                )
+            }
+            "org.apache.spark.ml.clustering.PowerIterationClustering" => {
+                let mut est = PowerIterationClustering::new();
+                if let Some(k) = param_usize(params, "k") {
+                    est = est.with_k(k).map_err(|e| sql_exec_err(e.to_string()))?;
+                }
+                if let Some(max_iter) = param_usize(params, "maxIter") {
+                    est = est.with_max_iter(max_iter);
+                }
+                if let Some(init_mode) = param_string(params, "initMode") {
+                    let parsed = match init_mode.as_str() {
+                        "random" => PicInitMode::Random,
+                        "degree" => PicInitMode::Degree,
+                        other => {
+                            return Err(ConnectError::UnsupportedPlan(format!(
+                                "PowerIterationClustering initMode {other:?} is not supported (random/degree only)"
+                            )));
+                        }
+                    };
+                    est = est.with_init_mode(parsed);
+                }
+                if let Some(src) = param_string(params, "srcCol") {
+                    est = est.with_src_col(src);
+                }
+                if let Some(dst) = param_string(params, "dstCol") {
+                    est = est.with_dst_col(dst);
+                }
+                if let Some(weight) = param_string(params, "weightCol") {
+                    est = est.with_weight_col(weight);
+                }
+                let assignment = est
+                    .assign_clusters(&pic_edges)
+                    .map_err(|e| sql_exec_err(e.to_string()))?;
+                FittedMlModel::PowerIterationClustering(PicFittedModel {
+                    assignment,
+                    src_col: param_string(params, "srcCol").unwrap_or_else(|| "src".into()),
+                    dst_col: param_string(params, "dstCol").unwrap_or_else(|| "dst".into()),
+                    weight_col: param_string(params, "weightCol").unwrap_or_else(|| "weight".into()),
+                })
+            }
             other => {
                 return Err(ConnectError::UnsupportedPlan(format!(
-                    "ML estimator {other:?} is not supported by the native engine yet (LinearRegression/LogisticRegression/DecisionTreeClassifier/DecisionTreeRegressor/RandomForestClassifier/RandomForestRegressor/GBTClassifier/GBTRegressor/LinearSVC/NaiveBayes/KMeans/MultilayerPerceptronClassifier/FMClassifier/FMRegressor/ALS/LDA/OneVsRest/StringIndexer/StandardScaler/MaxAbsScaler only)"
+                    "ML estimator {other:?} is not supported by the native engine yet (LinearRegression/LogisticRegression/DecisionTreeClassifier/DecisionTreeRegressor/RandomForestClassifier/RandomForestRegressor/GBTClassifier/GBTRegressor/LinearSVC/NaiveBayes/KMeans/MultilayerPerceptronClassifier/FMClassifier/FMRegressor/ALS/LDA/OneVsRest/StringIndexer/StandardScaler/MaxAbsScaler/GaussianMixture/BisectingKMeans/PowerIterationClustering only)"
                 )));
             }
         };
@@ -1122,7 +1265,7 @@ impl ConnectSession {
         let features_index = if param_string_list(params, "featuresCols").is_some()
             || matches!(
                 model,
-                FittedMlModel::ALS(_) | FittedMlModel::StringIndexer(_)
+                FittedMlModel::ALS(_) | FittedMlModel::StringIndexer(_) | FittedMlModel::PowerIterationClustering(_)
             ) {
             schema.index_of(&features_col).unwrap_or(0)
         } else {
@@ -1626,6 +1769,54 @@ impl ConnectSession {
                     new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
                 }
             }
+            FittedMlModel::GaussianMixture(model) => {
+                let probability_col =
+                    param_string(params, "probabilityCol").unwrap_or_else(|| "probability".into());
+                out_fields.push(Field::new(probability_col.clone(), vector_udt_field_type(), true));
+                out_fields.push(Field::new(prediction_col.clone(), ArrowDataType::Float64, true));
+                for batch in &batches {
+                    let mut preds = Vec::with_capacity(batch.num_rows());
+                    let mut prob_rows = Vec::with_capacity(batch.num_rows());
+                    for row in 0..batch.num_rows() {
+                        let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
+                        preds.push(model.predict(&vector).map_err(|e| sql_exec_err(e.to_string()))? as f64);
+                        prob_rows.push(model.predict_probability(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
+                    }
+                    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+                    columns.push(dense_vector_udt_array(&prob_rows));
+                    columns.push(Arc::new(Float64Array::from(preds)));
+                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                }
+            }
+            FittedMlModel::BisectingKMeans(model) => {
+                out_fields.push(Field::new(prediction_col.clone(), ArrowDataType::Float64, true));
+                for batch in &batches {
+                    let mut preds = Vec::with_capacity(batch.num_rows());
+                    for row in 0..batch.num_rows() {
+                        let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
+                        preds.push(model.predict(&vector).map_err(|e| sql_exec_err(e.to_string()))? as f64);
+                    }
+                    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+                    columns.push(Arc::new(Float64Array::from(preds)));
+                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                }
+            }
+            FittedMlModel::PowerIterationClustering(model) => {
+                out_fields.push(Field::new(prediction_col.clone(), ArrowDataType::Float64, true));
+                let srcs = extract_labels(&schema, &batches, &model.src_col)?;
+                let mut cursor = 0_usize;
+                for batch in &batches {
+                    let mut preds = Vec::with_capacity(batch.num_rows());
+                    for _ in 0..batch.num_rows() {
+                        let src = srcs[cursor].round() as i64;
+                        cursor += 1;
+                        preds.push(model.assignment.get(&src).copied().map(|c| c as f64).unwrap_or(-1.0));
+                    }
+                    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+                    columns.push(Arc::new(Float64Array::from(preds)));
+                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                }
+            }
         }
         let out_schema = Arc::new(Schema::new(out_fields));
         self.sql
@@ -1837,6 +2028,18 @@ impl ConnectSession {
                     }
                     FittedMlModel::MaxAbsScaler(model) => {
                         model.save(path).map_err(|e| exec_err(e.to_string()))?
+                    }
+                    FittedMlModel::GaussianMixture(model) => {
+                        model.save(path).map_err(|e| exec_err(e.to_string()))?
+                    }
+                    FittedMlModel::BisectingKMeans(model) => {
+                        model.save(path).map_err(|e| exec_err(e.to_string()))?
+                    }
+                    FittedMlModel::PowerIterationClustering(_) => {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "ML Write for PowerIterationClusteringModel is not supported by the native engine yet (no PIC model persistence in the local core)"
+                                .into(),
+                        ));
                     }
                 }
                 Ok(proto::MlCommandResult { result_type: None })
@@ -2061,9 +2264,27 @@ impl ConnectSession {
                 }
                 (FittedMlModel::MaxAbsScaler(model), uid, proto::MlParams { params: params_map })
             }
+            "org.apache.spark.ml.clustering.GaussianMixtureModel" => {
+                let model = GaussianMixtureModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let uid = model.uid().to_string();
+                let params = model_params_proto(model.features_col(), "label", model.prediction_col(), None);
+                (FittedMlModel::GaussianMixture(model), uid, params)
+            }
+            "org.apache.spark.ml.clustering.BisectingKMeansModel" => {
+                let model = BisectingKMeansModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let uid = model.uid().to_string();
+                let params = model_params_proto(model.features_col(), "label", model.prediction_col(), None);
+                (FittedMlModel::BisectingKMeans(model), uid, params)
+            }
+            "org.apache.spark.ml.clustering.PowerIterationClusteringModel" => {
+                return Err(ConnectError::UnsupportedPlan(
+                    "ML Read for PowerIterationClusteringModel is not supported by the native engine yet (no PIC model persistence in the local core)"
+                        .into(),
+                ));
+            }
             other => {
                 return Err(ConnectError::UnsupportedPlan(format!(
-                    "ML Read for model {other:?} is not supported by the native engine yet (LinearRegressionModel/LogisticRegressionModel/DecisionTreeClassificationModel/DecisionTreeRegressionModel/RandomForestClassificationModel/RandomForestRegressionModel/GBTClassificationModel/GBTRegressionModel/LinearSVCModel/NaiveBayesModel/KMeansModel/MultilayerPerceptronClassificationModel/FMClassificationModel/FMRegressionModel/ALSModel/LDAModel/OneVsRestModel/StringIndexerModel/StandardScalerModel/MaxAbsScalerModel only)"
+                    "ML Read for model {other:?} is not supported by the native engine yet (LinearRegressionModel/LogisticRegressionModel/DecisionTreeClassificationModel/DecisionTreeRegressionModel/RandomForestClassificationModel/RandomForestRegressionModel/GBTClassificationModel/GBTRegressionModel/LinearSVCModel/NaiveBayesModel/KMeansModel/MultilayerPerceptronClassificationModel/FMClassificationModel/FMRegressionModel/ALSModel/LDAModel/OneVsRestModel/StringIndexerModel/StandardScalerModel/MaxAbsScalerModel/GaussianMixtureModel/BisectingKMeansModel only)"
                 )));
             }
         };
@@ -2157,17 +2378,25 @@ impl ConnectSession {
         })?;
         let model = self.ml_get_model(&model_ref.id)?;
         match &model {
-            FittedMlModel::ALS(_)
-            | FittedMlModel::LDA(_)
+            FittedMlModel::LDA(_)
             | FittedMlModel::StringIndexer(_)
             | FittedMlModel::StandardScaler(_)
-            | FittedMlModel::MaxAbsScaler(_) => {
+            | FittedMlModel::MaxAbsScaler(_)
+            | FittedMlModel::GaussianMixture(_)
+            | FittedMlModel::BisectingKMeans(_)
+            | FittedMlModel::PowerIterationClustering(_) => {
                 return Err(ConnectError::UnsupportedPlan(
                     "ML CreateSummary is not supported for this model kind by the native engine yet (classification/regression summaries only)"
                         .into(),
                 ));
             }
             _ => {}
+        }
+        if let FittedMlModel::ALS(als_model) = &model {
+            let dataset = create.dataset.as_ref().ok_or_else(|| {
+                ConnectError::UnsupportedPlan("ML CreateSummary has no dataset".into())
+            })?;
+            return self.ml_create_als_summary(als_model, dataset).await;
         }
         let dataset = create.dataset.as_ref().ok_or_else(|| {
             ConnectError::UnsupportedPlan("ML CreateSummary has no dataset".into())
@@ -2196,7 +2425,10 @@ impl ConnectSession {
             | FittedMlModel::LDA(_)
             | FittedMlModel::StringIndexer(_)
             | FittedMlModel::StandardScaler(_)
-            | FittedMlModel::MaxAbsScaler(_) => unreachable!(),
+            | FittedMlModel::MaxAbsScaler(_)
+            | FittedMlModel::GaussianMixture(_)
+            | FittedMlModel::BisectingKMeans(_)
+            | FittedMlModel::PowerIterationClustering(_) => unreachable!(),
         };
         let features = extract_features(&schema, &batches, &features_col)?;
         let labels = extract_labels(&schema, &batches, &label_col)?;
@@ -2296,7 +2528,10 @@ impl ConnectSession {
                 | FittedMlModel::LDA(_)
                 | FittedMlModel::StringIndexer(_)
                 | FittedMlModel::StandardScaler(_)
-                | FittedMlModel::MaxAbsScaler(_) => unreachable!(),
+                | FittedMlModel::MaxAbsScaler(_)
+                | FittedMlModel::GaussianMixture(_)
+                | FittedMlModel::BisectingKMeans(_)
+                | FittedMlModel::PowerIterationClustering(_) => unreachable!(),
             }
         }
         let n = labels.len().max(1) as f64;
@@ -2403,6 +2638,91 @@ impl ConnectSession {
             mse,
             mae,
             r2,
+        };
+        let summary_id = uuid::Uuid::new_v4().to_string();
+        self.ml_summaries
+            .write()
+            .map_err(|_| ConnectError::UnsupportedPlan("ML summary registry lock is poisoned".into()))?
+            .insert(summary_id.clone(), summary);
+        Ok(proto::MlCommandResult {
+            result_type: Some(proto::ml_command_result::ResultType::Summary(summary_id)),
+        })
+    }
+
+    async fn ml_create_als_summary(
+        &self,
+        model: &ALSModel,
+        dataset: &proto::Relation,
+    ) -> Result<proto::MlCommandResult, ConnectError> {
+        let query = self.plan_relation(dataset).await?;
+        let schema = query.arrow_schema();
+        let batches = query.collect().await.map_err(ConnectError::Sql)?;
+        // ALSModel column getters: user_col/item_col exist; rating col is
+        // not exposed by the core, so fall back to the Spark default.
+        let rating_col = "rating";
+        let ratings = extract_ratings_cols(
+            &schema,
+            &batches,
+            model.user_col(),
+            model.item_col(),
+            rating_col,
+        )?;
+        let predictions: Vec<f64> = ratings
+            .iter()
+            .map(|r| model.predict(r.user, r.item))
+            .collect();
+        let labels: Vec<f64> = ratings.iter().map(|r| r.rating).collect();
+        let n = labels.len().max(1) as f64;
+        let mse = labels
+            .iter()
+            .zip(&predictions)
+            .map(|(l, p)| (l - p) * (l - p))
+            .sum::<f64>()
+            / n;
+        let mae = labels
+            .iter()
+            .zip(&predictions)
+            .map(|(l, p)| (l - p).abs())
+            .sum::<f64>()
+            / n;
+        let mean = labels.iter().sum::<f64>() / n;
+        let ss_tot: f64 = labels.iter().map(|l| (l - mean) * (l - mean)).sum();
+        let ss_res: f64 = labels
+            .iter()
+            .zip(&predictions)
+            .map(|(l, p)| (l - p) * (l - p))
+            .sum();
+        let r2 = if ss_tot > 0.0 { 1.0 - ss_res / ss_tot } else { 0.0 };
+        let distribution = |values: &[f64]| -> Vec<(f64, f64)> {
+            let mut sorted = values.to_vec();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let mut out: Vec<(f64, f64)> = Vec::new();
+            for v in sorted {
+                if let Some(last) = out.last_mut().filter(|(k, _)| *k == v) {
+                    last.1 += 1.0;
+                } else {
+                    out.push((v, 1.0));
+                }
+            }
+            out
+        };
+        let summary = MlSummaryData {
+            classes: Vec::new(),
+            precision_by_label: Vec::new(),
+            recall_by_label: Vec::new(),
+            f_measure_by_label: Vec::new(),
+            weighted_precision: None,
+            weighted_recall: None,
+            weighted_f_measure: None,
+            label_distribution: distribution(&labels),
+            prediction_distribution: distribution(&predictions),
+            confusion_matrix: Vec::new(),
+            accuracy: None,
+            log_loss: None,
+            rmse: Some(mse.sqrt()),
+            mse: Some(mse),
+            mae: Some(mae),
+            r2: Some(r2),
         };
         let summary_id = uuid::Uuid::new_v4().to_string();
         self.ml_summaries
@@ -2570,7 +2890,13 @@ impl ConnectSession {
                     FittedMlModel::FMClassifier(m) => m.linear().len(),
                     FittedMlModel::FMRegressor(m) => m.linear().len(),
                     FittedMlModel::OneVsRest(m) => m.models().first().map(|sub| sub.coefficients().len()).unwrap_or(0),
-                    FittedMlModel::ALS(m) => m.user_factors().values().next().map(|v| v.len()).unwrap_or(0),
+                    FittedMlModel::ALS(_) | FittedMlModel::PowerIterationClustering(_) => {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "fetch method {method:?} is not supported for this model kind"
+                        )));
+                    }
+                    FittedMlModel::GaussianMixture(m) => m.means().first().map(|v| v.len()).unwrap_or(0),
+                    FittedMlModel::BisectingKMeans(m) => m.cluster_centers().iter().next().map(|c| c.size()).unwrap_or(0),
                     FittedMlModel::LDA(m) => m.topics_matrix().first().map(|t| t.len()).unwrap_or(0),
                     FittedMlModel::StringIndexer(m) => m.labels().len(),
                     FittedMlModel::StandardScaler(m) => m.means().len(),
@@ -2638,6 +2964,9 @@ fn ml_model_class_name(model: &FittedMlModel) -> String {
         FittedMlModel::StringIndexer(_) => "org.apache.spark.ml.feature.StringIndexerModel".to_string(),
         FittedMlModel::StandardScaler(_) => "org.apache.spark.ml.feature.StandardScalerModel".to_string(),
         FittedMlModel::MaxAbsScaler(_) => "org.apache.spark.ml.feature.MaxAbsScalerModel".to_string(),
+        FittedMlModel::GaussianMixture(_) => "org.apache.spark.ml.clustering.GaussianMixtureModel".to_string(),
+        FittedMlModel::BisectingKMeans(_) => "org.apache.spark.ml.clustering.BisectingKMeansModel".to_string(),
+        FittedMlModel::PowerIterationClustering(_) => "org.apache.spark.ml.clustering.PowerIterationClusteringModel".to_string(),
     }
 }
 
@@ -2680,6 +3009,13 @@ fn ml_model_size_bytes(model: &FittedMlModel) -> usize {
         FittedMlModel::StringIndexer(m) => 8 * m.labels().iter().map(|l| l.len()).sum::<usize>() + 256,
         FittedMlModel::StandardScaler(m) => 8 * (m.means().len() + m.standard_deviations().len()) + 256,
         FittedMlModel::MaxAbsScaler(m) => 8 * m.max_abs().len() + 256,
+        FittedMlModel::GaussianMixture(m) => {
+            8 * (m.weights().len() + m.means().iter().map(|v| v.len()).sum::<usize>()) + 256
+        }
+        FittedMlModel::BisectingKMeans(m) => {
+            8 * m.cluster_centers().iter().map(|c| c.size()).sum::<usize>() + 256
+        }
+        FittedMlModel::PowerIterationClustering(m) => 16 * m.assignment.len() + 256,
     }
 }
 
