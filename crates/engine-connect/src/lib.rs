@@ -310,6 +310,46 @@ impl ResolvedV2Partitioning {
     }
 }
 
+/// Projection mode for intercepted UDTF SQL shapes.
+#[derive(Clone, Debug)]
+enum UdtfProjectionMode {
+    All,
+    Columns(Vec<(String, String)>),
+    Exprs(String),
+}
+
+fn apply_udtf_projection(
+    batch: &RecordBatch,
+    projection: &[(String, String)],
+) -> Result<RecordBatch, ConnectError> {
+    if projection.is_empty() {
+        return Ok(batch.clone());
+    }
+    let mut fields = Vec::with_capacity(projection.len());
+    let mut columns = Vec::with_capacity(projection.len());
+    for (source, output_name) in projection {
+        let index = batch
+            .schema()
+            .fields()
+            .iter()
+            .position(|f| f.name().eq_ignore_ascii_case(source))
+            .ok_or_else(|| {
+                ConnectError::UnsupportedPlan(format!(
+                    "UDTF output column {source:?} not found in result"
+                ))
+            })?;
+        let field = batch.schema().field(index).clone();
+        fields.push(Field::new(
+            output_name.clone(),
+            field.data_type().clone(),
+            field.is_nullable(),
+        ));
+        columns.push(batch.column(index).clone());
+    }
+    let schema = Arc::new(Schema::new(fields));
+    Ok(RecordBatch::try_new(schema, columns)?)
+}
+
 impl ConnectSession {
     pub fn new() -> Self {
         Self {
@@ -1775,6 +1815,44 @@ impl ConnectSession {
             .clone())
     }
 
+    /// Finish an intercepted UDTF result batch: identity, plain-column
+    /// projection, or arbitrary SELECT expressions evaluated over a
+    /// temporary view of the full result.
+    async fn finish_udtf_batch(
+        &self,
+        batch: RecordBatch,
+        projection: &UdtfProjectionMode,
+    ) -> Result<NativeQuery, ConnectError> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static VIEW_COUNTER: AtomicUsize = AtomicUsize::new(0);
+        match projection {
+            UdtfProjectionMode::All => self
+                .sql
+                .read_batches(batch.schema(), vec![vec![batch]])
+                .map_err(ConnectError::Sql),
+            UdtfProjectionMode::Columns(columns) => {
+                let projected = apply_udtf_projection(&batch, columns)?;
+                let schema = projected.schema();
+                self.sql
+                    .read_batches(schema, vec![vec![projected]])
+                    .map_err(ConnectError::Sql)
+            }
+            UdtfProjectionMode::Exprs(select_list) => {
+                let view = format!(
+                    "__spark_udtf_result_{}",
+                    VIEW_COUNTER.fetch_add(1, Ordering::Relaxed)
+                );
+                self.sql
+                    .register_batch(&view, batch)
+                    .map_err(ConnectError::Sql)?;
+                self.sql
+                    .sql(&format!("SELECT {select_list} FROM {view}"))
+                    .await
+                    .map_err(ConnectError::Sql)
+            }
+        }
+    }
+
     /// Execute a registered UDTF call through the local Python worker.
     /// Supported SQL shapes:
     /// - `SELECT <cols|*> FROM <udtf>(<literal args>)` (300/301 row/arrow, 302 Arrow)
@@ -2116,38 +2194,6 @@ impl ConnectSession {
             Some(out)
         }
 
-        fn apply_projection(
-            batch: &RecordBatch,
-            projection: &[(String, String)],
-        ) -> Result<RecordBatch, ConnectError> {
-            if projection.is_empty() {
-                return Ok(batch.clone());
-            }
-            let mut fields = Vec::with_capacity(projection.len());
-            let mut columns = Vec::with_capacity(projection.len());
-            for (source, output_name) in projection {
-                let index = batch
-                    .schema()
-                    .fields()
-                    .iter()
-                    .position(|f| f.name().eq_ignore_ascii_case(source))
-                    .ok_or_else(|| {
-                        ConnectError::UnsupportedPlan(format!(
-                            "UDTF output column {source:?} not found in result"
-                        ))
-                    })?;
-                let field = batch.schema().field(index).clone();
-                fields.push(Field::new(
-                    output_name.clone(),
-                    field.data_type().clone(),
-                    field.is_nullable(),
-                ));
-                columns.push(batch.column(index).clone());
-            }
-            let schema = Arc::new(Schema::new(fields));
-            Ok(RecordBatch::try_new(schema, columns)?)
-        }
-
         async fn batches_to_rows(
             session: &ConnectSession,
             sql: &str,
@@ -2194,7 +2240,11 @@ impl ConnectSession {
         if select_list.eq_ignore_ascii_case("distinct") {
             return Ok(None);
         }
-        let projection = parse_projection(select_list);
+        let projection = match parse_projection(select_list) {
+            Some(cols) if cols.is_empty() => UdtfProjectionMode::All,
+            Some(cols) => UdtfProjectionMode::Columns(cols),
+            None => UdtfProjectionMode::Exprs(select_list.trim().to_string()),
+        };
         let after_from = &trimmed[from_at + " from ".len()..];
         let after_from_lower = &lower[from_at + " from ".len()..];
 
@@ -2208,9 +2258,7 @@ impl ConnectSession {
                     .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
             {
                 if let Some(udtf) = registered_for(name)? {
-                    let Some(projection) = projection.clone() else {
-                        return Ok(None);
-                    };
+                    let projection = projection.clone();
                     let args_text = &after_from[open + 1..after_from.len() - 1];
                     let tokens = split_top_level_args(args_text).ok_or_else(|| {
                         ConnectError::UnsupportedPlan("malformed UDTF arguments in SQL".into())
@@ -2400,12 +2448,7 @@ impl ConnectSession {
                                 format!("build Python UDTF output batch: {error}"),
                             ))
                         })?;
-                    let batch = apply_projection(&batch, &projection)?;
-                    let schema = batch.schema();
-                    let query = self
-                        .sql
-                        .read_batches(schema, vec![vec![batch]])
-                        .map_err(ConnectError::Sql)?;
+                    let query = self.finish_udtf_batch(batch, &projection).await?;
                     return Ok(Some(query));
                 }
             }
@@ -2458,9 +2501,7 @@ impl ConnectSession {
             if !after_from[close + 1..].trim().is_empty() {
                 continue;
             }
-            let Some(projection) = projection else {
-                continue;
-            };
+            let projection = projection.clone();
             let udtf = registered_for(name)?.expect("registered name from registry scan");
             let args_text = &after_from[open + 1..close];
             let tokens = split_top_level_args(args_text).ok_or_else(|| {
@@ -2620,12 +2661,7 @@ impl ConnectSession {
                         "build lateral UDTF output batch: {error}"
                     )))
                 })?;
-            let batch = apply_projection(&batch, &projection)?;
-            let schema = batch.schema();
-            let query = self
-                .sql
-                .read_batches(schema, vec![vec![batch]])
-                .map_err(ConnectError::Sql)?;
+            let query = self.finish_udtf_batch(batch, &projection).await?;
             return Ok(Some(query));
         }
         Ok(None)
