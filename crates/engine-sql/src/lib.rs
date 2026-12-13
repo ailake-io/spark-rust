@@ -18310,6 +18310,9 @@ impl NativeSession {
                 Some("1073741824".to_string())
             }
             "spark.sql.execution.pandas.convertToArrowArraySafely" => Some("true".to_string()),
+            "spark.sql.execution.pandas.structHandlingMode" => Some("legacy".to_string()),
+            "spark.sql.execution.arrow.pyspark.selfDestruct.enabled" => Some("false".to_string()),
+            "spark.sql.execution.arrow.pyspark.enabled" => Some("true".to_string()),
             "spark.sql.execution.pandas.inferPandasDictAsMap" => Some("false".to_string()),
             "spark.sql.pyspark.inferNestedDictAsStruct.enabled" => Some("false".to_string()),
             "spark.sql.pyspark.legacy.inferArrayTypeFromFirstElement.enabled" => {

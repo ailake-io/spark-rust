@@ -6,6 +6,14 @@
 //! Apache DataSketches' compact KLL format (family 15), interoperable
 //! with real Spark sketches; bigint values are held as f64 internally
 //! (exact up to 2^53).
+//!
+//! Byte-identical compacted output versus a Spark-produced sketch is
+//! unattainable in principle: DataSketches 6.2 compacts through a
+//! static, unseeded `java.util.Random` (`KllSketch.random`, no seedable
+//! constructor in the public API), so even two DS runs over the same
+//! input serialize differently. Exact-mode sketches (no compaction)
+//! are byte-identical; compacted ones match on format and estimate
+//! quality, which is the parity level Spark itself can rely on.
 
 use std::sync::Arc;
 
