@@ -26,7 +26,25 @@ plugin automaticamente; a integração cliente Rust ainda será implementada.
   `SPARK_RUST_PLUGIN_CLASSPATH`), instancia via construtor sem argumentos e
   invoca o método `call` (estilo `UDF0`–`UDF3` do Spark) por linha sobre
   lotes Arrow IPC, retornando um lote de uma coluna `output`.
+- `JavaAggregateUdfProvider` (operação `aggregate_udf:<fqcn>`): UDAFs do
+  Spark (`UserDefinedAggregateFunction`, zero/reduce/merge/evaluate —
+  com initialize/update aceitos como fallback) replayed sobre o lote
+  Arrow recebido; o motor acumula as linhas do grupo no cliente e envia
+  tudo de uma vez. Buffer via `MutableBuffer` (implementação própria de
+  `MutableAggregationBuffer`).
+- `ScalaUdfProvider` (operação `scala_udf:`): desserializa o payload
+  `ScalarScalaUDF` (Kryo do Spark primeiro, Java serialization como
+  fallback) via `aux_payload` do contrato e invoca `eval(InternalRow)`
+  por linha. Classes da aplicação do usuário devem estar em
+  `SPARK_RUST_PLUGIN_CLASSPATH`.
 - `samples.AddUDF`: UDF2 de soma usado nos testes.
+- `samples.SumLongUDAF`: UDAF de soma de longs usado nos testes.
+
+O classpath de runtime do bridge inclui todos os jars de
+`$SPARK_HOME/jars` (necessários para Kryo/SparkConf, p. ex. na
+desserialização de payloads Scala). Em JVMs recentes, rode o bridge com
+os `--add-opens` usuais do Spark (java.base/java.nio, java.lang.invoke,
+etc.) para o Kryo conseguir acessar campos internos.
 
 O roteamento no `BridgeMain` aceita match exato e, para operações
 parametrizadas, o provider cujo `operation()` é o prefixo mais longo.
@@ -42,4 +60,3 @@ Requer `SPARK_HOME` apontando para uma distribuição Spark (os jars
 
 O motor Rust se conecta em `SPARK_RUST_PLUGIN_ADDR`
 (padrão `http://127.0.0.1:15053`) somente quando um UDF Java é registrado.
-UDFs agregados e UDFs Scala serializados não são suportados.

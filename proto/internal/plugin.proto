@@ -28,6 +28,9 @@ message DescribeResponse {
 message InvokeRequest {
   string operation = 1;
   bytes arrow_ipc = 2;
+  // Optional auxiliary payload (e.g. serialized Scala UDF object bytes
+  // for the scala_udf: operation). Empty for scalar/aggregate Java UDFs.
+  bytes aux_payload = 3;
 }
 
 message InvokeResponse {

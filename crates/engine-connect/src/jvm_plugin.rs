@@ -11,8 +11,12 @@ use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
+use datafusion::arrow::array::{Array, BinaryArray, new_empty_array};
+use datafusion::arrow::compute::concat;
+use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{
-    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+    Accumulator, AggregateUDFImpl, ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs,
+    ScalarUDFImpl, Signature, Volatility, utils::format_state_name,
 };
 use std::io::Cursor;
 use std::sync::Arc;
@@ -53,11 +57,21 @@ pub async fn check_bridge(endpoint: &str) -> Result<(), String> {
 }
 
 async fn invoke_bridge(endpoint: &str, operation: &str, ipc: Vec<u8>) -> Result<Vec<u8>, String> {
+    invoke_bridge_aux(endpoint, operation, ipc, Vec::new()).await
+}
+
+async fn invoke_bridge_aux(
+    endpoint: &str,
+    operation: &str,
+    ipc: Vec<u8>,
+    aux_payload: Vec<u8>,
+) -> Result<Vec<u8>, String> {
     let mut client = connect(endpoint).await?;
     let response = client
         .invoke(tonic::Request::new(InvokeRequest {
             operation: operation.to_string(),
             arrow_ipc: ipc,
+            aux_payload,
         }))
         .await
         .map_err(|e| format!("JVM bridge invoke failed: {e}"))?
@@ -154,34 +168,315 @@ impl ScalarUDFImpl for JvmScalarUdfFunction {
             .collect();
         let schema = Arc::new(Schema::new(fields));
         let batch = RecordBatch::try_new(Arc::clone(&schema), arrays)?;
+        let operation = format!("scalar_udf:{}", self.class_name);
+        let column = run_bridge_batch(&self.endpoint, &operation, &batch, Vec::new(), &self.output_type)?;
+        Ok(ColumnarValue::Array(column))
+    }
+}
+
+fn run_bridge_batch(
+    endpoint: &str,
+    operation: &str,
+    batch: &RecordBatch,
+    aux_payload: Vec<u8>,
+    output_type: &DataType,
+) -> Result<ArrayRef> {
+    let schema = batch.schema();
+    let mut ipc = Vec::new();
+    {
+        let mut writer = StreamWriter::try_new(&mut ipc, &schema)?;
+        writer.write(batch)?;
+        writer.finish()?;
+    }
+    let endpoint_owned = endpoint.to_string();
+    let operation_owned = operation.to_string();
+    let output_ipc = block_on_bridge(async move {
+        invoke_bridge_aux(&endpoint_owned, &operation_owned, ipc, aux_payload).await
+    })?;
+    let reader = StreamReader::try_new(Cursor::new(output_ipc), None)?;
+    let mut result: Option<ArrayRef> = None;
+    for batch in reader {
+        let batch = batch?;
+        if batch.num_columns() >= 1 {
+            result = Some(batch.column(0).clone());
+            break;
+        }
+    }
+    let column = result.ok_or_else(|| {
+        DataFusionError::Execution("JVM bridge returned no result batch".to_string())
+    })?;
+    if column.data_type() != output_type {
+        datafusion::arrow::compute::cast(column.as_ref(), output_type)
+            .map_err(|e| DataFusionError::Execution(e.to_string()))
+    } else {
+        Ok(column)
+    }
+}
+
+/// DataFusion scalar UDF backed by a serialized Scala UDF payload
+/// (Spark Connect `ScalarScalaUDF`). The payload bytes travel as the
+/// bridge `aux_payload` on operation `scala_udf:`; the bridge
+/// deserializes the Spark `ScalaUDF` object and evals it per row.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct JvmScalaUdfFunction {
+    name: String,
+    payload: Vec<u8>,
+    signature: Signature,
+    output_type: DataType,
+    endpoint: String,
+}
+
+impl JvmScalaUdfFunction {
+    pub fn new(name: String, payload: Vec<u8>, output_type: DataType, endpoint: String) -> Self {
+        Self {
+            name,
+            payload,
+            signature: Signature::variadic_any(Volatility::Volatile),
+            output_type,
+            endpoint,
+        }
+    }
+}
+
+impl ScalarUDFImpl for JvmScalaUdfFunction {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _argument_types: &[DataType]) -> Result<DataType> {
+        Ok(self.output_type.clone())
+    }
+
+    fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<Arc<Field>> {
+        Ok(Arc::new(Field::new(
+            self.name(),
+            self.output_type.clone(),
+            true,
+        )))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let row_count = args.number_rows;
+        let arrays: Vec<ArrayRef> = args
+            .args
+            .iter()
+            .map(|value| value.clone().into_array(row_count))
+            .collect::<Result<Vec<_>>>()?;
+        let fields: Vec<Field> = arrays
+            .iter()
+            .enumerate()
+            .map(|(index, array)| {
+                Field::new(format!("arg{index}"), array.data_type().clone(), true)
+            })
+            .collect();
+        let schema = Arc::new(Schema::new(fields));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), arrays)?;
+        let column = run_bridge_batch(
+            &self.endpoint,
+            "scala_udf:",
+            &batch,
+            self.payload.clone(),
+            &self.output_type,
+        )?;
+        Ok(ColumnarValue::Array(column))
+    }
+}
+
+/// DataFusion aggregate UDF backed by a Java Spark `UDAF` class on the
+/// bridge classpath (`aggregate_udf:<fully-qualified-class-name>`).
+/// The accumulator buffers every input row of a group; at finalize the
+/// whole buffered batch is sent to the bridge, which replays
+/// `zero`/`reduce` per row and returns the single evaluated value.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct JvmAggregateUdfFunction {
+    name: String,
+    class_name: String,
+    signature: Signature,
+    output_type: DataType,
+    endpoint: String,
+}
+
+impl JvmAggregateUdfFunction {
+    pub fn new(name: String, class_name: String, output_type: DataType, endpoint: String) -> Self {
+        Self {
+            name,
+            class_name,
+            signature: Signature::variadic_any(Volatility::Volatile),
+            output_type,
+            endpoint,
+        }
+    }
+}
+
+impl AggregateUDFImpl for JvmAggregateUdfFunction {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _argument_types: &[DataType]) -> Result<DataType> {
+        Ok(self.output_type.clone())
+    }
+
+    fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<Arc<Field>>> {
+        Ok(vec![Arc::new(Field::new(
+            format_state_name(args.name, "jvm_agg_state"),
+            DataType::Binary,
+            false,
+        ))])
+    }
+
+    fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        Ok(Box::new(JvmAggAccumulator {
+            class_name: self.class_name.clone(),
+            endpoint: self.endpoint.clone(),
+            output_type: self.output_type.clone(),
+            argument_types: args
+                .expr_fields
+                .iter()
+                .map(|field| field.data_type().clone())
+                .collect(),
+            chunks: Vec::new(),
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct JvmAggAccumulator {
+    class_name: String,
+    endpoint: String,
+    output_type: DataType,
+    argument_types: Vec<DataType>,
+    chunks: Vec<Vec<ArrayRef>>,
+}
+
+impl JvmAggAccumulator {
+    fn schema_and_columns(&self) -> Result<(Arc<Schema>, Vec<ArrayRef>)> {
+        let fields: Vec<Field> = self
+            .argument_types
+            .iter()
+            .enumerate()
+            .map(|(index, data_type)| Field::new(format!("arg{index}"), data_type.clone(), true))
+            .collect();
+        let schema = Arc::new(Schema::new(fields));
+        let mut columns = Vec::with_capacity(self.argument_types.len());
+        for (index, data_type) in self.argument_types.iter().enumerate() {
+            let per_arg: Vec<&ArrayRef> = self
+                .chunks
+                .iter()
+                .filter_map(|chunk| chunk.get(index))
+                .collect();
+            if per_arg.is_empty() {
+                columns.push(new_empty_array(data_type));
+            } else {
+                let refs: Vec<&dyn Array> = per_arg.iter().map(|a| a.as_ref()).collect();
+                columns.push(concat(&refs)?);
+            }
+        }
+        Ok((schema, columns))
+    }
+
+    fn append_batch(&mut self, values: &[ArrayRef]) {
+        self.chunks.push(values.to_vec());
+    }
+}
+
+impl Accumulator for JvmAggAccumulator {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        if values.len() != self.argument_types.len() && !self.argument_types.is_empty() {
+            return Err(DataFusionError::Execution(format!(
+                "JVM aggregate UDF {} expected {} input arrays, got {}",
+                self.class_name,
+                self.argument_types.len(),
+                values.len()
+            )));
+        }
+        if self.argument_types.is_empty() {
+            self.argument_types = values.iter().map(|a| a.data_type().clone()).collect();
+        }
+        self.append_batch(values);
+        Ok(())
+    }
+
+    fn size(&self) -> usize {
+        std::mem::size_of_val(self)
+            + self
+                .chunks
+                .iter()
+                .flat_map(|chunk| chunk.iter())
+                .map(|array| array.len() * std::mem::size_of::<ScalarValue>())
+                .sum::<usize>()
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        let (schema, columns) = self.schema_and_columns()?;
+        let batch = RecordBatch::try_new(schema, columns)?;
+        let operation = format!("aggregate_udf:{}", self.class_name);
+        let column = run_bridge_batch(
+            &self.endpoint,
+            &operation,
+            &batch,
+            Vec::new(),
+            &self.output_type,
+        )?;
+        ScalarValue::try_from_array(&column, 0)
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        let (schema, columns) = self.schema_and_columns()?;
+        let batch = RecordBatch::try_new(schema.clone(), columns)?;
         let mut ipc = Vec::new();
         {
             let mut writer = StreamWriter::try_new(&mut ipc, &schema)?;
             writer.write(&batch)?;
             writer.finish()?;
         }
-        let operation = format!("scalar_udf:{}", self.class_name);
-        let endpoint = self.endpoint.clone();
-        let output_ipc =
-            block_on_bridge(async move { invoke_bridge(&endpoint, &operation, ipc).await })?;
-        let reader = StreamReader::try_new(Cursor::new(output_ipc), None)?;
-        let mut result: Option<ArrayRef> = None;
-        for batch in reader {
-            let batch = batch?;
-            if batch.num_columns() >= 1 {
-                result = Some(batch.column(0).clone());
-                break;
+        Ok(vec![ScalarValue::Binary(Some(ipc))])
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        if states.len() != 1 {
+            return Err(DataFusionError::Execution(format!(
+                "JVM aggregate UDF {} state requires one BINARY column, got {}",
+                self.class_name,
+                states.len()
+            )));
+        }
+        let state = states[0]
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .ok_or_else(|| {
+                DataFusionError::Execution("JVM aggregate UDF state must be BINARY".into())
+            })?;
+        for row in 0..state.len() {
+            if state.is_null(row) {
+                continue;
+            }
+            let reader = StreamReader::try_new(Cursor::new(state.value(row).to_vec()), None)?;
+            for batch in reader {
+                let batch = batch?;
+                if batch.num_rows() == 0 {
+                    continue;
+                }
+                if self.argument_types.is_empty() {
+                    self.argument_types = batch
+                        .schema()
+                        .fields()
+                        .iter()
+                        .map(|f| f.data_type().clone())
+                        .collect();
+                }
+                self.append_batch(&batch.columns().to_vec());
             }
         }
-        let column = result.ok_or_else(|| {
-            DataFusionError::Execution("JVM bridge returned no result batch".to_string())
-        })?;
-        let column = if column.data_type() != &self.output_type {
-            datafusion::arrow::compute::cast(column.as_ref(), &self.output_type)?
-        } else {
-            column
-        };
-        Ok(ColumnarValue::Array(column))
+        Ok(())
     }
 }
 

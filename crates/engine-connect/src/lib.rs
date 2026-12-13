@@ -909,12 +909,6 @@ impl ConnectSession {
                 if let Some(proto::common_inline_user_defined_function::Function::JavaUdf(java)) =
                     function.function.as_ref()
                 {
-                    if java.aggregate {
-                        return Err(ConnectError::UnsupportedPlan(
-                            "aggregate Java UDFs are not supported by the native engine yet; scalar Java UDFs run through the JVM bridge (plugins/jvm-bridge)"
-                                .into(),
-                        ));
-                    }
                     let output_type = java
                         .output_type
                         .as_ref()
@@ -930,6 +924,21 @@ impl ConnectSession {
                             "JVM bridge unavailable at {endpoint}: {error}"
                         ))
                     })?;
+                    if java.aggregate {
+                        let udaf =
+                            std::sync::Arc::new(datafusion::logical_expr::AggregateUDF::new_from_impl(
+                                jvm_plugin::JvmAggregateUdfFunction::new(
+                                    function.function_name.clone(),
+                                    java.class_name.clone(),
+                                    output_type,
+                                    endpoint,
+                                ),
+                            ));
+                        self.sql
+                            .register_aggregate_udf((*udaf).clone())
+                            .map_err(ConnectError::Sql)?;
+                        return Ok(());
+                    }
                     let udf =
                         std::sync::Arc::new(datafusion::logical_expr::ScalarUDF::new_from_impl(
                             jvm_plugin::JvmScalarUdfFunction::new(
@@ -944,14 +953,48 @@ impl ConnectSession {
                         .map_err(ConnectError::Sql)?;
                     return Ok(());
                 }
-                if matches!(
-                    function.function.as_ref(),
-                    Some(proto::common_inline_user_defined_function::Function::ScalarScalaUdf(_))
-                ) {
-                    return Err(ConnectError::UnsupportedPlan(
-                        "serialized Scala UDFs are not supported by the native engine yet; scalar Java UDFs run through the JVM bridge (plugins/jvm-bridge)"
-                            .into(),
-                    ));
+                if let Some(proto::common_inline_user_defined_function::Function::ScalarScalaUdf(scala)) =
+                    function.function.as_ref()
+                {
+                    if scala.aggregate {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "serialized Scala aggregate UDFs are not supported by the native engine yet; scalar Scala UDFs and Java UDFs/aggregates run through the JVM bridge (plugins/jvm-bridge)"
+                                .into(),
+                        ));
+                    }
+                    let output_type = scala
+                        .output_type
+                        .as_ref()
+                        .ok_or_else(|| {
+                            ConnectError::UnsupportedPlan(
+                                "registered Scala UDF has no output type".into(),
+                            )
+                        })
+                        .and_then(connect_data_type)?;
+                    if scala.payload.is_empty() {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "registered Scala UDF has an empty payload".into(),
+                        ));
+                    }
+                    let endpoint = jvm_plugin::bridge_endpoint();
+                    jvm_plugin::check_bridge(&endpoint).await.map_err(|error| {
+                        ConnectError::UnsupportedPlan(format!(
+                            "JVM bridge unavailable at {endpoint}: {error}"
+                        ))
+                    })?;
+                    let udf =
+                        std::sync::Arc::new(datafusion::logical_expr::ScalarUDF::new_from_impl(
+                            jvm_plugin::JvmScalaUdfFunction::new(
+                                function.function_name.clone(),
+                                scala.payload.clone(),
+                                output_type,
+                                endpoint,
+                            ),
+                        ));
+                    self.sql
+                        .register_scalar_udf((*udf).clone())
+                        .map_err(ConnectError::Sql)?;
+                    return Ok(());
                 }
                 let Some(proto::common_inline_user_defined_function::Function::PythonUdf(python)) =
                     function.function.as_ref()

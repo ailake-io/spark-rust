@@ -47,7 +47,7 @@ public final class JavaScalarUdfProvider implements OperationProvider {
         return "scalar_udf:";
     }
 
-    private static ClassLoader userClassLoader() {
+    static ClassLoader userClassLoader() {
         ClassLoader existing = userClassLoader;
         if (existing != null) {
             return existing;
@@ -140,7 +140,7 @@ public final class JavaScalarUdfProvider implements OperationProvider {
                 "Java UDF " + cls.getName() + " has no public call method with " + arity + " argument(s)");
     }
 
-    private static Object toJavaValue(FieldVector vector, int row) {
+    static Object toJavaValue(FieldVector vector, int row) {
         if (vector.isNull(row)) {
             return null;
         }
@@ -158,7 +158,12 @@ public final class JavaScalarUdfProvider implements OperationProvider {
         return value;
     }
 
-    private static byte[] writeResults(BufferAllocator allocator, List<Object> results)
+    static byte[] writeResults(BufferAllocator allocator, List<Object> results) throws Exception {
+        return writeResults(allocator, results, null);
+    }
+
+    static byte[] writeResults(
+            BufferAllocator allocator, List<Object> results, ArrowType forcedType)
             throws Exception {
         Class<?> resultClass = null;
         for (Object result : results) {
@@ -167,12 +172,14 @@ public final class JavaScalarUdfProvider implements OperationProvider {
                 break;
             }
         }
-        if (resultClass == null) {
+        if (resultClass == null && forcedType == null) {
             throw new IllegalArgumentException(
                     "cannot infer output Arrow type for Java UDF with all-null/empty results");
         }
-        ArrowType outType;
-        if (resultClass == Integer.class || resultClass == Short.class || resultClass == Byte.class) {
+        ArrowType outType = forcedType;
+        if (outType != null) {
+            // forced type wins
+        } else if (resultClass == Integer.class || resultClass == Short.class || resultClass == Byte.class) {
             outType = new ArrowType.Int(32, true);
         } else if (resultClass == Long.class) {
             outType = new ArrowType.Int(64, true);
@@ -208,7 +215,7 @@ public final class JavaScalarUdfProvider implements OperationProvider {
                     ((Float4Vector) vector).setSafe(i, ((Number) r).floatValue());
                 } else if (vector instanceof VarCharVector) {
                     ((VarCharVector) vector).setSafe(
-                            i, ((String) r).getBytes(StandardCharsets.UTF_8));
+                            i, r.toString().getBytes(StandardCharsets.UTF_8));
                 } else if (vector instanceof BitVector) {
                     ((BitVector) vector).setSafe(i, (Boolean) r ? 1 : 0);
                 }

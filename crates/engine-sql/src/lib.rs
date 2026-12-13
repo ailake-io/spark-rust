@@ -18691,6 +18691,17 @@ impl NativeSession {
         Ok(())
     }
 
+    /// Register (or replace) an aggregate UDF by name in this session,
+    /// used for Java aggregate UDFs registered through Spark Connect.
+    pub fn register_aggregate_udf(
+        &self,
+        udf: datafusion::logical_expr::AggregateUDF,
+    ) -> Result<()> {
+        self.context.deregister_udf(udf.name());
+        self.context.register_udaf(udf);
+        Ok(())
+    }
+
     /// Cria a relação `range` do Spark em partições locais Arrow.
     pub fn range(&self, start: i64, end: i64, step: i64, partitions: usize) -> Result<NativeQuery> {
         if step == 0 {

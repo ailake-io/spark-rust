@@ -71,7 +71,11 @@ public final class BridgeMain {
                 return;
             }
             try {
-                byte[] output = provider.invoke(operation, request.getArrowIpc().toByteArray());
+                byte[] output =
+                        provider.invoke(
+                                operation,
+                                request.getArrowIpc().toByteArray(),
+                                request.getAuxPayload().toByteArray());
                 response.onNext(InvokeResponse.newBuilder()
                         .setArrowIpc(com.google.protobuf.ByteString.copyFrom(output))
                         .build());

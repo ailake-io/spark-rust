@@ -1,1 +1,3 @@
 org.spark.rust.bridge.JavaScalarUdfProvider
+org.spark.rust.bridge.JavaAggregateUdfProvider
+org.spark.rust.bridge.ScalaUdfProvider
