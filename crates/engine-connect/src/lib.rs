@@ -1777,12 +1777,13 @@ impl ConnectSession {
 
     /// Execute a registered UDTF call through the local Python worker.
     /// Supported SQL shapes:
-    /// - `SELECT * FROM <udtf>(<literal args>)` (300/301 row-based, 302 Arrow)
-    /// - `SELECT * FROM <udtf>(TABLE <relation>)` / `TABLE (<subquery>)`
-    ///   optionally mixed with literal arguments (301 row-streaming and 302
-    ///   whole-table batch semantics)
-    /// - lateral: `SELECT * FROM <src> [,|CROSS JOIN|LATERAL JOIN] <udtf>(<args>)`
-    ///   with literal and source-column arguments, evaluated per source row
+    /// - `SELECT <cols|*> FROM <udtf>(<literal args>)` (300/301 row/arrow, 302 Arrow)
+    /// - `SELECT * FROM <udtf>(TABLE <relation>)` /
+    ///   `TABLE (<subquery>)`, optionally with `PARTITION BY <cols>` as the
+    ///   last argument (per-group fresh UDTF instance + `terminate()`),
+    ///   optionally mixed with literal arguments
+    /// - lateral: `SELECT <cols|*> FROM <src> [,|CROSS JOIN|LATERAL JOIN]
+    ///   <udtf>(<args>)` with literal and source-column arguments
     async fn try_run_registered_udtf_sql(
         &self,
         query: &str,
@@ -1863,6 +1864,36 @@ impl ConnectSession {
             None
         }
 
+        fn find_matching_paren(text: &str, open: usize) -> Option<usize> {
+            let mut depth = 0_i32;
+            let mut in_string = false;
+            let mut chars = text[open..].char_indices().peekable();
+            while let Some((offset, ch)) = chars.next() {
+                if in_string {
+                    if ch == '\'' {
+                        if chars.peek().map(|(_, c)| *c) == Some('\'') {
+                            chars.next();
+                        } else {
+                            in_string = false;
+                        }
+                    }
+                    continue;
+                }
+                match ch {
+                    '\'' => in_string = true,
+                    '(' | '[' => depth += 1,
+                    ')' | ']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(open + offset);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+
         fn scalar_to_json(value: &ScalarValue) -> Result<serde_json::Value, ConnectError> {
             use serde_json::Value;
             let unsupported = |detail: &str| {
@@ -1913,37 +1944,6 @@ impl ConnectSession {
             })
         }
 
-        fn find_matching_paren(text: &str, open: usize) -> Option<usize> {
-            let mut depth = 0_i32;
-            let mut in_string = false;
-            let mut chars = text[open..].char_indices().peekable();
-            while let Some((offset, ch)) = chars.next() {
-                if in_string {
-                    if ch == '\'' {
-                        if chars.peek().map(|(_, c)| *c) == Some('\'') {
-                            chars.next();
-                        } else {
-                            in_string = false;
-                        }
-                    }
-                    continue;
-                }
-                match ch {
-                    '\'' => in_string = true,
-                    '(' | '[' => depth += 1,
-                    ')' | ']' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            return Some(open + offset);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            None
-        }
-
-        // Build output columns from produced JSON rows for the UDTF fields.
         fn udtf_output_columns(
             fields: &Fields,
             rows: &[Vec<serde_json::Value>],
@@ -1999,24 +1999,13 @@ impl ConnectSession {
             ))
         }
 
-        let registered_for =
-            |name: &str| -> Result<Option<python_udf::RegisteredUdtf>, ConnectError> {
-                let registry = self.registered_udtf.read().map_err(|_| {
-                    ConnectError::UnsupportedPlan("UDTF registry lock is poisoned".into())
-                })?;
-                Ok(registry.get(&name.to_ascii_lowercase()).map(|udtf| {
-                    python_udf::RegisteredUdtf {
-                        command: udtf.command.clone(),
-                        python_ver: udtf.python_ver.clone(),
-                        eval_type: udtf.eval_type,
-                        return_type: udtf.return_type.clone(),
-                    }
-                }))
-            };
-
+        #[derive(Clone, Debug)]
         enum ArgToken {
             Literal(serde_json::Value),
-            Table(String),
+            Table {
+                sql: String,
+                partition_cols: Vec<String>,
+            },
             Column(String),
         }
 
@@ -2030,17 +2019,22 @@ impl ConnectSession {
                         "TABLE UDTF argument requires a relation".into(),
                     ));
                 }
-                let sql = if rest.starts_with('(') && rest.ends_with(')') {
-                    rest[1..rest.len() - 1].trim().to_string()
+                // Split off an optional trailing PARTITION BY <cols> (this
+                // token is the last separated argument; see caller).
+                let (rel_text, partition_cols) = split_partition_by(rest);
+                let sql = if rel_text.starts_with('(') && rel_text.ends_with(')') {
+                    rel_text[1..rel_text.len() - 1].trim().to_string()
                 } else {
-                    format!("SELECT * FROM {rest}")
+                    format!("SELECT * FROM {rel_text}")
                 };
-                return Ok(ArgToken::Table(sql));
+                return Ok(ArgToken::Table {
+                    sql,
+                    partition_cols,
+                });
             }
             if let Some(value) = parse_literal(trimmed) {
                 return Ok(ArgToken::Literal(value));
             }
-            // Bare or qualified column reference (lateral form).
             let col = trimmed
                 .rsplit('.')
                 .next()
@@ -2057,6 +2051,101 @@ impl ConnectSession {
             Err(ConnectError::UnsupportedPlan(format!(
                 "unsupported UDTF argument {token:?} (only literals, column references, and TABLE relations are supported)"
             )))
+        }
+
+        fn split_partition_by(rest: &str) -> (String, Vec<String>) {
+            let lower = rest.to_ascii_lowercase();
+            if let Some(at) = lower.rfind("partition by") {
+                let before = rest[..at].trim();
+                let after = rest[at + "partition by".len()..].trim();
+                let cols = after
+                    .split(',')
+                    .map(|c| {
+                        c.trim()
+                            .rsplit('.')
+                            .next()
+                            .unwrap_or(c.trim())
+                            .trim_matches('`')
+                            .to_string()
+                    })
+                    .filter(|c| !c.is_empty())
+                    .collect();
+                (before.to_string(), cols)
+            } else {
+                (rest.to_string(), Vec::new())
+            }
+        }
+
+        /// Parse a SELECT list into (source_column, output_name) projections.
+        /// Returns None for `*` (identity). Unsupported items yield an error
+        /// only when the caller decides the shape matches a UDTF call.
+        fn parse_projection(select_list: &str) -> Option<Vec<(String, String)>> {
+            let trimmed = select_list.trim();
+            if trimmed == "*" {
+                return Some(Vec::new());
+            }
+            let items = split_top_level_args(trimmed)?;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let item = item.trim();
+                // Split trailing AS alias at top level (simple last-AS scan
+                // outside quotes/parens is sufficient for plain column refs).
+                let lower = item.to_ascii_lowercase();
+                let (col_text, alias) = match lower.rfind(" as ") {
+                    Some(at) => (
+                        item[..at].trim().to_string(),
+                        item[at + 4..].trim().trim_matches('`').to_string(),
+                    ),
+                    None => (item.to_string(), String::new()),
+                };
+                let col = col_text
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(&col_text)
+                    .trim_matches('`')
+                    .to_string();
+                if col.is_empty()
+                    || !col
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                {
+                    return None;
+                }
+                out.push((col.clone(), if alias.is_empty() { col } else { alias }));
+            }
+            Some(out)
+        }
+
+        fn apply_projection(
+            batch: &RecordBatch,
+            projection: &[(String, String)],
+        ) -> Result<RecordBatch, ConnectError> {
+            if projection.is_empty() {
+                return Ok(batch.clone());
+            }
+            let mut fields = Vec::with_capacity(projection.len());
+            let mut columns = Vec::with_capacity(projection.len());
+            for (source, output_name) in projection {
+                let index = batch
+                    .schema()
+                    .fields()
+                    .iter()
+                    .position(|f| f.name().eq_ignore_ascii_case(source))
+                    .ok_or_else(|| {
+                        ConnectError::UnsupportedPlan(format!(
+                            "UDTF output column {source:?} not found in result"
+                        ))
+                    })?;
+                let field = batch.schema().field(index).clone();
+                fields.push(Field::new(
+                    output_name.clone(),
+                    field.data_type().clone(),
+                    field.is_nullable(),
+                ));
+                columns.push(batch.column(index).clone());
+            }
+            let schema = Arc::new(Schema::new(fields));
+            Ok(RecordBatch::try_new(schema, columns)?)
         }
 
         async fn batches_to_rows(
@@ -2081,47 +2170,89 @@ impl ConnectSession {
             Ok((schema, rows))
         }
 
+        let registered_for =
+            |name: &str| -> Result<Option<python_udf::RegisteredUdtf>, ConnectError> {
+                let registry = self.registered_udtf.read().map_err(|_| {
+                    ConnectError::UnsupportedPlan("UDTF registry lock is poisoned".into())
+                })?;
+                Ok(registry.get(&name.to_ascii_lowercase()).map(|udtf| {
+                    python_udf::RegisteredUdtf {
+                        command: udtf.command.clone(),
+                        python_ver: udtf.python_ver.clone(),
+                        eval_type: udtf.eval_type,
+                        return_type: udtf.return_type.clone(),
+                    }
+                }))
+            };
+
         let trimmed = query.trim().trim_end_matches(';').trim();
         let lower = trimmed.to_ascii_lowercase();
+        let Some(from_at) = lower.find(" from ") else {
+            return Ok(None);
+        };
+        let select_list = trimmed["select".len()..from_at].trim();
+        if select_list.eq_ignore_ascii_case("distinct") {
+            return Ok(None);
+        }
+        let projection = parse_projection(select_list);
+        let after_from = &trimmed[from_at + " from ".len()..];
+        let after_from_lower = &lower[from_at + " from ".len()..];
 
-        // ---- Head form: SELECT * FROM <udtf>(<args>) ----
-        if let Some(rest_lower) = lower.strip_prefix("select * from ") {
-            let rest = &trimmed[trimmed.len() - rest_lower.len()..];
-            if let Some(open) = rest.find('(') {
-                let name = rest[..open].trim();
-                if !name.is_empty()
-                    && rest.ends_with(')')
-                    && name
-                        .chars()
-                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-                {
-                    if let Some(udtf) = registered_for(name)? {
-                        let args_text = &rest[open + 1..rest.len() - 1];
-                        let tokens = split_top_level_args(args_text).ok_or_else(|| {
-                            ConnectError::UnsupportedPlan("malformed UDTF arguments in SQL".into())
-                        })?;
-                        let mut classified = Vec::with_capacity(tokens.len());
-                        for token in &tokens {
-                            classified.push(classify_token(token)?);
-                        }
-                        if classified.iter().any(|t| matches!(t, ArgToken::Column(_))) {
-                            return Err(ConnectError::UnsupportedPlan(
-                                "column references in UDTF arguments require a lateral FROM source"
-                                    .into(),
-                            ));
-                        }
-                        if matches!(udtf.eval_type, 300 | 301 | 302) == false {
-                            return Err(ConnectError::UnsupportedPlan(format!(
-                                "Python UDTF eval_type {} is not supported by the local worker",
-                                udtf.eval_type
-                            )));
-                        }
-                        let table_positions: Vec<usize> = classified
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, t)| matches!(t, ArgToken::Table(_)).then_some(i))
-                            .collect();
-                        let arg_rows: Vec<Vec<serde_json::Value>> = if table_positions.is_empty() {
+        // ---- Head form: SELECT <list> FROM <udtf>(<args>) ----
+        if let Some(open) = after_from.find('(') {
+            let name = after_from[..open].trim();
+            if !name.is_empty()
+                && after_from.ends_with(')')
+                && name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            {
+                if let Some(udtf) = registered_for(name)? {
+                    let Some(projection) = projection.clone() else {
+                        return Ok(None);
+                    };
+                    let args_text = &after_from[open + 1..after_from.len() - 1];
+                    let tokens = split_top_level_args(args_text).ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("malformed UDTF arguments in SQL".into())
+                    })?;
+                    // A TABLE ... PARTITION BY tail may have been split into
+                    // several tokens by commas: rejoin a trailing
+                    // "TABLE ... PARTITION BY a" + "b" sequence.
+                    let tokens = Self::rejoin_partition_by_tokens(tokens);
+                    let mut classified = Vec::with_capacity(tokens.len());
+                    for token in &tokens {
+                        classified.push(classify_token(token)?);
+                    }
+                    if classified.iter().any(|t| matches!(t, ArgToken::Column(_))) {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "column references in UDTF arguments require a lateral FROM source"
+                                .into(),
+                        ));
+                    }
+                    if !matches!(udtf.eval_type, 300 | 301 | 302) {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "Python UDTF eval_type {} is not supported by the local worker",
+                            udtf.eval_type
+                        )));
+                    }
+                    let table_positions: Vec<usize> = classified
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, t)| matches!(t, ArgToken::Table { .. }).then_some(i))
+                        .collect();
+                    let partition_cols: Vec<String> = classified
+                        .iter()
+                        .find_map(|t| match t {
+                            ArgToken::Table { partition_cols, .. }
+                                if !partition_cols.is_empty() =>
+                            {
+                                Some(partition_cols.clone())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    let (arg_rows, partitions) = if table_positions.is_empty() {
+                        (
                             vec![
                                 classified
                                     .iter()
@@ -2130,204 +2261,130 @@ impl ConnectSession {
                                         _ => unreachable!(),
                                     })
                                     .collect(),
-                            ]
+                            ],
+                            None,
+                        )
+                    } else {
+                        let mut table_rows: Vec<Vec<Vec<serde_json::Value>>> = Vec::new();
+                        let mut table_schemas: Vec<Arc<Schema>> = Vec::new();
+                        for token in &classified {
+                            if let ArgToken::Table { sql, .. } = token {
+                                let (schema, rows) = batches_to_rows(self, sql).await?;
+                                table_schemas.push(schema);
+                                table_rows.push(rows);
+                            }
+                        }
+                        let row_count = table_rows.first().map(|rows| rows.len()).unwrap_or(0);
+                        if table_rows.iter().any(|rows| rows.len() != row_count) {
+                            return Err(ConnectError::UnsupportedPlan(
+                                "multiple TABLE UDTF arguments must have the same row count".into(),
+                            ));
+                        }
+                        // Partition groups: consecutive runs of equal
+                        // partition-column values in the (first) table arg.
+                        let partitions: Option<Vec<(usize, usize)>> = if partition_cols.is_empty() {
+                            None
                         } else {
-                            // Execute each TABLE argument; rows zip by position.
-                            let mut table_rows: Vec<Vec<Vec<serde_json::Value>>> = Vec::new();
-                            let mut table_schemas: Vec<Arc<Schema>> = Vec::new();
-                            for token in &classified {
-                                if let ArgToken::Table(sql) = token {
-                                    let (schema, rows) = batches_to_rows(self, sql).await?;
-                                    table_schemas.push(schema);
-                                    table_rows.push(rows);
+                            let schema = &table_schemas[0];
+                            let rows0 = &table_rows[0];
+                            let col_indexes: Vec<usize> = partition_cols
+                                    .iter()
+                                    .map(|name| {
+                                        schema
+                                            .fields()
+                                            .iter()
+                                            .position(|f| f.name().eq_ignore_ascii_case(name))
+                                            .ok_or_else(|| {
+                                                ConnectError::UnsupportedPlan(format!(
+                                                    "PARTITION BY column {name:?} not found in TABLE argument"
+                                                ))
+                                            })
+                                    })
+                                    .collect::<Result<Vec<_>, _>>()?;
+                            let mut groups: Vec<(usize, usize)> = Vec::new();
+                            let mut start = 0_usize;
+                            for i in 1..=rows0.len() {
+                                let boundary = i == rows0.len()
+                                    || col_indexes
+                                        .iter()
+                                        .any(|&ci| rows0[i][ci] != rows0[start][ci]);
+                                if boundary {
+                                    groups.push((start, i));
+                                    start = i;
                                 }
                             }
-                            let row_count = table_rows.first().map(|rows| rows.len()).unwrap_or(0);
-                            if table_rows.iter().any(|rows| rows.len() != row_count) {
-                                return Err(ConnectError::UnsupportedPlan(
-                                    "multiple TABLE UDTF arguments must have the same row count"
-                                        .into(),
-                                ));
-                            }
-                            let is_arrow = udtf.eval_type == 302;
-                            let mut rows = Vec::with_capacity(row_count);
-                            for row_idx in 0..row_count {
-                                let mut row = Vec::new();
-                                let mut table_ordinal = 0_usize;
-                                for token in &classified {
-                                    match token {
-                                        ArgToken::Literal(v) => row.push(v.clone()),
-                                        ArgToken::Table(_) => {
-                                            let table = &table_rows[table_ordinal];
-                                            let schema = &table_schemas[table_ordinal];
-                                            table_ordinal += 1;
-                                            if is_arrow {
-                                                let mut obj = serde_json::Map::new();
-                                                for (field, value) in
-                                                    schema.fields().iter().zip(&table[row_idx])
-                                                {
-                                                    obj.insert(field.name().clone(), value.clone());
-                                                }
-                                                row.push(serde_json::Value::Object(obj));
-                                            } else {
-                                                row.extend(table[row_idx].iter().cloned());
-                                            }
-                                        }
-                                        ArgToken::Column(_) => unreachable!(),
-                                    }
-                                }
-                                rows.push(row);
-                            }
-                            rows
+                            Some(groups)
                         };
-                        let table_args_for_worker: Vec<usize> = if udtf.eval_type == 302 {
-                            table_positions.clone()
+                        let is_arrow = udtf.eval_type == 302;
+                        let partition_drop: Vec<usize> = if partitions.is_some() {
+                            let schema = &table_schemas[0];
+                            partition_cols
+                                .iter()
+                                .filter_map(|name| {
+                                    schema
+                                        .fields()
+                                        .iter()
+                                        .position(|f| f.name().eq_ignore_ascii_case(name))
+                                })
+                                .collect()
                         } else {
                             Vec::new()
                         };
-                        let grouped = python_udf::run_python_udtf_rows_grouped(
-                            &udtf,
-                            &arg_rows,
-                            &table_args_for_worker,
-                        )
-                        .map_err(ConnectError::Sql)?;
-                        let output_rows: Vec<Vec<serde_json::Value>> =
-                            grouped.into_iter().flatten().collect();
-                        let DataType::Struct(fields) = &udtf.return_type else {
-                            return Err(ConnectError::UnsupportedPlan(format!(
-                                "Python UDTF return type must be a struct, got {}",
-                                udtf.return_type
-                            )));
-                        };
-                        let fields: Fields = fields.clone();
-                        let columns = udtf_output_columns(&fields, &output_rows)?;
-                        let schema = udtf_schema(&fields);
-                        let batch = RecordBatch::try_new(Arc::clone(&schema), columns).map_err(
-                            |error| {
-                                ConnectError::Sql(datafusion::common::DataFusionError::Execution(
-                                    format!("build Python UDTF output batch: {error}"),
-                                ))
-                            },
-                        )?;
-                        let query = self
-                            .sql
-                            .read_batches(schema, vec![vec![batch]])
-                            .map_err(ConnectError::Sql)?;
-                        return Ok(Some(query));
-                    }
-                }
-            }
-        }
-
-        // ---- Lateral form:
-        // SELECT * FROM <src> [,|CROSS JOIN|LATERAL JOIN|JOIN LATERAL|, LATERAL] <udtf>(<args>)
-        let from_at = lower.find(" from ");
-        if let Some(from_at) = from_at {
-            let select_list = lower[..from_at].trim();
-            if select_list == "select *" {
-                let after_from_offset = from_at + " from ".len();
-                let after_from = &trimmed[after_from_offset..];
-                let after_lower = &lower[after_from_offset..];
-                let names: Vec<String> = {
-                    let registry = self.registered_udtf.read().map_err(|_| {
-                        ConnectError::UnsupportedPlan("UDTF registry lock is poisoned".into())
-                    })?;
-                    registry.keys().cloned().collect()
-                };
-                for name in &names {
-                    let needle = format!("{name}(");
-                    let Some(open_rel) = after_lower.find(&needle) else {
-                        continue;
-                    };
-                    let before = after_lower[..open_rel].trim_end();
-                    let separator_ok = before.ends_with(',')
-                        || before.ends_with("cross join")
-                        || before.ends_with("lateral join")
-                        || before.ends_with("join lateral")
-                        || before.ends_with("lateral");
-                    if !separator_ok {
-                        continue;
-                    }
-                    let sep_len = if before.ends_with(',') {
-                        1
-                    } else if before.ends_with("cross join lateral") {
-                        "cross join lateral".len()
-                    } else if before.ends_with("cross join") {
-                        "cross join".len()
-                    } else if before.ends_with("lateral join") {
-                        "lateral join".len()
-                    } else if before.ends_with("join lateral") {
-                        "join lateral".len()
-                    } else {
-                        "lateral".len()
-                    };
-                    let src_text = before[..before.len() - sep_len].trim();
-                    if src_text.is_empty() {
-                        continue;
-                    }
-                    let open = after_from_offset + open_rel + name.len();
-                    let Some(close) = find_matching_paren(trimmed, open) else {
-                        continue;
-                    };
-                    if !trimmed[close + 1..].trim().is_empty() {
-                        continue;
-                    }
-                    let udtf = registered_for(name)?.expect("registered name from registry scan");
-                    let args_text = &trimmed[open + 1..close];
-                    let tokens = split_top_level_args(args_text).ok_or_else(|| {
-                        ConnectError::UnsupportedPlan("malformed UDTF arguments in SQL".into())
-                    })?;
-                    let mut classified = Vec::with_capacity(tokens.len());
-                    for token in &tokens {
-                        classified.push(classify_token(token)?);
-                    }
-                    if classified.iter().any(|t| matches!(t, ArgToken::Table(_))) {
-                        return Err(ConnectError::UnsupportedPlan(
-                            "TABLE arguments are not supported in lateral UDTF calls by the local worker".into(),
-                        ));
-                    }
-                    let src_sql = if src_text.starts_with('(') {
-                        // Append an alias only when the parenthesized source
-                        // does not already carry one.
-                        let already_aliased = match find_matching_paren(src_text, 0) {
-                            Some(close) => !src_text[close + 1..].trim().is_empty(),
-                            None => false,
-                        };
-                        if already_aliased {
-                            format!("SELECT * FROM {src_text}")
-                        } else {
-                            format!("SELECT * FROM {src_text} AS __udtf_src")
-                        }
-                    } else {
-                        format!("SELECT * FROM {src_text}")
-                    };
-                    let (src_schema, src_rows) = batches_to_rows(self, &src_sql).await?;
-                    let mut arg_rows: Vec<Vec<serde_json::Value>> =
-                        Vec::with_capacity(src_rows.len());
-                    for row in &src_rows {
-                        let mut values = Vec::with_capacity(classified.len());
-                        for token in &classified {
-                            match token {
-                                ArgToken::Literal(v) => values.push(v.clone()),
-                                ArgToken::Column(col) => {
-                                    let index = src_schema
-                                        .fields()
-                                        .iter()
-                                        .position(|f| f.name().eq_ignore_ascii_case(col))
-                                        .ok_or_else(|| {
-                                            ConnectError::UnsupportedPlan(format!(
-                                                "lateral UDTF column {col:?} not found in source"
-                                            ))
-                                        })?;
-                                    values.push(row[index].clone());
+                        let mut rows = Vec::with_capacity(row_count);
+                        for row_idx in 0..row_count {
+                            let mut row = Vec::new();
+                            let mut table_ordinal = 0_usize;
+                            for token in &classified {
+                                match token {
+                                    ArgToken::Literal(v) => row.push(v.clone()),
+                                    ArgToken::Table { .. } => {
+                                        let table = &table_rows[table_ordinal];
+                                        let schema = &table_schemas[table_ordinal];
+                                        table_ordinal += 1;
+                                        if is_arrow {
+                                            let mut obj = serde_json::Map::new();
+                                            for (field, value) in
+                                                schema.fields().iter().zip(&table[row_idx])
+                                            {
+                                                let drop = partition_cols.iter().any(|name| {
+                                                    name.eq_ignore_ascii_case(field.name())
+                                                });
+                                                if !drop {
+                                                    obj.insert(field.name().clone(), value.clone());
+                                                }
+                                            }
+                                            row.push(serde_json::Value::Object(obj));
+                                        } else {
+                                            for (col_idx, value) in
+                                                table[row_idx].iter().enumerate()
+                                            {
+                                                if !partition_drop.contains(&col_idx) {
+                                                    row.push(value.clone());
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ArgToken::Column(_) => unreachable!(),
                                 }
-                                ArgToken::Table(_) => unreachable!(),
                             }
+                            rows.push(row);
                         }
-                        arg_rows.push(values);
-                    }
-                    let grouped = python_udf::run_python_udtf_rows_grouped(&udtf, &arg_rows, &[])
-                        .map_err(ConnectError::Sql)?;
+                        (rows, partitions)
+                    };
+                    let table_args_for_worker: Vec<usize> = if udtf.eval_type == 302 {
+                        table_positions.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    let grouped = python_udf::run_python_udtf_rows_grouped(
+                        &udtf,
+                        &arg_rows,
+                        &table_args_for_worker,
+                        partitions.as_deref().unwrap_or(&[]),
+                    )
+                    .map_err(ConnectError::Sql)?;
+                    let output_rows: Vec<Vec<serde_json::Value>> =
+                        grouped.into_iter().flatten().collect();
                     let DataType::Struct(fields) = &udtf.return_type else {
                         return Err(ConnectError::UnsupportedPlan(format!(
                             "Python UDTF return type must be a struct, got {}",
@@ -2335,114 +2392,278 @@ impl ConnectSession {
                         )));
                     };
                     let fields: Fields = fields.clone();
-                    // Build output rows: source row repeated per produced row.
-                    let mut out_src_rows: Vec<usize> = Vec::new();
-                    let mut produced_rows: Vec<Vec<serde_json::Value>> = Vec::new();
-                    for (input_index, produced) in grouped.iter().enumerate() {
-                        for row in produced {
-                            out_src_rows.push(input_index);
-                            produced_rows.push(row.clone());
-                        }
-                    }
-                    // Spark allows duplicate output names (src + UDTF fields);
-                    // Arrow/MemTable schemas do not, so on collision qualify
-                    // the source fields with their alias (`t.a` style).
-                    let src_alias = {
-                        let text = src_text.trim();
-                        let after_paren = if text.starts_with('(') {
-                            find_matching_paren(text, 0)
-                                .map(|close| text[close + 1..].trim().to_string())
-                                .unwrap_or_default()
-                        } else {
-                            text.to_string()
-                        };
-                        let after_as = after_paren
-                            .to_ascii_lowercase()
-                            .strip_prefix("as ")
-                            .map(|rest| rest.trim().to_string());
-                        let alias = after_as
-                            .or_else(|| {
-                                if text.starts_with('(') {
-                                    None
-                                } else {
-                                    Some(
-                                        text.rsplit('.')
-                                            .next()
-                                            .unwrap_or(text)
-                                            .trim_matches('`')
-                                            .to_string(),
-                                    )
-                                }
-                            })
-                            .unwrap_or_else(|| "__udtf_src".to_string());
-                        alias
-                            .split_whitespace()
-                            .next()
-                            .unwrap_or("__udtf_src")
-                            .trim_matches('`')
-                            .to_string()
-                    };
-                    let collides = fields.iter().any(|f| {
-                        src_schema
-                            .fields()
-                            .iter()
-                            .any(|sf| sf.name().eq_ignore_ascii_case(f.name()))
-                    });
-                    let mut out_fields: Vec<Field> = src_schema
-                        .fields()
-                        .iter()
-                        .map(|f| {
-                            let f = f.as_ref();
-                            if collides {
-                                Field::new(
-                                    format!("{src_alias}.{}", f.name()),
-                                    f.data_type().clone(),
-                                    f.is_nullable(),
-                                )
-                            } else {
-                                f.clone()
-                            }
-                        })
-                        .collect();
-                    out_fields.extend(
-                        fields
-                            .iter()
-                            .map(|f| Field::new(f.name(), f.data_type().clone(), f.is_nullable())),
-                    );
-                    let out_schema = Arc::new(Schema::new(out_fields));
-                    let src_query = self.sql.sql(&src_sql).await.map_err(ConnectError::Sql)?;
-                    let src_batches = src_query.collect().await.map_err(ConnectError::Sql)?;
-                    let src_full =
-                        datafusion::arrow::compute::concat_batches(&src_schema, &src_batches)?;
-                    let indices = datafusion::arrow::array::UInt32Array::from(
-                        out_src_rows.iter().map(|i| *i as u32).collect::<Vec<_>>(),
-                    );
-                    let mut columns: Vec<ArrayRef> = Vec::new();
-                    for field in src_schema.fields() {
-                        let idx = src_schema.index_of(field.name())?;
-                        columns.push(datafusion::arrow::compute::take(
-                            src_full.column(idx),
-                            &indices,
-                            None,
-                        )?);
-                    }
-                    columns.extend(udtf_output_columns(&fields, &produced_rows)?);
-                    let batch = RecordBatch::try_new(Arc::clone(&out_schema), columns).map_err(
-                        |error| {
+                    let columns = udtf_output_columns(&fields, &output_rows)?;
+                    let schema = udtf_schema(&fields);
+                    let batch =
+                        RecordBatch::try_new(Arc::clone(&schema), columns).map_err(|error| {
                             ConnectError::Sql(datafusion::common::DataFusionError::Execution(
-                                format!("build lateral UDTF output batch: {error}"),
+                                format!("build Python UDTF output batch: {error}"),
                             ))
-                        },
-                    )?;
+                        })?;
+                    let batch = apply_projection(&batch, &projection)?;
+                    let schema = batch.schema();
                     let query = self
                         .sql
-                        .read_batches(out_schema, vec![vec![batch]])
+                        .read_batches(schema, vec![vec![batch]])
                         .map_err(ConnectError::Sql)?;
                     return Ok(Some(query));
                 }
             }
         }
+
+        // ---- Lateral form:
+        // SELECT <list> FROM <src> [,|CROSS JOIN|LATERAL JOIN|JOIN LATERAL|, LATERAL] <udtf>(<args>)
+        let names: Vec<String> = {
+            let registry = self.registered_udtf.read().map_err(|_| {
+                ConnectError::UnsupportedPlan("UDTF registry lock is poisoned".into())
+            })?;
+            registry.keys().cloned().collect()
+        };
+        for name in &names {
+            let needle = format!("{name}(");
+            let Some(open_rel) = after_from_lower.find(&needle) else {
+                continue;
+            };
+            let before = after_from_lower[..open_rel].trim_end();
+            let sep_len = if before.ends_with(',') {
+                Some(1)
+            } else if before.ends_with("cross join lateral") {
+                Some("cross join lateral".len())
+            } else if before.ends_with("cross join") {
+                Some("cross join".len())
+            } else if before.ends_with("lateral join") {
+                Some("lateral join".len())
+            } else if before.ends_with("join lateral") {
+                Some("join lateral".len())
+            } else if before.ends_with("lateral") {
+                Some("lateral".len())
+            } else {
+                None
+            };
+            let Some(sep_len) = sep_len else {
+                continue;
+            };
+            let src_end = after_from[..open_rel]
+                .trim_end()
+                .len()
+                .saturating_sub(sep_len);
+            let src_text = after_from[..src_end].trim();
+            if src_text.is_empty() {
+                continue;
+            }
+            let open = open_rel + name.len();
+            let Some(close) = find_matching_paren(after_from, open) else {
+                continue;
+            };
+            if !after_from[close + 1..].trim().is_empty() {
+                continue;
+            }
+            let Some(projection) = projection else {
+                continue;
+            };
+            let udtf = registered_for(name)?.expect("registered name from registry scan");
+            let args_text = &after_from[open + 1..close];
+            let tokens = split_top_level_args(args_text).ok_or_else(|| {
+                ConnectError::UnsupportedPlan("malformed UDTF arguments in SQL".into())
+            })?;
+            let mut classified = Vec::with_capacity(tokens.len());
+            for token in &tokens {
+                classified.push(classify_token(token)?);
+            }
+            if classified
+                .iter()
+                .any(|t| matches!(t, ArgToken::Table { .. }))
+            {
+                return Err(ConnectError::UnsupportedPlan(
+                    "TABLE arguments are not supported in lateral UDTF calls by the local worker"
+                        .into(),
+                ));
+            }
+            let src_sql = if src_text.starts_with('(') {
+                let already_aliased = match find_matching_paren(src_text, 0) {
+                    Some(close) => !src_text[close + 1..].trim().is_empty(),
+                    None => false,
+                };
+                if already_aliased {
+                    format!("SELECT * FROM {src_text}")
+                } else {
+                    format!("SELECT * FROM {src_text} AS __udtf_src")
+                }
+            } else {
+                format!("SELECT * FROM {src_text}")
+            };
+            let (src_schema, src_rows) = batches_to_rows(self, &src_sql).await?;
+            let mut arg_rows: Vec<Vec<serde_json::Value>> = Vec::with_capacity(src_rows.len());
+            for row in &src_rows {
+                let mut values = Vec::with_capacity(classified.len());
+                for token in &classified {
+                    match token {
+                        ArgToken::Literal(v) => values.push(v.clone()),
+                        ArgToken::Column(col) => {
+                            let index = src_schema
+                                .fields()
+                                .iter()
+                                .position(|f| f.name().eq_ignore_ascii_case(col))
+                                .ok_or_else(|| {
+                                    ConnectError::UnsupportedPlan(format!(
+                                        "lateral UDTF column {col:?} not found in source"
+                                    ))
+                                })?;
+                            values.push(row[index].clone());
+                        }
+                        ArgToken::Table { .. } => unreachable!(),
+                    }
+                }
+                arg_rows.push(values);
+            }
+            let grouped = python_udf::run_python_udtf_rows_grouped(&udtf, &arg_rows, &[], &[])
+                .map_err(ConnectError::Sql)?;
+            let DataType::Struct(fields) = &udtf.return_type else {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "Python UDTF return type must be a struct, got {}",
+                    udtf.return_type
+                )));
+            };
+            let fields: Fields = fields.clone();
+            let mut out_src_rows: Vec<usize> = Vec::new();
+            let mut produced_rows: Vec<Vec<serde_json::Value>> = Vec::new();
+            for (input_index, produced) in grouped.iter().enumerate() {
+                for row in produced {
+                    out_src_rows.push(input_index);
+                    produced_rows.push(row.clone());
+                }
+            }
+            // Qualify colliding source fields with their alias so the
+            // Arrow schema stays valid (Spark allows duplicate names).
+            let src_alias = {
+                let text = src_text.trim();
+                let after_paren = if text.starts_with('(') {
+                    find_matching_paren(text, 0)
+                        .map(|close| text[close + 1..].trim().to_string())
+                        .unwrap_or_default()
+                } else {
+                    text.to_string()
+                };
+                let after_as = after_paren
+                    .to_ascii_lowercase()
+                    .strip_prefix("as ")
+                    .map(|rest| rest.trim().to_string());
+                let alias = after_as
+                    .or_else(|| {
+                        if text.starts_with('(') {
+                            None
+                        } else {
+                            Some(
+                                text.rsplit('.')
+                                    .next()
+                                    .unwrap_or(text)
+                                    .trim_matches('`')
+                                    .to_string(),
+                            )
+                        }
+                    })
+                    .unwrap_or_else(|| "__udtf_src".to_string());
+                alias
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("__udtf_src")
+                    .trim_matches('`')
+                    .to_string()
+            };
+            let collides = fields.iter().any(|f| {
+                src_schema
+                    .fields()
+                    .iter()
+                    .any(|sf| sf.name().eq_ignore_ascii_case(f.name()))
+            });
+            let mut out_fields: Vec<Field> = src_schema
+                .fields()
+                .iter()
+                .map(|f| {
+                    let f = f.as_ref();
+                    if collides {
+                        Field::new(
+                            format!("{src_alias}.{}", f.name()),
+                            f.data_type().clone(),
+                            f.is_nullable(),
+                        )
+                    } else {
+                        f.clone()
+                    }
+                })
+                .collect();
+            out_fields.extend(
+                fields
+                    .iter()
+                    .map(|f| Field::new(f.name(), f.data_type().clone(), f.is_nullable())),
+            );
+            let out_schema = Arc::new(Schema::new(out_fields));
+            let src_query = self.sql.sql(&src_sql).await.map_err(ConnectError::Sql)?;
+            let src_batches = src_query.collect().await.map_err(ConnectError::Sql)?;
+            let src_full = datafusion::arrow::compute::concat_batches(&src_schema, &src_batches)?;
+            let indices = datafusion::arrow::array::UInt32Array::from(
+                out_src_rows.iter().map(|i| *i as u32).collect::<Vec<_>>(),
+            );
+            let mut columns: Vec<ArrayRef> = Vec::new();
+            for field in src_schema.fields() {
+                let idx = src_schema.index_of(field.name())?;
+                columns.push(datafusion::arrow::compute::take(
+                    src_full.column(idx),
+                    &indices,
+                    None,
+                )?);
+            }
+            columns.extend(udtf_output_columns(&fields, &produced_rows)?);
+            let batch =
+                RecordBatch::try_new(Arc::clone(&out_schema), columns).map_err(|error| {
+                    ConnectError::Sql(datafusion::common::DataFusionError::Execution(format!(
+                        "build lateral UDTF output batch: {error}"
+                    )))
+                })?;
+            let batch = apply_projection(&batch, &projection)?;
+            let schema = batch.schema();
+            let query = self
+                .sql
+                .read_batches(schema, vec![vec![batch]])
+                .map_err(ConnectError::Sql)?;
+            return Ok(Some(query));
+        }
         Ok(None)
+    }
+
+    fn rejoin_partition_by_tokens(tokens: Vec<String>) -> Vec<String> {
+        // `TABLE t PARTITION BY a, b` arrives split at the comma after `a`:
+        // rejoin trailing plain-identifier tokens into the TABLE token when
+        // an earlier token contains a top-level PARTITION BY.
+        let mut out: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < tokens.len() {
+            let token = tokens[i].clone();
+            let lower = token.to_ascii_lowercase();
+            let is_table = lower.starts_with("table ") || lower.starts_with("table(");
+            if is_table && lower.contains("partition by") {
+                let mut joined = token;
+                i += 1;
+                while i < tokens.len() {
+                    let next = tokens[i].trim();
+                    let simple_ident = !next.is_empty()
+                        && next.chars().all(|ch| {
+                            ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' || ch == '`'
+                        });
+                    if simple_ident {
+                        joined = format!("{joined}, {next}");
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                out.push(joined);
+            } else {
+                out.push(token);
+                i += 1;
+            }
+        }
+        out
     }
 
     /// `spark.sql`: comandos de catálogo rodam no catálogo de sessão; o resto
