@@ -3158,3 +3158,55 @@ fn jpeg_progressive_decode_matches_ffmpeg_reference() {
         );
     }
 }
+
+#[test]
+fn jpeg_cmyk_decode_matches_spark_probe() {
+    use engine_ml::read_image;
+    let jpg = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/jpeg_cmyk_4_3_0/image.jpg"
+    ))
+    .unwrap();
+    let decoded = read_image(Some("cmyk.jpg".to_string()), &jpg).unwrap();
+    assert_eq!(
+        (
+            decoded.width,
+            decoded.height,
+            decoded.n_channels,
+            decoded.mode
+        ),
+        (16, 16, 3, 16)
+    );
+    // Spark 4.3.0 probe (BGR): pixel0 (223,224,224), pixel1 (220,224,216),
+    // pixel2 (217,224,210).
+    for (pixel, expected_bgr) in [
+        (0_usize, (223_u8, 224_u8, 224_u8)),
+        (1, (220, 224, 216)),
+        (2, (217, 224, 210)),
+    ] {
+        let (b, g, r) = (
+            decoded.data[pixel * 3],
+            decoded.data[pixel * 3 + 1],
+            decoded.data[pixel * 3 + 2],
+        );
+        for (got, expected) in [
+            (b, expected_bgr.0),
+            (g, expected_bgr.1),
+            (r, expected_bgr.2),
+        ] {
+            assert!(
+                (got as i32 - expected as i32).abs() <= 4,
+                "pixel {pixel}: got bgr({b},{g},{r}) expected {expected_bgr:?}"
+            );
+        }
+    }
+
+    let jpg = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/jpeg_cmyk_k128_4_3_0/image.jpg"
+    ))
+    .unwrap();
+    let decoded = read_image(Some("cmyk_k128.jpg".to_string()), &jpg).unwrap();
+    // Spark probe: solid 188 gray.
+    assert!(decoded.data.iter().all(|v| (*v as i32 - 188).abs() <= 4));
+}

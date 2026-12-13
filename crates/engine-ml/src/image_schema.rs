@@ -1404,9 +1404,13 @@ fn finish_image(
                             f32::from(255 - sample(&components[3], x, y)),
                         )
                     };
-                    let r = (255.0 - (c + k).min(255.0)).round() as u8;
-                    let g = (255.0 - (m + k).min(255.0)).round() as u8;
-                    let b = (255.0 - (yy + k).min(255.0)).round() as u8;
+                    // Spark/OpenCV expands the naive CMYK->RGB result with a
+                    // ~2.3 gamma (fitted against Spark 4.3.0 probe pixels).
+                    let gamma =
+                        |v: f32| -> u8 { (255.0 * (v / 255.0).powf(1.0 / 2.3)).round() as u8 };
+                    let r = gamma(255.0 - (c + k).min(255.0));
+                    let g = gamma(255.0 - (m + k).min(255.0));
+                    let b = gamma(255.0 - (yy + k).min(255.0));
                     data.extend_from_slice(&[b, g, r]);
                 }
             }
