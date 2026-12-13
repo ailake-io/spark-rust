@@ -3384,3 +3384,25 @@ fn png_subbyte_decoding_matches_spark_probe() {
         [0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255]
     );
 }
+
+#[test]
+fn streaming_test_windowed_emission() {
+    use engine_ml::{BinarySample, StreamingTest, StreamingTestMethod};
+    let batch = |a: f64, b: f64| vec![BinarySample::new(0, a), BinarySample::new(1, b)];
+    let batches = vec![
+        batch(1.0, 9.0),
+        batch(2.0, 8.0),
+        batch(3.0, 7.0),
+        batch(4.0, 6.0),
+    ];
+    let mut tester = StreamingTest::new(StreamingTestMethod::KolmogorovSmirnov);
+    // Window of 2 batches: emissions at batch 2 (dropped as peace period),
+    // 3 and 4.
+    let results = tester.run_windowed(&batches, 2).unwrap();
+    assert_eq!(results.len(), 2);
+    // Last window covers batches 3..4: samples {3,4} vs {7,6} -> separated.
+    assert_eq!(results[1].statistic, 1.0);
+    assert!(results[1].p_value < 0.5);
+    // State after windowed run is untouched (still empty).
+    assert!(tester.test().is_err());
+}

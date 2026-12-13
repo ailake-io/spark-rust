@@ -933,6 +933,42 @@ impl StreamingTest {
         Ok(())
     }
 
+    /// Feed batches with a sliding window over the last `window_batches`
+    /// batches (Spark `registerStream` window semantics): a result is
+    /// emitted per batch once the window is full, with the first overall
+    /// result dropped as Spark's peace period. Window samples replace
+    /// (not accumulate into) the test state for each emission.
+    pub fn run_windowed(
+        &mut self,
+        batches: &[Vec<BinarySample>],
+        window_batches: usize,
+    ) -> Result<Vec<StreamingTestResult>, RddModelError> {
+        if window_batches == 0 {
+            return Err(RddModelError::InvalidParameter(
+                "window_batches must be positive".to_string(),
+            ));
+        }
+        let mut results = Vec::new();
+        let mut emitted = 0_usize;
+        for end in window_batches..=batches.len() {
+            let start = end - window_batches;
+            let saved0 = std::mem::take(&mut self.sample0);
+            let saved1 = std::mem::take(&mut self.sample1);
+            for batch in &batches[start..end] {
+                self.register_batch(batch)?;
+            }
+            let result = self.test();
+            self.sample0 = saved0;
+            self.sample1 = saved1;
+            let result = result?;
+            emitted += 1;
+            if emitted > 1 {
+                results.push(result);
+            }
+        }
+        Ok(results)
+    }
+
     /// Feed batches like a DStream; returns one result per batch after the
     /// first (Spark drops the first result as a "peace period").
     pub fn run_batches(
