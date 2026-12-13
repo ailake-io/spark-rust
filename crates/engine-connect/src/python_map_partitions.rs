@@ -25,6 +25,7 @@ const MAX_RELATION_BATCHES: usize = 100_000;
 const PYTHON_MAP_PARTITIONS_SCRIPT: &str = r#"
 import contextlib
 import io
+import json
 import os
 import struct
 import sys
@@ -63,6 +64,11 @@ def read_frame(stream):
     return payload
 
 command = bytes.fromhex(sys.stdin.buffer.readline().rstrip(b"\n").decode("ascii"))
+_meta_line = sys.stdin.buffer.readline()
+try:
+    scalar_args = json.loads(_meta_line).get("scalar_args", []) if _meta_line.strip() else []
+except Exception:
+    scalar_args = []
 saved_stdout_fd = os.dup(1)
 os.dup2(2, 1)
 try:
@@ -91,7 +97,7 @@ saved_stdout_fd = os.dup(1)
 os.dup2(2, 1)
 try:
     with contextlib.redirect_stdout(sys.stderr):
-        result = function(input_batches())
+        result = function(input_batches(), *scalar_args)
         if not isinstance(result, Iterator):
             raise TypeError("mapInArrow/mapInPandas function must return an iterator")
         output = io.BytesIO()
@@ -144,10 +150,24 @@ pub(super) async fn execute(
     let function = plan.func.as_ref().ok_or_else(|| {
         ConnectError::UnsupportedPlan("MapPartitions has no inline function".into())
     })?;
-    if function.is_distinct || !function.arguments.is_empty() {
+    if function.is_distinct {
         return Err(ConnectError::UnsupportedPlan(
-            "MapPartitions does not accept distinct or scalar arguments".into(),
+            "MapPartitions distinct execution is not supported by the local worker yet".into(),
         ));
+    }
+    let mut scalar_args: Vec<serde_json::Value> = Vec::with_capacity(function.arguments.len());
+    for argument in &function.arguments {
+        match argument.expr_type.as_ref() {
+            Some(proto::expression::ExprType::Literal(literal)) => {
+                let scalar = super::connect_literal_scalar(literal)?;
+                scalar_args.push(scalar_to_json_value(&scalar)?);
+            }
+            _ => {
+                return Err(ConnectError::UnsupportedPlan(
+                    "MapPartitions scalar arguments must be literals in the local worker".into(),
+                ));
+            }
+        }
     }
     let Some(proto::common_inline_user_defined_function::Function::PythonUdf(python)) =
         function.function.as_ref()
@@ -215,6 +235,7 @@ pub(super) async fn execute(
             python.eval_type,
             &input_ipc,
             &schema_ipc,
+            &scalar_args,
         )?;
         let output_partition =
             decode_partition(&function.function_name, &output_schema, &output_ipc)?;
@@ -338,6 +359,7 @@ fn run_worker(
     eval_type: i32,
     input_ipc: &[u8],
     schema_ipc: &[u8],
+    scalar_args: &[serde_json::Value],
 ) -> Result<Vec<u8>, ConnectError> {
     let executable =
         std::env::var_os("SPARK_RUST_PYTHON_EXECUTABLE").unwrap_or_else(|| "python3".into());
@@ -375,6 +397,14 @@ fn run_worker(
             }
             writeln!(stdin).map_err(|error| {
                 format!("could not terminate Python mapInBatch command: {error}")
+            })?;
+            writeln!(
+                stdin,
+                "{}",
+                serde_json::json!({ "scalar_args": scalar_args })
+            )
+            .map_err(|error| {
+                format!("could not send Python mapInBatch scalar arguments: {error}")
             })?;
             write_frame(&mut stdin, input_ipc, name).map_err(|error| error.to_string())?;
             write_frame(&mut stdin, schema_ipc, name).map_err(|error| error.to_string())?;
@@ -458,4 +488,49 @@ mod tests {
         assert!(message.contains("Python mapInBatch worker early_exit failed"));
         assert!(message.contains("Python version mismatch"));
     }
+}
+
+fn scalar_to_json_value(
+    value: &datafusion::common::ScalarValue,
+) -> Result<serde_json::Value, ConnectError> {
+    use datafusion::common::ScalarValue;
+    Ok(match value {
+        ScalarValue::Null
+        | ScalarValue::Boolean(None)
+        | ScalarValue::Int8(None)
+        | ScalarValue::Int16(None)
+        | ScalarValue::Int32(None)
+        | ScalarValue::Int64(None)
+        | ScalarValue::UInt8(None)
+        | ScalarValue::UInt16(None)
+        | ScalarValue::UInt32(None)
+        | ScalarValue::UInt64(None)
+        | ScalarValue::Float32(None)
+        | ScalarValue::Float64(None)
+        | ScalarValue::Utf8(None)
+        | ScalarValue::Utf8View(None)
+        | ScalarValue::LargeUtf8(None) => serde_json::Value::Null,
+        ScalarValue::Boolean(Some(v)) => serde_json::Value::Bool(*v),
+        ScalarValue::Int8(Some(v)) => serde_json::json!(*v),
+        ScalarValue::Int16(Some(v)) => serde_json::json!(*v),
+        ScalarValue::Int32(Some(v)) => serde_json::json!(*v),
+        ScalarValue::Int64(Some(v)) => serde_json::json!(*v),
+        ScalarValue::UInt8(Some(v)) => serde_json::json!(*v),
+        ScalarValue::UInt16(Some(v)) => serde_json::json!(*v),
+        ScalarValue::UInt32(Some(v)) => serde_json::json!(*v),
+        ScalarValue::UInt64(Some(v)) => serde_json::json!(*v),
+        ScalarValue::Float32(Some(v)) => serde_json::Number::from_f64(f64::from(*v))
+            .map_or(serde_json::Value::Null, serde_json::Value::Number),
+        ScalarValue::Float64(Some(v)) => serde_json::Number::from_f64(*v)
+            .map_or(serde_json::Value::Null, serde_json::Value::Number),
+        ScalarValue::Utf8(Some(v))
+        | ScalarValue::Utf8View(Some(v))
+        | ScalarValue::LargeUtf8(Some(v)) => serde_json::Value::String(v.clone()),
+        other => {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "MapPartitions scalar argument type {:?} is not supported yet",
+                other.data_type()
+            )));
+        }
+    })
 }
