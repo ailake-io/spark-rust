@@ -969,6 +969,53 @@ impl StreamingTest {
         Ok(results)
     }
 
+    /// Timed sliding windows over timestamped batches (Spark streaming
+    /// window semantics): emissions at every `slide_ms` boundary using
+    /// samples with timestamps in `(end - window_ms, end]`; the first
+    /// emission is dropped as Spark's peace period. Accumulated state
+    /// is not modified.
+    pub fn run_timed_windows(
+        &self,
+        timed_batches: &[(u64, Vec<BinarySample>)],
+        window_ms: u64,
+        slide_ms: u64,
+    ) -> Result<Vec<StreamingTestResult>, RddModelError> {
+        if window_ms == 0 || slide_ms == 0 {
+            return Err(RddModelError::InvalidParameter(
+                "window_ms and slide_ms must be positive".to_string(),
+            ));
+        }
+        let mut tester = StreamingTest::new(self.method);
+        let mut results = Vec::new();
+        let mut emitted = 0_usize;
+        if timed_batches.is_empty() {
+            return Ok(results);
+        }
+        let last_time = timed_batches.iter().map(|(t, _)| *t).max().unwrap_or(0);
+        let mut end = slide_ms;
+        while end <= last_time {
+            let window_start = end.saturating_sub(window_ms);
+            let mut window_tester = StreamingTest::new(self.method);
+            for (time, batch) in timed_batches {
+                if *time > window_start && *time <= end {
+                    window_tester.register_batch(batch)?;
+                }
+            }
+            tester = window_tester;
+            if let Ok(result) = tester.test() {
+                emitted += 1;
+                if emitted > 1 {
+                    results.push(result);
+                }
+            }
+            match end.checked_add(slide_ms) {
+                Some(next) => end = next,
+                None => break,
+            }
+        }
+        Ok(results)
+    }
+
     /// Feed batches like a DStream; returns one result per batch after the
     /// first (Spark drops the first result as a "peace period").
     pub fn run_batches(
@@ -1055,14 +1102,27 @@ fn two_sample_ks(a: &[f64], b: &[f64]) -> (f64, f64) {
         d = d.max((fa - fb).abs());
         d_int = d_int.max((ca * b.len() as i64 - cb * a.len() as i64).abs());
     }
-    // Exact finite-sample p-value (no ties, moderate sizes) via the
-    // lattice-path DP over empirical-CDF walks, mirroring Apache
-    // Commons Math's exact two-sample KS computation; falls back to
-    // the asymptotic Kolmogorov distribution with Stephens' correction
-    // when ties are present or samples are large.
-    let has_ties = pooled.len() < a.len() + b.len();
-    if !has_ties && a.len() <= 200 && b.len() <= 200 {
-        if let Some(p) = exact_two_sample_ks_p(a.len(), b.len(), d_int) {
+    // Exact finite-sample p-value via the lattice-path DP over
+    // empirical-CDF walks (ties handled by constraining only distinct-
+    // value boundaries), mirroring Apache Commons Math's exact
+    // two-sample KS computation; falls back to the asymptotic
+    // Kolmogorov distribution with Stephens' correction for large
+    // samples.
+    if a.len() <= 200 && b.len() <= 200 {
+        let mut boundaries: Vec<usize> = Vec::new();
+        let mut cumulative = 0_usize;
+        let mut idx = 0_usize;
+        let mut sorted_pooled = pooled.clone();
+        sorted_pooled.sort_by(|x, y| x.total_cmp(y));
+        while idx < sorted_pooled.len() {
+            let value = sorted_pooled[idx];
+            while idx < sorted_pooled.len() && sorted_pooled[idx] == value {
+                idx += 1;
+                cumulative += 1;
+            }
+            boundaries.push(cumulative);
+        }
+        if let Some(p) = exact_two_sample_ks_p(a.len(), b.len(), d_int, &boundaries) {
             return (d, p);
         }
     }
@@ -1076,20 +1136,26 @@ fn two_sample_ks(a: &[f64], b: &[f64]) -> (f64, f64) {
 /// empirical CDF walks. Paths are counted with the strict boundary
 /// |i/n - j/m| < d (compared in integer arithmetic as
 /// |i*m - j*n| < d*n*m), which matches brute-force enumeration.
-fn exact_two_sample_ks_p(n: usize, m: usize, d_int: i64) -> Option<f64> {
+fn exact_two_sample_ks_p(n: usize, m: usize, d_int: i64, boundaries: &[usize]) -> Option<f64> {
     if n == 0 || m == 0 {
         return None;
     }
     let threshold = d_int;
+    let boundary_set: std::collections::BTreeSet<usize> = boundaries.iter().copied().collect();
     let mut prev = vec![0.0_f64; m + 1];
     let mut curr = vec![0.0_f64; m + 1];
     for i in 0..=n {
         for j in 0..=m {
-            let inside = ((i * m) as i64 - (j * n) as i64).abs() < threshold;
+            if i == 0 && j == 0 {
+                curr[j] = 1.0;
+                continue;
+            }
+            // The band constraint applies only at distinct-value
+            // boundaries (prefix sums of the pooled sample).
+            let inside = !boundary_set.contains(&(i + j))
+                || ((i * m) as i64 - (j * n) as i64).abs() < threshold;
             let value = if !inside {
                 0.0
-            } else if i == 0 && j == 0 {
-                1.0
             } else {
                 let total = (i + j) as f64;
                 let mut p = 0.0;

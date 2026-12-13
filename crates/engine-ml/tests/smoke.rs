@@ -3406,3 +3406,49 @@ fn streaming_test_windowed_emission() {
     // State after windowed run is untouched (still empty).
     assert!(tester.test().is_err());
 }
+
+#[test]
+fn streaming_ks_exact_with_ties_and_timed_windows() {
+    use engine_ml::{BinarySample, StreamingTest, StreamingTestMethod};
+    // Tied samples: exact grouped DP p-value (brute-force verified 0.657143).
+    let mut tied = StreamingTest::new(StreamingTestMethod::KolmogorovSmirnov);
+    for value in [1.0, 2.0, 2.0, 3.0] {
+        tied.register_sample(BinarySample::new(0, value)).unwrap();
+    }
+    for value in [2.0, 3.0, 4.0, 4.0] {
+        tied.register_sample(BinarySample::new(1, value)).unwrap();
+    }
+    let result = tied.test().unwrap();
+    assert_eq!(result.statistic, 0.5);
+    assert!(
+        (result.p_value - 0.657143).abs() < 1e-6,
+        "p={}",
+        result.p_value
+    );
+
+    // Timed windows: window=2000ms slide=1000ms over batches at t=0,1000,2000,3000.
+    let batches: Vec<(u64, Vec<BinarySample>)> = vec![
+        (
+            0,
+            vec![BinarySample::new(0, 1.0), BinarySample::new(1, 9.0)],
+        ),
+        (
+            1000,
+            vec![BinarySample::new(0, 2.0), BinarySample::new(1, 8.0)],
+        ),
+        (
+            2000,
+            vec![BinarySample::new(0, 3.0), BinarySample::new(1, 7.0)],
+        ),
+        (
+            3000,
+            vec![BinarySample::new(0, 4.0), BinarySample::new(1, 6.0)],
+        ),
+    ];
+    let tester = StreamingTest::new(StreamingTestMethod::KolmogorovSmirnov);
+    let results = tester.run_timed_windows(&batches, 2000, 1000).unwrap();
+    // t=1000 window has <2 samples per group (skipped); t=2000 is the
+    // peace-period emission (dropped); t=3000 is kept.
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].statistic, 1.0);
+}
