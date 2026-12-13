@@ -1063,6 +1063,57 @@ fn write_vertex_checkpoint<V>(
     Ok(())
 }
 
+impl<V: Clone> Graph<V, f64> {
+    /// Spark `GraphOps.shortestPaths`: for each vertex, the minimum
+    /// distance from every landmark (following edge direction), as a
+    /// map containing only reachable landmarks. Edge attributes are
+    /// the weights and are assumed non-negative, as in GraphX.
+    /// Landmarks not present in the graph contribute no distances.
+    pub fn shortest_paths(
+        &self,
+        landmarks: &[VertexId],
+    ) -> Graph<BTreeMap<VertexId, f64>, f64> {
+        let mut distances: BTreeMap<VertexId, BTreeMap<VertexId, f64>> =
+            self.vertices.keys().map(|&id| (id, BTreeMap::new())).collect();
+        for &landmark in landmarks {
+            if !self.vertices.contains_key(&landmark) {
+                continue;
+            }
+            let mut dist: BTreeMap<VertexId, f64> =
+                self.vertices.keys().map(|&id| (id, f64::INFINITY)).collect();
+            dist.insert(landmark, 0.0);
+            // Bellman-Ford style relaxation to fixpoint, mirroring the
+            // Pregel computation GraphX runs.
+            for _ in 0..self.vertices.len() {
+                let mut changed = false;
+                for edge in &self.edges {
+                    let du = dist[&edge.src_id];
+                    if du.is_finite() {
+                        let candidate = du + edge.attr;
+                        let entry = dist.get_mut(&edge.dst_id).expect("validated destination");
+                        if candidate < *entry {
+                            *entry = candidate;
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            for (&vertex, &d) in &dist {
+                if d.is_finite() {
+                    distances
+                        .get_mut(&vertex)
+                        .expect("known vertex")
+                        .insert(landmark, d);
+                }
+            }
+        }
+        self.map_vertices(|id, _attr| distances.get(&id).cloned().unwrap_or_default())
+    }
+}
+
 /// Local `VertexRDD` representation: the graph's vertex attributes as a
 /// partitioned-by-id collection (Spark GraphX `VertexRDD` analogue).
 /// Values are materialized locally; there is no RDD lineage or

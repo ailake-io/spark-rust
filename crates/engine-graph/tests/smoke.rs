@@ -409,3 +409,29 @@ fn vertex_rdd_diff_with_cross_type_and_recompute() {
     mapped.recompute();
     assert!(counter.get() > after_first);
 }
+
+#[test]
+fn shortest_paths_matches_hand_computed_distances() {
+    use engine_graph::{Edge, Graph};
+    use std::collections::BTreeMap;
+    let graph = Graph::try_new(
+        [(0, ()), (1, ()), (2, ()), (3, ())],
+        vec![
+            Edge::new(0, 1, 1.0),
+            Edge::new(1, 2, 2.0),
+            Edge::new(0, 2, 5.0),
+            Edge::new(2, 3, 1.0),
+            Edge::new(3, 1, 0.5),
+        ],
+    )
+    .unwrap();
+    let result = graph.shortest_paths(&[0, 3, 99]);
+    let expected: BTreeMap<i64, BTreeMap<i64, f64>> = BTreeMap::from([
+        (0, BTreeMap::from([(0, 0.0)])),
+        (1, BTreeMap::from([(0, 1.0), (3, 0.5)])),
+        (2, BTreeMap::from([(0, 3.0), (3, 2.5)])),
+        (3, BTreeMap::from([(0, 4.0), (3, 0.0)])),
+    ]);
+    assert_eq!(result.vertices(), &expected);
+    assert_eq!(result.edge_count(), graph.edge_count());
+}

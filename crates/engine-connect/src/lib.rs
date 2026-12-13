@@ -1061,7 +1061,7 @@ impl ConnectSession {
                     .as_ref()
                     .ok_or_else(|| {
                         ConnectError::UnsupportedPlan(
-                            "registered Python UDTF has no return type".into(),
+                            "registered Python UDTF has no return type (dynamic analyze() return types are not resolved server-side; Spark 4.3.0 Connect clients block analyze() for Arrow UDTFs, SPARK-53286)".into(),
                         )
                     })
                     .and_then(connect_data_type)?;
