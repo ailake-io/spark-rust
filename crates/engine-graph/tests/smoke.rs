@@ -369,3 +369,43 @@ fn vertex_rdd_lazy_lineage_recomputes_after_unpersist() {
     assert!(counter.get() > after_cache);
     assert_eq!(mapped.lineage(), ["VertexRDD", "mapValues"]);
 }
+
+#[test]
+fn vertex_rdd_diff_with_cross_type_and_recompute() {
+    let a = engine_graph::VertexRDD::from_map(BTreeMap::from([(1, 10_i64), (2, 20), (3, 30)]));
+    let b = engine_graph::VertexRDD::from_map(BTreeMap::from([
+        (1, "10".to_string()),
+        (2, "99".to_string()),
+        (4, "40".to_string()),
+    ]));
+    let diff = a.diff_with(&b, |x, y| x.to_string() == *y);
+    let rendered: Vec<(i64, (Option<i64>, Option<String>))> = diff
+        .iter()
+        .map(|(id, (x, y))| (*id, (x.clone(), y.clone())))
+        .collect();
+    assert_eq!(
+        rendered,
+        [
+            (2, (Some(20), Some("99".to_string()))),
+            (3, (Some(30), None)),
+            (4, (None, Some("40".to_string()))),
+        ]
+    );
+
+    // recompute() forces lineage re-evaluation even when cached.
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let counter = Rc::new(Cell::new(0_usize));
+    let cloned = counter.clone();
+    let mapped = a.map_values(move |_id, value| {
+        cloned.set(cloned.get() + 1);
+        *value
+    });
+    mapped.cache();
+    assert_eq!(mapped.count(), 3);
+    let after_first = counter.get();
+    assert_eq!(mapped.count(), 3);
+    assert_eq!(counter.get(), after_first);
+    mapped.recompute();
+    assert!(counter.get() > after_first);
+}

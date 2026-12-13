@@ -1509,3 +1509,45 @@ impl<E> EdgeRDD<E> {
         total_replicas as f64 / num_vertices as f64
     }
 }
+
+impl<V: Clone> VertexRDD<V> {
+    /// Cross-type diff with a caller-supplied equality predicate
+    /// (Spark's `VertexRDD.diff` for differing value types).
+    pub fn diff_with<W, F>(
+        &self,
+        other: &VertexRDD<W>,
+        eq: F,
+    ) -> Vec<(VertexId, (Option<V>, Option<W>))>
+    where
+        W: Clone + 'static,
+        V: 'static,
+        F: Fn(&V, &W) -> bool,
+    {
+        let mine = self.materialize_owned();
+        let theirs = other.materialize_owned();
+        let mut ids: std::collections::BTreeSet<VertexId> = std::collections::BTreeSet::new();
+        ids.extend(mine.keys().copied());
+        ids.extend(theirs.keys().copied());
+        let mut out = Vec::new();
+        for id in ids {
+            let a = mine.get(&id).cloned();
+            let b = theirs.get(&id).cloned();
+            let differs = match (&a, &b) {
+                (Some(x), Some(y)) => !eq(x, y),
+                _ => true,
+            };
+            if differs {
+                out.push((id, (a, b)));
+            }
+        }
+        out
+    }
+
+    /// Force recomputation through the lineage now (Spark `RDD`
+    /// recompute action): drops any memo and re-materializes.
+    pub fn recompute(&self) -> &Self {
+        *self.memo.borrow_mut() = None;
+        let _ = self.materialize_owned();
+        self
+    }
+}

@@ -2198,7 +2198,12 @@ impl ConnectSession {
             session: &ConnectSession,
             sql: &str,
         ) -> Result<(Arc<Schema>, Vec<Vec<serde_json::Value>>), ConnectError> {
-            let query = session.sql.sql(sql).await.map_err(ConnectError::Sql)?;
+            // Nested UDTF calls inside TABLE subqueries recurse through the
+            // same interception (the subquery text is strictly smaller).
+            let query = match Box::pin(session.try_run_registered_udtf_sql(sql)).await? {
+                Some(nested) => nested,
+                None => session.sql.sql(sql).await.map_err(ConnectError::Sql)?,
+            };
             let schema = query.arrow_schema();
             let batches = query.collect().await.map_err(ConnectError::Sql)?;
             let mut rows = Vec::new();
