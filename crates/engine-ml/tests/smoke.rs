@@ -3074,3 +3074,87 @@ fn rformula_dataframe_stage_end_to_end() {
         ]
     );
 }
+
+#[test]
+fn png16_decoding_matches_spark_probe() {
+    use engine_ml::read_png;
+    // Grayscale 16-bit: Spark/OpenCV surfaces the low byte per sample.
+    let gray = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/png16_gray_4_3_0/image.png"
+    ))
+    .unwrap();
+    let decoded = read_png(Some("gray16.png".to_string()), &gray).unwrap();
+    assert_eq!(
+        (
+            decoded.width,
+            decoded.height,
+            decoded.n_channels,
+            decoded.mode
+        ),
+        (6, 1, 1, 0)
+    );
+    assert_eq!(decoded.data, [0x02, 0x04, 0x00, 0xff, 0x80, 0x34]);
+
+    // RGB 16-bit: rescaled round(v*255/65535), BGR order.
+    let rgb = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/png16_rgb_4_3_0/image.png"
+    ))
+    .unwrap();
+    let decoded = read_png(Some("rgb16.png".to_string()), &rgb).unwrap();
+    assert_eq!(
+        (
+            decoded.width,
+            decoded.height,
+            decoded.n_channels,
+            decoded.mode
+        ),
+        (1, 1, 3, 16)
+    );
+    assert_eq!(decoded.data, [0x80, 0x01, 0xfe]);
+}
+
+#[test]
+fn jpeg_progressive_decode_matches_ffmpeg_reference() {
+    use engine_ml::read_image;
+    let jpg = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/jpeg_prog_4_3_0/image.jpg"
+    ))
+    .unwrap();
+    let expected_rgb = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/jpeg_prog_4_3_0/expected_rgb.raw"
+    ))
+    .unwrap();
+    let decoded = read_image(Some("prog.jpg".to_string()), &jpg).unwrap();
+    assert_eq!(
+        (
+            decoded.width,
+            decoded.height,
+            decoded.n_channels,
+            decoded.mode
+        ),
+        (16, 16, 3, 16)
+    );
+    assert_eq!(decoded.data.len(), expected_rgb.len());
+    for pixel in 0..decoded.width as usize * decoded.height as usize {
+        let (b, g, r) = (
+            decoded.data[pixel * 3],
+            decoded.data[pixel * 3 + 1],
+            decoded.data[pixel * 3 + 2],
+        );
+        let (er, eg, eb) = (
+            expected_rgb[pixel * 3],
+            expected_rgb[pixel * 3 + 1],
+            expected_rgb[pixel * 3 + 2],
+        );
+        assert!(
+            (r as i32 - er as i32).abs() <= 4
+                && (g as i32 - eg as i32).abs() <= 4
+                && (b as i32 - eb as i32).abs() <= 4,
+            "pixel {pixel}: got rgb({r},{g},{b}) expected rgb({er},{eg},{eb})"
+        );
+    }
+}

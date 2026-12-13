@@ -197,10 +197,15 @@ pub fn read_png(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Image
     if !seen_ihdr {
         return Err(ImageSchemaError::Corrupt("missing IHDR".to_string()));
     }
-    if bit_depth != 8 {
+    if bit_depth != 8 && bit_depth != 16 {
         return Err(ImageSchemaError::UnsupportedFormat(format!(
-            "PNG bit depth {bit_depth} (only 8-bit supported)"
+            "PNG bit depth {bit_depth} (only 8-bit and 16-bit supported)"
         )));
+    }
+    if bit_depth == 16 && color_type == 3 {
+        return Err(ImageSchemaError::UnsupportedFormat(
+            "16-bit palette PNG is invalid".to_string(),
+        ));
     }
     if interlaced != 0 {
         return Err(ImageSchemaError::UnsupportedFormat(
@@ -226,7 +231,8 @@ pub fn read_png(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Image
         .map_err(|e| ImageSchemaError::Corrupt(format!("IDAT inflate failed: {e}")))?;
     let width_usize = width as usize;
     let height_usize = height as usize;
-    let stride = width_usize * in_channels;
+    let bytes_per_sample = (bit_depth / 8) as usize;
+    let stride = width_usize * in_channels * bytes_per_sample;
     if raw.len() < height_usize * (stride + 1) {
         return Err(ImageSchemaError::Corrupt(
             "short decompressed data".to_string(),
@@ -234,7 +240,7 @@ pub fn read_png(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Image
     }
     // Undo scanline filters (None/Sub/Up/Average/Paeth), bpp = bytes per pixel.
     let mut pixels = vec![0_u8; height_usize * stride];
-    let bpp = in_channels;
+    let bpp = in_channels * bytes_per_sample;
     for y in 0..height_usize {
         let row_start = y * (stride + 1);
         let filter = raw[row_start];
@@ -271,6 +277,27 @@ pub fn read_png(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Image
             pixels[dst_start + x] = src[x].wrapping_add(predictor);
         }
     }
+    // 16-bit samples: Spark/OpenCV presents grayscale via the low byte and
+    // color via a 16->8 rescale (round(v * 255 / 65535)).
+    let pixels = if bit_depth == 16 {
+        let mut out = Vec::with_capacity(pixels.len() / 2);
+        match color_type {
+            0 | 4 => {
+                for pair in pixels.chunks_exact(2) {
+                    out.push(pair[1]);
+                }
+            }
+            _ => {
+                for pair in pixels.chunks_exact(2) {
+                    let value = u16::from_be_bytes([pair[0], pair[1]]) as u32;
+                    out.push(((value * 255 + 32767) / 65535) as u8);
+                }
+            }
+        }
+        out
+    } else {
+        pixels
+    };
     // Convert to OpenCV/Spark channel order and count.
     let (n_channels, data) = match color_type {
         0 => (1, pixels),
@@ -526,6 +553,9 @@ struct JpegComponent {
     plane: Vec<u8>,
     plane_w: usize,
     plane_h: usize,
+    coeffs: Vec<i32>,
+    blocks_w: usize,
+    blocks_h: usize,
 }
 
 fn idct_block(coeffs: &[f32; 64], out: &mut [u8; 64]) {
@@ -560,19 +590,18 @@ fn idct_block(coeffs: &[f32; 64], out: &mut [u8; 64]) {
     }
 }
 
-fn decode_block(
+fn decode_block_seq(
     reader: &mut BitReader,
     dc_table: &HuffTable,
     ac_table: &HuffTable,
-    component: &mut JpegComponent,
-    quant: &[u16; 64],
-    block_origin: (usize, usize),
+    comp: &mut JpegComponent,
+    block_idx: usize,
 ) -> Result<(), ImageSchemaError> {
     let category = reader.decode(dc_table)? as u32;
     let diff = reader.receive_extend(category)?;
-    component.dc_pred += diff;
-    let mut coeffs = [0.0_f32; 64];
-    coeffs[0] = (component.dc_pred * quant[0] as i32) as f32;
+    comp.dc_pred += diff;
+    let base = block_idx * 64;
+    comp.coeffs[base] = comp.dc_pred;
     let mut k = 1_usize;
     while k < 64 {
         let rs = reader.decode(ac_table)?;
@@ -592,27 +621,337 @@ fn decode_block(
             ));
         }
         let value = reader.receive_extend(size)?;
-        let raster = ZIGZAG[k];
-        coeffs[raster] = (value * quant[raster] as i32) as f32;
+        comp.coeffs[base + ZIGZAG[k]] = value;
         k += 1;
     }
-    let mut block = [0_u8; 64];
-    idct_block(&coeffs, &mut block);
-    let (bx, by) = block_origin;
-    for y in 0..8 {
-        for x in 0..8 {
-            let px = bx + x;
-            let py = by + y;
-            if px < component.plane_w && py < component.plane_h {
-                component.plane[py * component.plane_w + px] = block[y * 8 + x];
+    Ok(())
+}
+
+fn refine_coeff_bit(
+    reader: &mut BitReader,
+    coeff: &mut i32,
+    al: u32,
+) -> Result<(), ImageSchemaError> {
+    let bit = reader.bit()?;
+    let p1 = 1_i32 << al;
+    if bit == 1 && (*coeff & p1) == 0 {
+        if *coeff >= 0 {
+            *coeff += p1;
+        } else {
+            *coeff -= p1;
+        }
+    }
+    Ok(())
+}
+
+struct ScanSpec {
+    comp_indexes: Vec<usize>,
+    ss: usize,
+    se: usize,
+    ah: u32,
+    al: u32,
+}
+
+/// Block visit order for a scan: MCU-interleaved for multi-component
+/// scans, plain raster for single-component scans. Returns
+/// `(component_index, block_index)` in decode order. Restart boundaries
+/// occur every `restart_interval` units of the returned sequence
+/// (MCUs for interleaved scans, blocks for single-component scans) —
+/// callers track the counter against this sequence length grouping:
+/// for interleaved scans the counter increments per MCU, which the
+/// caller handles by grouping on the fly instead of using this list
+/// directly for restarts. To keep restart handling exact, scans are
+/// driven by the generator closures below rather than this helper for
+/// the interleaved case.
+fn raster_blocks(comp: &JpegComponent) -> Vec<usize> {
+    (0..comp.blocks_w * comp.blocks_h).collect()
+}
+
+fn decode_dc_scan(
+    reader: &mut BitReader,
+    components: &mut [JpegComponent],
+    scan: &ScanSpec,
+    dc_tables: &std::collections::HashMap<usize, HuffTable>,
+    restart_interval: usize,
+    width: usize,
+    height: usize,
+) -> Result<(), ImageSchemaError> {
+    // Reset predictors at scan start (each scan is a fresh entropy stream).
+    for &ci in &scan.comp_indexes {
+        components[ci].dc_pred = 0;
+    }
+    let mut restart_counter = 0_u8;
+    let mut since_restart = 0_usize;
+    let check_restart = |reader: &mut BitReader,
+                         since_restart: &mut usize,
+                         restart_counter: &mut u8|
+     -> Result<(), ImageSchemaError> {
+        if restart_interval > 0 && *since_restart == restart_interval {
+            reader.expect_restart(*restart_counter)?;
+            *restart_counter = (*restart_counter + 1) % 8;
+            *since_restart = 0;
+        }
+        Ok(())
+    };
+    if scan.comp_indexes.len() == 1 {
+        let ci = scan.comp_indexes[0];
+        let dc_table = dc_tables.get(&components[ci].dc_table).ok_or_else(|| {
+            ImageSchemaError::Corrupt(format!(
+                "missing DC Huffman table {}",
+                components[ci].dc_table
+            ))
+        })?;
+        for block in raster_blocks(&components[ci]) {
+            check_restart(reader, &mut since_restart, &mut restart_counter)?;
+            since_restart += 1;
+            let base = block * 64;
+            if scan.ah == 0 {
+                let category = reader.decode(dc_table)? as u32;
+                let diff = reader.receive_extend(category)?;
+                components[ci].dc_pred += diff << scan.al;
+                components[ci].coeffs[base] = components[ci].dc_pred;
+            } else {
+                let mut coeff = components[ci].coeffs[base];
+                refine_coeff_bit(reader, &mut coeff, scan.al)?;
+                components[ci].coeffs[base] = coeff;
+            }
+        }
+        return Ok(());
+    }
+    // Interleaved DC scan: MCU order over the scan components.
+    let h_max = scan
+        .comp_indexes
+        .iter()
+        .map(|&ci| components[ci].h)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let v_max = scan
+        .comp_indexes
+        .iter()
+        .map(|&ci| components[ci].v)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let mcus_x = (width + h_max * 8 - 1) / (h_max * 8);
+    let mcus_y = (height + v_max * 8 - 1) / (v_max * 8);
+    for mcu_y in 0..mcus_y {
+        for mcu_x in 0..mcus_x {
+            check_restart(reader, &mut since_restart, &mut restart_counter)?;
+            since_restart += 1;
+            for &ci in &scan.comp_indexes {
+                let dc_table = dc_tables.get(&components[ci].dc_table).ok_or_else(|| {
+                    ImageSchemaError::Corrupt(format!(
+                        "missing DC Huffman table {}",
+                        components[ci].dc_table
+                    ))
+                })?;
+                let (ch, cv, bw) = (components[ci].h, components[ci].v, components[ci].blocks_w);
+                for vy in 0..cv {
+                    for hx in 0..ch {
+                        let block = (mcu_y * cv + vy) * bw + (mcu_x * ch + hx);
+                        let base = block * 64;
+                        if scan.ah == 0 {
+                            let category = reader.decode(dc_table)? as u32;
+                            let diff = reader.receive_extend(category)?;
+                            components[ci].dc_pred += diff << scan.al;
+                            components[ci].coeffs[base] = components[ci].dc_pred;
+                        } else {
+                            let mut coeff = components[ci].coeffs[base];
+                            refine_coeff_bit(reader, &mut coeff, scan.al)?;
+                            components[ci].coeffs[base] = coeff;
+                        }
+                    }
+                }
             }
         }
     }
     Ok(())
 }
 
-/// Decode a baseline sequential Huffman JPEG (SOF0/SOF1) the way
-/// Spark/OpenCV presents it: grayscale as-is, color as BGR bytes.
+fn decode_ac_first_scan(
+    reader: &mut BitReader,
+    comp: &mut JpegComponent,
+    ac_table: &HuffTable,
+    scan: &ScanSpec,
+    restart_interval: usize,
+) -> Result<(), ImageSchemaError> {
+    let mut eobrun: u32 = 0;
+    let mut restart_counter = 0_u8;
+    let mut since_restart = 0_usize;
+    for block in raster_blocks(comp) {
+        if restart_interval > 0 && since_restart == restart_interval {
+            reader.expect_restart(restart_counter)?;
+            restart_counter = (restart_counter + 1) % 8;
+            since_restart = 0;
+            eobrun = 0;
+        }
+        since_restart += 1;
+        if eobrun > 0 {
+            eobrun -= 1;
+            continue;
+        }
+        let base = block * 64;
+        let mut k = scan.ss;
+        while k <= scan.se {
+            let rs = reader.decode(ac_table)?;
+            let run = (rs >> 4) as usize;
+            let size = (rs & 0x0f) as u32;
+            if size == 0 {
+                if run < 15 {
+                    eobrun = ((1_u32 << run) + if run > 0 { reader.bits(run as u32)? } else { 0 })
+                        .saturating_sub(1);
+                    break;
+                }
+                k += 16;
+                continue;
+            }
+            k += run;
+            if k > scan.se {
+                return Err(ImageSchemaError::Corrupt(
+                    "AC coefficient run overflow".to_string(),
+                ));
+            }
+            // AC first scan: the full right-shifted value is transmitted;
+            // successive-approximation scans later refine the low bits.
+            let value = reader.receive_extend(size)?;
+            comp.coeffs[base + ZIGZAG[k]] = value << scan.al;
+            k += 1;
+        }
+    }
+    Ok(())
+}
+
+fn decode_ac_refine_scan(
+    reader: &mut BitReader,
+    comp: &mut JpegComponent,
+    ac_table: &HuffTable,
+    scan: &ScanSpec,
+    restart_interval: usize,
+) -> Result<(), ImageSchemaError> {
+    let mut eobrun: u32 = 0;
+    let mut restart_counter = 0_u8;
+    let mut since_restart = 0_usize;
+    for block in raster_blocks(comp) {
+        if restart_interval > 0 && since_restart == restart_interval {
+            reader.expect_restart(restart_counter)?;
+            restart_counter = (restart_counter + 1) % 8;
+            since_restart = 0;
+            eobrun = 0;
+        }
+        since_restart += 1;
+        let base = block * 64;
+        let mut k = scan.ss;
+        if eobrun == 0 {
+            while k <= scan.se {
+                let rs = reader.decode(ac_table)?;
+                let run = (rs >> 4) as usize;
+                let size = (rs & 0x0f) as u32;
+                if size == 0 {
+                    if run < 15 {
+                        eobrun = ((1_u32 << run)
+                            + if run > 0 { reader.bits(run as u32)? } else { 0 })
+                        .saturating_sub(1);
+                        break;
+                    }
+                    // ZRL: refine the next 16 coefficients.
+                    for _ in 0..16 {
+                        if k > scan.se {
+                            break;
+                        }
+                        let idx = base + ZIGZAG[k];
+                        if comp.coeffs[idx] != 0 {
+                            let mut coeff = comp.coeffs[idx];
+                            refine_coeff_bit(reader, &mut coeff, scan.al)?;
+                            comp.coeffs[idx] = coeff;
+                        }
+                        k += 1;
+                    }
+                    continue;
+                }
+                if size != 1 {
+                    return Err(ImageSchemaError::Corrupt(
+                        "invalid AC refinement symbol size".to_string(),
+                    ));
+                }
+                let sign_bit = reader.bit()?;
+                // Skip `run` zero coefficients (refining nonzero ones along
+                // the way), then place the new nonzero coefficient.
+                let mut remaining = run as i32;
+                loop {
+                    if k > scan.se {
+                        return Err(ImageSchemaError::Corrupt(
+                            "AC refinement run overflow".to_string(),
+                        ));
+                    }
+                    let idx = base + ZIGZAG[k];
+                    if comp.coeffs[idx] != 0 {
+                        let mut coeff = comp.coeffs[idx];
+                        refine_coeff_bit(reader, &mut coeff, scan.al)?;
+                        comp.coeffs[idx] = coeff;
+                    } else if remaining == 0 {
+                        comp.coeffs[idx] = if sign_bit == 1 {
+                            1_i32 << scan.al
+                        } else {
+                            -(1_i32 << scan.al)
+                        };
+                        k += 1;
+                        break;
+                    } else {
+                        remaining -= 1;
+                    }
+                    k += 1;
+                }
+            }
+        }
+        // Refine any remaining coefficients in this block.
+        while k <= scan.se {
+            let idx = base + ZIGZAG[k];
+            if comp.coeffs[idx] != 0 {
+                let mut coeff = comp.coeffs[idx];
+                refine_coeff_bit(reader, &mut coeff, scan.al)?;
+                comp.coeffs[idx] = coeff;
+            }
+            k += 1;
+        }
+        if eobrun > 0 {
+            eobrun -= 1;
+        }
+    }
+    Ok(())
+}
+
+fn collect_entropy(
+    bytes: &[u8],
+    start: usize,
+) -> Result<(std::rc::Rc<Vec<EntropyItem>>, usize), ImageSchemaError> {
+    let mut items: Vec<EntropyItem> = Vec::new();
+    let mut i = start;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte == 0xff {
+            if i + 1 >= bytes.len() {
+                break;
+            }
+            let next = bytes[i + 1];
+            if next == 0x00 {
+                items.push(EntropyItem::Byte(0xff));
+                i += 2;
+                continue;
+            }
+            if (0xd0..=0xd7).contains(&next) {
+                items.push(EntropyItem::Restart(next - 0xd0));
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        items.push(EntropyItem::Byte(byte));
+        i += 1;
+    }
+    Ok((std::rc::Rc::new(items), i))
+}
+
 pub fn decode_jpeg(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, ImageSchemaError> {
     if !bytes.starts_with(&[0xff, 0xd8]) {
         return Err(ImageSchemaError::Corrupt("missing JPEG SOI".to_string()));
@@ -624,13 +963,12 @@ pub fn decode_jpeg(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Im
     let mut ac_tables: std::collections::HashMap<usize, HuffTable> =
         std::collections::HashMap::new();
     let mut restart_interval: usize = 0;
-    let mut sof: Option<(i32, i32, Vec<JpegComponent>)> = None;
+    let mut adobe_transform: Option<u8> = None;
+    let mut sof: Option<(i32, i32, Vec<JpegComponent>, bool)> = None;
     let mut pos = 2_usize;
     loop {
         if pos >= bytes.len() {
-            return Err(ImageSchemaError::Corrupt(
-                "truncated JPEG before SOS".to_string(),
-            ));
+            break;
         }
         if bytes[pos] != 0xff {
             return Err(ImageSchemaError::Corrupt(format!(
@@ -649,11 +987,7 @@ pub fn decode_jpeg(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Im
         pos += 1;
         match marker {
             0xd8 => continue,
-            0xd9 => {
-                return Err(ImageSchemaError::Corrupt(
-                    "JPEG ended before start of scan".to_string(),
-                ));
-            }
+            0xd9 => break,
             0x01 | 0xd0..=0xd7 => continue,
             _ => {}
         }
@@ -676,15 +1010,13 @@ pub fn decode_jpeg(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Im
                     let precision = segment[off] >> 4;
                     let table_id = (segment[off] & 0x0f) as usize;
                     off += 1;
-                    // DQT entries are stored in zigzag order; remap to
-                    // raster order so dequantization can index by raster.
                     let mut table = [0_u16; 64];
                     if precision == 0 {
                         if off + 64 > segment.len() {
                             return Err(ImageSchemaError::Corrupt("short DQT".to_string()));
                         }
-                        for (k, value) in segment[off..off + 64].iter().enumerate() {
-                            table[ZIGZAG[k]] = u16::from(*value);
+                        for k in 0..64 {
+                            table[ZIGZAG[k]] = u16::from(segment[off + k]);
                         }
                         off += 64;
                     } else {
@@ -731,7 +1063,14 @@ pub fn decode_jpeg(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Im
                     restart_interval = u16::from_be_bytes([segment[0], segment[1]]) as usize;
                 }
             }
-            0xc0 | 0xc1 => {
+            0xee => {
+                // Adobe APP14: "Adobe" + version/flags + transform byte.
+                if segment.len() >= 12 && &segment[0..5] == b"Adobe" {
+                    adobe_transform = Some(segment[11]);
+                }
+            }
+            0xc0 | 0xc1 | 0xc2 => {
+                let progressive = marker == 0xc2;
                 if segment.len() < 6 {
                     return Err(ImageSchemaError::Corrupt("short SOF".to_string()));
                 }
@@ -764,159 +1103,244 @@ pub fn decode_jpeg(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Im
                         plane: Vec::new(),
                         plane_w: 0,
                         plane_h: 0,
+                        coeffs: Vec::new(),
+                        blocks_w: 0,
+                        blocks_h: 0,
                     });
                 }
-                sof = Some((width, height, comps));
+                let h_max = comps.iter().map(|c| c.h).max().unwrap_or(1).max(1);
+                let v_max = comps.iter().map(|c| c.v).max().unwrap_or(1).max(1);
+                let width_usize = width.max(0) as usize;
+                let height_usize = height.max(0) as usize;
+                for comp in &mut comps {
+                    if comp.h == 0 || comp.v == 0 {
+                        return Err(ImageSchemaError::Corrupt(
+                            "zero sampling factor".to_string(),
+                        ));
+                    }
+                    comp.blocks_w = (width_usize * comp.h + h_max - 1) / h_max;
+                    comp.blocks_h = (height_usize * comp.v + v_max - 1) / v_max;
+                    comp.blocks_w = (comp.blocks_w + 7) / 8;
+                    comp.blocks_h = (comp.blocks_h + 7) / 8;
+                    comp.coeffs = vec![0; comp.blocks_w * comp.blocks_h * 64];
+                    comp.plane_w = comp.blocks_w * 8;
+                    comp.plane_h = comp.blocks_h * 8;
+                    comp.plane = vec![0_u8; comp.plane_w * comp.plane_h];
+                }
+                sof = Some((width, height, comps, progressive));
             }
-            0xc2 | 0xc3 | 0xc5..=0xcf => {
+            0xc3 | 0xc5..=0xcf => {
                 return Err(ImageSchemaError::UnsupportedFormat(format!(
-                    "JPEG frame type 0x{marker:02x} (only baseline Huffman SOF0/SOF1 supported)"
+                    "JPEG frame type 0x{marker:02x} (only Huffman SOF0/SOF1/SOF2 supported)"
                 )));
             }
             0xda => {
-                let Some((width, height, comps)) = sof.take() else {
+                let Some((width, height, mut comps, progressive)) = sof.take() else {
                     return Err(ImageSchemaError::Corrupt("SOS before SOF".to_string()));
                 };
-                return decode_entropy(
-                    bytes,
-                    pos,
-                    width,
-                    height,
-                    comps,
-                    &quant_tables,
-                    &dc_tables,
-                    &ac_tables,
-                    restart_interval,
-                    origin,
+                if segment.is_empty() {
+                    return Err(ImageSchemaError::Corrupt("short SOS".to_string()));
+                }
+                let scan_count = segment[0] as usize;
+                if segment.len() < 1 + scan_count * 2 + 3 {
+                    return Err(ImageSchemaError::Corrupt("short SOS".to_string()));
+                }
+                let ss = segment[1 + scan_count * 2] as usize;
+                let se = segment[2 + scan_count * 2] as usize;
+                let ah_al = segment[3 + scan_count * 2];
+                let mut scan_indexes = Vec::with_capacity(scan_count);
+                for i in 0..scan_count {
+                    let id = segment[1 + i * 2];
+                    let tables = segment[2 + i * 2];
+                    let index = comps.iter().position(|c| c.id == id).ok_or_else(|| {
+                        ImageSchemaError::Corrupt(format!("SOS component {id} not in frame"))
+                    })?;
+                    comps[index].dc_table = (tables >> 4) as usize;
+                    comps[index].ac_table = (tables & 0x0f) as usize;
+                    scan_indexes.push(index);
+                }
+                let scan = ScanSpec {
+                    comp_indexes: scan_indexes,
+                    ss,
+                    se,
+                    ah: (ah_al >> 4) as u32,
+                    al: (ah_al & 0x0f) as u32,
+                };
+                eprintln!(
+                    "SCAN ss={} se={} ah={} al={} comps={:?}",
+                    ss, se, scan.ah, scan.al, scan.comp_indexes
                 );
+                let entropy_start = pos + length;
+                let (items, next_pos) = collect_entropy(bytes, entropy_start)?;
+                let mut reader = BitReader::new(items);
+                if !progressive {
+                    if scan.ss != 0 || scan.se != 63 || scan.ah != 0 || scan.al != 0 {
+                        return Err(ImageSchemaError::Corrupt(
+                            "sequential scan with non-default spectral parameters".to_string(),
+                        ));
+                    }
+                    decode_sequential_scan(
+                        &mut reader,
+                        &mut comps,
+                        &scan,
+                        &dc_tables,
+                        &ac_tables,
+                        restart_interval,
+                        width.max(0) as usize,
+                        height.max(0) as usize,
+                    )?;
+                } else if scan.ss == 0 {
+                    decode_dc_scan(
+                        &mut reader,
+                        &mut comps,
+                        &scan,
+                        &dc_tables,
+                        restart_interval,
+                        width.max(0) as usize,
+                        height.max(0) as usize,
+                    )?;
+                } else {
+                    if scan.comp_indexes.len() != 1 {
+                        return Err(ImageSchemaError::UnsupportedFormat(
+                            "progressive AC scans must be single-component".to_string(),
+                        ));
+                    }
+                    let ci = scan.comp_indexes[0];
+                    let ac_table = ac_tables.get(&comps[ci].ac_table).ok_or_else(|| {
+                        ImageSchemaError::Corrupt(format!(
+                            "missing AC Huffman table {}",
+                            comps[ci].ac_table
+                        ))
+                    })?;
+                    if scan.ah == 0 {
+                        decode_ac_first_scan(
+                            &mut reader,
+                            &mut comps[ci],
+                            ac_table,
+                            &scan,
+                            restart_interval,
+                        )?;
+                    } else {
+                        decode_ac_refine_scan(
+                            &mut reader,
+                            &mut comps[ci],
+                            ac_table,
+                            &scan,
+                            restart_interval,
+                        )?;
+                    }
+                }
+                sof = Some((width, height, comps, progressive));
+                pos = next_pos;
+                continue;
             }
             _ => {}
         }
         pos += length;
     }
+    let Some((width, height, comps, _progressive)) = sof else {
+        return Err(ImageSchemaError::Corrupt(
+            "JPEG ended before start of scan".to_string(),
+        ));
+    };
+    finish_image(comps, &quant_tables, width, height, adobe_transform, origin)
 }
 
-fn decode_entropy(
-    bytes: &[u8],
-    pos: usize,
-    width: i32,
-    height: i32,
-    mut components: Vec<JpegComponent>,
-    quant_tables: &std::collections::HashMap<usize, [u16; 64]>,
+fn decode_sequential_scan(
+    reader: &mut BitReader,
+    components: &mut [JpegComponent],
+    scan: &ScanSpec,
     dc_tables: &std::collections::HashMap<usize, HuffTable>,
     ac_tables: &std::collections::HashMap<usize, HuffTable>,
     restart_interval: usize,
-    origin: Option<String>,
-) -> Result<ImageData, ImageSchemaError> {
-    if pos + 2 > bytes.len() {
-        return Err(ImageSchemaError::Corrupt("truncated SOS".to_string()));
-    }
-    let length = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
-    if length < 4 || pos + length > bytes.len() {
-        return Err(ImageSchemaError::Corrupt(
-            "truncated SOS segment".to_string(),
-        ));
-    }
-    let sos = &bytes[pos + 2..pos + length];
-    let scan_count = sos[0] as usize;
-    if sos.len() < 1 + scan_count * 2 + 3 {
-        return Err(ImageSchemaError::Corrupt("short SOS".to_string()));
-    }
-    for i in 0..scan_count {
-        let id = sos[1 + i * 2];
-        let tables = sos[2 + i * 2];
-        if let Some(comp) = components.iter_mut().find(|c| c.id == id) {
-            comp.dc_table = (tables >> 4) as usize;
-            comp.ac_table = (tables & 0x0f) as usize;
-        } else {
-            return Err(ImageSchemaError::Corrupt(format!(
-                "SOS component {id} not in frame"
-            )));
-        }
-    }
-    if scan_count != components.len() {
-        return Err(ImageSchemaError::UnsupportedFormat(
-            "multi-scan JPEG not supported by baseline decoder".to_string(),
-        ));
-    }
-    let entropy_start = pos + length;
-    // Collect entropy stream: unstuff FF00, split at restart/next markers.
-    let mut items: Vec<EntropyItem> = Vec::new();
-    let mut i = entropy_start;
-    while i < bytes.len() {
-        let byte = bytes[i];
-        if byte == 0xff {
-            if i + 1 >= bytes.len() {
-                break;
-            }
-            let next = bytes[i + 1];
-            if next == 0x00 {
-                items.push(EntropyItem::Byte(0xff));
-                i += 2;
-                continue;
-            }
-            if (0xd0..=0xd7).contains(&next) {
-                items.push(EntropyItem::Restart(next - 0xd0));
-                i += 2;
-                continue;
-            }
-            // Any other marker ends the entropy data.
-            break;
-        }
-        items.push(EntropyItem::Byte(byte));
-        i += 1;
-    }
-
+    width: usize,
+    height: usize,
+) -> Result<(), ImageSchemaError> {
     let h_max = components.iter().map(|c| c.h).max().unwrap_or(1).max(1);
     let v_max = components.iter().map(|c| c.v).max().unwrap_or(1).max(1);
-    let width_usize = width.max(0) as usize;
-    let height_usize = height.max(0) as usize;
-    for comp in &mut components {
-        if comp.h == 0 || comp.v == 0 {
-            return Err(ImageSchemaError::Corrupt(
-                "zero sampling factor".to_string(),
-            ));
-        }
-        comp.plane_w = ((width_usize * comp.h + h_max - 1) / h_max + 7) / 8 * 8;
-        comp.plane_h = ((height_usize * comp.v + v_max - 1) / v_max + 7) / 8 * 8;
-        comp.plane = vec![0_u8; comp.plane_w * comp.plane_h];
-    }
-    let mcus_x = (width_usize + h_max * 8 - 1) / (h_max * 8);
-    let mcus_y = (height_usize + v_max * 8 - 1) / (v_max * 8);
-    let mut reader = BitReader::new(std::rc::Rc::new(items));
-    let mut mcu_index = 0_usize;
+    let mcus_x = (width + h_max * 8 - 1) / (h_max * 8);
+    let mcus_y = (height + v_max * 8 - 1) / (v_max * 8);
     let mut restart_counter = 0_u8;
+    let mut since_restart = 0_usize;
+    for comp in components.iter_mut() {
+        comp.dc_pred = 0;
+    }
+    let mut mcu_index = 0_usize;
     for mcu_y in 0..mcus_y {
         for mcu_x in 0..mcus_x {
             if restart_interval > 0 && mcu_index > 0 && mcu_index % restart_interval == 0 {
                 reader.expect_restart(restart_counter)?;
                 restart_counter = (restart_counter + 1) % 8;
-                for comp in &mut components {
+                for comp in components.iter_mut() {
                     comp.dc_pred = 0;
                 }
             }
-            for comp in &mut components {
-                let dc_table = dc_tables.get(&comp.dc_table).ok_or_else(|| {
-                    ImageSchemaError::Corrupt(format!("missing DC Huffman table {}", comp.dc_table))
+            for &ci in &scan.comp_indexes {
+                let dc_table = dc_tables.get(&components[ci].dc_table).ok_or_else(|| {
+                    ImageSchemaError::Corrupt(format!(
+                        "missing DC Huffman table {}",
+                        components[ci].dc_table
+                    ))
                 })?;
-                let ac_table = ac_tables.get(&comp.ac_table).ok_or_else(|| {
-                    ImageSchemaError::Corrupt(format!("missing AC Huffman table {}", comp.ac_table))
+                let ac_table = ac_tables.get(&components[ci].ac_table).ok_or_else(|| {
+                    ImageSchemaError::Corrupt(format!(
+                        "missing AC Huffman table {}",
+                        components[ci].ac_table
+                    ))
                 })?;
-                let quant = quant_tables.get(&comp.quant_table).ok_or_else(|| {
-                    ImageSchemaError::Corrupt(format!("missing quant table {}", comp.quant_table))
-                })?;
-                for vy in 0..comp.v {
-                    for hx in 0..comp.h {
-                        let bx = (mcu_x * comp.h + hx) * 8;
-                        let by = (mcu_y * comp.v + vy) * 8;
-                        decode_block(&mut reader, dc_table, ac_table, comp, quant, (bx, by))?;
+                let (ch, cv, bw) = (components[ci].h, components[ci].v, components[ci].blocks_w);
+                for vy in 0..cv {
+                    for hx in 0..ch {
+                        let block = (mcu_y * cv + vy) * bw + (mcu_x * ch + hx);
+                        decode_block_seq(reader, dc_table, ac_table, &mut components[ci], block)?;
                     }
                 }
             }
             mcu_index += 1;
+            let _ = &mut since_restart;
         }
     }
+    Ok(())
+}
 
+fn finish_image(
+    mut components: Vec<JpegComponent>,
+    quant_tables: &std::collections::HashMap<usize, [u16; 64]>,
+    width: i32,
+    height: i32,
+    adobe_transform: Option<u8>,
+    origin: Option<String>,
+) -> Result<ImageData, ImageSchemaError> {
+    // Dequantize + IDCT coefficient planes into sample planes.
+    for comp in &mut components {
+        let quant = quant_tables.get(&comp.quant_table).ok_or_else(|| {
+            ImageSchemaError::Corrupt(format!("missing quant table {}", comp.quant_table))
+        })?;
+        for block in 0..comp.blocks_w * comp.blocks_h {
+            let base = block * 64;
+            let mut coeffs = [0.0_f32; 64];
+            for i in 0..64 {
+                coeffs[i] = (comp.coeffs[base + i] * quant[i] as i32) as f32;
+            }
+            let mut out = [0_u8; 64];
+            idct_block(&coeffs, &mut out);
+            let bx = (block % comp.blocks_w.max(1)) * 8;
+            let by = (block / comp.blocks_w.max(1)) * 8;
+            for y in 0..8 {
+                for x in 0..8 {
+                    let px = bx + x;
+                    let py = by + y;
+                    if px < comp.plane_w && py < comp.plane_h {
+                        comp.plane[py * comp.plane_w + px] = out[y * 8 + x];
+                    }
+                }
+            }
+        }
+    }
+    let width_usize = width.max(0) as usize;
+    let height_usize = height.max(0) as usize;
+    let h_max = components.iter().map(|c| c.h).max().unwrap_or(1).max(1);
+    let v_max = components.iter().map(|c| c.v).max().unwrap_or(1).max(1);
     let sample = |comp: &JpegComponent, x: usize, y: usize| -> u8 {
         let cx = (x * comp.h / h_max).min(comp.plane_w.saturating_sub(1));
         let cy = (y * comp.v / v_max).min(comp.plane_h.saturating_sub(1));
@@ -948,7 +1372,41 @@ fn decode_entropy(
                         g.round().clamp(0.0, 255.0) as u8,
                         b.round().clamp(0.0, 255.0) as u8,
                     );
-                    // OpenCV/Spark order: BGR.
+                    data.extend_from_slice(&[b, g, r]);
+                }
+            }
+            (3, data)
+        }
+        4 => {
+            // Adobe CMYK (transform 0) / YCCK (transform 2): stored samples
+            // are inverted; convert ink to RGB naively like libjpeg/OpenCV.
+            let mut data = Vec::with_capacity(width_usize * height_usize * 3);
+            for y in 0..height_usize {
+                for x in 0..width_usize {
+                    let (c, m, yy, k) = if adobe_transform == Some(2) {
+                        let yv = f32::from(255 - sample(&components[0], x, y));
+                        let cb = f32::from(255 - sample(&components[1], x, y)) - 128.0;
+                        let cr = f32::from(255 - sample(&components[2], x, y)) - 128.0;
+                        let r = yv + 1.402 * cr;
+                        let g = yv - 0.344136 * cb - 0.714136 * cr;
+                        let b = yv + 1.772 * cb;
+                        (
+                            255.0 - r.round().clamp(0.0, 255.0),
+                            255.0 - g.round().clamp(0.0, 255.0),
+                            255.0 - b.round().clamp(0.0, 255.0),
+                            f32::from(255 - sample(&components[3], x, y)),
+                        )
+                    } else {
+                        (
+                            f32::from(255 - sample(&components[0], x, y)),
+                            f32::from(255 - sample(&components[1], x, y)),
+                            f32::from(255 - sample(&components[2], x, y)),
+                            f32::from(255 - sample(&components[3], x, y)),
+                        )
+                    };
+                    let r = (255.0 - (c + k).min(255.0)).round() as u8;
+                    let g = (255.0 - (m + k).min(255.0)).round() as u8;
+                    let b = (255.0 - (yy + k).min(255.0)).round() as u8;
                     data.extend_from_slice(&[b, g, r]);
                 }
             }
@@ -956,7 +1414,7 @@ fn decode_entropy(
         }
         other => {
             return Err(ImageSchemaError::UnsupportedFormat(format!(
-                "JPEG with {other} components (only grayscale and YCbCr supported)"
+                "JPEG with {other} components (only grayscale, YCbCr and Adobe CMYK/YCCK supported)"
             )));
         }
     };
