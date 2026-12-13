@@ -958,9 +958,9 @@ impl ConnectSession {
                         "only Python UDTFs can be registered by the native Connect engine".into(),
                     ));
                 };
-                if python.eval_type != 300 && python.eval_type != 302 {
+                if !matches!(python.eval_type, 300 | 301 | 302) {
                     return Err(ConnectError::UnsupportedPlan(format!(
-                        "Python UDTF eval_type {} is not supported by the local worker; SQL_TABLE_UDF (300, row-based) and SQL_ARROW_UDTF (302) are supported",
+                        "Python UDTF eval_type {} is not supported by the local worker; SQL_TABLE_UDF (300, row-based), SQL_ARROW_TABLE_UDF (301, Arrow transport with row semantics), and SQL_ARROW_UDTF (302) are supported",
                         python.eval_type
                     )));
                 }
@@ -1775,10 +1775,15 @@ impl ConnectSession {
             .clone())
     }
 
-    /// Execute `SELECT * FROM <registered_udtf>(<literal args>)` through
-    /// the local Python worker. Other SQL shapes (including lateral
-    /// joins over UDTFs) fall through to the engine planner.
-    fn try_run_registered_udtf_sql(
+    /// Execute a registered UDTF call through the local Python worker.
+    /// Supported SQL shapes:
+    /// - `SELECT * FROM <udtf>(<literal args>)` (300/301 row-based, 302 Arrow)
+    /// - `SELECT * FROM <udtf>(TABLE <relation>)` / `TABLE (<subquery>)`
+    ///   optionally mixed with literal arguments (301 row-streaming and 302
+    ///   whole-table batch semantics)
+    /// - lateral: `SELECT * FROM <src> [,|CROSS JOIN|LATERAL JOIN] <udtf>(<args>)`
+    ///   with literal and source-column arguments, evaluated per source row
+    async fn try_run_registered_udtf_sql(
         &self,
         query: &str,
     ) -> Result<Option<NativeQuery>, ConnectError> {
@@ -1858,127 +1863,592 @@ impl ConnectSession {
             None
         }
 
+        fn scalar_to_json(value: &ScalarValue) -> Result<serde_json::Value, ConnectError> {
+            use serde_json::Value;
+            let unsupported = |detail: &str| {
+                ConnectError::UnsupportedPlan(format!(
+                    "UDTF argument conversion does not support {detail} yet"
+                ))
+            };
+            Ok(match value {
+                ScalarValue::Null => Value::Null,
+                ScalarValue::Boolean(Some(v)) => Value::Bool(*v),
+                ScalarValue::Int8(Some(v)) => serde_json::json!(*v),
+                ScalarValue::Int16(Some(v)) => serde_json::json!(*v),
+                ScalarValue::Int32(Some(v)) => serde_json::json!(*v),
+                ScalarValue::Int64(Some(v)) => serde_json::json!(*v),
+                ScalarValue::UInt8(Some(v)) => serde_json::json!(*v),
+                ScalarValue::UInt16(Some(v)) => serde_json::json!(*v),
+                ScalarValue::UInt32(Some(v)) => serde_json::json!(*v),
+                ScalarValue::UInt64(Some(v)) => serde_json::json!(*v),
+                ScalarValue::Float32(Some(v)) => {
+                    serde_json::Number::from_f64(f64::from(*v)).map_or(Value::Null, Value::Number)
+                }
+                ScalarValue::Float64(Some(v)) => {
+                    serde_json::Number::from_f64(*v).map_or(Value::Null, Value::Number)
+                }
+                ScalarValue::Utf8(Some(v))
+                | ScalarValue::Utf8View(Some(v))
+                | ScalarValue::LargeUtf8(Some(v)) => Value::String(v.clone()),
+                ScalarValue::Date32(_)
+                | ScalarValue::TimestampSecond(_, _)
+                | ScalarValue::TimestampMillisecond(_, _)
+                | ScalarValue::TimestampMicrosecond(_, _)
+                | ScalarValue::TimestampNanosecond(_, _) => Value::String(value.to_string()),
+                ScalarValue::Boolean(None)
+                | ScalarValue::Int8(None)
+                | ScalarValue::Int16(None)
+                | ScalarValue::Int32(None)
+                | ScalarValue::Int64(None)
+                | ScalarValue::UInt8(None)
+                | ScalarValue::UInt16(None)
+                | ScalarValue::UInt32(None)
+                | ScalarValue::UInt64(None)
+                | ScalarValue::Float32(None)
+                | ScalarValue::Float64(None)
+                | ScalarValue::Utf8(None)
+                | ScalarValue::Utf8View(None)
+                | ScalarValue::LargeUtf8(None) => Value::Null,
+                other => return Err(unsupported(&format!("{:?}", other.data_type()))),
+            })
+        }
+
+        fn find_matching_paren(text: &str, open: usize) -> Option<usize> {
+            let mut depth = 0_i32;
+            let mut in_string = false;
+            let mut chars = text[open..].char_indices().peekable();
+            while let Some((offset, ch)) = chars.next() {
+                if in_string {
+                    if ch == '\'' {
+                        if chars.peek().map(|(_, c)| *c) == Some('\'') {
+                            chars.next();
+                        } else {
+                            in_string = false;
+                        }
+                    }
+                    continue;
+                }
+                match ch {
+                    '\'' => in_string = true,
+                    '(' | '[' => depth += 1,
+                    ')' | ']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(open + offset);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+
+        // Build output columns from produced JSON rows for the UDTF fields.
+        fn udtf_output_columns(
+            fields: &Fields,
+            rows: &[Vec<serde_json::Value>],
+        ) -> Result<Vec<ArrayRef>, ConnectError> {
+            let mut columns: Vec<ArrayRef> = Vec::with_capacity(fields.len());
+            for (index, field) in fields.iter().enumerate() {
+                let column: ArrayRef = match field.data_type() {
+                    DataType::Int32 => Arc::new(Int32Array::from(
+                        rows.iter()
+                            .map(|row| row.get(index).and_then(|v| v.as_i64()).map(|v| v as i32))
+                            .collect::<Vec<_>>(),
+                    )),
+                    DataType::Int64 => Arc::new(Int64Array::from(
+                        rows.iter()
+                            .map(|row| row.get(index).and_then(|v| v.as_i64()))
+                            .collect::<Vec<_>>(),
+                    )),
+                    DataType::Float64 => Arc::new(Float64Array::from(
+                        rows.iter()
+                            .map(|row| row.get(index).and_then(|v| v.as_f64()))
+                            .collect::<Vec<_>>(),
+                    )),
+                    DataType::Utf8 => Arc::new(StringArray::from(
+                        rows.iter()
+                            .map(|row| row.get(index).and_then(|v| v.as_str()).map(str::to_owned))
+                            .collect::<Vec<_>>(),
+                    )),
+                    DataType::Boolean => Arc::new(BooleanArray::from(
+                        rows.iter()
+                            .map(|row| row.get(index).and_then(|v| v.as_bool()))
+                            .collect::<Vec<_>>(),
+                    )),
+                    other => {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "Python UDTF output field {} has unsupported type {other}",
+                            field.name()
+                        )));
+                    }
+                };
+                columns.push(column);
+            }
+            Ok(columns)
+        }
+
+        fn udtf_schema(fields: &Fields) -> Arc<Schema> {
+            Arc::new(Schema::new(
+                fields
+                    .iter()
+                    .map(|field| {
+                        Field::new(field.name(), field.data_type().clone(), field.is_nullable())
+                    })
+                    .collect::<Vec<_>>(),
+            ))
+        }
+
+        let registered_for =
+            |name: &str| -> Result<Option<python_udf::RegisteredUdtf>, ConnectError> {
+                let registry = self.registered_udtf.read().map_err(|_| {
+                    ConnectError::UnsupportedPlan("UDTF registry lock is poisoned".into())
+                })?;
+                Ok(registry.get(&name.to_ascii_lowercase()).map(|udtf| {
+                    python_udf::RegisteredUdtf {
+                        command: udtf.command.clone(),
+                        python_ver: udtf.python_ver.clone(),
+                        eval_type: udtf.eval_type,
+                        return_type: udtf.return_type.clone(),
+                    }
+                }))
+            };
+
+        enum ArgToken {
+            Literal(serde_json::Value),
+            Table(String),
+            Column(String),
+        }
+
+        fn classify_token(token: &str) -> Result<ArgToken, ConnectError> {
+            let trimmed = token.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            if lower == "table" || lower.starts_with("table ") || lower.starts_with("table(") {
+                let rest = trimmed[5..].trim();
+                if rest.is_empty() {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "TABLE UDTF argument requires a relation".into(),
+                    ));
+                }
+                let sql = if rest.starts_with('(') && rest.ends_with(')') {
+                    rest[1..rest.len() - 1].trim().to_string()
+                } else {
+                    format!("SELECT * FROM {rest}")
+                };
+                return Ok(ArgToken::Table(sql));
+            }
+            if let Some(value) = parse_literal(trimmed) {
+                return Ok(ArgToken::Literal(value));
+            }
+            // Bare or qualified column reference (lateral form).
+            let col = trimmed
+                .rsplit('.')
+                .next()
+                .unwrap_or(trimmed)
+                .trim_matches('`')
+                .to_string();
+            if !col.is_empty()
+                && col
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            {
+                return Ok(ArgToken::Column(col));
+            }
+            Err(ConnectError::UnsupportedPlan(format!(
+                "unsupported UDTF argument {token:?} (only literals, column references, and TABLE relations are supported)"
+            )))
+        }
+
+        async fn batches_to_rows(
+            session: &ConnectSession,
+            sql: &str,
+        ) -> Result<(Arc<Schema>, Vec<Vec<serde_json::Value>>), ConnectError> {
+            let query = session.sql.sql(sql).await.map_err(ConnectError::Sql)?;
+            let schema = query.arrow_schema();
+            let batches = query.collect().await.map_err(ConnectError::Sql)?;
+            let mut rows = Vec::new();
+            for batch in &batches {
+                for row in 0..batch.num_rows() {
+                    let mut values = Vec::with_capacity(batch.num_columns());
+                    for col in 0..batch.num_columns() {
+                        let scalar = ScalarValue::try_from_array(batch.column(col), row)
+                            .map_err(ConnectError::Sql)?;
+                        values.push(scalar_to_json(&scalar)?);
+                    }
+                    rows.push(values);
+                }
+            }
+            Ok((schema, rows))
+        }
+
         let trimmed = query.trim().trim_end_matches(';').trim();
         let lower = trimmed.to_ascii_lowercase();
-        let Some(rest) = lower.strip_prefix("select * from ") else {
-            return Ok(None);
-        };
-        let rest = &trimmed[trimmed.len() - rest.len()..];
-        let Some(open) = rest.find('(') else {
-            return Ok(None);
-        };
-        let name = rest[..open].trim();
-        if name.is_empty()
-            || !rest.ends_with(')')
-            || !name
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-        {
-            return Ok(None);
-        }
-        let registered = {
-            let registry = self.registered_udtf.read().map_err(|_| {
-                ConnectError::UnsupportedPlan("UDTF registry lock is poisoned".into())
-            })?;
-            registry
-                .get(&name.to_ascii_lowercase())
-                .map(|udtf| python_udf::RegisteredUdtf {
-                    command: udtf.command.clone(),
-                    python_ver: udtf.python_ver.clone(),
-                    eval_type: udtf.eval_type,
-                    return_type: udtf.return_type.clone(),
-                })
-        };
-        let Some(udtf) = registered else {
-            return Ok(None);
-        };
-        let args_text = &rest[open + 1..rest.len() - 1];
-        let tokens = split_top_level_args(args_text).ok_or_else(|| {
-            ConnectError::UnsupportedPlan("malformed UDTF arguments in SQL".into())
-        })?;
-        let mut literal_args: Vec<serde_json::Value> = Vec::with_capacity(tokens.len());
-        for token in &tokens {
-            literal_args.push(parse_literal(token).ok_or_else(|| {
-                ConnectError::UnsupportedPlan(format!(
-                    "only literal UDTF arguments are supported by the local worker; got {token:?}"
-                ))
-            })?);
-        }
-        let output_rows = python_udf::run_python_udtf_rows(&udtf, &[literal_args])
-            .map_err(|error| ConnectError::Sql(error))?;
-        let DataType::Struct(fields) = &udtf.return_type else {
-            return Err(ConnectError::UnsupportedPlan(format!(
-                "Python UDTF return type must be a struct, got {}",
-                udtf.return_type
-            )));
-        };
-        let fields: Fields = fields.clone();
-        let mut columns: Vec<ArrayRef> = Vec::with_capacity(fields.len());
-        for (index, field) in fields.iter().enumerate() {
-            let column: ArrayRef = match field.data_type() {
-                DataType::Int32 => Arc::new(Int32Array::from(
-                    output_rows
-                        .iter()
-                        .map(|row| row.get(index).and_then(|v| v.as_i64()).map(|v| v as i32))
-                        .collect::<Vec<_>>(),
-                )),
-                DataType::Int64 => Arc::new(Int64Array::from(
-                    output_rows
-                        .iter()
-                        .map(|row| row.get(index).and_then(|v| v.as_i64()))
-                        .collect::<Vec<_>>(),
-                )),
-                DataType::Float64 => Arc::new(Float64Array::from(
-                    output_rows
-                        .iter()
-                        .map(|row| row.get(index).and_then(|v| v.as_f64()))
-                        .collect::<Vec<_>>(),
-                )),
-                DataType::Utf8 => Arc::new(StringArray::from(
-                    output_rows
-                        .iter()
-                        .map(|row| row.get(index).and_then(|v| v.as_str()).map(str::to_owned))
-                        .collect::<Vec<_>>(),
-                )),
-                DataType::Boolean => Arc::new(BooleanArray::from(
-                    output_rows
-                        .iter()
-                        .map(|row| row.get(index).and_then(|v| v.as_bool()))
-                        .collect::<Vec<_>>(),
-                )),
-                other => {
-                    return Err(ConnectError::UnsupportedPlan(format!(
-                        "Python UDTF output field {} has unsupported type {other}",
-                        field.name()
-                    )));
+
+        // ---- Head form: SELECT * FROM <udtf>(<args>) ----
+        if let Some(rest_lower) = lower.strip_prefix("select * from ") {
+            let rest = &trimmed[trimmed.len() - rest_lower.len()..];
+            if let Some(open) = rest.find('(') {
+                let name = rest[..open].trim();
+                if !name.is_empty()
+                    && rest.ends_with(')')
+                    && name
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                {
+                    if let Some(udtf) = registered_for(name)? {
+                        let args_text = &rest[open + 1..rest.len() - 1];
+                        let tokens = split_top_level_args(args_text).ok_or_else(|| {
+                            ConnectError::UnsupportedPlan("malformed UDTF arguments in SQL".into())
+                        })?;
+                        let mut classified = Vec::with_capacity(tokens.len());
+                        for token in &tokens {
+                            classified.push(classify_token(token)?);
+                        }
+                        if classified.iter().any(|t| matches!(t, ArgToken::Column(_))) {
+                            return Err(ConnectError::UnsupportedPlan(
+                                "column references in UDTF arguments require a lateral FROM source"
+                                    .into(),
+                            ));
+                        }
+                        if matches!(udtf.eval_type, 300 | 301 | 302) == false {
+                            return Err(ConnectError::UnsupportedPlan(format!(
+                                "Python UDTF eval_type {} is not supported by the local worker",
+                                udtf.eval_type
+                            )));
+                        }
+                        let table_positions: Vec<usize> = classified
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, t)| matches!(t, ArgToken::Table(_)).then_some(i))
+                            .collect();
+                        let arg_rows: Vec<Vec<serde_json::Value>> = if table_positions.is_empty() {
+                            vec![
+                                classified
+                                    .iter()
+                                    .map(|t| match t {
+                                        ArgToken::Literal(v) => v.clone(),
+                                        _ => unreachable!(),
+                                    })
+                                    .collect(),
+                            ]
+                        } else {
+                            // Execute each TABLE argument; rows zip by position.
+                            let mut table_rows: Vec<Vec<Vec<serde_json::Value>>> = Vec::new();
+                            let mut table_schemas: Vec<Arc<Schema>> = Vec::new();
+                            for token in &classified {
+                                if let ArgToken::Table(sql) = token {
+                                    let (schema, rows) = batches_to_rows(self, sql).await?;
+                                    table_schemas.push(schema);
+                                    table_rows.push(rows);
+                                }
+                            }
+                            let row_count = table_rows.first().map(|rows| rows.len()).unwrap_or(0);
+                            if table_rows.iter().any(|rows| rows.len() != row_count) {
+                                return Err(ConnectError::UnsupportedPlan(
+                                    "multiple TABLE UDTF arguments must have the same row count"
+                                        .into(),
+                                ));
+                            }
+                            let is_arrow = udtf.eval_type == 302;
+                            let mut rows = Vec::with_capacity(row_count);
+                            for row_idx in 0..row_count {
+                                let mut row = Vec::new();
+                                let mut table_ordinal = 0_usize;
+                                for token in &classified {
+                                    match token {
+                                        ArgToken::Literal(v) => row.push(v.clone()),
+                                        ArgToken::Table(_) => {
+                                            let table = &table_rows[table_ordinal];
+                                            let schema = &table_schemas[table_ordinal];
+                                            table_ordinal += 1;
+                                            if is_arrow {
+                                                let mut obj = serde_json::Map::new();
+                                                for (field, value) in
+                                                    schema.fields().iter().zip(&table[row_idx])
+                                                {
+                                                    obj.insert(field.name().clone(), value.clone());
+                                                }
+                                                row.push(serde_json::Value::Object(obj));
+                                            } else {
+                                                row.extend(table[row_idx].iter().cloned());
+                                            }
+                                        }
+                                        ArgToken::Column(_) => unreachable!(),
+                                    }
+                                }
+                                rows.push(row);
+                            }
+                            rows
+                        };
+                        let table_args_for_worker: Vec<usize> = if udtf.eval_type == 302 {
+                            table_positions.clone()
+                        } else {
+                            Vec::new()
+                        };
+                        let grouped = python_udf::run_python_udtf_rows_grouped(
+                            &udtf,
+                            &arg_rows,
+                            &table_args_for_worker,
+                        )
+                        .map_err(ConnectError::Sql)?;
+                        let output_rows: Vec<Vec<serde_json::Value>> =
+                            grouped.into_iter().flatten().collect();
+                        let DataType::Struct(fields) = &udtf.return_type else {
+                            return Err(ConnectError::UnsupportedPlan(format!(
+                                "Python UDTF return type must be a struct, got {}",
+                                udtf.return_type
+                            )));
+                        };
+                        let fields: Fields = fields.clone();
+                        let columns = udtf_output_columns(&fields, &output_rows)?;
+                        let schema = udtf_schema(&fields);
+                        let batch = RecordBatch::try_new(Arc::clone(&schema), columns).map_err(
+                            |error| {
+                                ConnectError::Sql(datafusion::common::DataFusionError::Execution(
+                                    format!("build Python UDTF output batch: {error}"),
+                                ))
+                            },
+                        )?;
+                        let query = self
+                            .sql
+                            .read_batches(schema, vec![vec![batch]])
+                            .map_err(ConnectError::Sql)?;
+                        return Ok(Some(query));
+                    }
                 }
-            };
-            columns.push(column);
+            }
         }
-        let schema = Arc::new(Schema::new(
-            fields
-                .iter()
-                .map(|field| {
-                    Field::new(field.name(), field.data_type().clone(), field.is_nullable())
-                })
-                .collect::<Vec<_>>(),
-        ));
-        let batch = RecordBatch::try_new(schema.clone(), columns).map_err(|error| {
-            ConnectError::Sql(datafusion::common::DataFusionError::Execution(format!(
-                "build Python UDTF output batch: {error}"
-            )))
-        })?;
-        let query = self
-            .sql
-            .read_batches(schema, vec![vec![batch]])
-            .map_err(ConnectError::Sql)?;
-        Ok(Some(query))
+
+        // ---- Lateral form:
+        // SELECT * FROM <src> [,|CROSS JOIN|LATERAL JOIN|JOIN LATERAL|, LATERAL] <udtf>(<args>)
+        let from_at = lower.find(" from ");
+        if let Some(from_at) = from_at {
+            let select_list = lower[..from_at].trim();
+            if select_list == "select *" {
+                let after_from_offset = from_at + " from ".len();
+                let after_from = &trimmed[after_from_offset..];
+                let after_lower = &lower[after_from_offset..];
+                let names: Vec<String> = {
+                    let registry = self.registered_udtf.read().map_err(|_| {
+                        ConnectError::UnsupportedPlan("UDTF registry lock is poisoned".into())
+                    })?;
+                    registry.keys().cloned().collect()
+                };
+                for name in &names {
+                    let needle = format!("{name}(");
+                    let Some(open_rel) = after_lower.find(&needle) else {
+                        continue;
+                    };
+                    let before = after_lower[..open_rel].trim_end();
+                    let separator_ok = before.ends_with(',')
+                        || before.ends_with("cross join")
+                        || before.ends_with("lateral join")
+                        || before.ends_with("join lateral")
+                        || before.ends_with("lateral");
+                    if !separator_ok {
+                        continue;
+                    }
+                    let sep_len = if before.ends_with(',') {
+                        1
+                    } else if before.ends_with("cross join lateral") {
+                        "cross join lateral".len()
+                    } else if before.ends_with("cross join") {
+                        "cross join".len()
+                    } else if before.ends_with("lateral join") {
+                        "lateral join".len()
+                    } else if before.ends_with("join lateral") {
+                        "join lateral".len()
+                    } else {
+                        "lateral".len()
+                    };
+                    let src_text = before[..before.len() - sep_len].trim();
+                    if src_text.is_empty() {
+                        continue;
+                    }
+                    let open = after_from_offset + open_rel + name.len();
+                    let Some(close) = find_matching_paren(trimmed, open) else {
+                        continue;
+                    };
+                    if !trimmed[close + 1..].trim().is_empty() {
+                        continue;
+                    }
+                    let udtf = registered_for(name)?.expect("registered name from registry scan");
+                    let args_text = &trimmed[open + 1..close];
+                    let tokens = split_top_level_args(args_text).ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("malformed UDTF arguments in SQL".into())
+                    })?;
+                    let mut classified = Vec::with_capacity(tokens.len());
+                    for token in &tokens {
+                        classified.push(classify_token(token)?);
+                    }
+                    if classified.iter().any(|t| matches!(t, ArgToken::Table(_))) {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "TABLE arguments are not supported in lateral UDTF calls by the local worker".into(),
+                        ));
+                    }
+                    let src_sql = if src_text.starts_with('(') {
+                        // Append an alias only when the parenthesized source
+                        // does not already carry one.
+                        let already_aliased = match find_matching_paren(src_text, 0) {
+                            Some(close) => !src_text[close + 1..].trim().is_empty(),
+                            None => false,
+                        };
+                        if already_aliased {
+                            format!("SELECT * FROM {src_text}")
+                        } else {
+                            format!("SELECT * FROM {src_text} AS __udtf_src")
+                        }
+                    } else {
+                        format!("SELECT * FROM {src_text}")
+                    };
+                    let (src_schema, src_rows) = batches_to_rows(self, &src_sql).await?;
+                    let mut arg_rows: Vec<Vec<serde_json::Value>> =
+                        Vec::with_capacity(src_rows.len());
+                    for row in &src_rows {
+                        let mut values = Vec::with_capacity(classified.len());
+                        for token in &classified {
+                            match token {
+                                ArgToken::Literal(v) => values.push(v.clone()),
+                                ArgToken::Column(col) => {
+                                    let index = src_schema
+                                        .fields()
+                                        .iter()
+                                        .position(|f| f.name().eq_ignore_ascii_case(col))
+                                        .ok_or_else(|| {
+                                            ConnectError::UnsupportedPlan(format!(
+                                                "lateral UDTF column {col:?} not found in source"
+                                            ))
+                                        })?;
+                                    values.push(row[index].clone());
+                                }
+                                ArgToken::Table(_) => unreachable!(),
+                            }
+                        }
+                        arg_rows.push(values);
+                    }
+                    let grouped = python_udf::run_python_udtf_rows_grouped(&udtf, &arg_rows, &[])
+                        .map_err(ConnectError::Sql)?;
+                    let DataType::Struct(fields) = &udtf.return_type else {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "Python UDTF return type must be a struct, got {}",
+                            udtf.return_type
+                        )));
+                    };
+                    let fields: Fields = fields.clone();
+                    // Build output rows: source row repeated per produced row.
+                    let mut out_src_rows: Vec<usize> = Vec::new();
+                    let mut produced_rows: Vec<Vec<serde_json::Value>> = Vec::new();
+                    for (input_index, produced) in grouped.iter().enumerate() {
+                        for row in produced {
+                            out_src_rows.push(input_index);
+                            produced_rows.push(row.clone());
+                        }
+                    }
+                    // Spark allows duplicate output names (src + UDTF fields);
+                    // Arrow/MemTable schemas do not, so on collision qualify
+                    // the source fields with their alias (`t.a` style).
+                    let src_alias = {
+                        let text = src_text.trim();
+                        let after_paren = if text.starts_with('(') {
+                            find_matching_paren(text, 0)
+                                .map(|close| text[close + 1..].trim().to_string())
+                                .unwrap_or_default()
+                        } else {
+                            text.to_string()
+                        };
+                        let after_as = after_paren
+                            .to_ascii_lowercase()
+                            .strip_prefix("as ")
+                            .map(|rest| rest.trim().to_string());
+                        let alias = after_as
+                            .or_else(|| {
+                                if text.starts_with('(') {
+                                    None
+                                } else {
+                                    Some(
+                                        text.rsplit('.')
+                                            .next()
+                                            .unwrap_or(text)
+                                            .trim_matches('`')
+                                            .to_string(),
+                                    )
+                                }
+                            })
+                            .unwrap_or_else(|| "__udtf_src".to_string());
+                        alias
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("__udtf_src")
+                            .trim_matches('`')
+                            .to_string()
+                    };
+                    let collides = fields.iter().any(|f| {
+                        src_schema
+                            .fields()
+                            .iter()
+                            .any(|sf| sf.name().eq_ignore_ascii_case(f.name()))
+                    });
+                    let mut out_fields: Vec<Field> = src_schema
+                        .fields()
+                        .iter()
+                        .map(|f| {
+                            let f = f.as_ref();
+                            if collides {
+                                Field::new(
+                                    format!("{src_alias}.{}", f.name()),
+                                    f.data_type().clone(),
+                                    f.is_nullable(),
+                                )
+                            } else {
+                                f.clone()
+                            }
+                        })
+                        .collect();
+                    out_fields.extend(
+                        fields
+                            .iter()
+                            .map(|f| Field::new(f.name(), f.data_type().clone(), f.is_nullable())),
+                    );
+                    let out_schema = Arc::new(Schema::new(out_fields));
+                    let src_query = self.sql.sql(&src_sql).await.map_err(ConnectError::Sql)?;
+                    let src_batches = src_query.collect().await.map_err(ConnectError::Sql)?;
+                    let src_full =
+                        datafusion::arrow::compute::concat_batches(&src_schema, &src_batches)?;
+                    let indices = datafusion::arrow::array::UInt32Array::from(
+                        out_src_rows.iter().map(|i| *i as u32).collect::<Vec<_>>(),
+                    );
+                    let mut columns: Vec<ArrayRef> = Vec::new();
+                    for field in src_schema.fields() {
+                        let idx = src_schema.index_of(field.name())?;
+                        columns.push(datafusion::arrow::compute::take(
+                            src_full.column(idx),
+                            &indices,
+                            None,
+                        )?);
+                    }
+                    columns.extend(udtf_output_columns(&fields, &produced_rows)?);
+                    let batch = RecordBatch::try_new(Arc::clone(&out_schema), columns).map_err(
+                        |error| {
+                            ConnectError::Sql(datafusion::common::DataFusionError::Execution(
+                                format!("build lateral UDTF output batch: {error}"),
+                            ))
+                        },
+                    )?;
+                    let query = self
+                        .sql
+                        .read_batches(out_schema, vec![vec![batch]])
+                        .map_err(ConnectError::Sql)?;
+                    return Ok(Some(query));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// `spark.sql`: comandos de catálogo rodam no catálogo de sessão; o resto
     /// segue ao DataFusion.
     async fn run_sql(&self, query: &str) -> Result<NativeQuery, ConnectError> {
-        if let Some(udtf_query) = self.try_run_registered_udtf_sql(query)? {
+        if let Some(udtf_query) = self.try_run_registered_udtf_sql(query).await? {
             return Ok(udtf_query);
         }
         let Some(statement) = catalog::parse_catalog_statement(query) else {

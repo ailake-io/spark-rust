@@ -469,6 +469,12 @@ import cloudpickle
 
 command_hex = sys.stdin.readline().rstrip("\n")
 arg_rows = json.loads(sys.stdin.readline())
+_meta_line = sys.stdin.readline()
+try:
+    _meta = json.loads(_meta_line) if _meta_line.strip() else {}
+except Exception:
+    _meta = {}
+table_args = _meta.get("table_args", [])
 loaded = cloudpickle.loads(bytes.fromhex(command_hex))
 func = loaded[0] if isinstance(loaded, tuple) else loaded
 
@@ -507,9 +513,20 @@ if eval_type == 302:
                 for r in batch.to_pylist():
                     results.append({"input": row_index, "values": [_jsonable(r[k]) for k in batch.schema.names]})
     with contextlib.redirect_stdout(sys.stderr):
-        for row_index, row in enumerate(arg_rows):
-            arg_batches = [pa.RecordBatch.from_arrays([[v]], names=[f"arg_{i}"]) for i, v in enumerate(row)]
-            _collect_arrow(_arrow_eval(*arg_batches), row_index)
+        if table_args and arg_rows:
+            _table_set = set(table_args)
+            _call_args = []
+            for i in range(len(arg_rows[0])):
+                if i in _table_set:
+                    _tbl = pa.Table.from_pylist([r[i] for r in arg_rows])
+                    _call_args.append(_tbl.combine_chunks().to_batches()[0] if _tbl.num_rows else _tbl.to_record_batch())
+                else:
+                    _call_args.append(pa.RecordBatch.from_arrays([[arg_rows[0][i]]], names=[f"arg_{i}"]))
+            _collect_arrow(_arrow_eval(*_call_args), 0)
+        else:
+            for row_index, row in enumerate(arg_rows):
+                arg_batches = [pa.RecordBatch.from_arrays([[v]], names=[f"arg_{i}"]) for i, v in enumerate(row)]
+                _collect_arrow(_arrow_eval(*arg_batches), row_index)
         if hasattr(_obj, "terminate"):
             _collect_arrow(_obj.terminate(), len(arg_rows) - 1 if arg_rows else 0)
 else:
@@ -540,6 +557,20 @@ pub(crate) fn run_python_udtf_rows(
     udtf: &RegisteredUdtf,
     arg_rows: &[Vec<serde_json::Value>],
 ) -> Result<Vec<Vec<serde_json::Value>>, DataFusionError> {
+    Ok(run_python_udtf_rows_grouped(udtf, arg_rows, &[])?
+        .into_iter()
+        .flatten()
+        .collect())
+}
+
+/// Like [`run_python_udtf_rows`] but keeps output rows grouped by input
+/// row (for lateral/table UDTF execution), and tells the worker which
+/// argument positions are whole-table arguments (Arrow eval_type 302).
+pub(crate) fn run_python_udtf_rows_grouped(
+    udtf: &RegisteredUdtf,
+    arg_rows: &[Vec<serde_json::Value>],
+    table_args: &[usize],
+) -> Result<Vec<Vec<Vec<serde_json::Value>>>, DataFusionError> {
     let executable =
         std::env::var_os("SPARK_RUST_PYTHON_EXECUTABLE").unwrap_or_else(|| "python3".into());
     let mut child = worker_command(&executable)
@@ -584,6 +615,13 @@ pub(crate) fn run_python_udtf_rows(
                 "could not send Python UDTF arguments to worker: {error}"
             ))
         })?;
+        writeln!(stdin, "{}", serde_json::json!({ "table_args": table_args })).map_err(
+            |error| {
+                DataFusionError::Execution(format!(
+                    "could not send Python UDTF meta to worker: {error}"
+                ))
+            },
+        )?;
     }
     let output = child.wait_with_output().map_err(|error| {
         DataFusionError::Execution(format!("Python UDTF worker failed: {error}"))
@@ -614,11 +652,13 @@ pub(crate) fn run_python_udtf_rows(
     }
     Ok(grouped
         .into_iter()
-        .flat_map(|rows| {
-            rows.into_iter().map(|row| match row {
-                serde_json::Value::Array(values) => values,
-                other => vec![other],
-            })
+        .map(|rows| {
+            rows.into_iter()
+                .map(|row| match row {
+                    serde_json::Value::Array(values) => values,
+                    other => vec![other],
+                })
+                .collect()
         })
         .collect())
 }
