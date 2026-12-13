@@ -761,7 +761,11 @@ fn decode_block_seq(
     Ok(())
 }
 
-fn refine_coeff_bit(
+/// DC successive-approximation refinement: the transmitted bit is the
+/// next two's-complement bit of the DC value (DC first scans use
+/// arithmetic-shift division, unlike AC sign-magnitude division), so
+/// a 1 bit sets bit `al` of the stored value.
+fn refine_dc_bit(
     reader: &mut BitReader,
     coeff: &mut i32,
     al: u32,
@@ -769,6 +773,22 @@ fn refine_coeff_bit(
     let bit = reader.bit()?;
     let p1 = 1_i32 << al;
     if bit == 1 && (*coeff & p1) == 0 {
+        *coeff += p1;
+    }
+    Ok(())
+}
+
+fn refine_coeff_bit(
+    reader: &mut BitReader,
+    coeff: &mut i32,
+    al: u32,
+) -> Result<(), ImageSchemaError> {
+    let bit = reader.bit()?;
+    let p1 = 1_i32 << al;
+    // The refinement bit is tested against the coefficient magnitude,
+    // not its two's-complement representation (e.g. -3 has bit1 clear
+    // in two's complement but set in magnitude).
+    if bit == 1 && (coeff.abs() & p1) == 0 {
         if *coeff >= 0 {
             *coeff += p1;
         } else {
@@ -819,13 +839,14 @@ fn decode_dc_scan(
     let check_restart = |reader: &mut BitReader,
                          since_restart: &mut usize,
                          restart_counter: &mut u8|
-     -> Result<(), ImageSchemaError> {
+     -> Result<bool, ImageSchemaError> {
         if restart_interval > 0 && *since_restart == restart_interval {
             reader.expect_restart(*restart_counter)?;
             *restart_counter = (*restart_counter + 1) % 8;
             *since_restart = 0;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     };
     if scan.comp_indexes.len() == 1 {
         let ci = scan.comp_indexes[0];
@@ -836,7 +857,9 @@ fn decode_dc_scan(
             ))
         })?;
         for block in raster_blocks(&components[ci]) {
-            check_restart(reader, &mut since_restart, &mut restart_counter)?;
+            if check_restart(reader, &mut since_restart, &mut restart_counter)? {
+                components[ci].dc_pred = 0;
+            }
             since_restart += 1;
             let base = block * 64;
             if scan.ah == 0 {
@@ -846,7 +869,7 @@ fn decode_dc_scan(
                 components[ci].coeffs[base] = components[ci].dc_pred;
             } else {
                 let mut coeff = components[ci].coeffs[base];
-                refine_coeff_bit(reader, &mut coeff, scan.al)?;
+                refine_dc_bit(reader, &mut coeff, scan.al)?;
                 components[ci].coeffs[base] = coeff;
             }
         }
@@ -871,7 +894,11 @@ fn decode_dc_scan(
     let mcus_y = (height + v_max * 8 - 1) / (v_max * 8);
     for mcu_y in 0..mcus_y {
         for mcu_x in 0..mcus_x {
-            check_restart(reader, &mut since_restart, &mut restart_counter)?;
+            if check_restart(reader, &mut since_restart, &mut restart_counter)? {
+                for &ci in &scan.comp_indexes {
+                    components[ci].dc_pred = 0;
+                }
+            }
             since_restart += 1;
             for &ci in &scan.comp_indexes {
                 let dc_table = dc_tables.get(&components[ci].dc_table).ok_or_else(|| {
@@ -892,7 +919,7 @@ fn decode_dc_scan(
                             components[ci].coeffs[base] = components[ci].dc_pred;
                         } else {
                             let mut coeff = components[ci].coeffs[base];
-                            refine_coeff_bit(reader, &mut coeff, scan.al)?;
+                            refine_dc_bit(reader, &mut coeff, scan.al)?;
                             components[ci].coeffs[base] = coeff;
                         }
                     }
@@ -976,6 +1003,7 @@ fn decode_ac_refine_scan(
         since_restart += 1;
         let base = block * 64;
         let mut k = scan.ss;
+        let in_eobrun_at_entry = eobrun > 0;
         if eobrun == 0 {
             while k <= scan.se {
                 let rs = reader.decode(ac_table)?;
@@ -988,16 +1016,18 @@ fn decode_ac_refine_scan(
                         .saturating_sub(1);
                         break;
                     }
-                    // ZRL: refine the next 16 coefficients.
-                    for _ in 0..16 {
-                        if k > scan.se {
-                            break;
-                        }
+                    // ZRL in refinement: skip 16 zero coefficients,
+                    // refining already-nonzero coefficients along the
+                    // way (nonzeros do not count toward the 16).
+                    let mut zeros_left = 16_usize;
+                    while zeros_left > 0 && k <= scan.se {
                         let idx = base + ZIGZAG[k];
                         if comp.coeffs[idx] != 0 {
                             let mut coeff = comp.coeffs[idx];
                             refine_coeff_bit(reader, &mut coeff, scan.al)?;
                             comp.coeffs[idx] = coeff;
+                        } else {
+                            zeros_left -= 1;
                         }
                         k += 1;
                     }
@@ -1048,7 +1078,10 @@ fn decode_ac_refine_scan(
             }
             k += 1;
         }
-        if eobrun > 0 {
+        // Only blocks entered inside an EOBRUN consume one run unit here;
+        // the block that decoded the EOB symbol already accounts for
+        // itself (run length was stored minus one at decode time).
+        if in_eobrun_at_entry {
             eobrun -= 1;
         }
     }
@@ -1300,10 +1333,6 @@ pub fn decode_jpeg(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Im
                     ah: (ah_al >> 4) as u32,
                     al: (ah_al & 0x0f) as u32,
                 };
-                eprintln!(
-                    "SCAN ss={} se={} ah={} al={} comps={:?}",
-                    ss, se, scan.ah, scan.al, scan.comp_indexes
-                );
                 let entropy_start = pos + length;
                 let (items, next_pos) = collect_entropy(bytes, entropy_start)?;
                 let mut reader = BitReader::new(items);

@@ -3467,14 +3467,18 @@ fn jpeg_progressive_restart_decode_matches_ffmpeg_reference() {
     ))
     .unwrap();
     let decoded = read_image(Some("prog_restart.jpg".to_string()), &jpg).unwrap();
+    jpeg_assert_matches_ffmpeg(&decoded, &expected_rgb, 16, 16);
+}
+
+fn jpeg_assert_matches_ffmpeg(
+    decoded: &engine_ml::ImageData,
+    expected_rgb: &[u8],
+    width: i32,
+    height: i32,
+) {
     assert_eq!(
-        (
-            decoded.width,
-            decoded.height,
-            decoded.n_channels,
-            decoded.mode
-        ),
-        (16, 16, 3, 16)
+        (decoded.width, decoded.height, decoded.n_channels, decoded.mode),
+        (width, height, 3, 16)
     );
     assert_eq!(decoded.data.len(), expected_rgb.len());
     for pixel in 0..decoded.width as usize * decoded.height as usize {
@@ -3495,6 +3499,23 @@ fn jpeg_progressive_restart_decode_matches_ffmpeg_reference() {
             "pixel {pixel}: got rgb({r},{g},{b}) expected rgb({er},{eg},{eb})"
         );
     }
+}
+
+#[test]
+fn jpeg_progressive_restart_interval3_decode_matches_ffmpeg_reference() {
+    use engine_ml::read_image;
+    let jpg = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/jpeg_prog_restart3_4_3_0/image.jpg"
+    ))
+    .unwrap();
+    let expected_rgb = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/jpeg_prog_restart3_4_3_0/expected_rgb.raw"
+    ))
+    .unwrap();
+    let decoded = read_image(Some("prog_restart3.jpg".to_string()), &jpg).unwrap();
+    jpeg_assert_matches_ffmpeg(&decoded, &expected_rgb, 128, 96);
 }
 
 #[test]
