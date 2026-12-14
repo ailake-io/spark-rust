@@ -812,6 +812,12 @@ impl ScalarUDFImpl for ToXml {
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
         match arg_types.first() {
             Some(DataType::Struct(_)) if arg_types.len() <= 2 => Ok(arg_types.to_vec()),
+            // Spark returns NULL for an untyped NULL input.
+            Some(DataType::Null) if arg_types.len() <= 2 => {
+                let mut types = arg_types.to_vec();
+                types[0] = DataType::Struct(Default::default());
+                Ok(types)
+            }
             _ => plan_err!("to_xml expects a STRUCT and optional options MAP"),
         }
     }

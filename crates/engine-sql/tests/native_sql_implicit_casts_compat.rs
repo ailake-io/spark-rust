@@ -136,6 +136,8 @@ async fn misc_edges_match_spark() {
             "STRUCT<_corrupt_record: STRING>",
         ),
         ("SELECT typeof(date_part(NULL, NULL))", "double"),
+        ("SELECT coalesce(to_csv(NULL), 'null')", "null"),
+        ("SELECT coalesce(to_xml(NULL), 'null')", "null"),
     ] {
         assert_eq!(value(sql).await.as_deref(), Ok(expected), "{sql}");
     }
