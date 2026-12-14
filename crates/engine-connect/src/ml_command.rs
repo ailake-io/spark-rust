@@ -2545,9 +2545,37 @@ impl ConnectSession {
                 let predictions = extract_labels(&schema, &batches, &prediction_col)?;
                 regression_metric(&labels, &predictions, metric_name.as_deref().unwrap_or("rmse"))?
             }
+            "org.apache.spark.ml.evaluation.MultilabelClassificationEvaluator" => {
+                let prediction_col =
+                    param_string(params, "predictionCol").unwrap_or_else(|| "prediction".into());
+                let labels = extract_features(&schema, &batches, &label_col)?;
+                let predictions = extract_features(&schema, &batches, &prediction_col)?;
+                multilabel_metric(&labels, &predictions, metric_name.as_deref().unwrap_or("f1"))?
+            }
+            "org.apache.spark.ml.evaluation.RankingEvaluator" => {
+                let prediction_col =
+                    param_string(params, "predictionCol").unwrap_or_else(|| "prediction".into());
+                let k = param_usize(params, "k").unwrap_or(20);
+                let labels = extract_features(&schema, &batches, &label_col)?;
+                let predictions = extract_features(&schema, &batches, &prediction_col)?;
+                ranking_metric(&labels, &predictions, metric_name.as_deref().unwrap_or("ndcg"), k)?
+            }
+            "org.apache.spark.ml.evaluation.ClusteringEvaluator" => {
+                let features_col =
+                    param_string(params, "featuresCol").unwrap_or_else(|| "features".into());
+                let prediction_col =
+                    param_string(params, "predictionCol").unwrap_or_else(|| "prediction".into());
+                let features = extract_features(&schema, &batches, &features_col)?;
+                let clusters = extract_labels(&schema, &batches, &prediction_col)?;
+                clustering_metric(
+                    &features,
+                    &clusters,
+                    metric_name.as_deref().unwrap_or("squaredEuclidean"),
+                )?
+            }
             other => {
                 return Err(ConnectError::UnsupportedPlan(format!(
-                    "ML evaluator {other:?} is not supported by the native engine yet (BinaryClassificationEvaluator/MulticlassClassificationEvaluator/RegressionEvaluator only)"
+                    "ML evaluator {other:?} is not supported by the native engine yet (BinaryClassificationEvaluator/MulticlassClassificationEvaluator/RegressionEvaluator/MultilabelClassificationEvaluator/RankingEvaluator/ClusteringEvaluator only)"
                 )));
             }
         };
@@ -3428,6 +3456,229 @@ fn extract_scores(
     }
     Ok(out)
 }
+
+fn multilabel_metric(
+    labels: &[MlVector],
+    predictions: &[MlVector],
+    metric: &str,
+) -> Result<f64, ConnectError> {
+    if labels.len() != predictions.len() || labels.is_empty() {
+        return Err(ConnectError::UnsupportedPlan(
+            "ML evaluator dataset must be non-empty with matching label/prediction counts".into(),
+        ));
+    }
+    let label_dense: Vec<Vec<f64>> = labels.iter().map(|v| v.to_dense()).collect();
+    let pred_dense: Vec<Vec<f64>> = predictions.iter().map(|v| v.to_dense()).collect();
+    let num_labels = label_dense
+        .iter()
+        .chain(pred_dense.iter())
+        .map(|v| v.len())
+        .max()
+        .unwrap_or(0);
+    match metric {
+        "subsetAccuracy" | "accuracy" => {
+            let exact = label_dense
+                .iter()
+                .zip(&pred_dense)
+                .filter(|(l, p)| {
+                    (0..num_labels).all(|i| {
+                        l.get(i).copied().unwrap_or(0.0) == p.get(i).copied().unwrap_or(0.0)
+                    })
+                })
+                .count();
+            Ok(exact as f64 / labels.len() as f64)
+        }
+        "hammingLoss" => {
+            let mut mismatches = 0.0;
+            for (l, p) in label_dense.iter().zip(&pred_dense) {
+                for i in 0..num_labels {
+                    if l.get(i).copied().unwrap_or(0.0) != p.get(i).copied().unwrap_or(0.0) {
+                        mismatches += 1.0;
+                    }
+                }
+            }
+            Ok(mismatches / (labels.len() * num_labels.max(1)) as f64)
+        }
+        "f1" => {
+            let mut weighted_f1 = 0.0;
+            let mut total_support = 0.0;
+            for idx in 0..num_labels {
+                let (mut tp, mut fp, mut fn_) = (0.0, 0.0, 0.0);
+                for (l, p) in label_dense.iter().zip(&pred_dense) {
+                    let lv = l.get(idx).copied().unwrap_or(0.0);
+                    let pv = p.get(idx).copied().unwrap_or(0.0);
+                    if lv != 0.0 && pv != 0.0 {
+                        tp += 1.0;
+                    } else if pv != 0.0 {
+                        fp += 1.0;
+                    } else if lv != 0.0 {
+                        fn_ += 1.0;
+                    }
+                }
+                let support = tp + fn_;
+                let precision = if tp + fp > 0.0 { tp / (tp + fp) } else { 0.0 };
+                let recall = if support > 0.0 { tp / support } else { 0.0 };
+                let f1 = if precision + recall > 0.0 {
+                    2.0 * precision * recall / (precision + recall)
+                } else {
+                    0.0
+                };
+                weighted_f1 += f1 * support;
+                total_support += support;
+            }
+            Ok(if total_support > 0.0 {
+                weighted_f1 / total_support
+            } else {
+                0.0
+            })
+        }
+        other => Err(ConnectError::UnsupportedPlan(format!(
+            "MultilabelClassificationEvaluator metric {other:?} is not supported (f1/hammingLoss/subsetAccuracy only)"
+        ))),
+    }
+}
+
+fn ranking_metric(
+    labels: &[MlVector],
+    predictions: &[MlVector],
+    metric: &str,
+    k: usize,
+) -> Result<f64, ConnectError> {
+    if labels.len() != predictions.len() || labels.is_empty() {
+        return Err(ConnectError::UnsupportedPlan(
+            "ML evaluator dataset must be non-empty with matching label/prediction counts".into(),
+        ));
+    }
+    let mut total = 0.0;
+    let mut counted = 0usize;
+    for (label_vec, pred_vec) in labels.iter().zip(predictions) {
+        let label_dense = label_vec.to_dense();
+        let pred_dense = pred_vec.to_dense();
+        let n = label_dense.len().min(pred_dense.len());
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&a, &b| {
+            pred_dense[b]
+                .partial_cmp(&pred_dense[a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.cmp(&b))
+        });
+        let top: Vec<usize> = order.iter().take(k).copied().collect();
+        match metric {
+            "ndcg" => {
+                let dcg: f64 = top
+                    .iter()
+                    .enumerate()
+                    .map(|(rank, &idx)| label_dense[idx] / (rank as f64 + 2.0).log2())
+                    .sum();
+                let mut ideal: Vec<f64> = label_dense[..n].to_vec();
+                ideal.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+                let idcg: f64 = ideal
+                    .iter()
+                    .take(k)
+                    .enumerate()
+                    .map(|(rank, rel)| rel / (rank as f64 + 2.0).log2())
+                    .sum();
+                total += if idcg > 0.0 { dcg / idcg } else { 0.0 };
+                counted += 1;
+            }
+            "map" => {
+                let relevant_total: f64 = label_dense[..n].iter().filter(|v| **v > 0.0).count() as f64;
+                if relevant_total == 0.0 {
+                    continue;
+                }
+                let mut hits = 0.0;
+                let mut precision_sum = 0.0;
+                for (rank, &idx) in top.iter().enumerate() {
+                    if label_dense[idx] > 0.0 {
+                        hits += 1.0;
+                        precision_sum += hits / (rank as f64 + 1.0);
+                    }
+                }
+                total += precision_sum / relevant_total;
+                counted += 1;
+            }
+            other => {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "RankingEvaluator metric {other:?} is not supported (ndcg/map only)"
+                )));
+            }
+        }
+    }
+    Ok(if counted > 0 {
+        total / counted as f64
+    } else {
+        0.0
+    })
+}
+
+fn clustering_metric(
+    features: &[MlVector],
+    clusters: &[f64],
+    distance_measure: &str,
+) -> Result<f64, ConnectError> {
+    if features.len() != clusters.len() || features.is_empty() {
+        return Err(ConnectError::UnsupportedPlan(
+            "ML evaluator dataset must be non-empty with matching feature/cluster counts".into(),
+        ));
+    }
+    if distance_measure != "squaredEuclidean" && distance_measure != "cosine" {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "ClusteringEvaluator distanceMeasure {distance_measure:?} is not supported (squaredEuclidean/cosine only)"
+        )));
+    }
+    let dense: Vec<Vec<f64>> = features.iter().map(|v| v.to_dense()).collect();
+    let dim = dense[0].len();
+    let mut center_entries: Vec<(f64, Vec<f64>, f64)> = Vec::new();
+    for (row, cluster) in dense.iter().zip(clusters) {
+        let idx = match center_entries
+            .iter()
+            .position(|(label, _, _)| label == cluster)
+        {
+            Some(idx) => idx,
+            None => {
+                center_entries.push((*cluster, vec![0.0; dim], 0.0));
+                center_entries.len() - 1
+            }
+        };
+        center_entries[idx].2 += 1.0;
+        for (c, v) in center_entries[idx].1.iter_mut().zip(row.iter()) {
+            *c += *v;
+        }
+    }
+    for (_label, center, count) in center_entries.iter_mut() {
+        for v in center.iter_mut() {
+            *v /= *count;
+        }
+    }
+    let center_of = |cluster: &f64| -> &[f64] {
+        center_entries
+            .iter()
+            .find(|(label, _, _)| label == cluster)
+            .map(|(_, center, _)| center.as_slice())
+            .unwrap_or(&[])
+    };
+    let mut total = 0.0;
+    for (row, cluster) in dense.iter().zip(clusters) {
+        let center = center_of(cluster);
+        total += if distance_measure == "cosine" {
+            let dot: f64 = row.iter().zip(center.iter()).map(|(a, b)| a * b).sum();
+            let norm_row: f64 = row.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let norm_center: f64 = center.iter().map(|v| v * v).sum::<f64>().sqrt();
+            if norm_row == 0.0 || norm_center == 0.0 {
+                1.0
+            } else {
+                1.0 - dot / (norm_row * norm_center)
+            }
+        } else {
+            row.iter()
+                .zip(center.iter())
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f64>()
+        };
+    }
+    Ok(total / features.len() as f64)
+}
+
 
 fn multiclass_metric(labels: &[f64], predictions: &[f64], metric: &str) -> Result<f64, ConnectError> {
     if labels.len() != predictions.len() || labels.is_empty() {
