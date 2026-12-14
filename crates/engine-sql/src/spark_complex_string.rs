@@ -78,7 +78,9 @@ impl AnalyzerRule for SparkComplexStringRule {
                     if !matches!(
                         data_type,
                         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-                    ) || !inner.get_type(&schema).is_ok_and(|t| is_complex(&t))
+                    ) || !inner
+                        .get_type(&schema)
+                        .is_ok_and(|t| is_complex(&t) || is_binary(&t))
                     {
                         return Ok(Transformed::no(expr));
                     }
@@ -116,6 +118,13 @@ fn interval_type_marker(expression: &Expr, schema: &DFSchema) -> Option<String> 
                 .get(crate::spark_interval_literal_rewrite::SPARK_INTERVAL_TYPE_METADATA)
                 .cloned()
         })
+}
+
+fn is_binary(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+    )
 }
 
 fn is_complex(data_type: &DataType) -> bool {
@@ -338,6 +347,15 @@ fn format_values(
                         _ => text.unwrap_or_default().to_owned(),
                     })
                 })
+                .collect())
+        }
+        // Spark decodes BINARY as UTF-8, replacing malformed bytes with U+FFFD.
+        data_type if is_binary(data_type) => {
+            let binary = cast(array, &DataType::Binary)?;
+            Ok(binary
+                .as_binary::<i32>()
+                .iter()
+                .map(|value| value.map(|bytes| String::from_utf8_lossy(bytes).into_owned()))
                 .collect())
         }
         DataType::Duration(_) => {

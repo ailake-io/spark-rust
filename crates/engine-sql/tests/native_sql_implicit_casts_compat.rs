@@ -31,6 +31,8 @@ async fn builtins_cast_inputs_like_spark() {
         ("SELECT ln(-3)", ""),
         ("SELECT log(-3, -3)", ""),
         ("SELECT isnan(NULL)", "false"),
+        ("SELECT sqrt(-3)", "NaN"),
+        ("SELECT CAST(unbase64('abc') AS STRING)", "i\u{fffd}"),
         ("SELECT validate_utf8(123)", "123"),
     ] {
         assert_eq!(value(sql).await.as_deref(), Ok(expected), "{sql}");

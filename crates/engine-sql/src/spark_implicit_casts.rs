@@ -20,6 +20,8 @@ use datafusion::logical_expr::{
 enum Rule {
     /// Every argument becomes DOUBLE (Spark math functions).
     Double,
+    /// Like `Double`; NaN for negatives (DataFusion's sqrt errors instead).
+    Sqrt,
     /// Like `Double`, and the result is NULL when any argument is <= 0.
     Logarithm,
     /// STRING / NULL arguments become DOUBLE (`ceil`, `floor`).
@@ -66,7 +68,7 @@ const FUNCTIONS: &[(&str, Rule)] = &[
     ("signum", Rule::Double),
     ("sin", Rule::Double),
     ("sinh", Rule::Double),
-    ("sqrt", Rule::Double),
+    ("sqrt", Rule::Sqrt),
     ("tan", Rule::Double),
     ("tanh", Rule::Double),
     ("ln", Rule::Logarithm),
@@ -106,7 +108,7 @@ fn map_type(rule: Rule, index: usize, data_type: &DataType) -> DataType {
     let numeric_or_text =
         data_type.is_numeric() || is_string(data_type) || data_type == &DataType::Null;
     match rule {
-        Rule::Double | Rule::Logarithm if numeric_or_text => DataType::Float64,
+        Rule::Double | Rule::Sqrt | Rule::Logarithm if numeric_or_text => DataType::Float64,
         Rule::StringToDouble | Rule::IsNan
             if is_string(data_type) || data_type == &DataType::Null =>
         {
@@ -216,6 +218,27 @@ impl ScalarUDFImpl for SparkCoerced {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let rows = args.number_rows;
+        if self.rule == Rule::Sqrt
+            && args.args.len() == 1
+            && args.args[0].data_type() == DataType::Float64
+        {
+            return match &args.args[0] {
+                ColumnarValue::Scalar(datafusion::common::ScalarValue::Float64(value)) => {
+                    Ok(ColumnarValue::Scalar(
+                        datafusion::common::ScalarValue::Float64(value.map(f64::sqrt)),
+                    ))
+                }
+                value => {
+                    let input = value.to_array(rows)?;
+                    let output: datafusion::arrow::array::Float64Array =
+                        datafusion::arrow::compute::unary(
+                            input.as_primitive::<Float64Type>(),
+                            f64::sqrt,
+                        );
+                    Ok(ColumnarValue::Array(Arc::new(output)))
+                }
+            };
+        }
         let inputs = match self.rule {
             Rule::Logarithm | Rule::IsNan => Some(
                 args.args
