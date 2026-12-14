@@ -11,12 +11,12 @@ async fn try_add_and_subtract_support_date_days_and_intervals() {
                 try_add(CAST(2 AS SMALLINT), DATE '2024-01-31') AS reversed_add, \
                 try_subtract(DATE '2024-01-31', CAST(2 AS INT)) AS subtracted, \
                 try_add(DATE '2024-01-31', CAST(NULL AS INT)) AS null_days, \
-                try_add(CAST(2147483647 AS DATE), 1) AS overflowed, \
+                try_add(date_from_unix_date(2147483647), 1) AS overflowed, \
                 try_add(DATE '2024-01-31', spark_interval_year_month(1)) AS added_month, \
                 try_add(spark_interval_year_month(1), DATE '2024-01-31') AS reversed_add_month, \
                 try_subtract(DATE '2024-03-31', spark_interval_year_month(1)) AS subtracted_month, \
                 try_add(DATE '2024-01-31', spark_interval_year_month(CAST(NULL AS INT))) AS null_month, \
-                try_add(CAST(2147483647 AS DATE), spark_interval_year_month(1)) AS month_overflow, \
+                try_add(date_from_unix_date(2147483647), spark_interval_year_month(1)) AS month_overflow, \
                 try_add(DATE '2024-01-31', INTERVAL '1' MONTH) AS calendar_added_month, \
                 try_subtract(DATE '2024-01-31', INTERVAL '1' MONTH) AS calendar_subtracted_month, \
                 try_add(DATE '2024-01-31', spark_interval_day_time(86400000)) AS added_day_time_day, \

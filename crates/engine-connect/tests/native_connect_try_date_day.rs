@@ -73,7 +73,7 @@ async fn connect_try_add_and_subtract_support_date_days_and_intervals() {
     let input = sql_relation(
         "SELECT DATE '2024-01-31' AS d, CAST(1 AS TINYINT) AS one_day, \
                 CAST(2 AS SMALLINT) AS two_days, CAST(NULL AS INT) AS null_days, \
-                CAST(2147483647 AS DATE) AS max_date, \
+                date_from_unix_date(2147483647) AS max_date, \
                 spark_interval_year_month(1) AS one_month, \
                 spark_interval_year_month(CAST(NULL AS INT)) AS null_month, \
                 spark_interval_day_time(86400000) AS one_day_interval, \

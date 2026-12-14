@@ -1526,8 +1526,24 @@ impl ConnectSession {
                 });
             }
             Mode::Overwrite => {
-                if existing.is_none() {
+                let Some(table) = existing.as_ref() else {
                     return Err(not_found());
+                };
+                // Spark's session catalog serves file-format tables as V1,
+                // which reject writeTo(..).overwrite; Delta/Iceberg are V2.
+                if !matches!(
+                    table.provider.to_ascii_lowercase().as_str(),
+                    "delta" | "iceberg"
+                ) {
+                    return Err(
+                        if write.overwrite_condition.is_none()
+                            || is_literal_true(write.overwrite_condition.as_ref())
+                        {
+                            unsupported("truncate in batch mode")
+                        } else {
+                            unsupported("overwrite by filter in batch mode")
+                        },
+                    );
                 }
                 // Plain overwrite / truncate(lit(true)): full rewrite via
                 // the legacy writer. A non-trivial condition is handled

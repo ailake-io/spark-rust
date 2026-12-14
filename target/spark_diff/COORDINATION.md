@@ -2644,3 +2644,47 @@ Prioridades sugeridas: (1) temporal/intervalos (Codex); (2) último dígito kurt
   Pendente fora do JVM: nada bloqueante conhecido além dos arquiteturais já listados
   (YCCK bit-exact via ImageIO, GraphX distribuído, DStream completo, scheduler RDD/Hadoop).
 - Claude: LATERAL variant_explode(col) ADIADO: DataFusion 56 não executa LATERAL correlacionado (OuterReferenceColumn) nem LATERAL VIEW; exigiria reescrita para unnest com remapeamento de aliases. Próximo: auditoria de coerções/NULL/erros das funções sem paridade.
+- Claude: commit "Apply Spark's implicit input casts" (`spark_implicit_casts.rs`, 3 linhas em lib.rs: wrapper de UDF
+  registrado no fim de `with_options`). Auditoria de bordas (NULL, string numérica, decimal, binário) das funções
+  Math/String/Bitwise/Hash/Predicate sem paridade: 282 → 353/470, funções sem divergência 16 → 58/76.
+  Gerador e saídas Spark em `target/spark_diff/edge/` (gen.py, edge.jsonl, edge.spark.jsonl).
+  Auditoria principal agora: **1256/1307 (96,1%)** (inclui trabalho de outros agentes).
+  Restantes nas bordas: sqrt(-3) erro (Spark NaN), to_binary/unbase64/from_base32 'Failed to cast Binary to Utf8',
+  to_char/to_number(NULL,NULL), uniform(decimal/double), collation/to_base32 aceitam int (Spark erra),
+  último dígito cbrt/csc/pow/sin (libm vs StrictMath).
+- Claude: commit f106271: sqrt negativo → NaN; CAST(binary AS STRING) lossy (U+FFFD). Bordas 360/470; principal **1258/1307 (96,3%)**, sem regressões.
+- Claude: commit "Follow Spark ANSI rules for BOOLEAN/DECIMAL casts and CASE typing" (`spark_cast_rules.rs`, analyzer
+  antes do TypeCoercion). Auditoria de conversões (int()/date()/.../CASE, `edge/conv*.jsonl`): 117 iguais + 85 erro em
+  ambos de 212. Restantes p/ Codex (temporal): CAST timestamp↔numérico (Spark usa segundos; engine micros/erro),
+  CASE DATE/TIMESTAMP → `timestamp` (engine `timestamp_ntz(9)`). Spark rejeita CAST date↔numérico e int→binary, mas
+  rewrites internos do engine emitem CAST int→date; por isso não rejeitamos.
+- Claude (sozinho a partir daqui): commit "Coerce and validate aggregate inputs like Spark". Bordas de agregação
+  (`edge/agg*.jsonl`): 82 → 94 iguais + 97 erro em ambos de 196; 23/28 funções sem divergência. Restantes:
+  regr_avgx/avgy com decimal (Spark decimal(9,6)), último dígito regr_slope/intercept, histogram_numeric não-constante.
+  Principal 1258/1307 sem regressões.
+- Claude: commits `version()` = "4.3.0 98bc…" e "Match Spark on variant input types, malformed XML…". Bordas
+  Data/Hora+Misc+XML+CSV+Variant (`edge/misc*.jsonl`, 489 casos): 72/87 funções sem divergência. Principal 1260/1307.
+  Restantes (NULL sem tipo / validações raras): to_csv/to_xml/time_bucket/unix_nanos(NULL), to_time(timestamp) e
+  try_make_timestamp(1 arg) deveriam errar, to_timestamp_ntz/ltz('x') ANSI deveria errar, hmac/schema_of_csv/
+  try_aes_decrypt com int deveriam errar, bitmap_count(NULL).
+- Claude: commits "Fail to_timestamp_ntz/ltz on invalid input under ANSI" e "Cast TIMESTAMP and numbers via seconds and print
+  doubles like Java" (CAST double/float→string no formato Double.toString do Java: 1.5E9, 1.0E-4, Infinity; CAST
+  timestamp↔número em segundos). 55 suítes de cast/string/data passaram. Conversões (`edge/conv`): 124 iguais + 81 erro em ambos.
+- Claude (sozinho): commits "Keep ORDER BY inside derived tables" (desliga
+  sql_parser.enable_subquery_sort_elimination; DataFusion descartava ORDER BY de subconsulta), "Unify if/ifnull/nvl/coalesce
+  branch types like CASE", "Reject custom window frames for offset and ranking functions", "Cast STRING slice positions".
+  Nova borda `edge/win*.jsonl` (janelas/geradores/url/vector, 92 casos): 70 iguais + 18 erro em ambos. to_csv/to_xml(NULL) → NULL feito (misc 75/87). Restam: stack com tipos
+  diferentes (Spark rejeita), inline_outer vazio → linha NULL, json_tuple(NULL) rejeitar, json_tuple reserializar número (1.50→1.5).
+  Principal 1259-1260/1307 (oscilação = grouping sem ORDER BY / mode empate).
+- Claude (2026-12-14, sozinho): commits 4715951 (geradores nomeados col0/c0/campos, AS (a,b), LATERAL VIEW [OUTER],
+  `, LATERAL gen(..)`, FROM explode/stack/inline, range→id, json_tuple estilo Jackson, session_window fora de GROUP BY,
+  checagens de tipo do Spark), 025242c (casts DATE→int, int→BINARY, literal int→DATE recusados), 3fef543 (StrictMath via
+  libm + port fdlibm cbrt, unbase64 tolerante, uniform, to_char/to_number(NULL)), e122b36 (utf8/binary para clientes
+  Connect, diff herdado), 0ceec8e (testes delta/iceberg/python_map_partitions atualizados).
+  Bordas: math/string 76/76, misc 87/87, janelas/geradores 8/8, conversões 13/13. Principal 1259-1260/1307 (resto
+  não determinístico/empates/dígitos do embrulho da auditoria).
+  Em andamento: call_native_function constrói instr/unbase64/json_tuple direto (Connect pegava strpos); writeTo
+  overwrite em tabela V1 (parquet etc.) recusado como no Spark — Delta/Iceberg mantêm o overwrite de eee53ab.
+  Ambiente: testes Python do Connect precisam de `cloudpickle` (não instalado). Disco: compilar com
+  CARGO_PROFILE_DEV_DEBUG=0 (binários de teste com debug ~830MB cada encheram 938G).
+  Próximo: plugin JVM (auto-start do sidecar, health/timeout, reflect/java_method fallback, JARs de terceiros, e2e).

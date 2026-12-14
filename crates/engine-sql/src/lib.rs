@@ -18343,6 +18343,31 @@ impl NativeSession {
             let function = ScalarUDF::new_from_impl(SparkArrayAppendFunction::new());
             return Ok(function.call(arguments));
         }
+        // DataFusion's defaults alias these names to other functions
+        // (instr -> strpos, unbase64 -> decode), so build Spark's directly.
+        match name {
+            "instr" => return Ok(ScalarUDF::new_from_impl(InstrFunction::new()).call(arguments)),
+            "position" => {
+                return Ok(
+                    ScalarUDF::new_from_impl(SearchPositionFunction::new("position"))
+                        .call(arguments),
+                )
+            }
+            "locate" => {
+                return Ok(
+                    ScalarUDF::new_from_impl(SearchPositionFunction::new("locate")).call(arguments)
+                )
+            }
+            "unbase64" => {
+                return Ok(ScalarUDF::new_from_impl(spark_unbase64::Unbase64::new()).call(arguments))
+            }
+            "json_tuple" => {
+                return Ok(
+                    ScalarUDF::new_from_impl(spark_json_tuple::JsonTuple::new()).call(arguments)
+                )
+            }
+            _ => {}
+        }
         if name == "substring_index" {
             let function = ScalarUDF::new_from_impl(SubstringIndexFunction::new());
             return Ok(function.call(arguments));
