@@ -8,6 +8,8 @@ license.workspace = true
 engine-cluster = { path = "../engine-cluster" }
 engine-platform = { path = "../engine-platform" }
 crc32fast = "1.5"
+sha2 = "0.11"
+subtle = "2.6"
 engine-sql = { path = "../engine-sql" }
 engine-ml = { path = "../engine-ml" }
 datafusion.workspace = true

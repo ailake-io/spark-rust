@@ -45,6 +45,10 @@ public final class ScalaUdfProvider implements OperationProvider {
         Thread.currentThread().setContextClassLoader(loader);
         try {
             Object udf = deserializePayload(loader, auxPayload);
+            if (udf.getClass().getName().equals("org.apache.spark.sql.connect.common.UdfPacket")) {
+                // Spark Connect JVM clients (Scala/Java lambdas, UDF1..UDF22).
+                return invokePacketFunction(loader, udf.getClass().getMethod("function").invoke(udf), arrowIpc);
+            }
             Class<?> internalRowClass = SparkRows.internalRowClass(loader);
             Method eval = findEvalMethod(udf.getClass(), internalRowClass);
             try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
@@ -87,6 +91,53 @@ public final class ScalaUdfProvider implements OperationProvider {
         } finally {
             Thread.currentThread().setContextClassLoader(previous);
         }
+    }
+
+    /**
+     * Calls the client function (Scala {@code FunctionN.apply} or Java
+     * {@code UDFn.call}) with each row's external Java values.
+     */
+    private static byte[] invokePacketFunction(ClassLoader loader, Object function, byte[] arrowIpc)
+            throws Exception {
+        try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+                ByteArrayInputStream input = new ByteArrayInputStream(arrowIpc);
+                ArrowReader reader = new ArrowStreamReader(input, allocator)) {
+            List<Object> results = new ArrayList<>();
+            Method call = null;
+            while (reader.loadNextBatch()) {
+                VectorSchemaRoot root = reader.getVectorSchemaRoot();
+                int columns = root.getSchema().getFields().size();
+                if (call == null) {
+                    call = functionMethod(function.getClass(), columns);
+                }
+                for (int row = 0; row < root.getRowCount(); row++) {
+                    Object[] values = new Object[columns];
+                    for (int col = 0; col < columns; col++) {
+                        values[col] = JavaScalarUdfProvider.toJavaValue(root.getVector(col), row);
+                    }
+                    try {
+                        results.add(call.invoke(function, values));
+                    } catch (InvocationTargetException e) {
+                        Throwable cause = e.getCause() == null ? e : e.getCause();
+                        throw new Exception("UDF failed: " + cause, cause);
+                    }
+                }
+            }
+            return JavaScalarUdfProvider.writeResults(allocator, results);
+        }
+    }
+
+    private static Method functionMethod(Class<?> cls, int arity) {
+        for (String name : new String[] {"apply", "call"}) {
+            for (Method method : cls.getMethods()) {
+                if (method.getName().equals(name) && method.getParameterCount() == arity) {
+                    method.setAccessible(true);
+                    return method;
+                }
+            }
+        }
+        throw new IllegalArgumentException(
+                "UDF function " + cls.getName() + " has no apply/call method taking " + arity + " arguments");
     }
 
     private static Object deserializePayload(ClassLoader loader, byte[] auxPayload)

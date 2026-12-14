@@ -2460,6 +2460,8 @@ dependencies = [
  "protoc-bin-vendored",
  "rand 0.9.5",
  "serde_json",
+ "sha2",
+ "subtle",
  "tokio",
  "tokio-stream",
  "tonic",

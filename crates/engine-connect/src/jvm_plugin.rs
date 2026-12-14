@@ -605,13 +605,61 @@ fn type_from_bytes(bytes: &[u8]) -> Result<DataType> {
     Ok(reader.schema().field(0).data_type().clone())
 }
 
-/// `tag | len(a) u32 | a | b`
-fn pack(tag: &[u8], a: &[u8], b: &[u8]) -> Vec<u8> {
-    let mut out = tag.to_vec();
-    out.extend_from_slice(&(a.len() as u32).to_le_bytes());
-    out.extend_from_slice(a);
-    out.extend_from_slice(b);
-    out
+/// Cluster secret that signs JVM UDF payloads. The scheduler/executor ports
+/// carry no authentication of their own, and these payloads are
+/// deserialized by a JVM, so executors only accept payloads signed with the
+/// secret every node shares (SPARK_RUST_TOKEN).
+fn cluster_secret() -> Option<Vec<u8>> {
+    std::env::var("SPARK_RUST_CLUSTER_SECRET")
+        .or_else(|_| std::env::var("SPARK_RUST_TOKEN"))
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(String::into_bytes)
+}
+
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let pad = |byte: u8| block.map(|b| b ^ byte);
+    let inner = Sha256::new().chain_update(pad(0x36)).chain_update(message).finalize();
+    Sha256::new().chain_update(pad(0x5c)).chain_update(inner).finalize().into()
+}
+
+/// `mac(32) | tag | len(a) u32 | a | b`; `None` without a cluster secret.
+fn pack(tag: &[u8], a: &[u8], b: &[u8]) -> Option<Vec<u8>> {
+    let secret = cluster_secret()?;
+    let mut body = tag.to_vec();
+    body.extend_from_slice(&(a.len() as u32).to_le_bytes());
+    body.extend_from_slice(a);
+    body.extend_from_slice(b);
+    let mut out = hmac_sha256(&secret, &body).to_vec();
+    out.extend_from_slice(&body);
+    Some(out)
+}
+
+/// Payload parts after checking the signature (constant time).
+fn verified<'a>(buf: &'a [u8]) -> Result<&'a [u8]> {
+    use subtle::ConstantTimeEq;
+    let secret = cluster_secret().ok_or_else(|| {
+        DataFusionError::Execution(
+            "JVM UDFs on the cluster need SPARK_RUST_TOKEN (or SPARK_RUST_CLUSTER_SECRET) set on every node"
+                .to_string(),
+        )
+    })?;
+    let (mac, body) = buf
+        .split_at_checked(32)
+        .ok_or_else(|| DataFusionError::Execution("truncated JVM UDF payload".to_string()))?;
+    if !bool::from(hmac_sha256(&secret, body).ct_eq(mac)) {
+        return Err(DataFusionError::Execution(
+            "JVM UDF payload signature mismatch; refusing to run it".to_string(),
+        ));
+    }
+    Ok(body)
 }
 
 fn unpack<'a>(tag: &[u8], buf: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
@@ -625,15 +673,25 @@ impl engine_cluster::UdfCodec for JvmUdfCodec {
     fn encode(&self, udf: &datafusion::logical_expr::ScalarUDF) -> Option<Vec<u8>> {
         let any: &dyn std::any::Any = udf.inner().as_ref();
         if let Some(java) = any.downcast_ref::<JvmScalarUdfFunction>() {
-            return Some(pack(JAVA_TAG, java.class_name.as_bytes(), &type_bytes(&java.output_type).ok()?));
+            return pack(JAVA_TAG, java.class_name.as_bytes(), &type_bytes(&java.output_type).ok()?);
         }
         if let Some(scala) = any.downcast_ref::<JvmScalaUdfFunction>() {
-            return Some(pack(SCALA_TAG, &type_bytes(&scala.output_type).ok()?, &scala.payload));
+            return pack(SCALA_TAG, &type_bytes(&scala.output_type).ok()?, &scala.payload);
         }
         None
     }
 
     fn decode(&self, name: &str, payload: &[u8]) -> Option<Result<Arc<datafusion::logical_expr::ScalarUDF>>> {
+        let ours = payload
+            .get(32..)
+            .is_some_and(|body| body.starts_with(JAVA_TAG) || body.starts_with(SCALA_TAG));
+        if !ours {
+            return None;
+        }
+        let payload = match verified(payload) {
+            Ok(body) => body,
+            Err(e) => return Some(Err(e)),
+        };
         let endpoint = bridge_endpoint();
         let build = |udf: Result<datafusion::logical_expr::ScalarUDF>| {
             // Start this node's bridge before the first batch arrives.
@@ -675,4 +733,16 @@ impl engine_cluster::UdfCodec for JvmUdfCodec {
 pub fn register_cluster_codec() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| engine_cluster::register_udf_codec(Arc::new(JvmUdfCodec)));
+}
+
+#[cfg(test)]
+mod cluster_codec_tests {
+    use super::*;
+
+    #[test]
+    fn hmac_matches_rfc4231_case_2() {
+        let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+        let hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+    }
 }

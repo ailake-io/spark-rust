@@ -89,6 +89,25 @@ Only for Java/Scala UDFs and JARs without a native replacement. Install
 the bridge (`cd plugins/jvm-bridge && gradle installDist`) and set
 `SPARK_RUST_PLUGIN_HOME=plugins/jvm-bridge/build/install/jvm-bridge`; the
 engine starts it on first use. Extra JARs: `SPARK_RUST_PLUGIN_CLASSPATH`.
+On a cluster, every worker needs Java and the bridge too (Docker:
+`WITH_JVM=1 deploy/docker/build.sh`): Java/Scala UDFs travel inside the
+plan and run on the executors.
+
+Existing JVM Spark apps (Java/Scala) run unchanged on top of the Spark
+Connect client (`spark-connect-client-jvm` 4.x):
+
+```java
+SparkSession spark = org.apache.spark.sql.connect.SparkSession.builder()
+    .remote("sc://master:15002/;token=...").getOrCreate();
+spark.addArtifact("my-app.jar");   // needed for lambdas defined in the app
+spark.udf().register("tag", (UDF1<Long, String>) v -> "v" + v, DataTypes.StringType);
+spark.udf().registerJava("mask", "com.acme.Mask", DataTypes.StringType);
+```
+
+Run with `--add-opens=java.base/java.nio=ALL-UNNAMED` (Arrow, as with
+Spark itself). PySpark's `spark.udf.registerJavaFunction` works the same.
+Code written against `SparkContext`/RDDs has no Spark Connect form, in
+Spark or here: port it to DataFrames.
 
 ## Known gaps
 

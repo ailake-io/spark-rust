@@ -261,6 +261,19 @@ fn is_sql_command(query: &str) -> bool {
     )
 }
 
+/// SQL text of a `spark.sql` relation (bare, or under `WithRelations`) is a
+/// command (DDL/DML/SET/SHOW...) rather than a query.
+fn sql_relation_is_command(relation: &proto::Relation) -> bool {
+    match relation.rel_type.as_ref() {
+        Some(proto::relation::RelType::Sql(sql)) => is_sql_command(&sql.query),
+        Some(proto::relation::RelType::WithRelations(with)) => with
+            .root
+            .as_deref()
+            .is_some_and(sql_relation_is_command),
+        _ => false,
+    }
+}
+
 fn schema_to_connect(schema: &Schema) -> proto::DataType {
     let fields = schema
         .fields()
@@ -605,14 +618,26 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                 _ => None,
             };
             if let Some(relation) = sql_command_relation {
-                let root_plan = proto::Plan {
-                    op_type: Some(proto::plan::OpType::Root(relation)),
+                // As in Spark: a query comes back as its (lazy) relation; a
+                // command runs now and comes back as its local result rows.
+                let result = if sql_relation_is_command(&relation) {
+                    let root_plan = proto::Plan {
+                        op_type: Some(proto::plan::OpType::Root(relation)),
+                    };
+                    let (data, _, _) = session
+                        .connect
+                        .execute_plan_arrow_response_with_metrics(&root_plan)
+                        .await
+                        .map_err(connect_status)?;
+                    proto::Relation {
+                        common: None,
+                        rel_type: Some(proto::relation::RelType::LocalRelation(
+                            proto::LocalRelation { data: Some(data), schema: None },
+                        )),
+                    }
+                } else {
+                    relation
                 };
-                let (data, row_count, metrics) = session
-                    .connect
-                    .execute_plan_arrow_response_with_metrics(&root_plan)
-                    .await
-                    .map_err(connect_status)?;
                 let response = proto::ExecutePlanResponse {
                     session_id: request.session_id.clone(),
                     server_side_session_id: session.server_side_session_id.clone(),
@@ -622,17 +647,15 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                         .unwrap_or_else(|| Uuid::new_v4().to_string()),
                     response_id: Uuid::new_v4().to_string(),
                     metrics: None,
-                    observed_metrics: metrics,
+                    observed_metrics: Vec::new(),
                     schema: None,
-                    response_type: Some(proto::execute_plan_response::ResponseType::ArrowBatch(
-                        proto::execute_plan_response::ArrowBatch {
-                            row_count,
-                            data,
-                            start_offset: Some(0),
-                            chunk_index: None,
-                            num_chunks_in_batch: None,
-                        },
-                    )),
+                    response_type: Some(
+                        proto::execute_plan_response::ResponseType::SqlCommandResult(
+                            proto::execute_plan_response::SqlCommandResult {
+                                relation: Some(result),
+                            },
+                        ),
+                    ),
                 };
                 let complete = result_complete_response(
                     &response.session_id,
