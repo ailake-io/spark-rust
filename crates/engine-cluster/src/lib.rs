@@ -119,7 +119,7 @@ pub async fn run_master_until<F: std::future::Future>(
     on_start: impl FnOnce(ClusterView),
 ) -> Result<()> {
     let mut config = SchedulerConfig::default()
-        .with_hostname(addr.ip().to_string())
+        .with_hostname(advertised_host(addr))
         .with_port(addr.port())
         .with_override_session_builder(Arc::new(|config| Ok(spark_state(Some(config)))))
         .with_override_config_producer(Arc::new(|| spark_state(None).config().clone()));
@@ -147,6 +147,25 @@ pub async fn run_master_until<F: std::future::Future>(
     )
     .await
     .map_err(external)
+}
+
+/// Host workers use to call the scheduler back: SPARK_RUST_MASTER_ADVERTISE_HOST,
+/// else the bind address, else (bound to 0.0.0.0/::) this machine's hostname.
+fn advertised_host(addr: SocketAddr) -> String {
+    if let Ok(host) = std::env::var("SPARK_RUST_MASTER_ADVERTISE_HOST") {
+        if !host.is_empty() {
+            return host;
+        }
+    }
+    if !addr.ip().is_unspecified() {
+        return addr.ip().to_string();
+    }
+    std::env::var("HOSTNAME")
+        .ok()
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "127.0.0.1".into())
 }
 
 /// Read-only view of a running scheduler.

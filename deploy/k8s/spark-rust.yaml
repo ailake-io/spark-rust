@@ -23,6 +23,7 @@ spec:
           args: ["master", "--host", "0.0.0.0", "--data-dir", "/data/master"]
           env:
             - {name: SPARK_RUST_TOKEN, valueFrom: {secretKeyRef: {name: spark-rust, key: token}}}
+            - {name: SPARK_RUST_MASTER_ADVERTISE_HOST, value: spark-rust-master}
           ports: [{containerPort: 7077}, {containerPort: 8080}]
           readinessProbe: {httpGet: {path: /health, port: 8080}}
           volumeMounts: [{name: data, mountPath: /data}]

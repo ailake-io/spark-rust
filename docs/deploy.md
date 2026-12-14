@@ -37,6 +37,9 @@ SPARK_RUST_CONNECT_ADDR=10.0.0.3:15002 spark-rust-connect
 spark = SparkSession.builder.remote("sc://10.0.0.3:15002/;token=" + TOKEN).getOrCreate()
 ```
 
+With `--host 0.0.0.0`, set `SPARK_RUST_MASTER_ADVERTISE_HOST` to the name
+workers use to reach the master (defaults to the hostname).
+
 Data paths must be readable by every worker: a shared filesystem (NFS) at
 the same path, or object storage (`s3://`, `gs://`, `abfss://`).
 
@@ -47,7 +50,7 @@ deploy/docker/build.sh                                   # release binaries + im
 SPARK_RUST_TOKEN=$(openssl rand -hex 24) docker compose -f deploy/docker/compose.yaml up
 ```
 
-Master, two workers, Connect and MinIO. UI on http://localhost:8080 (asks
+Master, two workers, Connect and SeaweedFS (S3 at `http://s3:8333` inside the network). UI on http://localhost:8080 (asks
 for the token), Connect on `sc://localhost:15002/;token=...`.
 
 ## Kubernetes
@@ -93,3 +96,11 @@ engine starts it on first use. Extra JARs: `SPARK_RUST_PLUGIN_CLASSPATH`.
   yet directly on object storage).
 - No cluster-internal authentication; no HA master.
 - Notebook tasks are not supported (use Python or SQL tasks).
+
+### Uploaded JARs
+
+`spark.addArtifacts("udfs.jar")` stores the JAR under `SPARK_RUST_ARTIFACT_DIR`
+(default: a private `spark-rust-artifacts-<uid>` directory) and the JVM
+bridge loads it on its next call. The bridge is one JVM per Connect server,
+so uploaded JARs are visible to every session of that server; run one
+Connect server per tenant when sessions must not share code.

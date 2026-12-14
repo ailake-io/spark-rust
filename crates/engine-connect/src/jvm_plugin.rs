@@ -66,6 +66,8 @@ fn start_bridge(endpoint: &str) -> Result<bool, String> {
     let port = endpoint.rsplit(':').next().unwrap_or("15053").trim_end_matches('/');
     let child = std::process::Command::new(&script)
         .env("SPARK_RUST_PLUGIN_PORT", port)
+        // JARs uploaded with spark.addArtifacts / ADD JAR.
+        .env("SPARK_RUST_PLUGIN_JAR_DIR", crate::server::artifact_dir().join("jars"))
         .stdin(std::process::Stdio::null())
         .spawn()
         .map_err(|e| format!("cannot start JVM bridge {}: {e}", script.display()))?;
@@ -232,6 +234,32 @@ impl ScalarUDFImpl for JvmScalarUdfFunction {
     }
 }
 
+fn plain_string_types(batch: &RecordBatch) -> Result<RecordBatch> {
+    let plain = |t: &DataType| match t {
+        DataType::Utf8View | DataType::LargeUtf8 => Some(DataType::Utf8),
+        DataType::BinaryView | DataType::LargeBinary => Some(DataType::Binary),
+        _ => None,
+    };
+    if !batch.schema().fields().iter().any(|f| plain(f.data_type()).is_some()) {
+        return Ok(batch.clone());
+    }
+    let mut fields = Vec::new();
+    let mut columns = Vec::new();
+    for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
+        match plain(field.data_type()) {
+            Some(target) => {
+                columns.push(datafusion::arrow::compute::cast(column.as_ref(), &target)?);
+                fields.push(Field::new(field.name(), target, field.is_nullable()));
+            }
+            None => {
+                columns.push(column.clone());
+                fields.push(field.as_ref().clone());
+            }
+        }
+    }
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
+}
+
 fn run_bridge_batch(
     endpoint: &str,
     operation: &str,
@@ -239,6 +267,10 @@ fn run_bridge_batch(
     aux_payload: Vec<u8>,
     output_type: &DataType,
 ) -> Result<ArrayRef> {
+    // The bridge maps plain Arrow strings/binaries to Java String/byte[]:
+    // send view and large variants as the plain types.
+    let normalized = plain_string_types(batch)?;
+    let batch = &normalized;
     let schema = batch.schema();
     let mut ipc = Vec::new();
     {
@@ -248,9 +280,18 @@ fn run_bridge_batch(
     }
     let endpoint_owned = endpoint.to_string();
     let operation_owned = operation.to_string();
-    let output_ipc = block_on_bridge(async move {
+    let rows = batch.num_rows();
+    let output_ipc = match block_on_bridge(async move {
         invoke_bridge_aux(&endpoint_owned, &operation_owned, ipc, aux_payload).await
-    })?;
+    }) {
+        Ok(bytes) => bytes,
+        // Every call returned null (or no rows): the bridge cannot infer an
+        // Arrow type from values, but the declared return type is known.
+        Err(error) if error.to_string().contains("all-null/empty results") => {
+            return Ok(datafusion::arrow::array::new_null_array(output_type, rows));
+        }
+        Err(error) => return Err(error),
+    };
     let reader = StreamReader::try_new(Cursor::new(output_ipc), None)?;
     let mut result: Option<ArrayRef> = None;
     for batch in reader {

@@ -47,26 +47,40 @@ public final class JavaScalarUdfProvider implements OperationProvider {
         return "scalar_udf:";
     }
 
+    /** JAR set the current loader was built from (SPARK_RUST_PLUGIN_JAR_DIR). */
+    private static volatile List<String> loadedJars = List.of();
+
+    /**
+     * Loader over SPARK_RUST_PLUGIN_CLASSPATH plus every JAR in
+     * SPARK_RUST_PLUGIN_JAR_DIR (uploaded with spark.addArtifacts / ADD JAR).
+     * A new JAR in that directory gives a new loader that also sees it.
+     */
     static ClassLoader userClassLoader() {
+        List<String> jars = jarDirEntries();
         ClassLoader existing = userClassLoader;
-        if (existing != null) {
+        if (existing != null && jars.equals(loadedJars)) {
             return existing;
         }
         synchronized (JavaScalarUdfProvider.class) {
-            if (userClassLoader != null) {
+            if (userClassLoader != null && jars.equals(loadedJars)) {
                 return userClassLoader;
             }
             List<URL> urls = new ArrayList<>();
+            List<String> entries = new ArrayList<>();
             String classpath = System.getenv("SPARK_RUST_PLUGIN_CLASSPATH");
             if (classpath != null && !classpath.isBlank()) {
                 for (String entry : classpath.split(java.io.File.pathSeparator)) {
                     if (!entry.isBlank()) {
-                        try {
-                            urls.add(Path.of(entry.trim()).toUri().toURL());
-                        } catch (Exception ignored) {
-                            // Skip malformed entries; class loading will fail clearly later.
-                        }
+                        entries.add(entry.trim());
                     }
+                }
+            }
+            entries.addAll(jars);
+            for (String entry : entries) {
+                try {
+                    urls.add(Path.of(entry).toUri().toURL());
+                } catch (Exception ignored) {
+                    // Skip malformed entries; class loading will fail clearly later.
                 }
             }
             userClassLoader =
@@ -75,8 +89,26 @@ public final class JavaScalarUdfProvider implements OperationProvider {
                             : new URLClassLoader(
                                     urls.toArray(new URL[0]),
                                     JavaScalarUdfProvider.class.getClassLoader());
+            loadedJars = jars;
             return userClassLoader;
         }
+    }
+
+    private static List<String> jarDirEntries() {
+        String dir = System.getenv("SPARK_RUST_PLUGIN_JAR_DIR");
+        if (dir == null || dir.isBlank()) {
+            return List.of();
+        }
+        java.io.File[] files = new java.io.File(dir).listFiles((d, name) -> name.endsWith(".jar"));
+        if (files == null) {
+            return List.of();
+        }
+        List<String> jars = new ArrayList<>();
+        for (java.io.File file : files) {
+            jars.add(file.getAbsolutePath());
+        }
+        java.util.Collections.sort(jars);
+        return jars;
     }
 
     @Override

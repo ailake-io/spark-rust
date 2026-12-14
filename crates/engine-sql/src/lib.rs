@@ -16455,7 +16455,8 @@ fn local_time_zone() -> Option<String> {
 
     let link = std::fs::read_link("/etc/localtime").ok()?;
     let path = link.to_str()?;
-    let zone = path.rsplit_once("/zoneinfo/")?.1;
+    // `/usr/share/zoneinfo//UTC` (Debian/Ubuntu images) → `UTC`.
+    let zone = path.rsplit_once("/zoneinfo/")?.1.trim_start_matches('/');
     is_timezone_id(zone).then(|| zone.to_owned())
 }
 

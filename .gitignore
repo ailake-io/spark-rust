@@ -9,3 +9,4 @@
 .env.local
 .env.*.local
 deploy/docker/bin/
+deploy/docker/jvm/

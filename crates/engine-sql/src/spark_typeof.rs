@@ -25,6 +25,9 @@ pub(crate) fn rewrite_integer_literals(sql: &str) -> Option<String> {
 
     let mut visitor = SparkIntegerLiteralRewriter::default();
     let _ = statements.visit(&mut visitor);
+    // `GROUP BY 1` is a column position, not an INT value: keep it a bare
+    // number so the planner resolves the ordinal.
+    let _ = statements.visit(&mut GroupByOrdinals);
     visitor.changed.then(|| {
         statements
             .iter()
@@ -32,6 +35,42 @@ pub(crate) fn rewrite_integer_literals(sql: &str) -> Option<String> {
             .collect::<Vec<_>>()
             .join("; ")
     })
+}
+
+struct GroupByOrdinals;
+
+impl VisitorMut for GroupByOrdinals {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+        restore_group_by_ordinals(&mut query.body);
+        ControlFlow::Continue(())
+    }
+}
+
+fn restore_group_by_ordinals(body: &mut SetExpr) {
+    match body {
+        SetExpr::Select(select) => {
+            if let sqlparser::ast::GroupByExpr::Expressions(exprs, _) = &mut select.group_by {
+                for expr in exprs {
+                    if let Expr::Cast { expr: inner, .. } = expr {
+                        if matches!(
+                            inner.as_ref(),
+                            Expr::Value(v) if matches!(v.value, sqlparser::ast::Value::Number(..))
+                        ) {
+                            *expr = (**inner).clone();
+                        }
+                    }
+                }
+            }
+        }
+        SetExpr::Query(query) => restore_group_by_ordinals(&mut query.body),
+        SetExpr::SetOperation { left, right, .. } => {
+            restore_group_by_ordinals(left);
+            restore_group_by_ordinals(right);
+        }
+        _ => {}
+    }
 }
 
 fn is_select_query(body: &SetExpr) -> bool {

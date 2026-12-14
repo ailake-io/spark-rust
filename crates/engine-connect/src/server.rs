@@ -15,6 +15,81 @@ pub struct SparkConnectServer {
     sessions: Arc<RwLock<HashMap<(String, String), Arc<SessionState>>>>,
 }
 
+/// Where uploaded artifacts live: `$SPARK_RUST_ARTIFACT_DIR`, else
+/// `spark-rust-artifacts-<uid>` under the temp dir. `jars/` is the JVM
+/// bridge's. JARs are shared by every session of this server (one JVM
+/// bridge): run one Connect server per tenant when that matters.
+pub fn artifact_dir() -> std::path::PathBuf {
+    std::env::var_os("SPARK_RUST_ARTIFACT_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("spark-rust-artifacts-{}", current_uid()))
+        })
+}
+
+#[cfg(unix)]
+fn current_uid() -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    // `/proc/self` is owned by the process's uid (Linux); else the home dir.
+    std::fs::metadata("/proc/self")
+        .or_else(|_| std::fs::metadata(std::env::var_os("HOME").unwrap_or_default()))
+        .map(|m| m.uid())
+        .unwrap_or(0)
+}
+
+#[cfg(not(unix))]
+fn current_uid() -> u32 {
+    0
+}
+
+/// The artifact root, created private (0700). Refuses a root owned by
+/// another user or writable by others: anything in `jars/` runs in the JVM.
+fn private_artifact_root() -> Result<std::path::PathBuf, Status> {
+    let root = artifact_dir();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        if !root.exists() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&root)
+                .map_err(|e| Status::internal(e.to_string()))?;
+        }
+        let meta = std::fs::symlink_metadata(&root).map_err(|e| Status::internal(e.to_string()))?;
+        if meta.file_type().is_symlink()
+            || meta.uid() != current_uid()
+            || meta.permissions().mode() & 0o022 != 0
+        {
+            return Err(Status::failed_precondition(format!(
+                "artifact directory {} must be a directory owned by this user and not writable by others",
+                root.display()
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(&root).map_err(|e| Status::internal(e.to_string()))?;
+    Ok(root)
+}
+
+/// Path for artifact `name` (`jars/x.jar`, `pyfiles/y.py`, ...); names with
+/// absolute paths or `..` are refused so uploads stay inside the directory.
+fn artifact_path(name: &str) -> Result<std::path::PathBuf, Status> {
+    use std::path::Component;
+    let relative = std::path::Path::new(name);
+    if name.is_empty() || !relative.components().all(|c| matches!(c, Component::Normal(_))) {
+        return Err(Status::invalid_argument(format!("invalid artifact name '{name}'")));
+    }
+    let path = private_artifact_root()?.join(relative);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| Status::internal(e.to_string()))?;
+    }
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(Status::invalid_argument(format!("artifact '{name}' is a symbolic link")));
+    }
+    Ok(path)
+}
+
 /// Accept the call when no token is configured or the bearer token matches.
 fn check_token(token: Option<&str>, request: Request<()>) -> Result<Request<()>, Status> {
     let Some(token) = token else {
@@ -1218,19 +1293,71 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         }))
     }
 
+    /// `spark.addArtifacts(...)`: files land under the artifact directory
+    /// (`jars/x.jar` is picked up by the JVM bridge on its next call).
     async fn add_artifacts(
         &self,
         request: Request<tonic::Streaming<proto::AddArtifactsRequest>>,
     ) -> Result<Response<proto::AddArtifactsResponse>, Status> {
+        use proto::add_artifacts_request::Payload;
         let mut stream = request.into_inner();
-        if let Some(request) = stream.message().await? {
-            let session = self.session(&request.session_id, request.user_context.as_ref())?;
-            Self::validate_observed_session_id(
-                &session,
-                request.client_observed_server_side_session_id.as_deref(),
-            )?;
+        let mut summaries = Vec::new();
+        let mut session_ids = None;
+        // Chunked artifact in progress: name, file, crc ok so far.
+        let mut chunked: Option<(String, std::fs::File, bool)> = None;
+        let write_chunk = |file: &mut std::fs::File, chunk: &proto::add_artifacts_request::ArtifactChunk| {
+            use std::io::Write;
+            file.write_all(&chunk.data).map_err(|e| Status::internal(e.to_string()))?;
+            Ok::<bool, Status>(i64::from(crc32fast::hash(&chunk.data)) == chunk.crc)
+        };
+        while let Some(message) = stream.message().await? {
+            if session_ids.is_none() {
+                let session = self.session(&message.session_id, message.user_context.as_ref())?;
+                Self::validate_observed_session_id(
+                    &session,
+                    message.client_observed_server_side_session_id.as_deref(),
+                )?;
+                session_ids = Some((message.session_id.clone(), session.server_side_session_id.clone()));
+            }
+            match message.payload {
+                Some(Payload::Batch(batch)) => {
+                    for artifact in batch.artifacts {
+                        let path = artifact_path(&artifact.name)?;
+                        let mut file = std::fs::File::create(&path).map_err(|e| Status::internal(e.to_string()))?;
+                        let ok = match &artifact.data {
+                            Some(chunk) => write_chunk(&mut file, chunk)?,
+                            None => true,
+                        };
+                        summaries.push(proto::add_artifacts_response::ArtifactSummary { name: artifact.name, is_crc_successful: ok });
+                    }
+                }
+                Some(Payload::BeginChunk(begin)) => {
+                    if let Some((name, _, ok)) = chunked.take() {
+                        summaries.push(proto::add_artifacts_response::ArtifactSummary { name, is_crc_successful: ok });
+                    }
+                    let path = artifact_path(&begin.name)?;
+                    let mut file = std::fs::File::create(&path).map_err(|e| Status::internal(e.to_string()))?;
+                    let ok = match &begin.initial_chunk {
+                        Some(chunk) => write_chunk(&mut file, chunk)?,
+                        None => true,
+                    };
+                    chunked = Some((begin.name, file, ok));
+                }
+                Some(Payload::Chunk(chunk)) => {
+                    let Some((_, file, ok)) = chunked.as_mut() else {
+                        return Err(Status::invalid_argument("artifact chunk without a begin_chunk"));
+                    };
+                    let good = write_chunk(file, &chunk)?;
+                    *ok &= good;
+                }
+                None => {}
+            }
         }
-        Err(Status::unimplemented("artifact upload is not implemented"))
+        if let Some((name, _, ok)) = chunked.take() {
+            summaries.push(proto::add_artifacts_response::ArtifactSummary { name, is_crc_successful: ok });
+        }
+        let (session_id, server_side_session_id) = session_ids.unwrap_or_default();
+        Ok(Response::new(proto::AddArtifactsResponse { session_id, server_side_session_id, artifacts: summaries }))
     }
 
     async fn artifact_status(
@@ -1243,7 +1370,19 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
             &session,
             request.client_observed_server_side_session_id.as_deref(),
         )?;
-        Err(Status::unimplemented("artifact status is not implemented"))
+        let statuses = request
+            .names
+            .iter()
+            .map(|name| {
+                let exists = artifact_path(name).map(|p| p.exists()).unwrap_or(false);
+                (name.clone(), proto::artifact_statuses_response::ArtifactStatus { exists })
+            })
+            .collect();
+        Ok(Response::new(proto::ArtifactStatusesResponse {
+            session_id: request.session_id,
+            server_side_session_id: session.server_side_session_id.clone(),
+            statuses,
+        }))
     }
 
     async fn interrupt(

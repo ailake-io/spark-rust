@@ -39,10 +39,12 @@ const GENERATORS: [&str; 6] = [
 
 pub(crate) fn rewrite_call_args(sql: &str) -> Option<String> {
     let mut statements = Parser::parse_sql(&crate::spark_dialect::SparkDialect, sql).ok()?;
-    if !statements
-        .iter()
-        .all(|statement| matches!(statement, Statement::Query(_)))
-    {
+    // Queries, and the queries inside CTAS and INSERT ... SELECT.
+    if !statements.iter().all(|statement| match statement {
+        Statement::Query(_) | Statement::Insert(_) => true,
+        Statement::CreateTable(create) => create.query.is_some(),
+        _ => false,
+    }) {
         return None;
     }
     let mut visitor = CallArgsRewriter { changed: false };

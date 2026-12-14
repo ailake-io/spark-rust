@@ -67,6 +67,8 @@ impl ClusterInfo for Cluster {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // RUST_LOG=info|debug for cluster diagnostics; warnings by default.
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |name: &str, env: &str| {
         args.iter()

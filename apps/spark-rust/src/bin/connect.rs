@@ -3,6 +3,8 @@ use std::net::SocketAddr;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // RUST_LOG=info|debug for cluster diagnostics; warnings by default.
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let address = std::env::var("SPARK_RUST_CONNECT_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:15002".to_owned())
         .parse::<SocketAddr>()?;

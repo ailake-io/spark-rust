@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 engine-cluster = { path = "../engine-cluster" }
 engine-platform = { path = "../engine-platform" }
+crc32fast = "1.5"
 engine-sql = { path = "../engine-sql" }
 engine-ml = { path = "../engine-ml" }
 datafusion.workspace = true

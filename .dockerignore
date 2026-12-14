@@ -1,2 +1,3 @@
 *
 !deploy/docker/bin/
+!deploy/docker/jvm/
