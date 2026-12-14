@@ -49,3 +49,27 @@ async fn booleans_are_not_numbers() {
         assert!(value(sql).await.is_err(), "{sql} must fail like Spark");
     }
 }
+
+#[tokio::test]
+async fn cast_and_case_follow_spark_ansi_rules() {
+    for (sql, expected) in [
+        ("SELECT decimal(true)", "1"),
+        ("SELECT boolean(CAST(12.5 AS DECIMAL(4,1)))", "true"),
+        (
+            "SELECT typeof(CASE WHEN true THEN 1 ELSE '2' END)",
+            "bigint",
+        ),
+        (
+            "SELECT typeof(CASE WHEN true THEN 1.5D ELSE '2' END)",
+            "double",
+        ),
+    ] {
+        assert_eq!(value(sql).await.as_deref(), Ok(expected), "{sql}");
+    }
+    for sql in [
+        "SELECT CASE WHEN 1 THEN 'a' END",
+        "SELECT CASE WHEN 'true' THEN 'a' ELSE 'b' END",
+    ] {
+        assert!(value(sql).await.is_err(), "{sql} must fail like Spark");
+    }
+}

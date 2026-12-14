@@ -127,6 +127,7 @@ mod spark_typeof;
 mod spark_unix_timestamp;
 mod spark_values_rewrite;
 mod spark_implicit_casts;
+mod spark_cast_rules;
 mod spark_variant;
 mod spark_variant_rewrite;
 mod spark_xml;
@@ -17321,6 +17322,7 @@ impl NativeSession {
                     )),
                     Arc::new(spark_division::SparkDivisionRule),
                     Arc::new(spark_arg_types::SparkArgTypesRule),
+                    Arc::new(spark_cast_rules::SparkCastRule),
                     Arc::new(datafusion::optimizer::analyzer::type_coercion::TypeCoercion::new()),
                 ])
                 .with_analyzer_rule(Arc::new(any_value::AnyValueConstantOptionRule))
