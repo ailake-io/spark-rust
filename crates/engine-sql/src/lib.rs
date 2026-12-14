@@ -79,6 +79,8 @@ mod spark_avg;
 mod spark_bitmap_agg;
 mod spark_call_args;
 mod spark_names;
+mod spark_object_store;
+pub use spark_object_store::{spark_runtime_env, SparkObjectStoreRegistry};
 pub use spark_names::spark_expression_name;
 mod spark_clock_rewrite;
 mod spark_collation_rewrite;
@@ -17374,6 +17376,8 @@ impl NativeSession {
         let state = sort_within_partitions::configure_query_planner(
             SessionStateBuilder::new()
                 .with_config(config)
+                // s3://, gs://, abfss:// paths without Hadoop.
+                .with_runtime_env(spark_object_store::spark_runtime_env(None).unwrap_or_default())
                 .with_default_features()
                 .with_spark_features()
                 // Regras base do DataFusion, com a promoção DECIMAL/DOUBLE do

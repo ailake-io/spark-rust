@@ -1,11 +1,69 @@
-//! Cluster scheduler, like Spark's `start-master.sh`.
+//! Cluster master, like Spark's `start-master.sh`: the scheduler plus the
+//! web UI and platform services (Unity Catalog, jobs, pipelines, ingestion).
 //!
-//! `master [--host 127.0.0.1] [--port 7077]` (or SPARK_RUST_MASTER_HOST/PORT).
+//! `master [--host 127.0.0.1] [--port 7077] [--ui-port 8080]
+//! [--data-dir DIR] [--token SECRET]`; each also comes from
+//! SPARK_RUST_MASTER_HOST / _PORT, SPARK_RUST_UI_PORT, SPARK_RUST_HOME,
+//! SPARK_RUST_TOKEN. Jobs and pipelines run on this cluster.
 //!
-//! The cluster protocol has no authentication yet: binding beyond loopback
-//! (`--host 0.0.0.0`) is only safe on a trusted private network.
+//! The scheduler port has no authentication yet: binding beyond loopback
+//! (`--host 0.0.0.0`) is only safe on a trusted private network. With a
+//! token the web UI and REST APIs require `Authorization: Bearer <token>`.
 
-use engine_cluster::DEFAULT_MASTER_PORT;
+use std::sync::{Arc, OnceLock};
+
+use engine_cluster::{ClusterView, DEFAULT_MASTER_PORT};
+use engine_platform::ingest::Ingestions;
+use engine_platform::jobs::{Jobs, SessionTaskExecutor};
+use engine_platform::pipelines::{Pipelines, SessionFactory};
+use engine_platform::server::{ClusterInfo, Platform};
+use engine_platform::uc::UnityCatalog;
+use engine_platform::uc_catalog::{register_unity_catalog, UcBackend};
+use engine_sql::NativeSession;
+use serde_json::{json, Value};
+
+struct Cluster(Arc<OnceLock<ClusterView>>, String);
+
+#[async_trait::async_trait]
+impl ClusterInfo for Cluster {
+    async fn workers(&self) -> Value {
+        let Some(view) = self.0.get() else { return json!([]) };
+        let workers = view.workers().await.unwrap_or_default();
+        Value::Array(
+            workers
+                .into_iter()
+                .map(|w| json!({"id": w.id, "host": w.host, "port": w.port, "cores": w.cores, "last_heartbeat": w.last_heartbeat, "status": w.status}))
+                .collect(),
+        )
+    }
+
+    async fn queries(&self) -> Value {
+        let Some(view) = self.0.get() else { return json!([]) };
+        let queries = view.queries().await.unwrap_or_default();
+        Value::Array(
+            queries
+                .into_iter()
+                .take(500)
+                .map(|q| json!({"id": q.id, "name": q.name, "status": q.status, "stages": q.stages, "completed_stages": q.completed_stages, "start_time": q.start_time, "end_time": if q.end_time == 0 { Value::Null } else { json!(q.end_time) }}))
+                .collect(),
+        )
+    }
+
+    fn summary(&self) -> Value {
+        let Some(view) = self.0.get() else { return json!({"master_url": self.1}) };
+        let started = view
+            .started_at
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or_default();
+        json!({
+            "master_url": self.1,
+            "started_at": started,
+            "running_queries": view.running_queries(),
+            "version": env!("CARGO_PKG_VERSION"),
+        })
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -21,8 +79,67 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|p| p.parse())
         .transpose()?
         .unwrap_or(DEFAULT_MASTER_PORT);
-    let addr = format!("{host}:{port}").parse()?;
-    println!("spark-rust master listening on {addr}");
-    engine_cluster::run_master(addr).await?;
+    let ui_port: u16 = flag("--ui-port", "SPARK_RUST_UI_PORT")
+        .map(|p| p.parse())
+        .transpose()?
+        .unwrap_or(8080);
+    let data_dir = std::path::PathBuf::from(
+        flag("--data-dir", "SPARK_RUST_HOME").unwrap_or_else(|| "spark-rust-data".into()),
+    );
+    let token = flag("--token", "SPARK_RUST_TOKEN").filter(|t| !t.is_empty());
+    let addr: std::net::SocketAddr = format!("{host}:{port}").parse()?;
+    let master_url = format!("sr://{}:{port}", if host == "0.0.0.0" { "127.0.0.1" } else { &host });
+
+    let uc = UnityCatalog::open(data_dir.join("unity-catalog"))?;
+    let sessions: SessionFactory = {
+        let (uc, master) = (uc.clone(), master_url.clone());
+        Arc::new(move || {
+            let mut session = NativeSession::new();
+            if let Err(error) = engine_cluster::attach(&mut session, &master) {
+                eprintln!("running locally: cannot attach to {master}: {error}");
+            }
+            let _ = register_unity_catalog(&session, UcBackend::Local(uc.clone()), None);
+            session
+        })
+    };
+    let pipelines = Pipelines::open(data_dir.join("pipelines"), sessions.clone(), Some(UcBackend::Local(uc.clone())))?;
+    let ingestions = Ingestions::open(data_dir.join("ingestion"), sessions.clone(), Some(UcBackend::Local(uc.clone())))?;
+    let executor = SessionTaskExecutor {
+        sessions,
+        pipelines: Some(pipelines.clone()),
+        python: std::env::var("SPARK_RUST_PYTHON_EXECUTABLE").unwrap_or_else(|_| "python3".into()),
+        spark_remote: std::env::var("SPARK_REMOTE").ok(),
+    };
+    let jobs = Jobs::open(data_dir.join("jobs"), Arc::new(executor))?;
+
+    let view = Arc::new(OnceLock::new());
+    let platform = Platform {
+        cluster: Some(Arc::new(Cluster(Arc::clone(&view), master_url))),
+        uc: Some(uc),
+        jobs: Some(jobs.clone()),
+        pipelines: Some(pipelines),
+        ingestions: Some(ingestions.clone()),
+        token,
+    };
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    tokio::spawn(jobs.run_scheduler(stopped.clone()));
+    tokio::spawn(ingestions.run_scheduler(stopped.clone()));
+    let ui_addr: std::net::SocketAddr = format!("{host}:{ui_port}").parse()?;
+    let mut ui_stopped = stopped.clone();
+    tokio::spawn(async move {
+        let shutdown = async move {
+            let _ = ui_stopped.changed().await;
+        };
+        if let Err(error) = engine_platform::server::serve(platform, ui_addr, shutdown).await {
+            eprintln!("web UI failed on {ui_addr}: {error}");
+        }
+    });
+
+    println!("spark-rust master listening on {addr}, web UI on http://{ui_addr}");
+    engine_cluster::run_master_until(addr, engine_cluster::shutdown_signal, move |v| {
+        let _ = view.set(v);
+    })
+    .await?;
+    let _ = stop.send(true);
     Ok(())
 }

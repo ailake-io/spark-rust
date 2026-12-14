@@ -477,6 +477,14 @@ fn cluster_or_local_session() -> NativeSession {
             eprintln!("cannot use cluster master {master}: {error}; running locally");
         }
     }
+    // Unity Catalog from SPARK_RUST_UC_URL (a master) or SPARK_RUST_UC_DIR;
+    // with SPARK_RUST_UC_PRINCIPAL, grants are enforced for that user.
+    if let Some(backend) = engine_platform::uc_catalog::UcBackend::from_env() {
+        let principal = std::env::var("SPARK_RUST_UC_PRINCIPAL").ok().filter(|p| !p.is_empty());
+        if let Err(error) = engine_platform::uc_catalog::register_unity_catalog(&session, backend, principal) {
+            eprintln!("cannot attach Unity Catalog: {error}");
+        }
+    }
     session
 }
 

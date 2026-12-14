@@ -1,0 +1,54 @@
+# Local cluster: master (scheduler + web UI), two workers, a Spark Connect
+# endpoint and MinIO (S3). Set SPARK_RUST_TOKEN in .env or the shell.
+#   deploy/docker/build.sh && docker compose -f deploy/docker/compose.yaml up
+# Web UI: http://localhost:8080   Spark Connect: sc://localhost:15002/;token=...
+x-common: &common
+  image: spark-rust:local
+  environment: &env
+    SPARK_RUST_TOKEN: ${SPARK_RUST_TOKEN:?set SPARK_RUST_TOKEN}
+    AWS_ACCESS_KEY_ID: minio
+    AWS_SECRET_ACCESS_KEY: ${MINIO_PASSWORD:-minio-secret}
+    AWS_REGION: us-east-1
+    AWS_ENDPOINT: http://minio:9000
+    AWS_ALLOW_HTTP: "true"
+  volumes:
+    - data:/data
+  networks: [cluster]
+
+services:
+  master:
+    <<: *common
+    command: ["master", "--host", "0.0.0.0", "--data-dir", "/data/master"]
+    ports: ["127.0.0.1:8080:8080"]
+  worker-1:
+    <<: *common
+    command: ["worker", "master:7077", "--bind", "0.0.0.0", "--host", "worker-1", "--work-dir", "/data/worker-1"]
+    depends_on: [master]
+  worker-2:
+    <<: *common
+    command: ["worker", "master:7077", "--bind", "0.0.0.0", "--host", "worker-2", "--work-dir", "/data/worker-2"]
+    depends_on: [master]
+  connect:
+    <<: *common
+    command: ["connect"]
+    environment:
+      <<: *env
+      SPARK_RUST_CONNECT_ADDR: 0.0.0.0:15002
+      SPARK_RUST_MASTER: sr://master:7077
+      SPARK_RUST_UC_URL: http://master:8080
+      SPARK_RUST_UC_TOKEN: ${SPARK_RUST_TOKEN}
+    ports: ["127.0.0.1:15002:15002"]
+    depends_on: [master, worker-1, worker-2]
+  minio:
+    image: minio/minio:latest
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: ${MINIO_PASSWORD:-minio-secret}
+    ports: ["127.0.0.1:9001:9001"]
+    networks: [cluster]
+
+volumes:
+  data:
+networks:
+  cluster:

@@ -8,6 +8,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .parse::<SocketAddr>()?;
 
     println!("Spark Connect Rust server listening on {address}");
-    SparkConnectServer::new().serve(address).await?;
+    SparkConnectServer::new().serve(address).await.map_err(|e| e as Box<dyn std::error::Error>)?;
     Ok(())
 }

@@ -15,6 +15,27 @@ pub struct SparkConnectServer {
     sessions: Arc<RwLock<HashMap<(String, String), Arc<SessionState>>>>,
 }
 
+/// Accept the call when no token is configured or the bearer token matches.
+fn check_token(token: Option<&str>, request: Request<()>) -> Result<Request<()>, Status> {
+    let Some(token) = token else {
+        return Ok(request);
+    };
+    let given = request
+        .metadata()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    // Constant-time comparison of the shared secret.
+    let same = given.len() == token.len()
+        && given.bytes().zip(token.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
+    if same {
+        Ok(request)
+    } else {
+        Err(Status::unauthenticated("missing or invalid bearer token"))
+    }
+}
+
 struct SessionState {
     connect: ConnectSession,
     server_side_session_id: String,
@@ -28,14 +49,26 @@ impl SparkConnectServer {
         }
     }
 
-    pub async fn serve(self, address: SocketAddr) -> Result<(), tonic::transport::Error> {
+    /// Serve on `address`. With `SPARK_RUST_TOKEN` set, every call needs
+    /// `Authorization: Bearer <token>` (PySpark: `sc://host:15002/;token=...`,
+    /// which also turns TLS on in the client); with `SPARK_RUST_TLS_CERT` and
+    /// `SPARK_RUST_TLS_KEY` (PEM files) the server speaks TLS.
+    pub async fn serve(self, address: SocketAddr) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         if std::env::var_os("SPARK_RUST_CONNECT_URL").is_none() {
             std::env::set_var("SPARK_RUST_CONNECT_URL", format!("sc://{address}"));
         }
-        tonic::transport::Server::builder()
-            .add_service(proto::spark_connect_service_server::SparkConnectServiceServer::new(self))
-            .serve(address)
-            .await
+        let token = std::env::var("SPARK_RUST_TOKEN").ok().filter(|t| !t.is_empty());
+        let mut builder = tonic::transport::Server::builder();
+        if let (Ok(cert), Ok(key)) = (std::env::var("SPARK_RUST_TLS_CERT"), std::env::var("SPARK_RUST_TLS_KEY")) {
+            let identity = tonic::transport::Identity::from_pem(std::fs::read(cert)?, std::fs::read(key)?);
+            builder = builder.tls_config(tonic::transport::ServerTlsConfig::new().identity(identity))?;
+        }
+        let service = proto::spark_connect_service_server::SparkConnectServiceServer::with_interceptor(
+            self,
+            move |request: Request<()>| check_token(token.as_deref(), request),
+        );
+        builder.add_service(service).serve(address).await?;
+        Ok(())
     }
 
     fn session(

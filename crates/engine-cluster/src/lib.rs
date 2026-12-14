@@ -24,6 +24,9 @@ use engine_sql::NativeSession;
 
 mod codec;
 
+/// Completes on Ctrl+C or SIGTERM.
+pub use ballista_core::utils::shutdown_signal;
+
 /// Default scheduler port (Spark standalone master uses 7077).
 pub const DEFAULT_MASTER_PORT: u16 = 7077;
 
@@ -285,6 +288,11 @@ pub async fn run_worker(options: WorkerOptions) -> Result<()> {
             DataFusionError::Configuration(format!("invalid master port in '{}'", options.master))
         })?,
         vcores: options.cores,
+        // Spill files under the work dir; s3://, gs://, abfss:// readable.
+        override_runtime_producer: Some({
+            let spill = options.work_dir.clone();
+            Arc::new(move |_: &SessionConfig| engine_sql::spark_runtime_env(spill.as_deref()))
+        }),
         work_dir: options.work_dir,
         override_function_registry: Some(Arc::new(BallistaFunctionRegistry::from(&state))),
         override_config_producer: Some(Arc::new(|| spark_state(None).config().clone())),

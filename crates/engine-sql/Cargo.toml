@@ -34,6 +34,7 @@ libm = "=0.2.16"
 serde_json = { version = "=1.0.157", features = ["preserve_order", "arbitrary_precision"] }
 sqlparser = { version = "=0.63.0", features = ["visitor"] }
 aes = "=0.8.4"
+object_store = { version = "0.14", features = ["aws", "gcp", "azure"] }
 aes-gcm = "=0.10.3"
 getrandom = "=0.3.4"
 cbc = { version = "=0.1.2", features = ["alloc"] }

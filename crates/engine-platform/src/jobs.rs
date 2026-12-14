@@ -871,3 +871,43 @@ async fn cancel_run(State(jobs): State<Jobs>, Json(body): Json<RunId>) -> Result
     jobs.cancel(body.run_id)?;
     Ok(Json(json!({})))
 }
+
+/// Runs job tasks on Spark sessions from `sessions` (local or on the
+/// cluster), pipelines through `pipelines`, Python with `python`.
+pub struct SessionTaskExecutor {
+    pub sessions: crate::pipelines::SessionFactory,
+    pub pipelines: Option<crate::pipelines::Pipelines>,
+    pub python: String,
+    /// `sc://host:port` given to Python tasks as `SPARK_REMOTE`.
+    pub spark_remote: Option<String>,
+}
+
+#[async_trait::async_trait]
+impl TaskExecutor for SessionTaskExecutor {
+    async fn run_sql(&self, sql: &str) -> Result<String, String> {
+        let session = (self.sessions)();
+        let mut summary = String::new();
+        for statement in crate::pipelines::split_statements(sql) {
+            let batches = session
+                .sql(&statement)
+                .await
+                .map_err(|e| e.to_string())?
+                .collect()
+                .await
+                .map_err(|e| e.to_string())?;
+            let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+            summary = format!("{rows} rows");
+        }
+        Ok(summary)
+    }
+
+    async fn run_pipeline(&self, pipeline_id: &str, full_refresh: bool) -> Result<String, String> {
+        let pipelines = self.pipelines.as_ref().ok_or("pipelines are not enabled")?;
+        let update = pipelines.run_once(pipeline_id, full_refresh).await?;
+        Ok(format!("update {} {}", update.update_id, update.state))
+    }
+
+    fn python(&self) -> (String, Option<String>) {
+        (self.python.clone(), self.spark_remote.clone())
+    }
+}

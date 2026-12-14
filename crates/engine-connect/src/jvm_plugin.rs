@@ -1,7 +1,10 @@
 //! JVM bridge client: invokes Java scalar UDFs through the out-of-process
 //! gRPC bridge in `plugins/jvm-bridge` (Spark Connect `java_udf` values).
 //! The bridge endpoint comes from `SPARK_RUST_PLUGIN_ADDR`
-//! (default `http://127.0.0.1:15053`); nothing here starts the JVM.
+//! (default `http://127.0.0.1:15053`). When the bridge does not answer and
+//! `SPARK_RUST_PLUGIN_HOME` names an installed bridge (`bin/jvm-bridge`),
+//! the engine starts it once and waits for it; calls time out after
+//! `SPARK_RUST_PLUGIN_TIMEOUT_SECONDS` (default 300).
 
 use crate::plugin_proto::external_plugin_client::ExternalPluginClient;
 use crate::plugin_proto::{DescribeRequest, InvokeRequest};
@@ -28,17 +31,72 @@ pub fn bridge_endpoint() -> String {
 async fn connect(
     endpoint: &str,
 ) -> Result<ExternalPluginClient<tonic::transport::Channel>, String> {
+    let timeout = std::env::var("SPARK_RUST_PLUGIN_TIMEOUT_SECONDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
     let channel = tonic::transport::Channel::from_shared(endpoint.to_string())
         .map_err(|e| format!("invalid JVM bridge endpoint {endpoint:?}: {e}"))?
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(timeout))
         .connect()
         .await
         .map_err(|e| format!("connect JVM bridge at {endpoint}: {e}"))?;
     Ok(ExternalPluginClient::new(channel))
 }
 
+/// The bridge process this engine started, if any.
+static STARTED_BRIDGE: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
+
+/// Start the installed bridge (`$SPARK_RUST_PLUGIN_HOME/bin/jvm-bridge`) on
+/// the endpoint's port, once per process; false when there is none.
+fn start_bridge(endpoint: &str) -> Result<bool, String> {
+    let Some(home) = std::env::var_os("SPARK_RUST_PLUGIN_HOME") else {
+        return Ok(false);
+    };
+    let mut started = STARTED_BRIDGE.lock().map_err(|_| "JVM bridge lock poisoned")?;
+    if let Some(child) = started.as_mut() {
+        if child.try_wait().map_err(|e| e.to_string())?.is_none() {
+            return Ok(true);
+        }
+    }
+    let script = std::path::Path::new(&home)
+        .join("bin")
+        .join(if cfg!(windows) { "jvm-bridge.bat" } else { "jvm-bridge" });
+    let port = endpoint.rsplit(':').next().unwrap_or("15053").trim_end_matches('/');
+    let child = std::process::Command::new(&script)
+        .env("SPARK_RUST_PLUGIN_PORT", port)
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("cannot start JVM bridge {}: {e}", script.display()))?;
+    *started = Some(child);
+    Ok(true)
+}
+
 /// Describe handshake: fails unless the bridge answers protocol major 1.
 pub async fn check_bridge(endpoint: &str) -> Result<(), String> {
-    let mut client = connect(endpoint).await?;
+    let mut client = match connect(endpoint).await {
+        Ok(client) => client,
+        Err(error) => {
+            if !start_bridge(endpoint)? {
+                return Err(error);
+            }
+            // JVM start-up: poll for up to 60 seconds.
+            let mut last = error;
+            let mut ready = None;
+            for _ in 0..120 {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                match connect(endpoint).await {
+                    Ok(client) => {
+                        ready = Some(client);
+                        break;
+                    }
+                    Err(error) => last = error,
+                }
+            }
+            ready.ok_or_else(|| format!("JVM bridge did not start: {last}"))?
+        }
+    };
     let response = client
         .describe(tonic::Request::new(DescribeRequest {
             protocol_major: 1,

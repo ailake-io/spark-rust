@@ -1,0 +1,99 @@
+# Minimal Kubernetes deployment: master + worker StatefulSet + Connect.
+# kubectl create secret generic spark-rust --from-literal=token=$(openssl rand -hex 24)
+# Workers need a shared ReadWriteMany volume (or object storage paths) for data.
+apiVersion: v1
+kind: Service
+metadata: {name: spark-rust-master}
+spec:
+  selector: {app: spark-rust-master}
+  ports: [{name: scheduler, port: 7077}, {name: ui, port: 8080}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: spark-rust-master}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: spark-rust-master}}
+  template:
+    metadata: {labels: {app: spark-rust-master}}
+    spec:
+      containers:
+        - name: master
+          image: spark-rust:local
+          args: ["master", "--host", "0.0.0.0", "--data-dir", "/data/master"]
+          env:
+            - {name: SPARK_RUST_TOKEN, valueFrom: {secretKeyRef: {name: spark-rust, key: token}}}
+          ports: [{containerPort: 7077}, {containerPort: 8080}]
+          readinessProbe: {httpGet: {path: /health, port: 8080}}
+          volumeMounts: [{name: data, mountPath: /data}]
+      volumes: [{name: data, persistentVolumeClaim: {claimName: spark-rust-data}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: spark-rust-worker}
+spec:
+  clusterIP: None
+  selector: {app: spark-rust-worker}
+  ports: [{name: flight, port: 50051}, {name: grpc, port: 50052}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: spark-rust-worker}
+spec:
+  serviceName: spark-rust-worker
+  replicas: 2
+  selector: {matchLabels: {app: spark-rust-worker}}
+  template:
+    metadata: {labels: {app: spark-rust-worker}}
+    spec:
+      # SIGTERM drains: running tasks finish before the worker exits.
+      terminationGracePeriodSeconds: 120
+      containers:
+        - name: worker
+          image: spark-rust:local
+          command: ["/bin/sh", "-c"]
+          args: ["exec worker spark-rust-master:7077 --bind 0.0.0.0 --host $(POD_NAME).spark-rust-worker --work-dir /data/$(POD_NAME)"]
+          env:
+            - {name: POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}
+          volumeMounts: [{name: data, mountPath: /data}]
+      volumes: [{name: data, persistentVolumeClaim: {claimName: spark-rust-data}}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: spark-rust-connect}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: spark-rust-connect}}
+  template:
+    metadata: {labels: {app: spark-rust-connect}}
+    spec:
+      containers:
+        - name: connect
+          image: spark-rust:local
+          args: ["connect"]
+          env:
+            - {name: SPARK_RUST_CONNECT_ADDR, value: "0.0.0.0:15002"}
+            - {name: SPARK_RUST_MASTER, value: "sr://spark-rust-master:7077"}
+            - {name: SPARK_RUST_UC_URL, value: "http://spark-rust-master:8080"}
+            - {name: SPARK_RUST_TOKEN, valueFrom: {secretKeyRef: {name: spark-rust, key: token}}}
+            - {name: SPARK_RUST_UC_TOKEN, valueFrom: {secretKeyRef: {name: spark-rust, key: token}}}
+          ports: [{containerPort: 15002}]
+          volumeMounts: [{name: data, mountPath: /data}]
+      volumes: [{name: data, persistentVolumeClaim: {claimName: spark-rust-data}}]
+---
+# The cluster ports (7077, 50051-50052) have no authentication: only the
+# spark-rust pods may reach them. The UI/API (8080) and Connect (15002)
+# check the bearer token.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: spark-rust-cluster-ports}
+spec:
+  podSelector:
+    matchExpressions: [{key: app, operator: In, values: [spark-rust-master, spark-rust-worker]}]
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions: [{key: app, operator: In, values: [spark-rust-master, spark-rust-worker, spark-rust-connect]}]
+      ports: [{port: 7077}, {port: 50051}, {port: 50052}]
+    - ports: [{port: 8080}]

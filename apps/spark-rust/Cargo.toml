@@ -10,6 +10,9 @@ engine-core = { path = "../../crates/engine-core" }
 engine-connect = { path = "../../crates/engine-connect" }
 engine-rdd = { path = "../../crates/engine-rdd" }
 engine-sql = { path = "../../crates/engine-sql" }
+engine-platform = { path = "../../crates/engine-platform" }
+serde_json = { workspace = true }
+async-trait = "0.1"
 tokio = { version = "1.52", features = ["macros", "rt-multi-thread"] }
 
 [lints]

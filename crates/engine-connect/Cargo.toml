@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 engine-cluster = { path = "../engine-cluster" }
+engine-platform = { path = "../engine-platform" }
 engine-sql = { path = "../engine-sql" }
 engine-ml = { path = "../engine-ml" }
 datafusion.workspace = true
@@ -16,7 +17,7 @@ prost-types = "0.14.6"
 rand = "0.9.5"
 serde_json = "1.0"
 tokio = { version = "1.52", features = ["macros", "rt-multi-thread", "sync"] }
-tonic = { version = "0.14.9", features = ["transport"] }
+tonic = { version = "0.14.9", features = ["transport", "tls-ring"] }
 tonic-prost = "0.14.9"
 tokio-stream = "0.1"
 uuid = { version = "1.29", features = ["v4"] }

@@ -191,6 +191,12 @@ pub async fn serve(
     addr: std::net::SocketAddr,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    // Jobs run SQL and Python: never serve them unauthenticated off-host.
+    if platform.token.is_none() && !addr.ip().is_loopback() {
+        return Err(std::io::Error::other(format!(
+            "refusing to serve the web UI/API on {addr} without a token: set --token or SPARK_RUST_TOKEN"
+        )));
+    }
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, router(platform))
         .with_graceful_shutdown(shutdown)

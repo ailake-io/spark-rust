@@ -683,7 +683,7 @@ fn default_owner() -> String {
 fn check_name(name: &str) -> UcResult<()> {
     if name.is_empty()
         || name.len() > 255
-        || name.contains(['.', ' ', '/', '\0'])
+        || name.contains(['.', ' ', '/', '\0', '?', '#', '%', '\\'])
     {
         return Err(UcError::invalid(format!("invalid name '{name}'")));
     }

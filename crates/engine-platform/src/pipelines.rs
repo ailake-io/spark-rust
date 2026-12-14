@@ -1120,7 +1120,7 @@ fn load_datasets(spec: &PipelineSpec) -> Result<Vec<Dataset>, String> {
     Ok(datasets)
 }
 
-fn split_statements(text: &str) -> Vec<String> {
+pub(crate) fn split_statements(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;

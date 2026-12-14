@@ -104,7 +104,7 @@ impl UcBackend {
             Self::Remote { .. } => {
                 let v: serde_json::Value = self.call(
                     reqwest::Method::GET,
-                    format!("/schemas?catalog_name={catalog}"),
+                    format!("/schemas?catalog_name={}", enc(&catalog)),
                     None,
                 )?;
                 Ok(names(&v["schemas"]))
@@ -134,7 +134,7 @@ impl UcBackend {
             Self::Remote { .. } => {
                 let v: serde_json::Value = self.call(
                     reqwest::Method::GET,
-                    format!("/tables?catalog_name={catalog}&schema_name={schema}"),
+                    format!("/tables?catalog_name={}&schema_name={}", enc(&catalog), enc(&schema)),
                     None,
                 )?;
                 Ok(names(&v["tables"]))
@@ -146,7 +146,7 @@ impl UcBackend {
         match self {
             Self::Local(uc) => Ok(uc.get_table(full_name).ok()),
             Self::Remote { .. } => self
-                .call::<TableInfo>(reqwest::Method::GET, format!("/tables/{full_name}"), None)
+                .call::<TableInfo>(reqwest::Method::GET, format!("/tables/{}", enc(&full_name)), None)
                 .map(Some)
                 .or_else(|e| {
                     if e.to_string().contains("does not exist") {
@@ -175,7 +175,7 @@ impl UcBackend {
             Self::Remote { .. } => self
                 .call::<serde_json::Value>(
                     reqwest::Method::DELETE,
-                    format!("/tables/{full_name}"),
+                    format!("/tables/{}", enc(&full_name)),
                     None,
                 )
                 .map(drop),
@@ -188,7 +188,7 @@ impl UcBackend {
             Self::Remote { .. } => {
                 let v: serde_json::Value = self.call(
                     reqwest::Method::GET,
-                    format!("/effective-permissions/table/{table}?principal={principal}"),
+                    format!("/effective-permissions/table/{}?principal={}", enc(&table), enc(&principal)),
                     None,
                 )?;
                 Ok(v["privileges"]
@@ -579,4 +579,15 @@ impl DataSink for DeltaSink {
             .await?;
         Ok(rows)
     }
+}
+
+/// Percent-encode one URL path segment or query value.
+fn enc(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
