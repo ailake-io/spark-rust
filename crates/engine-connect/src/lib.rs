@@ -11837,12 +11837,108 @@ fn encode_batches(
     schema: &datafusion::arrow::datatypes::Schema,
     batches: &[datafusion::arrow::record_batch::RecordBatch],
 ) -> Result<Vec<u8>, ConnectError> {
-    let mut writer = StreamWriter::try_new(Vec::new(), schema)?;
-    for batch in batches {
+    let (schema, batches) = client_safe_batches(schema, batches)?;
+    let mut writer = StreamWriter::try_new(Vec::new(), schema.as_ref())?;
+    for batch in &batches {
         writer.write(batch)?;
     }
     writer.finish()?;
     Ok(writer.into_inner()?)
+}
+
+/// Spark Connect clients (PySpark `from_arrow_schema`) cannot convert
+/// `string_view`/`binary_view` Arrow types: Spark's own server sends
+/// plain utf8/binary. Convert view (and large) string/binary columns to
+/// their plain counterparts recursively before encoding responses and
+/// LocalRelations crossing to clients.
+fn client_safe_batches(
+    schema: &datafusion::arrow::datatypes::Schema,
+    batches: &[datafusion::arrow::record_batch::RecordBatch],
+) -> Result<(SchemaRef, Vec<RecordBatch>), ConnectError> {
+    fn normalize(dt: &ArrowDataType) -> ArrowDataType {
+        match dt {
+            ArrowDataType::Utf8View | ArrowDataType::LargeUtf8 => ArrowDataType::Utf8,
+            ArrowDataType::BinaryView | ArrowDataType::LargeBinary => ArrowDataType::Binary,
+            ArrowDataType::Struct(fields) => ArrowDataType::Struct(
+                fields
+                    .iter()
+                    .map(|field| {
+                        (**field)
+                            .clone()
+                            .with_data_type(normalize(field.data_type()))
+                    })
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+            ArrowDataType::List(item) => ArrowDataType::List(std::sync::Arc::new(
+                (**item)
+                    .clone()
+                    .with_data_type(normalize(item.data_type())),
+            )),
+            ArrowDataType::LargeList(item) => ArrowDataType::LargeList(std::sync::Arc::new(
+                (**item)
+                    .clone()
+                    .with_data_type(normalize(item.data_type())),
+            )),
+            ArrowDataType::FixedSizeList(item, size) => ArrowDataType::FixedSizeList(
+                std::sync::Arc::new(
+                    (**item)
+                        .clone()
+                        .with_data_type(normalize(item.data_type())),
+                ),
+                *size,
+            ),
+            ArrowDataType::Dictionary(index, value) => {
+                ArrowDataType::Dictionary(index.clone(), Box::new(normalize(value)))
+            }
+            other => other.clone(),
+        }
+    }
+    let safe_schema: SchemaRef = std::sync::Arc::new(Schema::new(
+        schema
+            .fields()
+            .iter()
+            .map(|field| {
+                (**field)
+                    .clone()
+                    .with_data_type(normalize(field.data_type()))
+            })
+            .collect::<Vec<_>>(),
+    ));
+    if safe_schema.as_ref() == schema
+        && batches
+            .iter()
+            .all(|batch| batch.schema().as_ref() == schema)
+    {
+        return Ok((
+            std::sync::Arc::new(schema.clone()),
+            batches.to_vec(),
+        ));
+    }
+    let mut converted = Vec::with_capacity(batches.len());
+    for batch in batches {
+        let columns = safe_schema
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(index, field)| {
+                let column = batch.column(index);
+                if column.data_type() == field.data_type() {
+                    Ok(column.clone())
+                } else {
+                    datafusion::arrow::compute::cast(column, field.data_type()).map_err(|e| {
+                        ConnectError::Sql(datafusion::error::DataFusionError::from(e))
+                    })
+                }
+            })
+            .collect::<Result<Vec<_>, ConnectError>>()?;
+        converted.push(
+            RecordBatch::try_new(safe_schema.clone(), columns).map_err(|e| {
+                ConnectError::Sql(datafusion::error::DataFusionError::from(e))
+            })?,
+        );
+    }
+    Ok((safe_schema, converted))
 }
 
 fn connect_sort_order(

@@ -62,7 +62,7 @@ async fn dataframe_distinct_preserves_schema_for_empty_input() {
             .collect::<Vec<_>>(),
         [
             ("first_value", DataType::Int32),
-            ("second_value", DataType::Utf8View),
+            ("second_value", DataType::Utf8),
         ]
     );
 }
