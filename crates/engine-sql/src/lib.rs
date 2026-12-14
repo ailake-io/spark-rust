@@ -17299,6 +17299,8 @@ impl NativeSession {
             .set_str("datafusion.sql_parser.dialect", "Spark")
             .set_bool("datafusion.sql_parser.parse_float_as_decimal", true)
             .set_str("datafusion.sql_parser.default_null_ordering", "nulls_min")
+            // Spark keeps ORDER BY inside derived tables (output order).
+            .set_bool("datafusion.sql_parser.enable_subquery_sort_elimination", false)
             .set_bool(
                 "datafusion.execution.enable_ansi_mode",
                 options.ansi_enabled,

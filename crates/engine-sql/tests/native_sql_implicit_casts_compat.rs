@@ -184,3 +184,15 @@ async fn numbers_and_timestamps_cast_like_spark() {
         assert_eq!(value(sql).await.as_deref(), Ok(expected), "{sql}");
     }
 }
+
+#[tokio::test]
+async fn derived_table_keeps_its_order_like_spark() {
+    assert_eq!(
+        value(
+            "SELECT upper(k) FROM (SELECT k FROM VALUES ('b'), ('c'), ('a') AS t(k) ORDER BY k)"
+        )
+        .await
+        .as_deref(),
+        Ok("A")
+    );
+}
