@@ -200,3 +200,18 @@ async fn derived_table_keeps_its_order_like_spark() {
         Ok("A")
     );
 }
+
+#[tokio::test]
+async fn offset_and_rank_windows_reject_custom_frames_like_spark() {
+    let over = "OVER (ORDER BY v ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)";
+    for function in ["lag(v)", "lead(v, 2)", "ntile(2)", "cume_dist()", "percent_rank()"] {
+        let sql = format!("SELECT {function} {over} FROM VALUES (1), (2) AS t(v)");
+        assert!(value(&sql).await.is_err(), "{sql} must fail like Spark");
+    }
+    assert_eq!(
+        value("SELECT lag(v) OVER (ORDER BY v) FROM VALUES (1), (2) AS t(v) ORDER BY v DESC")
+            .await
+            .as_deref(),
+        Ok("1")
+    );
+}

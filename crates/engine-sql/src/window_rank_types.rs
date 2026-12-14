@@ -9,9 +9,10 @@
 use std::collections::HashSet;
 
 use datafusion::arrow::datatypes::DataType;
-use datafusion::common::Result;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{Result, plan_err};
 use datafusion::logical_expr::{Expr, LogicalPlan, expr_fn::cast};
+use datafusion::logical_expr::{WindowFrame, WindowFrameBound};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 
 #[derive(Debug, Default)]
@@ -23,6 +24,7 @@ impl AnalyzerRule for SparkWindowRankTypesRule {
         plan: LogicalPlan,
         _config: &datafusion::common::config::ConfigOptions,
     ) -> Result<LogicalPlan> {
+        reject_custom_frames(&plan)?;
         Ok(plan
             .transform_down_with_subqueries(|plan| {
                 let spark_int_columns = spark_int_rank_columns(&plan);
@@ -152,4 +154,52 @@ fn is_spark_int_rank_field_name(name: &str) -> bool {
     ["row_number(", "dense_rank(", "rank(", "ntile("]
         .iter()
         .any(|prefix| name.starts_with(prefix))
+}
+
+/// Spark fixes the frame of offset and ranking window functions and rejects
+/// an explicit one that differs (`ROWS BETWEEN UNBOUNDED PRECEDING AND
+/// UNBOUNDED FOLLOWING` and the like). DataFusion keeps no "unspecified"
+/// marker, so the default frames are accepted.
+fn reject_custom_frames(plan: &LogicalPlan) -> Result<()> {
+    plan.apply_with_subqueries(|node| {
+        node.apply_expressions(|expression| {
+            expression.apply(|expression| {
+                let Expr::WindowFunction(function) = expression else {
+                    return Ok(TreeNodeRecursion::Continue);
+                };
+                let name = function.fun.name().to_ascii_lowercase();
+                let offset = matches!(name.as_str(), "lag" | "lead");
+                let ranking = matches!(
+                    name.as_str(),
+                    "ntile" | "cume_dist" | "percent_rank" | "rank" | "dense_rank" | "row_number"
+                );
+                let params = &function.params;
+                if (offset || ranking)
+                    && !default_frame(&params.window_frame, params.order_by.is_empty())
+                {
+                    if offset {
+                        return plan_err!("Cannot specify window frame for {name} function.");
+                    }
+                    return plan_err!(
+                        "Window Frame {} must match the required frame ROWS BETWEEN UNBOUNDED \
+                         PRECEDING AND CURRENT ROW.",
+                        params.window_frame
+                    );
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })
+    })?;
+    Ok(())
+}
+
+fn default_frame(frame: &WindowFrame, no_order: bool) -> bool {
+    let unbounded_preceding = matches!(
+        &frame.start_bound,
+        WindowFrameBound::Preceding(bound) if bound.is_null()
+    );
+    let end = &frame.end_bound;
+    unbounded_preceding
+        && (matches!(end, WindowFrameBound::CurrentRow)
+            || (no_order && matches!(end, WindowFrameBound::Following(bound) if bound.is_null())))
 }
