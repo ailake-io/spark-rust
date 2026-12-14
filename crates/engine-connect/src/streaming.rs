@@ -444,9 +444,23 @@ impl ConnectSession {
         &self,
         start: &proto::WriteStreamOperationStart,
     ) -> Result<proto::WriteStreamOperationStartResult, ConnectError> {
-        if start.foreach_batch.is_some() || start.foreach_writer.is_some() {
+        let foreach_batch = start.foreach_batch.as_ref().and_then(|f| match &f.function {
+            Some(proto::streaming_foreach_function::Function::PythonFunction(py)) => {
+                Some((py.command.clone(), py.python_ver.clone()))
+            }
+            _ => None,
+        });
+        let foreach_writer = start.foreach_writer.as_ref().and_then(|f| match &f.function {
+            Some(proto::streaming_foreach_function::Function::PythonFunction(py)) => {
+                Some((py.command.clone(), py.python_ver.clone()))
+            }
+            _ => None,
+        });
+        if (start.foreach_batch.is_some() && foreach_batch.is_none())
+            || (start.foreach_writer.is_some() && foreach_writer.is_none())
+        {
             return Err(ConnectError::UnsupportedPlan(
-                "foreachBatch/foreach streaming sinks are not supported by the native engine yet (memory/console/file/table sinks only)"
+                "only Python foreachBatch/foreach functions are supported by the native engine yet (Scala foreach functions are not)"
                     .into(),
             ));
         }
@@ -469,7 +483,11 @@ impl ConnectSession {
             None => (String::new(), None),
         };
         let format = start.format.to_ascii_lowercase();
-        let sink_format = if format.is_empty() {
+        let sink_format = if foreach_batch.is_some() {
+            "foreachBatch".to_string()
+        } else if foreach_writer.is_some() {
+            "foreach".to_string()
+        } else if format.is_empty() {
             if sink_table_name.is_some() {
                 "table".to_string()
             } else {
@@ -545,6 +563,8 @@ impl ConnectSession {
                 options,
                 trigger_interval,
                 available_now,
+                foreach_batch,
+                foreach_writer,
             )
             .await;
             handle.terminated.notify_waiters();
@@ -790,6 +810,8 @@ async fn run_streaming_loop(
     options: HashMap<String, String>,
     trigger_interval: Option<Duration>,
     available_now: bool,
+    foreach_batch: Option<(Vec<u8>, String)>,
+    foreach_writer: Option<(Vec<u8>, String)>,
 ) {
     let mut batch_id: u64 = 0;
     let mut accumulated_rows: Vec<RecordBatch> = Vec::new();
@@ -831,6 +853,9 @@ async fn run_streaming_loop(
                         &options,
                         output,
                         true,
+                        &foreach_batch,
+                        &foreach_writer,
+                        batch_id,
                     )
                     .await?;
                 } else {
@@ -847,6 +872,9 @@ async fn run_streaming_loop(
                         &options,
                         output,
                         false,
+                        &foreach_batch,
+                        &foreach_writer,
+                        batch_id,
                     )
                     .await?;
                 }
@@ -1207,9 +1235,18 @@ async fn write_sink(
     options: &HashMap<String, String>,
     batches: Vec<RecordBatch>,
     replace: bool,
+    foreach_batch: &Option<(Vec<u8>, String)>,
+    foreach_writer: &Option<(Vec<u8>, String)>,
+    batch_id: u64,
 ) -> Result<(), ConnectError> {
     if batches.is_empty() {
         return Ok(());
+    }
+    if let Some((command, python_ver)) = foreach_batch {
+        return run_foreach_worker(command, python_ver, true, batch_id, &batches).await;
+    }
+    if let Some((command, python_ver)) = foreach_writer {
+        return run_foreach_worker(command, python_ver, false, batch_id, &batches).await;
     }
     match sink_format {
         "memory" => {
@@ -1375,3 +1412,145 @@ fn format_iso8601_z(epoch_millis: i64) -> String {
         "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z"
     )
 }
+
+const FOREACH_WORKER_SCRIPT: &str = r#"
+import base64
+import io
+import json
+import os
+import sys
+import traceback
+
+import cloudpickle
+import pyarrow as pa
+
+spark = None
+try:
+    command_hex = sys.stdin.readline().strip()
+    meta = json.loads(sys.stdin.readline())
+    loaded = cloudpickle.loads(bytes.fromhex(command_hex))
+    func = loaded[0] if isinstance(loaded, tuple) else loaded
+    table = pa.ipc.open_stream(io.BytesIO(base64.b64decode(meta["ipc_b64"]))).read_all()
+    from pyspark.sql import SparkSession
+    spark = SparkSession.builder.remote(meta["url"]).getOrCreate()
+    df = spark.createDataFrame(table)
+    if meta["is_batch"]:
+        func(df, meta["batch_id"])
+    else:
+        rows = df.collect()
+        result = func(0, iter(rows))
+        if result is not None:
+            for _ in result:
+                pass
+    print(json.dumps({"ok": True}), flush=True)
+except BaseException:
+    traceback.print_exc()
+    if spark is not None:
+        try:
+            spark.stop()
+        except Exception:
+            pass
+    os._exit(1)
+if spark is not None:
+    try:
+        spark.stop()
+    except Exception:
+        pass
+os._exit(0)
+"#;
+
+async fn run_foreach_worker(
+    command: &[u8],
+    python_ver: &str,
+    is_batch: bool,
+    batch_id: u64,
+    batches: &[RecordBatch],
+) -> Result<(), ConnectError> {
+    let url = std::env::var("SPARK_RUST_CONNECT_URL").map_err(|_| {
+        ConnectError::UnsupportedPlan(
+            "SPARK_RUST_CONNECT_URL is not set; cannot start foreach worker".into(),
+        )
+    })?;
+    let schema = batches[0].schema();
+    let ipc = encode_batches(&schema, batches)?;
+    let mut ipc_b64 = String::new();
+    {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for chunk in ipc.chunks(3) {
+            let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+            let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+            ipc_b64.push(ALPHABET[(n >> 18) as usize & 63] as char);
+            ipc_b64.push(ALPHABET[(n >> 12) as usize & 63] as char);
+            ipc_b64.push(if chunk.len() > 1 { ALPHABET[(n >> 6) as usize & 63] as char } else { '=' });
+            ipc_b64.push(if chunk.len() > 2 { ALPHABET[n as usize & 63] as char } else { '=' });
+        }
+    }
+    let meta = serde_json::json!({
+        "batch_id": batch_id,
+        "url": url,
+        "ipc_b64": ipc_b64,
+        "is_batch": is_batch,
+    })
+    .to_string();
+    let command_owned = command.to_vec();
+    let python_ver_owned = python_ver.to_string();
+    // The worker subprocess wait is blocking IO; run it on the blocking
+    // pool so a long-lived foreach worker cannot starve the runtime.
+    tokio::task::spawn_blocking(move || {
+        run_foreach_worker_blocking(&command_owned, &python_ver_owned, &meta)
+    })
+    .await
+    .map_err(|error| {
+        ConnectError::UnsupportedPlan(format!("foreach worker task failed: {error}"))
+    })?
+}
+
+fn run_foreach_worker_blocking(
+    command: &[u8],
+    python_ver: &str,
+    meta: &str,
+) -> Result<(), ConnectError> {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let executable =
+        std::env::var_os("SPARK_RUST_PYTHON_EXECUTABLE").unwrap_or_else(|| "python3".into());
+    let mut child = crate::python_udf::worker_command(&executable)
+        .arg("-c")
+        .arg(FOREACH_WORKER_SCRIPT)
+        .arg(python_ver)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| {
+            ConnectError::UnsupportedPlan(format!(
+                "could not start foreachBatch worker using {executable:?}: {error}; set SPARK_RUST_PYTHON_EXECUTABLE to the matching Python interpreter"
+            ))
+        })?;
+    {
+        let mut stdin = child.stdin.take().ok_or_else(|| {
+            ConnectError::UnsupportedPlan("foreach worker stdin unavailable".into())
+        })?;
+        for byte in command {
+            write!(stdin, "{byte:02x}")
+                .map_err(|e| ConnectError::UnsupportedPlan(format!("send foreach command: {e}")))?;
+        }
+        writeln!(stdin)
+            .map_err(|e| ConnectError::UnsupportedPlan(format!("send foreach command: {e}")))?;
+        writeln!(stdin, "{meta}")
+            .map_err(|e| ConnectError::UnsupportedPlan(format!("send foreach meta: {e}")))?;
+    }
+    let output = child.wait_with_output().map_err(|error| {
+        ConnectError::UnsupportedPlan(format!("foreach worker wait failed: {error}"))
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail: String = stderr.chars().rev().take(4000).collect::<String>().chars().rev().collect();
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "foreach worker failed (exit {}): {tail}",
+            output.status
+        )));
+    }
+    Ok(())
+}
+

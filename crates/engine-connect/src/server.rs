@@ -29,6 +29,9 @@ impl SparkConnectServer {
     }
 
     pub async fn serve(self, address: SocketAddr) -> Result<(), tonic::transport::Error> {
+        if std::env::var_os("SPARK_RUST_CONNECT_URL").is_none() {
+            std::env::set_var("SPARK_RUST_CONNECT_URL", format!("sc://{address}"));
+        }
         tonic::transport::Server::builder()
             .add_service(proto::spark_connect_service_server::SparkConnectServiceServer::new(self))
             .serve(address)
@@ -47,26 +50,39 @@ impl SparkConnectServer {
             .map(|context| context.user_id.as_str())
             .unwrap_or("anonymous");
         let key = (user_id.to_owned(), session_id.to_owned());
+        // Fast path: existing session under a read lock.
+        {
+            let sessions = self
+                .sessions
+                .read()
+                .map_err(|_| Status::internal("session registry lock is poisoned"))?;
+            if let Some(existing) = sessions.get(&key) {
+                return Ok(Arc::clone(existing));
+            }
+        }
+        // Construct outside the lock: NativeSession creation is heavy
+        // and must not block unrelated session lookups.
+        let connect = ConnectSession::new();
+        let mut configs =
+            HashMap::from([("spark.sql.ansi.enabled".to_owned(), "true".to_owned())]);
+        if let Some(timezone) = connect
+            .sql_session()
+            .get_spark_config("spark.sql.session.timeZone")
+        {
+            configs.insert("spark.sql.session.timeZone".into(), timezone);
+        }
+        let created = Arc::new(SessionState {
+            connect,
+            server_side_session_id: Uuid::new_v4().to_string(),
+            configs: RwLock::new(configs),
+        });
         let mut sessions = self
             .sessions
             .write()
             .map_err(|_| Status::internal("session registry lock is poisoned"))?;
-        Ok(Arc::clone(sessions.entry(key).or_insert_with(|| {
-            let connect = ConnectSession::new();
-            let mut configs =
-                HashMap::from([("spark.sql.ansi.enabled".to_owned(), "true".to_owned())]);
-            if let Some(timezone) = connect
-                .sql_session()
-                .get_spark_config("spark.sql.session.timeZone")
-            {
-                configs.insert("spark.sql.session.timeZone".into(), timezone);
-            }
-            Arc::new(SessionState {
-                connect,
-                server_side_session_id: Uuid::new_v4().to_string(),
-                configs: RwLock::new(configs),
-            })
-        })))
+        Ok(Arc::clone(
+            sessions.entry(key).or_insert_with(|| Arc::clone(&created)),
+        ))
     }
 
     fn validate_observed_session_id(
