@@ -4032,10 +4032,12 @@ impl ScalarUDFImpl for TimestampVariantFunction {
                 )));
             }
         }
+        // Like to_timestamp: invalid input fails under ANSI, NULL otherwise.
+        let args_ansi = args.config_options.execution.enable_ansi_mode;
         let output_type = args.return_type().clone();
         invoke_rowwise(
             args,
-            true,
+            !args_ansi,
             |scalar_args, outer| {
                 if matches!(input_type, DataType::Date32 | DataType::Date64) {
                     scalar_args[0] = match ColumnarValue::Scalar(scalar_args[0].clone())

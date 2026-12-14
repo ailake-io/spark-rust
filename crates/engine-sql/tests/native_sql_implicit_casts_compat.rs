@@ -144,3 +144,10 @@ async fn misc_edges_match_spark() {
         assert!(value(sql).await.is_err(), "{sql} must fail like Spark");
     }
 }
+
+#[tokio::test]
+async fn timestamp_variants_fail_on_invalid_input_under_ansi() {
+    for sql in ["SELECT to_timestamp_ntz('x')", "SELECT to_timestamp_ltz('x')"] {
+        assert!(value(sql).await.is_err(), "{sql} must fail like Spark (ANSI)");
+    }
+}
