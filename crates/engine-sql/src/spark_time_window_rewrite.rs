@@ -38,6 +38,12 @@ impl VisitorMut for SessionWindowRewriter {
         let GroupByExpr::Expressions(group_expressions, _) = &select.group_by else {
             return ControlFlow::Continue(());
         };
+        if group_expressions.is_empty() {
+            if let SetExpr::Select(select) = query.body.as_mut() {
+                self.changed |= project_session_windows(select);
+            }
+            return ControlFlow::Continue(());
+        }
         let Some(session_call) = group_expressions.iter().find_map(|expression| {
             let Expr::Function(function) = expression else {
                 return None;
@@ -446,4 +452,115 @@ fn function_call(name: &str, args: FunctionArguments) -> Expr {
         over: None,
         within_group: vec![],
     })
+}
+
+/// `session_window(ts, gap)` outside GROUP BY is the row's own session
+/// `[ts, ts + gap)`; Spark drops rows whose window is NULL.
+fn project_session_windows(select: &mut Select) -> bool {
+    let mut filters = Vec::new();
+    for item in &mut select.projection {
+        let (expression, alias) = match item {
+            SelectItem::UnnamedExpr(expression) => (expression, None),
+            SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.clone())),
+            _ => continue,
+        };
+        let whole_call = is_session_call(expression);
+        let before = filters.len();
+        let _ = sqlparser::ast::visit_expressions_mut(expression, |node| {
+            if let Some((window, filter)) = session_parts(node) {
+                *node = window;
+                filters.push(filter);
+            }
+            // `session_window(..).end`: DataFusion cannot dot into a
+            // parenthesized struct, so read the field with get_field.
+            let field_read = match &*node {
+                Expr::CompoundFieldAccess { root, access_chain }
+                    if matches!(root.as_ref(), Expr::Nested(inner)
+                        if matches!(inner.as_ref(), Expr::Function(f) if f.name.to_string() == "named_struct")) =>
+                {
+                    match access_chain.first() {
+                        Some(sqlparser::ast::AccessExpr::Dot(Expr::Identifier(field))) => {
+                            Some((root.clone(), field.clone(), access_chain[1..].to_vec()))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some((root, field, rest)) = field_read {
+                let field = Expr::value(sqlparser::ast::Value::SingleQuotedString(
+                    field.value.clone(),
+                ));
+                let read = crate::spark_dialect::call("get_field", vec![*root, field]);
+                *node = if rest.is_empty() {
+                    read
+                } else {
+                    Expr::CompoundFieldAccess {
+                        root: Box::new(read),
+                        access_chain: rest,
+                    }
+                };
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        if whole_call && alias.is_none() && filters.len() > before {
+            let expr = expression.clone();
+            *item = SelectItem::ExprWithAlias {
+                expr,
+                alias: Ident::new("session_window"),
+            };
+        }
+    }
+    if filters.is_empty() {
+        return false;
+    }
+    for filter in filters {
+        select.selection = Some(match select.selection.take() {
+            Some(existing) => Expr::BinaryOp {
+                left: Box::new(Expr::Nested(Box::new(existing))),
+                op: sqlparser::ast::BinaryOperator::And,
+                right: Box::new(filter),
+            },
+            None => filter,
+        });
+    }
+    true
+}
+
+fn is_session_call(expression: &Expr) -> bool {
+    matches!(expression, Expr::Function(function)
+        if function.name.to_string().eq_ignore_ascii_case("session_window"))
+}
+
+fn session_parts(expression: &Expr) -> Option<(Expr, Expr)> {
+    let Expr::Function(function) = expression else {
+        return None;
+    };
+    if !is_session_call(expression) {
+        return None;
+    }
+    let FunctionArguments::List(list) = &function.args else {
+        return None;
+    };
+    let [
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(ts)),
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(gap)),
+    ] = list.args.as_slice()
+    else {
+        return None;
+    };
+    let start = format!("CAST({ts} AS TIMESTAMP)");
+    let end = format!("{start} + TRY_CAST({gap} AS INTERVAL)");
+    let parse = |text: &str| {
+        Parser::new(&crate::spark_dialect::SparkDialect)
+            .try_with_sql(text)
+            .and_then(|mut parser| parser.parse_expr())
+            .ok()
+    };
+    Some((
+        Expr::Nested(Box::new(parse(&format!(
+            "named_struct('start', {start}, 'end', {end})"
+        ))?)),
+        parse(&format!("({end}) IS NOT NULL"))?,
+    ))
 }

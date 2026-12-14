@@ -148,6 +148,11 @@ fn rewrite_branch_function(
     mut function: ScalarFunction,
     schema: &DFSchema,
 ) -> Result<Transformed<Expr>> {
+    check_input_types(&function, schema)?;
+    if function.func.name() == "stack" {
+        check_stack_types(&function.args, schema)?;
+        return Ok(Transformed::no(Expr::ScalarFunction(function)));
+    }
     let first = match function.func.name() {
         "if" if function.args.len() == 3 => 1,
         "ifnull" | "nvl" | "coalesce" => 0,
@@ -266,4 +271,111 @@ fn timestamp_seconds_cast(
         }
         _ => None,
     }
+}
+
+/// Spark requires every value of a `stack` column to share one type
+/// (`DATATYPE_MISMATCH.STACK_COLUMN_DIFF_TYPES`); NULLs fit any column.
+fn check_stack_types(args: &[Expr], schema: &DFSchema) -> Result<()> {
+    let Some(Expr::Literal(rows, _)) = args.first() else {
+        return Ok(());
+    };
+    let Ok(rows) = i64::try_from(rows.clone()).or_else(|_| {
+        rows.cast_to(&DataType::Int64)
+            .and_then(|value| i64::try_from(value))
+    }) else {
+        return Ok(());
+    };
+    let values = &args[1..];
+    if rows <= 0 || values.is_empty() {
+        return Ok(());
+    }
+    let columns = values.len().div_ceil(rows as usize);
+    for column in 0..columns {
+        let mut seen: Option<DataType> = None;
+        for value in values.iter().skip(column).step_by(columns) {
+            let data_type = value.get_type(schema)?;
+            if data_type == DataType::Null {
+                continue;
+            }
+            match &seen {
+                Some(previous) if previous != &data_type => {
+                    return plan_err!(
+                        "[DATATYPE_MISMATCH.STACK_COLUMN_DIFF_TYPES] The data type of the \
+                         column ({column}) do not have the same type: {} != {}",
+                        type_name(previous),
+                        type_name(&data_type)
+                    );
+                }
+                _ => seen = Some(data_type),
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Accepts {
+    /// STRING (or untyped NULL).
+    Text,
+    /// STRING or BINARY (or untyped NULL).
+    TextOrBinary,
+    /// BINARY only; Spark rejects even an untyped NULL.
+    BinaryOnly,
+}
+
+/// Inputs Spark rejects at analysis (`DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE`)
+/// that DataFusion would cast or accept.
+const INPUT_TYPES: &[(&str, &[usize], Accepts)] = &[
+    ("to_time", &[0], Accepts::Text),
+    ("try_to_time", &[0], Accepts::Text),
+    ("schema_of_csv", &[0], Accepts::Text),
+    ("schema_of_xml", &[0], Accepts::Text),
+    ("hmac", &[0, 1], Accepts::TextOrBinary),
+    ("aes_decrypt", &[0, 1], Accepts::TextOrBinary),
+    ("try_aes_decrypt", &[0, 1], Accepts::TextOrBinary),
+    ("bitmap_count", &[0], Accepts::BinaryOnly),
+];
+
+fn check_input_types(function: &ScalarFunction, schema: &DFSchema) -> Result<()> {
+    let name = function.func.name();
+    // The one-argument form converts a DATE; Spark rejects other inputs.
+    if name == "try_make_timestamp"
+        && function.args.len() == 1
+        && !matches!(
+            function.args[0].get_type(schema)?,
+            DataType::Date32 | DataType::Date64 | DataType::Null
+        )
+    {
+        return plan_err!(
+            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"make_timestamp\": \
+             the single argument must be a DATE"
+        );
+    }
+    let Some((_, positions, accepts)) = INPUT_TYPES.iter().find(|(n, ..)| *n == name) else {
+        return Ok(());
+    };
+    for &position in *positions {
+        let Some(arg) = function.args.get(position) else {
+            continue;
+        };
+        let data_type = arg.get_type(schema)?;
+        let binary = matches!(
+            data_type,
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+        );
+        let ok = match accepts {
+            Accepts::Text => is_string(&data_type) || data_type == DataType::Null,
+            Accepts::TextOrBinary => is_string(&data_type) || binary || data_type == DataType::Null,
+            Accepts::BinaryOnly => binary,
+        };
+        if !ok {
+            return plan_err!(
+                "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{name}\": \
+                 parameter {} has the type \"{}\"",
+                position + 1,
+                type_name(&data_type)
+            );
+        }
+    }
+    Ok(())
 }

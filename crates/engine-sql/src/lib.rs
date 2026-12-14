@@ -86,6 +86,7 @@ mod spark_corr;
 mod spark_count_min_sketch;
 mod spark_counter_diff_rewrite;
 mod spark_csv;
+mod spark_json_tuple;
 mod spark_date_arithmetic;
 mod spark_date_part;
 mod spark_decimal_double;
@@ -4034,6 +4035,20 @@ impl ScalarUDFImpl for TimestampVariantFunction {
         }
         // Like to_timestamp: invalid input fails under ANSI, NULL otherwise.
         let args_ansi = args.config_options.execution.enable_ansi_mode;
+        // Spark parses an integral to_timestamp_ntz input as its text, which
+        // is never a valid timestamp.
+        if self.flavor.is_ntz() && input_type.is_integer() {
+            if args_ansi {
+                return Err(DataFusionError::Execution(
+                    "[CAST_INVALID_INPUT] The value of the type \"STRING\" cannot be cast to \
+                     \"TIMESTAMP_NTZ\" because it is malformed."
+                        .into(),
+                ));
+            }
+            return Ok(ColumnarValue::Scalar(datafusion::common::ScalarValue::try_from(
+                args.return_type(),
+            )?));
+        }
         let output_type = args.return_type().clone();
         invoke_rowwise(
             args,
@@ -7897,6 +7912,16 @@ impl ScalarUDFImpl for TimeBucketFunction {
                 "time_bucket expects bucket size, timestamp, and optional origin".into(),
             ));
         }
+        // Untyped NULL bucket or ts: Spark returns a NULL TIMESTAMP.
+        if argument_types[..2].contains(&DataType::Null) {
+            return Ok(match &argument_types[1] {
+                DataType::Timestamp(..) => argument_types[1].clone(),
+                _ => DataType::Timestamp(
+                    datafusion::arrow::datatypes::TimeUnit::Microsecond,
+                    Some(self.timezone.clone().unwrap_or_else(|| Arc::from("UTC"))),
+                ),
+            });
+        }
         if !matches!(argument_types[0], DataType::Interval(_)) {
             return Err(DataFusionError::Plan(
                 "time_bucket bucketSize must be an interval".into(),
@@ -7937,6 +7962,14 @@ impl ScalarUDFImpl for TimeBucketFunction {
             return Err(DataFusionError::Plan(
                 "time_bucket expects bucket size, timestamp, and optional origin".into(),
             ));
+        }
+        if args.args[..2]
+            .iter()
+            .any(|arg| arg.data_type() == DataType::Null)
+        {
+            return Ok(ColumnarValue::Scalar(ScalarValue::try_from(
+                args.return_field.data_type(),
+            )?));
         }
         let ColumnarValue::Scalar(bucket) = &args.args[0] else {
             return Err(DataFusionError::Plan(
@@ -9023,6 +9056,9 @@ impl ScalarUDFImpl for UnixNanosFunction {
         &self,
         arg_types: &[datafusion::arrow::datatypes::DataType],
     ) -> datafusion::common::Result<datafusion::arrow::datatypes::DataType> {
+        if arg_types == [datafusion::arrow::datatypes::DataType::Null] {
+            return Ok(datafusion::arrow::datatypes::DataType::Decimal128(21, 0));
+        }
         if !self.nanos_enabled.load(Ordering::Relaxed) {
             return Err(DataFusionError::Plan(
                 "unix_nanos requires spark.sql.timestampNanosTypes.enabled=true".into(),
@@ -9051,6 +9087,11 @@ impl ScalarUDFImpl for UnixNanosFunction {
                 "unix_nanos expects one argument, got {}",
                 args.args.len()
             )));
+        }
+        if args.args[0].data_type() == datafusion::arrow::datatypes::DataType::Null {
+            return Ok(ColumnarValue::Scalar(
+                datafusion::common::ScalarValue::Decimal128(None, 21, 0),
+            ));
         }
         if !self.nanos_enabled.load(Ordering::Relaxed) {
             return Err(DataFusionError::Plan(
@@ -17708,6 +17749,8 @@ impl NativeSession {
         ] {
             context.register_udf(ScalarUDF::new_from_impl(function));
         }
+        context.deregister_udf("json_tuple");
+        context.register_udf(ScalarUDF::new_from_impl(spark_json_tuple::JsonTuple::new()));
         context.deregister_udf("version");
         context.register_udf(ScalarUDF::new_from_impl(spark_misc::ConstantScalar::version()));
         context.deregister_udf("input_file_name");
