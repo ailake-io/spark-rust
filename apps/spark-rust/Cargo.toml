@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+engine-cluster = { path = "../../crates/engine-cluster" }
 engine-core = { path = "../../crates/engine-core" }
 engine-connect = { path = "../../crates/engine-connect" }
 engine-rdd = { path = "../../crates/engine-rdd" }

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+engine-cluster = { path = "../engine-cluster" }
 engine-sql = { path = "../engine-sql" }
 engine-ml = { path = "../engine-ml" }
 datafusion.workspace = true

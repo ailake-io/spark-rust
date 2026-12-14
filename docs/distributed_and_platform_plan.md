@@ -58,6 +58,20 @@ Aceite: auditorias spark_diff rodam em modo local e em cluster
   timeouts, `max_concurrent_runs`, histórico de runs. O scheduler de
   jobs vive no master do cluster.
 
+## 3.1 Interface web (equivalente à Spark UI, porta 8080 do master)
+
+Página servida pelo próprio master (`http://<master>:8080`), visual
+moderno, sem build JS separado (HTML/CSS/JS embutidos no binário):
+- **Cluster**: workers (vivos/decommission), cores, memória, uso.
+- **Aplicações/sessões Connect** e **queries**: estado, duração,
+  plano/estágios/tasks, linhas e bytes de shuffle, erros.
+- **Jobs agendados** (§5 do doc Databricks): próximas execuções, histórico
+  de runs, retries, botões run-now/cancelar.
+- **Pipelines** (Lakeflow): DAG de datasets, expectations, último update.
+- **Unity Catalog**: navegador catálogo → schema → tabela/volume, schema,
+  grants, linhagem.
+- API JSON pública por trás de cada tela (mesma usada pela UI).
+
 ## 4. Ordem de entrega
 
 | Fase | Escopo | Aceite |
@@ -69,5 +83,6 @@ Aceite: auditorias spark_diff rodam em modo local e em cluster
 | E | Unity Catalog fases 0–1 | SHOW/CREATE/GRANT contra UC OSS |
 | F | Declarative Pipelines/Lakeflow (paridade `spark-pipelines`) | pipeline exemplo em cluster |
 | G | Jobs + Lakeflow Connect | job cron de 3 tasks com retries |
+| UI | Interface web no master: cluster/queries (com B), depois Jobs/Pipelines/UC conforme E–G | telas com dados reais em teste e2e |
 | H | Kubernetes (Helm), TLS/auth, decommission, history/status | cluster K8s e2e |
 | I | Plugin JVM (sidecar auto-start, reflect, JARs) em cada worker | UDF Java em cluster |

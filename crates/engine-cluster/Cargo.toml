@@ -1,0 +1,17 @@
+[package]
+name = "engine-cluster"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+engine-sql = { path = "../engine-sql" }
+datafusion = { workspace = true }
+ballista-core = { version = "=56.0.0", default-features = false }
+ballista-scheduler = { version = "=56.0.0", default-features = false }
+ballista-executor = { version = "=56.0.0", default-features = false }
+datafusion-proto = "56.0.0"
+tokio = { version = "1.52", features = ["macros", "rt-multi-thread", "net"] }
+
+[lints]
+workspace = true

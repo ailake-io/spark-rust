@@ -1,0 +1,40 @@
+//! Cluster executor, like Spark's `start-worker.sh <master>`.
+//!
+//! `worker <master> [--port 50051] [--cores N] [--host <advertised host>]
+//! [--bind 0.0.0.0] [--work-dir DIR]`; the master also comes from
+//! SPARK_RUST_MASTER.
+
+use engine_cluster::{run_worker, WorkerOptions};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let flag = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1).cloned())
+    };
+    let mut options = WorkerOptions::default();
+    if let Some(master) = args
+        .first()
+        .filter(|a| !a.starts_with("--"))
+        .cloned()
+        .or_else(|| std::env::var("SPARK_RUST_MASTER").ok())
+    {
+        options.master = master;
+    }
+    if let Some(port) = flag("--port") {
+        options.port = port.parse()?;
+    }
+    if let Some(cores) = flag("--cores") {
+        options.cores = cores.parse()?;
+    }
+    if let Some(bind) = flag("--bind") {
+        options.bind_host = bind;
+    }
+    options.external_host = flag("--host").or_else(|| std::env::var("SPARK_RUST_WORKER_HOST").ok());
+    options.work_dir = flag("--work-dir");
+    println!("spark-rust worker for {} on port {}", options.master, options.port);
+    run_worker(options).await?;
+    Ok(())
+}

@@ -465,10 +465,25 @@ fn parse_iso8601_or_epoch_ms(text: &str) -> Option<i64> {
     Some(((days * 86400 + hour * 3600 + minute * 60 + second) * 1000) + millis - offset_ms)
 }
 
+/// `SPARK_RUST_MASTER=sr://host:7077` (like `spark.master`) runs every
+/// session's queries on that cluster; unset or `local[...]` runs in-process.
+fn cluster_or_local_session() -> NativeSession {
+    let mut session = NativeSession::new();
+    if let Some(master) = std::env::var("SPARK_RUST_MASTER")
+        .ok()
+        .filter(|m| !m.is_empty() && !m.starts_with("local"))
+    {
+        if let Err(error) = engine_cluster::attach(&mut session, &master) {
+            eprintln!("cannot use cluster master {master}: {error}; running locally");
+        }
+    }
+    session
+}
+
 impl ConnectSession {
     pub fn new() -> Self {
         Self {
-            sql: NativeSession::new(),
+            sql: cluster_or_local_session(),
             cached_relations: Arc::new(RwLock::new(Vec::new())),
             cached_remote_relations: Arc::new(RwLock::new(HashMap::new())),
             checkpoint_directory: Arc::new(RwLock::new(configured_checkpoint_directory())),
@@ -12466,6 +12481,19 @@ fn connect_expression(
         }
         Some(proto::expression::ExprType::UnresolvedFunction(function)) => {
             let name = function.function_name.to_ascii_lowercase();
+            // F.count("*") sends count(*); Spark evaluates and names it count(1).
+            if name == "count"
+                && function.arguments.len() == 1
+                && matches!(
+                    function.arguments[0].expr_type.as_ref(),
+                    Some(proto::expression::ExprType::UnresolvedStar(star))
+                        if star.unparsed_target.is_none()
+                )
+            {
+                return session
+                    .call_native_function("count", vec![lit(1i32)])
+                    .map_err(ConnectError::Sql);
+            }
             let args = function
                 .arguments
                 .iter()

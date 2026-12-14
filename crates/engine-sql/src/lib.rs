@@ -17317,6 +17317,19 @@ impl NativeSession {
         Self::with_options(SparkSessionOptions::default())
     }
 
+    /// DataFusion state carrying every Spark function, rule and setting of
+    /// this session (used to build cluster schedulers and executors).
+    pub fn session_state(&self) -> datafusion::execution::SessionState {
+        self.context.state()
+    }
+
+    /// Swap the planning/execution state, e.g. for one that submits plans
+    /// to a cluster scheduler. Registered tables and functions must already
+    /// be part of `state`.
+    pub fn set_session_state(&mut self, state: datafusion::execution::SessionState) {
+        self.context = SessionContext::new_with_state(state);
+    }
+
     pub fn with_options(options: SparkSessionOptions) -> Self {
         let case_sensitive = Arc::new(AtomicBool::new(false));
         let timestamp_nanos_types_enabled =

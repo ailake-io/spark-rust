@@ -745,6 +745,56 @@ const TABLE_GENERATORS: [&str; 8] = [
     "json_tuple",
 ];
 
+/// `range(start, end[, step[, partitions]])` as a relation becomes
+/// `(SELECT value AS id FROM range(..)) AS alias`, Spark's column name.
+fn rename_range(relation: &mut sqlparser::ast::TableFactor) -> bool {
+    use sqlparser::ast::{TableAlias, TableFactor};
+    let (name, args, alias) = match relation {
+        TableFactor::Table {
+            name,
+            args: Some(args),
+            alias,
+            ..
+        } => (name.clone(), args.args.clone(), alias.clone()),
+        TableFactor::Function {
+            lateral: false,
+            name,
+            args,
+            alias,
+            ..
+        } => (name.clone(), args.clone(), alias.clone()),
+        _ => return false,
+    };
+    if !name.to_string().eq_ignore_ascii_case("range") || !(1..=4).contains(&args.len()) {
+        return false;
+    }
+    let args = args[..args.len().min(3)]
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("SELECT value AS id FROM range({args})");
+    let Ok(sqlparser::ast::Statement::Query(inner)) =
+        Parser::new(&crate::spark_dialect::SparkDialect)
+            .try_with_sql(&sql)
+            .and_then(|mut parser| parser.parse_statement())
+    else {
+        return false;
+    };
+    *relation = TableFactor::Derived {
+        lateral: false,
+        subquery: inner,
+        alias: Some(alias.unwrap_or(TableAlias {
+            explicit: true,
+            name: Ident::new(name.to_string()),
+            columns: vec![],
+            at: None,
+        })),
+        sample: None,
+    };
+    true
+}
+
 /// Generator calls in FROM: `FROM explode(..) AS t(c)` becomes a derived
 /// table `(SELECT explode(..) AS c)`, and a comma-joined
 /// `LATERAL explode(t.arr)` becomes a LATERAL VIEW.
@@ -770,43 +820,21 @@ fn generators_from_relations(select: &mut Select) -> bool {
             _ => None,
         };
         // Spark's range(start, end[, step[, partitions]]) names its column `id`.
-        if let Some((name, args, alias, false)) = generator
-            .as_ref()
-            .filter(|(name, ..)| name.to_string().eq_ignore_ascii_case("range"))
-        {
-            // Our own `SELECT value AS id FROM range(..)` is already renamed.
-            let renamed = select.projection.len() == 1
-                && select.projection[0]
-                    .to_string()
-                    .eq_ignore_ascii_case("value AS id");
-            if !renamed && select.from[index].joins.is_empty() && (1..=4).contains(&args.len()) {
-                let args = args[..args.len().min(3)]
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let sql = format!("SELECT value AS id FROM range({args})");
-                if let Ok(sqlparser::ast::Statement::Query(inner)) =
-                    Parser::new(&crate::spark_dialect::SparkDialect)
-                        .try_with_sql(&sql)
-                        .and_then(|mut parser| parser.parse_statement())
-                {
-                    select.from[index].relation = TableFactor::Derived {
-                        lateral: false,
-                        subquery: inner,
-                        alias: Some(alias.clone().unwrap_or(TableAlias {
-                            explicit: true,
-                            name: Ident::new(name.to_string()),
-                            columns: vec![],
-                            at: None,
-                        })),
-                        sample: None,
-                    };
-                    changed = true;
-                }
+        // Our own `SELECT value AS id FROM range(..)` is already renamed.
+        let renamed = select.projection.len() == 1
+            && select.projection[0]
+                .to_string()
+                .eq_ignore_ascii_case("value AS id");
+        if !renamed {
+            let item = &mut select.from[index];
+            for join in &mut item.joins {
+                changed |= rename_range(&mut join.relation);
             }
-            index += 1;
-            continue;
+            if rename_range(&mut item.relation) {
+                changed = true;
+                index += 1;
+                continue;
+            }
         }
         let Some((name, args, alias, _lateral)) = generator.filter(|(name, ..)| {
             TABLE_GENERATORS.contains(&name.to_string().to_ascii_lowercase().as_str())
