@@ -472,6 +472,7 @@ mod tests {
             207,
             &vec![0; 8 * 1024 * 1024],
             &[],
+            &[],
         )
         .expect_err("deliberate worker version mismatch should fail");
         let message = error.to_string();

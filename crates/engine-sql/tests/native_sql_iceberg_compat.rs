@@ -94,6 +94,7 @@ async fn write_iceberg_create_append_and_read_back() {
             dir.to_str().unwrap(),
             &[batch(vec![1, 2], vec!["a", "b"], vec!["x", "x"])],
             &["part".to_string()],
+            &[],
             false,
         )
         .await
@@ -103,6 +104,7 @@ async fn write_iceberg_create_append_and_read_back() {
             dir.to_str().unwrap(),
             &[batch(vec![3], vec!["c"], vec!["y"])],
             &["part".to_string()],
+            &[],
             false,
         )
         .await

@@ -96,6 +96,7 @@ async fn write_delta_append_overwrite_and_read_back() {
             dir.to_str().unwrap(),
             &[batch(vec![1, 2], vec!["a", "b"], vec!["x", "x"])],
             &["part".to_string()],
+            &[],
             false,
         )
         .await
@@ -105,6 +106,7 @@ async fn write_delta_append_overwrite_and_read_back() {
             dir.to_str().unwrap(),
             &[batch(vec![3], vec!["c"], vec!["y"])],
             &["part".to_string()],
+            &[],
             false,
         )
         .await
@@ -160,6 +162,7 @@ async fn write_delta_append_overwrite_and_read_back() {
             dir.to_str().unwrap(),
             &[batch(vec![9], vec!["z"], vec!["x"])],
             &["part".to_string()],
+            &[],
             true,
         )
         .await
