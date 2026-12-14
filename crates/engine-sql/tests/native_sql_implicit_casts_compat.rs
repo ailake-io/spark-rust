@@ -68,6 +68,7 @@ async fn cast_and_case_follow_spark_ansi_rules() {
             "timestamp",
         ),
         ("SELECT typeof(if(true, 1, '2'))", "bigint"),
+        ("SELECT CAST(slice(array(1, 2, 3), '2', '1') AS STRING)", "[2]"),
         ("SELECT typeof(ifnull(1, '2'))", "bigint"),
         (
             "SELECT typeof(if(true, DATE'2020-01-01', TIMESTAMP'2020-01-01 01:00:00'))",

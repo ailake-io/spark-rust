@@ -42,6 +42,8 @@ enum Rule {
     SubstringIndex,
     /// Only BOOLEAN becomes STRING (`hex(true)` hexes the text "true").
     BooleanText,
+    /// `slice(ARRAY, INT, INT)`: STRING positions become INT.
+    Slice,
 }
 
 const FUNCTIONS: &[(&str, Rule)] = &[
@@ -93,6 +95,7 @@ const FUNCTIONS: &[(&str, Rule)] = &[
     ("validate_utf8", Rule::NumberText),
     ("try_validate_utf8", Rule::NumberText),
     ("substring_index", Rule::SubstringIndex),
+    ("slice", Rule::Slice),
     ("hex", Rule::BooleanText),
 ];
 
@@ -141,6 +144,7 @@ fn map_type(rule: Rule, index: usize, data_type: &DataType) -> DataType {
             }
         }
         Rule::BooleanText if data_type == &DataType::Boolean => DataType::Utf8,
+        Rule::Slice if index > 0 && is_string(data_type) => DataType::Int32,
         _ => data_type.clone(),
     }
 }
