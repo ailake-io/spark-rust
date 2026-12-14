@@ -1146,6 +1146,32 @@ impl ScalarUDFImpl for VariantFunction {
         if arity < min || arity > max {
             return plan_err!("{} does not accept {arity} arguments", self.name());
         }
+        let input = args.arg_fields[0].data_type();
+        let string_input = matches!(
+            input,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null
+        );
+        if matches!(self.op, ParseJson | TryParseJson) && !string_input {
+            return plan_err!(
+                "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] {} requires STRING input, got {input}",
+                self.name()
+            );
+        }
+        if self.op == ToVariantObject
+            && !matches!(
+                input,
+                DataType::Struct(_)
+                    | DataType::Map(..)
+                    | DataType::List(_)
+                    | DataType::LargeList(_)
+                    | DataType::FixedSizeList(..)
+            )
+        {
+            return plan_err!(
+                "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] to_variant_object requires a \
+                 STRUCT, MAP or ARRAY input, got {input}"
+            );
+        }
         if self.op == CastToVariant {
             // Spark casts scalars and arrays of them; structs and maps need
             // to_variant_object.
@@ -1582,7 +1608,12 @@ impl datafusion::logical_expr::Accumulator for SchemaAccumulator {
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        Ok(ScalarValue::Utf8(self.0.as_ref().map(Schema::render)))
+        // Spark reports VOID when every input is NULL.
+        Ok(ScalarValue::Utf8(Some(
+            self.0
+                .as_ref()
+                .map_or_else(|| Schema::Void.render(), Schema::render),
+        )))
     }
 
     fn size(&self) -> usize {

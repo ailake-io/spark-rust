@@ -666,9 +666,23 @@ impl ScalarUDFImpl for SchemaOfXml {
             return exec_err!("schema_of_xml input must be a non-null constant STRING");
         };
         let options = XmlOptions::from_map(args.args.get(1), "schema_of_xml")?;
-        let package = parse_xml(xml, "schema_of_xml")?;
-        let root =
-            first_root_element(&package.as_document()).ok_or_else(|| xml_error("schema_of_xml"))?;
+        // Spark's default PERMISSIVE mode infers a malformed document as the
+        // corrupt-record column.
+        let corrupt = || {
+            Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(
+                "STRUCT<_corrupt_record: STRING>".to_owned(),
+            ))))
+        };
+        // Over-deep documents stay an error (stack protection), not corrupt.
+        if nesting_depth(xml) > MAX_XML_DEPTH {
+            parse_xml(xml, "schema_of_xml")?;
+        }
+        let Ok(package) = parse_xml(xml, "schema_of_xml") else {
+            return corrupt();
+        };
+        let Some(root) = first_root_element(&package.as_document()) else {
+            return corrupt();
+        };
         let inferred = match infer_element(root, &options) {
             Inferred::Struct(fields) => Inferred::Struct(fields),
             other => Inferred::Struct(BTreeMap::from([("_VALUE".to_owned(), other)])),

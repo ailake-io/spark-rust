@@ -116,3 +116,31 @@ async fn version_reports_the_emulated_spark_release() {
         Ok("4.3.0 98bc0212c94705434471627068f41e374ccab143")
     );
 }
+
+#[tokio::test]
+async fn misc_edges_match_spark() {
+    for (sql, expected) in [
+        (
+            "SELECT schema_of_xml('abc')",
+            "STRUCT<_corrupt_record: STRING>",
+        ),
+        ("SELECT typeof(date_part(NULL, NULL))", "double"),
+    ] {
+        assert_eq!(value(sql).await.as_deref(), Ok(expected), "{sql}");
+    }
+    assert_eq!(
+        value(
+            "SELECT schema_of_variant_agg(parse_json(s)) FROM VALUES (CAST(NULL AS STRING)) AS t(s)"
+        )
+        .await
+        .as_deref(),
+        Ok("VOID")
+    );
+    for sql in [
+        "SELECT parse_json(123)",
+        "SELECT try_parse_json(X'61')",
+        "SELECT to_variant_object(123)",
+    ] {
+        assert!(value(sql).await.is_err(), "{sql} must fail like Spark");
+    }
+}

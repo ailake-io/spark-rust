@@ -67,7 +67,14 @@ impl ScalarUDFImpl for DatePartFunction {
                     "year" | "years" | "month" | "months" | "hour" | "hours" | "minute" | "minutes"
                 )
             });
-        let output = if seconds {
+        let null_part = args
+            .arg_fields
+            .first()
+            .is_some_and(|field| field.data_type() == &DataType::Null);
+        let output = if null_part {
+            // Spark types date_part(NULL, ...) as DOUBLE.
+            DataType::Float64
+        } else if seconds {
             DataType::Decimal128(8, 6)
         } else if small_interval_part {
             DataType::Int8
@@ -86,13 +93,17 @@ impl ScalarUDFImpl for DatePartFunction {
         };
         let part = match part_arg {
             ColumnarValue::Scalar(value) if value.is_null() => {
-                return Ok(ColumnarValue::Scalar(ScalarValue::Null));
+                return Ok(ColumnarValue::Scalar(ScalarValue::try_from(
+                    args.return_field.data_type(),
+                )?));
             }
             ColumnarValue::Scalar(value) => string_value(value).ok_or_else(|| {
                 DataFusionError::Plan("date_part field must be a string literal".into())
             })?,
             ColumnarValue::Array(array) if array.len() == 1 && array.is_null(0) => {
-                return Ok(ColumnarValue::Scalar(ScalarValue::Null));
+                return Ok(ColumnarValue::Scalar(ScalarValue::try_from(
+                    args.return_field.data_type(),
+                )?));
             }
             _ => {
                 return Err(DataFusionError::Plan(
