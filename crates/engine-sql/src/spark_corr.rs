@@ -119,10 +119,8 @@ impl Accumulator for PearsonAccumulator {
             let dx = x - *x_avg;
             let dy = y - *y_avg;
             let (dx_n, dy_n) = (dx / *n, dy / *n);
-            // Spark's CentralMomentAgg form (merge with a one-row state); the
-            // equivalent `dx * (dx - dx_n)` rounds differently.
-            *x_m2 += dx * dx_n * (*n - 1.0);
-            *y_m2 += dy * dy_n * (*n - 1.0);
+            *x_m2 += dx * (dx - dx_n);
+            *y_m2 += dy * (dy - dy_n);
             *x_avg += dx_n;
             *y_avg += dy_n;
             *ck += dx * (y - *y_avg);
