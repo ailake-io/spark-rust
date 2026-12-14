@@ -72,6 +72,11 @@ Credentials and endpoints come from the standard variables on every node:
   Put the web UI behind a TLS reverse proxy.
 - The scheduler/worker ports (7077, 50051-50052) have **no authentication**:
   keep them on a private network or service mesh with mTLS.
+- Without a token the UI/API only answers requests whose Host is
+  localhost/127.0.0.1 (DNS rebinding protection).
+- Direct `s3://`/`gs://`/`abfss://` paths use the node's credentials, as in
+  Spark; `SPARK_RUST_ALLOWED_BUCKETS=s3://a,s3://b` limits them to listed
+  buckets. Unity Catalog grants apply to catalog tables, not raw paths.
 - Unity Catalog grants are enforced for Connect sessions started with
   `SPARK_RUST_UC_PRINCIPAL`.
 

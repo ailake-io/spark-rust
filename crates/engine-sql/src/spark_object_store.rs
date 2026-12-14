@@ -45,6 +45,16 @@ impl ObjectStoreRegistry for SparkObjectStoreRegistry {
 
 fn cloud_store(url: &Url) -> Result<Arc<dyn ObjectStore>> {
     let bucket = url.host_str().unwrap_or_default();
+    // SPARK_RUST_ALLOWED_BUCKETS (comma-separated `scheme://bucket` or
+    // `bucket`) limits which buckets the node's credentials may be used for.
+    if let Ok(allowed) = std::env::var("SPARK_RUST_ALLOWED_BUCKETS") {
+        let full = format!("{}://{bucket}", url.scheme());
+        if !allowed.split(',').map(str::trim).any(|a| a == bucket || a == full) {
+            return Err(DataFusionError::Plan(format!(
+                "access to {full} is not allowed (SPARK_RUST_ALLOWED_BUCKETS)"
+            )));
+        }
+    }
     let error = |e: object_store::Error| DataFusionError::External(Box::new(e));
     Ok(match url.scheme() {
         "s3" | "s3a" | "s3n" => Arc::new(

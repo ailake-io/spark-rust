@@ -114,7 +114,24 @@ async fn require_token(
     next: Next,
 ) -> Response {
     let Some(token) = token else {
-        return next.run(request).await;
+        // Without a token only loopback is served; also require a loopback
+        // Host header so a web page cannot reach it through DNS rebinding.
+        let host = request
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        let name = host.rsplit_once(':').map_or(host, |(name, port)| {
+            if port.chars().all(|c| c.is_ascii_digit()) { name } else { host }
+        });
+        if matches!(name, "localhost" | "127.0.0.1" | "[::1]") {
+            return next.run(request).await;
+        }
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error_code": "PERMISSION_DENIED", "message": "set a token to serve requests for other host names"})),
+        )
+            .into_response();
     };
     let given = request
         .headers()
