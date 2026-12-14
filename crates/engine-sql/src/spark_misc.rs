@@ -35,6 +35,16 @@ impl ConstantScalar {
         }
     }
 
+    /// Spark's `version()`: release and git revision of the emulated Spark.
+    pub(crate) fn version() -> Self {
+        Self::new(
+            "version",
+            ScalarValue::Utf8(Some(
+                "4.3.0 98bc0212c94705434471627068f41e374ccab143".to_owned(),
+            )),
+        )
+    }
+
     pub(crate) fn input_file_name() -> Self {
         Self::new("input_file_name", ScalarValue::Utf8(Some(String::new())))
     }

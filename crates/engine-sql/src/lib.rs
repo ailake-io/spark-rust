@@ -17704,6 +17704,8 @@ impl NativeSession {
         ] {
             context.register_udf(ScalarUDF::new_from_impl(function));
         }
+        context.deregister_udf("version");
+        context.register_udf(ScalarUDF::new_from_impl(spark_misc::ConstantScalar::version()));
         context.deregister_udf("input_file_name");
         context.register_udf(ScalarUDF::new_from_impl(
             spark_misc::ConstantScalar::input_file_name(),

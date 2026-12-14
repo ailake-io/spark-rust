@@ -108,3 +108,11 @@ async fn aggregates_coerce_and_validate_like_spark() {
         assert!(value(sql).await.is_err(), "{sql} must fail like Spark");
     }
 }
+
+#[tokio::test]
+async fn version_reports_the_emulated_spark_release() {
+    assert_eq!(
+        value("SELECT version()").await.as_deref(),
+        Ok("4.3.0 98bc0212c94705434471627068f41e374ccab143")
+    );
+}
