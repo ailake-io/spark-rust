@@ -18112,9 +18112,12 @@ impl NativeSession {
             spark_listagg::SparkListaggFunction::new(),
         ));
         context.deregister_udaf("collect_list");
-        context.register_udaf(AggregateUDF::new_from_impl(
-            collect_aggregates::CollectAggregateFunction::list(),
-        ));
+        // Spark's array_agg is collect_list (NULLs skipped, [] when empty).
+        context.deregister_udaf("array_agg");
+        context.register_udaf(
+            AggregateUDF::new_from_impl(collect_aggregates::CollectAggregateFunction::list())
+                .with_aliases(["array_agg"]),
+        );
         context.deregister_udaf("collect_set");
         context.register_udaf(AggregateUDF::new_from_impl(
             collect_aggregates::CollectAggregateFunction::set(),

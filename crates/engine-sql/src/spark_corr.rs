@@ -58,9 +58,17 @@ impl AggregateUDFImpl for SparkPearson {
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
         match arg_types {
             [a, b]
-                if [a, b]
-                    .iter()
-                    .all(|t| t.is_numeric() || **t == DataType::Null) =>
+                if [a, b].iter().all(|t| {
+                    // Spark casts STRING inputs to DOUBLE.
+                    t.is_numeric()
+                        || matches!(
+                            t,
+                            DataType::Null
+                                | DataType::Utf8
+                                | DataType::LargeUtf8
+                                | DataType::Utf8View
+                        )
+                }) =>
             {
                 Ok(vec![DataType::Float64, DataType::Float64])
             }

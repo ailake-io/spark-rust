@@ -297,6 +297,7 @@ impl ScalarUDFImpl for SparkCoerced {
 /// Wraps the session's current definition of each listed function.
 pub(crate) fn wrap_registered(context: &datafusion::prelude::SessionContext) {
     use datafusion::execution::FunctionRegistry;
+    wrap_aggregates(context);
     for (name, rule) in FUNCTIONS {
         let Ok(inner) = context.udf(name) else {
             continue;
@@ -307,5 +308,114 @@ pub(crate) fn wrap_registered(context: &datafusion::prelude::SessionContext) {
             rule: *rule,
             signature: Signature::user_defined(volatility),
         }));
+    }
+}
+
+/// Aggregates whose STRING inputs Spark casts to DOUBLE.
+const AGGREGATES: &[&str] = &[
+    "regr_avgx",
+    "regr_avgy",
+    "regr_count",
+    "regr_intercept",
+    "regr_slope",
+    "try_sum",
+];
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct SparkCoercedAggregate {
+    inner: datafusion::logical_expr::AggregateUDF,
+    signature: Signature,
+}
+
+impl datafusion::logical_expr::AggregateUDFImpl for SparkCoercedAggregate {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn aliases(&self) -> &[String] {
+        self.inner.aliases()
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        let fields = arg_types
+            .iter()
+            .enumerate()
+            .map(|(index, data_type)| {
+                let data_type = if is_string(data_type) {
+                    DataType::Float64
+                } else {
+                    data_type.clone()
+                };
+                Arc::new(Field::new(format!("c{index}"), data_type, true))
+            })
+            .collect::<Vec<FieldRef>>();
+        Ok(fields_with_udf(&fields, &self.inner)?
+            .iter()
+            .map(|field| field.data_type().clone())
+            .collect())
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        self.inner.return_type(arg_types)
+    }
+
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        self.inner.return_field(arg_fields)
+    }
+
+    fn accumulator(
+        &self,
+        args: datafusion::logical_expr::function::AccumulatorArgs,
+    ) -> Result<Box<dyn datafusion::logical_expr::Accumulator>> {
+        self.inner.accumulator(args)
+    }
+
+    fn state_fields(
+        &self,
+        args: datafusion::logical_expr::function::StateFieldsArgs,
+    ) -> Result<Vec<FieldRef>> {
+        self.inner.state_fields(args)
+    }
+
+    fn groups_accumulator_supported(
+        &self,
+        args: datafusion::logical_expr::function::AccumulatorArgs,
+    ) -> bool {
+        self.inner.groups_accumulator_supported(args)
+    }
+
+    fn create_groups_accumulator(
+        &self,
+        args: datafusion::logical_expr::function::AccumulatorArgs,
+    ) -> Result<Box<dyn datafusion::logical_expr::GroupsAccumulator>> {
+        self.inner.create_groups_accumulator(args)
+    }
+
+    fn is_nullable(&self) -> bool {
+        self.inner.is_nullable()
+    }
+
+    fn default_value(&self, data_type: &DataType) -> Result<datafusion::common::ScalarValue> {
+        self.inner.default_value(data_type)
+    }
+}
+
+fn wrap_aggregates(context: &datafusion::prelude::SessionContext) {
+    use datafusion::execution::FunctionRegistry;
+    for name in AGGREGATES {
+        let Ok(inner) = context.udaf(name) else {
+            continue;
+        };
+        let volatility = inner.signature().volatility;
+        context.register_udaf(datafusion::logical_expr::AggregateUDF::new_from_impl(
+            SparkCoercedAggregate {
+                inner: inner.as_ref().clone(),
+                signature: Signature::user_defined(volatility),
+            },
+        ));
     }
 }

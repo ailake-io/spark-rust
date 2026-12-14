@@ -61,12 +61,45 @@ impl AggregateUDFImpl for BitmapAggFunction {
         ))])
     }
 
-    fn accumulator(&self, _args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+    fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        if self.kind == BitmapAgg::Construct {
+            let data_type = args.exprs[0].data_type(args.schema)?;
+            // Spark casts numbers and strings to BIGINT but rejects BOOLEAN etc.
+            let castable = data_type.is_numeric()
+                || matches!(
+                    data_type,
+                    DataType::Null | DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                );
+            if !castable {
+                return datafusion::common::plan_err!(
+                    "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] {} requires a numeric input, got {data_type}",
+                    self.name()
+                );
+            }
+        } else {
+            binary_input(&args, self.name())?;
+        }
         let fill = if self.kind == BitmapAgg::And { 0xFF } else { 0 };
         Ok(Box::new(BitmapAccumulator {
             kind: self.kind,
             bitmap: vec![fill; BITMAP_BYTES],
         }))
+    }
+}
+
+/// Spark rejects these inputs at analysis; the check runs when the
+/// accumulator is built so `return_type` stays infallible.
+fn binary_input(args: &AccumulatorArgs, name: &str) -> Result<()> {
+    let data_type = args.exprs[0].data_type(args.schema)?;
+    if matches!(
+        data_type,
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::Null
+    ) {
+        Ok(())
+    } else {
+        datafusion::common::plan_err!(
+            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] {name} requires BINARY input, got {data_type}"
+        )
     }
 }
 

@@ -73,3 +73,38 @@ async fn cast_and_case_follow_spark_ansi_rules() {
         assert!(value(sql).await.is_err(), "{sql} must fail like Spark");
     }
 }
+
+#[tokio::test]
+async fn aggregates_coerce_and_validate_like_spark() {
+    for (sql, expected) in [
+        (
+            "SELECT regr_count(y, x) FROM VALUES ('2', '2'), ('3', '3') AS t(y, x)",
+            "2",
+        ),
+        (
+            "SELECT regr_sxx(y, x) FROM VALUES ('2', '2'), ('3', '3') AS t(y, x)",
+            "0.5",
+        ),
+        (
+            "SELECT try_sum(c) FROM VALUES ('2'), ('3'), ('5') AS t(c)",
+            "10.0",
+        ),
+        (
+            "SELECT array_agg(c) FROM VALUES (CAST(NULL AS INT)), (1) AS t(c)",
+            "[1]",
+        ),
+        (
+            "SELECT array_agg(c) FROM VALUES (1) AS t(c) WHERE false",
+            "[]",
+        ),
+    ] {
+        assert_eq!(value(sql).await.as_deref(), Ok(expected), "{sql}");
+    }
+    for sql in [
+        "SELECT bitmap_or_agg(c) FROM VALUES (1L) AS t(c)",
+        "SELECT bitmap_construct_agg(c) FROM VALUES (true) AS t(c)",
+        "SELECT theta_union_agg(c) FROM VALUES (1) AS t(c)",
+    ] {
+        assert!(value(sql).await.is_err(), "{sql} must fail like Spark");
+    }
+}

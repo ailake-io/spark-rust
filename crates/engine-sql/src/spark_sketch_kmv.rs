@@ -700,14 +700,32 @@ impl AggregateUDFImpl for SketchAggFunction {
     }
 
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        if self.kind != AggKind::Build {
+            binary_input(&args, self.name())?;
+        }
         // Constant parameters are read from the first batch.
-        let _ = args;
         Ok(Box::new(SketchAccumulator {
             family: self.family,
             kind: self.kind,
             sketch: None,
             empty_intersection: true,
         }))
+    }
+}
+
+/// Spark rejects these inputs at analysis; the check runs when the
+/// accumulator is built so `return_type` stays infallible.
+fn binary_input(args: &AccumulatorArgs, name: &str) -> Result<()> {
+    let data_type = args.exprs[0].data_type(args.schema)?;
+    if matches!(
+        data_type,
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::Null
+    ) {
+        Ok(())
+    } else {
+        datafusion::common::plan_err!(
+            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] {name} requires BINARY input, got {data_type}"
+        )
     }
 }
 
