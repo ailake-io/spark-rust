@@ -183,20 +183,9 @@ impl Default for CentralMomentAccumulator {
 
 impl CentralMomentAccumulator {
     fn update(&mut self, value: f64) {
-        let n = self.n + 1.0;
-        let delta = value - self.avg;
-        let delta_n = delta / n;
-        let m2 = self.m2 + delta * (delta - delta_n);
-        let delta2 = delta * delta;
-        let delta_n2 = delta_n * delta_n;
-        let m3 = self.m3 - 3.0 * delta_n * m2 + delta * (delta2 - delta_n2);
-        let m4 = self.m4 - 4.0 * delta_n * m3 - 6.0 * delta_n2 * m2
-            + delta * (delta * delta2 - delta_n * delta_n2);
-        self.n = n;
-        self.avg += delta_n;
-        self.m2 = m2;
-        self.m3 = m3;
-        self.m4 = m4;
+        // Spark folds each row as a one-row state; the plain Welford update is
+        // algebraically equal but rounds differently in the last digit.
+        self.merge([1.0, value, 0.0, 0.0, 0.0]);
     }
 
     fn merge(&mut self, [n2, avg2, m2_2, m3_2, m4_2]: [f64; 5]) {
