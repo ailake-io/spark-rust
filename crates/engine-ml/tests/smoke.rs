@@ -3584,6 +3584,34 @@ fn jpeg_progressive_restart_interval3_decode_matches_ffmpeg_reference() {
 }
 
 #[test]
+fn jpeg_ycck_probe_decode_matches_spark_bytes() {
+    use engine_ml::read_image;
+    let jpg = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/jpeg_ycck_probe_4_3_0/image.jpg"
+    ))
+    .unwrap();
+    let expected_bgr = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/jpeg_ycck_probe_4_3_0/expected_bgr.bin"
+    ))
+    .unwrap();
+    let decoded = read_image(Some("ycck_probe.jpg".to_string()), &jpg).unwrap();
+    assert_eq!(decoded.data.len(), expected_bgr.len());
+    let mut diffs: Vec<i32> = decoded
+        .data
+        .iter()
+        .zip(&expected_bgr)
+        .map(|(got, expected)| (*got as i32 - *expected as i32).abs())
+        .collect();
+    diffs.sort_unstable();
+    let median = diffs[diffs.len() / 2];
+    let p95 = diffs[(diffs.len() as f64 * 0.95) as usize];
+    assert!(median <= 2, "median channel diff {median}");
+    assert!(p95 <= 5, "p95 channel diff {p95}");
+}
+
+#[test]
 fn jpeg_ycck_full_decode_matches_spark_bytes() {
     use engine_ml::read_image;
     let jpg = std::fs::read(concat!(
