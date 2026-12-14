@@ -264,6 +264,13 @@ pub struct ConnectSession {
     /// Active structured-streaming queries by instance id.
     streaming_queries:
         Arc<RwLock<HashMap<String, Arc<streaming::StreamingQueryHandle>>>>,
+    /// TransformWithState per-query state snapshots:
+    /// (query context, group fingerprint) -> pickled state dict bytes.
+    tws_snapshots: Arc<RwLock<HashMap<(String, String), Vec<u8>>>>,
+    tws_initialized: Arc<RwLock<std::collections::HashSet<String>>>,
+    current_tws_query_id: Arc<std::sync::Mutex<Option<String>>>,
+    current_tws_watermark_ms: Arc<std::sync::Mutex<Option<i64>>>,
+    current_tws_replay: Arc<std::sync::Mutex<bool>>,
 }
 
 #[derive(Clone)]
@@ -473,6 +480,11 @@ impl ConnectSession {
             ml_models: Arc::default(),
             ml_summaries: Arc::default(),
             streaming_queries: Arc::default(),
+            tws_snapshots: Arc::default(),
+            tws_initialized: Arc::default(),
+            current_tws_query_id: Arc::default(),
+            current_tws_watermark_ms: Arc::default(),
+            current_tws_replay: Arc::default(),
         }
     }
 
@@ -490,6 +502,11 @@ impl ConnectSession {
             ml_models: Arc::default(),
             ml_summaries: Arc::default(),
             streaming_queries: Arc::default(),
+            tws_snapshots: Arc::default(),
+            tws_initialized: Arc::default(),
+            current_tws_query_id: Arc::default(),
+            current_tws_watermark_ms: Arc::default(),
+            current_tws_replay: Arc::default(),
         }
     }
 
@@ -6867,6 +6884,13 @@ impl ConnectSession {
                             .schema
                             .as_deref()
                             .filter(|schema| !schema.trim().is_empty());
+                        if read.is_streaming && format == "rate" {
+                            let schema = streaming::rate_schema();
+                            return self
+                                .sql
+                                .read_batches(schema, vec![Vec::new()])
+                                .map_err(ConnectError::Sql);
+                        }
                         let mut paths = source.paths.iter();
                         let first = paths.next().ok_or_else(|| {
                             ConnectError::UnsupportedPlan("file data source has no path".into())
@@ -11594,7 +11618,18 @@ fn connect_data_type(data_type: &proto::DataType) -> Result<ArrowDataType, Conne
                 "UDT without SQL storage type is not supported".into(),
             )),
         },
-        Some(Kind::Unparsed(unparsed)) => parse_spark_ddl_type(&unparsed.data_type_string),
+        Some(Kind::Unparsed(unparsed)) => {
+            // Clients may send a whole DDL struct definition as an
+            // unparsed type string (e.g. transformWithState output schema
+            // given as DDL); multi-field DDL parses as a struct schema.
+            let definitions = split_top_level(&unparsed.data_type_string, ',')?;
+            if definitions.len() > 1 {
+                let schema = parse_spark_schema(&unparsed.data_type_string)?;
+                Ok(ArrowDataType::Struct(schema.fields().clone().into()))
+            } else {
+                parse_spark_ddl_type(&unparsed.data_type_string)
+            }
+        }
         Some(Kind::Variant(_)) => Ok(engine_sql::variant_type()),
         Some(Kind::Geometry(_) | Kind::Geography(_)) | None => Err(ConnectError::UnsupportedPlan(
             "this Spark Connect data type has no native Arrow mapping yet".into(),

@@ -162,6 +162,9 @@ pub(crate) fn contains_streaming(rel: &proto::Relation) -> bool {
         Some(proto::relation::RelType::Hint(h)) => {
             h.input.as_ref().is_some_and(|i| contains_streaming(i))
         }
+        Some(proto::relation::RelType::GroupMap(g)) => {
+            g.input.as_ref().is_some_and(|i| contains_streaming(i))
+        }
         Some(proto::relation::RelType::SubqueryAlias(a)) => {
             a.input.as_ref().is_some_and(|i| contains_streaming(i))
         }
@@ -301,6 +304,9 @@ fn detect_source(rel: &proto::Relation) -> Option<SourceKind> {
             d.input.as_ref().and_then(|i| detect_source(i))
         }
         Some(proto::relation::RelType::Hint(h)) => h.input.as_ref().and_then(|i| detect_source(i)),
+        Some(proto::relation::RelType::GroupMap(g)) => {
+            g.input.as_ref().and_then(|i| detect_source(i))
+        }
         Some(proto::relation::RelType::SubqueryAlias(a)) => {
             a.input.as_ref().and_then(|i| detect_source(i))
         }
@@ -393,6 +399,12 @@ fn rewrite_source(
                 h.input = Some(Box::new(rewrite_source(&input, replacement, watermark, dedup)));
             }
         }
+        Some(proto::relation::RelType::GroupMap(g)) => {
+            if let Some(input) = &g.input {
+                let input = input.clone();
+                g.input = Some(Box::new(rewrite_source(&input, replacement, watermark, dedup)));
+            }
+        }
         Some(proto::relation::RelType::SubqueryAlias(a)) => {
             if let Some(input) = &a.input {
                 let input = input.clone();
@@ -404,7 +416,7 @@ fn rewrite_source(
     out
 }
 
-fn rate_schema() -> Arc<Schema> {
+pub(crate) fn rate_schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![
         Field::new(
             "timestamp",
@@ -821,6 +833,9 @@ async fn run_streaming_loop(
     foreach_batch: Option<(Vec<u8>, String)>,
     foreach_writer: Option<(Vec<u8>, String)>,
 ) {
+    if let Ok(mut guard) = session.current_tws_query_id.lock() {
+        *guard = Some(handle.id.clone());
+    }
     let mut batch_id: u64 = 0;
     let mut accumulated_rows: Vec<RecordBatch> = Vec::new();
     let mut accumulated_output: Vec<RecordBatch> = Vec::new();
@@ -839,6 +854,32 @@ async fn run_streaming_loop(
             if !idle {
                 // Watermark/dedup extraction from the plan shape.
                 let (watermark, dedup) = extract_plan_specs(&input_relation);
+                if let Some(spec) = &watermark {
+                    let mut max_event_ms: Option<i64> = None;
+                    for batch in &new_batches {
+                        if let Ok(idx) = batch.schema().index_of(&spec.event_time_col) {
+                            for row in 0..batch.num_rows() {
+                                if let Ok(scalar) =
+                                    ScalarValue::try_from_array(batch.column(idx), row)
+                                {
+                                    let ms = match scalar {
+                                        ScalarValue::TimestampMicrosecond(Some(v), _) => Some(v / 1000),
+                                        ScalarValue::TimestampMillisecond(Some(v), _) => Some(v),
+                                        ScalarValue::TimestampSecond(Some(v), _) => Some(v * 1000),
+                                        ScalarValue::TimestampNanosecond(Some(v), _) => Some(v / 1_000_000),
+                                        _ => None,
+                                    };
+                                    if let Some(ms) = ms {
+                                        max_event_ms = Some(max_event_ms.map_or(ms, |cur| cur.max(ms)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(mut guard) = session.current_tws_watermark_ms.lock() {
+                        *guard = max_event_ms.map(|max_ms| max_ms - spec.delay.as_millis() as i64);
+                    }
+                }
                 let filtered = apply_watermark_dedup(
                     new_batches,
                     watermark.as_ref(),
@@ -846,6 +887,9 @@ async fn run_streaming_loop(
                     &mut dedup_state,
                 )?;
                 if complete_mode {
+                    if let Ok(mut guard) = session.current_tws_replay.lock() {
+                        *guard = true;
+                    }
                     accumulated_rows.extend(filtered.clone());
                     let exec_batches = accumulated_rows.clone();
                     let output = execute_remainder(&session, &input_relation, exec_batches).await?;
@@ -866,7 +910,13 @@ async fn run_streaming_loop(
                         batch_id,
                     )
                     .await?;
+                    if let Ok(mut guard) = session.current_tws_replay.lock() {
+                        *guard = false;
+                    }
                 } else {
+                    if let Ok(mut guard) = session.current_tws_replay.lock() {
+                        *guard = false;
+                    }
                     let output = execute_remainder(&session, &input_relation, filtered).await?;
                     write_sink(
                         &session,
@@ -918,6 +968,9 @@ async fn run_streaming_loop(
                 *slot = Some(error.to_string());
             }
         }
+    }
+    if let Ok(mut guard) = session.current_tws_query_id.lock() {
+        *guard = None;
     }
     handle.set_status("TERMINATED");
     handle.terminated.notify_waiters();
