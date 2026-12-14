@@ -7972,22 +7972,28 @@ impl ConnectSession {
                                     }
                                 }
                             }
-                            Some(proto::expression::ExprType::ExpressionString(expression)) => {
-                                expressions.push(
+                            Some(proto::expression::ExprType::ExpressionString(text)) => {
+                                expressions.push(spark_named(
                                     input
-                                        .parse_sql_expr(&expression.expression)
+                                        .parse_sql_expr(&text.expression)
                                         .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?,
-                                );
+                                    expression,
+                                ));
                             }
-                            _ => expressions.push(connect_project_expression(
+                            _ => expressions.push(spark_named(
+                                connect_project_expression(
+                                    expression,
+                                    &self.sql,
+                                    &input_field_names,
+                                    &input_schema,
+                                )?,
                                 expression,
-                                &self.sql,
-                                &input_field_names,
-                                &input_schema,
-                            )?),
+                            )),
                         }
                     }
-                    input.select(expressions).map_err(ConnectError::Sql)
+                    input
+                        .select(unique_output_names(expressions))
+                        .map_err(ConnectError::Sql)
                 }
                 Some(proto::relation::RelType::WithColumns(with_columns)) => {
                     let input = with_columns.input.as_ref().ok_or_else(|| {
@@ -8704,13 +8710,23 @@ impl ConnectSession {
                     let groups = aggregate
                         .grouping_expressions
                         .iter()
-                        .map(|expression| connect_expression(expression, &self.sql))
+                        .map(|expression| {
+                            connect_expression(expression, &self.sql)
+                                .map(|value| spark_named(value, expression))
+                        })
                         .collect::<Result<Vec<_>, _>>()?;
                     let aggregates = aggregate
                         .aggregate_expressions
                         .iter()
-                        .map(|expression| connect_expression(expression, &self.sql))
+                        .map(|expression| {
+                            connect_expression(expression, &self.sql)
+                                .map(|value| spark_named(value, expression))
+                        })
                         .collect::<Result<Vec<_>, _>>()?;
+                    let named = unique_output_names(groups.into_iter().chain(aggregates).collect());
+                    let aggregates = named[aggregate.grouping_expressions.len()..].to_vec();
+                    let mut groups = named;
+                    groups.truncate(aggregate.grouping_expressions.len());
                     let group_type = proto::aggregate::GroupType::try_from(aggregate.group_type)
                         .map_err(|_| {
                             ConnectError::UnsupportedPlan(format!(
@@ -10700,6 +10716,154 @@ async fn transpose_query(
     sql.read_batch(batch).map_err(ConnectError::Sql)
 }
 
+/// Give an unaliased expression Spark's output name.
+fn spark_named(value: Expr, expression: &proto::Expression) -> Expr {
+    if matches!(value, Expr::Alias(_) | Expr::Column(_)) {
+        return value;
+    }
+    match spark_auto_name(expression) {
+        Some(name) => value.alias(name),
+        None => value,
+    }
+}
+
+/// Spark allows duplicate output names, DataFusion does not: keep the first
+/// alias of a name and give later duplicates DataFusion's own name back.
+fn unique_output_names(expressions: Vec<Expr>) -> Vec<Expr> {
+    let mut seen = std::collections::HashSet::new();
+    expressions
+        .into_iter()
+        .map(|expression| {
+            let name = expression.schema_name().to_string();
+            if seen.insert(name) {
+                return expression;
+            }
+            match expression {
+                Expr::Alias(alias) => *alias.expr,
+                other => other,
+            }
+        })
+        .collect()
+}
+
+/// Spark's output name for an unaliased DataFrame expression (`(id > 3)`,
+/// `upper(a)`, `count(1)`, ...): the expression as Spark SQL text, named by
+/// the same `toPrettySQL` rules as SQL SELECT items.
+fn spark_auto_name(expression: &proto::Expression) -> Option<String> {
+    use proto::expression::ExprType;
+    match expression.expr_type.as_ref()? {
+        ExprType::Alias(_)
+        | ExprType::UnresolvedAttribute(_)
+        | ExprType::UnresolvedStar(_)
+        | ExprType::UnresolvedRegex(_) => None,
+        ExprType::ExpressionString(text) => engine_sql::spark_expression_name(&text.expression),
+        _ => engine_sql::spark_expression_name(&spark_sql_text(expression)?),
+    }
+}
+
+/// `expression` as Spark SQL text, for naming only.
+fn spark_sql_text(expression: &proto::Expression) -> Option<String> {
+    use proto::expression::literal::LiteralType;
+    use proto::expression::ExprType;
+    Some(match expression.expr_type.as_ref()? {
+        ExprType::UnresolvedAttribute(attribute) => attribute.unparsed_identifier.clone(),
+        ExprType::ExpressionString(text) => format!("({})", text.expression),
+        ExprType::Literal(literal) => match literal.literal_type.as_ref()? {
+            LiteralType::Null(_) => "NULL".into(),
+            LiteralType::Boolean(value) => value.to_string(),
+            LiteralType::Byte(value) | LiteralType::Short(value) | LiteralType::Integer(value) => {
+                value.to_string()
+            }
+            LiteralType::Long(value) => value.to_string(),
+            LiteralType::Float(value) => java_float_text(f64::from(*value))?,
+            LiteralType::Double(value) => java_float_text(*value)?,
+            LiteralType::Decimal(decimal) => decimal.value.clone(),
+            LiteralType::String(text) => format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'")),
+            LiteralType::Date(days) => {
+                let date = datafusion::arrow::temporal_conversions::date32_to_datetime(*days)?;
+                format!("DATE '{}'", date.date())
+            }
+            _ => return None,
+        },
+        ExprType::Cast(cast) => {
+            let target = match cast.cast_to_type.as_ref()? {
+                proto::expression::cast::CastToType::Type(data_type) => {
+                    spark_type_name(&connect_data_type(data_type).ok()?)
+                }
+                proto::expression::cast::CastToType::TypeStr(text) => text.to_ascii_uppercase(),
+            };
+            format!("CAST({} AS {target})", spark_sql_text(cast.expr.as_deref()?)?)
+        }
+        ExprType::UnresolvedFunction(function) => {
+            let args = function
+                .arguments
+                .iter()
+                .map(spark_sql_text)
+                .collect::<Option<Vec<_>>>()?;
+            let name = function.function_name.to_ascii_lowercase();
+            let binary = match name.as_str() {
+                "+" | "-" | "*" | "/" | "%" | ">" | "<" | ">=" | "<=" | "=" | "<=>" | "&" | "|"
+                | "^" => Some(name.as_str()),
+                "==" => Some("="),
+                "and" => Some("AND"),
+                "or" => Some("OR"),
+                _ => None,
+            };
+            match (name.as_str(), args.as_slice()) {
+                (_, [left, right]) if binary.is_some() => {
+                    format!("({left} {} {right})", binary?)
+                }
+                ("not" | "!", [value]) => format!("(NOT {value})"),
+                ("negative", [value]) => format!("(- {value})"),
+                ("isnull", [value]) => format!("({value} IS NULL)"),
+                ("isnotnull", [value]) => format!("({value} IS NOT NULL)"),
+                ("in", [value, rest @ ..]) if !rest.is_empty() => {
+                    format!("({value} IN ({}))", rest.join(", "))
+                }
+                ("like", [value, pattern]) => format!("({value} LIKE {pattern})"),
+                ("rlike", [value, pattern]) => format!("({value} RLIKE {pattern})"),
+                ("when", _) if args.len() >= 2 => {
+                    let mut text = String::from("CASE");
+                    for pair in args.chunks(2) {
+                        match pair {
+                            [condition, value] => {
+                                text.push_str(&format!(" WHEN {condition} THEN {value}"))
+                            }
+                            [otherwise] => text.push_str(&format!(" ELSE {otherwise}")),
+                            _ => unreachable!("chunks(2)"),
+                        }
+                    }
+                    text.push_str(" END");
+                    text
+                }
+                ("count", [star]) if star == "*" => "count(*)".into(),
+                _ => {
+                    // Operators and Connect-internal names have no SQL spelling.
+                    if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                        return None;
+                    }
+                    let distinct = if function.is_distinct { "DISTINCT " } else { "" };
+                    format!("{name}({distinct}{})", args.join(", "))
+                }
+            }
+        }
+        ExprType::UnresolvedStar(star) if star.unparsed_target.is_none() => "*".into(),
+        _ => return None,
+    })
+}
+
+/// Java's `Double.toString` spelling, which Spark uses for literal names.
+fn java_float_text(value: f64) -> Option<String> {
+    if !value.is_finite() {
+        return None;
+    }
+    Some(if value.fract() == 0.0 && value.abs() < 1e7 {
+        format!("{value:.1}")
+    } else {
+        value.to_string()
+    })
+}
+
 fn connect_named_column(expression: &proto::Expression) -> Result<String, ConnectError> {
     match expression.expr_type.as_ref() {
         Some(proto::expression::ExprType::UnresolvedAttribute(attribute)) => {
@@ -12499,6 +12663,11 @@ fn connect_expression(
                 .iter()
                 .map(|argument| connect_expression(argument, session))
                 .collect::<Result<Vec<_>, _>>()?;
+            if name == "in" && args.len() >= 2 {
+                let mut args = args;
+                let value = args.remove(0);
+                return Ok(value.in_list(args, false));
+            }
             if name == "struct" && !args.is_empty() {
                 // Spark preserves names for named expressions passed to struct();
                 // DataFusion's struct() constructor instead labels fields c0, c1, ... .

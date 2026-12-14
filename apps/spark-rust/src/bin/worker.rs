@@ -1,8 +1,9 @@
 //! Cluster executor, like Spark's `start-worker.sh <master>`.
 //!
 //! `worker <master> [--port 50051] [--cores N] [--host <advertised host>]
-//! [--bind 0.0.0.0] [--work-dir DIR]`; the master also comes from
-//! SPARK_RUST_MASTER.
+//! [--bind 127.0.0.1] [--work-dir DIR]`; the master also comes from
+//! SPARK_RUST_MASTER. No authentication between nodes yet: bind beyond
+//! loopback only on a trusted private network.
 
 use engine_cluster::{run_worker, WorkerOptions};
 

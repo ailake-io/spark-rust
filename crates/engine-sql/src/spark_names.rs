@@ -1,0 +1,463 @@
+//! Spark's output column names for unaliased SELECT items.
+//!
+//! Spark names an unaliased expression with `toPrettySQL` of the resolved
+//! expression: binary operators in parentheses, literals without quotes,
+//! columns without qualifiers, `count(*)` as `count(1)`, `CAST(col AS T)` as
+//! `col`, default arguments filled in and window frames spelled out. This
+//! pass gives each unaliased SELECT item that name as an explicit alias, on
+//! the query as written (before the other rewrites change its text).
+//! Expressions it cannot name keep DataFusion's name.
+
+use std::ops::ControlFlow;
+
+use sqlparser::ast::{
+    BinaryOperator, CastKind, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident,
+    Select, SelectItem, Statement, UnaryOperator, Value, VisitorMut, WindowFrameBound,
+    WindowFrameUnits, WindowType,
+};
+use sqlparser::ast::VisitMut;
+use sqlparser::parser::Parser;
+
+/// Generators and functions whose output names other rewrites assign.
+const NAMED_ELSEWHERE: &[&str] = &[
+    "explode",
+    "explode_outer",
+    "posexplode",
+    "posexplode_outer",
+    "inline",
+    "inline_outer",
+    "stack",
+    "json_tuple",
+    "window",
+    "session_window",
+    "unnest",
+];
+
+pub(crate) fn name_select_items(sql: &str) -> Option<String> {
+    let mut statements = Parser::parse_sql(&crate::spark_dialect::SparkDialect, sql).ok()?;
+    if !statements
+        .iter()
+        .all(|statement| matches!(statement, Statement::Query(_)))
+    {
+        return None;
+    }
+    let mut namer = Namer { changed: false };
+    let _ = statements.visit(&mut namer);
+    namer.changed.then(|| {
+        statements
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ")
+    })
+}
+
+struct Namer {
+    changed: bool,
+}
+
+impl VisitorMut for Namer {
+    type Break = ();
+
+    fn post_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+        let mut used = std::collections::HashSet::new();
+        for item in &select.projection {
+            if let SelectItem::ExprWithAlias { alias, .. } = item {
+                used.insert(alias.value.to_ascii_lowercase());
+            }
+        }
+        for item in &mut select.projection {
+            let SelectItem::UnnamedExpr(expr) = item else {
+                continue;
+            };
+            if matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+                used.insert(expr.to_string().to_ascii_lowercase());
+                continue;
+            }
+            if let Expr::Function(function) = expr {
+                let name = function.name.to_string().to_ascii_lowercase();
+                if NAMED_ELSEWHERE.contains(&name.as_str()) {
+                    continue;
+                }
+            }
+            let Some(name) = spark_name(expr) else {
+                continue;
+            };
+            // Spark allows duplicate output names; DataFusion does not, and a
+            // later pass suffixes duplicates, so leave those as they are.
+            if !used.insert(name.to_ascii_lowercase()) {
+                continue;
+            }
+            *item = SelectItem::ExprWithAlias {
+                expr: expr.clone(),
+                alias: Ident::with_quote('`', name),
+            };
+            self.changed = true;
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Spark's output name for one SQL expression (DataFrame API naming);
+/// `None` for plain columns or expressions not covered.
+pub fn spark_expression_name(sql: &str) -> Option<String> {
+    let expr = Parser::new(&crate::spark_dialect::SparkDialect)
+        .try_with_sql(sql)
+        .ok()?
+        .parse_expr()
+        .ok()?;
+    if matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+        return None;
+    }
+    spark_name(&expr)
+}
+
+/// Spark's pretty SQL for `expr`, or `None` when not covered.
+pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
+    Some(match expr {
+        Expr::Identifier(ident) => ident.value.clone(),
+        Expr::CompoundIdentifier(parts) => parts.last()?.value.clone(),
+        Expr::Nested(inner) => spark_name(inner)?,
+        Expr::Value(value) => literal(&value.value)?,
+        Expr::TypedString(typed) => {
+            let text = match &typed.value.value {
+                Value::SingleQuotedString(text) => text.clone(),
+                _ => return None,
+            };
+            format!("{} '{text}'", typed.data_type.to_string().to_ascii_uppercase())
+        }
+        Expr::BinaryOp { left, op, right } => {
+            let (l, r) = (spark_name(left)?, spark_name(right)?);
+            match op {
+                BinaryOperator::NotEq => format!("(NOT ({l} = {r}))"),
+                BinaryOperator::StringConcat => format!("concat({l}, {r})"),
+                _ => format!("({l} {} {r})", binary_operator(op)?),
+            }
+        }
+        Expr::UnaryOp { op, expr } => match (op, expr.as_ref()) {
+            (UnaryOperator::Minus, Expr::Value(value)) => format!("-{}", literal(&value.value)?),
+            (UnaryOperator::Minus, inner) => format!("(- {})", spark_name(inner)?),
+            (UnaryOperator::Plus, inner) => format!("(+ {})", spark_name(inner)?),
+            (UnaryOperator::Not, inner) => format!("(NOT {})", spark_name(inner)?),
+            (UnaryOperator::BitwiseNot, inner) => format!("~{}", spark_name(inner)?),
+            _ => return None,
+        },
+        Expr::IsNull(inner) => format!("({} IS NULL)", spark_name(inner)?),
+        Expr::IsNotNull(inner) => format!("({} IS NOT NULL)", spark_name(inner)?),
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            let inner = format!("({} IN ({}))", spark_name(expr)?, names(list)?);
+            negate(inner, *negated)
+        }
+        Expr::Between {
+            expr,
+            negated,
+            low,
+            high,
+        } => {
+            let value = spark_name(expr)?;
+            let inner = format!(
+                "(({value} >= {}) AND ({value} <= {}))",
+                spark_name(low)?,
+                spark_name(high)?
+            );
+            negate(inner, *negated)
+        }
+        Expr::Like {
+            negated,
+            expr,
+            pattern,
+            escape_char: None,
+            any: false,
+        } => {
+            let inner = format!("{} LIKE {}", spark_name(expr)?, spark_name(pattern)?);
+            if *negated {
+                format!("NOT {inner}")
+            } else {
+                inner
+            }
+        }
+        Expr::RLike {
+            negated,
+            expr,
+            pattern,
+            ..
+        } => negate(
+            format!("RLIKE({}, {})", spark_name(expr)?, spark_name(pattern)?),
+            *negated,
+        ),
+        Expr::Cast {
+            kind: CastKind::Cast | CastKind::DoubleColon,
+            expr,
+            data_type,
+            format: None,
+        } => match expr.as_ref() {
+            // Spark keeps the column's name for a cast column.
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => spark_name(expr)?,
+            _ => format!(
+                "CAST({} AS {})",
+                spark_name(expr)?,
+                data_type.to_string().to_ascii_uppercase()
+            ),
+        },
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            let mut text = String::from("CASE");
+            for when in conditions {
+                let condition = match operand {
+                    Some(operand) => {
+                        format!("({} = {})", spark_name(operand)?, spark_name(&when.condition)?)
+                    }
+                    None => spark_name(&when.condition)?,
+                };
+                text.push_str(&format!(" WHEN {condition} THEN {}", spark_name(&when.result)?));
+            }
+            if let Some(otherwise) = else_result {
+                text.push_str(&format!(" ELSE {}", spark_name(otherwise)?));
+            }
+            text.push_str(" END");
+            text
+        }
+        Expr::Function(function) => {
+            let name = function.name.to_string().to_ascii_lowercase();
+            let (distinct, args) = match &function.args {
+                FunctionArguments::None => (false, Vec::new()),
+                FunctionArguments::List(list) => {
+                    if !list.clauses.is_empty() {
+                        return None;
+                    }
+                    let mut args = Vec::with_capacity(list.args.len());
+                    for arg in &list.args {
+                        args.push(match arg {
+                            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => spark_name(e)?,
+                            FunctionArg::Unnamed(FunctionArgExpr::Wildcard)
+                                if name == "count" =>
+                            {
+                                "1".to_string()
+                            }
+                            _ => return None,
+                        });
+                    }
+                    (
+                        matches!(
+                            list.duplicate_treatment,
+                            Some(sqlparser::ast::DuplicateTreatment::Distinct)
+                        ),
+                        args,
+                    )
+                }
+                FunctionArguments::Subquery(_) => return None,
+            };
+            if function.filter.is_some() || !function.within_group.is_empty() {
+                return None;
+            }
+            let call = function_call(&name, args, distinct)?;
+            match &function.over {
+                None => call,
+                Some(WindowType::WindowSpec(spec)) => {
+                    format!("{call} OVER ({})", window_spec(&name, spec)?)
+                }
+                Some(WindowType::NamedWindow(_)) => return None,
+            }
+        }
+        Expr::Substring {
+            expr,
+            substring_from,
+            substring_for,
+            shorthand,
+            ..
+        } => {
+            let mut args = vec![spark_name(expr)?];
+            if let Some(from) = substring_from {
+                args.push(spark_name(from)?);
+            }
+            if let Some(length) = substring_for {
+                args.push(spark_name(length)?);
+            }
+            let name = if *shorthand { "substr" } else { "substring" };
+            format!("{name}({})", args.join(", "))
+        }
+        Expr::Trim {
+            trim_where: None,
+            trim_what: None,
+            expr,
+            trim_characters: None,
+        } => format!("trim({})", spark_name(expr)?),
+        Expr::Struct { values, fields } if fields.is_empty() => {
+            format!("struct({})", names(values)?)
+        }
+        Expr::Named { expr, name } => format!("{} AS {}", spark_name(expr)?, name.value),
+        Expr::CompoundFieldAccess { root, access_chain } => {
+            let mut text = spark_name(root)?;
+            for access in access_chain {
+                match access {
+                    sqlparser::ast::AccessExpr::Subscript(sqlparser::ast::Subscript::Index {
+                        index,
+                    }) => text.push_str(&format!("[{}]", spark_name(index)?)),
+                    _ => return None,
+                }
+            }
+            text
+        }
+        _ => return None,
+    })
+}
+
+fn negate(inner: String, negated: bool) -> String {
+    if negated {
+        format!("(NOT {inner})")
+    } else {
+        inner
+    }
+}
+
+fn names(list: &[Expr]) -> Option<String> {
+    Some(
+        list.iter()
+            .map(spark_name)
+            .collect::<Option<Vec<_>>>()?
+            .join(", "),
+    )
+}
+
+fn literal(value: &Value) -> Option<String> {
+    Some(match value {
+        Value::Number(number, _) => {
+            // Integral suffixes print as the plain number: 1L -> 1.
+            let trimmed = number.trim_end_matches(['L', 'l', 'S', 's', 'Y', 'y']);
+            trimmed.to_string()
+        }
+        Value::SingleQuotedString(text) | Value::DoubleQuotedString(text) => text.clone(),
+        Value::Boolean(value) => value.to_string(),
+        Value::Null => "NULL".into(),
+        Value::HexStringLiteral(hex) => format!("X'{}'", hex.to_ascii_uppercase()),
+        _ => return None,
+    })
+}
+
+fn binary_operator(op: &BinaryOperator) -> Option<&'static str> {
+    Some(match op {
+        BinaryOperator::Plus => "+",
+        BinaryOperator::Minus => "-",
+        BinaryOperator::Multiply => "*",
+        BinaryOperator::Divide => "/",
+        BinaryOperator::Modulo => "%",
+        BinaryOperator::Gt => ">",
+        BinaryOperator::Lt => "<",
+        BinaryOperator::GtEq => ">=",
+        BinaryOperator::LtEq => "<=",
+        BinaryOperator::Eq => "=",
+        BinaryOperator::Spaceship => "<=>",
+        BinaryOperator::And => "AND",
+        BinaryOperator::Or => "OR",
+        BinaryOperator::BitwiseAnd => "&",
+        BinaryOperator::BitwiseOr => "|",
+        BinaryOperator::BitwiseXor => "^",
+        BinaryOperator::MyIntegerDivide => "div",
+        _ => return None,
+    })
+}
+
+/// `name(args)` with Spark's display name and filled-in defaults.
+fn function_call(name: &str, mut args: Vec<String>, distinct: bool) -> Option<String> {
+    match (name, args.len()) {
+        ("percentile_approx" | "approx_percentile", 2) => args.push("10000".into()),
+        ("regexp_replace", 3) => args.push("1".into()),
+        ("split", 2) => args.push("-1".into()),
+        _ => {}
+    }
+    let display = match name {
+        "sqrt" => "SQRT",
+        "rank" => "RANK",
+        "dense_rank" => "DENSE_RANK",
+        "percent_rank" => "PERCENT_RANK",
+        "cume_dist" => "CUME_DIST",
+        "rlike" | "regexp" | "regexp_like" => {
+            return (args.len() == 2).then(|| format!("RLIKE({}, {})", args[0], args[1]))
+        }
+        "if" | "iff" => return (args.len() == 3).then(|| format!("(IF({}))", args.join(", "))),
+        // Spark folds these to other expressions with names of their own.
+        "lag" | "lead" | "nth_value" | "current_timestamp" | "now" | "rand" | "randn"
+        | "uuid" | "shuffle" => return None,
+        other => other,
+    };
+    let distinct = if distinct { "DISTINCT " } else { "" };
+    Some(format!("{display}({distinct}{})", args.join(", ")))
+}
+
+const RANKING: &[&str] = &[
+    "row_number",
+    "rank",
+    "dense_rank",
+    "percent_rank",
+    "cume_dist",
+    "ntile",
+];
+
+fn window_spec(function: &str, spec: &sqlparser::ast::WindowSpec) -> Option<String> {
+    if spec.window_name.is_some() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if !spec.partition_by.is_empty() {
+        parts.push(format!("PARTITION BY {}", names(&spec.partition_by)?));
+    }
+    if !spec.order_by.is_empty() {
+        let mut keys = Vec::with_capacity(spec.order_by.len());
+        for key in &spec.order_by {
+            let ascending = match key.options.sort {
+                None | Some(sqlparser::ast::OrderBySort::Asc) => true,
+                Some(sqlparser::ast::OrderBySort::Desc) => false,
+                Some(_) => return None,
+            };
+            let nulls_first = key.options.nulls_first.unwrap_or(ascending);
+            keys.push(format!(
+                "{} {} NULLS {}",
+                spark_name(&key.expr)?,
+                if ascending { "ASC" } else { "DESC" },
+                if nulls_first { "FIRST" } else { "LAST" }
+            ));
+        }
+        parts.push(format!("ORDER BY {}", keys.join(", ")));
+    }
+    parts.push(match &spec.window_frame {
+        Some(frame) => {
+            let units = match frame.units {
+                WindowFrameUnits::Rows => "ROWS",
+                WindowFrameUnits::Range => "RANGE",
+                WindowFrameUnits::Groups => return None,
+            };
+            let end = frame.end_bound.as_ref().unwrap_or(&WindowFrameBound::CurrentRow);
+            format!(
+                "{units} BETWEEN {} AND {}",
+                frame_bound(&frame.start_bound)?,
+                frame_bound(end)?
+            )
+        }
+        None if spec.order_by.is_empty() => {
+            "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING".into()
+        }
+        None if RANKING.contains(&function) => {
+            "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW".into()
+        }
+        None => "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW".into(),
+    });
+    Some(parts.join(" "))
+}
+
+fn frame_bound(bound: &WindowFrameBound) -> Option<String> {
+    Some(match bound {
+        WindowFrameBound::CurrentRow => "CURRENT ROW".into(),
+        WindowFrameBound::Preceding(None) => "UNBOUNDED PRECEDING".into(),
+        WindowFrameBound::Following(None) => "UNBOUNDED FOLLOWING".into(),
+        WindowFrameBound::Preceding(Some(value)) => format!("-{} FOLLOWING", spark_name(value)?),
+        WindowFrameBound::Following(Some(value)) => format!("{} FOLLOWING", spark_name(value)?),
+    })
+}

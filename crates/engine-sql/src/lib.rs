@@ -78,6 +78,8 @@ mod spark_array;
 mod spark_avg;
 mod spark_bitmap_agg;
 mod spark_call_args;
+mod spark_names;
+pub use spark_names::spark_expression_name;
 mod spark_clock_rewrite;
 mod spark_collation_rewrite;
 mod spark_complex_string;
@@ -19466,6 +19468,9 @@ impl NativeSession {
         // comandos Spark específicos estão implementados nativamente.
         let normalized = spark_string_literals::normalize_string_literals(query);
         let query = normalized.as_deref().unwrap_or(query);
+        // Spark's output names, from the query as written.
+        let named = spark_names::name_select_items(query);
+        let query = named.as_deref().unwrap_or(query);
         let query =
             exists_lambda_rewrite::rewrite_exists_lambda(query).unwrap_or_else(|| query.into());
         let query = empty_map_rewrite::rewrite_empty_map_calls(&query).unwrap_or(query);

@@ -139,7 +139,8 @@ impl Default for WorkerOptions {
     fn default() -> Self {
         Self {
             master: format!("localhost:{DEFAULT_MASTER_PORT}"),
-            bind_host: "0.0.0.0".into(),
+            // No authentication between nodes yet: loopback unless asked.
+            bind_host: "127.0.0.1".into(),
             external_host: None,
             port: 50051,
             cores: std::thread::available_parallelism().map_or(1, |n| n.get()),
