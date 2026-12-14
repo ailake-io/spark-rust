@@ -16,20 +16,26 @@ use datafusion::arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::ScalarValue;
 use engine_ml::{
-    ALS, ALSModel, BisectingDistanceMeasure, BisectingKMeans, BisectingKMeansConfig,
+    ALS, ALSModel, Binarizer, BisectingDistanceMeasure, BisectingKMeans, BisectingKMeansConfig,
+    CountVectorizer, CountVectorizerModel,
     BisectingKMeansModel, DecisionTreeClassificationModel, DecisionTreeClassifier, DecisionTreeImpurity,
     DecisionTreeRegressionModel, DecisionTreeRegressor, FMClassificationModel, FMClassifier,
     FMRegressionModel, FMRegressor, FittedStandardScaler, GBTClassificationModel, GBTClassifier,
-    GaussianCovariance, GaussianMixture, GaussianMixtureConfig, GaussianMixtureModel,
+    DCT, ElementwiseProduct, GaussianCovariance, GaussianMixture, GaussianMixtureConfig,
+    GaussianMixtureModel,
     GBTRegressionModel, GBTRegressor, KMeans, KMeansConfig, KMeansModel, LinearRegression,
     LinearRegressionModel, LinearSVC, LinearSVCModel, LocalLDAModel, LogisticRegression,
     LogisticRegressionConfig, LogisticRegressionModel, MaxAbsScaler, MaxAbsScalerModel, MlVector,
     MulticlassLogisticRegressionModel, MultilayerPerceptronClassificationModel,
-    MultilayerPerceptronClassifier, NaiveBayes, NaiveBayesConfig, NaiveBayesModel, OneVsRest,
+    FittedMinMaxScaler, HashingTF, IDF, IDFModel, MinMaxScaler, MultilayerPerceptronClassifier,
+    NGram, NaiveBayes, NaiveBayesConfig, NaiveBayesModel,
+    Normalizer, OneVsRest, PCA, PCAModel, QuantileDiscretizer, QuantileDiscretizerHandleInvalid,
+    QuantileDiscretizerModel,
     OneVsRestModel, PicInitMode, PowerIterationClustering,
     RandomForestClassificationModel, RandomForestClassifier,
-    RandomForestRegressionModel, RandomForestRegressor, Rating, SparseVector, StandardScaler,
-    StringIndexer, StringIndexerHandleInvalid, StringIndexerModel, StringIndexerOrder,
+    PolynomialExpansion, RandomForestRegressionModel, RandomForestRegressor, Rating, RegexTokenizer,
+    SparseVector, StandardScaler, StopWordsRemover, StringIndexer, StringIndexerHandleInvalid,
+    StringIndexerModel, StringIndexerOrder, Tokenizer, VectorSlicer, Word2Vec, Word2VecModel,
 };
 use std::sync::Arc;
 
@@ -59,6 +65,12 @@ pub(crate) enum FittedMlModel {
     GaussianMixture(GaussianMixtureModel),
     BisectingKMeans(BisectingKMeansModel),
     PowerIterationClustering(PicFittedModel),
+    CountVectorizer(CountVectorizerModel),
+    IDF(IDFModel),
+    Word2Vec(Word2VecModel),
+    MinMaxScaler(FittedMinMaxScaler),
+    PCA(PCAModel),
+    QuantileDiscretizer(QuantileDiscretizerModel),
 }
 
 /// Fitted PowerIterationClustering assignment (vertex -> cluster index),
@@ -525,6 +537,122 @@ fn extract_pic_edges(
         .collect())
 }
 
+fn extract_string_list_col(
+    schema: &Arc<Schema>,
+    batches: &[RecordBatch],
+    column: &str,
+) -> Result<Vec<Option<Vec<String>>>, ConnectError> {
+    let index = schema.index_of(column)?;
+    let mut out = Vec::new();
+    for batch in batches {
+        let array = batch.column(index);
+        let list = array
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .ok_or_else(|| {
+                ConnectError::UnsupportedPlan(format!(
+                    "ML input column {column:?} must be an array<string> list"
+                ))
+            })?;
+        for row in 0..batch.num_rows() {
+            if list.is_null(row) {
+                out.push(None);
+                continue;
+            }
+            let values = list.value(row);
+            let strings = values
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or_else(|| {
+                    ConnectError::UnsupportedPlan(format!(
+                        "ML input column {column:?} must be an array<string> list"
+                    ))
+                })?;
+            out.push(Some(
+                (0..strings.len())
+                    .map(|i| {
+                        if strings.is_null(i) {
+                            String::new()
+                        } else {
+                            strings.value(i).to_string()
+                        }
+                    })
+                    .collect(),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn string_list_array(rows: &[Option<Vec<String>>]) -> ArrayRef {
+    use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
+    let mut offsets = vec![0_i32];
+    let mut flat: Vec<Option<String>> = Vec::new();
+    let mut validity: Vec<bool> = Vec::new();
+    for row in rows {
+        match row {
+            None => {
+                flat.push(None);
+                validity.push(false);
+            }
+            Some(values) => {
+                for value in values {
+                    flat.push(Some(value.clone()));
+                    validity.push(true);
+                }
+            }
+        }
+        offsets.push(flat.len() as i32);
+    }
+    let values_array = StringArray::from(
+        flat.iter()
+            .map(|v| v.as_deref())
+            .collect::<Vec<_>>(),
+    );
+    let validity_buffer = datafusion::arrow::buffer::BooleanBuffer::from(validity);
+    let null_buffer = if validity_buffer.iter().all(|v| v) {
+        None
+    } else {
+        Some(datafusion::arrow::buffer::NullBuffer::new(validity_buffer))
+    };
+    Arc::new(
+        ListArray::new(
+            Arc::new(Field::new("element", ArrowDataType::Utf8, true)),
+            OffsetBuffer::new(ScalarBuffer::from(offsets)),
+            Arc::new(values_array) as ArrayRef,
+            null_buffer,
+        ),
+    )
+}
+
+fn extract_optional_doubles(
+    schema: &Arc<Schema>,
+    batches: &[RecordBatch],
+    column: &str,
+) -> Result<Vec<Option<f64>>, ConnectError> {
+    let index = schema.index_of(column)?;
+    let mut out = Vec::new();
+    for batch in batches {
+        for row in 0..batch.num_rows() {
+            let scalar =
+                ScalarValue::try_from_array(batch.column(index), row).map_err(ConnectError::Sql)?;
+            out.push(match scalar {
+                ScalarValue::Float64(Some(v)) => Some(v),
+                ScalarValue::Float32(Some(v)) => Some(f64::from(v)),
+                ScalarValue::Int64(Some(v)) => Some(v as f64),
+                ScalarValue::Int32(Some(v)) => Some(f64::from(v)),
+                ScalarValue::Null => None,
+                _ => {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "ML input column {column:?} must be numeric"
+                    )))
+                }
+            });
+        }
+    }
+    Ok(out)
+}
+
 fn extract_concat_features(
     schema: &Arc<Schema>,
     batches: &[RecordBatch],
@@ -641,7 +769,13 @@ impl ConnectSession {
         } else {
             Vec::new()
         };
-        let features = if is_als || is_string_indexer || is_pic {
+        let features = if is_als
+            || is_string_indexer
+            || is_pic
+            || estimator.name == "org.apache.spark.ml.feature.CountVectorizer"
+            || estimator.name == "org.apache.spark.ml.feature.Word2Vec"
+            || estimator.name == "org.apache.spark.ml.feature.QuantileDiscretizer"
+        {
             Vec::new()
         } else if estimator.name == "org.apache.spark.ml.classification.FMClassifier"
             || estimator.name == "org.apache.spark.ml.regression.FMRegressor"
@@ -653,11 +787,38 @@ impl ConnectSession {
         } else {
             extract_features(&schema, &batches, &features_col)?
         };
+        let documents: Vec<Vec<String>> =
+            if estimator.name == "org.apache.spark.ml.feature.CountVectorizer"
+                || estimator.name == "org.apache.spark.ml.feature.Word2Vec"
+            {
+                let input_col =
+                    param_string(params, "inputCol").unwrap_or_else(|| "words".into());
+                extract_string_list_col(&schema, &batches, &input_col)?
+                    .into_iter()
+                    .map(|list| list.unwrap_or_default())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        let quantile_values: Vec<Option<f64>> =
+            if estimator.name == "org.apache.spark.ml.feature.QuantileDiscretizer" {
+                let input_col =
+                    param_string(params, "inputCol").unwrap_or_else(|| "input".into());
+                extract_optional_doubles(&schema, &batches, &input_col)?
+            } else {
+                Vec::new()
+            };
         let labels = if estimator.name == "org.apache.spark.ml.clustering.KMeans"
             || estimator.name == "org.apache.spark.ml.clustering.GaussianMixture"
             || estimator.name == "org.apache.spark.ml.clustering.BisectingKMeans"
             || is_pic
             || estimator.name == "org.apache.spark.ml.clustering.LDA"
+            || estimator.name == "org.apache.spark.ml.feature.IDF"
+            || estimator.name == "org.apache.spark.ml.feature.Word2Vec"
+            || estimator.name == "org.apache.spark.ml.feature.CountVectorizer"
+            || estimator.name == "org.apache.spark.ml.feature.MinMaxScaler"
+            || estimator.name == "org.apache.spark.ml.feature.PCA"
+            || estimator.name == "org.apache.spark.ml.feature.QuantileDiscretizer"
             || estimator.name == "org.apache.spark.ml.feature.StandardScaler"
             || estimator.name == "org.apache.spark.ml.feature.MaxAbsScaler"
             || is_als
@@ -1156,9 +1317,134 @@ impl ConnectSession {
                     weight_col: param_string(params, "weightCol").unwrap_or_else(|| "weight".into()),
                 })
             }
+            "org.apache.spark.ml.feature.CountVectorizer" => {
+                let mut est = CountVectorizer::new(
+                    param_string(params, "inputCol").unwrap_or_else(|| "words".into()),
+                    param_string(params, "outputCol").unwrap_or_else(|| "features".into()),
+                )
+                .map_err(|e| sql_exec_err(e.to_string()))?;
+                if let Some(vocab_size) = param_usize(params, "vocabularySize") {
+                    est = est.with_vocab_size(vocab_size).map_err(|e| sql_exec_err(e.to_string()))?;
+                }
+                if let Some(min_df) = param_f64(params, "minDF") {
+                    est = est.with_min_df(min_df).map_err(|e| sql_exec_err(e.to_string()))?;
+                }
+                if let Some(max_df) = param_f64(params, "maxDF") {
+                    est = est.with_max_df(max_df).map_err(|e| sql_exec_err(e.to_string()))?;
+                }
+                if let Some(min_tf) = param_f64(params, "minTF") {
+                    est = est.with_min_tf(min_tf).map_err(|e| sql_exec_err(e.to_string()))?;
+                }
+                if let Some(binary) = param_bool(params, "binary") {
+                    est = est.with_binary(binary);
+                }
+                let model = match param_string_list(params, "vocabulary") {
+                    Some(vocabulary) if !vocabulary.is_empty() => {
+                        CountVectorizerModel::new(vocabulary)
+                            .map_err(|e| sql_exec_err(e.to_string()))?
+                            .with_columns(
+                                param_string(params, "inputCol")
+                                    .unwrap_or_else(|| "words".into()),
+                                param_string(params, "outputCol")
+                                    .unwrap_or_else(|| "features".into()),
+                            )
+                            .map_err(|e| sql_exec_err(e.to_string()))?
+                    }
+                    _ => est
+                        .fit(&documents)
+                        .map_err(|e| sql_exec_err(e.to_string()))?,
+                };
+                FittedMlModel::CountVectorizer(model)
+            }
+            "org.apache.spark.ml.feature.IDF" => {
+                let mut est = IDF::new();
+                if let Some(min_doc_freq) = param_usize(params, "minDocFreq") {
+                    est = est
+                        .with_min_doc_freq(min_doc_freq as i32)
+                        .map_err(|e| sql_exec_err(e.to_string()))?;
+                }
+                FittedMlModel::IDF(
+                    est.fit(&features).map_err(|e| sql_exec_err(e.to_string()))?,
+                )
+            }
+            "org.apache.spark.ml.feature.Word2Vec" => {
+                let mut est = Word2Vec::new();
+                if let Some(vector_size) = param_usize(params, "vectorSize") {
+                    est = est.with_vector_size(vector_size).map_err(|e| sql_exec_err(e.to_string()))?;
+                }
+                if let Some(window_size) = param_usize(params, "windowSize") {
+                    est = est.with_window_size(window_size).map_err(|e| sql_exec_err(e.to_string()))?;
+                }
+                if let Some(min_count) = param_usize(params, "minCount") {
+                    est = est.with_min_count(min_count);
+                }
+                if let Some(max_iter) = param_usize(params, "maxIter") {
+                    est = est.with_num_iterations(max_iter);
+                }
+                if let Some(step_size) = param_f64(params, "stepSize") {
+                    est = est.with_step_size(step_size).map_err(|e| sql_exec_err(e.to_string()))?;
+                }
+                if let Some(seed) = param_i64(params, "seed") {
+                    est = est.with_seed(seed as u64);
+                }
+                FittedMlModel::Word2Vec(
+                    est.fit(&documents).map_err(|e| sql_exec_err(e.to_string()))?,
+                )
+            }
+            "org.apache.spark.ml.feature.MinMaxScaler" => {
+                let feature_min = param_f64(params, "featureMin").unwrap_or(0.0);
+                let feature_max = param_f64(params, "featureMax").unwrap_or(1.0);
+                let est = MinMaxScaler::new(feature_min, feature_max)
+                    .map_err(|e| sql_exec_err(e.to_string()))?;
+                FittedMlModel::MinMaxScaler(
+                    est.fit(&features).map_err(|e| sql_exec_err(e.to_string()))?,
+                )
+            }
+            "org.apache.spark.ml.feature.PCA" => {
+                let k = param_usize(params, "k").ok_or_else(|| {
+                    ConnectError::UnsupportedPlan(
+                        "PCA requires the k param".into(),
+                    )
+                })?;
+                let mut est = PCA::new(k).map_err(|e| sql_exec_err(e.to_string()))?;
+                if let Some(input_col) = param_string(params, "inputCol") {
+                    est = est.with_input_col(input_col);
+                }
+                if let Some(output_col) = param_string(params, "outputCol") {
+                    est = est.with_output_col(output_col);
+                }
+                FittedMlModel::PCA(
+                    est.fit(&features).map_err(|e| sql_exec_err(e.to_string()))?,
+                )
+            }
+            "org.apache.spark.ml.feature.QuantileDiscretizer" => {
+                let mut est = QuantileDiscretizer::new();
+                if let Some(num_buckets) = param_usize(params, "numBuckets") {
+                    est = est.with_num_buckets(num_buckets).map_err(|e| sql_exec_err(e.to_string()))?;
+                }
+                if let Some(relative_error) = param_f64(params, "relativeError") {
+                    est = est.with_relative_error(relative_error).map_err(|e| sql_exec_err(e.to_string()))?;
+                }
+                if let Some(handle_invalid) = param_string(params, "handleInvalid") {
+                    let parsed = match handle_invalid.as_str() {
+                        "error" => QuantileDiscretizerHandleInvalid::Error,
+                        "skip" => QuantileDiscretizerHandleInvalid::Skip,
+                        "keep" => QuantileDiscretizerHandleInvalid::Keep,
+                        other => {
+                            return Err(ConnectError::UnsupportedPlan(format!(
+                                "QuantileDiscretizer handleInvalid {other:?} is not supported (error/skip/keep only)"
+                            )));
+                        }
+                    };
+                    est = est.with_handle_invalid(parsed);
+                }
+                FittedMlModel::QuantileDiscretizer(
+                    est.fit(&quantile_values).map_err(|e| sql_exec_err(e.to_string()))?,
+                )
+            }
             other => {
                 return Err(ConnectError::UnsupportedPlan(format!(
-                    "ML estimator {other:?} is not supported by the native engine yet (LinearRegression/LogisticRegression/DecisionTreeClassifier/DecisionTreeRegressor/RandomForestClassifier/RandomForestRegressor/GBTClassifier/GBTRegressor/LinearSVC/NaiveBayes/KMeans/MultilayerPerceptronClassifier/FMClassifier/FMRegressor/ALS/LDA/OneVsRest/StringIndexer/StandardScaler/MaxAbsScaler/GaussianMixture/BisectingKMeans/PowerIterationClustering only)"
+                    "ML estimator {other:?} is not supported by the native engine yet (LinearRegression/LogisticRegression/DecisionTreeClassifier/DecisionTreeRegressor/RandomForestClassifier/RandomForestRegressor/GBTClassifier/GBTRegressor/LinearSVC/NaiveBayes/KMeans/MultilayerPerceptronClassifier/FMClassifier/FMRegressor/ALS/LDA/OneVsRest/StringIndexer/StandardScaler/MaxAbsScaler/GaussianMixture/BisectingKMeans/PowerIterationClustering/CountVectorizer/IDF/Word2Vec/MinMaxScaler/PCA/QuantileDiscretizer only)"
                 )));
             }
         };
@@ -1257,6 +1543,22 @@ impl ConnectSession {
                 if operator.name == "org.apache.spark.ml.clustering.PowerIterationClustering" {
                     return self.ml_transform_power_iteration_clustering(&schema, &batches, params);
                 }
+                match operator.name.as_str() {
+                    "org.apache.spark.ml.feature.Tokenizer"
+                    | "org.apache.spark.ml.feature.RegexTokenizer"
+                    | "org.apache.spark.ml.feature.StopWordsRemover"
+                    | "org.apache.spark.ml.feature.NGram"
+                    | "org.apache.spark.ml.feature.HashingTF"
+                    | "org.apache.spark.ml.feature.Normalizer"
+                    | "org.apache.spark.ml.feature.Binarizer"
+                    | "org.apache.spark.ml.feature.ElementwiseProduct"
+                    | "org.apache.spark.ml.feature.DCT"
+                    | "org.apache.spark.ml.feature.PolynomialExpansion"
+                    | "org.apache.spark.ml.feature.VectorSlicer" => {
+                        return self.ml_transform_stateless_feature(&operator.name, &schema, &batches, params);
+                    }
+                    _ => {}
+                }
                 return Err(ConnectError::UnsupportedPlan(format!(
                     "ML transformer operator {:?} is not supported by the native engine yet (fitted models via MLCommand Fit, VectorAssembler and PowerIterationClustering only)",
                     operator.name
@@ -1266,7 +1568,7 @@ impl ConnectSession {
         let features_index = if param_string_list(params, "featuresCols").is_some()
             || matches!(
                 model,
-                FittedMlModel::ALS(_) | FittedMlModel::StringIndexer(_) | FittedMlModel::PowerIterationClustering(_)
+                FittedMlModel::ALS(_) | FittedMlModel::StringIndexer(_) | FittedMlModel::PowerIterationClustering(_) | FittedMlModel::CountVectorizer(_) | FittedMlModel::Word2Vec(_) | FittedMlModel::QuantileDiscretizer(_)
             ) {
             schema.index_of(&features_col).unwrap_or(0)
         } else {
@@ -1818,6 +2120,138 @@ impl ConnectSession {
                     new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
                 }
             }
+            FittedMlModel::CountVectorizer(model) => {
+                let input_col = model.input_col().to_string();
+                let output_col_name =
+                    param_string(params, "outputCol").unwrap_or_else(|| model.output_col().to_string());
+                out_fields.push(Field::new(output_col_name, vector_udt_field_type(), true));
+                let lists = extract_string_list_col(&schema, &batches, &input_col)?;
+                let mut offset = 0_usize;
+                for batch in batches {
+                    let mut rows = Vec::with_capacity(batch.num_rows());
+                    for list in lists.iter().skip(offset).take(batch.num_rows()) {
+                        rows.push(
+                            model
+                                .transform(list.as_deref().unwrap_or(&[]))
+                                .map_err(|e| sql_exec_err(e.to_string()))?
+                                .to_dense(),
+                        );
+                    }
+                    offset += batch.num_rows();
+                    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+                    columns.push(dense_vector_udt_array(&rows));
+                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                }
+            }
+            FittedMlModel::IDF(model) => {
+                let output_col_name =
+                    param_string(params, "outputCol").unwrap_or_else(|| model.output_col().to_string());
+                out_fields.push(Field::new(output_col_name, vector_udt_field_type(), true));
+                for batch in &batches {
+                    let mut rows = Vec::with_capacity(batch.num_rows());
+                    for row in 0..batch.num_rows() {
+                        let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
+                        rows.push(
+                            model
+                                .transform(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?
+                                .to_dense(),
+                        );
+                    }
+                    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+                    columns.push(dense_vector_udt_array(&rows));
+                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                }
+            }
+            FittedMlModel::Word2Vec(model) => {
+                let input_col = param_string(params, "inputCol").unwrap_or_else(|| "sentence".into());
+                let output_col_name =
+                    param_string(params, "outputCol").unwrap_or_else(|| "vector".into());
+                out_fields.push(Field::new(output_col_name, vector_udt_field_type(), true));
+                let lists = extract_string_list_col(&schema, &batches, &input_col)?;
+                let mut offset = 0_usize;
+                for batch in batches {
+                    let mut rows = Vec::with_capacity(batch.num_rows());
+                    for list in lists.iter().skip(offset).take(batch.num_rows()) {
+                        rows.push(model.transform(list.as_deref().unwrap_or(&[])));
+                    }
+                    offset += batch.num_rows();
+                    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+                    columns.push(dense_vector_udt_array(&rows));
+                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                }
+            }
+            FittedMlModel::MinMaxScaler(model) => {
+                let output_col_name =
+                    param_string(params, "outputCol").unwrap_or_else(|| model.output_col().to_string());
+                out_fields.push(Field::new(output_col_name, vector_udt_field_type(), true));
+                for batch in &batches {
+                    let mut rows = Vec::with_capacity(batch.num_rows());
+                    for row in 0..batch.num_rows() {
+                        let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
+                        rows.push(
+                            model
+                                .transform(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?
+                                .to_dense(),
+                        );
+                    }
+                    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+                    columns.push(dense_vector_udt_array(&rows));
+                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                }
+            }
+            FittedMlModel::PCA(model) => {
+                let output_col_name =
+                    param_string(params, "outputCol").unwrap_or_else(|| model.output_col().to_string());
+                out_fields.push(Field::new(output_col_name, vector_udt_field_type(), true));
+                for batch in &batches {
+                    let mut rows = Vec::with_capacity(batch.num_rows());
+                    for row in 0..batch.num_rows() {
+                        let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
+                        rows.push(
+                            model
+                                .transform(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?
+                                .to_dense(),
+                        );
+                    }
+                    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+                    columns.push(dense_vector_udt_array(&rows));
+                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                }
+            }
+            FittedMlModel::QuantileDiscretizer(model) => {
+                let output_col_name =
+                    param_string(params, "outputCol").unwrap_or_else(|| model.output_col().to_string());
+                out_fields.push(Field::new(output_col_name, ArrowDataType::Float64, true));
+                let input_col = param_string(params, "inputCol").unwrap_or_else(|| "input".into());
+                let values = extract_optional_doubles(&schema, &batches, &input_col)?;
+                let mut offset = 0_usize;
+                for batch in &batches {
+                    let mut preds: Vec<Option<f64>> = Vec::new();
+                    let mut kept_rows: Vec<usize> = Vec::new();
+                    for (row, value) in values.iter().skip(offset).take(batch.num_rows()).enumerate() {
+                        match model.transform(*value).map_err(|e| sql_exec_err(e.to_string()))? {
+                            Some(bucket) => {
+                                preds.push(Some(bucket));
+                                kept_rows.push(row);
+                            }
+                            None => {
+                                if value.is_none() {
+                                    preds.push(None);
+                                    kept_rows.push(row);
+                                }
+                                // Skip invalid: row dropped (Spark skip semantics)
+                            }
+                        }
+                    }
+                    offset += batch.num_rows();
+                    let mut columns = take_rows(batch, &kept_rows)?;
+                    columns.push(Arc::new(Float64Array::from(preds)));
+                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                }
+            }
         }
         let out_schema = Arc::new(Schema::new(out_fields));
         self.sql
@@ -1887,6 +2321,350 @@ impl ConnectSession {
                 Arc::new(Schema::new(out_fields.clone())),
                 columns,
             )?);
+        }
+        let out_schema = Arc::new(Schema::new(out_fields));
+        self.sql
+            .read_batches(out_schema, vec![new_batches])
+            .map_err(ConnectError::Sql)
+    }
+
+    fn ml_transform_stateless_feature(
+        &self,
+        operator_name: &str,
+        schema: &Arc<Schema>,
+        batches: &[RecordBatch],
+        params: Option<&proto::MlParams>,
+    ) -> Result<NativeQuery, ConnectError> {
+        // (input_col, output_col, output_is_vector)
+        let (input_col, output_col, kind): (String, String, &str) = match operator_name {
+            "org.apache.spark.ml.feature.Tokenizer" => (
+                param_string(params, "inputCol").unwrap_or_else(|| "input".into()),
+                param_string(params, "outputCol").unwrap_or_else(|| "words".into()),
+                "tokenizer",
+            ),
+            "org.apache.spark.ml.feature.RegexTokenizer" => (
+                param_string(params, "inputCol").unwrap_or_else(|| "input".into()),
+                param_string(params, "outputCol").unwrap_or_else(|| "words".into()),
+                "regex_tokenizer",
+            ),
+            "org.apache.spark.ml.feature.StopWordsRemover" => (
+                param_string(params, "inputCol").unwrap_or_else(|| "input".into()),
+                param_string(params, "outputCol").unwrap_or_else(|| "filtered".into()),
+                "stop_words",
+            ),
+            "org.apache.spark.ml.feature.NGram" => (
+                param_string(params, "inputCol").unwrap_or_else(|| "input".into()),
+                param_string(params, "outputCol").unwrap_or_else(|| "ngrams".into()),
+                "ngram",
+            ),
+            "org.apache.spark.ml.feature.HashingTF" => (
+                param_string(params, "inputCol").unwrap_or_else(|| "words".into()),
+                param_string(params, "outputCol").unwrap_or_else(|| "featuresTF".into()),
+                "hashing_tf",
+            ),
+            "org.apache.spark.ml.feature.Normalizer" => (
+                param_string(params, "inputCol").unwrap_or_else(|| "input".into()),
+                param_string(params, "outputCol").unwrap_or_else(|| "output".into()),
+                "normalizer",
+            ),
+            "org.apache.spark.ml.feature.Binarizer" => (
+                param_string(params, "inputCol").unwrap_or_else(|| "input".into()),
+                param_string(params, "outputCol").unwrap_or_else(|| "output".into()),
+                "binarizer",
+            ),
+            "org.apache.spark.ml.feature.ElementwiseProduct" => (
+                param_string(params, "inputCol").unwrap_or_else(|| "input".into()),
+                param_string(params, "outputCol").unwrap_or_else(|| "output".into()),
+                "elementwise_product",
+            ),
+            "org.apache.spark.ml.feature.DCT" => (
+                param_string(params, "inputCol").unwrap_or_else(|| "input".into()),
+                param_string(params, "outputCol").unwrap_or_else(|| "output".into()),
+                "dct",
+            ),
+            "org.apache.spark.ml.feature.PolynomialExpansion" => (
+                param_string(params, "inputCol").unwrap_or_else(|| "input".into()),
+                param_string(params, "outputCol").unwrap_or_else(|| "output".into()),
+                "polynomial_expansion",
+            ),
+            "org.apache.spark.ml.feature.VectorSlicer" => (
+                param_string(params, "inputCol").unwrap_or_else(|| "feature".into()),
+                param_string(params, "outputCol").unwrap_or_else(|| "slicedFeatures".into()),
+                "vector_slicer",
+            ),
+            other => {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "stateless feature transformer {other:?} is not supported by the native engine yet"
+                )));
+            }
+        };
+        let mut out_fields: Vec<Field> =
+            schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+        let is_list_output = matches!(
+            kind,
+            "tokenizer" | "regex_tokenizer" | "stop_words" | "ngram"
+        );
+        let is_scalar_output = kind == "binarizer"
+            && matches!(
+                schema
+                    .field_with_name(&input_col)
+                    .map(|f| f.data_type())
+                    .unwrap_or(&ArrowDataType::Float64),
+                ArrowDataType::Float64
+                    | ArrowDataType::Float32
+                    | ArrowDataType::Int64
+                    | ArrowDataType::Int32
+            );
+        if is_list_output {
+            out_fields.push(Field::new(
+                output_col.clone(),
+                ArrowDataType::List(Arc::new(Field::new(
+                    "element",
+                    ArrowDataType::Utf8,
+                    true,
+                ))),
+                true,
+            ));
+        } else if is_scalar_output {
+            out_fields.push(Field::new(output_col.clone(), ArrowDataType::Float64, true));
+        } else {
+            out_fields.push(Field::new(output_col.clone(), vector_udt_field_type(), true));
+        }
+        let mut new_batches = Vec::with_capacity(batches.len());
+        match kind {
+            "tokenizer" | "regex_tokenizer" => {
+                let texts = extract_string_col(schema, batches, &input_col)?;
+                let mut rows: Vec<Option<Vec<String>>> = Vec::with_capacity(texts.len());
+                if kind == "tokenizer" {
+                    let tokenizer = Tokenizer::new();
+                    for text in &texts {
+                        rows.push(text.as_ref().map(|t| tokenizer.transform(t)));
+                    }
+                } else {
+                    let mut tokenizer = RegexTokenizer::new();
+                    if let Some(pattern) = param_string(params, "pattern") {
+                        tokenizer = tokenizer.with_pattern(pattern);
+                    }
+                    if let Some(gaps) = param_bool(params, "gaps") {
+                        tokenizer = tokenizer.with_gaps(gaps);
+                    }
+                    if let Some(min_len) = param_usize(params, "minTokenLength") {
+                        tokenizer = tokenizer
+                            .with_min_token_length(i32::try_from(min_len).unwrap_or(i32::MAX))
+                            .map_err(|e| sql_exec_err(e.to_string()))?;
+                    }
+                    if let Some(lower) = param_bool(params, "toLowercase") {
+                        tokenizer = tokenizer.with_to_lowercase(lower);
+                    }
+                    for text in &texts {
+                        match text {
+                            None => rows.push(None),
+                            Some(t) => rows.push(Some(
+                                tokenizer
+                                    .transform(t)
+                                    .map_err(|e| sql_exec_err(e.to_string()))?,
+                            )),
+                        }
+                    }
+                }
+                let mut rebuilt = Vec::new();
+                let mut offset = 0_usize;
+                for batch in batches {
+                    let slice_rows = &rows[offset..offset + batch.num_rows()];
+                    offset += batch.num_rows();
+                    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+                    columns.push(string_list_array(slice_rows));
+                    rebuilt.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
+                }
+                new_batches = rebuilt;
+            }
+            "stop_words" | "ngram" => {
+                let lists = extract_string_list_col(schema, batches, &input_col)?;
+                let mut rows: Vec<Option<Vec<String>>> = Vec::with_capacity(lists.len());
+                if kind == "stop_words" {
+                    let mut remover = StopWordsRemover::new();
+                    if let Some(words) = param_string_list(params, "stopWords") {
+                        remover = remover.with_stop_words(words);
+                    }
+                    if let Some(case_sensitive) = param_bool(params, "caseSensitive") {
+                        remover = remover.with_case_sensitive(case_sensitive);
+                    }
+                    for list in &lists {
+                        match list {
+                            None => rows.push(None),
+                            Some(terms) => {
+                                let as_options: Vec<Option<String>> =
+                                    terms.iter().map(|t| Some(t.clone())).collect();
+                                rows.push(remover.transform(Some(&as_options)).map(|v| v.into_iter().filter_map(|o| o).collect()));
+                            }
+                        }
+                    }
+                } else {
+                    let mut ngram = NGram::new();
+                    if let Some(n) = param_usize(params, "n") {
+                        ngram = ngram.with_n(n).map_err(|e| sql_exec_err(e.to_string()))?;
+                    }
+                    for list in &lists {
+                        let as_options: Option<Vec<Option<String>>> =
+                            list.as_ref().map(|values| {
+                                values.iter().map(|v| Some(v.clone())).collect()
+                            });
+                        rows.push(ngram.transform_nullable(as_options.as_deref()));
+                    }
+                }
+                let mut offset = 0_usize;
+                for batch in batches {
+                    let slice_rows = &rows[offset..offset + batch.num_rows()];
+                    offset += batch.num_rows();
+                    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+                    columns.push(string_list_array(slice_rows));
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
+                }
+            }
+            "hashing_tf" => {
+                let mut hasher = HashingTF::new();
+                if let Some(num_features) = param_usize(params, "numFeatures") {
+                    hasher = hasher
+                        .with_num_features(num_features)
+                        .map_err(|e| sql_exec_err(e.to_string()))?;
+                }
+                if let Some(binary) = param_bool(params, "binary") {
+                    hasher = hasher.with_binary(binary);
+                }
+                let lists = extract_string_list_col(schema, batches, &input_col)?;
+                let mut offset = 0_usize;
+                for batch in batches {
+                    let mut rows = Vec::with_capacity(batch.num_rows());
+                    for list in lists.iter().skip(offset).take(batch.num_rows()) {
+                        let terms: Vec<engine_ml::HashingTerm<'_>> = list
+                            .as_deref()
+                            .unwrap_or(&[])
+                            .iter()
+                            .map(|t| engine_ml::HashingTerm::String(t.as_str()))
+                            .collect();
+                        rows.push(
+                            hasher
+                                .transform(&terms)
+                                .map_err(|e| sql_exec_err(e.to_string()))?
+                                .to_dense(),
+                        );
+                    }
+                    offset += batch.num_rows();
+                    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+                    columns.push(dense_vector_udt_array(&rows));
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
+                }
+            }
+            "binarizer" if is_scalar_output => {
+                let threshold = param_f64(params, "threshold").unwrap_or(0.0);
+                let binarizer = Binarizer::new().with_threshold(threshold);
+                let values = extract_labels(schema, batches, &input_col)?;
+                let mut offset = 0_usize;
+                for batch in batches {
+                    let slice = &values[offset..offset + batch.num_rows()];
+                    offset += batch.num_rows();
+                    let preds: Vec<f64> = slice.iter().map(|v| binarizer.transform_scalar(*v)).collect();
+                    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+                    columns.push(Arc::new(Float64Array::from(preds)));
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
+                }
+            }
+            _ => {
+                let features = extract_features(schema, batches, &input_col)?;
+                let mut offset = 0_usize;
+                let mut rows: Vec<Vec<f64>> = Vec::with_capacity(features.len());
+                for vector in &features {
+                    let transformed: MlVector = match kind {
+                        "normalizer" => {
+                            let mut normalizer = Normalizer::new();
+                            if let Some(p) = param_f64(params, "p") {
+                                normalizer = normalizer
+                                    .with_p(p)
+                                    .map_err(|e| sql_exec_err(e.to_string()))?;
+                            }
+                            normalizer
+                                .transform(vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?
+                        }
+                        "binarizer" => {
+                            let threshold = param_f64(params, "threshold").unwrap_or(0.0);
+                            Binarizer::new()
+                                .with_threshold(threshold)
+                                .transform(vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?
+                        }
+                        "elementwise_product" => {
+                            let scaling = param_double_list(params, "scalingVec").ok_or_else(|| {
+                                ConnectError::UnsupportedPlan(
+                                    "ElementwiseProduct requires the scalingVec param".into(),
+                                )
+                            })?;
+                            ElementwiseProduct::new()
+                                .with_scaling_vec(MlVector::Dense(scaling))
+                                .transform(vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?
+                        }
+                        "dct" => {
+                            let mut dct = DCT::new();
+                            if let Some(inverse) = param_bool(params, "inverse") {
+                                dct = dct.with_inverse(inverse);
+                            }
+                            dct.transform(vector).map_err(|e| sql_exec_err(e.to_string()))?
+                        }
+                        "polynomial_expansion" => {
+                            let mut expansion = PolynomialExpansion::new();
+                            if let Some(degree) = param_usize(params, "degree") {
+                                expansion = expansion
+                                    .with_degree(degree)
+                                    .map_err(|e| sql_exec_err(e.to_string()))?;
+                            }
+                            expansion
+                                .transform(vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?
+                        }
+                        "vector_slicer" => {
+                            let indices = param_int_list(params, "indices").ok_or_else(|| {
+                                ConnectError::UnsupportedPlan(
+                                    "VectorSlicer requires the indices param (names require VectorUDT attribute metadata)"
+                                        .into(),
+                                )
+                            })?;
+                            let indices: Vec<i32> = indices
+                                .into_iter()
+                                .map(|v| v as i32)
+                                .collect();
+                            VectorSlicer::new(indices, Vec::new())
+                                .map_err(|e| sql_exec_err(e.to_string()))?
+                                .transform(vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?
+                        }
+                        _ => unreachable!(),
+                    };
+                    rows.push(transformed.to_dense());
+                }
+                for batch in batches {
+                    let slice = &rows[offset..offset + batch.num_rows()];
+                    offset += batch.num_rows();
+                    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+                    columns.push(dense_vector_udt_array(slice));
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
+                }
+            }
         }
         let out_schema = Arc::new(Schema::new(out_fields));
         self.sql
@@ -2097,6 +2875,24 @@ impl ConnectSession {
                         model.save(path).map_err(|e| exec_err(e.to_string()))?
                     }
                     FittedMlModel::MaxAbsScaler(model) => {
+                        model.save(path).map_err(|e| exec_err(e.to_string()))?
+                    }
+                    FittedMlModel::CountVectorizer(model) => {
+                        model.save(path).map_err(|e| exec_err(e.to_string()))?
+                    }
+                    FittedMlModel::IDF(model) => {
+                        model.save(path).map_err(|e| exec_err(e.to_string()))?
+                    }
+                    FittedMlModel::Word2Vec(model) => {
+                        model.save(path).map_err(|e| exec_err(e.to_string()))?
+                    }
+                    FittedMlModel::MinMaxScaler(model) => {
+                        model.save(path).map_err(|e| exec_err(e.to_string()))?
+                    }
+                    FittedMlModel::PCA(model) => {
+                        model.save(path).map_err(|e| exec_err(e.to_string()))?
+                    }
+                    FittedMlModel::QuantileDiscretizer(model) => {
                         model.save(path).map_err(|e| exec_err(e.to_string()))?
                     }
                     FittedMlModel::GaussianMixture(model) => {
@@ -2467,9 +3263,45 @@ impl ConnectSession {
                     )),
                 });
             }
+            "org.apache.spark.ml.feature.CountVectorizerModel" => {
+                let model = CountVectorizerModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let uid = model.uid().to_string();
+                let params = model_params_proto(model.input_col(), "label", model.output_col(), None);
+                (FittedMlModel::CountVectorizer(model), uid, params)
+            }
+            "org.apache.spark.ml.feature.IDFModel" => {
+                let model = IDFModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let uid = model.uid().to_string();
+                let params = model_params_proto(model.input_col(), "label", model.output_col(), None);
+                (FittedMlModel::IDF(model), uid, params)
+            }
+            "org.apache.spark.ml.feature.Word2VecModel" => {
+                let model = Word2VecModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let uid = model.uid().to_string();
+                let params = model_params_proto(model.input_col(), "label", model.output_col(), None);
+                (FittedMlModel::Word2Vec(model), uid, params)
+            }
+            "org.apache.spark.ml.feature.MinMaxScalerModel" => {
+                let model = FittedMinMaxScaler::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let uid = model.uid().to_string();
+                let params = model_params_proto(model.input_col(), "label", model.output_col(), None);
+                (FittedMlModel::MinMaxScaler(model), uid, params)
+            }
+            "org.apache.spark.ml.feature.PCAModel" => {
+                let model = PCAModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let uid = model.uid().to_string();
+                let params = model_params_proto(model.input_col(), "label", model.output_col(), None);
+                (FittedMlModel::PCA(model), uid, params)
+            }
+            "org.apache.spark.ml.feature.QuantileDiscretizerModel" => {
+                let model = QuantileDiscretizerModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let uid = model.uid().to_string();
+                let params = model_params_proto(model.input_col(), "label", model.output_col(), None);
+                (FittedMlModel::QuantileDiscretizer(model), uid, params)
+            }
             other => {
                 return Err(ConnectError::UnsupportedPlan(format!(
-                    "ML Read for model {other:?} is not supported by the native engine yet (LinearRegressionModel/LogisticRegressionModel/DecisionTreeClassificationModel/DecisionTreeRegressionModel/RandomForestClassificationModel/RandomForestRegressionModel/GBTClassificationModel/GBTRegressionModel/LinearSVCModel/NaiveBayesModel/KMeansModel/MultilayerPerceptronClassificationModel/FMClassificationModel/FMRegressionModel/ALSModel/LDAModel/OneVsRestModel/StringIndexerModel/StandardScalerModel/MaxAbsScalerModel/GaussianMixtureModel/BisectingKMeansModel only)"
+                    "ML Read for model {other:?} is not supported by the native engine yet (LinearRegressionModel/LogisticRegressionModel/DecisionTreeClassificationModel/DecisionTreeRegressionModel/RandomForestClassificationModel/RandomForestRegressionModel/GBTClassificationModel/GBTRegressionModel/LinearSVCModel/NaiveBayesModel/KMeansModel/MultilayerPerceptronClassificationModel/FMClassificationModel/FMRegressionModel/ALSModel/LDAModel/OneVsRestModel/StringIndexerModel/StandardScalerModel/MaxAbsScalerModel/GaussianMixtureModel/BisectingKMeansModel/CountVectorizerModel/IDFModel/Word2VecModel/MinMaxScalerModel/PCAModel/QuantileDiscretizerModel only)"
                 )));
             }
         };
@@ -2597,7 +3429,13 @@ impl ConnectSession {
             | FittedMlModel::MaxAbsScaler(_)
             | FittedMlModel::GaussianMixture(_)
             | FittedMlModel::BisectingKMeans(_)
-            | FittedMlModel::PowerIterationClustering(_) => {
+            | FittedMlModel::PowerIterationClustering(_)
+            | FittedMlModel::CountVectorizer(_)
+            | FittedMlModel::IDF(_)
+            | FittedMlModel::Word2Vec(_)
+            | FittedMlModel::MinMaxScaler(_)
+            | FittedMlModel::PCA(_)
+            | FittedMlModel::QuantileDiscretizer(_) => {
                 return Err(ConnectError::UnsupportedPlan(
                     "ML CreateSummary is not supported for this model kind by the native engine yet (classification/regression summaries only)"
                         .into(),
@@ -2641,7 +3479,13 @@ impl ConnectSession {
             | FittedMlModel::MaxAbsScaler(_)
             | FittedMlModel::GaussianMixture(_)
             | FittedMlModel::BisectingKMeans(_)
-            | FittedMlModel::PowerIterationClustering(_) => unreachable!(),
+            | FittedMlModel::PowerIterationClustering(_)
+            | FittedMlModel::CountVectorizer(_)
+            | FittedMlModel::IDF(_)
+            | FittedMlModel::Word2Vec(_)
+            | FittedMlModel::MinMaxScaler(_)
+            | FittedMlModel::PCA(_)
+            | FittedMlModel::QuantileDiscretizer(_) => unreachable!(),
         };
         let features = extract_features(&schema, &batches, &features_col)?;
         let labels = extract_labels(&schema, &batches, &label_col)?;
@@ -2744,7 +3588,13 @@ impl ConnectSession {
                 | FittedMlModel::MaxAbsScaler(_)
                 | FittedMlModel::GaussianMixture(_)
                 | FittedMlModel::BisectingKMeans(_)
-                | FittedMlModel::PowerIterationClustering(_) => unreachable!(),
+                | FittedMlModel::PowerIterationClustering(_)
+                | FittedMlModel::CountVectorizer(_)
+                | FittedMlModel::IDF(_)
+                | FittedMlModel::Word2Vec(_)
+                | FittedMlModel::MinMaxScaler(_)
+                | FittedMlModel::PCA(_)
+                | FittedMlModel::QuantileDiscretizer(_) => unreachable!(),
             }
         }
         let n = labels.len().max(1) as f64;
@@ -3109,6 +3959,12 @@ impl ConnectSession {
                         )));
                     }
                     FittedMlModel::GaussianMixture(m) => m.means().first().map(|v| v.len()).unwrap_or(0),
+                    FittedMlModel::CountVectorizer(m) => m.vocabulary().len(),
+                    FittedMlModel::IDF(m) => m.idf().len(),
+                    FittedMlModel::Word2Vec(m) => m.vector_size(),
+                    FittedMlModel::MinMaxScaler(m) => m.minima().len(),
+                    FittedMlModel::PCA(m) => m.k(),
+                    FittedMlModel::QuantileDiscretizer(m) => m.num_buckets(),
                     FittedMlModel::BisectingKMeans(m) => m.cluster_centers().iter().next().map(|c| c.size()).unwrap_or(0),
                     FittedMlModel::LDA(m) => m.topics_matrix().first().map(|t| t.len()).unwrap_or(0),
                     FittedMlModel::StringIndexer(m) => m.labels().len(),
@@ -3261,6 +4117,12 @@ fn ml_model_class_name(model: &FittedMlModel) -> String {
         FittedMlModel::GaussianMixture(_) => "org.apache.spark.ml.clustering.GaussianMixtureModel".to_string(),
         FittedMlModel::BisectingKMeans(_) => "org.apache.spark.ml.clustering.BisectingKMeansModel".to_string(),
         FittedMlModel::PowerIterationClustering(_) => "org.apache.spark.ml.clustering.PowerIterationClusteringModel".to_string(),
+        FittedMlModel::CountVectorizer(_) => "org.apache.spark.ml.feature.CountVectorizerModel".to_string(),
+        FittedMlModel::IDF(_) => "org.apache.spark.ml.feature.IDFModel".to_string(),
+        FittedMlModel::Word2Vec(_) => "org.apache.spark.ml.feature.Word2VecModel".to_string(),
+        FittedMlModel::MinMaxScaler(_) => "org.apache.spark.ml.feature.MinMaxScalerModel".to_string(),
+        FittedMlModel::PCA(_) => "org.apache.spark.ml.feature.PCAModel".to_string(),
+        FittedMlModel::QuantileDiscretizer(_) => "org.apache.spark.ml.feature.QuantileDiscretizerModel".to_string(),
     }
 }
 
@@ -3310,6 +4172,12 @@ fn ml_model_size_bytes(model: &FittedMlModel) -> usize {
             8 * m.cluster_centers().iter().map(|c| c.size()).sum::<usize>() + 256
         }
         FittedMlModel::PowerIterationClustering(m) => 16 * m.assignment.len() + 256,
+        FittedMlModel::CountVectorizer(m) => 8 * m.vocabulary().iter().map(|v| v.len()).sum::<usize>() + 256,
+        FittedMlModel::IDF(m) => 8 * m.idf().len() + 256,
+        FittedMlModel::Word2Vec(m) => 8 * m.vocabulary_size() * m.vector_size() + 256,
+        FittedMlModel::MinMaxScaler(m) => 8 * (m.minima().len() + m.maxima().len()) + 256,
+        FittedMlModel::PCA(m) => 4096 + 8 * m.k() * 1024,
+        FittedMlModel::QuantileDiscretizer(m) => 8 * m.num_buckets() + 256,
     }
 }
 
