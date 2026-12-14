@@ -19424,6 +19424,7 @@ impl NativeSession {
         let query = spark_counter_diff_rewrite::rewrite_counter_diff(&query).unwrap_or(query);
         let query = spark_values_rewrite::rewrite_bare_values(&query).unwrap_or(query);
         let query = spark_variant_rewrite::rewrite_variant_explode_args(&query).unwrap_or(query);
+        let query = spark_variant_rewrite::rewrite_variant_casts(&query).unwrap_or(query);
         let query = spark_call_args::rewrite_call_args(&query).unwrap_or(query);
         let query = spark_typeof::rewrite_integer_literals(&query).unwrap_or(query);
         let query = spark_file_tables::register_file_tables(self, &query)

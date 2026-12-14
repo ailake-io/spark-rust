@@ -778,6 +778,41 @@ fn cast_node(node: &Node, target: &DataType) -> std::result::Result<ScalarValue,
     if matches!(target, DataType::Utf8) {
         return Ok(ScalarValue::Utf8(Some(node.cast_string())));
     }
+    match (node, target) {
+        (Node::List(items), DataType::List(field)) => {
+            let values = items
+                .iter()
+                .map(|item| cast_node(item, field.data_type()))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let array = if values.is_empty() {
+                datafusion::arrow::array::new_empty_array(field.data_type())
+            } else {
+                ScalarValue::iter_to_array(values).map_err(|error| error.to_string())?
+            };
+            // Keep the planned element field (name, nullability).
+            let list = datafusion::arrow::array::ListArray::try_new(
+                field.clone(),
+                datafusion::arrow::buffer::OffsetBuffer::from_lengths([array.len()]),
+                array,
+                None,
+            )
+            .map_err(|error| error.to_string())?;
+            return Ok(ScalarValue::List(Arc::new(list)));
+        }
+        (Node::Object(entries), DataType::Struct(fields)) => {
+            let mut builder = datafusion::common::scalar::ScalarStructBuilder::new();
+            for field in fields {
+                let value = match entries.iter().find(|(key, _)| key == field.name()) {
+                    Some((_, value)) => cast_node(value, field.data_type())?,
+                    None => ScalarValue::try_from(field.data_type()).map_err(|e| e.to_string())?,
+                };
+                builder = builder.with_scalar(field.as_ref().clone(), value);
+            }
+            return builder.build().map_err(|error| error.to_string());
+        }
+        (Node::List(_) | Node::Object(_), _) => return Err(invalid()),
+        _ => {}
+    }
     let Some(variant) = node.primitive() else {
         return Err(invalid());
     };
@@ -984,6 +1019,7 @@ pub(crate) enum VariantOp {
     IsValidVariant,
     SchemaOfVariant,
     ToVariantObject,
+    CastToVariant,
     StripNulls,
     Delete,
     Set,
@@ -997,13 +1033,14 @@ pub(crate) enum VariantOp {
 }
 
 impl VariantOp {
-    pub(crate) const ALL: [Self; 16] = [
+    pub(crate) const ALL: [Self; 17] = [
         Self::ParseJson,
         Self::TryParseJson,
         Self::IsVariantNull,
         Self::IsValidVariant,
         Self::SchemaOfVariant,
         Self::ToVariantObject,
+        Self::CastToVariant,
         Self::StripNulls,
         Self::Delete,
         Self::Set,
@@ -1024,6 +1061,8 @@ impl VariantOp {
             Self::IsValidVariant => "is_valid_variant",
             Self::SchemaOfVariant => "schema_of_variant",
             Self::ToVariantObject => "to_variant_object",
+            // Target of the `CAST(x AS VARIANT)` SQL rewrite.
+            Self::CastToVariant => "spark_cast_to_variant",
             Self::StripNulls => "variant_strip_nulls",
             Self::Delete => "variant_delete",
             Self::Set => "variant_set",
@@ -1097,7 +1136,7 @@ impl ScalarUDFImpl for VariantFunction {
         let arity = args.arg_fields.len();
         let (min, max) = match self.op {
             ParseJson | TryParseJson | IsVariantNull | IsValidVariant | SchemaOfVariant
-            | ToVariantObject => (1, 1),
+            | ToVariantObject | CastToVariant => (1, 1),
             StripNulls => (1, 2),
             Delete => (1, usize::MAX),
             Set | TrySet => (3, 4),
@@ -1106,6 +1145,26 @@ impl ScalarUDFImpl for VariantFunction {
         };
         if arity < min || arity > max {
             return plan_err!("{} does not accept {arity} arguments", self.name());
+        }
+        if self.op == CastToVariant {
+            // Spark casts scalars and arrays of them; structs and maps need
+            // to_variant_object.
+            fn castable(data_type: &DataType) -> bool {
+                match data_type {
+                    t if is_variant_type(t) => true,
+                    DataType::Struct(_) | DataType::Map(..) => false,
+                    DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => {
+                        castable(f.data_type())
+                    }
+                    _ => true,
+                }
+            }
+            let input = args.arg_fields[0].data_type();
+            if !castable(input) {
+                return plan_err!(
+                    "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] cannot cast {input} to VARIANT"
+                );
+            }
         }
         let data_type = match self.op {
             IsVariantNull | IsValidVariant => DataType::Boolean,
@@ -1228,9 +1287,10 @@ impl VariantFunction {
                     .map(|node| node.map(|node| Schema::of(&node).render()))
                     .collect::<StringArray>(),
             )),
-            ToVariantObject => {
+            ToVariantObject | CastToVariant => {
+                let objects = self.op == ToVariantObject;
                 let encoded = (0..rows)
-                    .map(|row| guard(arrow_node(&arrays[0], row, true)))
+                    .map(|row| guard(arrow_node(&arrays[0], row, objects)))
                     .collect::<Result<_>>()?;
                 Ok(variant_array(encoded))
             }

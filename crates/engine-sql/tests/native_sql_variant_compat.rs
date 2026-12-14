@@ -145,3 +145,41 @@ async fn variant_explode_yields_position_key_value_rows() {
         .collect::<Vec<_>>();
     assert_eq!(rows, vec![vec!["0", "a", "true"], vec!["1", "b", "3.14"]]);
 }
+
+#[tokio::test]
+async fn casts_to_and_from_variant_match_spark() {
+    // Expected values from Spark 4.3.0 (spark-shell, local[1]).
+    assert_eq!(
+        one("SELECT CAST(array(1, 2) AS VARIANT)").await,
+        variant("[1,2]")
+    );
+    assert_eq!(
+        one("SELECT schema_of_variant(CAST(1.5 AS VARIANT))").await,
+        ("string".into(), Some("DECIMAL(2,1)".into()))
+    );
+    assert_eq!(
+        one("SELECT schema_of_variant(CAST(DATE'2020-01-02' AS VARIANT))").await,
+        ("string".into(), Some("DATE".into()))
+    );
+    assert_eq!(
+        one("SELECT CAST(CAST(5 AS VARIANT) AS INT)").await,
+        ("int".into(), Some("5".into()))
+    );
+    assert_eq!(
+        one("SELECT CAST(parse_json('[1,null]') AS ARRAY<INT>)").await,
+        ("array<int>".into(), Some("[1, null]".into()))
+    );
+    assert_eq!(
+        one(r#"SELECT try_cast(parse_json('"a"') AS INT)"#).await,
+        ("int".into(), None)
+    );
+    let error = engine_sql::NativeSession::new()
+        .sql("SELECT CAST(map('a', 1) AS VARIANT)")
+        .await
+        .err()
+        .expect("maps cannot be cast to VARIANT");
+    assert!(
+        error.to_string().contains("CAST_WITHOUT_SUGGESTION"),
+        "{error}"
+    );
+}

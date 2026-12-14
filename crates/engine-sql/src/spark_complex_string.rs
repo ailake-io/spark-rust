@@ -42,6 +42,39 @@ impl AnalyzerRule for SparkComplexStringRule {
                         return Ok(Transformed::no(expr));
                     };
                     let data_type = field.data_type();
+                    let variant_target = inner
+                        .get_type(&schema)
+                        .ok()
+                        .filter(|source| {
+                            crate::spark_variant::is_variant_type(source)
+                                && !crate::spark_variant::is_variant_type(data_type)
+                                && !matches!(
+                                    data_type,
+                                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                                )
+                        })
+                        .and_then(|_| crate::spark_ddl_type_name(data_type).ok());
+                    if let Some(target) = variant_target {
+                        // Spark's CAST from VARIANT is variant_get at the root.
+                        let op = if matches!(expr, Expr::TryCast(_)) {
+                            crate::spark_variant::VariantOp::TryGet
+                        } else {
+                            crate::spark_variant::VariantOp::Get
+                        };
+                        return Ok(Transformed::yes(Expr::ScalarFunction(
+                            ScalarFunction::new_udf(
+                                Arc::new(ScalarUDF::new_from_impl(
+                                    crate::spark_variant::VariantFunction::new(op),
+                                )),
+                                vec![
+                                    inner.as_ref().clone(),
+                                    datafusion::logical_expr::lit("$"),
+                                    datafusion::logical_expr::lit(target),
+                                ],
+                            ),
+                        )));
+                    }
+                    let data_type = field.data_type();
                     if !matches!(
                         data_type,
                         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
