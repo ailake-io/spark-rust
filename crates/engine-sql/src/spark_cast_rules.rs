@@ -127,6 +127,32 @@ fn rewrite_case(mut case: Case, schema: &DFSchema) -> Result<Transformed<Expr>> 
         .chain(case.else_expr.as_deref())
         .map(|expr| expr.get_type(schema))
         .collect::<Result<Vec<_>>>()?;
+    // DATE joins TIMESTAMP as that TIMESTAMP type (Spark), not as NTZ nanos.
+    let has_date = branches
+        .iter()
+        .any(|t| matches!(t, DataType::Date32 | DataType::Date64));
+    let timestamp = branches
+        .iter()
+        .find(|t| matches!(t, DataType::Timestamp(..)))
+        .cloned()
+        .filter(|_| has_date);
+    if let Some(timestamp) = timestamp {
+        let cast = |expr: Box<Expr>| -> Result<Box<Expr>> {
+            Ok(match expr.get_type(schema)? {
+                DataType::Date32 | DataType::Date64 => {
+                    Box::new(Expr::Cast(Cast::new(expr, timestamp.clone())))
+                }
+                _ => expr,
+            })
+        };
+        case.when_then_expr = case
+            .when_then_expr
+            .into_iter()
+            .map(|(when, then)| Ok((when, cast(then)?)))
+            .collect::<Result<_>>()?;
+        case.else_expr = case.else_expr.map(cast).transpose()?;
+        return Ok(Transformed::yes(Expr::Case(case)));
+    }
     let has_string = branches.iter().any(is_string);
     let numeric = branches
         .iter()
