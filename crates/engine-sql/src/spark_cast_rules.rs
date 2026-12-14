@@ -10,7 +10,7 @@ use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, Result, plan_err};
-use datafusion::logical_expr::expr::{Case, Cast, TryCast};
+use datafusion::logical_expr::expr::{Case, Cast, ScalarFunction, TryCast};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::utils::merge_schema;
 use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, lit};
@@ -71,6 +71,7 @@ fn rewrite(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
             rewrite_cast(*inner, field.data_type().clone(), true, schema)
         }
         Expr::Case(case) => rewrite_case(case, schema),
+        Expr::ScalarFunction(function) => rewrite_branch_function(function, schema),
         other => Ok(Transformed::no(other)),
     }
 }
@@ -127,31 +128,57 @@ fn rewrite_case(mut case: Case, schema: &DFSchema) -> Result<Transformed<Expr>> 
         .chain(case.else_expr.as_deref())
         .map(|expr| expr.get_type(schema))
         .collect::<Result<Vec<_>>>()?;
-    // DATE joins TIMESTAMP as that TIMESTAMP type (Spark), not as NTZ nanos.
+    let Some(target) = branch_target(&branches) else {
+        return Ok(Transformed::no(Expr::Case(case)));
+    };
+    let cast = |expr: Box<Expr>| -> Result<Box<Expr>> {
+        Ok(Box::new(cast_branch(*expr, &target, schema)?))
+    };
+    case.when_then_expr = case
+        .when_then_expr
+        .into_iter()
+        .map(|(when, then)| Ok((when, cast(then)?)))
+        .collect::<Result<_>>()?;
+    case.else_expr = case.else_expr.map(cast).transpose()?;
+    Ok(Transformed::yes(Expr::Case(case)))
+}
+
+/// Result branches of `if`/`ifnull`/`nvl`/`coalesce` unify like CASE.
+fn rewrite_branch_function(
+    mut function: ScalarFunction,
+    schema: &DFSchema,
+) -> Result<Transformed<Expr>> {
+    let first = match function.func.name() {
+        "if" if function.args.len() == 3 => 1,
+        "ifnull" | "nvl" | "coalesce" => 0,
+        _ => return Ok(Transformed::no(Expr::ScalarFunction(function))),
+    };
+    let branches = function.args[first..]
+        .iter()
+        .map(|arg| arg.get_type(schema))
+        .collect::<Result<Vec<_>>>()?;
+    let Some(target) = branch_target(&branches) else {
+        return Ok(Transformed::no(Expr::ScalarFunction(function)));
+    };
+    for arg in &mut function.args[first..] {
+        *arg = cast_branch(arg.clone(), &target, schema)?;
+    }
+    Ok(Transformed::yes(Expr::ScalarFunction(function)))
+}
+
+/// Spark's common type where it differs from DataFusion's: DATE with
+/// TIMESTAMP is that TIMESTAMP; STRING with integral types is BIGINT and
+/// with floating types DOUBLE (ANSI).
+fn branch_target(branches: &[DataType]) -> Option<DataType> {
     let has_date = branches
         .iter()
         .any(|t| matches!(t, DataType::Date32 | DataType::Date64));
-    let timestamp = branches
+    if let Some(timestamp) = branches
         .iter()
         .find(|t| matches!(t, DataType::Timestamp(..)))
-        .cloned()
-        .filter(|_| has_date);
-    if let Some(timestamp) = timestamp {
-        let cast = |expr: Box<Expr>| -> Result<Box<Expr>> {
-            Ok(match expr.get_type(schema)? {
-                DataType::Date32 | DataType::Date64 => {
-                    Box::new(Expr::Cast(Cast::new(expr, timestamp.clone())))
-                }
-                _ => expr,
-            })
-        };
-        case.when_then_expr = case
-            .when_then_expr
-            .into_iter()
-            .map(|(when, then)| Ok((when, cast(then)?)))
-            .collect::<Result<_>>()?;
-        case.else_expr = case.else_expr.map(cast).transpose()?;
-        return Ok(Transformed::yes(Expr::Case(case)));
+        .filter(|_| has_date)
+    {
+        return Some(timestamp.clone());
     }
     let has_string = branches.iter().any(is_string);
     let numeric = branches
@@ -162,28 +189,26 @@ fn rewrite_case(mut case: Case, schema: &DFSchema) -> Result<Transformed<Expr>> 
         .iter()
         .any(|t| !(is_string(t) || t.is_integer() || t.is_floating() || t == &DataType::Null));
     if !has_string || numeric.is_empty() || others {
-        return Ok(Transformed::no(Expr::Case(case)));
+        return None;
     }
-    // Spark's ANSI coercion: STRING joins integral types as BIGINT and
-    // floating types as DOUBLE.
-    let target = if numeric.iter().any(|t| t.is_floating()) {
+    Some(if numeric.iter().any(|t| t.is_floating()) {
         DataType::Float64
     } else {
         DataType::Int64
+    })
+}
+
+fn cast_branch(expr: Expr, target: &DataType, schema: &DFSchema) -> Result<Expr> {
+    let data_type = expr.get_type(schema)?;
+    let needs_cast = match target {
+        DataType::Timestamp(..) => matches!(data_type, DataType::Date32 | DataType::Date64),
+        _ => &data_type != target,
     };
-    let cast = |expr: Box<Expr>| -> Result<Box<Expr>> {
-        Ok(match expr.get_type(schema)? {
-            t if t == target => expr,
-            _ => Box::new(Expr::Cast(Cast::new(expr, target.clone()))),
-        })
-    };
-    case.when_then_expr = case
-        .when_then_expr
-        .into_iter()
-        .map(|(when, then)| Ok((when, cast(then)?)))
-        .collect::<Result<_>>()?;
-    case.else_expr = case.else_expr.map(cast).transpose()?;
-    Ok(Transformed::yes(Expr::Case(case)))
+    Ok(if needs_cast {
+        Expr::Cast(Cast::new(Box::new(expr), target.clone()))
+    } else {
+        expr
+    })
 }
 
 fn units_per_second(unit: &TimeUnit) -> i64 {

@@ -67,6 +67,12 @@ async fn cast_and_case_follow_spark_ansi_rules() {
             "SELECT typeof(CASE WHEN true THEN DATE'2020-01-01' ELSE TIMESTAMP'2020-01-01 01:00:00' END)",
             "timestamp",
         ),
+        ("SELECT typeof(if(true, 1, '2'))", "bigint"),
+        ("SELECT typeof(ifnull(1, '2'))", "bigint"),
+        (
+            "SELECT typeof(if(true, DATE'2020-01-01', TIMESTAMP'2020-01-01 01:00:00'))",
+            "timestamp",
+        ),
     ] {
         assert_eq!(value(sql).await.as_deref(), Ok(expected), "{sql}");
     }
@@ -188,11 +194,9 @@ async fn numbers_and_timestamps_cast_like_spark() {
 #[tokio::test]
 async fn derived_table_keeps_its_order_like_spark() {
     assert_eq!(
-        value(
-            "SELECT upper(k) FROM (SELECT k FROM VALUES ('b'), ('c'), ('a') AS t(k) ORDER BY k)"
-        )
-        .await
-        .as_deref(),
+        value("SELECT upper(k) FROM (SELECT k FROM VALUES ('b'), ('c'), ('a') AS t(k) ORDER BY k)")
+            .await
+            .as_deref(),
         Ok("A")
     );
 }
