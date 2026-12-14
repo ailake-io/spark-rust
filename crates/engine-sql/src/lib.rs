@@ -87,6 +87,7 @@ mod spark_count_min_sketch;
 mod spark_counter_diff_rewrite;
 mod spark_csv;
 mod spark_json_tuple;
+mod spark_unbase64;
 mod spark_date_arithmetic;
 mod spark_date_part;
 mod spark_decimal_double;
@@ -5727,7 +5728,8 @@ impl ScalarUDFImpl for ToVarcharFunction {
             || !(types[0].is_numeric()
                 || matches!(
                     &types[0],
-                    DataType::Date32
+                    DataType::Null
+                        | DataType::Date32
                         | DataType::Date64
                         | DataType::Timestamp(_, _)
                         | DataType::Time32(_)
@@ -17749,6 +17751,8 @@ impl NativeSession {
         ] {
             context.register_udf(ScalarUDF::new_from_impl(function));
         }
+        context.deregister_udf("unbase64");
+        context.register_udf(ScalarUDF::new_from_impl(spark_unbase64::Unbase64::new()));
         context.deregister_udf("json_tuple");
         context.register_udf(ScalarUDF::new_from_impl(spark_json_tuple::JsonTuple::new()));
         context.deregister_udf("version");

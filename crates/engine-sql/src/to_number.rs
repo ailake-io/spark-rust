@@ -427,6 +427,7 @@ impl ScalarUDFImpl for ToNumberFunction {
                 let (precision, scale) = format_precision_scale(fmt)?;
                 DataType::Decimal128(precision, scale)
             }
+            Some(datafusion::common::ScalarValue::Null) => DataType::Decimal128(10, 0),
             Some(datafusion::common::ScalarValue::Utf8(None))
             | Some(datafusion::common::ScalarValue::Utf8View(None))
             | Some(datafusion::common::ScalarValue::LargeUtf8(None)) => {

@@ -77,18 +77,20 @@ impl ScalarUDFImpl for UniformFunction {
                 args.arg_fields.len()
             )));
         }
-        if args.scalar_arguments.iter().take(2).any(Option::is_none)
-            || (args.scalar_arguments.len() == 3 && args.scalar_arguments[2].is_none())
-        {
-            return Err(DataFusionError::Plan(
-                "uniform bounds and seed must be foldable constants".into(),
-            ));
-        }
+        // Foldability is checked when invoked: typed literals such as 2.5D
+        // reach planning as casts, not scalar arguments.
         let types = args
             .arg_fields
             .iter()
             .map(|field| field.data_type().clone())
             .collect::<Vec<_>>();
+        if types[..2].iter().all(|ty| ty == &DataType::Null) {
+            return Err(DataFusionError::Plan(
+                "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] uniform bounds must be numeric, \
+                 got VOID"
+                    .into(),
+            ));
+        }
         Ok(Arc::new(Field::new(
             self.name(),
             self.return_type(&types)?,
@@ -98,12 +100,7 @@ impl ScalarUDFImpl for UniformFunction {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let types = args
-            .args
-            .iter()
-            .map(ColumnarValue::data_type)
-            .collect::<Vec<_>>();
-        let output_type = self.return_type(&types)?;
+        let output_type = args.return_type().clone();
         if args
             .args
             .iter()

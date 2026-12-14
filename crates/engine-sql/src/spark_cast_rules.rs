@@ -351,6 +351,8 @@ const INPUT_TYPES: &[(&str, &[usize], Accepts)] = &[
     ("aes_decrypt", &[0, 1], Accepts::TextOrBinary),
     ("try_aes_decrypt", &[0, 1], Accepts::TextOrBinary),
     ("bitmap_count", &[0], Accepts::BinaryOnly),
+    ("collation", &[0], Accepts::Text),
+    ("to_base32", &[0], Accepts::TextOrBinary),
 ];
 
 fn check_input_types(function: &ScalarFunction, schema: &DFSchema) -> Result<()> {

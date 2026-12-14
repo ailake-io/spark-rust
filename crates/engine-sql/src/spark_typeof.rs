@@ -197,7 +197,7 @@ fn restore_bround_scale_literal(expression: &mut Expr, changed: &mut bool) {
         "randstr" => &[0, 1],
         "rand" | "random" | "randn" => &[0],
         "stack" => &[0],
-        "uniform" => &[0, 1, 2],
+        "uniform" => &[2],
         "current_time" | "localtime" => &[0],
         _ => return,
     };

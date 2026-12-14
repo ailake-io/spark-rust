@@ -64,6 +64,7 @@ const FUNCTIONS: &[(&str, Rule)] = &[
     ("expm1", Rule::Double),
     ("hypot", Rule::Double),
     ("pow", Rule::Double),
+    ("power", Rule::Double),
     ("radians", Rule::Double),
     ("rint", Rule::Double),
     ("sec", Rule::Double),
@@ -78,6 +79,8 @@ const FUNCTIONS: &[(&str, Rule)] = &[
     ("log10", Rule::Logarithm),
     ("log2", Rule::Logarithm),
     ("ceil", Rule::StringToDouble),
+    ("negative", Rule::StringToDouble),
+    ("positive", Rule::StringToDouble),
     ("floor", Rule::StringToDouble),
     ("isnan", Rule::IsNan),
     ("factorial", Rule::Int),
@@ -222,26 +225,8 @@ impl ScalarUDFImpl for SparkCoerced {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let rows = args.number_rows;
-        if self.rule == Rule::Sqrt
-            && args.args.len() == 1
-            && args.args[0].data_type() == DataType::Float64
-        {
-            return match &args.args[0] {
-                ColumnarValue::Scalar(datafusion::common::ScalarValue::Float64(value)) => {
-                    Ok(ColumnarValue::Scalar(
-                        datafusion::common::ScalarValue::Float64(value.map(f64::sqrt)),
-                    ))
-                }
-                value => {
-                    let input = value.to_array(rows)?;
-                    let output: datafusion::arrow::array::Float64Array =
-                        datafusion::arrow::compute::unary(
-                            input.as_primitive::<Float64Type>(),
-                            f64::sqrt,
-                        );
-                    Ok(ColumnarValue::Array(Arc::new(output)))
-                }
-            };
+        if let Some(result) = strict_math(self.inner.name(), &args.args, rows)? {
+            return Ok(result);
         }
         let inputs = match self.rule {
             Rule::Logarithm | Rule::IsNan => Some(
@@ -421,5 +406,135 @@ fn wrap_aggregates(context: &datafusion::prelude::SessionContext) {
                 signature: Signature::user_defined(volatility),
             },
         ));
+    }
+}
+
+/// Spark evaluates these with Java's `StrictMath` (fdlibm); `libm` is the
+/// same algorithm, so the last bit matches where the platform libm differs.
+fn strict_unary(name: &str) -> Option<fn(f64) -> f64> {
+    Some(match name {
+        "sin" => libm::sin,
+        "cos" => libm::cos,
+        "tan" => libm::tan,
+        "asin" => libm::asin,
+        "acos" => libm::acos,
+        "atan" => libm::atan,
+        "sinh" => libm::sinh,
+        "cosh" => libm::cosh,
+        "tanh" => libm::tanh,
+        "cbrt" => fdlibm_cbrt,
+        "exp" => libm::exp,
+        "expm1" => libm::expm1,
+        // NaN for negatives (DataFusion's sqrt errors instead).
+        "sqrt" => libm::sqrt,
+        "csc" => |x| 1.0 / libm::sin(x),
+        "sec" => |x| 1.0 / libm::cos(x),
+        "cot" => |x| 1.0 / libm::tan(x),
+        _ => return None,
+    })
+}
+
+fn strict_binary(name: &str) -> Option<fn(f64, f64) -> f64> {
+    Some(match name {
+        "pow" | "power" => libm::pow,
+        "atan2" => libm::atan2,
+        "hypot" => libm::hypot,
+        _ => return None,
+    })
+}
+
+fn strict_math(name: &str, args: &[ColumnarValue], rows: usize) -> Result<Option<ColumnarValue>> {
+    use datafusion::arrow::array::Float64Array;
+    use datafusion::common::ScalarValue;
+    if !args.iter().all(|arg| arg.data_type() == DataType::Float64) {
+        return Ok(None);
+    }
+    let scalar = |index: usize| match &args[index] {
+        ColumnarValue::Scalar(ScalarValue::Float64(value)) => Some(*value),
+        _ => None,
+    };
+    let array = |index: usize| -> Result<Float64Array> {
+        Ok(args[index]
+            .to_array(rows)?
+            .as_primitive::<Float64Type>()
+            .clone())
+    };
+    match (args.len(), strict_unary(name), strict_binary(name)) {
+        (1, Some(function), _) => Ok(Some(match scalar(0) {
+            Some(value) => ColumnarValue::Scalar(ScalarValue::Float64(value.map(function))),
+            None => ColumnarValue::Array(Arc::new(datafusion::arrow::compute::unary::<
+                _,
+                _,
+                Float64Type,
+            >(&array(0)?, function))),
+        })),
+        (2, _, Some(function)) => Ok(Some(match (scalar(0), scalar(1)) {
+            (Some(left), Some(right)) => ColumnarValue::Scalar(ScalarValue::Float64(
+                left.zip(right).map(|(left, right)| function(left, right)),
+            )),
+            _ => ColumnarValue::Array(Arc::new(datafusion::arrow::compute::binary::<
+                _,
+                _,
+                _,
+                Float64Type,
+            >(&array(0)?, &array(1)?, function)?)),
+        })),
+        _ => Ok(None),
+    }
+}
+
+/// fdlibm `s_cbrt.c`, which Java's `StrictMath.cbrt` ports (musl/libm use
+/// FreeBSD's revised version, which rounds differently).
+fn fdlibm_cbrt(x: f64) -> f64 {
+    const B1: u32 = 715_094_163;
+    const B2: u32 = 696_219_795;
+    const C: f64 = 5.428_571_428_571_428_159_06e-01;
+    const D: f64 = -7.053_061_224_489_796_110_50e-01;
+    const E: f64 = 1.414_285_714_285_714_368_19;
+    const F: f64 = 1.607_142_857_142_857_206_30;
+    const G: f64 = 3.571_428_571_428_571_507_87e-01;
+    let high = |v: f64| (v.to_bits() >> 32) as u32;
+    let low = |v: f64| v.to_bits() as u32;
+    let with_high = |v: f64, h: u32| f64::from_bits(((h as u64) << 32) | low(v) as u64);
+    let with_low = |v: f64, l: u32| f64::from_bits(((high(v) as u64) << 32) | l as u64);
+
+    let mut hx = high(x);
+    let sign = hx & 0x8000_0000;
+    hx ^= sign;
+    if hx >= 0x7ff0_0000 {
+        return x + x;
+    }
+    if (hx | low(x)) == 0 {
+        return x;
+    }
+    let x = with_high(x, hx);
+    let mut t = 0.0f64;
+    if hx < 0x0010_0000 {
+        t = with_high(t, 0x4350_0000);
+        t *= x;
+        t = with_high(t, high(t) / 3 + B2);
+    } else {
+        t = with_high(t, hx / 3 + B1);
+    }
+    let r = t * t / x;
+    let s = C + r * t;
+    t *= G + F / (s + E + D / s);
+    t = with_low(t, 0);
+    t = with_high(t, high(t) + 1);
+    let s = t * t;
+    let mut r = x / s;
+    let w = t + t;
+    r = (r - t) / (w + r);
+    t += t * r;
+    with_high(t, high(t) | sign)
+}
+
+#[cfg(test)]
+mod strict_math_tests {
+    #[test]
+    fn cbrt_matches_java_strict_math() {
+        assert_eq!(super::fdlibm_cbrt(2.5), 1.357_208_808_297_453_2);
+        assert_eq!(super::fdlibm_cbrt(-27.0), -3.0);
+        assert_eq!(super::fdlibm_cbrt(0.0), 0.0);
     }
 }
