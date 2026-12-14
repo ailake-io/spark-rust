@@ -1386,6 +1386,111 @@ impl ConnectSession {
     /// de arquivo são `V1Table`s sem capacidades V2: o Spark 4.3 aceita
     /// CTAS/RTAS, mas rejeita `append`/`overwrite`/`overwritePartitions`
     /// no `TableCapabilityCheck`.
+    /// OVERWRITE_BY_FILTER core: existing rows kept are those for which
+    /// the overwrite condition is not true (`NOT condition`, matching
+    /// Spark semantics where NULL/false keep the row), followed by all
+    /// input rows. As in Spark, the input schema must match the
+    /// existing schema (names and types).
+    async fn overwrite_filtered_batches(
+        &self,
+        existing: NativeQuery,
+        condition: &proto::Expression,
+        input: NativeQuery,
+    ) -> Result<(SchemaRef, Vec<RecordBatch>), ConnectError> {
+        let existing_schema = existing.arrow_schema();
+        let input_schema = input.arrow_schema();
+        // Spark types: Utf8/Utf8View/LargeUtf8 are all StringType; parquet
+        // reads produce Utf8View while inputs arrive as Utf8.
+        fn normalize_type(dt: &ArrowDataType) -> ArrowDataType {
+            match dt {
+                ArrowDataType::Utf8View | ArrowDataType::LargeUtf8 => ArrowDataType::Utf8,
+                ArrowDataType::Struct(fields) => ArrowDataType::Struct(
+                    fields
+                        .iter()
+                        .map(|field| {
+                            Field::new(
+                                field.name().clone(),
+                                normalize_type(field.data_type()),
+                                field.is_nullable(),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .into(),
+                ),
+                ArrowDataType::List(item) => {
+                    ArrowDataType::List(Arc::new(Field::new(
+                        item.name().clone(),
+                        normalize_type(item.data_type()),
+                        item.is_nullable(),
+                    )))
+                }
+                ArrowDataType::FixedSizeList(item, size) => ArrowDataType::FixedSizeList(
+                    Arc::new(Field::new(
+                        item.name().clone(),
+                        normalize_type(item.data_type()),
+                        item.is_nullable(),
+                    )),
+                    *size,
+                ),
+                other => other.clone(),
+            }
+        }
+        let signature = |schema: &SchemaRef| {
+            schema
+                .fields()
+                .iter()
+                .map(|field| (field.name().clone(), normalize_type(field.data_type())))
+                .collect::<Vec<_>>()
+        };
+        if signature(&existing_schema) != signature(&input_schema) {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "[SCHEMA_MISMATCH] overwrite by filter requires the input schema to match the existing table schema; existing: {:?}, input: {:?}",
+                signature(&existing_schema),
+                signature(&input_schema)
+            )));
+        }
+        let condition_expr = connect_expression(condition, &self.sql)?;
+        let kept_raw = existing
+            .filter(Expr::Not(Box::new(condition_expr)))
+            .map_err(ConnectError::Sql)?
+            .collect()
+            .await
+            .map_err(ConnectError::Sql)?;
+        // Cast kept batches to the exact input schema (e.g. Utf8View -> Utf8).
+        let mut kept = Vec::with_capacity(kept_raw.len());
+        for batch in &kept_raw {
+            if batch.schema() == input_schema {
+                kept.push(batch.clone());
+            } else {
+                let columns = input_schema
+                    .fields()
+                    .iter()
+                    .enumerate()
+                    .map(|(index, field)| {
+                        datafusion::arrow::compute::cast(
+                            batch.column(index),
+                            field.data_type(),
+                        )
+                        .map_err(|e| {
+                            ConnectError::Sql(datafusion::error::DataFusionError::from(e))
+                        })
+                    })
+                    .collect::<Result<Vec<_>, ConnectError>>()?;
+                kept.push(
+                    RecordBatch::try_new(input_schema.clone(), columns).map_err(|e| {
+                        ConnectError::Sql(datafusion::error::DataFusionError::from(e))
+                    })?,
+                );
+            }
+        }
+        let new_batches = input.collect().await.map_err(ConnectError::Sql)?;
+        kept.extend(new_batches);
+        if kept.is_empty() {
+            kept.push(RecordBatch::new_empty(input_schema.clone()));
+        }
+        Ok((input_schema, kept))
+    }
+
     async fn execute_catalog_write_v2(
         &self,
         write: &proto::WriteOperationV2,
@@ -1411,18 +1516,23 @@ impl ConnectSession {
             ))
         };
         let save_mode = match mode {
-            Mode::Append | Mode::Overwrite | Mode::OverwritePartitions => {
+            Mode::Append | Mode::OverwritePartitions => {
                 if existing.is_none() {
                     return Err(not_found());
                 }
                 return Err(match mode {
                     Mode::Append => unsupported("append in batch mode"),
-                    Mode::OverwritePartitions => unsupported("dynamic overwrite in batch mode"),
-                    _ if is_literal_true(write.overwrite_condition.as_ref()) => {
-                        unsupported("truncate in batch mode")
-                    }
-                    _ => unsupported("overwrite by filter in batch mode"),
+                    _ => unsupported("dynamic overwrite in batch mode"),
                 });
+            }
+            Mode::Overwrite => {
+                if existing.is_none() {
+                    return Err(not_found());
+                }
+                // Plain overwrite / truncate(lit(true)): full rewrite via
+                // the legacy writer. A non-trivial condition is handled
+                // below as overwrite-by-filter.
+                SaveMode::Overwrite
             }
             Mode::Create => SaveMode::ErrorIfExists,
             Mode::CreateOrReplace => SaveMode::Overwrite,
@@ -1469,6 +1579,34 @@ impl ConnectSession {
         } else {
             (resolved.relation.clone(), resolved.plain_columns(), None)
         };
+        let input_relation = if mode == Mode::Overwrite
+            && write.overwrite_condition.is_some()
+            && !is_literal_true(write.overwrite_condition.as_ref())
+        {
+            // OVERWRITE_BY_FILTER: keep existing rows that do NOT match
+            // the condition, then append the new rows (full rewrite).
+            let condition = write.overwrite_condition.as_ref().expect("checked above");
+            let existing_relation = self
+                .table_read_relation(&format!("{database}.{name}"))
+                .await?;
+            let existing_query = self.plan_relation(&existing_relation).await?;
+            let input_query = self.plan_relation(&input_relation).await?;
+            let (schema, batches) = self
+                .overwrite_filtered_batches(existing_query, condition, input_query)
+                .await?;
+            let encoded = encode_batches(&schema, &batches)?;
+            proto::Relation {
+                common: None,
+                rel_type: Some(proto::relation::RelType::LocalRelation(
+                    proto::LocalRelation {
+                        data: Some(encoded),
+                        schema: None,
+                    },
+                )),
+            }
+        } else {
+            input_relation
+        };
         let legacy = proto::WriteOperation {
             input: Some(input_relation),
             source: write.provider.clone(),
@@ -1479,8 +1617,36 @@ impl ConnectSession {
             clustering_columns: write.clustering_columns.clone(),
             ..Default::default()
         };
-        self.save_as_table(&legacy, save_mode, &database, &name)
-            .await?;
+        // Existing delta/iceberg catalog tables are written through the
+        // provider path writer (save_as_table only handles file formats
+        // and would corrupt a delta/iceberg location with parquet).
+        let wrote_via_provider_path = match (&existing, save_mode) {
+            (Some(existing_table), SaveMode::Overwrite)
+                if matches!(
+                    existing_table.provider.to_ascii_lowercase().as_str(),
+                    "delta" | "iceberg"
+                ) =>
+            {
+                let location = existing_table.location.to_string_lossy().into_owned();
+                let provider_path_write = proto::WriteOperation {
+                    input: legacy.input.clone(),
+                    source: Some(existing_table.provider.clone()),
+                    save_type: Some(proto::write_operation::SaveType::Path(location)),
+                    mode: SaveMode::Overwrite as i32,
+                    partitioning_columns: legacy.partitioning_columns.clone(),
+                    clustering_columns: write.clustering_columns.clone(),
+                    bucket_by: legacy.bucket_by.clone(),
+                    ..Default::default()
+                };
+                self.execute_write_operation(&provider_path_write).await?;
+                true
+            }
+            _ => false,
+        };
+        if !wrote_via_provider_path {
+            self.save_as_table(&legacy, save_mode, &database, &name)
+                .await?;
+        }
         if !write.table_properties.is_empty() {
             self.update_catalog(|catalog| {
                 let mut table = catalog
@@ -1531,11 +1697,6 @@ impl ConnectSession {
                 "native path-backed DataFrameWriterV2 does not support schema evolution".into(),
             ));
         }
-        if write.overwrite_condition.is_some() {
-            return Err(ConnectError::UnsupportedPlan(
-                "conditional DataFrameWriterV2 overwrite requires a table catalog writer".into(),
-            ));
-        }
         if !write.options.is_empty() {
             let mut options = write.options.keys().cloned().collect::<Vec<_>>();
             options.sort();
@@ -1575,8 +1736,43 @@ impl ConnectSession {
                 .execute_bucketed_path_write_v2(write, &resolved, save_mode)
                 .await;
         }
+        let input_relation = if mode == Mode::Overwrite
+            && write.overwrite_condition.is_some()
+            && !is_literal_true(write.overwrite_condition.as_ref())
+            && std::path::Path::new(local_path).exists()
+        {
+            // OVERWRITE_BY_FILTER on an existing path: keep rows not
+            // matching the condition, append new rows (full rewrite).
+            // On a nonexistent path the condition is vacuous (create).
+            let condition = write.overwrite_condition.as_ref().expect("checked above");
+            let format = match write.provider.as_deref() {
+                Some(provider) if !provider.trim().is_empty() => {
+                    provider.to_ascii_lowercase()
+                }
+                _ => "parquet".to_owned(),
+            };
+            let existing_query = self
+                .read_data_source(&format, local_path, &HashMap::new(), None)
+                .await?;
+            let input_query = self.plan_relation(&resolved.relation).await?;
+            let (schema, batches) = self
+                .overwrite_filtered_batches(existing_query, condition, input_query)
+                .await?;
+            let encoded = encode_batches(&schema, &batches)?;
+            proto::Relation {
+                common: None,
+                rel_type: Some(proto::relation::RelType::LocalRelation(
+                    proto::LocalRelation {
+                        data: Some(encoded),
+                        schema: None,
+                    },
+                )),
+            }
+        } else {
+            resolved.relation.clone()
+        };
         let legacy_write = proto::WriteOperation {
-            input: Some(resolved.relation.clone()),
+            input: Some(input_relation),
             source: write.provider.clone(),
             save_type: Some(proto::write_operation::SaveType::Path(
                 write.table_name.clone(),
