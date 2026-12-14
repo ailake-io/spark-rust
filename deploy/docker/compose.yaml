@@ -4,9 +4,13 @@
 # Web UI: http://localhost:8080   Spark Connect: sc://localhost:15002/;token=...
 x-common: &common
   image: spark-rust:local
+  # Cap each node so a laptop stays responsive; raise on real servers.
+  mem_limit: ${NODE_MEMORY:-3g}
   environment: &env
     SPARK_RUST_TOKEN: ${SPARK_RUST_TOKEN:?set SPARK_RUST_TOKEN}
     RUST_LOG: ${RUST_LOG:-warn}
+    # Uploaded JARs, shared so workers' JVM bridges load them too.
+    SPARK_RUST_ARTIFACT_DIR: /data/artifacts
     AWS_ACCESS_KEY_ID: spark
     AWS_SECRET_ACCESS_KEY: ${S3_SECRET:-spark-secret}
     AWS_REGION: us-east-1

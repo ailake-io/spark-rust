@@ -15,6 +15,7 @@ pub mod plugin_proto {
 
 mod catalog;
 mod jvm_plugin;
+pub use jvm_plugin::register_cluster_codec as register_jvm_cluster_codec;
 mod ml_command;
 mod python_cogroup_map;
 mod python_group_map;

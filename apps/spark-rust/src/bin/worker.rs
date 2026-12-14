@@ -11,6 +11,8 @@ use engine_cluster::{run_worker, WorkerOptions};
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // RUST_LOG=info|debug for cluster diagnostics; warnings by default.
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    // Java/Scala UDFs in distributed plans.
+    engine_connect::register_jvm_cluster_codec();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |name: &str| {
         args.iter()

@@ -23,6 +23,7 @@ use datafusion::prelude::SessionConfig;
 use engine_sql::NativeSession;
 
 mod codec;
+pub use codec::{register_udf_codec, UdfCodec};
 
 /// Completes on Ctrl+C or SIGTERM.
 pub use ballista_core::utils::shutdown_signal;
@@ -124,6 +125,7 @@ pub async fn run_master_until<F: std::future::Future>(
         .with_override_session_builder(Arc::new(|config| Ok(spark_state(Some(config)))))
         .with_override_config_producer(Arc::new(|| spark_state(None).config().clone()));
     config.override_logical_codec = Some(Arc::new(codec::SparkLogicalCodec::default()));
+    config.override_physical_codec = Some(Arc::new(codec::SparkPhysicalCodec::default()));
     config.validate().map_err(external)?;
     let grace = std::time::Duration::from_secs(config.graceful_shutdown_timeout_seconds);
     let cluster = BallistaCluster::new_from_config(&config).await.map_err(external)?;
@@ -316,6 +318,7 @@ pub async fn run_worker(options: WorkerOptions) -> Result<()> {
         override_function_registry: Some(Arc::new(BallistaFunctionRegistry::from(&state))),
         override_config_producer: Some(Arc::new(|| spark_state(None).config().clone())),
         override_logical_codec: Some(Arc::new(codec::SparkLogicalCodec::default())),
+        override_physical_codec: Some(Arc::new(codec::SparkPhysicalCodec::default())),
         ..Default::default()
     };
     start_executor_process(Arc::new(config)).await.map_err(external)

@@ -583,3 +583,96 @@ impl Accumulator for JvmAggAccumulator {
 pub fn scalar_array(value: &ScalarValue) -> ArrayRef {
     value.to_array_of_size(1).expect("scalar to array")
 }
+
+/// Ships Java/Scala UDFs to cluster executors: class name (Java) or the
+/// serialized Spark UDF (Scala) plus the declared return type. Executors
+/// run them on their own JVM bridge (started on demand), which loads the
+/// same uploaded JARs from the shared artifact directory.
+struct JvmUdfCodec;
+
+const JAVA_TAG: &[u8] = b"SR-JVM-JAVA1";
+const SCALA_TAG: &[u8] = b"SR-JVM-SCALA1";
+
+fn type_bytes(data_type: &DataType) -> Result<Vec<u8>> {
+    let schema = Schema::new(vec![Field::new("t", data_type.clone(), true)]);
+    let mut out = Vec::new();
+    StreamWriter::try_new(&mut out, &schema)?.finish()?;
+    Ok(out)
+}
+
+fn type_from_bytes(bytes: &[u8]) -> Result<DataType> {
+    let reader = StreamReader::try_new(Cursor::new(bytes), None)?;
+    Ok(reader.schema().field(0).data_type().clone())
+}
+
+/// `tag | len(a) u32 | a | b`
+fn pack(tag: &[u8], a: &[u8], b: &[u8]) -> Vec<u8> {
+    let mut out = tag.to_vec();
+    out.extend_from_slice(&(a.len() as u32).to_le_bytes());
+    out.extend_from_slice(a);
+    out.extend_from_slice(b);
+    out
+}
+
+fn unpack<'a>(tag: &[u8], buf: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+    let rest = buf.strip_prefix(tag)?;
+    let len = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+    let rest = &rest[4..];
+    Some((rest.get(..len)?, rest.get(len..)?))
+}
+
+impl engine_cluster::UdfCodec for JvmUdfCodec {
+    fn encode(&self, udf: &datafusion::logical_expr::ScalarUDF) -> Option<Vec<u8>> {
+        let any: &dyn std::any::Any = udf.inner().as_ref();
+        if let Some(java) = any.downcast_ref::<JvmScalarUdfFunction>() {
+            return Some(pack(JAVA_TAG, java.class_name.as_bytes(), &type_bytes(&java.output_type).ok()?));
+        }
+        if let Some(scala) = any.downcast_ref::<JvmScalaUdfFunction>() {
+            return Some(pack(SCALA_TAG, &type_bytes(&scala.output_type).ok()?, &scala.payload));
+        }
+        None
+    }
+
+    fn decode(&self, name: &str, payload: &[u8]) -> Option<Result<Arc<datafusion::logical_expr::ScalarUDF>>> {
+        let endpoint = bridge_endpoint();
+        let build = |udf: Result<datafusion::logical_expr::ScalarUDF>| {
+            // Start this node's bridge before the first batch arrives.
+            let check = endpoint.clone();
+            udf.and_then(|udf| {
+                block_on_bridge(async move { check_bridge(&check).await })?;
+                Ok(Arc::new(udf))
+            })
+        };
+        if let Some((class, ty)) = unpack(JAVA_TAG, payload) {
+            let udf = std::str::from_utf8(class)
+                .map_err(|e| DataFusionError::Internal(e.to_string()))
+                .and_then(|class| {
+                    Ok(datafusion::logical_expr::ScalarUDF::new_from_impl(JvmScalarUdfFunction::new(
+                        name.to_string(),
+                        class.to_string(),
+                        type_from_bytes(ty)?,
+                        endpoint.clone(),
+                    )))
+                });
+            return Some(build(udf));
+        }
+        if let Some((ty, scala)) = unpack(SCALA_TAG, payload) {
+            let udf = type_from_bytes(ty).map(|output| {
+                datafusion::logical_expr::ScalarUDF::new_from_impl(JvmScalaUdfFunction::new(
+                    name.to_string(),
+                    scala.to_vec(),
+                    output,
+                    endpoint.clone(),
+                ))
+            });
+            return Some(build(udf));
+        }
+        None
+    }
+}
+
+/// Let cluster plans carry Java/Scala UDFs (call once per process).
+pub fn register_cluster_codec() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| engine_cluster::register_udf_codec(Arc::new(JvmUdfCodec)));
+}

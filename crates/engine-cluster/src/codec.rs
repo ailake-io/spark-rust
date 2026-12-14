@@ -19,11 +19,85 @@ use datafusion::datasource::file_format::FileFormatFactory;
 use datafusion::datasource::MemTable;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
-use datafusion::logical_expr::{Extension, LogicalPlan};
+use datafusion::logical_expr::{Extension, LogicalPlan, ScalarUDF};
 use datafusion::prelude::SessionContext;
 use datafusion_proto::logical_plan::LogicalExtensionCodec;
 
 const MAGIC: &[u8] = b"SPARK-RUST-ROWS1";
+
+/// Serializes scalar UDFs that are not in every node's function registry
+/// (Java/Scala UDFs through the JVM bridge, ...), so plans using them can
+/// run on executors. Registered once per process (driver, scheduler and
+/// workers) with [`register_udf_codec`].
+pub trait UdfCodec: Send + Sync {
+    /// Payload for `udf`, or `None` when this codec does not handle it.
+    fn encode(&self, udf: &ScalarUDF) -> Option<Vec<u8>>;
+    /// The UDF named `name` back from `encode`'s payload, if it is ours.
+    fn decode(&self, name: &str, payload: &[u8]) -> Option<Result<Arc<ScalarUDF>>>;
+}
+
+static UDF_CODECS: std::sync::RwLock<Vec<Arc<dyn UdfCodec>>> = std::sync::RwLock::new(Vec::new());
+
+pub fn register_udf_codec(codec: Arc<dyn UdfCodec>) {
+    UDF_CODECS.write().expect("udf codecs lock").push(codec);
+}
+
+fn encode_udf(udf: &ScalarUDF, buf: &mut Vec<u8>) -> Result<()> {
+    for codec in UDF_CODECS.read().expect("udf codecs lock").iter() {
+        if let Some(payload) = codec.encode(udf) {
+            buf.extend_from_slice(&payload);
+            return Ok(());
+        }
+    }
+    // Built-in or registry functions travel by name.
+    Ok(())
+}
+
+fn decode_udf(name: &str, buf: &[u8]) -> Result<Arc<ScalarUDF>> {
+    for codec in UDF_CODECS.read().expect("udf codecs lock").iter() {
+        if let Some(udf) = codec.decode(name, buf) {
+            return udf;
+        }
+    }
+    Err(DataFusionError::NotImplemented(format!(
+        "function '{name}' cannot be decoded on this node (is its plugin configured?)"
+    )))
+}
+
+/// Physical plan codec: Ballista's, plus pluggable UDFs.
+#[derive(Debug, Default)]
+pub struct SparkPhysicalCodec {
+    inner: ballista_core::serde::BallistaPhysicalExtensionCodec,
+}
+
+impl datafusion_proto::physical_plan::PhysicalExtensionCodec for SparkPhysicalCodec {
+    fn try_decode(
+        &self,
+        buf: &[u8],
+        inputs: &[Arc<dyn datafusion::physical_plan::ExecutionPlan>],
+        ctx: &TaskContext,
+        converter: &dyn datafusion_proto::physical_plan::PhysicalProtoConverterExtension,
+    ) -> Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        self.inner.try_decode(buf, inputs, ctx, converter)
+    }
+
+    fn try_encode(
+        &self,
+        node: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+        buf: &mut Vec<u8>,
+        converter: &dyn datafusion_proto::physical_plan::PhysicalProtoConverterExtension,
+    ) -> Result<()> {
+        self.inner.try_encode(node, buf, converter)
+    }
+
+    fn try_decode_udf(&self, name: &str, buf: &[u8]) -> Result<Arc<ScalarUDF>> {
+        decode_udf(name, buf)
+    }
+
+    fn try_encode_udf(&self, node: &ScalarUDF, buf: &mut Vec<u8>) -> Result<()> {
+        encode_udf(node, buf)
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct SparkLogicalCodec {
@@ -95,6 +169,14 @@ impl LogicalExtensionCodec for SparkLogicalCodec {
         ctx: &TaskContext,
     ) -> Result<Arc<dyn FileFormatFactory>> {
         self.inner.try_decode_file_format(buf, ctx)
+    }
+
+    fn try_decode_udf(&self, name: &str, buf: &[u8]) -> Result<Arc<ScalarUDF>> {
+        decode_udf(name, buf)
+    }
+
+    fn try_encode_udf(&self, node: &ScalarUDF, buf: &mut Vec<u8>) -> Result<()> {
+        encode_udf(node, buf)
     }
 
     fn try_encode_file_format(
