@@ -1,9 +1,7 @@
-//! Server-side Spark Connect `MLCommand` subset: `Fit` / `Transform` /
-//! `Delete` / `CleanCache` for `LinearRegression` and
-//! `LogisticRegression`, fitted models held in a session registry keyed
-//! by `ObjectRef` id. Other estimators, transformer operators, and the
-//! remaining MLCommand variants (Write/Read/Evaluate/CreateSummary/
-//! GetModelSize) return a clear unsupported error.
+//! Server-side Spark Connect MLCommand support for native estimators,
+//! fitted-model operations, summaries, evaluation and persistence. Fitted
+//! objects are held in a session registry keyed by `ObjectRef` id; features
+//! without a local implementation return a clear unsupported error.
 
 use super::{
     ConnectError, ConnectSession, NativeQuery, connect_literal_scalar, proto,
@@ -2904,8 +2902,85 @@ impl ConnectSession {
                 };
                 Ok(param_result(ScalarValue::Int64(Some(num_features as i64)))?)
             }
+            "rank" => match &model {
+                FittedMlModel::ALS(m) => {
+                    Ok(param_result(ScalarValue::Int64(Some(m.rank() as i64)))?)
+                }
+                _ => Err(ConnectError::UnsupportedPlan(format!(
+                    "fetch method {method:?} is not supported for this model kind"
+                ))),
+            },
+            "mean" => match &model {
+                FittedMlModel::StandardScaler(m) => {
+                    json_param_result(serde_json::json!(m.means()))
+                }
+                _ => Err(ConnectError::UnsupportedPlan(format!(
+                    "fetch method {method:?} is not supported for this model kind"
+                ))),
+            },
+            "std" => match &model {
+                FittedMlModel::StandardScaler(m) => {
+                    json_param_result(serde_json::json!(m.standard_deviations()))
+                }
+                _ => Err(ConnectError::UnsupportedPlan(format!(
+                    "fetch method {method:?} is not supported for this model kind"
+                ))),
+            },
+            "maxAbs" => match &model {
+                FittedMlModel::MaxAbsScaler(m) => {
+                    json_param_result(serde_json::json!(m.max_abs()))
+                }
+                _ => Err(ConnectError::UnsupportedPlan(format!(
+                    "fetch method {method:?} is not supported for this model kind"
+                ))),
+            },
+            "labels" => match &model {
+                FittedMlModel::StringIndexer(m) => {
+                    json_param_result(serde_json::json!(m.labels()))
+                }
+                _ => Err(ConnectError::UnsupportedPlan(format!(
+                    "fetch method {method:?} is not supported for this model kind"
+                ))),
+            },
+            "weights" => match &model {
+                FittedMlModel::GaussianMixture(m) => {
+                    json_param_result(serde_json::json!(m.weights()))
+                }
+                _ => Err(ConnectError::UnsupportedPlan(format!(
+                    "fetch method {method:?} is not supported for this model kind"
+                ))),
+            },
+            "clusterCenters" => {
+                let centers = match &model {
+                    FittedMlModel::KMeans(m) => {
+                        m.centroids()
+                            .iter()
+                            .map(MlVector::to_dense)
+                            .collect::<Vec<_>>()
+                    }
+                    FittedMlModel::BisectingKMeans(m) => m
+                        .cluster_centers()
+                        .iter()
+                        .map(MlVector::to_dense)
+                        .collect::<Vec<_>>(),
+                    _ => {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "fetch method {method:?} is not supported for this model kind"
+                        )));
+                    }
+                };
+                json_param_result(serde_json::json!(centers))
+            }
+            "topicsMatrix" => match &model {
+                FittedMlModel::LDA(m) => {
+                    json_param_result(serde_json::json!(m.topics_matrix()))
+                }
+                _ => Err(ConnectError::UnsupportedPlan(format!(
+                    "fetch method {method:?} is not supported for this model kind"
+                ))),
+            },
             other => Err(ConnectError::UnsupportedPlan(format!(
-                "ML fetch method {other:?} is not supported by the native engine yet (coefficients/intercept/numClasses/numFeatures on models; summary metrics on summaries)"
+                "ML fetch method {other:?} is not supported by the native engine yet (coefficients/intercept/numClasses/numFeatures/rank/mean/std/maxAbs/labels/weights/clusterCenters/topicsMatrix on models; summary metrics on summaries)"
             ))),
         }
     }
@@ -2917,6 +2992,10 @@ fn param_result(value: ScalarValue) -> Result<proto::MlCommandResult, ConnectErr
             scalar_to_connect_literal(value)?,
         )),
     })
+}
+
+fn json_param_result(value: serde_json::Value) -> Result<proto::MlCommandResult, ConnectError> {
+    param_result(ScalarValue::Utf8(Some(value.to_string())))
 }
 
 fn model_params_proto(
