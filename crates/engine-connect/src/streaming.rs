@@ -111,6 +111,12 @@ enum SourceKind {
         relation: proto::Relation,
         emitted: usize,
     },
+    Cdc {
+        identifier: String,
+        options: HashMap<String, String>,
+        root: Option<std::path::PathBuf>,
+        last_version: Option<u64>,
+    },
 }
 
 struct WatermarkSpec {
@@ -265,9 +271,11 @@ fn detect_source(rel: &proto::Relation) -> Option<SourceKind> {
             }
         }
         Some(proto::relation::RelType::RelationChanges(changes)) if changes.is_streaming => {
-            Some(SourceKind::TableSnapshot {
-                relation: rel.clone(),
-                emitted: 0,
+            Some(SourceKind::Cdc {
+                identifier: changes.unparsed_identifier.clone(),
+                options: changes.options.clone(),
+                root: None,
+                last_version: None,
             })
         }
         Some(proto::relation::RelType::Project(p)) => {
@@ -1190,6 +1198,30 @@ async fn collect_trigger(
             let slice = batch.slice(*emitted, total - *emitted);
             *emitted = total;
             Ok((vec![slice], false))
+        }
+        SourceKind::Cdc {
+            identifier,
+            options,
+            root,
+            last_version,
+        } => {
+            if root.is_none() {
+                *root = Some(session.resolve_changes_root(identifier)?);
+            }
+            let root_path = root.clone().expect("resolved above");
+            let mut cdf_options = crate::parse_cdf_options(options)?;
+            if let Some(last) = *last_version {
+                cdf_options.start_version = Some(last + 1);
+                cdf_options.start_ts_ms = None;
+            }
+            let (_schema, batches, latest) = session
+                .sql
+                .read_delta_cdf(&root_path.to_string_lossy(), &cdf_options)
+                .await
+                .map_err(ConnectError::Sql)?;
+            *last_version = Some(latest);
+            let exhausted = batches.iter().map(|b| b.num_rows()).sum::<usize>() == 0;
+            Ok((batches, exhausted))
         }
     }
 }

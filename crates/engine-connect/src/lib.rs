@@ -359,6 +359,105 @@ fn apply_udtf_projection(
     Ok(RecordBatch::try_new(schema, columns)?)
 }
 
+fn parse_cdf_options(
+    options: &std::collections::HashMap<String, String>,
+) -> Result<engine_sql::DeltaCdfOptions, ConnectError> {
+    let get = |key: &str| {
+        options
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.clone())
+    };
+    if let Some(mode) = get("deduplicationMode") {
+        if !mode.eq_ignore_ascii_case("none") {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "changes() deduplicationMode {mode:?} is not supported by the native engine yet (none only)"
+            )));
+        }
+    }
+    let parse_version = |value: Option<String>| -> Result<Option<u64>, ConnectError> {
+        match value {
+            None => Ok(None),
+            Some(text) => text.trim().parse::<u64>().map(Some).map_err(|_| {
+                ConnectError::UnsupportedPlan(format!("invalid CDC version {text:?}"))
+            }),
+        }
+    };
+    let parse_ts = |value: Option<String>| -> Result<Option<i64>, ConnectError> {
+        match value {
+            None => Ok(None),
+            Some(text) => parse_iso8601_or_epoch_ms(&text).map(Some).ok_or_else(|| {
+                ConnectError::UnsupportedPlan(format!("invalid CDC timestamp {text:?}"))
+            }),
+        }
+    };
+    Ok(engine_sql::DeltaCdfOptions {
+        start_version: parse_version(get("startingVersion"))?,
+        end_version: parse_version(get("endingVersion"))?,
+        start_ts_ms: parse_ts(get("startingTimestamp"))?,
+        end_ts_ms: parse_ts(get("endingTimestamp"))?,
+    })
+}
+
+fn parse_iso8601_or_epoch_ms(text: &str) -> Option<i64> {
+    let trimmed = text.trim();
+    if let Ok(ms) = trimmed.parse::<i64>() {
+        return Some(ms);
+    }
+    // Minimal ISO-8601: YYYY-MM-DD[ T]HH:MM:SS(.sss)?(Z|+HH:MM|-HH:MM)?
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 19 {
+        return None;
+    }
+    let num = |start: usize, len: usize| -> Option<i64> {
+        trimmed.get(start..start + len)?.parse().ok()
+    };
+    let year = num(0, 4)?;
+    if bytes[4] != b'-' {
+        return None;
+    }
+    let month = num(5, 2)?;
+    let day = num(8, 2)?;
+    let hour = num(11, 2)?;
+    let minute = num(14, 2)?;
+    let second = num(17, 2)?;
+    let mut millis: i64 = 0;
+    let mut idx = 19;
+    if bytes.get(19) == Some(&b'.') {
+        let start = 20;
+        let mut end = start;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        let frac = &trimmed[start..end];
+        let padded = format!("{frac:0<3}");
+        millis = padded[..3].parse().ok()?;
+        idx = end;
+    }
+    let mut offset_ms: i64 = 0;
+    match bytes.get(idx) {
+        None | Some(b'Z') | Some(b'z') => {}
+        Some(sign @ (b'+' | b'-')) => {
+            let off_hours: i64 = num(idx + 1, 2)?;
+            let off_mins: i64 = num(idx + 4, 2)?;
+            offset_ms = (off_hours * 3600 + off_mins * 60) * 1000;
+            if *sign == b'-' {
+                offset_ms = -offset_ms;
+            }
+        }
+        _ => return None,
+    }
+    // days-from-civil (Howard Hinnant)
+    let y_adj = if month <= 2 { year - 1 } else { year };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = y_adj - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(((days * 86400 + hour * 3600 + minute * 60 + second) * 1000) + millis - offset_ms)
+}
+
 impl ConnectSession {
     pub fn new() -> Self {
         Self {
@@ -707,6 +806,18 @@ impl ConnectSession {
         let schema = query.arrow_schema();
         let batches = query.collect().await?;
         let row_count = batches.iter().map(|batch| batch.num_rows() as i64).sum();
+        // Spark Connect clients validate that each ArrowBatch response
+        // stream contains exactly row_count rows in a single record
+        // batch; coalesce multi-batch results (e.g. MemTable scans
+        // returning many small batches) before encoding.
+        let batches = if batches.len() > 1 {
+            vec![
+                datafusion::arrow::compute::concat_batches(&schema, &batches)
+                    .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?,
+            ]
+        } else {
+            batches
+        };
         let data = encode_batches(schema.as_ref(), &batches)?;
         Ok((data, row_count, Vec::new()))
     }
@@ -2263,7 +2374,7 @@ impl ConnectSession {
             // same interception (the subquery text is strictly smaller).
             let query = match Box::pin(session.try_run_registered_udtf_sql(sql)).await? {
                 Some(nested) => nested,
-                None => session.sql.sql(sql).await.map_err(ConnectError::Sql)?,
+                None => session.sql.sql(sql).await.map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?,
             };
             let schema = query.arrow_schema();
             let batches = query.collect().await.map_err(ConnectError::Sql)?;
@@ -5633,6 +5744,37 @@ impl ConnectSession {
             .map_err(ConnectError::Sql)
     }
 
+    pub(crate) fn resolve_changes_root(
+        &self,
+        identifier: &str,
+    ) -> Result<std::path::PathBuf, ConnectError> {
+        let trimmed = identifier.trim();
+        if trimmed.contains('/') || trimmed.contains('\\') {
+            let path = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+            return Ok(std::path::PathBuf::from(path));
+        }
+        let (database, name) =
+            catalog::parse_table_identifier(trimmed, &self.current_database()?)?;
+        let table = self
+            .catalog_table(&database, &name)?
+            .ok_or_else(|| Self::catalog_object_not_found(trimmed, None))?;
+        Ok(table.location)
+    }
+
+    async fn plan_relation_changes(
+        &self,
+        changes: &proto::RelationChanges,
+    ) -> Result<NativeQuery, ConnectError> {
+        let root = self.resolve_changes_root(&changes.unparsed_identifier)?;
+        let options = parse_cdf_options(&changes.options)?;
+        let (schema, batches, _latest) = self
+            .sql
+            .read_delta_cdf(&root.to_string_lossy(), &options)
+            .await
+            .map_err(ConnectError::Sql)?;
+        Ok(self.sql.read_batches(schema, vec![batches])?)
+    }
+
     async fn read_jdbc(
         &self,
         source: &proto::read::DataSource,
@@ -6739,6 +6881,9 @@ impl ConnectSession {
                         "Read relation has no source".into(),
                     )),
                 },
+                Some(proto::relation::RelType::RelationChanges(changes)) => {
+                    self.plan_relation_changes(changes).await
+                }
                 Some(proto::relation::RelType::MlRelation(ml)) => match ml.ml_type.as_ref() {
                     Some(proto::ml_relation::MlType::Transform(transform)) => {
                         self.ml_transform_query(transform).await
@@ -7575,7 +7720,7 @@ impl ConnectSession {
                                 expressions.push(
                                     input
                                         .parse_sql_expr(&expression.expression)
-                                        .map_err(ConnectError::Sql)?,
+                                        .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?,
                                 );
                             }
                             _ => expressions.push(connect_project_expression(
@@ -8033,7 +8178,7 @@ impl ConnectSession {
                                     column().is_null(),
                                     new_value
                                         .cast_to(field.data_type())
-                                        .map_err(ConnectError::Sql)?,
+                                        .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?,
                                 )
                             } else if matches!(
                                 &old_value,
@@ -8088,7 +8233,7 @@ impl ConnectSession {
                                     column().eq(lit(old_value)),
                                     new_value
                                         .cast_to(field.data_type())
-                                        .map_err(ConnectError::Sql)?,
+                                        .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?,
                                 )
                             };
                             builder = Some(match builder.take() {
@@ -12578,7 +12723,7 @@ fn connect_window_expression(
                 let offset = match &arguments[1] {
                     Expr::Literal(value, _) => value
                         .cast_to(&ArrowDataType::Int64)
-                        .map_err(ConnectError::Sql)?,
+                        .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?,
                     other => {
                         return Err(ConnectError::UnsupportedPlan(format!(
                             "nth_value offset must be a positive integer literal, got {other}"
@@ -12693,7 +12838,7 @@ fn connect_window_expression(
                 order.expr.as_ref(),
                 &datafusion_schema,
             )
-            .map_err(ConnectError::Sql)?,
+            .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?,
         )
     } else {
         None

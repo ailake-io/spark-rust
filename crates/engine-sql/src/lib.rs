@@ -90,6 +90,7 @@ mod spark_date_arithmetic;
 mod spark_date_part;
 mod spark_decimal_double;
 mod spark_delta;
+pub use spark_delta::DeltaCdfOptions;
 mod spark_dialect;
 mod spark_division;
 mod spark_extract_rewrite;
@@ -18654,6 +18655,15 @@ impl NativeSession {
     }
 
     /// Read a Delta Lake table directory (log replay + active parquet files).
+    /// Read Delta Change Data Feed rows for a version/timestamp range.
+    pub async fn read_delta_cdf(
+        &self,
+        path: &str,
+        options: &spark_delta::DeltaCdfOptions,
+    ) -> Result<(SchemaRef, Vec<RecordBatch>, u64)> {
+        spark_delta::read_delta_cdf(&self.context, std::path::Path::new(path), options).await
+    }
+
     pub async fn read_delta(&self, path: &str) -> Result<NativeQuery> {
         let (schema, batches) =
             spark_delta::read_delta_table(&self.context, std::path::Path::new(path)).await?;

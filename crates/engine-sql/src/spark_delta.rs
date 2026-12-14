@@ -1182,3 +1182,386 @@ pub(crate) async fn write_delta_table(
         "cannot commit Delta log after retries".into(),
     ))
 }
+
+// ---------------------------------------------------------------------------
+// Change Data Feed (Spark `changes()` / CDC streaming source): replay log
+// actions in a version range, emitting inserted/deleted rows tagged with
+// _change_type/_commit_version/_commit_timestamp. `cdc` actions (written
+// by Spark Delta with CDF enabled) already carry those columns and are
+// passed through. Updates written as remove+add pairs appear as
+// delete+insert (Spark's update_preimage/postimage pairing requires CDF
+// cdc files, which are honored when present).
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+pub struct DeltaCdfOptions {
+    pub start_version: Option<u64>,
+    pub end_version: Option<u64>,
+    pub start_ts_ms: Option<i64>,
+    pub end_ts_ms: Option<i64>,
+}
+
+struct CdfFileAction {
+    kind: &'static str,
+    path: String,
+    partition_values: HashMap<String, Option<String>>,
+}
+
+pub(crate) async fn read_delta_cdf(
+    context: &SessionContext,
+    root: &Path,
+    options: &DeltaCdfOptions,
+) -> Result<(SchemaRef, Vec<RecordBatch>, u64)> {
+    use datafusion::arrow::array::{ArrayRef as CDFArrayRef, StringArray, TimestampMicrosecondArray};
+    use datafusion::arrow::datatypes::{Field as CDFField, TimeUnit};
+
+    let log_dir = root.join("_delta_log");
+    let mut json_logs: Vec<(u64, PathBuf)> = Vec::new();
+    let mut checkpoints: Vec<(u64, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(&log_dir).map_err(|error| {
+        DataFusionError::Execution(format!(
+            "cannot read Delta log {}: {error}",
+            log_dir.display()
+        ))
+    })? {
+        let entry = entry.map_err(|error| {
+            DataFusionError::Execution(format!("cannot read Delta log entry: {error}"))
+        })?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".crc") {
+            continue;
+        }
+        if let Some((version, kind)) = parse_log_version(&name) {
+            match kind {
+                LogKind::Json => json_logs.push((version, entry.path())),
+                LogKind::Checkpoint => checkpoints.push((version, entry.path())),
+            }
+        }
+    }
+    json_logs.sort();
+    checkpoints.sort();
+    let latest_version = json_logs
+        .iter()
+        .map(|(version, _)| *version)
+        .chain(checkpoints.iter().map(|(version, _)| *version))
+        .max()
+        .unwrap_or(0);
+    let end_version = options.end_version.unwrap_or(latest_version).min(latest_version.max(end_or_zero(options.end_version)));
+    let start_version = options.start_version.unwrap_or(0);
+
+    // Target schema at end_version: replay metadata actions in order.
+    let mut schema_string: Option<String> = None;
+    let mut partition_columns: Vec<String> = Vec::new();
+    let mut apply_metadata = |value: &serde_json::Value, schema_string: &mut Option<String>, partition_columns: &mut Vec<String>| {
+        if let Some(text) = value
+            .pointer("/metaData/schemaString")
+            .and_then(|v| v.as_str())
+        {
+            *schema_string = Some(text.to_string());
+        }
+        if let Some(parts) = value
+            .pointer("/metaData/partitionColumns")
+            .and_then(|v| v.as_array())
+        {
+            *partition_columns = parts
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+        }
+    };
+    if let Some((checkpoint_version, checkpoint_path)) = checkpoints
+        .iter()
+        .filter(|(version, _)| *version <= end_version)
+        .last()
+    {
+        let checkpoint = read_checkpoint_actions(context, checkpoint_path).await?;
+        if let Some(metadata) = &checkpoint.metadata {
+            apply_metadata(metadata, &mut schema_string, &mut partition_columns);
+        }
+        let _ = checkpoint_version;
+    }
+    for (version, path) in &json_logs {
+        if *version > end_version {
+            break;
+        }
+        let text = std::fs::read_to_string(path).map_err(|error| {
+            DataFusionError::Execution(format!("cannot read Delta log {}: {error}", path.display()))
+        })?;
+        for line in text.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let value: serde_json::Value = serde_json::from_str(line).map_err(|error| {
+                DataFusionError::Execution(format!("invalid Delta log action: {error}"))
+            })?;
+            apply_metadata(&value, &mut schema_string, &mut partition_columns);
+        }
+    }
+    let schema_string = schema_string.ok_or_else(|| {
+        DataFusionError::Plan("Delta table has no metadata schema".into())
+    })?;
+    let data_schema = delta_schema_from_string(&schema_string)?;
+    let mut target_fields: Vec<CDFField> = data_schema.fields().iter().map(|f| (**f).clone()).collect();
+    target_fields.push(CDFField::new("_change_type", DataType::Utf8, false));
+    target_fields.push(CDFField::new("_commit_version", DataType::Utf8, false));
+    target_fields.push(CDFField::new(
+        "_commit_timestamp",
+        DataType::Timestamp(TimeUnit::Microsecond, None),
+        true,
+    ));
+    let target_schema = Arc::new(Schema::new(target_fields));
+
+    let in_range = |version: u64, ts_ms: Option<i64>| -> bool {
+        if version < start_version || version > end_version {
+            return false;
+        }
+        if let (Some(start), Some(ts)) = (options.start_ts_ms, ts_ms) {
+            if ts < start {
+                return false;
+            }
+        }
+        if let (Some(end), Some(ts)) = (options.end_ts_ms, ts_ms) {
+            if ts > end {
+                return false;
+            }
+        }
+        true
+    };
+
+    let mut batches: Vec<RecordBatch> = Vec::new();
+
+    // Checkpoint adds surface as inserts at the checkpoint version.
+    if let Some((checkpoint_version, checkpoint_path)) = checkpoints
+        .iter()
+        .filter(|(version, _)| *version <= end_version)
+        .last()
+        .cloned()
+    {
+        if in_range(checkpoint_version, None) {
+            let checkpoint = read_checkpoint_actions(context, &checkpoint_path).await?;
+            for (relative_path, partition_values) in &checkpoint.adds {
+                let rows = read_cdf_file(
+                    context,
+                    root,
+                    relative_path,
+                    partition_values,
+                    &data_schema,
+                    &partition_columns,
+                    "insert",
+                    checkpoint_version,
+                    None,
+                )
+                .await?;
+                batches.extend(rows);
+            }
+        }
+    }
+
+    let json_start_version = checkpoints
+        .iter()
+        .map(|(version, _)| *version)
+        .max()
+        .map(|v| v + 1)
+        .unwrap_or(0);
+    for (version, path) in &json_logs {
+        if *version > end_version {
+            break;
+        }
+        if *version < json_start_version {
+            continue;
+        }
+        let text = std::fs::read_to_string(path).map_err(|error| {
+            DataFusionError::Execution(format!("cannot read Delta log {}: {error}", path.display()))
+        })?;
+        let mut commit_ts: Option<i64> = None;
+        let mut actions: Vec<CdfFileAction> = Vec::new();
+        for line in text.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let value: serde_json::Value = serde_json::from_str(line).map_err(|error| {
+                DataFusionError::Execution(format!("invalid Delta log action: {error}"))
+            })?;
+            if let Some(ts) = value
+                .pointer("/commitInfo/timestamp")
+                .and_then(|v| v.as_i64())
+            {
+                commit_ts = Some(ts);
+            }
+            for (key, kind) in [("add", "insert"), ("remove", "delete"), ("cdc", "cdc")] {
+                if let Some(action) = value.get(key) {
+                    let path = action
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let partition_values = action
+                        .get("partitionValues")
+                        .map(partition_map_from_json)
+                        .unwrap_or_default();
+                    actions.push(CdfFileAction {
+                        kind,
+                        path,
+                        partition_values,
+                    });
+                }
+            }
+        }
+        if !in_range(*version, commit_ts) {
+            continue;
+        }
+        for action in actions {
+            let rows = read_cdf_file(
+                context,
+                root,
+                &action.path,
+                &action.partition_values,
+                &data_schema,
+                &partition_columns,
+                action.kind,
+                *version,
+                commit_ts,
+            )
+            .await?;
+            batches.extend(rows);
+        }
+    }
+    Ok((target_schema, batches, latest_version))
+}
+
+fn end_or_zero(end: Option<u64>) -> u64 {
+    end.unwrap_or(0)
+}
+
+async fn read_cdf_file(
+    context: &SessionContext,
+    root: &Path,
+    relative_path: &str,
+    partition_values: &HashMap<String, Option<String>>,
+    data_schema: &SchemaRef,
+    partition_columns: &[String],
+    kind: &str,
+    version: u64,
+    commit_ts_ms: Option<i64>,
+) -> Result<Vec<RecordBatch>> {
+    use datafusion::arrow::array::{ArrayRef, StringArray, TimestampMicrosecondArray};
+    use datafusion::arrow::compute::concat_batches;
+    let decoded_path = urlencoding_decode(relative_path);
+    let file_path = root.join(&decoded_path);
+    if kind == "delete" && !file_path.exists() {
+        // Physically removed data files cannot resurrect deleted rows.
+        return Ok(Vec::new());
+    }
+    let file_batches = context
+        .read_parquet(file_path.to_string_lossy().as_ref(), Default::default())
+        .await?
+        .collect()
+        .await?;
+    let mut out = Vec::new();
+    for batch in &file_batches {
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(data_schema.fields().len() + 3);
+        for field in data_schema.fields() {
+            let name = field.name();
+            if partition_columns.iter().any(|column| column == name) {
+                let scalar = partition_value_scalar(
+                    partition_values.get(name).and_then(|v| v.as_deref()),
+                    field.data_type(),
+                )?;
+                columns.push(ScalarValue::iter_to_array(std::iter::repeat_n(
+                    scalar,
+                    batch.num_rows(),
+                ))?);
+                continue;
+            }
+            match batch.schema().index_of(name) {
+                Ok(index) => {
+                    let column = batch.column(index);
+                    columns.push(if column.data_type() == field.data_type() {
+                        column.clone()
+                    } else {
+                        cast(column, field.data_type())?
+                    });
+                }
+                Err(_) => {
+                    let null_scalar = ScalarValue::Null.cast_to(field.data_type())?;
+                    columns.push(ScalarValue::iter_to_array(std::iter::repeat_n(
+                        null_scalar,
+                        batch.num_rows(),
+                    ))?);
+                }
+            }
+        }
+        let (change_type, commit_version, commit_ts) = if kind == "cdc" {
+            let from_file = |col: &str| batch.schema().index_of(col).ok();
+            let read_str = |col: &str| -> Option<Vec<Option<String>>> {
+                from_file(col).map(|idx| {
+                    batch
+                        .column(idx)
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .map(|arr| (0..arr.len()).map(|i| if arr.is_null(i) { None } else { Some(arr.value(i).to_string()) }).collect())
+                        .unwrap_or_default()
+                })
+            };
+            let types = read_str("_change_type");
+            let versions = read_str("_commit_version");
+            let make = |values: &Option<Vec<Option<String>>>, fallback: &str, rows: usize| -> ArrayRef {
+                match values {
+                    Some(values) if values.len() == rows => {
+                        Arc::new(StringArray::from(
+                            values.iter().map(|v| v.as_deref()).collect::<Vec<_>>(),
+                        )) as ArrayRef
+                    }
+                    _ => Arc::new(StringArray::from(vec![fallback; rows])) as ArrayRef,
+                }
+            };
+            let ts_col: Option<ArrayRef> = from_file("_commit_timestamp").map(|idx| batch.column(idx).clone());
+            (
+                make(&types, "insert", batch.num_rows()),
+                make(&versions, &version.to_string(), batch.num_rows()),
+                ts_col,
+            )
+        } else {
+            (
+                Arc::new(StringArray::from(vec![kind; batch.num_rows()])) as ArrayRef,
+                Arc::new(StringArray::from(vec![version.to_string(); batch.num_rows()])) as ArrayRef,
+                None::<ArrayRef>,
+            )
+        };
+        columns.push(change_type);
+        columns.push(commit_version);
+        match commit_ts {
+            Some(existing) => columns.push(existing),
+            None => {
+                let scalar = match commit_ts_ms {
+                    Some(ts) => ScalarValue::TimestampMicrosecond(Some(ts * 1000), None),
+                    None => ScalarValue::TimestampMicrosecond(None, None),
+                };
+                columns.push(ScalarValue::iter_to_array(std::iter::repeat_n(
+                    scalar,
+                    batch.num_rows(),
+                ))?);
+            }
+        }
+        let mut target_fields_data: Vec<datafusion::arrow::datatypes::Field> =
+            data_schema.fields().iter().map(|f| (**f).clone()).collect();
+        target_fields_data.push(datafusion::arrow::datatypes::Field::new(
+            "_change_type",
+            DataType::Utf8,
+            false,
+        ));
+        target_fields_data.push(datafusion::arrow::datatypes::Field::new(
+            "_commit_version",
+            DataType::Utf8,
+            false,
+        ));
+        target_fields_data.push(datafusion::arrow::datatypes::Field::new(
+            "_commit_timestamp",
+            DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None),
+            true,
+        ));
+        let target_schema = Arc::new(Schema::new(target_fields_data));
+        out.push(RecordBatch::try_new(target_schema, columns)?);
+    }
+    Ok(out)
+}
