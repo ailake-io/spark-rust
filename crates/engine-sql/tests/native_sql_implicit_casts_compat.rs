@@ -1,0 +1,49 @@
+//! Spark 4.3.0 implicit input casts for built-ins (values from Spark 4.3.0,
+//! spark-shell local[1]).
+
+use datafusion::arrow::util::display::array_value_to_string;
+use engine_sql::NativeSession;
+
+async fn value(sql: &str) -> Result<String, String> {
+    let batches = NativeSession::new()
+        .sql(sql)
+        .await
+        .map_err(|error| error.to_string())?
+        .collect()
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(array_value_to_string(batches[0].column(0), 0).unwrap())
+}
+
+#[tokio::test]
+async fn builtins_cast_inputs_like_spark() {
+    for (sql, expected) in [
+        ("SELECT sqrt('2')", "1.4142135623730951"),
+        ("SELECT atan2('2', '2')", "0.7853981633974483"),
+        ("SELECT ceil('2')", "2"),
+        ("SELECT factorial(2.5D)", "2"),
+        ("SELECT bin('2')", "10"),
+        ("SELECT lower(123)", "123"),
+        ("SELECT upper(X'6162')", "AB"),
+        ("SELECT hex(true)", "74727565"),
+        ("SELECT unhex(2L)", "02"),
+        ("SELECT substring_index(123, 123, 123)", "123"),
+        ("SELECT ln(-3)", ""),
+        ("SELECT log(-3, -3)", ""),
+        ("SELECT isnan(NULL)", "false"),
+        ("SELECT validate_utf8(123)", "123"),
+    ] {
+        assert_eq!(value(sql).await.as_deref(), Ok(expected), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn booleans_are_not_numbers() {
+    for sql in [
+        "SELECT sqrt(true)",
+        "SELECT factorial(true)",
+        "SELECT bin(true)",
+    ] {
+        assert!(value(sql).await.is_err(), "{sql} must fail like Spark");
+    }
+}

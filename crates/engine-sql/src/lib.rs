@@ -126,6 +126,7 @@ mod spark_top_k;
 mod spark_typeof;
 mod spark_unix_timestamp;
 mod spark_values_rewrite;
+mod spark_implicit_casts;
 mod spark_variant;
 mod spark_variant_rewrite;
 mod spark_xml;
@@ -18238,6 +18239,8 @@ impl NativeSession {
                 .clone()
                 .with_aliases(["every"]),
         );
+        // Last: wraps the final definition of each function it covers.
+        spark_implicit_casts::wrap_registered(&context);
         Self {
             context,
             case_sensitive,
