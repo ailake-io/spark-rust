@@ -4,6 +4,7 @@ members = [
     "crates/engine-core",
     "crates/engine-cluster",
     "crates/engine-connect",
+    "crates/engine-platform",
     "crates/engine-graph",
     "crates/engine-ml",
     "crates/engine-rdd",

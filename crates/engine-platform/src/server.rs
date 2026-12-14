@@ -1,0 +1,198 @@
+//! The master's HTTP server: web UI, Unity Catalog, Jobs, Pipelines and
+//! Ingestion APIs on one port (default 8080, like Spark's master UI).
+//!
+//! With `token` set every API call needs `Authorization: Bearer <token>`
+//! (the UI asks for it once and keeps it in the browser session).
+
+use std::sync::Arc;
+
+use axum::extract::{Request, State};
+use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use serde_json::{json, Value};
+
+use crate::ingest::Ingestions;
+use crate::jobs::Jobs;
+use crate::pipelines::Pipelines;
+use crate::uc::UnityCatalog;
+
+/// What the master knows about the cluster.
+#[async_trait::async_trait]
+pub trait ClusterInfo: Send + Sync {
+    /// Workers: id, host, ports, cores, last heartbeat, status.
+    async fn workers(&self) -> Value;
+    /// Distributed queries: id, name, status, stages, times.
+    async fn queries(&self) -> Value;
+    /// Master URL, versions, uptime.
+    fn summary(&self) -> Value;
+}
+
+#[derive(Clone)]
+pub struct Platform {
+    pub cluster: Option<Arc<dyn ClusterInfo>>,
+    pub uc: Option<UnityCatalog>,
+    pub jobs: Option<Jobs>,
+    pub pipelines: Option<Pipelines>,
+    pub ingestions: Option<Ingestions>,
+    pub token: Option<String>,
+}
+
+pub fn router(platform: Platform) -> Router {
+    let mut api: Router = Router::new()
+        .route("/api/ui/overview", get(overview))
+        .route("/api/ui/workers", get(workers))
+        .route("/api/ui/queries", get(queries))
+        .with_state(platform.clone());
+    if let Some(uc) = platform.uc.clone() {
+        api = api.nest(
+            "/api/2.1/unity-catalog",
+            crate::uc::router(uc.clone()).merge(effective_permissions(uc)),
+        );
+    }
+    if let Some(jobs) = platform.jobs.clone() {
+        api = api.nest("/api/2.2/jobs", crate::jobs::router(jobs));
+    }
+    if let Some(pipelines) = platform.pipelines.clone() {
+        api = api.nest("/api/2.0/pipelines", crate::pipelines::router(pipelines));
+    }
+    if let Some(ingestions) = platform.ingestions.clone() {
+        api = api.nest("/api/2.0/ingestion", crate::ingest::router(ingestions));
+    }
+    let api = api.layer(middleware::from_fn_with_state(platform.token.clone(), require_token));
+    Router::new()
+        .route("/", get(|| async { Html(crate::ui::INDEX_HTML) }))
+        .route("/health", get(|| async { "ok" }))
+        .merge(api)
+}
+
+/// Extra Unity Catalog routes used by remote sessions.
+fn effective_permissions(uc: UnityCatalog) -> Router {
+    use axum::extract::{Path, Query};
+    #[derive(serde::Deserialize)]
+    struct Who {
+        principal: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Lineage {
+        sources: Vec<String>,
+        target: String,
+        by: String,
+    }
+    let read = uc.clone();
+    Router::new()
+        .route(
+            "/effective-permissions/table/{full_name}",
+            get(move |Path(name): Path<String>, Query(who): Query<Who>| {
+                let uc = read.clone();
+                async move {
+                    let privileges: Vec<&str> = ["SELECT", "MODIFY"]
+                        .into_iter()
+                        .filter(|p| uc.has_table_privilege(&who.principal, &name, p))
+                        .collect();
+                    Json(json!({ "privileges": privileges }))
+                }
+            }),
+        )
+        .route(
+            "/lineage",
+            axum::routing::post(move |Json(event): Json<Lineage>| {
+                let uc = uc.clone();
+                async move {
+                    uc.record_lineage(event.sources, event.target, event.by);
+                    Json(json!({}))
+                }
+            }),
+        )
+}
+
+async fn require_token(
+    State(token): State<Option<String>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(token) = token else {
+        return next.run(request).await;
+    };
+    let given = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    // Constant-time comparison of the shared secret.
+    let ok = given.is_some_and(|g| {
+        g.len() == token.len()
+            && g.bytes().zip(token.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+    });
+    if ok {
+        next.run(request).await
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error_code": "UNAUTHENTICATED", "message": "missing or invalid bearer token"})),
+        )
+            .into_response()
+    }
+}
+
+async fn overview(State(p): State<Platform>) -> Json<Value> {
+    let cluster = p.cluster.as_ref().map(|c| c.summary()).unwrap_or(json!(null));
+    let workers = match &p.cluster {
+        Some(c) => c.workers().await,
+        None => json!([]),
+    };
+    let jobs = p.jobs.as_ref().map(|j| {
+        let list = j.list();
+        let runs = j.runs(None);
+        let next: Vec<Value> = list
+            .iter()
+            .filter_map(|job| j.next_fire(job).map(|t| json!({"job_id": job.job_id, "name": job.settings.name, "next_run_time": t})))
+            .collect();
+        json!({
+            "count": list.len(),
+            "active_runs": runs.iter().filter(|r| matches!(r.state.life_cycle_state.as_str(), "QUEUED" | "RUNNING")).count(),
+            "failed_runs": runs.iter().take(100).filter(|r| r.state.result_state.as_deref() == Some("FAILED")).count(),
+            "upcoming": next,
+        })
+    });
+    let uc = p.uc.as_ref().map(|uc| {
+        let catalogs = uc.list_catalogs();
+        json!({"catalogs": catalogs.len()})
+    });
+    Json(json!({
+        "cluster": cluster,
+        "workers": workers,
+        "jobs": jobs,
+        "unity_catalog": uc,
+        "pipelines": p.pipelines.as_ref().map(|x| x.list().len()),
+        "ingestions": p.ingestions.as_ref().map(|x| x.list().len()),
+    }))
+}
+
+async fn workers(State(p): State<Platform>) -> Json<Value> {
+    Json(match &p.cluster {
+        Some(c) => c.workers().await,
+        None => json!([]),
+    })
+}
+
+async fn queries(State(p): State<Platform>) -> Json<Value> {
+    Json(match &p.cluster {
+        Some(c) => c.queries().await,
+        None => json!([]),
+    })
+}
+
+/// Serve `platform` on `addr` until `shutdown`.
+pub async fn serve(
+    platform: Platform,
+    addr: std::net::SocketAddr,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, router(platform))
+        .with_graceful_shutdown(shutdown)
+        .await
+}

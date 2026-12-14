@@ -14,7 +14,9 @@ use ballista_core::registry::BallistaFunctionRegistry;
 use ballista_executor::executor_process::{start_executor_process, ExecutorProcessConfig};
 use ballista_scheduler::cluster::BallistaCluster;
 use ballista_scheduler::config::SchedulerConfig;
-use ballista_scheduler::scheduler_process::start_server_with_shutdown;
+use ballista_scheduler::scheduler_process::{create_scheduler, start_grpc_service};
+use ballista_scheduler::scheduler_server::SchedulerServer;
+use datafusion_proto::protobuf::{LogicalPlanNode, PhysicalPlanNode};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::prelude::SessionConfig;
@@ -101,13 +103,17 @@ pub fn attach(session: &mut NativeSession, master: &str) -> Result<()> {
 
 /// Run a scheduler on `addr` until Ctrl+C/SIGTERM.
 pub async fn run_master(addr: SocketAddr) -> Result<()> {
-    run_master_until(addr, ballista_core::utils::shutdown_signal).await
+    run_master_until(addr, ballista_core::utils::shutdown_signal, |_| {}).await
 }
 
-/// Run a scheduler on `addr` until `shutdown` completes.
+/// Run a scheduler on `addr` until `shutdown` completes; `on_start` gets a
+/// live view of the cluster (for the web UI) once the scheduler is up.
+/// On shutdown the scheduler drains: running queries finish, new ones are
+/// refused.
 pub async fn run_master_until<F: std::future::Future>(
     addr: SocketAddr,
     shutdown: impl FnMut() -> F,
+    on_start: impl FnOnce(ClusterView),
 ) -> Result<()> {
     let mut config = SchedulerConfig::default()
         .with_hostname(addr.ip().to_string())
@@ -115,10 +121,122 @@ pub async fn run_master_until<F: std::future::Future>(
         .with_override_session_builder(Arc::new(|config| Ok(spark_state(Some(config)))))
         .with_override_config_producer(Arc::new(|| spark_state(None).config().clone()));
     config.override_logical_codec = Some(Arc::new(codec::SparkLogicalCodec::default()));
+    config.validate().map_err(external)?;
+    let grace = std::time::Duration::from_secs(config.graceful_shutdown_timeout_seconds);
     let cluster = BallistaCluster::new_from_config(&config).await.map_err(external)?;
-    start_server_with_shutdown(cluster, addr, Arc::new(config), shutdown)
+    let scheduler = create_scheduler::<LogicalPlanNode, PhysicalPlanNode>(cluster, Arc::new(config))
         .await
-        .map_err(external)
+        .map_err(external)?;
+    on_start(ClusterView {
+        scheduler: scheduler.clone(),
+        started_at: std::time::SystemTime::now(),
+        address: addr,
+    });
+    ballista_core::utils::serve_until_shutdown(
+        start_grpc_service(addr, scheduler.clone()),
+        shutdown,
+        || {
+            scheduler.start_draining();
+            ballista_core::utils::wait_until_idle(|| scheduler.active_job_number())
+        },
+        || scheduler.trigger_shutdown(),
+        grace,
+    )
+    .await
+    .map_err(external)
+}
+
+/// Read-only view of a running scheduler.
+#[derive(Clone)]
+pub struct ClusterView {
+    scheduler: SchedulerServer<LogicalPlanNode, PhysicalPlanNode>,
+    pub started_at: std::time::SystemTime,
+    pub address: SocketAddr,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorkerInfo {
+    pub id: String,
+    pub host: String,
+    pub port: u16,
+    pub cores: u32,
+    /// Unix seconds of the last heartbeat.
+    pub last_heartbeat: Option<u64>,
+    /// `ALIVE` (heartbeat in the last minute) or `LOST`.
+    pub status: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct QueryInfo {
+    pub id: String,
+    pub name: String,
+    /// `QUEUED`, `RUNNING`, `FAILED`, `SUCCESSFUL`.
+    pub status: String,
+    pub stages: usize,
+    pub completed_stages: usize,
+    /// Unix milliseconds.
+    pub start_time: u64,
+    pub end_time: u64,
+}
+
+impl ClusterView {
+    pub async fn workers(&self) -> Result<Vec<WorkerInfo>> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or_default();
+        let states = self
+            .scheduler
+            .state
+            .executor_manager
+            .get_executors_state()
+            .await
+            .map_err(external)?;
+        Ok(states
+            .into_iter()
+            .map(|(meta, heartbeat, _)| {
+                let last = heartbeat.map(|d| d.as_secs());
+                WorkerInfo {
+                    id: meta.id,
+                    host: meta.host,
+                    port: meta.port,
+                    cores: meta.specification.vcores,
+                    last_heartbeat: last,
+                    status: if last.is_some_and(|t| now.saturating_sub(t) < 60) { "ALIVE" } else { "LOST" }.into(),
+                }
+            })
+            .collect())
+    }
+
+    pub async fn queries(&self) -> Result<Vec<QueryInfo>> {
+        use ballista_core::serde::protobuf::job_status::Status;
+        let jobs = self.scheduler.state.task_manager.get_all_jobs().await.map_err(external)?;
+        let mut out: Vec<QueryInfo> = jobs
+            .into_iter()
+            .map(|job| QueryInfo {
+                id: job.job_id.to_string(),
+                name: job.job_name,
+                status: match job.status.status {
+                    Some(Status::Queued(_)) => "QUEUED",
+                    Some(Status::Running(_)) => "RUNNING",
+                    Some(Status::Failed(_)) => "FAILED",
+                    Some(Status::Successful(_)) => "SUCCESSFUL",
+                    None => "UNKNOWN",
+                }
+                .into(),
+                stages: job.num_stages,
+                completed_stages: job.completed_stages,
+                start_time: job.start_time,
+                end_time: job.end_time,
+            })
+            .collect();
+        out.sort_by(|a, b| b.start_time.cmp(&a.start_time));
+        Ok(out)
+    }
+
+    pub fn running_queries(&self) -> usize {
+        self.scheduler.active_job_number()
+    }
 }
 
 /// Executor (worker) options.

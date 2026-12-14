@@ -1,0 +1,582 @@
+//! Unity Catalog as DataFusion catalogs: `SELECT * FROM main.sales.orders`,
+//! `CREATE TABLE main.sales.t AS SELECT ...`, `INSERT INTO`, `DROP TABLE`.
+//!
+//! The catalog is either in this process ([`UnityCatalog`]) or a Unity
+//! Catalog REST endpoint (the cluster master, Unity Catalog OSS or
+//! Databricks). With `principal` set, reads need SELECT and writes MODIFY,
+//! as Unity Catalog enforces.
+
+use std::fmt;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
+use datafusion::catalog::{CatalogProvider, SchemaProvider, Session, TableProvider};
+use datafusion::common::DataFusionError;
+use datafusion::datasource::sink::{DataSink, DataSinkExec};
+use datafusion::error::Result;
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::logical_expr::dml::InsertOp;
+use datafusion::logical_expr::{Expr, TableType};
+use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan};
+use datafusion::prelude::SessionContext;
+use engine_sql::NativeSession;
+use futures_util::StreamExt;
+
+use crate::uc::{ColumnInfo, TableInfo, UnityCatalog};
+
+/// Where the metastore lives.
+#[derive(Clone)]
+pub enum UcBackend {
+    Local(UnityCatalog),
+    /// Base URL of the server, e.g. `http://master:8080`.
+    Remote { url: String, token: Option<String> },
+}
+
+impl fmt::Debug for UcBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Local(_) => f.write_str("UcBackend::Local"),
+            Self::Remote { url, .. } => write!(f, "UcBackend::Remote({url})"),
+        }
+    }
+}
+
+fn uc_error(e: impl fmt::Display) -> DataFusionError {
+    DataFusionError::Plan(e.to_string())
+}
+
+impl UcBackend {
+    /// `SPARK_RUST_UC_URL` (REST) or `SPARK_RUST_UC_DIR` (in process).
+    pub fn from_env() -> Option<Self> {
+        if let Ok(url) = std::env::var("SPARK_RUST_UC_URL") {
+            return Some(Self::Remote {
+                url,
+                token: std::env::var("SPARK_RUST_UC_TOKEN").ok(),
+            });
+        }
+        let dir = std::env::var("SPARK_RUST_UC_DIR").ok()?;
+        UnityCatalog::open(dir).ok().map(Self::Local)
+    }
+
+    fn call<T: serde::de::DeserializeOwned + Send + 'static>(
+        &self,
+        method: reqwest::Method,
+        path: String,
+        body: Option<serde_json::Value>,
+    ) -> Result<T> {
+        let Self::Remote { url, token } = self else {
+            unreachable!("only remote backends call HTTP");
+        };
+        let url = format!("{}/api/2.1/unity-catalog{path}", url.trim_end_matches('/'));
+        let token = token.clone();
+        blocking(async move {
+            let mut request = reqwest::Client::new().request(method, &url);
+            if let Some(token) = token {
+                request = request.bearer_auth(token);
+            }
+            if let Some(body) = body {
+                request = request.json(&body);
+            }
+            let response = request.send().await.map_err(uc_error)?;
+            let status = response.status();
+            let text = response.text().await.map_err(uc_error)?;
+            if !status.is_success() {
+                let message = serde_json::from_str::<serde_json::Value>(&text)
+                    .ok()
+                    .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_owned))
+                    .unwrap_or(text);
+                return Err(DataFusionError::Plan(format!("Unity Catalog: {message}")));
+            }
+            serde_json::from_str(&text).map_err(uc_error)
+        })
+    }
+
+    pub fn schema_names(&self, catalog: &str) -> Result<Vec<String>> {
+        match self {
+            Self::Local(uc) => Ok(uc
+                .list_schemas(catalog)
+                .map_err(uc_error)?
+                .into_iter()
+                .map(|s| s.name)
+                .collect()),
+            Self::Remote { .. } => {
+                let v: serde_json::Value = self.call(
+                    reqwest::Method::GET,
+                    format!("/schemas?catalog_name={catalog}"),
+                    None,
+                )?;
+                Ok(names(&v["schemas"]))
+            }
+        }
+    }
+
+    pub fn catalog_names(&self) -> Result<Vec<String>> {
+        match self {
+            Self::Local(uc) => Ok(uc.list_catalogs().into_iter().map(|c| c.name).collect()),
+            Self::Remote { .. } => {
+                let v: serde_json::Value =
+                    self.call(reqwest::Method::GET, "/catalogs".into(), None)?;
+                Ok(names(&v["catalogs"]))
+            }
+        }
+    }
+
+    pub fn table_names(&self, catalog: &str, schema: &str) -> Result<Vec<String>> {
+        match self {
+            Self::Local(uc) => Ok(uc
+                .list_tables(catalog, schema)
+                .map_err(uc_error)?
+                .into_iter()
+                .map(|t| t.name)
+                .collect()),
+            Self::Remote { .. } => {
+                let v: serde_json::Value = self.call(
+                    reqwest::Method::GET,
+                    format!("/tables?catalog_name={catalog}&schema_name={schema}"),
+                    None,
+                )?;
+                Ok(names(&v["tables"]))
+            }
+        }
+    }
+
+    pub fn get_table(&self, full_name: &str) -> Result<Option<TableInfo>> {
+        match self {
+            Self::Local(uc) => Ok(uc.get_table(full_name).ok()),
+            Self::Remote { .. } => self
+                .call::<TableInfo>(reqwest::Method::GET, format!("/tables/{full_name}"), None)
+                .map(Some)
+                .or_else(|e| {
+                    if e.to_string().contains("does not exist") {
+                        Ok(None)
+                    } else {
+                        Err(e)
+                    }
+                }),
+        }
+    }
+
+    pub fn create_table(&self, info: TableInfo) -> Result<TableInfo> {
+        match self {
+            Self::Local(uc) => uc.create_table(info).map_err(uc_error),
+            Self::Remote { .. } => self.call(
+                reqwest::Method::POST,
+                "/tables".into(),
+                Some(serde_json::to_value(info).map_err(uc_error)?),
+            ),
+        }
+    }
+
+    pub fn delete_table(&self, full_name: &str) -> Result<()> {
+        match self {
+            Self::Local(uc) => uc.delete_table(full_name).map(drop).map_err(uc_error),
+            Self::Remote { .. } => self
+                .call::<serde_json::Value>(
+                    reqwest::Method::DELETE,
+                    format!("/tables/{full_name}"),
+                    None,
+                )
+                .map(drop),
+        }
+    }
+
+    pub fn has_table_privilege(&self, principal: &str, table: &str, privilege: &str) -> Result<bool> {
+        match self {
+            Self::Local(uc) => Ok(uc.has_table_privilege(principal, table, privilege)),
+            Self::Remote { .. } => {
+                let v: serde_json::Value = self.call(
+                    reqwest::Method::GET,
+                    format!("/effective-permissions/table/{table}?principal={principal}"),
+                    None,
+                )?;
+                Ok(v["privileges"]
+                    .as_array()
+                    .is_some_and(|ps| ps.iter().any(|p| p.as_str() == Some(privilege))))
+            }
+        }
+    }
+
+    pub fn record_lineage(&self, sources: Vec<String>, target: String, by: String) {
+        match self {
+            Self::Local(uc) => uc.record_lineage(sources, target, by),
+            Self::Remote { .. } => {
+                let _ = self.call::<serde_json::Value>(
+                    reqwest::Method::POST,
+                    "/lineage".into(),
+                    Some(serde_json::json!({"sources": sources, "target": target, "by": by})),
+                );
+            }
+        }
+    }
+}
+
+fn names(list: &serde_json::Value) -> Vec<String> {
+    list.as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|i| i["name"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Run `future` to completion from synchronous code.
+fn blocking<T: Send + 'static>(
+    future: impl std::future::Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(future)
+            })
+            .join()
+            .map_err(|_| DataFusionError::Execution("Unity Catalog call panicked".into()))?
+    })
+}
+
+/// Register every Unity Catalog catalog in `session`.
+pub fn register_unity_catalog(
+    session: &NativeSession,
+    backend: UcBackend,
+    principal: Option<String>,
+) -> Result<()> {
+    for catalog in backend.catalog_names()? {
+        session.register_catalog(
+            &catalog,
+            Arc::new(UcCatalog {
+                backend: backend.clone(),
+                catalog: catalog.clone(),
+                principal: principal.clone(),
+            }),
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct UcCatalog {
+    backend: UcBackend,
+    catalog: String,
+    principal: Option<String>,
+}
+
+impl CatalogProvider for UcCatalog {
+
+    fn schema_names(&self) -> Vec<String> {
+        self.backend.schema_names(&self.catalog).unwrap_or_default()
+    }
+
+    fn schema(&self, name: &str) -> Option<Arc<dyn SchemaProvider>> {
+        self.schema_names()
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(name))
+            .then(|| {
+                Arc::new(UcSchema {
+                    backend: self.backend.clone(),
+                    catalog: self.catalog.clone(),
+                    schema: name.to_owned(),
+                    principal: self.principal.clone(),
+                }) as Arc<dyn SchemaProvider>
+            })
+    }
+}
+
+#[derive(Debug)]
+struct UcSchema {
+    backend: UcBackend,
+    catalog: String,
+    schema: String,
+    principal: Option<String>,
+}
+
+impl UcSchema {
+    fn full_name(&self, table: &str) -> String {
+        format!("{}.{}.{table}", self.catalog, self.schema)
+    }
+
+    fn require(&self, table: &str, privilege: &str) -> Result<()> {
+        let Some(principal) = &self.principal else {
+            return Ok(());
+        };
+        if self.backend.has_table_privilege(principal, table, privilege)? {
+            return Ok(());
+        }
+        Err(DataFusionError::Plan(format!(
+            "[INSUFFICIENT_PERMISSIONS] User '{principal}' does not have {privilege} on Table '{table}'."
+        )))
+    }
+}
+
+#[async_trait]
+impl SchemaProvider for UcSchema {
+
+    fn table_names(&self) -> Vec<String> {
+        self.backend
+            .table_names(&self.catalog, &self.schema)
+            .unwrap_or_default()
+    }
+
+    async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
+        let full_name = self.full_name(name);
+        let backend = self.backend.clone();
+        let lookup = full_name.clone();
+        let info = tokio::task::spawn_blocking(move || backend.get_table(&lookup))
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))??;
+        let Some(info) = info else {
+            return Ok(None);
+        };
+        self.require(&full_name, "SELECT")?;
+        let inner = open_table(&info).await?;
+        Ok(Some(Arc::new(UcTable {
+            info,
+            inner,
+            backend: self.backend.clone(),
+            principal: self.principal.clone(),
+        })))
+    }
+
+    fn table_exist(&self, name: &str) -> bool {
+        self.backend
+            .get_table(&self.full_name(name))
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    /// `CREATE TABLE catalog.schema.t AS SELECT`: write the rows as a
+    /// managed Delta table and record it in the catalog.
+    fn register_table(
+        &self,
+        name: String,
+        table: Arc<dyn TableProvider>,
+    ) -> Result<Option<Arc<dyn TableProvider>>> {
+        let schema = table.schema();
+        let info = self.backend.create_table(TableInfo {
+            name: name.clone(),
+            catalog_name: self.catalog.clone(),
+            schema_name: self.schema.clone(),
+            columns: columns(&schema),
+            ..Default::default()
+        })?;
+        let location = info
+            .storage_location
+            .clone()
+            .ok_or_else(|| DataFusionError::Plan("managed table has no location".into()))?;
+        let result = blocking(async move {
+            let batches = SessionContext::new().read_table(table)?.collect().await?;
+            NativeSession::new()
+                .write_delta_batches(&location, &with_schema(schema, batches), &[], &[], true)
+                .await
+        });
+        if let Err(error) = result {
+            let _ = self.backend.delete_table(&info.full_name);
+            return Err(error);
+        }
+        Ok(None)
+    }
+
+    fn deregister_table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
+        let full_name = self.full_name(name);
+        if self.backend.get_table(&full_name)?.is_none() {
+            return Ok(None);
+        }
+        self.require(&full_name, "MODIFY")?;
+        self.backend.delete_table(&full_name)?;
+        Ok(None)
+    }
+}
+
+/// Spark DDL type text for an Arrow type.
+fn spark_type(data_type: &DataType) -> String {
+    engine_sql::spark_type_text(data_type).unwrap_or_else(|_| data_type.to_string())
+}
+
+fn columns(schema: &Schema) -> Vec<ColumnInfo> {
+    schema
+        .fields()
+        .iter()
+        .map(|field| ColumnInfo {
+            name: field.name().clone(),
+            type_text: spark_type(field.data_type()),
+            nullable: field.is_nullable(),
+            ..Default::default()
+        })
+        .collect()
+}
+
+fn with_schema(schema: SchemaRef, batches: Vec<RecordBatch>) -> Vec<RecordBatch> {
+    if batches.is_empty() {
+        vec![RecordBatch::new_empty(schema)]
+    } else {
+        batches
+    }
+}
+
+/// Table provider for the table's format and location.
+async fn open_table(info: &TableInfo) -> Result<Arc<dyn TableProvider>> {
+    let session = NativeSession::new();
+    if info.table_type == "VIEW" {
+        let sql = info
+            .view_definition
+            .as_deref()
+            .ok_or_else(|| DataFusionError::Plan(format!("view {} has no definition", info.full_name)))?;
+        return Ok(session.sql(sql).await?.into_view());
+    }
+    let location = info
+        .storage_location
+        .as_deref()
+        .ok_or_else(|| DataFusionError::Plan(format!("table {} has no location", info.full_name)))?;
+    let query = match info.data_source_format.as_str() {
+        "DELTA" => {
+            if !std::path::Path::new(location).join("_delta_log").exists() {
+                // Created but never written: empty table with the catalog schema.
+                return empty_table(&session, info).await;
+            }
+            session.read_delta(location).await?
+        }
+        "PARQUET" => session.read_parquet(location).await?,
+        "CSV" | "JSON" | "AVRO" | "ORC" | "TEXT" => {
+            let format = info.data_source_format.to_ascii_lowercase();
+            session
+                .sql(&format!("SELECT * FROM {format}.`{location}`"))
+                .await?
+        }
+        other => {
+            return Err(DataFusionError::NotImplemented(format!(
+                "Unity Catalog table format {other}"
+            )))
+        }
+    };
+    Ok(query.into_view())
+}
+
+async fn empty_table(session: &NativeSession, info: &TableInfo) -> Result<Arc<dyn TableProvider>> {
+    let columns = info
+        .columns
+        .iter()
+        .map(|c| format!("CAST(NULL AS {}) AS `{}`", c.type_text, c.name.replace('`', "``")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(session.sql(&format!("SELECT {columns} WHERE false")).await?.into_view())
+}
+
+/// A Unity Catalog table: reads through `inner`, appends/overwrites Delta.
+struct UcTable {
+    info: TableInfo,
+    inner: Arc<dyn TableProvider>,
+    backend: UcBackend,
+    principal: Option<String>,
+}
+
+impl fmt::Debug for UcTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "UcTable({})", self.info.full_name)
+    }
+}
+
+#[async_trait]
+impl TableProvider for UcTable {
+
+    fn schema(&self) -> SchemaRef {
+        self.inner.schema()
+    }
+
+    fn table_type(&self) -> TableType {
+        if self.info.table_type == "VIEW" {
+            TableType::View
+        } else {
+            TableType::Base
+        }
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.inner.scan(state, projection, filters, limit).await
+    }
+
+    async fn insert_into(
+        &self,
+        _state: &dyn Session,
+        input: Arc<dyn ExecutionPlan>,
+        insert_op: InsertOp,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if self.info.table_type != "MANAGED" && self.info.data_source_format != "DELTA" {
+            return Err(DataFusionError::NotImplemented(format!(
+                "INSERT into {} table {}",
+                self.info.data_source_format, self.info.full_name
+            )));
+        }
+        if let Some(principal) = &self.principal {
+            if !self
+                .backend
+                .has_table_privilege(principal, &self.info.full_name, "MODIFY")?
+            {
+                return Err(DataFusionError::Plan(format!(
+                    "[INSUFFICIENT_PERMISSIONS] User '{principal}' does not have MODIFY on Table '{}'.",
+                    self.info.full_name
+                )));
+            }
+        }
+        let sink = DeltaSink {
+            location: self.info.storage_location.clone().unwrap_or_default(),
+            schema: self.schema(),
+            overwrite: matches!(insert_op, InsertOp::Overwrite),
+        };
+        Ok(Arc::new(DataSinkExec::new(input, Arc::new(sink), None)))
+    }
+}
+
+#[derive(Debug)]
+struct DeltaSink {
+    location: String,
+    schema: SchemaRef,
+    overwrite: bool,
+}
+
+impl DisplayAs for DeltaSink {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "DeltaSink({})", self.location)
+    }
+}
+
+#[async_trait]
+impl DataSink for DeltaSink {
+
+    fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    async fn write_all(
+        &self,
+        mut data: SendableRecordBatchStream,
+        _context: &Arc<TaskContext>,
+    ) -> Result<u64> {
+        let mut batches = Vec::new();
+        while let Some(batch) = data.next().await {
+            batches.push(batch?);
+        }
+        let rows = batches.iter().map(|b| b.num_rows() as u64).sum();
+        NativeSession::new()
+            .write_delta_batches(
+                &self.location,
+                &with_schema(Arc::clone(&self.schema), batches),
+                &[],
+                &[],
+                self.overwrite,
+            )
+            .await?;
+        Ok(rows)
+    }
+}

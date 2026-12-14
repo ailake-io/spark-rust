@@ -15871,6 +15871,11 @@ impl ScalarUDFImpl for SparkTypeOfFunction {
     }
 }
 
+/// Spark DDL text (`BIGINT`, `ARRAY<STRING>`, ...) for an Arrow type.
+pub fn spark_type_text(data_type: &datafusion::arrow::datatypes::DataType) -> Result<String> {
+    spark_ddl_type_name(data_type)
+}
+
 fn spark_ddl_type_name(data_type: &datafusion::arrow::datatypes::DataType) -> Result<String> {
     use datafusion::arrow::datatypes::{DataType, IntervalUnit, TimeUnit};
 
@@ -18833,6 +18838,21 @@ impl NativeSession {
         self.context.register_batch(table, batch).map(|_| ())
     }
 
+    /// Register (or replace) any table provider under `table`.
+    pub fn register_table(
+        &self,
+        table: &str,
+        provider: Arc<dyn datafusion::catalog::TableProvider>,
+    ) -> Result<()> {
+        let _ = self.context.deregister_table(table)?;
+        self.context.register_table(table, provider).map(|_| ())
+    }
+
+    /// Attach a catalog (e.g. Unity Catalog) addressable as `name.schema.table`.
+    pub fn register_catalog(&self, name: &str, catalog: Arc<dyn datafusion::catalog::CatalogProvider>) {
+        self.context.register_catalog(name, catalog);
+    }
+
     /// Register (or replace) a scalar UDF by name in this session, used
     /// for named Python UDFs registered through Spark Connect.
     pub fn register_scalar_udf(&self, udf: datafusion::logical_expr::ScalarUDF) -> Result<()> {
@@ -19572,6 +19592,11 @@ impl NativeSession {
 pub struct NativeQuery(datafusion::dataframe::DataFrame);
 
 impl NativeQuery {
+    /// This query as a table provider (a view evaluated on each scan).
+    pub fn into_view(self) -> Arc<dyn datafusion::catalog::TableProvider> {
+        self.0.into_view()
+    }
+
     /// Filtra linhas usando uma expressão nativa; resultados `false` e `NULL`
     /// são descartados, como em Spark SQL.
     pub fn filter(&self, predicate: Expr) -> Result<Self> {

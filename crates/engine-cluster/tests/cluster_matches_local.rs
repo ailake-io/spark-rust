@@ -2,6 +2,7 @@
 //! return the same rows on the cluster as on a local session.
 
 use std::net::{SocketAddr, TcpListener};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use datafusion::arrow::util::pretty::pretty_format_batches;
@@ -45,6 +46,8 @@ async fn cluster_returns_same_rows_as_local() {
     let master_port = free_port();
     let addr: SocketAddr = format!("127.0.0.1:{master_port}").parse().unwrap();
     let (stop, stopped) = tokio::sync::watch::channel(false);
+    let view = Arc::new(Mutex::new(None));
+    let view_slot = Arc::clone(&view);
     tokio::spawn(async move {
         let stopped = stopped.clone();
         run_master_until(addr, move || {
@@ -52,7 +55,7 @@ async fn cluster_returns_same_rows_as_local() {
             async move {
                 let _ = stopped.changed().await;
             }
-        })
+        }, move |v| *view_slot.lock().unwrap() = Some(v))
         .await
         .unwrap();
     });
@@ -77,5 +80,11 @@ async fn cluster_returns_same_rows_as_local() {
         let expected = rows(&local, sql, "local").await;
         assert_eq!(rows(&cluster, sql, "cluster").await, expected, "{sql}");
     }
+    let view = view.lock().unwrap().clone().expect("scheduler started");
+    let workers = view.workers().await.unwrap();
+    assert_eq!(workers.len(), 2, "{workers:?}");
+    assert!(workers.iter().all(|w| w.status == "ALIVE" && w.cores == 2), "{workers:?}");
+    let queries = view.queries().await.unwrap();
+    assert!(queries.iter().any(|q| q.status == "SUCCESSFUL"), "{queries:?}");
     let _ = stop.send(true);
 }
