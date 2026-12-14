@@ -151,3 +151,20 @@ async fn timestamp_variants_fail_on_invalid_input_under_ansi() {
         assert!(value(sql).await.is_err(), "{sql} must fail like Spark (ANSI)");
     }
 }
+
+#[tokio::test]
+async fn numbers_and_timestamps_cast_like_spark() {
+    for (sql, expected) in [
+        ("SELECT CAST(1.5e9D AS STRING)", "1.5E9"),
+        ("SELECT CAST(0.0001D AS STRING)", "1.0E-4"),
+        ("SELECT CAST(1234567.0D AS STRING)", "1234567.0"),
+        ("SELECT CAST(CAST('Infinity' AS DOUBLE) AS STRING)", "Infinity"),
+        ("SELECT CAST(array(1.5e9D, 0.5D) AS STRING)", "[1.5E9, 0.5]"),
+        // Seconds since the epoch both ways (independent of the session zone).
+        ("SELECT CAST(bigint(timestamp(1577934245)) AS STRING)", "1577934245"),
+        ("SELECT CAST(double(timestamp(2.7D)) AS STRING)", "2.7"),
+        ("SELECT CAST(bigint(timestamp(-2.5D)) AS STRING)", "-3"),
+    ] {
+        assert_eq!(value(sql).await.as_deref(), Ok(expected), "{sql}");
+    }
+}

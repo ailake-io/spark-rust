@@ -80,7 +80,7 @@ impl AnalyzerRule for SparkComplexStringRule {
                         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
                     ) || !inner
                         .get_type(&schema)
-                        .is_ok_and(|t| is_complex(&t) || is_binary(&t))
+                        .is_ok_and(|t| is_complex(&t) || is_binary(&t) || t.is_floating())
                     {
                         return Ok(Transformed::no(expr));
                     }
@@ -198,6 +198,71 @@ fn join(values: Vec<Option<String>>) -> String {
         .map(|value| value.unwrap_or_else(|| "null".into()))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Java's `Double.toString`: shortest digits, plain notation for
+/// 1e-3 <= |v| < 1e7, otherwise `d.dddE[-]n`.
+pub(crate) fn java_double_string(value: f64) -> String {
+    java_float_text(value, format!("{value:e}"))
+}
+
+/// Java's `Float.toString` (same layout, shortest `f32` digits).
+pub(crate) fn java_float_string(value: f32) -> String {
+    java_float_text(f64::from(value), format!("{value:e}"))
+}
+
+fn java_float_text(value: f64, scientific: String) -> String {
+    if value.is_nan() {
+        return "NaN".into();
+    }
+    if value.is_infinite() {
+        return if value > 0.0 { "Infinity" } else { "-Infinity" }.into();
+    }
+    if value == 0.0 {
+        return if value.is_sign_negative() {
+            "-0.0"
+        } else {
+            "0.0"
+        }
+        .into();
+    }
+    // `scientific` is Rust's shortest round-trip form, e.g. "-1.25e-4".
+    let (mantissa, exponent) = scientific.split_once('e').expect("{:e} has an exponent");
+    let exponent: i32 = exponent.parse().expect("integer exponent");
+    let (sign, mantissa) = match mantissa.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", mantissa),
+    };
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let magnitude = value.abs();
+    if (1e-3..1e7).contains(&magnitude) {
+        let point = exponent + 1; // digits before the decimal point
+        let (integer, fraction) = if point <= 0 {
+            (
+                "0".to_owned(),
+                format!("{}{digits}", "0".repeat((-point) as usize)),
+            )
+        } else if point as usize >= digits.len() {
+            (
+                format!("{digits}{}", "0".repeat(point as usize - digits.len())),
+                String::new(),
+            )
+        } else {
+            (
+                digits[..point as usize].to_owned(),
+                digits[point as usize..].to_owned(),
+            )
+        };
+        let fraction = if fraction.is_empty() {
+            "0".to_owned()
+        } else {
+            fraction
+        };
+        format!("{sign}{integer}.{fraction}")
+    } else {
+        let fraction = if digits.len() > 1 { &digits[1..] } else { "0" };
+        format!("{sign}{}.{fraction}E{exponent}", &digits[..1])
+    }
 }
 
 /// Spark's `INTERVAL 'd hh:mm:ss[.f]' DAY TO SECOND` text.
@@ -349,6 +414,19 @@ fn format_values(
                 })
                 .collect())
         }
+        DataType::Float16 | DataType::Float32 => {
+            let floats = cast(array, &DataType::Float32)?;
+            Ok(floats
+                .as_primitive::<datafusion::arrow::datatypes::Float32Type>()
+                .iter()
+                .map(|value| value.map(java_float_string))
+                .collect())
+        }
+        DataType::Float64 => Ok(array
+            .as_primitive::<datafusion::arrow::datatypes::Float64Type>()
+            .iter()
+            .map(|value| value.map(java_double_string))
+            .collect()),
         // Spark decodes BINARY as UTF-8, replacing malformed bytes with U+FFFD.
         data_type if is_binary(data_type) => {
             let binary = cast(array, &DataType::Binary)?;

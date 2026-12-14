@@ -6,7 +6,7 @@
 //! - CASE mixing integral/floating branches with STRING branches types as
 //!   BIGINT / DOUBLE (strings are cast), not STRING.
 
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, Result, plan_err};
@@ -91,6 +91,9 @@ fn rewrite_cast(
     let Ok(source) = inner.get_type(schema) else {
         return Ok(Transformed::no(rebuild(inner, target)));
     };
+    if let Some(rewritten) = timestamp_seconds_cast(&inner, &source, &target, try_cast) {
+        return Ok(Transformed::yes(rewritten));
+    }
     match (&source, &target) {
         (DataType::Boolean, DataType::Decimal128(..)) => Ok(Transformed::yes(rebuild(
             Expr::Cast(Cast::new(Box::new(inner), DataType::Int32)),
@@ -155,4 +158,61 @@ fn rewrite_case(mut case: Case, schema: &DFSchema) -> Result<Transformed<Expr>> 
         .collect::<Result<_>>()?;
     case.else_expr = case.else_expr.map(cast).transpose()?;
     Ok(Transformed::yes(Expr::Case(case)))
+}
+
+fn units_per_second(unit: &TimeUnit) -> i64 {
+    match unit {
+        TimeUnit::Second => 1,
+        TimeUnit::Millisecond => 1_000,
+        TimeUnit::Microsecond => 1_000_000,
+        TimeUnit::Nanosecond => 1_000_000_000,
+    }
+}
+
+/// Spark counts seconds when casting between TIMESTAMP and numbers (Arrow
+/// uses the raw unit). The raw steps use `arrow_cast` so they are not
+/// rewritten again.
+fn timestamp_seconds_cast(
+    inner: &Expr,
+    source: &DataType,
+    target: &DataType,
+    try_cast: bool,
+) -> Option<Expr> {
+    use datafusion::functions::core::expr_fn::arrow_cast;
+    let finish = |expr: Expr, target: &DataType| {
+        if try_cast {
+            Expr::TryCast(TryCast::new(Box::new(expr), target.clone()))
+        } else {
+            Expr::Cast(Cast::new(Box::new(expr), target.clone()))
+        }
+    };
+    let numeric =
+        |t: &DataType| t.is_integer() || t.is_floating() || matches!(t, DataType::Decimal128(..));
+    match (source, target) {
+        (DataType::Timestamp(unit, _), target) if numeric(target) => {
+            let factor = units_per_second(unit) as f64;
+            let raw = arrow_cast(inner.clone(), lit("Int64"));
+            let seconds = arrow_cast(raw, lit("Float64")) / lit(factor);
+            // Spark floors to whole seconds for integral targets.
+            let seconds = if target.is_integer() {
+                datafusion::functions::math::expr_fn::floor(seconds)
+            } else {
+                seconds
+            };
+            Some(finish(seconds, target))
+        }
+        (source, DataType::Timestamp(unit, _)) if numeric(source) => {
+            let factor = units_per_second(unit);
+            let raw = if source.is_integer() {
+                arrow_cast(inner.clone(), lit("Int64")) * lit(factor)
+            } else {
+                arrow_cast(
+                    arrow_cast(inner.clone(), lit("Float64")) * lit(factor as f64),
+                    lit("Int64"),
+                )
+            };
+            Some(finish(raw, target))
+        }
+        _ => None,
+    }
 }
