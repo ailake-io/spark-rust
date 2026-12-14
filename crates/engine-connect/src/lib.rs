@@ -810,7 +810,9 @@ impl ConnectSession {
         // stream contains exactly row_count rows in a single record
         // batch; coalesce multi-batch results (e.g. MemTable scans
         // returning many small batches) before encoding.
-        let batches = if batches.len() > 1 {
+        let batches = if batches.is_empty() {
+            vec![RecordBatch::new_empty(schema.clone())]
+        } else if batches.len() > 1 {
             vec![
                 datafusion::arrow::compute::concat_batches(&schema, &batches)
                     .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?,
@@ -6791,6 +6793,9 @@ impl ConnectSession {
                 }
                 Some(proto::relation::RelType::GroupMap(group_map)) => {
                     python_group_map::execute(self, group_map).await
+                }
+                Some(proto::relation::RelType::ApplyInPandasWithState(state)) => {
+                    python_group_map::execute_with_state(self, state).await
                 }
                 Some(proto::relation::RelType::CoGroupMap(co_group_map)) => {
                     python_cogroup_map::execute(self, co_group_map).await

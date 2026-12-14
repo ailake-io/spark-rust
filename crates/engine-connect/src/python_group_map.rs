@@ -22,6 +22,7 @@ const SQL_GROUPED_MAP_PANDAS_UDF: i32 = 201;
 const SQL_GROUPED_MAP_PANDAS_ITER_UDF: i32 = 216;
 const SQL_GROUPED_MAP_ARROW_UDF: i32 = 209;
 const SQL_GROUPED_MAP_ARROW_ITER_UDF: i32 = 215;
+const SQL_GROUPED_MAP_PANDAS_UDF_WITH_STATE: i32 = 208;
 const MAX_COMMAND_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ROWS: usize = 1_000_000;
 const MAX_BATCHES: usize = 100_000;
@@ -75,7 +76,7 @@ try:
     import pyarrow as pa
 except ImportError as error:
     raise RuntimeError("PyArrow is required to execute Spark Connect GroupedData.applyInPandas/applyInArrow") from error
-is_pandas = eval_type in (201, 216)
+is_pandas = eval_type in (201, 208, 216)
 if is_pandas:
     try:
         import pandas as pd
@@ -175,7 +176,43 @@ with contextlib.redirect_stdout(sys.stderr):
             function_arity = 1
         def call_function(value):
             return function(group_key, value) if function_arity >= 2 else function(value)
-        if eval_type == 201:
+        if eval_type == 208:
+            class _GroupState:
+                def __init__(self):
+                    self._value = None
+                @property
+                def exists(self):
+                    return self._value is not None
+                def get(self):
+                    if self._value is None:
+                        raise ValueError("state does not exist")
+                    return tuple(self._value)
+                @property
+                def getOption(self):
+                    return tuple(self._value) if self._value is not None else None
+                @property
+                def hasTimedOut(self):
+                    return False
+                @property
+                def oldTimeoutTimestamp(self):
+                    return 0
+                def update(self, new_value):
+                    self._value = tuple(new_value)
+                def remove(self):
+                    self._value = None
+            def _state_iter():
+                yield input_value
+            _state = _GroupState()
+            _result = function(group_key, _state_iter(), _state)
+            for frame in _result:
+                batch = normalize_output(frame)
+                output_bytes += batch.nbytes
+                if output_bytes > max_bytes:
+                    raise RuntimeError(f"grouped map output exceeds local limit of {max_bytes} bytes")
+                writer.write_batch(batch)
+            if output.tell() > max_bytes:
+                raise RuntimeError(f"grouped map output exceeds local limit of {max_bytes} bytes")
+        elif eval_type == 201:
             result = call_function(input_value)
             if not isinstance(result, pd.DataFrame):
                 raise TypeError(f"grouped Pandas function returned {type(result).__name__}; expected pandas.DataFrame")
@@ -295,11 +332,13 @@ pub(super) async fn execute(
         .func
         .as_ref()
         .ok_or_else(|| ConnectError::UnsupportedPlan("GroupMap has no inline function".into()))?;
-    if function.is_distinct || !function.arguments.is_empty() {
+    if function.is_distinct {
         return Err(ConnectError::UnsupportedPlan(
-            "GroupMap does not accept distinct or scalar arguments".into(),
+            "GroupMap does not accept distinct execution yet".into(),
         ));
     }
+    // function.arguments carry grouping-column binding references for
+    // grouped-map eval types; the worker receives only the key/pdf.
     let Some(proto::common_inline_user_defined_function::Function::PythonUdf(python)) =
         function.function.as_ref()
     else {
@@ -476,6 +515,192 @@ pub(super) async fn execute(
             {
                 return Err(ConnectError::UnsupportedPlan(format!(
                     "GroupMap output exceeds local limit ({MAX_ROWS} rows, {MAX_BATCHES} batches, {MAX_ARROW_BYTES} Arrow bytes)"
+                )));
+            }
+            output_batches.push(batch);
+        }
+    }
+    session
+        .sql
+        .read_batches(output_schema, vec![output_batches])
+        .map_err(ConnectError::Sql)
+}
+
+pub(super) async fn execute_with_state(
+    session: &ConnectSession,
+    plan: &proto::ApplyInPandasWithState,
+) -> Result<NativeQuery, ConnectError> {
+    if plan.grouping_expressions.is_empty() {
+        return Err(ConnectError::UnsupportedPlan(
+            "applyInPandasWithState requires at least one grouping expression".into(),
+        ));
+    }
+    let input_relation = plan
+        .input
+        .as_deref()
+        .ok_or_else(|| ConnectError::UnsupportedPlan("ApplyInPandasWithState has no input relation".into()))?;
+    let function = plan
+        .func
+        .as_ref()
+        .ok_or_else(|| ConnectError::UnsupportedPlan("ApplyInPandasWithState has no inline function".into()))?;
+    let Some(proto::common_inline_user_defined_function::Function::PythonUdf(python)) =
+        function.function.as_ref()
+    else {
+        return Err(ConnectError::UnsupportedPlan(
+            "applyInPandasWithState supports Python callbacks only".into(),
+        ));
+    };
+    if python.eval_type != SQL_GROUPED_MAP_PANDAS_UDF_WITH_STATE {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "applyInPandasWithState supports eval type {SQL_GROUPED_MAP_PANDAS_UDF_WITH_STATE}, received {}",
+            python.eval_type
+        )));
+    }
+    if !python.additional_includes.is_empty() {
+        return Err(ConnectError::UnsupportedPlan(
+            "applyInPandasWithState additional_includes are not supported by the local worker".into(),
+        ));
+    }
+    if python.command.len() > MAX_COMMAND_BYTES {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "applyInPandasWithState command exceeds local limit of {MAX_COMMAND_BYTES} bytes"
+        )));
+    }
+    let output_schema = super::parse_spark_schema(&plan.output_schema)?;
+    let input = session.plan_relation(input_relation).await?;
+    let input_schema = input.arrow_schema();
+    let input_partitions = input.collect_partitioned().await?;
+    let grouping = plan
+        .grouping_expressions
+        .iter()
+        .map(|expression| connect_expression(expression, &session.sql))
+        .collect::<Result<Vec<_>, _>>()?;
+    let key_batches = input
+        .select(grouping)
+        .map_err(ConnectError::Sql)?
+        .collect_partitioned()
+        .await?;
+    if key_batches.len() != input_partitions.len() {
+        return Err(ConnectError::UnsupportedPlan(
+            "applyInPandasWithState key projection changed the number of input partitions".into(),
+        ));
+    }
+    let mut source_batches = Vec::new();
+    let mut group_rows: Vec<GroupRows> = Vec::new();
+    let mut group_indices = HashMap::<GroupKey, usize>::new();
+    let mut total_rows = 0_usize;
+    let mut total_batches = 0_usize;
+    let mut total_bytes = 0_usize;
+    for (partition_index, (partition, key_partition)) in
+        input_partitions.iter().zip(&key_batches).enumerate()
+    {
+        let input_partition_rows = partition.iter().map(RecordBatch::num_rows).sum::<usize>();
+        let key_partition_rows = key_partition
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum::<usize>();
+        if input_partition_rows != key_partition_rows {
+            return Err(ConnectError::UnsupportedPlan(
+                "applyInPandasWithState key projection changed the number of rows".into(),
+            ));
+        }
+        let mut partition_keys = Vec::with_capacity(key_partition_rows);
+        for batch in key_partition {
+            for row in 0..batch.num_rows() {
+                let key = GroupKey(
+                    batch
+                        .columns()
+                        .iter()
+                        .map(|column| ScalarValue::try_from_array(column, row))
+                        .collect::<datafusion::common::Result<Vec<_>>>()?
+                        .into_iter()
+                        .map(normalize_group_key)
+                        .collect(),
+                );
+                partition_keys.push(key);
+            }
+        }
+        let mut key_index = 0_usize;
+        for batch in partition {
+            total_rows = total_rows.saturating_add(batch.num_rows());
+            total_batches = total_batches.saturating_add(1);
+            total_bytes = total_bytes.saturating_add(batch.get_array_memory_size());
+            if total_rows > MAX_ROWS || total_batches > MAX_BATCHES || total_bytes > MAX_ARROW_BYTES
+            {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "applyInPandasWithState input exceeds local limit ({MAX_ROWS} rows, {MAX_BATCHES} batches, {MAX_ARROW_BYTES} Arrow bytes)"
+                )));
+            }
+            let batch_index = source_batches.len();
+            for row in 0..batch.num_rows() {
+                let key = partition_keys.get(key_index).ok_or_else(|| {
+                    ConnectError::UnsupportedPlan(
+                        "applyInPandasWithState key projection ended before its input rows".into(),
+                    )
+                })?;
+                key_index += 1;
+                let group_index = match group_indices.get(key) {
+                    Some(index) => *index,
+                    None => {
+                        if group_rows.len() >= MAX_GROUPS {
+                            return Err(ConnectError::UnsupportedPlan(format!(
+                                "applyInPandasWithState exceeds local limit of {MAX_GROUPS} groups"
+                            )));
+                        }
+                        let index = group_rows.len();
+                        group_rows.push(GroupRows {
+                            key: key.clone(),
+                            rows: Vec::new(),
+                        });
+                        group_indices.insert(key.clone(), index);
+                        index
+                    }
+                };
+                group_rows[group_index].rows.push((batch_index, row));
+            }
+            source_batches.push(batch.clone());
+        }
+        if key_index != partition_keys.len() {
+            return Err(ConnectError::UnsupportedPlan(
+                format!("applyInPandasWithState key projection did not align with input partition {partition_index}")
+            ));
+        }
+    }
+
+    let mut output_batches = Vec::new();
+    let mut total_output_rows = 0_usize;
+    let mut total_output_bytes = 0_usize;
+    let mut total_output_batches = 0_usize;
+    for group in group_rows {
+        let batches = group_record_batches(&input_schema, &source_batches, &group.rows)?;
+        let (input_ipc, input_rows, input_bytes) = encode_group(&input_schema, &batches)?;
+        if input_rows > MAX_GROUP_ROWS || input_bytes > MAX_GROUP_ARROW_BYTES {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "applyInPandasWithState group exceeds local limit ({MAX_GROUP_ROWS} rows, {MAX_GROUP_ARROW_BYTES} Arrow bytes)"
+            )));
+        }
+        let key_ipc = encode_group_key(&group.key.0)?;
+        let schema_ipc = encode_schema(&output_schema)?;
+        let output_ipc = run_worker(
+            &function.function_name,
+            &python.command,
+            &python.python_ver,
+            python.eval_type,
+            &input_ipc,
+            &key_ipc,
+            &schema_ipc,
+        )?;
+        let group_output = decode_group(&function.function_name, &output_schema, &output_ipc)?;
+        for batch in group_output {
+            total_output_rows = total_output_rows.saturating_add(batch.num_rows());
+            total_output_bytes = total_output_bytes.saturating_add(batch.get_array_memory_size());
+            total_output_batches = total_output_batches.saturating_add(1);
+            if total_output_rows > MAX_ROWS
+                || total_output_bytes > MAX_ARROW_BYTES
+                || total_output_batches > MAX_BATCHES
+            {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "applyInPandasWithState output exceeds local limit ({MAX_ROWS} rows, {MAX_BATCHES} batches, {MAX_ARROW_BYTES} Arrow bytes)"
                 )));
             }
             output_batches.push(batch);

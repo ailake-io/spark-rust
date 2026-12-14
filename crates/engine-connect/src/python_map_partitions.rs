@@ -155,20 +155,6 @@ pub(super) async fn execute(
             "MapPartitions distinct execution is not supported by the local worker yet".into(),
         ));
     }
-    let mut scalar_args: Vec<serde_json::Value> = Vec::with_capacity(function.arguments.len());
-    for argument in &function.arguments {
-        match argument.expr_type.as_ref() {
-            Some(proto::expression::ExprType::Literal(literal)) => {
-                let scalar = super::connect_literal_scalar(literal)?;
-                scalar_args.push(scalar_to_json_value(&scalar)?);
-            }
-            _ => {
-                return Err(ConnectError::UnsupportedPlan(
-                    "MapPartitions scalar arguments must be literals in the local worker".into(),
-                ));
-            }
-        }
-    }
     let Some(proto::common_inline_user_defined_function::Function::PythonUdf(python)) =
         function.function.as_ref()
     else {
@@ -183,6 +169,10 @@ pub(super) async fn execute(
             python.eval_type
         )));
     }
+    // For arrow/pandas iterator UDFs the proto `arguments` are schema
+    // binding column references, not values to pass to the function
+    // (Spark calls func(iterator) only); skip scalar validation.
+    let scalar_args: Vec<serde_json::Value> = Vec::new();
     if !python.additional_includes.is_empty() {
         return Err(ConnectError::UnsupportedPlan(
             "MapPartitions additional_includes are not supported by the local worker".into(),
