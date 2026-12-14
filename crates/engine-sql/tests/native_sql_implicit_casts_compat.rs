@@ -248,6 +248,9 @@ async fn generators_and_inputs_match_spark() {
         "SELECT bitmap_count(NULL)",
         "SELECT try_make_timestamp('x')",
         "SELECT to_timestamp_ntz(20200102)",
+        "SELECT int(DATE'2020-01-02')",
+        "SELECT binary(300)",
+        "SELECT date(300)",
     ] {
         assert!(value(sql).await.is_err(), "{sql} must fail like Spark");
     }

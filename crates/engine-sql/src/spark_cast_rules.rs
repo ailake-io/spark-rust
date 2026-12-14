@@ -92,6 +92,23 @@ fn rewrite_cast(
     let Ok(source) = inner.get_type(schema) else {
         return Ok(Transformed::no(rebuild(inner, target)));
     };
+    // Casts Spark refuses at analysis. Internal rewrites cast computed
+    // integers to DATE, so only a literal integer -> DATE is refused.
+    let refused = match (&source, &target) {
+        (DataType::Date32 | DataType::Date64, target) => target.is_integer(),
+        (source, DataType::Binary | DataType::LargeBinary | DataType::BinaryView) => {
+            source.is_integer()
+        }
+        (source, DataType::Date32) => source.is_integer() && matches!(inner, Expr::Literal(..)),
+        _ => false,
+    };
+    if refused {
+        return plan_err!(
+            "[DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION] cannot cast \"{}\" to \"{}\"",
+            type_name(&source),
+            type_name(&target)
+        );
+    }
     if let Some(rewritten) = timestamp_seconds_cast(&inner, &source, &target, try_cast) {
         return Ok(Transformed::yes(rewritten));
     }

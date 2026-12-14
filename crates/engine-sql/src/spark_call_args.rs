@@ -117,6 +117,11 @@ impl VisitorMut for CallArgsRewriter {
     }
 
     fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Self::Break> {
+        if let Some(refusal) = integer_literal_to_date(expression) {
+            *expression = refusal;
+            self.changed = true;
+            return ControlFlow::Continue(());
+        }
         if let Expr::RLike {
             negated,
             expr,
@@ -890,4 +895,33 @@ fn generators_from_relations(select: &mut Select) -> bool {
         changed = true;
     }
     changed
+}
+
+/// Spark refuses `CAST(<integer> AS DATE)` / `date(<integer>)` at analysis;
+/// literal forms are recognised here and fail when evaluated.
+fn integer_literal_to_date(expression: &Expr) -> Option<Expr> {
+    let is_integer_literal = |expr: &Expr| {
+        matches!(expr, Expr::Value(value)
+            if matches!(&value.value, Value::Number(text, _) if text.chars().all(|c| c.is_ascii_digit() || c == '-')))
+    };
+    let refused = match expression {
+        Expr::Cast {
+            expr, data_type, ..
+        } => matches!(data_type, sqlparser::ast::DataType::Date) && is_integer_literal(expr),
+        Expr::Function(function) if function.name.to_string().eq_ignore_ascii_case("date") => {
+            matches!(&function.args, FunctionArguments::List(list)
+                if matches!(list.args.as_slice(),
+                    [FunctionArg::Unnamed(FunctionArgExpr::Expr(arg))] if is_integer_literal(arg)))
+        }
+        _ => false,
+    };
+    refused.then(|| {
+        crate::spark_dialect::call(
+            "raise_error",
+            vec![Expr::value(Value::SingleQuotedString(
+                "[DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION] cannot cast \"INT\" to \"DATE\""
+                    .into(),
+            ))],
+        )
+    })
 }
