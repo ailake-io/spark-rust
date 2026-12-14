@@ -1254,8 +1254,11 @@ impl ConnectSession {
                 if operator.name == "org.apache.spark.ml.feature.VectorAssembler" {
                     return self.ml_transform_vector_assembler(&schema, &batches, params);
                 }
+                if operator.name == "org.apache.spark.ml.clustering.PowerIterationClustering" {
+                    return self.ml_transform_power_iteration_clustering(&schema, &batches, params);
+                }
                 return Err(ConnectError::UnsupportedPlan(format!(
-                    "ML transformer operator {:?} is not supported by the native engine yet (fitted models via MLCommand Fit and VectorAssembler only)",
+                    "ML transformer operator {:?} is not supported by the native engine yet (fitted models via MLCommand Fit, VectorAssembler and PowerIterationClustering only)",
                     operator.name
                 )));
             }
@@ -1822,6 +1825,75 @@ impl ConnectSession {
             .map_err(ConnectError::Sql)
     }
 
+    fn ml_transform_power_iteration_clustering(
+        &self,
+        schema: &Arc<Schema>,
+        batches: &[RecordBatch],
+        params: Option<&proto::MlParams>,
+    ) -> Result<NativeQuery, ConnectError> {
+        // Spark semantics: PIC is a Transformer — clustering is computed
+        // from the input edges on every transform call.
+        let edges = extract_pic_edges(schema, batches, params)?;
+        let mut est = PowerIterationClustering::new();
+        if let Some(k) = param_usize(params, "k") {
+            est = est.with_k(k).map_err(|e| sql_exec_err(e.to_string()))?;
+        }
+        if let Some(max_iter) = param_usize(params, "maxIter") {
+            est = est.with_max_iter(max_iter);
+        }
+        if let Some(init_mode) = param_string(params, "initMode") {
+            let parsed = match init_mode.as_str() {
+                "random" => PicInitMode::Random,
+                "degree" => PicInitMode::Degree,
+                other => {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "PowerIterationClustering initMode {other:?} is not supported (random/degree only)"
+                    )));
+                }
+            };
+            est = est.with_init_mode(parsed);
+        }
+        if let Some(src) = param_string(params, "srcCol") {
+            est = est.with_src_col(src);
+        }
+        if let Some(dst) = param_string(params, "dstCol") {
+            est = est.with_dst_col(dst);
+        }
+        if let Some(weight) = param_string(params, "weightCol") {
+            est = est.with_weight_col(weight);
+        }
+        let assignment = est
+            .assign_clusters(&edges)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
+        let prediction_col =
+            param_string(params, "predictionCol").unwrap_or_else(|| "prediction".into());
+        let src_col = param_string(params, "srcCol").unwrap_or_else(|| "src".into());
+        let srcs = extract_labels(schema, batches, &src_col)?;
+        let mut out_fields: Vec<Field> =
+            schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+        out_fields.push(Field::new(prediction_col, ArrowDataType::Float64, true));
+        let mut new_batches = Vec::with_capacity(batches.len());
+        let mut cursor = 0_usize;
+        for batch in batches {
+            let mut preds = Vec::with_capacity(batch.num_rows());
+            for _ in 0..batch.num_rows() {
+                let src = srcs[cursor].round() as i64;
+                cursor += 1;
+                preds.push(assignment.get(&src).copied().map(|c| c as f64).unwrap_or(-1.0));
+            }
+            let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+            columns.push(Arc::new(Float64Array::from(preds)));
+            new_batches.push(RecordBatch::try_new(
+                Arc::new(Schema::new(out_fields.clone())),
+                columns,
+            )?);
+        }
+        let out_schema = Arc::new(Schema::new(out_fields));
+        self.sql
+            .read_batches(out_schema, vec![new_batches])
+            .map_err(ConnectError::Sql)
+    }
+
     fn ml_transform_vector_assembler(
         &self,
         schema: &Arc<Schema>,
@@ -2033,11 +2105,42 @@ impl ConnectSession {
                     FittedMlModel::BisectingKMeans(model) => {
                         model.save(path).map_err(|e| exec_err(e.to_string()))?
                     }
-                    FittedMlModel::PowerIterationClustering(_) => {
-                        return Err(ConnectError::UnsupportedPlan(
-                            "ML Write for PowerIterationClusteringModel is not supported by the native engine yet (no PIC model persistence in the local core)"
-                                .into(),
-                        ));
+                    FittedMlModel::PowerIterationClustering(model) => {
+                        // Spark has no PICModel (PIC is a Transformer);
+                        // this persists our Fit-produced assignment in a
+                        // simple metadata+JSON layout for engine roundtrip.
+                        let uid = format!(
+                            "PowerIterationClustering_{}",
+                            uuid::Uuid::new_v4().simple().to_string().chars().take(12).collect::<String>()
+                        );
+                        let mut param_map = serde_json::Map::new();
+                        param_map.insert("srcCol".to_string(), serde_json::Value::String(model.src_col.clone()));
+                        param_map.insert("dstCol".to_string(), serde_json::Value::String(model.dst_col.clone()));
+                        param_map.insert("weightCol".to_string(), serde_json::Value::String(model.weight_col.clone()));
+                        engine_ml::spark_write_estimator_metadata(
+                            path,
+                            "org.apache.spark.ml.clustering.PowerIterationClusteringModel",
+                            &uid,
+                            param_map,
+                            serde_json::Map::new(),
+                        )
+                        .map_err(|e| exec_err(e))?;
+                        let data_dir = path.join("data");
+                        std::fs::create_dir_all(&data_dir).map_err(|e| {
+                            exec_err(format!("create PIC data dir: {e}"))
+                        })?;
+                        let assignment: serde_json::Map<String, serde_json::Value> = model
+                            .assignment
+                            .iter()
+                            .map(|(vertex, cluster)| {
+                                (vertex.to_string(), serde_json::Value::Number((*cluster as u64).into()))
+                            })
+                            .collect();
+                        std::fs::write(
+                            data_dir.join("assignment.json"),
+                            serde_json::Value::Object(assignment).to_string(),
+                        )
+                        .map_err(|e| exec_err(format!("write PIC assignment: {e}")))?;
                     }
                 }
                 Ok(proto::MlCommandResult { result_type: None })
@@ -2275,10 +2378,94 @@ impl ConnectSession {
                 (FittedMlModel::BisectingKMeans(model), uid, params)
             }
             "org.apache.spark.ml.clustering.PowerIterationClusteringModel" => {
-                return Err(ConnectError::UnsupportedPlan(
-                    "ML Read for PowerIterationClusteringModel is not supported by the native engine yet (no PIC model persistence in the local core)"
-                        .into(),
-                ));
+                let (uid, params) = engine_ml::spark_read_estimator_metadata(
+                    path,
+                    "org.apache.spark.ml.clustering.PowerIterationClusteringModel",
+                )
+                .map_err(|e| sql_exec_err(e))?;
+                let text = |key: &str| params.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+                let src_col = text("srcCol").unwrap_or_else(|| "src".into());
+                let dst_col = text("dstCol").unwrap_or_else(|| "dst".into());
+                let weight_col = text("weightCol").unwrap_or_else(|| "weight".into());
+                let assignment_text =
+                    std::fs::read_to_string(path.join("data").join("assignment.json")).map_err(|e| {
+                        sql_exec_err(format!("read PIC assignment: {e}"))
+                    })?;
+                let assignment_json: serde_json::Value =
+                    serde_json::from_str(&assignment_text).map_err(|e| sql_exec_err(e.to_string()))?;
+                let mut assignment = std::collections::BTreeMap::new();
+                if let Some(object) = assignment_json.as_object() {
+                    for (vertex, cluster) in object {
+                        if let (Ok(vertex), Some(cluster)) =
+                            (vertex.parse::<i64>(), cluster.as_u64())
+                        {
+                            assignment.insert(vertex, cluster as usize);
+                        }
+                    }
+                }
+                let mut params_map = std::collections::HashMap::new();
+                for (key, value) in [
+                    ("srcCol", src_col.clone()),
+                    ("dstCol", dst_col.clone()),
+                    ("weightCol", weight_col.clone()),
+                ] {
+                    if let Ok(lit) = scalar_to_connect_literal(ScalarValue::Utf8(Some(value))) {
+                        params_map.insert(key.to_string(), lit);
+                    }
+                }
+                let model = PicFittedModel {
+                    assignment,
+                    src_col,
+                    dst_col,
+                    weight_col,
+                };
+                (
+                    FittedMlModel::PowerIterationClustering(model),
+                    uid,
+                    proto::MlParams { params: params_map },
+                )
+            }
+            "org.apache.spark.ml.clustering.PowerIterationClustering" => {
+                // Transformer read path (Spark PIC is a Transformer):
+                // metadata-only load, params returned for transform calls.
+                let (uid, params) = engine_ml::spark_read_estimator_metadata(
+                    path,
+                    "org.apache.spark.ml.clustering.PowerIterationClustering",
+                )
+                .map_err(|e| sql_exec_err(e))?;
+                let mut ml_params_map = std::collections::HashMap::new();
+                for (key, value) in &params {
+                    let scalar = match value {
+                        serde_json::Value::String(s) => ScalarValue::Utf8(Some(s.clone())),
+                        serde_json::Value::Bool(b) => ScalarValue::Boolean(Some(*b)),
+                        serde_json::Value::Number(n) => {
+                            if let Some(i) = n.as_i64() {
+                                ScalarValue::Int64(Some(i))
+                            } else if let Some(f) = n.as_f64() {
+                                ScalarValue::Float64(Some(f))
+                            } else {
+                                continue;
+                            }
+                        }
+                        _ => continue,
+                    };
+                    if let Ok(lit) = scalar_to_connect_literal(scalar) {
+                        ml_params_map.insert(key.clone(), lit);
+                    }
+                }
+                let object_id = uuid::Uuid::new_v4().to_string();
+                return Ok(proto::MlCommandResult {
+                    result_type: Some(proto::ml_command_result::ResultType::OperatorInfo(
+                        proto::ml_command_result::MlOperatorInfo {
+                            uid: Some(uid),
+                            params: Some(proto::MlParams { params: ml_params_map }),
+                            warning_message: None,
+                            r#type: Some(proto::ml_command_result::ml_operator_info::Type::Name(
+                                operator.name.clone(),
+                            )),
+                        },
+                    )),
+                });
             }
             other => {
                 return Err(ConnectError::UnsupportedPlan(format!(
@@ -3169,6 +3356,14 @@ fn ml_operator_write_maps(
             "standardization": true,
             "threshold": 0.5,
             "tol": 0.000001
+        }),
+        "org.apache.spark.ml.clustering.PowerIterationClustering" => serde_json::json!({
+            "k": 2,
+            "maxIter": 100,
+            "initMode": "random",
+            "srcCol": "src",
+            "dstCol": "dst",
+            "weightCol": "weight"
         }),
         "org.apache.spark.ml.evaluation.BinaryClassificationEvaluator" => serde_json::json!({
             "labelCol": "label",

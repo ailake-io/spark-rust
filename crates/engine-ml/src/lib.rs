@@ -988,6 +988,16 @@ fn spark_ml_write_metadata_only(
 
 /// Write estimator/operator metadata only (no `data/` dir), for
 /// Spark Connect `MLCommand.Write` of unfitted operators.
+/// Read estimator/operator metadata written by
+/// `spark_write_estimator_metadata` (or Spark's MLWriter), merging
+/// `defaultParamMap` under `paramMap`.
+pub fn spark_read_estimator_metadata(
+    root: &std::path::Path,
+    expected_class: &str,
+) -> Result<(String, serde_json::Map<String, serde_json::Value>), String> {
+    spark_ml_read_metadata(root, expected_class)
+}
+
 pub fn spark_write_estimator_metadata(
     root: &std::path::Path,
     class: &str,
