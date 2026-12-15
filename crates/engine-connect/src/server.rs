@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 #[derive(Clone)]
 pub struct SparkConnectServer {
-    sessions: Arc<RwLock<HashMap<(String, String), Arc<SessionState>>>>,
+    sessions: Arc<RwLock<HashMap<(SessionOwner, String), Arc<SessionState>>>>,
 }
 
 /// Where uploaded artifacts live: `$SPARK_RUST_ARTIFACT_DIR`, else
@@ -150,13 +150,21 @@ fn check_token(token: Option<&str>, mut request: Request<()>) -> Result<Request<
     Ok(request)
 }
 
-/// Sessions are keyed by who the caller is: an authenticated user's
-/// sessions are separate from everyone else's, whatever user_id the client
-/// claims.
-fn session_owner(caller: &Caller, user_context: Option<&proto::UserContext>) -> String {
+/// Whose a session is: a Unity Catalog user authenticated by token, or the
+/// user_id a client claims (shared token or no token). Separate variants,
+/// so no claimed user_id can name an authenticated user's sessions.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum SessionOwner {
+    User(String),
+    Claimed(String),
+}
+
+fn session_owner(caller: &Caller, user_context: Option<&proto::UserContext>) -> SessionOwner {
     match &caller.0 {
-        Some(user) => format!("\0uc:{user}"),
-        None => user_context.map(|c| c.user_id.clone()).unwrap_or_else(|| "anonymous".into()),
+        Some(user) => SessionOwner::User(user.clone()),
+        None => SessionOwner::Claimed(
+            user_context.map(|c| c.user_id.clone()).unwrap_or_else(|| "anonymous".into()),
+        ),
     }
 }
 
