@@ -1,7 +1,15 @@
 use engine_sql::{NativeSession, SparkSessionOptions, col, lit};
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Deeply nested Spark plans recurse past tokio's default 2 MiB stacks.
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(16 * 1024 * 1024)
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let session = NativeSession::with_options(SparkSessionOptions {
         ansi_enabled: true,
         legacy_size_of_null: true,
