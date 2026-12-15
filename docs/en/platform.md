@@ -93,7 +93,10 @@ API (`/api/2.0/ingestion`): create/list, get/delete, `{id}/run`,
 
 ## Web UI
 
-Cluster overview, workers, running and finished queries, catalog browser,
+Cluster overview, workers, running and finished queries (click one for its
+stages: progress bar, running and failed tasks, rows produced, physical plan
+and error; running queries can be cancelled — `GET /api/ui/queries/{id}`,
+`POST /api/ui/queries/{id}/cancel`), catalog browser,
 jobs, pipelines and ingestion status. Grants are edited on each catalog,
 schema, table and volume, and the Access tab lists every grant of a user or
 group, with grant and revoke (`GET /api/2.1/unity-catalog/grants` lists all

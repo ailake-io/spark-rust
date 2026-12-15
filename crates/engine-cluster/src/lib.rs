@@ -331,7 +331,78 @@ pub struct QueryInfo {
     pub end_time: u64,
 }
 
+/// One stage of a distributed query, for the web UI.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StageInfo {
+    pub id: usize,
+    /// `UnResolved`, `Resolved`, `Running`, `Successful` or `Failed`.
+    pub state: String,
+    pub partitions: usize,
+    pub tasks_done: usize,
+    pub tasks_running: usize,
+    pub tasks_failed: usize,
+    /// Rows the stage produced so far (root operator), when reported.
+    pub output_rows: Option<usize>,
+    /// Physical plan of the stage, one operator per line.
+    pub plan: String,
+    pub error: Option<String>,
+}
+
 impl ClusterView {
+    /// Stages of query `job_id`; `None` when the scheduler does not know it.
+    pub async fn query_stages(&self, job_id: &str) -> Result<Option<Vec<StageInfo>>> {
+        use ballista_core::serde::protobuf::task_status::Status;
+        use ballista_scheduler::state::execution_stage::ExecutionStage;
+        use datafusion::physical_plan::displayable;
+
+        let Some(graph) = self
+            .scheduler
+            .state
+            .task_manager
+            .get_job_execution_graph(&job_id.to_string().into())
+            .await
+            .map_err(external)?
+        else {
+            return Ok(None);
+        };
+        let mut stages: Vec<StageInfo> = graph
+            .as_ref()
+            .stages()
+            .iter()
+            .map(|(id, stage)| {
+                let (partitions, metrics, error) = match stage {
+                    ExecutionStage::UnResolved(_) => (0, None, None),
+                    ExecutionStage::Resolved(s) => (s.partitions, None, None),
+                    ExecutionStage::Running(s) => (s.partitions, s.stage_metrics.as_deref(), None),
+                    ExecutionStage::Successful(s) => (s.partitions, Some(s.stage_metrics.as_slice()), None),
+                    ExecutionStage::Failed(s) => {
+                        (s.partitions, s.stage_metrics.as_deref(), Some(s.error_message.clone()))
+                    }
+                };
+                let tasks = stage.task_infos().unwrap_or_default();
+                let count = |f: fn(&Status) -> bool| tasks.iter().filter(|t| f(&t.task_status)).count();
+                StageInfo {
+                    id: *id,
+                    state: stage.variant_name().to_string(),
+                    partitions,
+                    tasks_done: count(|s| matches!(s, Status::Successful(_))),
+                    tasks_running: count(|s| matches!(s, Status::Running(_))),
+                    tasks_failed: count(|s| matches!(s, Status::Failed(_))),
+                    output_rows: metrics.and_then(|m| m.first()).and_then(|m| m.output_rows()),
+                    plan: displayable(stage.plan()).indent(false).to_string(),
+                    error,
+                }
+            })
+            .collect();
+        stages.sort_by_key(|s| s.id);
+        Ok(Some(stages))
+    }
+
+    /// Ask the scheduler to cancel query `job_id`.
+    pub async fn cancel_query(&self, job_id: &str) -> Result<()> {
+        self.scheduler.cancel_job(job_id.to_string().into()).await.map_err(external)
+    }
+
     pub async fn workers(&self) -> Result<Vec<WorkerInfo>> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

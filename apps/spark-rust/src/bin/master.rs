@@ -49,6 +49,29 @@ impl ClusterInfo for Cluster {
         )
     }
 
+    async fn query(&self, id: &str) -> Option<Value> {
+        let view = self.0.get()?;
+        let stages = view.query_stages(id).await.ok()??;
+        let info = view.queries().await.unwrap_or_default().into_iter().find(|q| q.id == id);
+        Some(json!({
+            "id": id,
+            "name": info.as_ref().map(|q| q.name.clone()),
+            "status": info.as_ref().map(|q| q.status.clone()),
+            "start_time": info.as_ref().map(|q| q.start_time),
+            "end_time": info.as_ref().and_then(|q| (q.end_time != 0).then_some(q.end_time)),
+            "stages": stages.into_iter().map(|s| json!({
+                "id": s.id, "state": s.state, "partitions": s.partitions,
+                "tasks_done": s.tasks_done, "tasks_running": s.tasks_running, "tasks_failed": s.tasks_failed,
+                "output_rows": s.output_rows, "plan": s.plan, "error": s.error,
+            })).collect::<Vec<_>>(),
+        }))
+    }
+
+    async fn cancel_query(&self, id: &str) -> Result<(), String> {
+        let view = self.0.get().ok_or("cluster not started")?;
+        view.cancel_query(id).await.map_err(|e| e.to_string())
+    }
+
     fn summary(&self) -> Value {
         let Some(view) = self.0.get() else { return json!({"master_url": self.1}) };
         let started = view

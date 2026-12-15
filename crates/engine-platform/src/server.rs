@@ -28,6 +28,14 @@ pub trait ClusterInfo: Send + Sync {
     async fn queries(&self) -> Value;
     /// Master URL, versions, uptime.
     fn summary(&self) -> Value;
+    /// Stages of one query (state, tasks, rows, plan); `None` if unknown.
+    async fn query(&self, _id: &str) -> Option<Value> {
+        None
+    }
+    /// Cancel a running query.
+    async fn cancel_query(&self, _id: &str) -> Result<(), String> {
+        Err("this master cannot cancel queries".into())
+    }
 }
 
 #[derive(Clone)]
@@ -45,6 +53,8 @@ pub fn router(platform: Platform) -> Router {
         .route("/api/ui/overview", get(overview))
         .route("/api/ui/workers", get(workers))
         .route("/api/ui/queries", get(queries))
+        .route("/api/ui/queries/{id}", get(query))
+        .route("/api/ui/queries/{id}/cancel", axum::routing::post(cancel_query))
         .with_state(platform.clone());
     if let Some(uc) = platform.uc.clone() {
         api = api.nest(
@@ -217,6 +227,30 @@ async fn queries(State(p): State<Platform>) -> Json<Value> {
         Some(c) => c.queries().await,
         None => json!([]),
     })
+}
+
+async fn query(
+    State(p): State<Platform>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Json<Value>, (axum::http::StatusCode, String)> {
+    let found = match &p.cluster {
+        Some(c) => c.query(&id).await,
+        None => None,
+    };
+    found.map(Json).ok_or((axum::http::StatusCode::NOT_FOUND, format!("query {id} not found")))
+}
+
+async fn cancel_query(
+    State(p): State<Platform>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Json<Value>, (axum::http::StatusCode, String)> {
+    let Some(c) = &p.cluster else {
+        return Err((axum::http::StatusCode::NOT_FOUND, "no cluster".into()));
+    };
+    c.cancel_query(&id)
+        .await
+        .map(|()| Json(json!({"cancelled": true})))
+        .map_err(|e| (axum::http::StatusCode::CONFLICT, e))
 }
 
 /// Serve `platform` on `addr` until `shutdown`.
