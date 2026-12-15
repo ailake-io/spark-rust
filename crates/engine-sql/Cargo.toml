@@ -21,6 +21,9 @@ parquet.workspace = true
 parquet-variant.workspace = true
 parquet-variant-json.workspace = true
 orc-rust.workspace = true
+arrow-avro.workspace = true
+prost = "0.14.6"
+prost-types = "0.14.6"
 engine-rdd = { path = "../engine-rdd" }
 engine-ml = { path = "../engine-ml" }
 strsim.workspace = true

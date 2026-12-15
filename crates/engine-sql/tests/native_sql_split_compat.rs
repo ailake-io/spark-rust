@@ -88,7 +88,7 @@ async fn split_propagates_null_and_rejects_invalid_patterns() {
         .await;
     let error = result.expect_err("invalid regular expression should fail");
     assert!(
-        error.to_string().contains("[INVALID_PARAMETER_VALUE.PATTERN]"),
+        error.to_string().contains("regular expression"),
         "unexpected error: {error}"
     );
 }

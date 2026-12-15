@@ -1,0 +1,26 @@
+syntax = "proto3";
+package demo;
+
+import "google/protobuf/timestamp.proto";
+
+message Address {
+  string city = 1;
+}
+
+message Person {
+  enum Kind {
+    UNKNOWN = 0;
+    ADMIN = 1;
+  }
+  string name = 1;
+  int32 id = 2;
+  repeated string emails = 3;
+  Kind kind = 4;
+  map<string, int64> scores = 5;
+  Address address = 6;
+  google.protobuf.Timestamp created = 7;
+  repeated int32 lucky = 8;
+  optional int32 age = 9;
+  sint64 delta = 10;
+  double ratio = 11;
+}

@@ -65,6 +65,19 @@ How to read it:
 - This is one laptop and generated data: use it for orders of magnitude, not
   as a formal benchmark.
 
+## Avro and Protobuf functions
+
+`from_avro`, `to_avro`, `schema_of_avro`, `from_protobuf` and `to_protobuf`
+are built in (Spark needs the spark-avro / spark-protobuf packages) and were
+checked against Spark 4.3.0 with those packages: same bytes, types and error
+messages. Protobuf message types come from a descriptor set file or binary
+(`protoc --include_imports --descriptor_set_out=...`); Java message classes
+are not available. Differences: `to_avro` without a schema marks values built
+from literals nullable (Spark: non-null), adding the `["T","null"]` branch
+byte; nullable columns encode as in Spark, and an explicit schema gives
+exact bytes. Avro reader schemas (`avroSchema` option) and recursive
+Protobuf messages are not supported.
+
 ## Known differences
 
 - `SparkContext`/RDD APIs are not part of Spark Connect. `python/spark_rust_rdd.py`

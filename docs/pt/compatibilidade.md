@@ -66,6 +66,19 @@ Como ler:
 - É um notebook com dados gerados: use para ordem de grandeza, não como
   benchmark formal.
 
+## Funções Avro e Protobuf
+
+`from_avro`, `to_avro`, `schema_of_avro`, `from_protobuf` e `to_protobuf` são
+nativas (o Spark precisa dos pacotes spark-avro / spark-protobuf) e foram
+conferidas contra o Spark 4.3.0 com esses pacotes: mesmos bytes, tipos e
+mensagens de erro. Os tipos Protobuf vêm de um descriptor set em arquivo ou
+binário (`protoc --include_imports --descriptor_set_out=...`); classes Java
+de mensagem não estão disponíveis. Diferenças: `to_avro` sem schema marca
+como nuláveis valores montados com literais (no Spark não são), o que
+acrescenta o byte do ramo `["T","null"]`; colunas nuláveis saem iguais ao
+Spark, e um schema explícito dá os bytes exatos. Schemas de leitura Avro
+(opção `avroSchema`) e mensagens Protobuf recursivas não são suportados.
+
 ## Diferenças conhecidas
 
 - As APIs `SparkContext`/RDD não fazem parte do Spark Connect.

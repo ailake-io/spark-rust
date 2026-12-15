@@ -1,6 +1,8 @@
 //! Sessão SQL local baseada em DataFusion e Arrow, sem runtime JVM.
 
 mod add_months;
+mod spark_avro;
+mod spark_protobuf;
 mod any_value;
 mod approx_count_distinct;
 mod approx_percentile;
@@ -17674,6 +17676,11 @@ impl NativeSession {
         context.register_udf(ScalarUDF::new_from_impl(overlay::OverlayFunction::new()));
         context.deregister_udf("to_json");
         context.register_udf(ScalarUDF::new_from_impl(to_json::ToJsonFunction::new()));
+        context.register_udf(ScalarUDF::new_from_impl(spark_avro::FromAvroFunction::new()));
+        context.register_udf(ScalarUDF::new_from_impl(spark_protobuf::FromProtobufFunction::new()));
+        context.register_udf(ScalarUDF::new_from_impl(spark_protobuf::ToProtobufFunction::new()));
+        context.register_udf(ScalarUDF::new_from_impl(spark_avro::ToAvroFunction::new()));
+        context.register_udf(ScalarUDF::new_from_impl(spark_avro::SchemaOfAvroFunction::new()));
         context.deregister_udf("from_json");
         context.register_udf(ScalarUDF::new_from_impl(
             from_json_schema::FromJsonFunction::new(),
