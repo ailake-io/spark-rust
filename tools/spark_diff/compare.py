@@ -171,6 +171,18 @@ def is_nondeterministic(function, sql):
     ) is not None
 
 
+def error_class(result):
+    """`[CLASS.SUB]` of an error result, or None (failed rows hold the message)."""
+    text = json.dumps(result.get("rows") or result.get("error") or "")
+    found = re.search(r"\[([A-Z][A-Z0-9_]+(?:\.[A-Z0-9_]+)?)\]", text)
+    return found.group(1) if found else None
+
+
+def same_shape(expected, actual):
+    """Nondeterministic values: same column types and row count."""
+    return expected["types"] == actual["types"] and len(expected["rows"]) == len(actual["rows"])
+
+
 examples, spark, engine = (load(path) for path in sys.argv[1:4])
 outcomes = collections.Counter()
 by_function = collections.defaultdict(collections.Counter)
@@ -178,7 +190,8 @@ divergences = []
 for example, expected, actual in zip(examples, spark, engine):
     function = example["fn"]
     if not expected["ok"] and not actual["ok"]:
-        outcome = "both_error"
+        spark_class = error_class(expected)
+        outcome = "both_error" if spark_class and spark_class == error_class(actual) else "error_class_mismatch"
     elif not expected["ok"]:
         outcome = "engine_accepts_spark_error"
     elif not actual["ok"]:
@@ -189,7 +202,10 @@ for example, expected, actual in zip(examples, spark, engine):
         rows_match(function, example["sql"], expected["rows"], actual["rows"])
         or numeric_aggregate_rows_match(function, expected["rows"], actual["rows"])
     ):
-        outcome = "nondeterministic" if is_nondeterministic(function, example["sql"]) else "value_mismatch"
+        if is_nondeterministic(function, example["sql"]):
+            outcome = "nondeterministic" if same_shape(expected, actual) else "nondeterministic_shape_mismatch"
+        else:
+            outcome = "value_mismatch"
     else:
         outcome = "match"
     outcomes[outcome] += 1

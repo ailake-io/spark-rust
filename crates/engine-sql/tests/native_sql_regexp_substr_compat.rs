@@ -58,7 +58,7 @@ async fn regexp_substr_rejects_invalid_pattern() {
         .await;
     let error = result.expect_err("invalid regular expression should fail");
     assert!(
-        error.to_string().contains("regular expression"),
+        error.to_string().contains("[INVALID_PARAMETER_VALUE.PATTERN]"),
         "unexpected error: {error}"
     );
 }

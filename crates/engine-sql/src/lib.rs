@@ -10069,7 +10069,7 @@ impl ScalarUDFImpl for RegexpExtractAllFunction {
             if !regex_cache.contains_key(pattern_text) {
                 let regex = fancy_regex::Regex::new(pattern_text).map_err(|error| {
                     DataFusionError::Execution(format!(
-                        "[INVALID_REGEXP] Invalid regular expression: {error}"
+                        "[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` is invalid: {pattern_text:?}. SQLSTATE: 22023 ({error})"
                     ))
                 })?;
                 regex_cache.insert(pattern_text.to_owned(), regex);
@@ -10200,7 +10200,7 @@ impl ScalarUDFImpl for RegexpExtractFunction {
             if !regex_cache.contains_key(pattern_text) {
                 let regex = fancy_regex::Regex::new(pattern_text).map_err(|error| {
                     DataFusionError::Execution(format!(
-                        "[INVALID_REGEXP] Invalid regular expression: {error}"
+                        "[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` is invalid: {pattern_text:?}. SQLSTATE: 22023 ({error})"
                     ))
                 })?;
                 regex_cache.insert(pattern_text.to_owned(), regex);
@@ -10481,7 +10481,7 @@ impl ScalarUDFImpl for RegexpReplaceFunction {
             if !regex_cache.contains_key(pattern_text) {
                 let regex = fancy_regex::Regex::new(pattern_text).map_err(|error| {
                     DataFusionError::Execution(format!(
-                        "[INVALID_REGEXP] Invalid regular expression: {error}"
+                        "[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` is invalid: {pattern_text:?}. SQLSTATE: 22023 ({error})"
                     ))
                 })?;
                 regex_cache.insert(pattern_text.to_owned(), regex);
@@ -10604,7 +10604,7 @@ impl ScalarUDFImpl for RegexpInstrFunction {
             if !regex_cache.contains_key(pattern_text) {
                 let regex = fancy_regex::Regex::new(pattern_text).map_err(|error| {
                     DataFusionError::Execution(format!(
-                        "[INVALID_REGEXP] Invalid regular expression: {error}"
+                        "[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` is invalid: {pattern_text:?}. SQLSTATE: 22023 ({error})"
                     ))
                 })?;
                 regex_cache.insert(pattern_text.to_owned(), regex);
@@ -10723,7 +10723,7 @@ impl ScalarUDFImpl for RegexpLikeFunction {
             if !regex_cache.contains_key(pattern_text) {
                 let regex = fancy_regex::Regex::new(pattern_text).map_err(|error| {
                     DataFusionError::Execution(format!(
-                        "[INVALID_REGEXP] Invalid regular expression: {error}"
+                        "[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` is invalid: {pattern_text:?}. SQLSTATE: 22023 ({error})"
                     ))
                 })?;
                 regex_cache.insert(pattern_text.to_owned(), regex);
@@ -10817,7 +10817,7 @@ impl ScalarUDFImpl for RegexpCountFunction {
             if !regex_cache.contains_key(pattern_text) {
                 let regex = fancy_regex::Regex::new(pattern_text).map_err(|error| {
                     DataFusionError::Execution(format!(
-                        "[INVALID_REGEXP] Invalid regular expression: {error}"
+                        "[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` is invalid: {pattern_text:?}. SQLSTATE: 22023 ({error})"
                     ))
                 })?;
                 regex_cache.insert(pattern_text.to_owned(), regex);
@@ -10913,7 +10913,7 @@ impl ScalarUDFImpl for RegexpSubstrFunction {
             }
             let regex = fancy_regex::Regex::new(pattern.value(row)).map_err(|error| {
                 DataFusionError::Execution(format!(
-                    "[INVALID_REGEXP] Invalid regular expression: {error}"
+                    "[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` is invalid: {:?}. SQLSTATE: 22023 ({error})", pattern.value(row)
                 ))
             })?;
             match regex.find(input.value(row)).map_err(|error| {
