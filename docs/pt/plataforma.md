@@ -109,7 +109,10 @@ os grants de um usuário ou grupo, com conceder e revogar
 (`GET /api/2.1/unity-catalog/groups`, `PATCH .../groups/{nome}` com membros
 em `add`/`remove`, `DELETE`); membros são usuários ou outros grupos, e grants
 ou propriedade dados a um grupo valem para todos os membros, de forma
-transitiva. `account users` contém todo mundo.
+transitiva. `account users` contém todo mundo. O owner
+muda na aba Catalog (card Owner) ou com `PATCH` em `catalogs/{nome}`,
+`schemas/{nome}`, `tables/{nome}`, `volumes/{nome}` ou
+`external-locations/{nome}` com `{"owner": …}`; o owner pode ser um grupo.
 
 Usuários: a aba Users (ou `POST /api/2.1/unity-catalog/users/{nome}/token`,
 corpo `{"admin": bool}`) cria um usuário ou gera um novo token pessoal; o

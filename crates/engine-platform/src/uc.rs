@@ -875,6 +875,29 @@ impl UnityCatalog {
         })
     }
 
+    /// Change the owner of a securable (`ALTER ... OWNER TO`).
+    pub fn set_owner(&self, securable: &str, full_name: &str, owner: &str) -> UcResult<()> {
+        let owner = owner.trim();
+        if owner.is_empty() || owner.len() > 255 || owner.chars().any(char::is_control) {
+            return Err(UcError::invalid("invalid owner"));
+        }
+        let securable = securable.to_ascii_lowercase();
+        self.securable_exists(&securable, full_name)?;
+        let k = key(full_name);
+        self.write(|m| {
+            let slot = match securable.as_str() {
+                "catalog" => m.catalogs.get_mut(&k).map(|i| &mut i.owner),
+                "schema" => m.schemas.get_mut(&k).map(|i| &mut i.owner),
+                "table" => m.tables.get_mut(&k).map(|i| &mut i.owner),
+                "volume" => m.volumes.get_mut(&k).map(|i| &mut i.owner),
+                "external_location" => m.external_locations.get_mut(&k).map(|i| &mut i.owner),
+                _ => None,
+            };
+            *slot.ok_or_else(|| UcError::not_found(&securable, full_name))? = owner.to_string();
+            Ok(())
+        })
+    }
+
     pub fn list_groups(&self) -> Vec<(String, Vec<String>)> {
         self.read(|m| m.groups.iter().map(|(g, members)| (g.clone(), members.clone())).collect())
     }
@@ -1167,14 +1190,39 @@ pub fn router(uc: UnityCatalog) -> Router {
         .route("/catalogs", get(list_catalogs).post(create_catalog))
         .route(
             "/catalogs/{name}",
-            get(get_catalog).delete(delete_catalog),
+            get(get_catalog).delete(delete_catalog).patch(
+                |uc: State<UnityCatalog>, UrlPath(n): UrlPath<String>, b: Json<OwnerChange>| {
+                    change_owner(uc, "catalog", n, b)
+                },
+            ),
         )
         .route("/schemas", get(list_schemas).post(create_schema))
-        .route("/schemas/{full_name}", get(get_schema).delete(delete_schema))
+        .route(
+            "/schemas/{full_name}",
+            get(get_schema).delete(delete_schema).patch(
+                |uc: State<UnityCatalog>, UrlPath(n): UrlPath<String>, b: Json<OwnerChange>| {
+                    change_owner(uc, "schema", n, b)
+                },
+            ),
+        )
         .route("/tables", get(list_tables).post(create_table))
-        .route("/tables/{full_name}", get(get_table).delete(delete_table))
+        .route(
+            "/tables/{full_name}",
+            get(get_table).delete(delete_table).patch(
+                |uc: State<UnityCatalog>, UrlPath(n): UrlPath<String>, b: Json<OwnerChange>| {
+                    change_owner(uc, "table", n, b)
+                },
+            ),
+        )
         .route("/volumes", get(list_volumes).post(create_volume))
-        .route("/volumes/{full_name}", get(get_volume).delete(delete_volume))
+        .route(
+            "/volumes/{full_name}",
+            get(get_volume).delete(delete_volume).patch(
+                |uc: State<UnityCatalog>, UrlPath(n): UrlPath<String>, b: Json<OwnerChange>| {
+                    change_owner(uc, "volume", n, b)
+                },
+            ),
+        )
         .route(
             "/permissions/{securable}/{full_name}",
             get(get_permissions).patch(update_permissions),
@@ -1193,9 +1241,32 @@ pub fn router(uc: UnityCatalog) -> Router {
         )
         .route(
             "/external-locations/{name}",
-            get(get_external_location).delete(delete_external_location),
+            get(get_external_location).delete(delete_external_location).patch(
+                |uc: State<UnityCatalog>, UrlPath(n): UrlPath<String>, b: Json<OwnerChange>| {
+                    change_owner(uc, "external_location", n, b)
+                },
+            ),
         )
         .with_state(uc)
+}
+
+/// `PATCH` body of a securable: only `owner` can change here.
+#[derive(Deserialize)]
+struct OwnerChange {
+    owner: Option<String>,
+}
+
+async fn change_owner(
+    State(uc): State<UnityCatalog>,
+    kind: &'static str,
+    full_name: String,
+    Json(change): Json<OwnerChange>,
+) -> UcResult<Json<Value>> {
+    let Some(owner) = change.owner else {
+        return Err(UcError::invalid("only owner can be updated"));
+    };
+    uc.set_owner(kind, &full_name, &owner)?;
+    Ok(Json(json!({"full_name": full_name, "owner": owner.trim()})))
 }
 
 /// Who made a request, set by the platform's auth middleware.
@@ -1580,6 +1651,35 @@ mod user_tests {
         assert!(uc.issue_token("g", None).is_err(), "names are users or groups, not both");
         uc.delete_user("alice").unwrap();
         assert_eq!(uc.user_for_token(&rotated), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use super::*;
+
+    #[test]
+    fn owner_changes_move_ownership_privileges() {
+        let dir = std::env::temp_dir().join(format!("sr-uc-owner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let uc = UnityCatalog::open(&dir).unwrap();
+        uc.create_table(TableInfo {
+            name: "t".into(),
+            catalog_name: "main".into(),
+            schema_name: "default".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!uc.has_table_privilege("bob", "main.default.t", "MODIFY"));
+        uc.set_owner("table", "main.default.t", "owners").unwrap();
+        uc.update_group("owners", &["bob".into()], &[]).unwrap();
+        assert!(uc.has_table_privilege("bob", "main.default.t", "MODIFY"), "group owns it");
+        assert_eq!(uc.get_table("main.default.t").unwrap().owner, "owners");
+        assert!(uc.set_owner("table", "main.default.nope", "bob").is_err());
+        assert!(uc.set_owner("catalog", "main", " ").is_err());
+        uc.set_owner("catalog", "main", "bob").unwrap();
+        assert_eq!(uc.get_catalog("main").unwrap().owner, "bob");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

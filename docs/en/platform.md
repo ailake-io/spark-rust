@@ -106,7 +106,11 @@ group, with grant and revoke (`GET /api/2.1/unity-catalog/grants` lists all
 grants). The Groups tab manages groups (`GET /api/2.1/unity-catalog/groups`,
 `PATCH .../groups/{name}` with `add`/`remove` members, `DELETE`); members
 are users or other groups, and grants or ownership given to a group apply
-to all its members, transitively. `account users` contains everyone.
+to all its members, transitively. `account users` contains everyone. Owners are
+changed in the Catalog tab (the Owner card) or with `PATCH` on
+`catalogs/{name}`, `schemas/{full_name}`, `tables/{full_name}`,
+`volumes/{full_name}` or `external-locations/{name}` with `{"owner": …}`;
+the owner may be a group.
 
 Users: the Users tab (or `POST /api/2.1/unity-catalog/users/{name}/token`,
 body `{"admin": bool}`) creates a user or rotates its personal access token;
