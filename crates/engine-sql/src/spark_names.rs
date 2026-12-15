@@ -33,6 +33,48 @@ const NAMED_ELSEWHERE: &[&str] = &[
     "unnest",
 ];
 
+/// Separates a duplicate output name from its distinguishing suffix.
+const DUPLICATE_MARKER: char = '\u{1}';
+
+fn duplicate_alias(name: &str, used: &mut std::collections::HashSet<String>) -> Ident {
+    let mut n = 2;
+    loop {
+        let alias = spark_duplicate_name(name, n);
+        if used.insert(alias.to_ascii_lowercase()) {
+            return Ident::with_quote('`', alias);
+        }
+        n += 1;
+    }
+}
+
+/// Internal name for the `n`th (n >= 2) output column named `name`.
+pub fn spark_duplicate_name(name: &str, n: usize) -> String {
+    format!("{name}{DUPLICATE_MARKER}{n}")
+}
+
+/// The name Spark shows for an output column (duplicate names restored).
+pub fn spark_output_name(name: &str) -> &str {
+    name.split_once(DUPLICATE_MARKER).map_or(name, |(name, _)| name)
+}
+
+/// `schema` with Spark's output names.
+pub fn spark_output_schema(
+    schema: &datafusion::arrow::datatypes::SchemaRef,
+) -> datafusion::arrow::datatypes::SchemaRef {
+    if !schema.fields().iter().any(|f| f.name().contains(DUPLICATE_MARKER)) {
+        return schema.clone();
+    }
+    let fields: Vec<_> = schema
+        .fields()
+        .iter()
+        .map(|f| f.as_ref().clone().with_name(spark_output_name(f.name())))
+        .collect();
+    std::sync::Arc::new(datafusion::arrow::datatypes::Schema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    ))
+}
+
 pub(crate) fn name_select_items(sql: &str) -> Option<String> {
     let mut statements = Parser::parse_sql(&crate::spark_dialect::SparkDialect, sql).ok()?;
     if !statements
@@ -70,7 +112,16 @@ impl VisitorMut for Namer {
             let SelectItem::UnnamedExpr(expr) = item else {
                 continue;
             };
-            if matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+            if let Expr::Identifier(Ident { value, .. }) = expr {
+                let name = value.clone();
+                if !used.insert(name.to_ascii_lowercase()) {
+                    let alias = duplicate_alias(&name, &mut used);
+                    *item = SelectItem::ExprWithAlias { expr: expr.clone(), alias };
+                    self.changed = true;
+                }
+                continue;
+            }
+            if matches!(expr, Expr::CompoundIdentifier(_)) {
                 used.insert(expr.to_string().to_ascii_lowercase());
                 continue;
             }
@@ -83,14 +134,16 @@ impl VisitorMut for Namer {
             let Some(name) = spark_name(expr) else {
                 continue;
             };
-            // Spark allows duplicate output names; DataFusion does not, and a
-            // later pass suffixes duplicates, so leave those as they are.
-            if !used.insert(name.to_ascii_lowercase()) {
-                continue;
-            }
+            // Spark allows duplicate output names; DataFusion does not. A
+            // duplicate carries a marker that `spark_output_name` drops.
+            let alias = if used.insert(name.to_ascii_lowercase()) {
+                Ident::with_quote('`', name)
+            } else {
+                duplicate_alias(&name, &mut used)
+            };
             *item = SelectItem::ExprWithAlias {
                 expr: expr.clone(),
-                alias: Ident::with_quote('`', name),
+                alias,
             };
             self.changed = true;
         }

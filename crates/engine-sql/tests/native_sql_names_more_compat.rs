@@ -50,3 +50,18 @@ async fn round_decimal_without_scale() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// Spark allows duplicate output names; the marker only lives internally.
+#[tokio::test]
+async fn duplicate_output_names() {
+    let session = engine_sql::NativeSession::new();
+    let query = session
+        .sql("SELECT typeof(1), typeof(1L), id, id FROM range(1)")
+        .await
+        .unwrap();
+    let schema = engine_sql::spark_output_schema(&query.arrow_schema());
+    let names: Vec<_> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+    assert_eq!(names, ["typeof(1)", "typeof(1)", "id", "id"]);
+    let batches = query.collect().await.unwrap();
+    assert_eq!(batches[0].num_columns(), 4);
+}

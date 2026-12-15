@@ -10736,21 +10736,30 @@ fn spark_named(value: Expr, expression: &proto::Expression) -> Expr {
     }
 }
 
-/// Spark allows duplicate output names, DataFusion does not: keep the first
-/// alias of a name and give later duplicates DataFusion's own name back.
+/// Spark allows duplicate output names, DataFusion does not: later
+/// duplicates get an internal suffix that result encoding removes.
 fn unique_output_names(expressions: Vec<Expr>) -> Vec<Expr> {
     let mut seen = std::collections::HashSet::new();
     expressions
         .into_iter()
         .map(|expression| {
             let name = expression.schema_name().to_string();
-            if seen.insert(name) {
+            if seen.insert(name.clone()) {
                 return expression;
             }
-            match expression {
+            let mut n = 2;
+            let alias = loop {
+                let alias = engine_sql::spark_duplicate_name(&name, n);
+                if seen.insert(alias.clone()) {
+                    break alias;
+                }
+                n += 1;
+            };
+            let inner = match expression {
                 Expr::Alias(alias) => *alias.expr,
                 other => other,
-            }
+            };
+            inner.alias(alias)
         })
         .collect()
 }
@@ -12041,7 +12050,16 @@ fn encode_batches(
     schema: &datafusion::arrow::datatypes::Schema,
     batches: &[datafusion::arrow::record_batch::RecordBatch],
 ) -> Result<Vec<u8>, ConnectError> {
-    let (schema, batches) = client_safe_batches(schema, batches)?;
+    // Spark's output names (duplicate column names restored).
+    let schema = engine_sql::spark_output_schema(&Arc::new(schema.clone()));
+    let batches = batches
+        .iter()
+        .map(|batch| {
+            RecordBatch::try_new(schema.clone(), batch.columns().to_vec())
+                .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let (schema, batches) = client_safe_batches(schema.as_ref(), &batches)?;
     let mut writer = StreamWriter::try_new(Vec::new(), schema.as_ref())?;
     for batch in &batches {
         writer.write(batch)?;

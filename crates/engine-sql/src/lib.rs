@@ -81,7 +81,9 @@ mod spark_call_args;
 mod spark_names;
 mod spark_object_store;
 pub use spark_object_store::{spark_runtime_env, SparkObjectStoreRegistry};
-pub use spark_names::spark_expression_name;
+pub use spark_names::{
+    spark_duplicate_name, spark_expression_name, spark_output_name, spark_output_schema,
+};
 mod spark_clock_rewrite;
 mod spark_collation_rewrite;
 mod spark_complex_string;

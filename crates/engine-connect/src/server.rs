@@ -279,7 +279,7 @@ fn schema_to_connect(schema: &Schema) -> proto::DataType {
         .fields()
         .iter()
         .map(|field| proto::data_type::StructField {
-            name: field.name().clone(),
+            name: engine_sql::spark_output_name(field.name()).to_string(),
             data_type: Some(arrow_type_to_connect(field.data_type())),
             nullable: field.is_nullable(),
             metadata: crate::arrow_metadata_to_connect(field.metadata()),
