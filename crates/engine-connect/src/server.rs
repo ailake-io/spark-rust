@@ -90,9 +90,43 @@ fn artifact_path(name: &str) -> Result<std::path::PathBuf, Status> {
     Ok(path)
 }
 
-/// Accept the call when no token is configured or the bearer token matches.
-fn check_token(token: Option<&str>, request: Request<()>) -> Result<Request<()>, Status> {
+/// The Unity Catalog user a call authenticated as with a personal access
+/// token; `None` for the shared token or when no token is configured.
+#[derive(Clone, Default)]
+struct Caller(Option<String>);
+
+/// Personal access tokens recently checked against Unity Catalog, by
+/// SHA-256: (user, when checked). A rotated or deleted token keeps working
+/// here for at most [`TOKEN_CACHE_TTL`].
+static TOKEN_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<[u8; 32], (Option<String>, std::time::Instant)>>> =
+    std::sync::LazyLock::new(Default::default);
+const TOKEN_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn user_for_token(given: &str) -> Option<String> {
+    use sha2::Digest;
+    let hash: [u8; 32] = sha2::Sha256::digest(given.as_bytes()).into();
+    let now = std::time::Instant::now();
+    if let Some((user, at)) = TOKEN_CACHE.lock().ok()?.get(&hash) {
+        if now.duration_since(*at) < TOKEN_CACHE_TTL {
+            return user.clone();
+        }
+    }
+    let backend = engine_platform::uc_catalog::UcBackend::from_env()?;
+    let user = tokio::task::block_in_place(|| backend.user_for_token(given));
+    let mut cache = TOKEN_CACHE.lock().ok()?;
+    if cache.len() > 10_000 {
+        cache.clear();
+    }
+    cache.insert(hash, (user.clone(), now));
+    user
+}
+
+/// Accept the call when no token is configured, the shared token matches,
+/// or the bearer is a Unity Catalog user's personal access token (that
+/// user's grants then apply to the session).
+fn check_token(token: Option<&str>, mut request: Request<()>) -> Result<Request<()>, Status> {
     let Some(token) = token else {
+        request.extensions_mut().insert(Caller(None));
         return Ok(request);
     };
     let given = request
@@ -100,14 +134,29 @@ fn check_token(token: Option<&str>, request: Request<()>) -> Result<Request<()>,
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .to_owned();
     // Constant-time comparison of the shared secret.
     let same = given.len() == token.len()
         && given.bytes().zip(token.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
-    if same {
-        Ok(request)
+    let caller = if same {
+        Caller(None)
+    } else if let Some(user) = (!given.is_empty()).then(|| user_for_token(&given)).flatten() {
+        Caller(Some(user))
     } else {
-        Err(Status::unauthenticated("missing or invalid bearer token"))
+        return Err(Status::unauthenticated("missing or invalid bearer token"));
+    };
+    request.extensions_mut().insert(caller);
+    Ok(request)
+}
+
+/// Sessions are keyed by who the caller is: an authenticated user's
+/// sessions are separate from everyone else's, whatever user_id the client
+/// claims.
+fn session_owner(caller: &Caller, user_context: Option<&proto::UserContext>) -> String {
+    match &caller.0 {
+        Some(user) => format!("\0uc:{user}"),
+        None => user_context.map(|c| c.user_id.clone()).unwrap_or_else(|| "anonymous".into()),
     }
 }
 
@@ -133,6 +182,9 @@ impl SparkConnectServer {
             std::env::set_var("SPARK_RUST_CONNECT_URL", format!("sc://{address}"));
         }
         let token = std::env::var("SPARK_RUST_TOKEN").ok().filter(|t| !t.is_empty());
+        // Both rustls providers are compiled in; pick one for the process
+        // (an error means one is already installed, which is fine).
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let mut builder = tonic::transport::Server::builder();
         if let (Ok(cert), Ok(key)) = (std::env::var("SPARK_RUST_TLS_CERT"), std::env::var("SPARK_RUST_TLS_KEY")) {
             let identity = tonic::transport::Identity::from_pem(std::fs::read(cert)?, std::fs::read(key)?);
@@ -148,16 +200,14 @@ impl SparkConnectServer {
 
     fn session(
         &self,
+        caller: &Caller,
         session_id: &str,
         user_context: Option<&proto::UserContext>,
     ) -> Result<Arc<SessionState>, Status> {
         if session_id.is_empty() {
             return Err(Status::invalid_argument("session_id is required"));
         }
-        let user_id = user_context
-            .map(|context| context.user_id.as_str())
-            .unwrap_or("anonymous");
-        let key = (user_id.to_owned(), session_id.to_owned());
+        let key = (session_owner(caller, user_context), session_id.to_owned());
         // Fast path: existing session under a read lock.
         {
             let sessions = self
@@ -170,7 +220,7 @@ impl SparkConnectServer {
         }
         // Construct outside the lock: NativeSession creation is heavy
         // and must not block unrelated session lookups.
-        let connect = ConnectSession::new();
+        let connect = ConnectSession::for_principal(caller.0.clone());
         // Cluster jobs carry an opaque id of this session so the master UI
         // can group them. Never the client's session_id: it identifies the
         // session to this server, so showing it would let others reuse it.
@@ -594,8 +644,9 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         &self,
         request: Request<proto::ExecutePlanRequest>,
     ) -> Result<Response<Self::ExecutePlanStream>, Status> {
+        let caller = request.extensions().get::<Caller>().cloned().unwrap_or_default();
         let request = request.into_inner();
-        let session = self.session(&request.session_id, request.user_context.as_ref())?;
+        let session = self.session(&caller, &request.session_id, request.user_context.as_ref())?;
         Self::validate_observed_session_id(
             &session,
             request.client_observed_server_side_session_id.as_deref(),
@@ -936,8 +987,9 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         &self,
         request: Request<proto::AnalyzePlanRequest>,
     ) -> Result<Response<proto::AnalyzePlanResponse>, Status> {
+        let caller = request.extensions().get::<Caller>().cloned().unwrap_or_default();
         let request = request.into_inner();
-        let session = self.session(&request.session_id, request.user_context.as_ref())?;
+        let session = self.session(&caller, &request.session_id, request.user_context.as_ref())?;
         Self::validate_observed_session_id(
             &session,
             request.client_observed_server_side_session_id.as_deref(),
@@ -1168,8 +1220,9 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         &self,
         request: Request<proto::ConfigRequest>,
     ) -> Result<Response<proto::ConfigResponse>, Status> {
+        let caller = request.extensions().get::<Caller>().cloned().unwrap_or_default();
         let request = request.into_inner();
-        let session = self.session(&request.session_id, request.user_context.as_ref())?;
+        let session = self.session(&caller, &request.session_id, request.user_context.as_ref())?;
         Self::validate_observed_session_id(
             &session,
             request.client_observed_server_side_session_id.as_deref(),
@@ -1331,6 +1384,7 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         request: Request<tonic::Streaming<proto::AddArtifactsRequest>>,
     ) -> Result<Response<proto::AddArtifactsResponse>, Status> {
         use proto::add_artifacts_request::Payload;
+        let caller = request.extensions().get::<Caller>().cloned().unwrap_or_default();
         let mut stream = request.into_inner();
         let mut summaries = Vec::new();
         let mut session_ids = None;
@@ -1343,7 +1397,7 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         };
         while let Some(message) = stream.message().await? {
             if session_ids.is_none() {
-                let session = self.session(&message.session_id, message.user_context.as_ref())?;
+                let session = self.session(&caller, &message.session_id, message.user_context.as_ref())?;
                 Self::validate_observed_session_id(
                     &session,
                     message.client_observed_server_side_session_id.as_deref(),
@@ -1395,8 +1449,9 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         &self,
         request: Request<proto::ArtifactStatusesRequest>,
     ) -> Result<Response<proto::ArtifactStatusesResponse>, Status> {
+        let caller = request.extensions().get::<Caller>().cloned().unwrap_or_default();
         let request = request.into_inner();
-        let session = self.session(&request.session_id, request.user_context.as_ref())?;
+        let session = self.session(&caller, &request.session_id, request.user_context.as_ref())?;
         Self::validate_observed_session_id(
             &session,
             request.client_observed_server_side_session_id.as_deref(),
@@ -1420,8 +1475,9 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         &self,
         request: Request<proto::InterruptRequest>,
     ) -> Result<Response<proto::InterruptResponse>, Status> {
+        let caller = request.extensions().get::<Caller>().cloned().unwrap_or_default();
         let request = request.into_inner();
-        let session = self.session(&request.session_id, request.user_context.as_ref())?;
+        let session = self.session(&caller, &request.session_id, request.user_context.as_ref())?;
         Self::validate_observed_session_id(
             &session,
             request.client_observed_server_side_session_id.as_deref(),
@@ -1433,8 +1489,9 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         &self,
         request: Request<proto::ReattachExecuteRequest>,
     ) -> Result<Response<Self::ReattachExecuteStream>, Status> {
+        let caller = request.extensions().get::<Caller>().cloned().unwrap_or_default();
         let request = request.into_inner();
-        let session = self.session(&request.session_id, request.user_context.as_ref())?;
+        let session = self.session(&caller, &request.session_id, request.user_context.as_ref())?;
         Self::validate_observed_session_id(
             &session,
             request.client_observed_server_side_session_id.as_deref(),
@@ -1453,8 +1510,9 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         &self,
         request: Request<proto::ReleaseExecuteRequest>,
     ) -> Result<Response<proto::ReleaseExecuteResponse>, Status> {
+        let caller = request.extensions().get::<Caller>().cloned().unwrap_or_default();
         let request = request.into_inner();
-        let session = self.session(&request.session_id, request.user_context.as_ref())?;
+        let session = self.session(&caller, &request.session_id, request.user_context.as_ref())?;
         Self::validate_observed_session_id(
             &session,
             request.client_observed_server_side_session_id.as_deref(),
@@ -1471,13 +1529,9 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         &self,
         request: Request<proto::ReleaseSessionRequest>,
     ) -> Result<Response<proto::ReleaseSessionResponse>, Status> {
+        let caller = request.extensions().get::<Caller>().cloned().unwrap_or_default();
         let request = request.into_inner();
-        let user_id = request
-            .user_context
-            .as_ref()
-            .map(|context| context.user_id.clone())
-            .unwrap_or_else(|| "anonymous".into());
-        let key = (user_id, request.session_id.clone());
+        let key = (session_owner(&caller, request.user_context.as_ref()), request.session_id.clone());
         let state = self
             .sessions
             .write()
@@ -1495,8 +1549,9 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         &self,
         request: Request<proto::FetchErrorDetailsRequest>,
     ) -> Result<Response<proto::FetchErrorDetailsResponse>, Status> {
+        let caller = request.extensions().get::<Caller>().cloned().unwrap_or_default();
         let request = request.into_inner();
-        let session = self.session(&request.session_id, request.user_context.as_ref())?;
+        let session = self.session(&caller, &request.session_id, request.user_context.as_ref())?;
         Self::validate_observed_session_id(
             &session,
             request.client_observed_server_side_session_id.as_deref(),
@@ -1510,8 +1565,9 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         &self,
         request: Request<proto::CloneSessionRequest>,
     ) -> Result<Response<proto::CloneSessionResponse>, Status> {
+        let caller = request.extensions().get::<Caller>().cloned().unwrap_or_default();
         let request = request.into_inner();
-        let session = self.session(&request.session_id, request.user_context.as_ref())?;
+        let session = self.session(&caller, &request.session_id, request.user_context.as_ref())?;
         Self::validate_observed_session_id(
             &session,
             request.client_observed_server_side_session_id.as_deref(),
@@ -1523,8 +1579,9 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         &self,
         request: Request<proto::GetStatusRequest>,
     ) -> Result<Response<proto::GetStatusResponse>, Status> {
+        let caller = request.extensions().get::<Caller>().cloned().unwrap_or_default();
         let request = request.into_inner();
-        let session = self.session(&request.session_id, request.user_context.as_ref())?;
+        let session = self.session(&caller, &request.session_id, request.user_context.as_ref())?;
         Self::validate_observed_session_id(
             &session,
             request.client_observed_server_side_session_id.as_deref(),

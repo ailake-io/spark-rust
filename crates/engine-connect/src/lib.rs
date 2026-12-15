@@ -469,7 +469,7 @@ fn parse_iso8601_or_epoch_ms(text: &str) -> Option<i64> {
 
 /// `SPARK_RUST_MASTER=sr://host:7077` (like `spark.master`) runs every
 /// session's queries on that cluster; unset or `local[...]` runs in-process.
-fn cluster_or_local_session() -> NativeSession {
+fn cluster_or_local_session(principal: Option<String>) -> NativeSession {
     let mut session = NativeSession::new();
     if let Some(master) = std::env::var("SPARK_RUST_MASTER")
         .ok()
@@ -482,7 +482,7 @@ fn cluster_or_local_session() -> NativeSession {
     // Unity Catalog from SPARK_RUST_UC_URL (a master) or SPARK_RUST_UC_DIR;
     // with SPARK_RUST_UC_PRINCIPAL, grants are enforced for that user.
     if let Some(backend) = engine_platform::uc_catalog::UcBackend::from_env() {
-        let principal = std::env::var("SPARK_RUST_UC_PRINCIPAL").ok().filter(|p| !p.is_empty());
+        let principal = principal.or_else(|| std::env::var("SPARK_RUST_UC_PRINCIPAL").ok().filter(|p| !p.is_empty()));
         if let Err(error) = engine_platform::uc_catalog::register_unity_catalog(&session, backend, principal) {
             eprintln!("cannot attach Unity Catalog: {error}");
         }
@@ -492,8 +492,14 @@ fn cluster_or_local_session() -> NativeSession {
 
 impl ConnectSession {
     pub fn new() -> Self {
+        Self::for_principal(None)
+    }
+
+    /// A session whose Unity Catalog grants are checked for `principal`
+    /// (default: `SPARK_RUST_UC_PRINCIPAL`).
+    pub fn for_principal(principal: Option<String>) -> Self {
         Self {
-            sql: cluster_or_local_session(),
+            sql: cluster_or_local_session(principal),
             cached_relations: Arc::new(RwLock::new(Vec::new())),
             cached_remote_relations: Arc::new(RwLock::new(HashMap::new())),
             checkpoint_directory: Arc::new(RwLock::new(configured_checkpoint_directory())),

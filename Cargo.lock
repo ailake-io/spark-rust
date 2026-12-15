@@ -2463,6 +2463,7 @@ dependencies = [
  "prost-types",
  "protoc-bin-vendored",
  "rand 0.9.5",
+ "rustls",
  "serde_json",
  "sha2",
  "subtle",

@@ -182,6 +182,19 @@ impl UcBackend {
         }
     }
 
+    /// The user a personal access token belongs to, or `None` when it is
+    /// not a user's token (remote: asks `GET /users/me` with that token).
+    pub fn user_for_token(&self, token: &str) -> Option<String> {
+        match self {
+            Self::Local(uc) => uc.user_for_token(token).map(|(name, _)| name),
+            Self::Remote { url, .. } => {
+                let as_user = Self::Remote { url: url.clone(), token: Some(token.to_owned()) };
+                let v: serde_json::Value = as_user.call(reqwest::Method::GET, "/users/me".into(), None).ok()?;
+                v["name"].as_str().map(str::to_owned)
+            }
+        }
+    }
+
     pub fn has_table_privilege(&self, principal: &str, table: &str, privilege: &str) -> Result<bool> {
         match self {
             Self::Local(uc) => Ok(uc.has_table_privilege(principal, table, privilege)),

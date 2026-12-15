@@ -200,9 +200,14 @@ async fn require_token(
             if changes_state(&request) && from_other_site(&request) {
                 return deny(StatusCode::FORBIDDEN, "PERMISSION_DENIED", "cross-site requests cannot change state");
             }
-            match user {
-                Some((name, admin)) => Caller { name, admin },
-                None => Caller { name: "admin".into(), admin: true },
+            match (given.is_some(), user) {
+                (_, Some((name, admin))) => Caller { name, admin },
+                // A bearer that is not a user's token is refused rather than
+                // treated as the anonymous loopback administrator.
+                (true, None) => {
+                    return deny(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED", "invalid bearer token")
+                }
+                (false, None) => Caller { name: "admin".into(), admin: true },
             }
         }
         Some(token) => {
@@ -220,8 +225,15 @@ async fn require_token(
             }
         }
     };
-    if !caller.admin && changes_state(&request) {
-        return deny(StatusCode::FORBIDDEN, "PERMISSION_DENIED", "only administrators can change this");
+    // Users who are not administrators only learn who they are (Spark
+    // Connect uses this to resolve their token); their data access is
+    // governed by grants in Spark Connect, everything else needs an
+    // administrator.
+    if !caller.admin
+        && !(request.method() == axum::http::Method::GET
+            && request.uri().path().ends_with("/api/2.1/unity-catalog/users/me"))
+    {
+        return deny(StatusCode::FORBIDDEN, "PERMISSION_DENIED", "only administrators can use this");
     }
     request.extensions_mut().insert(caller);
     next.run(request).await

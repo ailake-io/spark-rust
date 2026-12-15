@@ -115,5 +115,12 @@ Usuários: a aba Users (ou `POST /api/2.1/unity-catalog/users/{nome}/token`,
 corpo `{"admin": bool}`) cria um usuário ou gera um novo token pessoal; o
 token aparece uma vez e só o SHA-256 dele é guardado. O token do usuário
 vale onde o token da plataforma vale; `GET .../users/me` mostra quem você é
-e seus grupos. Quem não é administrador só lê pela UI e pelas APIs REST; o
-token da plataforma (`--token`) é sempre administrador.
+e seus grupos. Quem não é administrador usa o token no Spark Connect, onde os
+grants dele valem; na UI e nas APIs REST só pode chamar `users/me`. Com `SPARK_RUST_UC_URL` (ou `SPARK_RUST_UC_DIR`), o servidor
+Spark Connect aceita o token do usuário além do `SPARK_RUST_TOKEN`
+(`sc://host:15002/;token=srpat-…`) e confere os grants desse usuário,
+inclusive os dados aos grupos dele; sessões de usuários diferentes ficam
+separadas. O token é revalidado no Unity Catalog a cada 30 segundos no
+máximo, então um token trocado ou apagado pode valer por até 30 segundos. O token
+da plataforma (`--token`) é sempre administrador; sem ele, só loopback é
+servido e quem chama sem bearer é administrador.
