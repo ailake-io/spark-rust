@@ -651,8 +651,7 @@ impl Jobs {
         values.extend(parameters.clone());
         let script = crate::notebook::to_script(&path, &text, &values)?;
         let file = tempfile_path("notebook", "py");
-        tokio::fs::write(&file, script)
-            .await
+        write_new_private(&file, script.as_bytes())
             .map_err(|e| format!("cannot write notebook script: {e}"))?;
         let result = self
             .run_python(
@@ -956,6 +955,17 @@ impl TaskExecutor for SessionTaskExecutor {
     fn python(&self) -> (String, Option<String>) {
         (self.python.clone(), self.spark_remote.clone())
     }
+}
+
+/// Create `path` exclusively (fails if anything, including a symlink, is
+/// already there) with owner-only permissions, then write `bytes`.
+fn write_new_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(bytes)
 }
 
 /// A fresh path in the temp directory (process id + counter + time).
