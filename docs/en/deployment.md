@@ -91,6 +91,20 @@ Oracle Cloud (OCI) Object Storage works through its S3-compatible endpoint:
 and a Customer Secret Key as `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`.
 Native `oci://` paths are not supported yet.
 
+## High availability
+
+Run two or more masters with the same `SPARK_RUST_HOME` on shared storage
+(NFS, a ReadWriteMany volume). One holds an exclusive lock on
+`leader.lock` and serves; the others wait as standbys without listening
+and take over when the leader exits (catalog, jobs, pipelines and
+ingestion state live in that directory). Give workers and Connect servers
+the whole list, `SPARK_RUST_MASTER=sr://m1:7077,m2:7077`: they use the one
+that is listening. A worker exits when its master goes away, so run it
+under a supervisor that restarts it (Docker `restart: unless-stopped`,
+Kubernetes, systemd `Restart=always`). Put the web UI/REST port behind a
+load balancer that checks `/health`, and point `SPARK_RUST_UC_URL` at it.
+The lock needs a filesystem with working `flock` (local disks, NFSv4).
+
 ## Security
 
 - `SPARK_RUST_TOKEN` / `--token`: bearer token for the web UI, REST APIs and
@@ -166,7 +180,7 @@ Native `oci://` paths are not supported yet.
 - Text and ORC files on object storage are read whole into memory (one file
   at a time); very large single files need enough RAM.
 - OCI only through its S3-compatible endpoint (no native `oci://`).
-- No HA master.
+- A master failover loses the queries running at that moment (clients retry), as in Spark standalone.
 - Notebook tasks are not supported in Jobs (use Python or SQL tasks).
 - `SparkContext`/RDD code has no Spark Connect form; see
   [legacy JVM code](legacy-jvm.md).

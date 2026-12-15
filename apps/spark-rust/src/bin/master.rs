@@ -94,6 +94,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addr: std::net::SocketAddr = format!("{host}:{port}").parse()?;
     let master_url = format!("sr://{}:{port}", if host == "0.0.0.0" { "127.0.0.1" } else { &host });
 
+    // High availability: masters sharing a data dir (NFS, ReadWriteMany
+    // volume) elect a leader with an exclusive lock; standbys wait here,
+    // without listening, and take over when the leader exits.
+    std::fs::create_dir_all(&data_dir)?;
+    let leader_lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(data_dir.join("leader.lock"))?;
+    let mut announced = false;
+    while let Err(error) = leader_lock.try_lock() {
+        match error {
+            std::fs::TryLockError::WouldBlock => {
+                if !announced {
+                    println!("spark-rust master standby: another master holds {}", data_dir.join("leader.lock").display());
+                    announced = true;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            std::fs::TryLockError::Error(error) => return Err(error.into()),
+        }
+    }
+    if announced {
+        println!("spark-rust master: became leader");
+    }
+
     let uc = UnityCatalog::open(data_dir.join("unity-catalog"))?;
     let sessions: SessionFactory = {
         let (uc, master) = (uc.clone(), master_url.clone());

@@ -144,9 +144,45 @@ pub fn scheduler_url(master: &str) -> Result<String> {
     })
 }
 
+/// The masters in `master`: `sr://m1:7077,m2:7077` (standby masters for
+/// high availability) gives `sr://m1:7077` and `sr://m2:7077`.
+pub fn master_list(master: &str) -> Vec<String> {
+    let (scheme, rest) = master.split_once("://").unwrap_or(("sr", master));
+    rest.split(',')
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(|m| format!("{scheme}://{m}"))
+        .collect()
+}
+
+/// The first master in the list whose scheduler port accepts connections.
+/// Standby masters do not listen until they become leader, so this is the
+/// active one. With a single master it is returned as is.
+pub fn active_master(master: &str) -> Result<String> {
+    let masters = master_list(master);
+    if masters.len() <= 1 {
+        return Ok(master.to_string());
+    }
+    for candidate in &masters {
+        let url = scheduler_url(candidate)?;
+        let addr = url.trim_start_matches("http://");
+        let reachable = std::net::ToSocketAddrs::to_socket_addrs(addr)
+            .ok()
+            .and_then(|mut addrs| addrs.next())
+            .is_some_and(|a| {
+                std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_secs(1)).is_ok()
+            });
+        if reachable {
+            return Ok(candidate.clone());
+        }
+    }
+    Err(DataFusionError::Execution(format!("no master in '{master}' is reachable")))
+}
+
 /// Make `session` run its queries on the cluster whose scheduler is `master`.
 pub fn attach(session: &mut NativeSession, master: &str) -> Result<()> {
     init_cluster_tls()?;
+    let master = &active_master(master)?;
     let local = session.session_state();
     let config = local
         .config()
@@ -352,7 +388,29 @@ impl Default for WorkerOptions {
 /// Run an executor registered with `options.master` until shutdown.
 pub async fn run_worker(options: WorkerOptions) -> Result<()> {
     init_cluster_tls()?;
-    let url = scheduler_url(&options.master)?;
+    let url = scheduler_url(&active_master(&options.master)?)?;
+    // With standby masters, leave when the active one goes away so the
+    // process supervisor restarts this worker against the new leader.
+    if master_list(&options.master).len() > 1 {
+        let addr = url.trim_start_matches("http://").to_string();
+        tokio::spawn(async move {
+            let mut failures = 0;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let ok = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    tokio::net::TcpStream::connect(&addr),
+                )
+                .await
+                .is_ok_and(|r| r.is_ok());
+                failures = if ok { 0 } else { failures + 1 };
+                if failures >= 3 {
+                    eprintln!("master {addr} unreachable; exiting so the worker restarts against the new leader");
+                    std::process::exit(75);
+                }
+            }
+        });
+    }
     let (host, port) = url
         .trim_start_matches("http://")
         .rsplit_once(':')
@@ -397,5 +455,7 @@ mod tests {
         assert_eq!(scheduler_url("spark://h:9/").unwrap(), "http://h:9");
         assert_eq!(scheduler_url("h:1").unwrap(), "http://h:1");
         assert!(scheduler_url("sr://").is_err());
+        assert_eq!(super::master_list("sr://a:1, b:2"), ["sr://a:1", "sr://b:2"]);
+        assert_eq!(super::master_list("a"), ["sr://a"]);
     }
 }

@@ -2,8 +2,8 @@
 //!
 //! `worker <master> [--port 50051] [--cores N] [--host <advertised host>]
 //! [--bind 127.0.0.1] [--work-dir DIR]`; the master also comes from
-//! SPARK_RUST_MASTER. No authentication between nodes yet: bind beyond
-//! loopback only on a trusted private network.
+//! SPARK_RUST_MASTER (a comma-separated list for standby masters). Set the
+//! SPARK_RUST_CLUSTER_TLS_* variables before binding beyond loopback.
 
 use engine_cluster::{run_worker, WorkerOptions};
 

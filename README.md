@@ -99,5 +99,4 @@ Detailed per-function notes and the development log are in
 ## Not supported yet
 
 - `SparkContext`/RDD code (it has no Spark Connect form, in Spark either).
-- HA master.
 - Notebook tasks in jobs.

@@ -92,6 +92,21 @@ S3: `s3://bucket/...` com
 e uma Customer Secret Key como `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`.
 Caminhos `oci://` nativos ainda não são suportados.
 
+## Alta disponibilidade
+
+Rode dois ou mais masters com o mesmo `SPARK_RUST_HOME` em storage
+compartilhado (NFS, volume ReadWriteMany). Um segura um lock exclusivo em
+`leader.lock` e atende; os outros esperam como standby, sem escutar, e
+assumem quando o líder sai (o estado de catálogo, jobs, pipelines e
+ingestão fica nesse diretório). Passe a lista inteira para workers e
+servidores Connect, `SPARK_RUST_MASTER=sr://m1:7077,m2:7077`: eles usam o
+que estiver escutando. Um worker sai quando seu master some, então rode-o
+sob um supervisor que o reinicie (Docker `restart: unless-stopped`,
+Kubernetes, systemd `Restart=always`). Coloque a porta da UI/REST atrás de
+um load balancer que cheque `/health` e aponte `SPARK_RUST_UC_URL` para ele.
+O lock precisa de um sistema de arquivos com `flock` funcionando (disco
+local, NFSv4).
+
 ## Segurança
 
 - `SPARK_RUST_TOKEN` / `--token`: token bearer da UI web, das APIs REST e do
@@ -168,7 +183,7 @@ Caminhos `oci://` nativos ainda não são suportados.
 - Arquivos de texto e ORC em object storage são lidos inteiros na memória (um
   arquivo por vez); arquivos únicos muito grandes precisam de RAM suficiente.
 - OCI só pelo endpoint compatível com S3 (sem `oci://` nativo).
-- Sem master em alta disponibilidade.
+- Uma troca de master perde as consultas em execução naquele momento (o cliente repete), como no Spark standalone.
 - Tarefas de notebook não são suportadas em Jobs (use tarefas Python ou SQL).
 - Código com `SparkContext`/RDD não tem forma Spark Connect; veja
   [código JVM legado](jvm-legado.md).
