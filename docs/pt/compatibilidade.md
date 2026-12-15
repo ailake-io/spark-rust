@@ -77,7 +77,11 @@ de mensagem não estão disponíveis. Diferenças: `to_avro` sem schema marca
 como nuláveis valores montados com literais (no Spark não são), o que
 acrescenta o byte do ramo `["T","null"]`; colunas nuláveis saem iguais ao
 Spark, e um schema explícito dá os bytes exatos. Schemas de leitura Avro
-(opção `avroSchema`) e mensagens Protobuf recursivas não são suportados.
+(opção `avroSchema`) não são suportados. Mensagens Protobuf recursivas falham
+com `RECURSIVE_PROTOBUF_SCHEMA`, como no padrão do Spark. Arquivos de
+descriptor precisam ser arquivos comuns de até 16 MiB; descriptors com
+referências que não resolvem são recusados, e uma mensagem pode expandir para
+no máximo 100.000 campos.
 
 ## Diferenças conhecidas
 

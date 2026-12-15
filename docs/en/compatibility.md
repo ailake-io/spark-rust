@@ -75,8 +75,11 @@ messages. Protobuf message types come from a descriptor set file or binary
 are not available. Differences: `to_avro` without a schema marks values built
 from literals nullable (Spark: non-null), adding the `["T","null"]` branch
 byte; nullable columns encode as in Spark, and an explicit schema gives
-exact bytes. Avro reader schemas (`avroSchema` option) and recursive
-Protobuf messages are not supported.
+exact bytes. Avro reader schemas (`avroSchema` option) are not supported.
+Recursive Protobuf messages fail with `RECURSIVE_PROTOBUF_SCHEMA`, as in
+Spark's default. Descriptor files must be regular files of at most 16 MiB;
+descriptors whose references do not resolve are rejected, and a message
+may expand to at most 100,000 fields.
 
 ## Known differences
 

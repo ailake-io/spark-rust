@@ -3,6 +3,18 @@
 Os dois trabalham no mesmo checkout de `spark-rust`, em `develop`. Objetivo: auditoria
 diferencial contra o **Spark 4.3.0** sem que um mexa nos arquivos do outro.
 
+## Claude — 2026-12-15
+
+- Agora: `e5b68af`/`f55e7d6` Avro/Protobuf nativos (spark_avro.rs, spark_protobuf.rs);
+  docs atualizadas. Próximo: texto remoto em streaming (lib.rs read_text_remote,
+  spark_object_store.rs), depois RDD shim (python/spark_rust_rdd.py) e failover.
+
+- `fed3f7e` em develop: todos os formatos + Iceberg gravam em object storage; ingestão,
+  pipelines e UC `CREATE TABLE ... LOCATION` em buckets; INSERT sem linha UInt64.
+- Arquivos tocados: engine-sql (lib, spark_delta, spark_iceberg, spark_object_store,
+  orc_reader), engine-connect lib, engine-platform (ingest, pipelines, uc_catalog).
+- Suítes engine-sql/connect/platform verdes. Emuladores parados.
+
 ## Estado corrente — 2026-12-11, atualização Codex
 
 - Auditoria após o fix de VALUES, comparada com Spark 4.3.0: **1260/1307 MATCH (96,4%)**,
@@ -2694,3 +2706,11 @@ Prioridades sugeridas: (1) temporal/intervalos (Codex); (2) último dígito kurt
 - Done: Spark 4.3.0 comparison fixes (Connect result schema, range in UNION, struct field access, round, names). Commits afab6a6..97a7b8d.
 - Done 2026-12-15: duplicate output names, DuckDB/DuckLake plugin (hardened), F.expr/where(str) everywhere, equal-resources benchmark, bilingual README/docs. Commits 4d01ec0..1666d14.
 - Open (documented gaps): Delta on object storage, HA master, cluster-internal auth (network-level by decision), notebook job tasks.
+- Claude (2026-12-15): commits 6c87c3f..bb17714 no develop: notebook tasks
+  em jobs; oci:// nativo; ORC remoto por range reads; editor de grants +
+  aba Access na UI; compare.py compara classe de erro em both_error e shape
+  em nondeterministic (11 error_class_mismatch: avro/protobuf ausentes,
+  measure/python_worker_logs de ambiente; regex corrigido p/
+  INVALID_PARAMETER_VALUE.PATTERN); stack tokio 16 MiB nos binários (stack
+  overflow com mapInPandas aninhado); shim RDD python/spark_rust_rdd.py.
+  Nada rodando.
