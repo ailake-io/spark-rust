@@ -123,7 +123,8 @@ leitor autenticado como usuário (tokens de usuário no Spark Connect ou
 `SPARK_RUST_UC_PRINCIPAL`), inclusive o owner, e os predicados da consulta
 só veem os valores mascarados. Ler os arquivos da tabela direto pelo path
 contorna o catálogo, então mantenha o storage das tabelas fora do alcance
-dos usuários.
+dos usuários. A aba Locations lista, cria e apaga external
+locations e edita owner e grants delas.
 
 Usuários: a aba Users (ou `POST /api/2.1/unity-catalog/users/{nome}/token`,
 corpo `{"admin": bool}`) cria um usuário ou gera um novo token pessoal; o

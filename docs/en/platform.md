@@ -120,7 +120,8 @@ over the table's columns where `current_user()` and
 reader authenticated as a user (Spark Connect user tokens or
 `SPARK_RUST_UC_PRINCIPAL`), including the owner, and the query's own
 predicates only see masked values. Reading the table's files directly by
-path bypasses the catalog, so keep table storage out of users' reach.
+path bypasses the catalog, so keep table storage out of users' reach. The Locations tab lists, creates and
+deletes external locations and edits their owner and grants.
 
 Users: the Users tab (or `POST /api/2.1/unity-catalog/users/{name}/token`,
 body `{"admin": bool}`) creates a user or rotates its personal access token;

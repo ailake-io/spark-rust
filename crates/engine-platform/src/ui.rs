@@ -41,7 +41,7 @@ textarea{width:100%;min-height:180px;font:12px ui-monospace,monospace;background
 <header><b>⚡ Spark Rust</b><nav id="nav"></nav><span class="muted" id="master" style="margin-left:auto"></span></header>
 <main id="main"></main>
 <script>
-const tabs=[["overview","Overview"],["workers","Workers"],["queries","Queries"],["sessions","Sessions"],["jobs","Jobs"],["pipelines","Pipelines"],["ingestion","Ingestion"],["catalog","Unity Catalog"],["access","Access"],["users","Users"],["groups","Groups"]];
+const tabs=[["overview","Overview"],["workers","Workers"],["queries","Queries"],["sessions","Sessions"],["jobs","Jobs"],["pipelines","Pipelines"],["ingestion","Ingestion"],["catalog","Unity Catalog"],["access","Access"],["users","Users"],["groups","Groups"],["locations","Locations"]];
 let tab=location.hash.slice(1)||"overview", sel={}, timer;
 const js=v=>esc(JSON.stringify(String(v??"")));
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -69,6 +69,8 @@ async function grant(kind,name,who){who=who.trim();if(!who||!name)return;try{awa
 async function revoke(kind,name,who,p){try{await patchPerm(kind,name,who,[],[p]);render()}catch(e){M().insertAdjacentHTML("afterbegin",`<div class=err>${esc(e.message)}</div>`)}}
 let QL=[],SL=[],WL=[],NEWTOKEN=null;
 async function savePolicies(name){const masks={};for(const i of document.querySelectorAll("input.mask"))masks[i.dataset.col]=i.value.trim();try{await api(`${UC}/tables/`+encodeURIComponent(name),{method:"PATCH",body:JSON.stringify({row_filter:document.getElementById("rowf").value.trim(),column_masks:masks})});document.activeElement.blur();render()}catch(e){document.getElementById("perr").textContent=e.message}}
+async function createLocation(){const v=id=>document.getElementById(id).value.trim();try{const name=v("eln");await api(UC+"/external-locations",{method:"POST",body:JSON.stringify({name,url:v("elu"),comment:v("elc")||null})});sel={loc:name};document.activeElement.blur();render()}catch(e){document.getElementById("elerr").textContent=e.message}}
+async function deleteLocation(name){try{await api(UC+"/external-locations/"+encodeURIComponent(name),{method:"DELETE"});sel={};render()}catch(e){document.getElementById("elerr").textContent=e.message}}
 function ownerCard(path,name,owner){return card("Owner",`<input value="${esc(owner)}" style="width:60%" onkeydown='if(event.key==="Enter")setOwner(${js(path)},${js(name)},this)'> <button onclick='setOwner(${js(path)},${js(name)},this.previousElementSibling)'>Set</button><div class="err"></div>`)}
 async function setOwner(path,name,input){const err=input.parentElement.querySelector(".err");try{await api(`${UC}/${path}/`+encodeURIComponent(name),{method:"PATCH",body:JSON.stringify({owner:input.value.trim()})});input.blur();render()}catch(e){err.textContent=e.message}}
 async function issueToken(name,admin){try{const r=await api(`${UC}/users/`+encodeURIComponent(name)+"/token",{method:"POST",body:JSON.stringify(admin===null?{}:{admin})});NEWTOKEN=r;render()}catch(e){document.getElementById("uerr").textContent=e.message}}
@@ -145,6 +147,14 @@ async users(){const r=await api(UC+"/users");if(!r){M().innerHTML=`<div class="e
   `<button onclick='issueToken(${js(u.name)},null)'>New token</button> <button onclick='issueToken(${js(u.name)},${!u.admin})'>${u.admin?"Remove admin":"Make admin"}</button> <button onclick='deleteUser(${js(u.name)})'>Delete</button>`]))+
  `<div class="bar" style="margin-top:8px"><input id="nu" placeholder="user name"><label><input type="checkbox" id="na"> administrator</label><button class="primary" onclick='const v=document.getElementById("nu").value.trim();if(v)issueToken(v,document.getElementById("na").checked)'>Create user</button><span id="uerr" class="err"></span></div>`+
  `<p class="muted">Users sign in to the UI, the REST APIs and Spark Connect (<code>sc://host:15002/;token=…</code>) with their token. Only administrators can change anything; grants decide which tables a user can read or write.</p>`},
+async locations(){const r=await api(UC+"/external-locations");if(!r){M().innerHTML=`<div class="empty">Unity Catalog is not enabled on this master.</div>`;return}
+ const ls=r.external_locations||[];const l=ls.find(x=>x.name===sel.loc);
+ const tree=ls.map(x=>`<div class="${sel.loc===x.name?"on":""}" onclick='sel={loc:${js(x.name)}};render()'>📁 ${esc(x.name)}</div>`).join("")||'<div class="muted">No external locations</div>';
+ let d=`<h2>New external location</h2><div class="bar"><input id="eln" placeholder="name"><input id="elu" placeholder="s3://bucket/prefix/ or /abs/path" style="flex:1"><input id="elc" placeholder="comment"><button class="primary" onclick='createLocation()'>Create</button><span id="elerr" class="err"></span></div>`+
+  `<p class="muted">External tables (<code>CREATE TABLE … LOCATION</code>) may only live inside an external location, and need <code>CREATE_EXTERNAL_TABLE</code> on it. Locations cannot overlap. Storage is accessed with each node's own cloud credentials (see deployment docs).</p>`;
+ if(l)d=`<h2>📁 ${esc(l.name)}</h2><div class="grid">${card("URL",`<code>${esc(l.url)}</code>`)}${ownerCard("external-locations",l.name,l.owner)}${card("Created",l.created_at?t(l.created_at):"—")}</div>`+(l.comment?`<p>${esc(l.comment)}</p>`:"")+
+  await permsEditor("external_location",l.name)+`<div class="bar" style="margin-top:12px"><button onclick='deleteLocation(${js(l.name)})'>Delete location</button><span id="elerr" class="err"></span></div>`;
+ M().innerHTML=`<div class="row"><div class="tree">${tree}</div><div>${d}</div></div>`},
 async groups(){const r=await api(UC+"/groups");if(!r){M().innerHTML=`<div class="empty">Unity Catalog is not enabled on this master.</div>`;return}
  const gs=r.groups||[];const g=gs.find(x=>x.name===sel.group);
  const tree=gs.map(x=>`<div class="${sel.group===x.name?"on":""}" onclick='sel={group:${js(x.name)}};render()'>👥 ${esc(x.name)} <span class="muted">${x.members.length}</span></div>`).join("")+
