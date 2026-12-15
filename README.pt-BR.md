@@ -100,7 +100,5 @@ Notas detalhadas por função e o registro de desenvolvimento ficam em
 ## Ainda não suportado
 
 - Código com `SparkContext`/RDD (não tem forma Spark Connect, nem no Spark).
-- Master em alta disponibilidade;
-  autenticação entre os nós do cluster (mantenha as portas do cluster em rede
-  privada).
+- Master em alta disponibilidade.
 - Tarefas de notebook em jobs.

@@ -28,6 +28,62 @@ pub use codec::{register_udf_codec, UdfCodec};
 /// Completes on Ctrl+C or SIGTERM.
 pub use ballista_core::utils::shutdown_signal;
 
+/// Name every cluster certificate must carry (subject alternative name),
+/// whatever host the node runs on; override with
+/// `SPARK_RUST_CLUSTER_TLS_DOMAIN`.
+pub const DEFAULT_CLUSTER_TLS_DOMAIN: &str = "spark-rust-cluster";
+
+/// Turn on mutual TLS for the scheduler/executor ports when
+/// `SPARK_RUST_CLUSTER_TLS_CERT`, `SPARK_RUST_CLUSTER_TLS_KEY` and
+/// `SPARK_RUST_CLUSTER_TLS_CA` (PEM files) are set: servers then accept only
+/// clients presenting a certificate signed by that CA, and clients verify
+/// servers the same way. Returns whether TLS is on. All nodes, including
+/// Connect servers using the cluster, need the same CA.
+pub fn init_cluster_tls() -> Result<bool> {
+    use tonic::transport::{Certificate, ClientTlsConfig, Identity, ServerTlsConfig};
+    if ballista_core::utils::cluster_tls_enabled() {
+        return Ok(true);
+    }
+    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let (cert, key, ca) = match (
+        var("SPARK_RUST_CLUSTER_TLS_CERT"),
+        var("SPARK_RUST_CLUSTER_TLS_KEY"),
+        var("SPARK_RUST_CLUSTER_TLS_CA"),
+    ) {
+        (None, None, None) => return Ok(false),
+        (Some(cert), Some(key), Some(ca)) => (cert, key, ca),
+        _ => {
+            return Err(DataFusionError::Configuration(
+                "cluster TLS needs SPARK_RUST_CLUSTER_TLS_CERT, SPARK_RUST_CLUSTER_TLS_KEY and SPARK_RUST_CLUSTER_TLS_CA together".into(),
+            ))
+        }
+    };
+    let read = |path: &str| {
+        std::fs::read(path)
+            .map_err(|e| DataFusionError::Configuration(format!("cannot read {path}: {e}")))
+    };
+    let (cert_pem, key_pem, ca_pem) = (read(&cert)?, read(&key)?, read(&ca)?);
+    // Both rustls providers are compiled in; pick one for the process (an
+    // error means another component already installed one, which is fine).
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let identity = Identity::from_pem(&cert_pem, &key_pem);
+    let ca = Certificate::from_pem(&ca_pem);
+    let domain = var("SPARK_RUST_CLUSTER_TLS_DOMAIN").unwrap_or_else(|| DEFAULT_CLUSTER_TLS_DOMAIN.into());
+    ballista_core::utils::set_cluster_tls(ballista_core::utils::ClusterTls {
+        server: ServerTlsConfig::new()
+            .identity(identity.clone())
+            .client_ca_root(ca.clone()),
+        client: ClientTlsConfig::new()
+            .identity(identity)
+            .ca_certificate(ca)
+            .domain_name(domain),
+        cert_pem,
+        key_pem,
+        ca_pem,
+    });
+    Ok(true)
+}
+
 /// Default scheduler port (Spark standalone master uses 7077).
 pub const DEFAULT_MASTER_PORT: u16 = 7077;
 
@@ -90,6 +146,7 @@ pub fn scheduler_url(master: &str) -> Result<String> {
 
 /// Make `session` run its queries on the cluster whose scheduler is `master`.
 pub fn attach(session: &mut NativeSession, master: &str) -> Result<()> {
+    init_cluster_tls()?;
     let local = session.session_state();
     let config = local
         .config()
@@ -119,6 +176,7 @@ pub async fn run_master_until<F: std::future::Future>(
     shutdown: impl FnMut() -> F,
     on_start: impl FnOnce(ClusterView),
 ) -> Result<()> {
+    init_cluster_tls()?;
     let mut config = SchedulerConfig::default()
         .with_hostname(advertised_host(addr))
         .with_port(addr.port())
@@ -293,6 +351,7 @@ impl Default for WorkerOptions {
 
 /// Run an executor registered with `options.master` until shutdown.
 pub async fn run_worker(options: WorkerOptions) -> Result<()> {
+    init_cluster_tls()?;
     let url = scheduler_url(&options.master)?;
     let (host, port) = url
         .trim_start_matches("http://")

@@ -99,5 +99,5 @@ Detailed per-function notes and the development log are in
 ## Not supported yet
 
 - `SparkContext`/RDD code (it has no Spark Connect form, in Spark either).
-- HA master; authentication between cluster nodes (keep cluster ports on a private network).
+- HA master.
 - Notebook tasks in jobs.

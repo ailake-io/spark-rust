@@ -69,4 +69,4 @@ How to read it:
 
 - `SparkContext`/RDD APIs are not part of Spark Connect and are not offered
   through it (see [legacy JVM code](legacy-jvm.md)).
-- An HA master and cluster-internal authentication are not implemented yet (see [deployment](deployment.md#known-gaps)).
+- An HA master is not implemented yet (see [deployment](deployment.md#known-gaps)).

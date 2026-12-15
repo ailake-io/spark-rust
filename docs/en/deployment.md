@@ -98,11 +98,23 @@ Native `oci://` paths are not supported yet.
   without one, because jobs run SQL and Python.
 - `SPARK_RUST_TLS_CERT` / `SPARK_RUST_TLS_KEY` (PEM): TLS for Spark Connect.
   Put the web UI behind a TLS reverse proxy.
-- The scheduler/worker ports (7077, 50051-50052) have **no authentication**.
-  Protection is at the network level: they listen on 127.0.0.1 by default,
-  Docker Compose keeps them on its internal network and the Kubernetes
-  manifest restricts them with a NetworkPolicy. Across machines, use a
-  private network, a VPN (WireGuard) or a service mesh with mTLS.
+- The scheduler/worker ports (7077, 50051-50052) use **mutual TLS** when
+  `SPARK_RUST_CLUSTER_TLS_CERT`, `SPARK_RUST_CLUSTER_TLS_KEY` and
+  `SPARK_RUST_CLUSTER_TLS_CA` (PEM files) are set on every master, worker and
+  Connect server: each node then accepts only peers presenting a certificate
+  signed by that CA. Certificates must carry the name `spark-rust-cluster`
+  (or `SPARK_RUST_CLUSTER_TLS_DOMAIN`) and allow both server and client use:
+
+  ```bash
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.pem -days 3650 -subj "/CN=spark-rust-ca"
+  openssl req -newkey rsa:2048 -nodes -keyout node.key -out node.csr -subj "/CN=node"
+  printf "subjectAltName=DNS:spark-rust-cluster\nextendedKeyUsage=serverAuth,clientAuth\n" > ext
+  openssl x509 -req -in node.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out node.pem -days 825 -extfile ext
+  ```
+
+  Without them the ports have no authentication: they listen on 127.0.0.1 by
+  default, Docker Compose keeps them on its internal network and the
+  Kubernetes manifest restricts them with a NetworkPolicy.
 - Java/Scala UDFs sent to workers are HMAC-signed with
   `SPARK_RUST_CLUSTER_SECRET` (or `SPARK_RUST_TOKEN`); without a secret the
   cluster refuses them.
@@ -113,9 +125,13 @@ Native `oci://` paths are not supported yet.
   buckets (Azure: `abfss://container@account.dfs.core.windows.net`). Unity
   Catalog grants apply to catalog tables, not to raw paths.
 - Unity Catalog grants are enforced for Connect sessions started with
-  `SPARK_RUST_UC_PRINCIPAL`; those sessions cannot create external tables
-  (`CREATE TABLE ... LOCATION`), since a location could expose another
-  table's files.
+  `SPARK_RUST_UC_PRINCIPAL`. As in Databricks, `CREATE TABLE ... LOCATION`
+  needs `USE_CATALOG`, `USE_SCHEMA` and `CREATE_TABLE` on the schema plus
+  `CREATE_EXTERNAL_TABLE` on an external location containing the path
+  (`POST /api/2.1/unity-catalog/external-locations` with `name` and `url`,
+  then `PATCH .../permissions/external_location/<name>`). External
+  locations may not overlap each other, and no table may share storage
+  with another table, a volume or the managed storage.
 - Text and ORC files on object storage are read whole into memory and refused
   above 1 GiB per file (checked before download).
 
@@ -127,6 +143,7 @@ Native `oci://` paths are not supported yet.
 | `SPARK_RUST_MASTER` | connect | `sr://host:7077` to run on a cluster |
 | `SPARK_RUST_TOKEN` | all | bearer token (UI, APIs, Connect) and default cluster secret |
 | `SPARK_RUST_CLUSTER_SECRET` | all | key that signs JVM UDFs sent to workers |
+| `SPARK_RUST_CLUSTER_TLS_CERT`, `_KEY`, `_CA` | all | cluster mutual TLS (PEM files) |
 | `SPARK_RUST_TLS_CERT`, `SPARK_RUST_TLS_KEY` | connect | TLS certificate and key (PEM) |
 | `SPARK_RUST_HOME` / `--data-dir` | master | catalog, jobs and pipelines state |
 | `SPARK_RUST_MASTER_ADVERTISE_HOST` | master | host name workers use for callbacks |
@@ -149,7 +166,7 @@ Native `oci://` paths are not supported yet.
 - Text and ORC files on object storage are read whole into memory (one file
   at a time); very large single files need enough RAM.
 - OCI only through its S3-compatible endpoint (no native `oci://`).
-- No cluster-internal authentication (see Security); no HA master.
+- No HA master.
 - Notebook tasks are not supported in Jobs (use Python or SQL tasks).
 - `SparkContext`/RDD code has no Spark Connect form; see
   [legacy JVM code](legacy-jvm.md).

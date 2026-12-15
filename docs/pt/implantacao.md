@@ -99,11 +99,24 @@ Caminhos `oci://` nativos ainda não são suportados.
   loopback, porque jobs executam SQL e Python.
 - `SPARK_RUST_TLS_CERT` / `SPARK_RUST_TLS_KEY` (PEM): TLS no Spark Connect.
   Coloque a UI web atrás de um proxy reverso com TLS.
-- As portas de scheduler/worker (7077, 50051-50052) **não têm autenticação**.
-  A proteção é de rede: escutam em 127.0.0.1 por padrão, o Docker Compose as
-  mantém na rede interna e o manifesto Kubernetes as restringe com
-  NetworkPolicy. Entre máquinas, use rede privada, VPN (WireGuard) ou service
-  mesh com mTLS.
+- As portas de scheduler/worker (7077, 50051-50052) usam **TLS mútuo** quando
+  `SPARK_RUST_CLUSTER_TLS_CERT`, `SPARK_RUST_CLUSTER_TLS_KEY` e
+  `SPARK_RUST_CLUSTER_TLS_CA` (arquivos PEM) estão definidos em todo master,
+  worker e servidor Connect: cada nó só aceita pares que apresentem um
+  certificado assinado por essa CA. Os certificados precisam do nome
+  `spark-rust-cluster` (ou `SPARK_RUST_CLUSTER_TLS_DOMAIN`) e permitir uso
+  como servidor e cliente:
+
+  ```bash
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.pem -days 3650 -subj "/CN=spark-rust-ca"
+  openssl req -newkey rsa:2048 -nodes -keyout node.key -out node.csr -subj "/CN=node"
+  printf "subjectAltName=DNS:spark-rust-cluster\nextendedKeyUsage=serverAuth,clientAuth\n" > ext
+  openssl x509 -req -in node.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out node.pem -days 825 -extfile ext
+  ```
+
+  Sem eles as portas não têm autenticação: escutam em 127.0.0.1 por padrão, o
+  Docker Compose as mantém na rede interna e o manifesto Kubernetes as
+  restringe com NetworkPolicy.
 - UDFs Java/Scala enviadas aos workers são assinadas (HMAC) com
   `SPARK_RUST_CLUSTER_SECRET` (ou `SPARK_RUST_TOKEN`); sem segredo o cluster
   as recusa.
@@ -114,9 +127,13 @@ Caminhos `oci://` nativos ainda não são suportados.
   listados (Azure: `abfss://container@conta.dfs.core.windows.net`). Os grants do Unity Catalog valem para tabelas do catálogo, não
   para caminhos diretos.
 - Os grants do Unity Catalog são aplicados às sessões Connect iniciadas com
-  `SPARK_RUST_UC_PRINCIPAL`; essas sessões não podem criar tabelas externas
-  (`CREATE TABLE ... LOCATION`), porque um local poderia expor os arquivos de
-  outra tabela.
+  `SPARK_RUST_UC_PRINCIPAL`. Como no Databricks, `CREATE TABLE ... LOCATION`
+  exige `USE_CATALOG`, `USE_SCHEMA` e `CREATE_TABLE` no schema, mais
+  `CREATE_EXTERNAL_TABLE` numa external location que contenha o caminho
+  (`POST /api/2.1/unity-catalog/external-locations` com `name` e `url`,
+  depois `PATCH .../permissions/external_location/<nome>`). External
+  locations não podem se sobrepor, e nenhuma tabela pode dividir storage com
+  outra tabela, um volume ou o storage gerenciado.
 - Arquivos de texto e ORC em object storage são lidos inteiros na memória e
   recusados acima de 1 GiB por arquivo (conferido antes do download).
 
@@ -128,6 +145,7 @@ Caminhos `oci://` nativos ainda não são suportados.
 | `SPARK_RUST_MASTER` | connect | `sr://host:7077` para rodar no cluster |
 | `SPARK_RUST_TOKEN` | todos | token bearer (UI, APIs, Connect) e segredo padrão do cluster |
 | `SPARK_RUST_CLUSTER_SECRET` | todos | chave que assina UDFs JVM enviadas aos workers |
+| `SPARK_RUST_CLUSTER_TLS_CERT`, `_KEY`, `_CA` | todos | TLS mútuo do cluster (arquivos PEM) |
 | `SPARK_RUST_TLS_CERT`, `SPARK_RUST_TLS_KEY` | connect | certificado e chave TLS (PEM) |
 | `SPARK_RUST_HOME` / `--data-dir` | master | estado de catálogo, jobs e pipelines |
 | `SPARK_RUST_MASTER_ADVERTISE_HOST` | master | nome usado pelos workers para callbacks |
@@ -150,8 +168,7 @@ Caminhos `oci://` nativos ainda não são suportados.
 - Arquivos de texto e ORC em object storage são lidos inteiros na memória (um
   arquivo por vez); arquivos únicos muito grandes precisam de RAM suficiente.
 - OCI só pelo endpoint compatível com S3 (sem `oci://` nativo).
-- Sem autenticação interna do cluster (ver Segurança); sem master em alta
-  disponibilidade.
+- Sem master em alta disponibilidade.
 - Tarefas de notebook não são suportadas em Jobs (use tarefas Python ou SQL).
 - Código com `SparkContext`/RDD não tem forma Spark Connect; veja
   [código JVM legado](jvm-legado.md).

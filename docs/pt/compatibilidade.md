@@ -70,6 +70,5 @@ Como ler:
 
 - As APIs `SparkContext`/RDD não fazem parte do Spark Connect e não são
   oferecidas por ele (veja [código JVM legado](jvm-legado.md)).
-- Master em alta disponibilidade e autenticação interna do cluster ainda não
-  existem (veja
+- Master em alta disponibilidade ainda não existe (veja
   [implantação](implantacao.md#lacunas-conhecidas)).

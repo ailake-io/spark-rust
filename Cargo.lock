@@ -872,8 +872,6 @@ dependencies = [
 [[package]]
 name = "ballista-core"
 version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d99d821f2dd1f8729e13817d716299ee058f80187ae7957ec5dc44a76e309324"
 dependencies = [
  "arrow-flight",
  "async-trait",
@@ -933,8 +931,6 @@ dependencies = [
 [[package]]
 name = "ballista-scheduler"
 version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e9133f00d77b2489c13110976810fbac568e6f97beddfd974a87dc69b6daf402"
 dependencies = [
  "arrow-flight",
  "async-trait",
@@ -947,17 +943,22 @@ dependencies = [
  "ferroid",
  "futures",
  "http",
+ "hyper",
+ "hyper-util",
  "itertools 0.15.0",
  "log",
  "object_store",
  "parking_lot 0.13.0",
  "prost 0.14.6",
  "rand 0.10.4",
+ "rustls",
  "serde",
  "socket2",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tonic",
+ "tower",
  "tower-http 0.7.1",
  "url-escape",
  "uuid",
@@ -2438,7 +2439,9 @@ dependencies = [
  "datafusion",
  "datafusion-proto",
  "engine-sql",
+ "rustls",
  "tokio",
+ "tonic",
 ]
 
 [[package]]
