@@ -104,3 +104,45 @@ async fn malformed_messages_fail_fast_or_become_null() {
         "true"
     );
 }
+
+/// Descriptor set with one message `demo.M` whose field `f` points at `target`.
+fn descriptor_hex(target: &str) -> String {
+    use prost::Message;
+    use prost_types::field_descriptor_proto::{Label, Type};
+    use prost_types::{DescriptorProto, FieldDescriptorProto, FileDescriptorProto, FileDescriptorSet};
+    let field = FieldDescriptorProto {
+        name: Some("f".into()),
+        number: Some(1),
+        label: Some(Label::Optional as i32),
+        r#type: Some(Type::Message as i32),
+        type_name: Some(target.into()),
+        ..Default::default()
+    };
+    let set = FileDescriptorSet {
+        file: vec![FileDescriptorProto {
+            name: Some("m.proto".into()),
+            package: Some("demo".into()),
+            syntax: Some("proto3".into()),
+            message_type: vec![DescriptorProto { name: Some("M".into()), field: vec![field], ..Default::default() }],
+            ..Default::default()
+        }],
+    };
+    set.encode_to_vec().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+async fn plan_error(sql: &str) -> String {
+    match NativeSession::new().sql(sql).await {
+        Err(error) => error.to_string(),
+        Ok(frame) => frame.collect().await.expect_err("query should fail").to_string(),
+    }
+}
+
+#[tokio::test]
+async fn malformed_and_recursive_descriptors_fail_cleanly() {
+    let dangling = descriptor_hex(".demo.Missing");
+    let error = plan_error(&format!("SELECT from_protobuf(X'', 'demo.M', X'{dangling}')")).await;
+    assert!(error.contains("PROTOBUF_DEPENDENCY_NOT_FOUND"), "{error}");
+    let recursive = descriptor_hex(".demo.M");
+    let error = plan_error(&format!("SELECT from_protobuf(X'', 'demo.M', X'{recursive}')")).await;
+    assert!(error.contains("RECURSIVE_PROTOBUF_SCHEMA"), "{error}");
+}

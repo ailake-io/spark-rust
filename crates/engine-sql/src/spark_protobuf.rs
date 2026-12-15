@@ -70,7 +70,33 @@ impl Descriptors {
                 out.enums.insert(join(&prefix, enumeration.name()), enumeration.clone());
             }
         }
+        out.validate()?;
         Ok(out)
+    }
+
+    /// Every message/enum reference resolves and every map entry has a key
+    /// and a value, so later lookups cannot fail on a malformed descriptor.
+    fn validate(&self) -> Result<()> {
+        for (name, (message, _)) in &self.messages {
+            let is_entry = message.options.as_ref().and_then(|o| o.map_entry).unwrap_or(false);
+            if is_entry && message.field.len() != 2 {
+                return Err(plan_error(format!("Protobuf map entry {name} must have exactly two fields")));
+            }
+            for field in &message.field {
+                let target = field.type_name().trim_start_matches('.');
+                let resolves = match field.r#type() {
+                    Type::Message | Type::Group => self.messages.contains_key(target),
+                    Type::Enum => self.enums.contains_key(target),
+                    _ => true,
+                };
+                if !resolves {
+                    return Err(plan_error(format!(
+                        "[PROTOBUF_DEPENDENCY_NOT_FOUND] Unable to locate Message {target} in Descriptor."
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn add_message(&mut self, prefix: &str, message: &DescriptorProto, proto3: bool) {
@@ -149,8 +175,20 @@ fn join(prefix: &str, name: &str) -> String {
 const TIMESTAMP: &str = "google.protobuf.Timestamp";
 const DURATION: &str = "google.protobuf.Duration";
 
+/// Most fields a Spark type may expand to: a descriptor whose messages
+/// reuse each other many times (no recursion needed) could otherwise build
+/// an exponentially large schema.
+const MAX_SCHEMA_FIELDS: usize = 100_000;
+
+/// Schema walk state: messages on the current path (recursion check) and
+/// fields still allowed.
+struct Walk {
+    path: Vec<String>,
+    budget: usize,
+}
+
 /// Spark type of a single (non-repeated) value of `field`.
-fn value_type(d: &Descriptors, field: &FieldDescriptorProto, depth: usize) -> Result<DataType> {
+fn value_type(d: &Descriptors, field: &FieldDescriptorProto, walk: &mut Walk) -> Result<DataType> {
     Ok(match field.r#type() {
         Type::Double => DataType::Float64,
         Type::Float => DataType::Float32,
@@ -162,21 +200,21 @@ fn value_type(d: &Descriptors, field: &FieldDescriptorProto, depth: usize) -> Re
         Type::Message | Type::Group => match field.type_name().trim_start_matches('.') {
             TIMESTAMP => DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
             DURATION => DataType::Duration(TimeUnit::Microsecond),
-            name => message_type(d, name, depth + 1)?,
+            name => message_type(d, name, walk)?,
         },
     })
 }
 
-fn field_type(d: &Descriptors, field: &FieldDescriptorProto, depth: usize) -> Result<DataType> {
+fn field_type(d: &Descriptors, field: &FieldDescriptorProto, walk: &mut Walk) -> Result<DataType> {
     if let Some(entry) = d.map_entry(field) {
-        let key = Field::new("key", value_type(d, &entry.field[0], depth)?, false);
-        let value = Field::new("value", value_type(d, &entry.field[1], depth)?, true);
+        let key = Field::new("key", value_type(d, &entry.field[0], walk)?, false);
+        let value = Field::new("value", value_type(d, &entry.field[1], walk)?, true);
         return Ok(DataType::Map(
             Arc::new(Field::new("entries", DataType::Struct(vec![key, value].into()), false)),
             false,
         ));
     }
-    let value = value_type(d, field, depth)?;
+    let value = value_type(d, field, walk)?;
     Ok(if field.label() == Label::Repeated {
         DataType::List(Arc::new(Field::new("element", value, true)))
     } else {
@@ -184,19 +222,24 @@ fn field_type(d: &Descriptors, field: &FieldDescriptorProto, depth: usize) -> Re
     })
 }
 
-fn message_type(d: &Descriptors, name: &str, depth: usize) -> Result<DataType> {
-    if depth > MAX_DEPTH {
+fn message_type(d: &Descriptors, name: &str, walk: &mut Walk) -> Result<DataType> {
+    if walk.path.iter().any(|seen| seen == name) || walk.path.len() > MAX_DEPTH {
         return Err(plan_error(format!(
             "[RECURSIVE_PROTOBUF_SCHEMA] Found recursive reference in Protobuf schema, which can not be processed by Spark by default: {name}"
         )));
     }
     let (message, _) = d.message(name);
+    walk.budget = walk.budget.checked_sub(message.field.len()).ok_or_else(|| {
+        plan_error(format!("Protobuf message {name} expands to more than {MAX_SCHEMA_FIELDS} fields"))
+    })?;
+    walk.path.push(name.to_string());
     let fields = message
         .field
         .iter()
-        .map(|field| Ok(Field::new(field.name(), field_type(d, field, depth)?, true)))
-        .collect::<Result<Vec<_>>>()?;
-    Ok(DataType::Struct(fields.into()))
+        .map(|field| Ok(Field::new(field.name(), field_type(d, field, walk)?, true)))
+        .collect::<Result<Vec<_>>>();
+    walk.path.pop();
+    Ok(DataType::Struct(fields?.into()))
 }
 
 /// A decoded Protobuf value.
@@ -639,7 +682,7 @@ impl ScalarUDFImpl for FromProtobufFunction {
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<Arc<Field>> {
         let (descriptors, name, _) = call_arguments("from_protobuf", args.scalar_arguments)?;
-        Ok(Arc::new(Field::new(self.name(), message_type(&descriptors, &name, 0)?, true)))
+        Ok(Arc::new(Field::new(self.name(), message_type(&descriptors, &name, &mut Walk { path: Vec::new(), budget: MAX_SCHEMA_FIELDS })?, true)))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
