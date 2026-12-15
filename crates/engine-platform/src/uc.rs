@@ -265,6 +265,13 @@ const PRIVILEGES: &[&str] = &[
 /// engine percent-decodes keys, so `%` stays literal on both sides.
 pub fn canonical_location(location: &str) -> UcResult<String> {
     let location = location.trim();
+    // '%' (encodings), '?'/'#' (URL query/fragment) and control characters
+    // could make the checked string and the resolved key differ.
+    if location.chars().any(|c| c == '%' || c == '?' || c == '#' || c.is_control()) {
+        return Err(UcError::invalid(format!(
+            "location {location} may not contain '%', '?', '#' or control characters"
+        )));
+    }
     let (prefix, path) = match location.split_once("://") {
         Some(("file", rest)) => (String::new(), rest.to_string()),
         Some((scheme, rest)) => {
@@ -287,12 +294,7 @@ pub fn canonical_location(location: &str) -> UcResult<String> {
     }
     let trimmed = path.trim_end_matches('/');
     for segment in trimmed.split('/').skip(1) {
-        // URL parsers treat %2e like '.', so encoded dots are refused too.
-        if segment.is_empty()
-            || segment == "."
-            || segment == ".."
-            || segment.to_ascii_lowercase().contains("%2e")
-        {
+        if segment.is_empty() || segment == "." || segment == ".." {
             return Err(UcError::invalid(format!(
                 "location {location} has an empty, '.' or '..' segment"
             )));
@@ -304,10 +306,30 @@ pub fn canonical_location(location: &str) -> UcResult<String> {
     if !prefix.is_empty() {
         let parsed = url::Url::parse(&canonical)
             .map_err(|e| UcError::invalid(format!("location {location} is not a valid URL: {e}")))?;
-        let parsed_path = parsed.path().trim_end_matches('/');
-        if parsed_path != trimmed {
+        // Azure names the container as the URL user (container@account).
+        let azure = matches!(parsed.scheme(), "abfs" | "abfss" | "wasb" | "wasbs" | "az" | "adl");
+        if parsed.password().is_some()
+            || parsed.port().is_some()
+            || (!azure && !parsed.username().is_empty())
+        {
             return Err(UcError::invalid(format!(
-                "location {location} is not in normal form (parses as {parsed_path})"
+                "location {location} may not carry a port, password or user"
+            )));
+        }
+        let user = if parsed.username().is_empty() {
+            String::new()
+        } else {
+            format!("{}@", parsed.username())
+        };
+        let rebuilt = format!(
+            "{}://{user}{}{}",
+            parsed.scheme(),
+            parsed.host_str().unwrap_or(""),
+            parsed.path().trim_end_matches('/')
+        );
+        if rebuilt != canonical {
+            return Err(UcError::invalid(format!(
+                "location {location} is not in normal form (parses as {rebuilt})"
             )));
         }
     }
@@ -1204,6 +1226,14 @@ mod external_location_tests {
         assert!(check("s3://lake//a").is_err(), "no empty segments");
         assert!(check("relative/a").is_err(), "local paths must be absolute");
         assert!(check("s3://lake/a/%2e%2e/%2E%2e/other").is_err(), "encoded dots");
+        assert!(check("s3://lake/a/%41").is_err(), "any encoding");
+        assert!(check("s3://user@lake/a").is_err(), "user in non-Azure URL");
+        assert!(check("s3://lake:9/a").is_err(), "port");
+        assert!(check("s3://lake/a?x=1").is_err(), "query");
+        assert_eq!(
+            canonical_location("abfss://c@acct.dfs.core.windows.net/x/").unwrap(),
+            "abfss://c@acct.dfs.core.windows.net/x"
+        );
         assert!(check("s3://lake/a\\..\\x").is_err(), "backslashes");
         assert_eq!(canonical_location("S3://Lake/a/").unwrap(), "s3://lake/a");
         assert_eq!(canonical_location("file:///data/x").unwrap(), "/data/x");
