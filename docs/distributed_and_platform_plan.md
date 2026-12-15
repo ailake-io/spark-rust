@@ -38,7 +38,7 @@ Aceite: auditorias spark_diff rodam em modo local e em cluster
 3. Docker: imagem slim do motor + imagem opcional do sidecar JVM.
 4. `docker compose`: master + N workers + MinIO + Unity Catalog OSS.
 5. Helm chart para Kubernetes.
-6. `docs/deploy.md`: portas, variáveis, segurança (Connect sem auth não
+6. `docs/en/deployment.md`: portas, variáveis, segurança (Connect sem auth não
    deve ser exposto fora de rede privada).
 
 ## 3. Plataforma (do doc Databricks)

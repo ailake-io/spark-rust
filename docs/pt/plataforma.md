@@ -1,0 +1,92 @@
+**Português** | [English](../en/platform.md)
+
+# Plataforma: Unity Catalog, pipelines, jobs e ingestão
+
+O master serve uma plataforma no estilo Databricks junto do cluster, com APIs
+REST no formato das do Databricks e uma UI web em `http://<master>:8080`.
+Toda chamada em `/api` exige `Authorization: Bearer $SPARK_RUST_TOKEN` (veja
+[implantação](implantacao.md#segurança)).
+
+## Unity Catalog
+
+Nomes em três níveis (`catalogo.schema.tabela`), tabelas Delta, volumes,
+grants e linhagem. Sessões Connect usam o catálogo quando iniciadas com
+`SPARK_RUST_UC_URL` (um master) ou `SPARK_RUST_UC_DIR` (diretório local):
+
+```sql
+CREATE TABLE main.default.vendas AS SELECT * FROM VALUES (1, 'a', 10.5) AS t(id, nome, valor);
+INSERT INTO main.default.vendas VALUES (2, 'b', 3.0);
+SELECT sum(valor) FROM main.default.vendas;
+DROP TABLE main.default.vendas;
+```
+
+Os grants valem para sessões iniciadas com `SPARK_RUST_UC_PRINCIPAL=<usuário>`
+(`USE_CATALOG`, `USE_SCHEMA`, `SELECT`, `MODIFY`, ...):
+
+```bash
+curl -X PATCH -H "Authorization: Bearer $T" http://master:8080/api/2.1/unity-catalog/permissions/table/main.default.vendas \
+  -d '{"changes":[{"principal":"bob","add":["SELECT"]}]}'
+```
+
+API (`/api/2.1/unity-catalog`): `catalogs`, `schemas`, `tables`, `volumes`
+(GET/POST, e GET/DELETE pelo nome completo), `permissions/{securable}/{nome}`
+(GET/PATCH), `lineage/{tabela}` (GET).
+
+## Pipelines declarativos (estilo Lakeflow)
+
+Arquivos SQL com streaming tables, materialized views, expectations e CDC:
+
+```sql
+CREATE OR REFRESH STREAMING TABLE bronze AS
+  SELECT * FROM STREAM(read_files('s3://landing/pedidos', format => 'csv'));
+CREATE OR REFRESH MATERIALIZED VIEW silver (
+  CONSTRAINT positivo EXPECT (valor > 0) ON VIOLATION DROP ROW
+) AS SELECT id, valor FROM bronze;
+CREATE STREAMING TABLE clientes;
+AUTO CDC INTO clientes FROM STREAM(mudancas) KEYS (id)
+  APPLY AS DELETE WHEN op = 'D' SEQUENCE BY ts COLUMNS * EXCEPT (op) STORED AS SCD TYPE 1;
+```
+
+Streaming tables são incrementais (cada atualização lê só arquivos novos);
+`ON VIOLATION FAIL UPDATE` interrompe a atualização. API (`/api/2.0/pipelines`):
+criar/listar, obter/apagar, `{id}/updates` (iniciar, listar), `{id}/events`,
+`{id}/stop`.
+
+## Jobs
+
+DAGs de tarefas SQL, Python e de pipeline, com dependências, retentativas,
+timeouts, agendamento cron e cancelamento; tarefas que dependem de uma que
+falhou terminam como `UPSTREAM_FAILED`. API (`/api/2.2/jobs`): `create`,
+`reset`, `delete`, `list`, `get`, `run-now`, `runs/list`, `runs/get`,
+`runs/cancel`.
+
+```json
+{"name": "noturno", "tasks": [
+  {"task_key": "carga", "sql_task": {"query": "INSERT INTO main.default.t SELECT ..."}, "max_retries": 2},
+  {"task_key": "relatorio", "depends_on": [{"task_key": "carga"}], "spark_python_task": {"python_file": "/jobs/relatorio.py"}}
+]}
+```
+
+Tarefas de notebook não são suportadas.
+
+## Ingestão (estilo Lakeflow Connect)
+
+Cargas gerenciadas e incrementais para uma tabela:
+
+- `files`: arquivos novos de uma pasta ou bucket (`csv`, `json`, `parquet`,
+  ...), cada arquivo carregado uma vez;
+- `query`: linhas de uma tabela ou `SELECT`, a partir de uma coluna de
+  watermark.
+
+```json
+{"name": "landing", "source": {"type": "files", "path": "s3://landing/eventos", "format": "json"},
+ "destination": {"catalog": "main", "schema": "raw", "table": "eventos"}, "trigger_interval_seconds": 300}
+```
+
+API (`/api/2.0/ingestion`): criar/listar, obter/apagar, `{id}/run`,
+`{id}/pause`, `{id}/resume`.
+
+## UI web
+
+Visão geral do cluster, workers, consultas em execução e concluídas,
+navegador do catálogo, jobs, pipelines e status das ingestões.

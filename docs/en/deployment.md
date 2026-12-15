@@ -1,12 +1,16 @@
-# Deploying spark-rust
+[Português](../pt/implantacao.md) | **English**
+
+# Deployment
 
 No JVM, Hadoop or YARN. Three programs:
 
 | Program | Role | Ports |
 |---|---|---|
-| `master` | scheduler, web UI, Unity Catalog, Jobs, Pipelines, Ingestion APIs | 7077 (cluster), 8080 (UI/API) |
-| `worker` | executes tasks, shuffles over Arrow Flight | 50051, 50052 |
-| `connect` | Spark Connect endpoint for PySpark / Spark clients | 15002 |
+| `master` | scheduler, web UI, Unity Catalog, Jobs, Pipelines and Ingestion APIs | 7077 (cluster), 8080 (UI/API) |
+| `worker` | runs tasks, shuffles over Arrow Flight | 50051, 50052 |
+| `connect` | Spark Connect endpoint for PySpark, Scala/Java and other Spark clients | 15002 |
+
+Without a master, `connect` runs every query in its own process (local mode).
 
 ## One machine
 
@@ -33,12 +37,14 @@ spark-rust-worker 10.0.0.1:7077 --bind 10.0.0.2 --host 10.0.0.2 --cores 8 --work
 SPARK_RUST_MASTER=sr://10.0.0.1:7077 SPARK_RUST_TOKEN="$TOKEN" \
 SPARK_RUST_UC_URL=http://10.0.0.1:8080 SPARK_RUST_UC_TOKEN="$TOKEN" \
 SPARK_RUST_CONNECT_ADDR=10.0.0.3:15002 spark-rust-connect
-# client
+```
+
+```python
 spark = SparkSession.builder.remote("sc://10.0.0.3:15002/;token=" + TOKEN).getOrCreate()
 ```
 
 With `--host 0.0.0.0`, set `SPARK_RUST_MASTER_ADVERTISE_HOST` to the name
-workers use to reach the master (defaults to the hostname).
+workers use to reach the master (default: the machine's hostname).
 
 Data paths must be readable by every worker: a shared filesystem (NFS) at
 the same path, or object storage (`s3://`, `gs://`, `abfss://`).
@@ -46,80 +52,84 @@ the same path, or object storage (`s3://`, `gs://`, `abfss://`).
 ## Docker
 
 ```bash
-deploy/docker/build.sh                                   # release binaries + image spark-rust:local
+deploy/docker/build.sh                  # release binaries + image spark-rust:local
+WITH_JVM=1 deploy/docker/build.sh       # same, with Java and the JVM bridge (Java/Scala UDFs)
 SPARK_RUST_TOKEN=$(openssl rand -hex 24) docker compose -f deploy/docker/compose.yaml up
 ```
 
-Master, two workers, Connect and SeaweedFS (S3 at `http://s3:8333` inside the network). UI on http://localhost:8080 (asks
-for the token), Connect on `sc://localhost:15002/;token=...`.
+Master, two workers, Connect and SeaweedFS (S3 at `http://s3:8333` inside the
+network). UI on http://localhost:8080 (asks for the token), Connect on
+`sc://localhost:15002/;token=...`. Each container is capped at
+`NODE_MEMORY` (default `3g`).
 
 ## Kubernetes
 
-`deploy/k8s/spark-rust.yaml`: master Deployment, worker StatefulSet,
-Connect Deployment, token from a Secret, and a `spark-rust-data`
-ReadWriteMany claim. Workers drain on SIGTERM (running tasks finish) before
-exiting; scale with `kubectl scale statefulset spark-rust-worker --replicas N`.
+`deploy/k8s/spark-rust.yaml`: master Deployment, worker StatefulSet, Connect
+Deployment, token from a Secret, a `spark-rust-data` ReadWriteMany claim and
+a NetworkPolicy that keeps the cluster ports private. Workers drain on
+SIGTERM (running tasks finish) before exiting; scale with
+`kubectl scale statefulset spark-rust-worker --replicas N`.
 
 ## Object storage
 
 Credentials and endpoints come from the standard variables on every node:
 `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_ENDPOINT`
-(+ `AWS_ALLOW_HTTP=true` for MinIO), `GOOGLE_SERVICE_ACCOUNT`, `AZURE_*`.
+(+ `AWS_ALLOW_HTTP=true` for local S3 servers), `GOOGLE_SERVICE_ACCOUNT`,
+`AZURE_*`.
 
 ## Security
 
-- `SPARK_RUST_TOKEN` / `--token`: required bearer token for the web UI,
-  REST APIs and Spark Connect. The master refuses to serve the UI/API
-  beyond loopback without one, because jobs run SQL and Python.
+- `SPARK_RUST_TOKEN` / `--token`: bearer token for the web UI, REST APIs and
+  Spark Connect. The master refuses to serve the UI/API beyond loopback
+  without one, because jobs run SQL and Python.
 - `SPARK_RUST_TLS_CERT` / `SPARK_RUST_TLS_KEY` (PEM): TLS for Spark Connect.
   Put the web UI behind a TLS reverse proxy.
-- The scheduler/worker ports (7077, 50051-50052) have **no authentication**:
-  keep them on a private network or service mesh with mTLS.
+- The scheduler/worker ports (7077, 50051-50052) have **no authentication**.
+  Protection is at the network level: they listen on 127.0.0.1 by default,
+  Docker Compose keeps them on its internal network and the Kubernetes
+  manifest restricts them with a NetworkPolicy. Across machines, use a
+  private network, a VPN (WireGuard) or a service mesh with mTLS.
+- Java/Scala UDFs sent to workers are HMAC-signed with
+  `SPARK_RUST_CLUSTER_SECRET` (or `SPARK_RUST_TOKEN`); without a secret the
+  cluster refuses them.
 - Without a token the UI/API only answers requests whose Host is
   localhost/127.0.0.1 (DNS rebinding protection).
 - Direct `s3://`/`gs://`/`abfss://` paths use the node's credentials, as in
-  Spark; `SPARK_RUST_ALLOWED_BUCKETS=s3://a,s3://b` limits them to listed
-  buckets. Unity Catalog grants apply to catalog tables, not raw paths.
+  Spark; `SPARK_RUST_ALLOWED_BUCKETS=s3://a,s3://b` limits them to the listed
+  buckets. Unity Catalog grants apply to catalog tables, not to raw paths.
 - Unity Catalog grants are enforced for Connect sessions started with
   `SPARK_RUST_UC_PRINCIPAL`.
 
-## JVM plugin (optional)
+## Environment variables
 
-Only for Java/Scala UDFs and JARs without a native replacement. Install
-the bridge (`cd plugins/jvm-bridge && gradle installDist`) and set
-`SPARK_RUST_PLUGIN_HOME=plugins/jvm-bridge/build/install/jvm-bridge`; the
-engine starts it on first use. Extra JARs: `SPARK_RUST_PLUGIN_CLASSPATH`.
-On a cluster, every worker needs Java and the bridge too (Docker:
-`WITH_JVM=1 deploy/docker/build.sh`): Java/Scala UDFs travel inside the
-plan and run on the executors.
-
-Existing JVM Spark apps (Java/Scala) run unchanged on top of the Spark
-Connect client (`spark-connect-client-jvm` 4.x):
-
-```java
-SparkSession spark = org.apache.spark.sql.connect.SparkSession.builder()
-    .remote("sc://master:15002/;token=...").getOrCreate();
-spark.addArtifact("my-app.jar");   // needed for lambdas defined in the app
-spark.udf().register("tag", (UDF1<Long, String>) v -> "v" + v, DataTypes.StringType);
-spark.udf().registerJava("mask", "com.acme.Mask", DataTypes.StringType);
-```
-
-Run with `--add-opens=java.base/java.nio=ALL-UNNAMED` (Arrow, as with
-Spark itself). PySpark's `spark.udf.registerJavaFunction` works the same.
-Code written against `SparkContext`/RDDs has no Spark Connect form, in
-Spark or here: port it to DataFrames.
+| Variable | Used by | Meaning |
+|---|---|---|
+| `SPARK_RUST_CONNECT_ADDR` | connect | listen address (default `127.0.0.1:15002`) |
+| `SPARK_RUST_MASTER` | connect | `sr://host:7077` to run on a cluster |
+| `SPARK_RUST_TOKEN` | all | bearer token (UI, APIs, Connect) and default cluster secret |
+| `SPARK_RUST_CLUSTER_SECRET` | all | key that signs JVM UDFs sent to workers |
+| `SPARK_RUST_TLS_CERT`, `SPARK_RUST_TLS_KEY` | connect | TLS certificate and key (PEM) |
+| `SPARK_RUST_HOME` / `--data-dir` | master | catalog, jobs and pipelines state |
+| `SPARK_RUST_MASTER_ADVERTISE_HOST` | master | host name workers use for callbacks |
+| `SPARK_RUST_UC_URL`, `SPARK_RUST_UC_TOKEN` | connect | Unity Catalog served by a master |
+| `SPARK_RUST_UC_DIR` | connect | local Unity Catalog directory (no master) |
+| `SPARK_RUST_UC_PRINCIPAL` | connect | user whose grants are enforced |
+| `SPARK_RUST_ALLOWED_BUCKETS` | all | allow-list for direct object storage paths |
+| `SPARK_RUST_WAREHOUSE_DIR` | connect | `saveAsTable` location |
+| `SPARK_RUST_ARTIFACT_DIR` | connect, worker | uploaded JARs (shared by all nodes on a cluster) |
+| `SPARK_RUST_PLUGIN_HOME` | connect, worker | installed JVM bridge; enables Java/Scala UDFs |
+| `SPARK_RUST_PLUGIN_CLASSPATH` | connect, worker | extra JARs for the JVM bridge |
+| `SPARK_RUST_PLUGIN_TIMEOUT_SECONDS` | connect, worker | JVM call timeout (default 300) |
+| `SPARK_RUST_DUCKDB` | connect | `duckdb` executable for the DuckDB/DuckLake plugin |
+| `SPARK_RUST_DUCKDB_QUERY` | connect | `1` enables `format("duckdb")` with client SQL |
+| `SPARK_RUST_PYTHON_EXECUTABLE` | connect, worker | Python used for Python UDFs |
+| `RUST_LOG` | all | log level (`warn` by default) |
 
 ## Known gaps
 
-- Delta tables are read and written on local/shared filesystems only (not
+- Delta tables are read and written on local or shared filesystems only (not
   yet directly on object storage).
-- No cluster-internal authentication; no HA master.
-- Notebook tasks are not supported (use Python or SQL tasks).
-
-### Uploaded JARs
-
-`spark.addArtifacts("udfs.jar")` stores the JAR under `SPARK_RUST_ARTIFACT_DIR`
-(default: a private `spark-rust-artifacts-<uid>` directory) and the JVM
-bridge loads it on its next call. The bridge is one JVM per Connect server,
-so uploaded JARs are visible to every session of that server; run one
-Connect server per tenant when sessions must not share code.
+- No cluster-internal authentication (see Security); no HA master.
+- Notebook tasks are not supported in Jobs (use Python or SQL tasks).
+- `SparkContext`/RDD code has no Spark Connect form; see
+  [legacy JVM code](legacy-jvm.md).

@@ -1,120 +1,100 @@
-# Spark Rust
+[Português](README.pt-BR.md) | **English**
 
-Um motor de dados em Rust, com execução local sem JVM e uma fronteira opcional
-de processo para extensões que realmente dependem de Java/Scala.
+# spark-rust
 
-Todo recurso que possa ser implementado com protocolos abertos e código nativo
-pertence ao motor Rust. O plugin JVM atende apenas código Java/Scala ou JARs
-sem substituto nativo; ele não serve de fallback para funções ainda ausentes
-no motor.
-
-O motor já oferece execução local em Rust, SQL colunar via DataFusion/Arrow e
-um servidor Spark Connect baseado no protocolo 4.3.0. A compatibilidade ainda é
-parcial: veja o [roadmap](docs/roadmap.md) e os [inventários por API e função](compat/spark-4.3.0/SOURCES.md)
-para recursos implementados, lacunas e diferenças ainda sob auditoria.
-
-## Começar
-
-```sh
-cargo run -p spark-rust
-```
-
-O workspace não depende de JDK ou JNI. O núcleo não conhece tipos Java. Veja
-[docs/architecture.md](docs/architecture.md) e
-[docs/roadmap.md](docs/roadmap.md) para os limites e próximos passos.
-
-O caminho SQL usa DataFusion e funções Spark nativas em Rust. Veja a consulta
-de demonstração com `cargo run -p spark-rust --bin sql`. A sessão lê texto,
-CSV, JSON, Arrow IPC, Avro e Parquet, grava CSV, JSON e Parquet, aceita lotes Arrow
-diretamente do Rust e permite DDL/DML/comandos que o backend já implemente.
-RDDs podem virar DataFrames Arrow com `NativeSession::read_rdd` (encoder
-explícito) ou `read_rdd_inferred` (escalares e tuplas primitivas), preservando
-as partições e sem passar pela JVM.
-RDDs com tipos `serde` podem materializar checkpoints confiáveis em disco local
-com `checkpoint_to(path)`; esse formato Rust não é intercambiável com checkpoints
-do Spark na JVM.
-`NativeQuery` também oferece transformações DataFrame lazy (`filter`, `select`,
-`with_column`, `aggregate`, joins, ordenação, limite e operações de conjunto),
-com expressões escalares, agregadas e de janela nativas.
-`to_date`, `to_time`, `to_timestamp`, `to_timestamp_ltz`, `to_timestamp_ntz`,
-`make_timestamp_ntz`, `try_make_timestamp_ntz`, `make_timestamp_ltz`,
-`try_make_timestamp_ltz`, `make_timestamp`, `try_make_timestamp`,
-`timestamp_micros`, `timestamp_millis`,
-`timestamp_seconds`, `timestamp_nanos`, `make_date`, `make_time`,
-`date_from_unix_date`, `unix_nanos`, `try_to_timestamp`, `try_to_date` e
-`try_to_time`, `time_from_micros`, `time_from_millis`, `time_from_seconds`,
-`time_to_micros`, `time_to_millis`, `time_to_seconds`, `time_diff` e
-`time_trunc`, `dayname`, `date_format`, `convert_timezone`, `curdate`,
-`current_timezone`, `localtimestamp`, `from_unixtime`, `unix_timestamp`,
-`to_unix_timestamp`, `months_between`, `year`, `month`, `day`, `dayofmonth`, `dayofweek`,
-`dayofyear`, `weekday`, `weekofyear` e `quarter` estão disponíveis em SQL,
-Connect e como
-expressões Rust. Padrões Spark comuns são traduzidos para Chrono, e coerções,
-tratamento de erros e precisão continuam sob auditoria.
-`timestamp_nanos` exige `spark.sql.timestampNanosTypes.enabled=true`, opção
-desligada por padrão e configurável na sessão nativa.
-`make_timestamp` seleciona LTZ ou NTZ conforme `spark.sql.timestampType`;
-LTZ é o padrão e NTZ pode ser selecionado na sessão nativa.
-No Spark Connect, `unionByName` pode alinhar colunas por nome e preencher
-colunas ausentes com `NULL`, preservando a ordem de saída do lado esquerdo.
-`withColumns` avalia todas as expressões contra o DataFrame de entrada, como
-uma única projeção.
-`describe()` também monta as cinco estatísticas básicas em plano SQL nativo
-para colunas numéricas e de texto.
-`summary()` aceita métricas escolhidas, contagens distintas e percentis
-aproximados, executados por agregações nativas.
-As relações Connect `stat.cov` e `stat.corr` também são calculadas no motor
-Rust; correlação aceita o método Pearson.
-`stat.approxQuantile` retorna a estrutura de arrays esperada pelo protocolo e
-ignora valores nulos e NaN ao calcular os quantis.
-Isso amplia a execução nativa, mas ainda não declara paridade completa com a
-gramática nem com a semântica do Spark SQL 4.3.0.
-
-## Spark Connect
-
-O servidor gRPC nativo usa o protocolo oficial Spark Connect 4.3.0 e pode ser
-iniciado com:
-
-```sh
-cargo run -p spark-rust --bin connect
-```
-
-O endpoint padrão é `127.0.0.1:15002`; `SPARK_RUST_CONNECT_ADDR` altera o
-endereço. A sessão oferece `ExecutePlan`, análise de schema, sessões isoladas,
-configuração ANSI/timezone, consultas SQL e relações nativas comuns. Exemplo de
-cliente PySpark:
+A Spark 4.3.0–compatible data engine written in Rust, with no JVM. Existing
+Spark clients connect to it over **Spark Connect** and get the same results
+and the same column names as Apache Spark 4.3.0. It runs on one machine or as
+a cluster, and comes with a Databricks-style platform: Unity Catalog,
+declarative pipelines, jobs and ingestion.
 
 ```python
-from pyspark.sql import SparkSession
+from pyspark.sql import SparkSession, functions as F
 spark = SparkSession.builder.remote("sc://localhost:15002").getOrCreate()
+
+(spark.read.parquet("s3://bucket/sales/")
+      .where("country = 'BR'")
+      .groupBy("store").agg(F.sum("amount").alias("total"))
+      .orderBy(F.desc("total"))
+      .show())
 ```
 
-A implementação do protocolo está em expansão; RPCs de streaming, artefatos,
-interrupção e outras relações Connect ainda não estão implementados. Esses
-limites retornam erro explícito e não iniciam a JVM.
+## What it does
 
-Análise de planos já oferece schema, `isLocal`, `isStreaming`, versão Spark,
-`treeString()`, `explain()` nos modos simple e extended, parsing de DDL e
-conversão de schema JSON para DDL, usando os planos e tipos nativos do backend
-Rust.
+- **Spark SQL and DataFrames** on Apache DataFusion and Arrow, following
+  Spark 4.3.0 semantics: ANSI types and division, decimals, dates and time
+  zones, windows, generators, JSON, arrays/maps/structs, `GROUP BY` ordinals,
+  Spark's output column names.
+- **Spark Connect 4.3.0 server**: PySpark, the Scala/Java client and other
+  Connect clients work unchanged, including `addArtifacts`, `explain`, schema
+  analysis, catalog commands and sessions.
+- **Files and storage**: Parquet, CSV, JSON, Avro, text, Arrow, Delta tables,
+  JDBC; local disk, `s3://`, `gs://` and `abfss://`, with no Hadoop.
+- **Python UDFs**: scalar, Arrow and pandas UDFs, `mapInPandas`,
+  `applyInPandas` and UDTFs in Python worker processes.
+- **Legacy JVM code, optional**: Java/Scala UDFs, JARs and existing Spark
+  Connect JVM apps run through an out-of-process JVM bridge, on the cluster
+  too. → [legacy JVM code](docs/en/legacy-jvm.md)
+- **DuckDB and DuckLake, optional**: read DuckLake tables (with time travel)
+  and run DuckDB queries through an external `duckdb` plugin.
+  → [DuckDB and DuckLake](docs/en/duckdb.md)
+- **Cluster**: master + workers (Apache Ballista), Arrow Flight shuffle,
+  Docker Compose and Kubernetes manifests; no YARN, Hadoop or ZooKeeper.
+- **Platform**: Unity Catalog with grants and lineage, Lakeflow-style
+  declarative pipelines with expectations and CDC, jobs with DAGs, retries
+  and cron, managed incremental ingestion, and a web UI.
+  → [platform](docs/en/platform.md)
 
-Nos readers CSV e JSON Connect, o motor aplica inferência, multiline para JSON,
-opções de formatação CSV e schemas Spark `StructType` em JSON ou DDL, incluindo
-tipos aninhados. Parquet e Avro também aceitam schema explícito. Opções não
-mapeadas e codificações diferentes de UTF-8 retornam erro explícito.
+## How it compares
 
-O alvo de paridade, inventário por função e critérios de execução estão em
-[docs/spark-4.3-compatibility.md](docs/spark-4.3-compatibility.md) e nos CSVs
-de [`compat/spark-4.3.0`](compat/spark-4.3.0/SOURCES.md).
+Same 24 queries on Spark 4.3.0 and spark-rust: same values and same column
+names. Benchmark with equal resources (4 cores, 3 GB each), median of 5 runs:
 
-## Organização
+| Query | Spark 4.3.0 | spark-rust | DuckDB |
+|---|---:|---:|---:|
+| `GROUP BY` 1M keys, 10M rows | 1,065 ms | **181 ms** | 617 ms |
+| join 5M × 1.7M | 983 ms | **92 ms** | 203 ms |
+| window, 2M rows | 514 ms | **152 ms** | 176 ms |
+| aggregate, 50M rows | **65 ms** | 171 ms | 602 ms |
 
-- `crates/engine-core`: plano lógico e execução local Rust.
-- `crates/engine-rdd`: transformações e ações RDD Rust locais.
-- `crates/engine-sql`: SQL e execução colunar via DataFusion/Arrow.
-- `crates/engine-connect`: serviço gRPC Spark Connect 4.3.0 e adaptação SQL/Arrow nativa.
-- `crates/engine-spi`: contrato para integrações JVM fora de processo.
-- `apps/spark-rust`: binários de demonstração do núcleo, SQL e servidor Connect.
-- `proto/spark/connect`: contratos oficiais versionados do Spark Connect.
-- `proto/internal`: contrato de transporte do sidecar JVM.
-- `plugins/jvm-bridge`: projeto Gradle separado, fora do workspace Cargo.
+spark-rust was fastest on 7 of 10 queries. Full table, setup and caveats:
+[compatibility and benchmarks](docs/en/compatibility.md).
+
+## Quick start
+
+```bash
+cargo build --release -p spark-rust
+target/release/connect                         # Spark Connect on 127.0.0.1:15002
+```
+
+Cluster on one machine:
+
+```bash
+target/release/master &                        # UI on http://127.0.0.1:8080
+target/release/worker 127.0.0.1:7077 &
+SPARK_RUST_MASTER=sr://127.0.0.1:7077 target/release/connect
+```
+
+Docker: `deploy/docker/build.sh && SPARK_RUST_TOKEN=... docker compose -f deploy/docker/compose.yaml up`.
+
+## Documentation
+
+| | |
+|---|---|
+| [Getting started](docs/en/getting-started.md) | build, local and cluster mode, Python UDFs |
+| [Deployment](docs/en/deployment.md) | machines, Docker, Kubernetes, object storage, security, environment variables |
+| [Compatibility and benchmarks](docs/en/compatibility.md) | comparison with Spark 4.3.0 and DuckDB |
+| [Legacy JVM code](docs/en/legacy-jvm.md) | Java/Scala UDFs, JARs, JVM apps |
+| [DuckDB and DuckLake](docs/en/duckdb.md) | DuckLake tables and DuckDB queries |
+| [Platform](docs/en/platform.md) | Unity Catalog, pipelines, jobs, ingestion, UI |
+| [Architecture](docs/en/architecture.md) | components and query path |
+
+Detailed per-function notes and the development log are in
+[`docs/`](docs/spark-4.3-compatibility.md) and [`docs/roadmap.md`](docs/roadmap.md).
+
+## Not supported yet
+
+- `SparkContext`/RDD code (it has no Spark Connect form, in Spark either).
+- Delta tables directly on object storage; HA master; authentication between
+  cluster nodes (keep cluster ports on a private network).
+- Notebook tasks in jobs.

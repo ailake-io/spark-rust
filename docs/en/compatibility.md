@@ -1,0 +1,73 @@
+[Português](../pt/compatibilidade.md) | **English**
+
+# Compatibility with Apache Spark 4.3.0 and benchmarks
+
+Apache Spark 4.3.0 is the fixed parity target: same results, same column
+names, same types and the same Spark Connect protocol. The function-by-function
+audit log is in [spark-4.3-compatibility.md](../spark-4.3-compatibility.md)
+and the inventories in [`compat/spark-4.3.0`](../../compat/spark-4.3.0/SOURCES.md).
+
+## Side-by-side check
+
+The same 24 queries (arithmetic, nulls, strings, dates, math, aggregates,
+`GROUP BY` ordinals, `HAVING`, joins, windows, CTEs, `CASE`, arrays, structs,
+`LATERAL VIEW explode`, casts, decimals, `DISTINCT`, sorting, `UNION`, JSON,
+hashes, `typeof`) were run on Spark 4.3.0 and on spark-rust through PySpark
+Connect:
+
+| | Result |
+|---|---|
+| Same values | 24 / 24 (`stddev` differs in the 16th significant digit, floating-point summation order) |
+| Same column names | 24 / 24 (including duplicate names such as `SELECT typeof(1), typeof(1L)`) |
+
+The bugs this check found were fixed and covered by tests: integer division
+returned through Connect as `INT`, `range()` inside `UNION`, field access on
+function results (`struct(1, 2).col1`, `from_json(..).x`), `round(2.5)`
+returning `3.0` instead of the decimal `3`, `where("a = 2")` and `F.expr(..)`
+outside `select`, and several output names.
+
+## Benchmark with equal resources
+
+Each engine ran under the same limits: **4 CPU cores** (`taskset -c 0-3`) and
+**3 GB of memory** (cgroup `MemoryMax=3G`), on an Intel Core i7-6820HQ.
+Spark 4.3.0 in `local[4]` with `--driver-memory 2g` and
+`spark.sql.shuffle.partitions=4`; DuckDB 1.5.3 with `threads=4`,
+`memory_limit=3GB`; spark-rust release build in local mode (4 partitions,
+following the CPU limit), queried by PySpark over Spark Connect. Each value is
+the median of 5 runs after one warm-up; results were identical in all three
+engines.
+
+| Query | Spark 4.3.0 (ms) | spark-rust (ms) | DuckDB (ms) |
+|---|---:|---:|---:|
+| aggregate, 10M rows | 167 | **59** | 74 |
+| `GROUP BY` 1,000 keys, 10M rows | 242 | **58** | 252 |
+| `GROUP BY` 1M keys, 10M rows | 1,065 | **181** | 617 |
+| join 5M × 1.7M | 983 | **92** | 203 |
+| `count(DISTINCT)`, 10M rows | 308 | **83** | 302 |
+| sort 10M, `LIMIT 5` | 201 | **87** | 153 |
+| `row_number()` window, 2M rows | 514 | **152** | 176 |
+| string `concat` + `LIKE`, 5M rows | **213** | 405 | 339 |
+| CTE + filter, 20M rows | **66** | 79 | 374 |
+| aggregate, 50M rows | **65** | 171 | 602 |
+
+How to read it:
+
+- spark-rust was fastest on 7 of 10 queries, 2.3× to 10.7× faster than Spark
+  on aggregations, grouping, joins, distinct counts, sorting and windows.
+- Spark wins the two pure-scan queries over `range()` (CTE + filter,
+  aggregate over 50M rows): its whole-stage code generation fuses the
+  generator and the aggregation into one loop. It also wins on string
+  building.
+- Inputs come from `range()`; engines generate it differently, so results on
+  Parquet files can rank differently.
+- Spark Connect adds a round trip and Arrow transfer to spark-rust's numbers;
+  Spark and DuckDB ran in-process.
+- This is one laptop and generated data: use it for orders of magnitude, not
+  as a formal benchmark.
+
+## Known differences
+
+- `SparkContext`/RDD APIs are not part of Spark Connect and are not offered
+  through it (see [legacy JVM code](legacy-jvm.md)).
+- Delta tables on object storage, an HA master and cluster-internal
+  authentication are not implemented yet (see [deployment](deployment.md#known-gaps)).

@@ -1,0 +1,138 @@
+**Português** | [English](../en/deployment.md)
+
+# Implantação
+
+Sem JVM, Hadoop ou YARN. Três programas:
+
+| Programa | Papel | Portas |
+|---|---|---|
+| `master` | scheduler, UI web, APIs de Unity Catalog, Jobs, Pipelines e Ingestão | 7077 (cluster), 8080 (UI/API) |
+| `worker` | executa tarefas e faz shuffle via Arrow Flight | 50051, 50052 |
+| `connect` | endpoint Spark Connect para PySpark, Scala/Java e outros clientes Spark | 15002 |
+
+Sem master, o `connect` executa as consultas no próprio processo (modo local).
+
+## Uma máquina
+
+```bash
+deploy/install.sh                      # compila e instala em ~/.local/bin
+spark-rust-master &                    # 127.0.0.1:7077, UI http://127.0.0.1:8080
+spark-rust-worker 127.0.0.1:7077 &
+SPARK_RUST_MASTER=sr://127.0.0.1:7077 spark-rust-connect
+```
+
+```python
+from pyspark.sql import SparkSession
+spark = SparkSession.builder.remote("sc://127.0.0.1:15002").getOrCreate()
+```
+
+## Várias máquinas
+
+```bash
+# master (10.0.0.1)
+spark-rust-master --host 10.0.0.1 --token "$TOKEN" --data-dir /srv/spark-rust
+# cada worker
+spark-rust-worker 10.0.0.1:7077 --bind 10.0.0.2 --host 10.0.0.2 --cores 8 --work-dir /srv/spark-rust
+# Connect (qualquer máquina)
+SPARK_RUST_MASTER=sr://10.0.0.1:7077 SPARK_RUST_TOKEN="$TOKEN" \
+SPARK_RUST_UC_URL=http://10.0.0.1:8080 SPARK_RUST_UC_TOKEN="$TOKEN" \
+SPARK_RUST_CONNECT_ADDR=10.0.0.3:15002 spark-rust-connect
+```
+
+```python
+spark = SparkSession.builder.remote("sc://10.0.0.3:15002/;token=" + TOKEN).getOrCreate()
+```
+
+Com `--host 0.0.0.0`, defina `SPARK_RUST_MASTER_ADVERTISE_HOST` com o nome
+que os workers usam para alcançar o master (padrão: o hostname da máquina).
+
+Os caminhos de dados precisam ser legíveis por todos os workers: um sistema de
+arquivos compartilhado (NFS) no mesmo caminho, ou object storage (`s3://`,
+`gs://`, `abfss://`).
+
+## Docker
+
+```bash
+deploy/docker/build.sh                  # binários release + imagem spark-rust:local
+WITH_JVM=1 deploy/docker/build.sh       # idem, com Java e o bridge JVM (UDFs Java/Scala)
+SPARK_RUST_TOKEN=$(openssl rand -hex 24) docker compose -f deploy/docker/compose.yaml up
+```
+
+Master, dois workers, Connect e SeaweedFS (S3 em `http://s3:8333` dentro da
+rede). UI em http://localhost:8080 (pede o token), Connect em
+`sc://localhost:15002/;token=...`. Cada container é limitado a `NODE_MEMORY`
+(padrão `3g`).
+
+## Kubernetes
+
+`deploy/k8s/spark-rust.yaml`: Deployment do master, StatefulSet de workers,
+Deployment do Connect, token vindo de um Secret, um volume ReadWriteMany
+`spark-rust-data` e uma NetworkPolicy que mantém as portas do cluster
+privadas. Os workers drenam no SIGTERM (tarefas em execução terminam) antes de
+sair; escale com `kubectl scale statefulset spark-rust-worker --replicas N`.
+
+## Object storage
+
+Credenciais e endpoints vêm das variáveis padrão em cada nó:
+`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_ENDPOINT`
+(+ `AWS_ALLOW_HTTP=true` para servidores S3 locais), `GOOGLE_SERVICE_ACCOUNT`,
+`AZURE_*`.
+
+## Segurança
+
+- `SPARK_RUST_TOKEN` / `--token`: token bearer da UI web, das APIs REST e do
+  Spark Connect. Sem token, o master se recusa a servir UI/API fora do
+  loopback, porque jobs executam SQL e Python.
+- `SPARK_RUST_TLS_CERT` / `SPARK_RUST_TLS_KEY` (PEM): TLS no Spark Connect.
+  Coloque a UI web atrás de um proxy reverso com TLS.
+- As portas de scheduler/worker (7077, 50051-50052) **não têm autenticação**.
+  A proteção é de rede: escutam em 127.0.0.1 por padrão, o Docker Compose as
+  mantém na rede interna e o manifesto Kubernetes as restringe com
+  NetworkPolicy. Entre máquinas, use rede privada, VPN (WireGuard) ou service
+  mesh com mTLS.
+- UDFs Java/Scala enviadas aos workers são assinadas (HMAC) com
+  `SPARK_RUST_CLUSTER_SECRET` (ou `SPARK_RUST_TOKEN`); sem segredo o cluster
+  as recusa.
+- Sem token, a UI/API só responde a requisições com Host
+  localhost/127.0.0.1 (proteção contra DNS rebinding).
+- Caminhos diretos `s3://`/`gs://`/`abfss://` usam as credenciais do nó, como
+  no Spark; `SPARK_RUST_ALLOWED_BUCKETS=s3://a,s3://b` limita aos buckets
+  listados. Os grants do Unity Catalog valem para tabelas do catálogo, não
+  para caminhos diretos.
+- Os grants do Unity Catalog são aplicados às sessões Connect iniciadas com
+  `SPARK_RUST_UC_PRINCIPAL`.
+
+## Variáveis de ambiente
+
+| Variável | Usada por | Significado |
+|---|---|---|
+| `SPARK_RUST_CONNECT_ADDR` | connect | endereço de escuta (padrão `127.0.0.1:15002`) |
+| `SPARK_RUST_MASTER` | connect | `sr://host:7077` para rodar no cluster |
+| `SPARK_RUST_TOKEN` | todos | token bearer (UI, APIs, Connect) e segredo padrão do cluster |
+| `SPARK_RUST_CLUSTER_SECRET` | todos | chave que assina UDFs JVM enviadas aos workers |
+| `SPARK_RUST_TLS_CERT`, `SPARK_RUST_TLS_KEY` | connect | certificado e chave TLS (PEM) |
+| `SPARK_RUST_HOME` / `--data-dir` | master | estado de catálogo, jobs e pipelines |
+| `SPARK_RUST_MASTER_ADVERTISE_HOST` | master | nome usado pelos workers para callbacks |
+| `SPARK_RUST_UC_URL`, `SPARK_RUST_UC_TOKEN` | connect | Unity Catalog servido por um master |
+| `SPARK_RUST_UC_DIR` | connect | diretório local do Unity Catalog (sem master) |
+| `SPARK_RUST_UC_PRINCIPAL` | connect | usuário cujos grants são aplicados |
+| `SPARK_RUST_ALLOWED_BUCKETS` | todos | lista de buckets permitidos para caminhos diretos |
+| `SPARK_RUST_WAREHOUSE_DIR` | connect | local do `saveAsTable` |
+| `SPARK_RUST_ARTIFACT_DIR` | connect, worker | JARs enviados (compartilhado por todos os nós num cluster) |
+| `SPARK_RUST_PLUGIN_HOME` | connect, worker | bridge JVM instalado; habilita UDFs Java/Scala |
+| `SPARK_RUST_PLUGIN_CLASSPATH` | connect, worker | JARs extras para o bridge JVM |
+| `SPARK_RUST_PLUGIN_TIMEOUT_SECONDS` | connect, worker | timeout das chamadas JVM (padrão 300) |
+| `SPARK_RUST_DUCKDB` | connect | executável `duckdb` do plugin DuckDB/DuckLake |
+| `SPARK_RUST_DUCKDB_QUERY` | connect | `1` habilita `format("duckdb")` com SQL do cliente |
+| `SPARK_RUST_PYTHON_EXECUTABLE` | connect, worker | Python usado nas UDFs Python |
+| `RUST_LOG` | todos | nível de log (`warn` por padrão) |
+
+## Lacunas conhecidas
+
+- Tabelas Delta são lidas e gravadas só em sistemas de arquivos locais ou
+  compartilhados (ainda não direto em object storage).
+- Sem autenticação interna do cluster (ver Segurança); sem master em alta
+  disponibilidade.
+- Tarefas de notebook não são suportadas em Jobs (use tarefas Python ou SQL).
+- Código com `SparkContext`/RDD não tem forma Spark Connect; veja
+  [código JVM legado](jvm-legado.md).

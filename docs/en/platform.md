@@ -1,0 +1,90 @@
+[Português](../pt/plataforma.md) | **English**
+
+# Platform: Unity Catalog, pipelines, jobs and ingestion
+
+The master serves a Databricks-style platform next to the cluster, with REST
+APIs shaped like Databricks' and a web UI at `http://<master>:8080`. Every
+`/api` call needs `Authorization: Bearer $SPARK_RUST_TOKEN` (see
+[deployment](deployment.md#security)).
+
+## Unity Catalog
+
+Three-level names (`catalog.schema.table`), Delta tables, volumes, grants and
+lineage. Connect sessions use it when started with `SPARK_RUST_UC_URL` (a
+master) or `SPARK_RUST_UC_DIR` (local directory):
+
+```sql
+CREATE TABLE main.default.sales AS SELECT * FROM VALUES (1, 'a', 10.5) AS t(id, name, amount);
+INSERT INTO main.default.sales VALUES (2, 'b', 3.0);
+SELECT sum(amount) FROM main.default.sales;
+DROP TABLE main.default.sales;
+```
+
+Grants are enforced for sessions started with `SPARK_RUST_UC_PRINCIPAL=<user>`
+(`USE_CATALOG`, `USE_SCHEMA`, `SELECT`, `MODIFY`, ...):
+
+```bash
+curl -X PATCH -H "Authorization: Bearer $T" http://master:8080/api/2.1/unity-catalog/permissions/table/main.default.sales \
+  -d '{"changes":[{"principal":"bob","add":["SELECT"]}]}'
+```
+
+API (`/api/2.1/unity-catalog`): `catalogs`, `schemas`, `tables`, `volumes`
+(GET/POST, and GET/DELETE by full name), `permissions/{securable}/{name}`
+(GET/PATCH), `lineage/{table}` (GET).
+
+## Declarative pipelines (Lakeflow-style)
+
+SQL files with streaming tables, materialized views, expectations and CDC:
+
+```sql
+CREATE OR REFRESH STREAMING TABLE bronze AS
+  SELECT * FROM STREAM(read_files('s3://landing/orders', format => 'csv'));
+CREATE OR REFRESH MATERIALIZED VIEW silver (
+  CONSTRAINT positive EXPECT (amount > 0) ON VIOLATION DROP ROW
+) AS SELECT id, amount FROM bronze;
+CREATE STREAMING TABLE customers;
+AUTO CDC INTO customers FROM STREAM(changes) KEYS (id)
+  APPLY AS DELETE WHEN op = 'D' SEQUENCE BY ts COLUMNS * EXCEPT (op) STORED AS SCD TYPE 1;
+```
+
+Streaming tables are incremental (each update reads only new files);
+`ON VIOLATION FAIL UPDATE` stops the update. API (`/api/2.0/pipelines`):
+create/list, get/delete, `{id}/updates` (start, list), `{id}/events`,
+`{id}/stop`.
+
+## Jobs
+
+DAGs of SQL, Python and pipeline tasks with dependencies, retries, timeouts,
+cron schedules and cancellation; downstream tasks of a failure end as
+`UPSTREAM_FAILED`. API (`/api/2.2/jobs`): `create`, `reset`, `delete`, `list`,
+`get`, `run-now`, `runs/list`, `runs/get`, `runs/cancel`.
+
+```json
+{"name": "nightly", "tasks": [
+  {"task_key": "load", "sql_task": {"query": "INSERT INTO main.default.t SELECT ..."}, "max_retries": 2},
+  {"task_key": "report", "depends_on": [{"task_key": "load"}], "spark_python_task": {"python_file": "/jobs/report.py"}}
+]}
+```
+
+Notebook tasks are not supported.
+
+## Ingestion (Lakeflow Connect-style)
+
+Managed, incremental loads into a table:
+
+- `files`: new files from a folder or bucket (`csv`, `json`, `parquet`, ...),
+  each file loaded once;
+- `query`: rows from a table or `SELECT`, past a watermark column.
+
+```json
+{"name": "landing", "source": {"type": "files", "path": "s3://landing/events", "format": "json"},
+ "destination": {"catalog": "main", "schema": "raw", "table": "events"}, "trigger_interval_seconds": 300}
+```
+
+API (`/api/2.0/ingestion`): create/list, get/delete, `{id}/run`,
+`{id}/pause`, `{id}/resume`.
+
+## Web UI
+
+Cluster overview, workers, running and finished queries, catalog browser,
+jobs, pipelines and ingestion status.
