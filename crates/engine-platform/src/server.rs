@@ -119,6 +119,16 @@ fn effective_permissions(uc: UnityCatalog) -> Router {
             }),
         )
         .route(
+            "/effective-permissions/identities",
+            get({
+                let uc = uc.clone();
+                move |Query(who): Query<Who>| {
+                    let uc = uc.clone();
+                    async move { Json(json!({ "identities": uc.identities(&who.principal) })) }
+                }
+            }),
+        )
+        .route(
             "/effective-permissions/table/{full_name}",
             get(move |Path(name): Path<String>, Query(who): Query<Who>| {
                 let uc = read.clone();

@@ -88,6 +88,40 @@ async fn unity_catalog_tables_and_grants() {
     };
     assert!(failed, "bob has no MODIFY");
 
+    // Row filter and column mask, bound to the reader.
+    uc.update_group("finance", &["carol".into()], &[]).unwrap();
+    uc.set_table_policies(
+        "main.default.sales",
+        Some("is_account_group_member('finance') OR id <> 2".into()),
+        Some([("name".to_string(), "CASE WHEN current_user() = 'bob' THEN '***' ELSE name END".to_string())].into()),
+    )
+    .unwrap();
+    let out = rows(&bob, "SELECT id, name FROM main.default.sales ORDER BY id").await;
+    assert!(out.contains("| 1  | *** ") && out.contains("| 3  | *** ") && !out.contains("| 2 "), "{out}");
+    // Predicates see masked values only: no probing the real names.
+    let out = rows(&bob, "SELECT count(*) AS n FROM main.default.sales WHERE name = 'a'").await;
+    assert!(out.contains("| 0 |"), "{out}");
+    let out = rows(&bob, "SELECT sum(amount) AS s FROM main.default.sales").await;
+    assert!(out.contains("17.8"), "{out}");
+    let carol = NativeSession::new();
+    register_unity_catalog(&carol, UcBackend::Local(uc.clone()), Some("carol".into())).unwrap();
+    uc.update_permissions(
+        "table",
+        "main.default.sales",
+        &[PermissionsChange { principal: "account users".into(), add: vec!["SELECT".into()], remove: vec![] }],
+    )
+    .unwrap();
+    for (securable, name, privilege) in [("catalog", "main", "USE_CATALOG"), ("schema", "main.default", "USE_SCHEMA")] {
+        uc.update_permissions(
+            securable,
+            name,
+            &[PermissionsChange { principal: "finance".into(), add: vec![privilege.into()], remove: vec![] }],
+        )
+        .unwrap();
+    }
+    let out = rows(&carol, "SELECT name FROM main.default.sales ORDER BY id").await;
+    assert!(out.contains("| a ") && out.contains("| b ") && out.contains("| c "), "{out}");
+
     admin
         .sql("DROP TABLE main.default.sales")
         .await

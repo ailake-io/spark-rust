@@ -182,6 +182,21 @@ impl UcBackend {
         }
     }
 
+    /// `principal` and the groups it belongs to (transitively).
+    pub fn identities(&self, principal: &str) -> Result<Vec<String>> {
+        match self {
+            Self::Local(uc) => Ok(uc.identities(principal)),
+            Self::Remote { .. } => {
+                let v: serde_json::Value = self.call(
+                    reqwest::Method::GET,
+                    format!("/effective-permissions/identities?principal={}", enc(&principal)),
+                    None,
+                )?;
+                serde_json::from_value(v["identities"].clone()).map_err(uc_error)
+            }
+        }
+    }
+
     /// The user a personal access token belongs to, or `None` when it is
     /// not a user's token (remote: asks `GET /users/me` with that token).
     pub fn user_for_token(&self, token: &str) -> Option<String> {
@@ -617,6 +632,46 @@ async fn empty_table(session: &NativeSession, info: &TableInfo) -> Result<Arc<dy
     Ok(session.sql(&format!("SELECT {columns} WHERE false")).await?.into_view())
 }
 
+/// Replace `current_user()` with the principal and
+/// `is_account_group_member('g')` / `is_member('g')` with TRUE or FALSE.
+// ponytail: textual rewrite of administrator-written policy SQL; a call
+// spelled inside a string literal would be rewritten too.
+fn bind_identity(sql: &str, principal: &str, identities: &[String]) -> String {
+    let quoted = format!("'{}'", principal.replace('\'', "''"));
+    let mut out = String::new();
+    let mut rest = sql;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let next = ["current_user", "is_account_group_member", "is_member"]
+            .iter()
+            .filter_map(|f| lower.find(f).map(|i| (i, *f)))
+            .min_by_key(|(i, f)| (*i, std::cmp::Reverse(f.len())));
+        let Some((at, function)) = next else {
+            out.push_str(rest);
+            return out;
+        };
+        out.push_str(&rest[..at]);
+        let after = rest[at + function.len()..].trim_start();
+        let Some(args) = after.strip_prefix('(') else {
+            out.push_str(&rest[at..at + function.len()]);
+            rest = &rest[at + function.len()..];
+            continue;
+        };
+        let Some(close) = args.find(')') else {
+            out.push_str(&rest[at..]);
+            return out;
+        };
+        let arg = args[..close].trim();
+        if function == "current_user" {
+            out.push_str(&quoted);
+        } else {
+            let group = arg.trim_matches(|c| c == '\'' || c == '"');
+            out.push_str(if identities.iter().any(|g| g == group) { "TRUE" } else { "FALSE" });
+        }
+        rest = &args[close + 1..];
+    }
+}
+
 /// A Unity Catalog table: reads through `inner`, appends/overwrites Delta.
 struct UcTable {
     info: TableInfo,
@@ -653,7 +708,57 @@ impl TableProvider for UcTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        self.inner.scan(state, projection, filters, limit).await
+        let Some(principal) = &self.principal else {
+            return self.inner.scan(state, projection, filters, limit).await;
+        };
+        if self.info.row_filter.is_none() && self.info.column_masks.is_empty() {
+            return self.inner.scan(state, projection, filters, limit).await;
+        }
+        // Row filter and column masks: scan → filter → masked projection,
+        // planned in this session. Filters are not pushed down (the default
+        // `supports_filters_pushdown`), so the query's own predicates see
+        // only masked values.
+        use datafusion::logical_expr::LogicalPlanBuilder;
+        let backend = self.backend.clone();
+        let who = principal.clone();
+        let identities = tokio::task::spawn_blocking(move || backend.identities(&who))
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))??;
+        let state = state
+            .as_any()
+            .downcast_ref::<datafusion::execution::SessionState>()
+            .ok_or_else(|| DataFusionError::Internal("row filters need a SessionState".into()))?;
+        let schema = self.inner.schema();
+        let df_schema = datafusion::common::DFSchema::try_from(schema.as_ref().clone())?;
+        let parse = |sql: &str| {
+            state
+                .create_logical_expr(&bind_identity(sql, principal, &identities), &df_schema)
+                .map_err(|e| DataFusionError::Plan(format!("policy of {}: {e}", self.info.full_name)))
+        };
+        let source = datafusion::datasource::provider_as_source(self.inner.clone());
+        let mut plan = LogicalPlanBuilder::scan(self.info.full_name.clone(), source, None)?;
+        if let Some(filter) = &self.info.row_filter {
+            plan = plan.filter(parse(filter)?)?;
+        }
+        let indices: Vec<usize> = match projection {
+            Some(p) => p.to_vec(),
+            None => (0..schema.fields().len()).collect(),
+        };
+        let mut columns = Vec::new();
+        for i in indices {
+            let field = schema.field(i);
+            let mask = self.info.column_masks.iter().find(|(c, _)| c.eq_ignore_ascii_case(field.name()));
+            columns.push(match mask {
+                Some((_, sql)) => datafusion::logical_expr::cast(parse(sql)?, field.data_type().clone())
+                    .alias(field.name()),
+                None => datafusion::logical_expr::col(datafusion::common::Column::from_name(field.name())),
+            });
+        }
+        plan = plan.project(columns)?;
+        if let Some(limit) = limit {
+            plan = plan.limit(0, Some(limit))?;
+        }
+        state.create_physical_plan(&plan.build()?).await
     }
 
     async fn insert_into(

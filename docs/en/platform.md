@@ -112,6 +112,16 @@ changed in the Catalog tab (the Owner card) or with `PATCH` on
 `volumes/{full_name}` or `external-locations/{name}` with `{"owner": …}`;
 the owner may be a group.
 
+Row filters and column masks: in a table's page (Catalog tab), or with
+`PATCH tables/{full_name}` and `{"row_filter": "<SQL>", "column_masks":
+{"<column>": "<SQL>"}}` (an empty string clears). They are SQL expressions
+over the table's columns where `current_user()` and
+`is_account_group_member('group')` refer to the reader; they apply to every
+reader authenticated as a user (Spark Connect user tokens or
+`SPARK_RUST_UC_PRINCIPAL`), including the owner, and the query's own
+predicates only see masked values. Reading the table's files directly by
+path bypasses the catalog, so keep table storage out of users' reach.
+
 Users: the Users tab (or `POST /api/2.1/unity-catalog/users/{name}/token`,
 body `{"admin": bool}`) creates a user or rotates its personal access token;
 the token is shown once and only its SHA-256 is stored. A user's token

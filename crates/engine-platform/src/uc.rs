@@ -94,6 +94,15 @@ pub struct TableInfo {
     pub updated_at: i64,
     #[serde(default)]
     pub properties: BTreeMap<String, String>,
+    /// Row filter: a boolean SQL expression over the table's columns; rows
+    /// where it is not true are hidden. May use `current_user()` and
+    /// `is_account_group_member('group')`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_filter: Option<String>,
+    /// Column masks: column → SQL expression shown instead of the value
+    /// (same functions as the row filter).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub column_masks: BTreeMap<String, String>,
 }
 
 fn managed() -> String {
@@ -898,6 +907,36 @@ impl UnityCatalog {
         })
     }
 
+    /// Set or clear (empty string / missing mask) a table's row filter and
+    /// column masks.
+    pub fn set_table_policies(
+        &self,
+        full_name: &str,
+        row_filter: Option<String>,
+        column_masks: Option<BTreeMap<String, String>>,
+    ) -> UcResult<TableInfo> {
+        let k = key(full_name);
+        self.write(|m| {
+            let table = m.tables.get_mut(&k).ok_or_else(|| UcError::not_found("Table", full_name))?;
+            if let Some(filter) = row_filter {
+                table.row_filter = Some(filter.trim().to_string()).filter(|f| !f.is_empty());
+            }
+            if let Some(masks) = column_masks {
+                for column in masks.keys() {
+                    if !table.columns.iter().any(|c| c.name.eq_ignore_ascii_case(column)) {
+                        return Err(UcError::invalid(format!("no column {column} in {full_name}")));
+                    }
+                }
+                table.column_masks = masks
+                    .into_iter()
+                    .map(|(c, e)| (c, e.trim().to_string()))
+                    .filter(|(_, e)| !e.is_empty())
+                    .collect();
+            }
+            Ok(table.clone())
+        })
+    }
+
     pub fn list_groups(&self) -> Vec<(String, Vec<String>)> {
         self.read(|m| m.groups.iter().map(|(g, members)| (g.clone(), members.clone())).collect())
     }
@@ -1208,11 +1247,7 @@ pub fn router(uc: UnityCatalog) -> Router {
         .route("/tables", get(list_tables).post(create_table))
         .route(
             "/tables/{full_name}",
-            get(get_table).delete(delete_table).patch(
-                |uc: State<UnityCatalog>, UrlPath(n): UrlPath<String>, b: Json<OwnerChange>| {
-                    change_owner(uc, "table", n, b)
-                },
-            ),
+            get(get_table).delete(delete_table).patch(update_table_route),
         )
         .route("/volumes", get(list_volumes).post(create_volume))
         .route(
@@ -1254,6 +1289,28 @@ pub fn router(uc: UnityCatalog) -> Router {
 #[derive(Deserialize)]
 struct OwnerChange {
     owner: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TableChange {
+    owner: Option<String>,
+    row_filter: Option<String>,
+    column_masks: Option<BTreeMap<String, String>>,
+}
+
+/// `PATCH tables/{name}`: owner, row filter and column masks.
+async fn update_table_route(
+    State(uc): State<UnityCatalog>,
+    UrlPath(full_name): UrlPath<String>,
+    Json(change): Json<TableChange>,
+) -> UcResult<Json<TableInfo>> {
+    if let Some(owner) = &change.owner {
+        uc.set_owner("table", &full_name, owner)?;
+    }
+    if change.row_filter.is_some() || change.column_masks.is_some() {
+        uc.set_table_policies(&full_name, change.row_filter, change.column_masks)?;
+    }
+    uc.get_table(&full_name).map(Json)
 }
 
 async fn change_owner(

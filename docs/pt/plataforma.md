@@ -114,6 +114,17 @@ muda na aba Catalog (card Owner) ou com `PATCH` em `catalogs/{nome}`,
 `schemas/{nome}`, `tables/{nome}`, `volumes/{nome}` ou
 `external-locations/{nome}` com `{"owner": …}`; o owner pode ser um grupo.
 
+Row filters e column masks: na página da tabela (aba Catalog), ou com
+`PATCH tables/{nome}` e `{"row_filter": "<SQL>", "column_masks":
+{"<coluna>": "<SQL>"}}` (string vazia limpa). São expressões SQL sobre as
+colunas da tabela em que `current_user()` e
+`is_account_group_member('grupo')` se referem a quem lê; valem para todo
+leitor autenticado como usuário (tokens de usuário no Spark Connect ou
+`SPARK_RUST_UC_PRINCIPAL`), inclusive o owner, e os predicados da consulta
+só veem os valores mascarados. Ler os arquivos da tabela direto pelo path
+contorna o catálogo, então mantenha o storage das tabelas fora do alcance
+dos usuários.
+
 Usuários: a aba Users (ou `POST /api/2.1/unity-catalog/users/{nome}/token`,
 corpo `{"admin": bool}`) cria um usuário ou gera um novo token pessoal; o
 token aparece uma vez e só o SHA-256 dele é guardado. O token do usuário
