@@ -136,6 +136,8 @@ local, NFSv4).
 - UDFs Java/Scala enviadas aos workers são assinadas (HMAC) com
   `SPARK_RUST_CLUSTER_SECRET` (ou `SPARK_RUST_TOKEN`); sem segredo o cluster
   as recusa.
+- Sem token, requisições que alteram estado (POST, PATCH, DELETE) vindas de
+  outro site num navegador são recusadas (CSRF).
 - Sem token, a UI/API só responde a requisições com Host
   localhost/127.0.0.1 (proteção contra DNS rebinding).
 - Caminhos diretos `s3://`/`gs://`/`abfss://` usam as credenciais do nó, como

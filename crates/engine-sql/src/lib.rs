@@ -18772,6 +18772,8 @@ impl NativeSession {
         let backend_key = match key {
             "spark.sql.ansi.enabled" => "datafusion.execution.enable_ansi_mode",
             "spark.sql.session.timeZone" => "datafusion.execution.time_zone",
+            // Name of the cluster jobs this session submits (web UI).
+            "ballista.job.name" => "ballista.job.name",
             _ => {
                 return Err(DataFusionError::Configuration(format!(
                     "Spark configuration {key} has no native implementation"

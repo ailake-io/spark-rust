@@ -580,6 +580,7 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
                     end_time,
                     num_stages: 0,
                     completed_stages: 0,
+                    session_id: String::new(),
                 });
             } else {
                 warn!(
@@ -1320,6 +1321,8 @@ pub struct JobOverview {
     pub num_stages: usize,
     /// Number of stages that have completed successfully.
     pub completed_stages: usize,
+    /// Session that submitted the job (empty when only its status is kept).
+    pub session_id: String,
 }
 
 impl From<&ExecutionGraphBox> for JobOverview {
@@ -1334,6 +1337,7 @@ impl From<&ExecutionGraphBox> for JobOverview {
             end_time: value.end_time(),
             num_stages: value.stage_count(),
             completed_stages,
+            session_id: value.session_id().to_owned(),
         }
     }
 }

@@ -44,7 +44,7 @@ impl ClusterInfo for Cluster {
             queries
                 .into_iter()
                 .take(500)
-                .map(|q| json!({"id": q.id, "name": q.name, "status": q.status, "stages": q.stages, "completed_stages": q.completed_stages, "start_time": q.start_time, "end_time": if q.end_time == 0 { Value::Null } else { json!(q.end_time) }}))
+                .map(|q| json!({"id": q.id, "name": q.name, "status": q.status, "stages": q.stages, "completed_stages": q.completed_stages, "start_time": q.start_time, "end_time": if q.end_time == 0 { Value::Null } else { json!(q.end_time) }, "session": q.session}))
                 .collect(),
         )
     }

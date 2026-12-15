@@ -329,6 +329,8 @@ pub struct QueryInfo {
     /// Unix milliseconds.
     pub start_time: u64,
     pub end_time: u64,
+    /// Ballista session (one per Spark Connect session); empty if unknown.
+    pub session: String,
 }
 
 /// One stage of a distributed query, for the web UI.
@@ -437,6 +439,7 @@ impl ClusterView {
         let mut out: Vec<QueryInfo> = jobs
             .into_iter()
             .map(|job| QueryInfo {
+                session: job.session_id.clone(),
                 id: job.job_id.to_string(),
                 name: job.job_name,
                 status: match job.status.status {

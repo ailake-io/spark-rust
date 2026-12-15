@@ -135,6 +135,25 @@ fn effective_permissions(uc: UnityCatalog) -> Router {
         )
 }
 
+fn changes_state(request: &Request) -> bool {
+    !matches!(*request.method(), axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS)
+}
+
+/// Whether a browser sent `request` from another site (CSRF). Without a
+/// token nothing else proves the caller; with one, the bearer header does.
+/// Clients that are not browsers (curl, SDKs) send neither header.
+fn from_other_site(request: &Request) -> bool {
+    let header = |name| request.headers().get(name).and_then(|v| v.to_str().ok());
+    if header("sec-fetch-site").is_some_and(|site| site != "same-origin" && site != "none") {
+        return true;
+    }
+    header(header::ORIGIN.as_str()).is_some_and(|origin| {
+        let host = origin.split_once("://").map_or(origin, |(_, rest)| rest);
+        let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
+        !matches!(name, "localhost" | "127.0.0.1" | "[::1]")
+    })
+}
+
 async fn require_token(
     State(token): State<Option<String>>,
     request: Request,
@@ -152,6 +171,13 @@ async fn require_token(
             if port.chars().all(|c| c.is_ascii_digit()) { name } else { host }
         });
         if matches!(name, "localhost" | "127.0.0.1" | "[::1]") {
+            if changes_state(&request) && from_other_site(&request) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error_code": "PERMISSION_DENIED", "message": "cross-site requests cannot change state"})),
+                )
+                    .into_response();
+            }
             return next.run(request).await;
         }
         return (
@@ -269,4 +295,29 @@ pub async fn serve(
     axum::serve(listener, router(platform))
         .with_graceful_shutdown(shutdown)
         .await
+}
+
+#[cfg(test)]
+mod csrf_tests {
+    use super::*;
+
+    fn post(headers: &[(&str, &str)]) -> Request {
+        let mut builder = axum::http::Request::builder().method("POST").uri("/api/ui/queries/q/cancel");
+        for (k, v) in headers {
+            builder = builder.header(*k, *v);
+        }
+        builder.body(axum::body::Body::empty()).unwrap()
+    }
+
+    #[test]
+    fn cross_site_posts_are_detected() {
+        assert!(changes_state(&post(&[])));
+        // curl / SDKs and the UI itself.
+        assert!(!from_other_site(&post(&[])));
+        assert!(!from_other_site(&post(&[("sec-fetch-site", "same-origin"), ("origin", "http://127.0.0.1:8080")])));
+        // Another site, or another local port (same-site), in a browser.
+        assert!(from_other_site(&post(&[("sec-fetch-site", "cross-site")])));
+        assert!(from_other_site(&post(&[("sec-fetch-site", "same-site"), ("origin", "http://localhost:3000")])));
+        assert!(from_other_site(&post(&[("origin", "https://evil.example")])));
+    }
 }

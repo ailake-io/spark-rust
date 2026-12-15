@@ -171,6 +171,11 @@ impl SparkConnectServer {
         // Construct outside the lock: NativeSession creation is heavy
         // and must not block unrelated session lookups.
         let connect = ConnectSession::new();
+        // Cluster jobs carry the Connect session so the master UI can group
+        // them (fails harmlessly when the session runs locally).
+        let _ = connect
+            .sql_session()
+            .set_spark_config("ballista.job.name", &format!("connect {user_id} {session_id}"));
         let mut configs =
             HashMap::from([("spark.sql.ansi.enabled".to_owned(), "true".to_owned())]);
         if let Some(timezone) = connect

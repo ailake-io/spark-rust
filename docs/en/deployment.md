@@ -133,6 +133,8 @@ The lock needs a filesystem with working `flock` (local disks, NFSv4).
 - Java/Scala UDFs sent to workers are HMAC-signed with
   `SPARK_RUST_CLUSTER_SECRET` (or `SPARK_RUST_TOKEN`); without a secret the
   cluster refuses them.
+- Without a token, requests that change state (POST, PATCH, DELETE) coming
+  from another site in a browser are refused (CSRF).
 - Without a token the UI/API only answers requests whose Host is
   localhost/127.0.0.1 (DNS rebinding protection).
 - Direct `s3://`/`gs://`/`abfss://` paths use the node's credentials, as in

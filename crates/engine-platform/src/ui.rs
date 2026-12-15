@@ -41,7 +41,7 @@ textarea{width:100%;min-height:180px;font:12px ui-monospace,monospace;background
 <header><b>⚡ Spark Rust</b><nav id="nav"></nav><span class="muted" id="master" style="margin-left:auto"></span></header>
 <main id="main"></main>
 <script>
-const tabs=[["overview","Overview"],["workers","Workers"],["queries","Queries"],["jobs","Jobs"],["pipelines","Pipelines"],["ingestion","Ingestion"],["catalog","Unity Catalog"],["access","Access"]];
+const tabs=[["overview","Overview"],["workers","Workers"],["queries","Queries"],["sessions","Sessions"],["jobs","Jobs"],["pipelines","Pipelines"],["ingestion","Ingestion"],["catalog","Unity Catalog"],["access","Access"]];
 let tab=location.hash.slice(1)||"overview", sel={}, timer;
 const js=v=>esc(JSON.stringify(String(v??"")));
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -67,14 +67,15 @@ async function permsEditor(kind,name){const g=(await api(`${UC}/permissions/${ki
 async function patchPerm(kind,name,principal,add,remove){await api(`${UC}/permissions/${kind}/`+encodeURIComponent(name),{method:"PATCH",body:JSON.stringify({changes:[{principal,add,remove}]})})}
 async function grant(kind,name,who){who=who.trim();if(!who||!name)return;try{await patchPerm(kind,name,who,[document.getElementById("gv").value],[]);render()}catch(e){document.getElementById("gerr").textContent=e.message}}
 async function revoke(kind,name,who,p){try{await patchPerm(kind,name,who,[],[p]);render()}catch(e){M().insertAdjacentHTML("afterbegin",`<div class=err>${esc(e.message)}</div>`)}}
-let QL=[];
-function openQuery(i){sel={query:QL[i].id};render()}
+let QL=[],SL=[];
+function openSession(i){tab="queries";location.hash="queries";sel={session:SL[i].id};render()}
+function openQuery(i){sel={query:QL[i].id,session:sel.session};render()}
 async function cancelQuery(id){try{await api(`/api/ui/queries/${encodeURIComponent(id)}/cancel`,{method:"POST"});render()}catch(e){M().insertAdjacentHTML("afterbegin",`<div class=err>${esc(e.message)}</div>`)}}
 async function queryDetail(id){const q=await api(`/api/ui/queries/${encodeURIComponent(id)}`);const st=q.stages||[];
  const active=q.status==="RUNNING"||q.status==="QUEUED";
  const done=st.reduce((a,s)=>a+s.tasks_done,0),total=st.reduce((a,s)=>a+s.partitions,0);
  const bar=s=>{const p=s.partitions?Math.round(100*s.tasks_done/s.partitions):0;return`<div style="background:#eee;border-radius:4px;width:140px;display:inline-block"><div style="background:#3b82f6;height:8px;border-radius:4px;width:${p}%"></div></div> ${s.tasks_done}/${s.partitions}`};
- M().innerHTML=`<div class="bar"><button onclick="sel={};render()">← Queries</button>${active?`<button onclick='cancelQuery(${js(id)})'>Cancel query</button>`:""}</div>`+
+ M().innerHTML=`<div class="bar"><button onclick="sel={session:sel.session};render()">← Queries</button>${active?`<button onclick='cancelQuery(${js(id)})'>Cancel query</button>`:""}</div>`+
  `<h2>Query <code>${esc(id)}</code></h2><div class="grid">${card("Status",pill(q.status||"UNKNOWN"))}${card("Name",esc(q.name||"—"))}${card("Tasks",done+" / "+total)}${card("Duration",q.start_time?dur(q.start_time,q.end_time):"—")}</div>`+
  `<h3>Stages</h3>`+tableOf(["Stage","State","Progress","Running","Failed","Rows"],st.map(s=>[esc(s.id),pill(s.state),bar(s),esc(s.tasks_running),esc(s.tasks_failed),s.output_rows==null?"—":esc(s.output_rows.toLocaleString())]))+
  st.map(s=>`<h3>Stage ${esc(s.id)} plan</h3>${s.error?`<div class="err">${esc(s.error)}</div>`:""}<pre style="overflow:auto">${esc(s.plan)}</pre>`).join("")}
@@ -87,7 +88,12 @@ async overview(){const o=await api("/api/ui/overview");const c=o.cluster||{};doc
  if(o.unity_catalog)h+=`<h2>Unity Catalog</h2><div class="grid">${card("Catalogs",o.unity_catalog.catalogs)}${card("Ingestions",o.ingestions??0)}</div>`;
  M().innerHTML=h},
 async workers(){const w=await api("/api/ui/workers")||[];M().innerHTML=`<h2>Workers</h2>`+tableOf(["Worker","Address","Cores","Status","Last heartbeat"],w.map(x=>[esc(x.id),esc(x.host+":"+x.port),esc(x.cores),pill(x.status),x.last_heartbeat?t(x.last_heartbeat*1000):"—"]))},
-async queries(){if(sel.query)return queryDetail(sel.query);const q=await api("/api/ui/queries")||[];QL=q;M().innerHTML=`<h2>Queries</h2>`+tableOf(["Query","Name","Status","Stages","Started","Duration"],q.map(x=>[`<code>${esc(x.id)}</code>`,esc(x.name),pill(x.status),esc(x.completed_stages+" / "+x.stages),t(x.start_time),dur(x.start_time,x.end_time)]),"openQuery")},
+async sessions(){const q=await api("/api/ui/queries")||[];const by={};
+ const skey=x=>/^connect /.test(x.name||"")?x.name.slice(8):(x.session||"(unknown)");
+ for(const x of q){const k=skey(x);const s=by[k]||(by[k]={id:k,n:0,run:0,fail:0,last:0});s.n++;if(x.status==="RUNNING"||x.status==="QUEUED")s.run++;if(x.status==="FAILED")s.fail++;s.last=Math.max(s.last,x.end_time||x.start_time||0)}
+ SL=Object.values(by).sort((a,b)=>b.run-a.run||b.last-a.last);
+ M().innerHTML=`<h2>Sessions</h2><p class="muted">Spark Connect sessions seen by this master, from their queries.</p>`+tableOf(["Session","Queries","Running","Failed","Last activity"],SL.map(s=>[`<code>${esc(s.id)}</code>`,esc(s.n),s.run?pill("RUNNING")+" "+esc(s.run):"0",esc(s.fail),s.last?t(s.last):"—"]),"openSession")},
+async queries(){if(sel.query)return queryDetail(sel.query);let q=await api("/api/ui/queries")||[];if(sel.session)q=q.filter(x=>(/^connect /.test(x.name||"")?x.name.slice(8):(x.session||"(unknown)"))===sel.session);QL=q;M().innerHTML=(sel.session?`<div class="bar"><button onclick="sel={};render()">All queries</button></div><h2>Queries of session <code>${esc(sel.session)}</code></h2>`:`<h2>Queries</h2>`)+tableOf(["Query","Name","Status","Stages","Started","Duration"],q.map(x=>[`<code>${esc(x.id)}</code>`,esc(x.name),pill(x.status),esc(x.completed_stages+" / "+x.stages),t(x.start_time),dur(x.start_time,x.end_time)]),"openQuery")},
 async jobs(){const r=await api("/api/2.2/jobs/list");if(!r){M().innerHTML=`<div class="empty">Jobs are not enabled on this master.</div>`;return}
  const jobs=r.jobs;window._jobs=jobs;let h=`<div class="bar"><h2 style="margin:0">Jobs</h2><span style="flex:1"></span><button class="primary" onclick="newJob()">New job</button></div>`;
  h+=tableOf(["Job","Tasks","Schedule","Next run",""],jobs.map(j=>[`<b>${esc(j.settings.name)}</b><div class="muted">#${j.job_id}</div>`,esc(j.settings.tasks.map(x=>x.task_key).join(" → ")),j.settings.schedule?`<code>${esc(j.settings.schedule.quartz_cron_expression)}</code> <span class="muted">${esc(j.settings.schedule.timezone_id)}</span> ${j.settings.schedule.pause_status==="PAUSED"?pill("PAUSED"):""}`:"<span class=muted>manual</span>",t(j.next_run_time),`<button onclick="event.stopPropagation();runNow(${j.job_id})">Run now</button>`]),"pickJob");

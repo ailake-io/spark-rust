@@ -99,6 +99,8 @@ Visão geral do cluster, workers, consultas em execução e concluídas (clique
 numa para ver os stages: barra de progresso, tasks rodando e com falha,
 linhas produzidas, plano físico e erro; consultas em execução podem ser
 canceladas — `GET /api/ui/queries/{id}`, `POST /api/ui/queries/{id}/cancel`),
+sessões Spark Connect (consultas por sessão, em execução e com falha, última
+atividade; os jobs do cluster se chamam `connect <usuário> <id da sessão>`),
 navegador do catálogo, jobs, pipelines e status das ingestões. Os grants são
 editados em cada catálogo, schema, tabela e volume, e a aba Access lista todos
 os grants de um usuário ou grupo, com conceder e revogar
