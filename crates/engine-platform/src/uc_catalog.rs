@@ -198,6 +198,27 @@ impl UcBackend {
         }
     }
 
+    /// Unity Catalog's privilege check for `CREATE TABLE ... LOCATION`.
+    pub fn check_create_external_table(&self, principal: &str, schema: &str, location: &str) -> Result<()> {
+        match self {
+            Self::Local(uc) => uc
+                .check_create_external_table(principal, schema, location)
+                .map_err(|e| DataFusionError::Plan(format!("[INSUFFICIENT_PERMISSIONS] {}", e.message))),
+            Self::Remote { .. } => self
+                .call::<serde_json::Value>(
+                    reqwest::Method::GET,
+                    format!(
+                        "/effective-permissions/create-external-table?principal={}&schema={}&location={}",
+                        enc(&principal),
+                        enc(&schema),
+                        enc(&location)
+                    ),
+                    None,
+                )
+                .map(drop),
+        }
+    }
+
     pub fn record_lineage(&self, sources: Vec<String>, target: String, by: String) {
         match self {
             Self::Local(uc) => uc.record_lineage(sources, target, by),
@@ -306,13 +327,15 @@ pub async fn try_create_external_table(session: &NativeSession, sql: &str) -> Op
     };
     let provider = session.catalog(catalog)?;
     let uc = provider.as_ref().downcast_ref::<UcCatalog>()?;
-    // An external location can point at any path, including another
-    // table's files, which would bypass that table's SELECT grant. Sessions
-    // whose grants are enforced may not register one.
+    // Grant-enforced sessions follow Unity Catalog: CREATE_TABLE on the
+    // schema and CREATE_EXTERNAL_TABLE on an external location holding the
+    // path. Overlap with other tables is refused for everyone (create_table).
     if let Some(principal) = &uc.principal {
-        return Some(Err(DataFusionError::Plan(format!(
-            "[INSUFFICIENT_PERMISSIONS] User '{principal}' may not create external tables (CREATE TABLE ... LOCATION); ask an administrator."
-        ))));
+        if let Err(error) =
+            uc.backend.check_create_external_table(principal, &format!("{catalog}.{schema}"), &location)
+        {
+            return Some(Err(error));
+        }
     }
     Some(create_external(session, uc, catalog, schema, table, &location, &format, &create.columns, create.if_not_exists).await)
 }

@@ -81,8 +81,25 @@ fn effective_permissions(uc: UnityCatalog) -> Router {
         target: String,
         by: String,
     }
+    #[derive(serde::Deserialize)]
+    struct ExternalCreate {
+        principal: String,
+        schema: String,
+        location: String,
+    }
     let read = uc.clone();
+    let check = uc.clone();
     Router::new()
+        .route(
+            "/effective-permissions/create-external-table",
+            get(move |Query(q): Query<ExternalCreate>| {
+                let uc = check.clone();
+                async move {
+                    uc.check_create_external_table(&q.principal, &q.schema, &q.location)
+                        .map(|()| Json(json!({})))
+                }
+            }),
+        )
         .route(
             "/effective-permissions/table/{full_name}",
             get(move |Path(name): Path<String>, Query(who): Query<Who>| {

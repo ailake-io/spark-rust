@@ -123,6 +123,26 @@ pub struct VolumeInfo {
     pub created_at: i64,
 }
 
+/// A cloud or filesystem path that external tables may use, as in Unity
+/// Catalog: `CREATE_EXTERNAL_TABLE` on it lets a principal register tables
+/// below `url`. Storage access itself uses the node's credentials;
+/// `credential_name` is kept for API compatibility.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct ExternalLocationInfo {
+    pub name: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub owner: String,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct PrivilegeAssignment {
     pub principal: String,
@@ -149,6 +169,8 @@ pub struct Metastore {
     pub grants: BTreeMap<String, BTreeMap<String, Vec<String>>>,
     #[serde(default)]
     pub lineage: Vec<LineageEvent>,
+    #[serde(default)]
+    pub external_locations: BTreeMap<String, ExternalLocationInfo>,
 }
 
 #[derive(Debug)]
@@ -177,6 +199,13 @@ impl UcError {
         Self {
             status: StatusCode::BAD_REQUEST,
             code: "INVALID_PARAMETER_VALUE",
+            message: message.into(),
+        }
+    }
+    fn denied(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            code: "PERMISSION_DENIED",
             message: message.into(),
         }
     }
@@ -224,7 +253,20 @@ const PRIVILEGES: &[&str] = &[
     "EXECUTE",
     "APPLY_TAG",
     "BROWSE",
+    "CREATE_EXTERNAL_TABLE",
+    "READ_FILES",
+    "WRITE_FILES",
 ];
+
+/// Whether two storage paths overlap (one equals or contains the other),
+/// comparing whole path segments.
+fn paths_overlap(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim_end_matches('/'), b.trim_end_matches('/'));
+    let below = |child: &str, parent: &str| {
+        child == parent || child.strip_prefix(parent).is_some_and(|rest| rest.starts_with('/'))
+    };
+    below(a, b) || below(b, a)
+}
 
 /// Metastore with its storage root.
 #[derive(Clone)]
@@ -399,8 +441,11 @@ impl UnityCatalog {
         if !matches!(info.table_type.as_str(), "MANAGED" | "EXTERNAL" | "VIEW") {
             return Err(UcError::invalid(format!("unknown table_type {}", info.table_type)));
         }
-        if info.table_type == "EXTERNAL" && info.storage_location.is_none() {
-            return Err(UcError::invalid("EXTERNAL tables need a storage_location"));
+        if info.table_type == "EXTERNAL" {
+            let Some(location) = &info.storage_location else {
+                return Err(UcError::invalid("EXTERNAL tables need a storage_location"));
+            };
+            self.check_location_free(location)?;
         }
         if info.table_type == "MANAGED" && info.storage_location.is_none() {
             let dir = self.managed_dir("tables", &info.full_name);
@@ -526,8 +571,156 @@ impl UnityCatalog {
         })
     }
 
+    pub fn list_external_locations(&self) -> Vec<ExternalLocationInfo> {
+        self.read(|m| m.external_locations.values().cloned().collect())
+    }
+
+    pub fn get_external_location(&self, name: &str) -> UcResult<ExternalLocationInfo> {
+        self.read(|m| m.external_locations.get(&key(name)).cloned())
+            .ok_or_else(|| UcError::not_found("External location", name))
+    }
+
+    pub fn create_external_location(&self, mut info: ExternalLocationInfo) -> UcResult<ExternalLocationInfo> {
+        check_name(&info.name)?;
+        info.url = info.url.trim_end_matches('/').to_string();
+        if info.url.is_empty() {
+            return Err(UcError::invalid("external location needs a url"));
+        }
+        if paths_overlap(&info.url, &self.storage_root.to_string_lossy()) {
+            return Err(UcError::invalid(format!(
+                "external location {} overlaps the metastore's managed storage",
+                info.url
+            )));
+        }
+        info.created_at = now_ms();
+        if info.owner.is_empty() {
+            info.owner = default_owner();
+        }
+        self.write(|m| {
+            if m.external_locations.contains_key(&key(&info.name)) {
+                return Err(UcError::exists("External location", &info.name));
+            }
+            // As in Unity Catalog, external locations may not overlap.
+            if let Some(other) = m.external_locations.values().find(|l| paths_overlap(&l.url, &info.url)) {
+                return Err(UcError::invalid(format!(
+                    "external location {} overlaps existing location '{}' ({})",
+                    info.url, other.name, other.url
+                )));
+            }
+            m.external_locations.insert(key(&info.name), info.clone());
+            Ok(info)
+        })
+    }
+
+    pub fn delete_external_location(&self, name: &str) -> UcResult<()> {
+        self.write(|m| {
+            let location = m
+                .external_locations
+                .get(&key(name))
+                .cloned()
+                .ok_or_else(|| UcError::not_found("External location", name))?;
+            if let Some(table) = m.tables.values().find(|t| {
+                t.table_type == "EXTERNAL"
+                    && t.storage_location.as_deref().is_some_and(|l| paths_overlap(l, &location.url))
+            }) {
+                return Err(UcError::invalid(format!(
+                    "external location '{name}' is used by table {}",
+                    table.full_name
+                )));
+            }
+            m.external_locations.remove(&key(name));
+            m.grants.remove(&format!("external_location/{}", key(name)));
+            Ok(())
+        })
+    }
+
+    /// The external location whose url contains `path`.
+    fn covering_location(&self, path: &str) -> Option<ExternalLocationInfo> {
+        let path = path.trim_end_matches('/');
+        self.read(|m| {
+            m.external_locations
+                .values()
+                .find(|l| path == l.url || path.strip_prefix(l.url.as_str()).is_some_and(|r| r.starts_with('/')))
+                .cloned()
+        })
+    }
+
+    /// A new external table may not share storage with another table, a
+    /// volume or the managed storage root (Unity Catalog rejects overlaps,
+    /// which would let one table's grants expose another's files).
+    fn check_location_free(&self, location: &str) -> UcResult<()> {
+        if paths_overlap(location, &self.storage_root.to_string_lossy()) {
+            return Err(UcError::invalid(format!(
+                "location {location} overlaps the metastore's managed storage"
+            )));
+        }
+        self.read(|m| {
+            if let Some(table) = m.tables.values().find(|t| {
+                t.storage_location.as_deref().is_some_and(|l| paths_overlap(l, location))
+            }) {
+                return Err(UcError::invalid(format!(
+                    "location {location} overlaps table {}",
+                    table.full_name
+                )));
+            }
+            if let Some(volume) = m.volumes.values().find(|v| paths_overlap(&v.storage_location, location)) {
+                return Err(UcError::invalid(format!(
+                    "location {location} overlaps volume {}",
+                    volume.full_name
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    fn holds(&self, principal: &str, securable: &str, name: &str, wanted: &str) -> bool {
+        self.read(|m| {
+            m.grants
+                .get(&format!("{securable}/{}", key(name)))
+                .and_then(|grants| grants.get(principal))
+                .is_some_and(|ps| ps.iter().any(|p| p == wanted || p == "ALL_PRIVILEGES"))
+        })
+    }
+
+    /// Unity Catalog's rule for `CREATE TABLE ... LOCATION`: USE_CATALOG,
+    /// USE_SCHEMA and CREATE_TABLE on the schema (or ownership), plus
+    /// CREATE_EXTERNAL_TABLE on the external location that contains the path
+    /// (or ownership of it). The path must also be free (see
+    /// [`Self::check_location_free`]).
+    pub fn check_create_external_table(&self, principal: &str, schema: &str, location: &str) -> UcResult<()> {
+        let info = self.get_schema(schema)?;
+        let catalog = info.catalog_name.clone();
+        let schema_ok = self.get_catalog(&catalog).is_ok_and(|c| c.owner == principal)
+            || info.owner == principal
+            || (self.holds(principal, "catalog", &catalog, "USE_CATALOG")
+                && (self.holds(principal, "schema", schema, "USE_SCHEMA")
+                    || self.holds(principal, "catalog", &catalog, "USE_SCHEMA"))
+                && (self.holds(principal, "schema", schema, "CREATE_TABLE")
+                    || self.holds(principal, "catalog", &catalog, "CREATE_TABLE")));
+        if !schema_ok {
+            return Err(UcError::denied(format!(
+                "User '{principal}' does not have USE_CATALOG, USE_SCHEMA and CREATE_TABLE on Schema '{schema}'."
+            )));
+        }
+        let Some(external) = self.covering_location(location) else {
+            return Err(UcError::denied(format!(
+                "No external location contains {location}; an administrator must create one."
+            )));
+        };
+        if external.owner != principal
+            && !self.holds(principal, "external_location", &external.name, "CREATE_EXTERNAL_TABLE")
+        {
+            return Err(UcError::denied(format!(
+                "User '{principal}' does not have CREATE_EXTERNAL_TABLE on External Location '{}'.",
+                external.name
+            )));
+        }
+        self.check_location_free(location)
+    }
+
     fn securable_exists(&self, securable: &str, full_name: &str) -> UcResult<()> {
         match securable {
+            "external_location" => self.get_external_location(full_name).map(drop),
             "catalog" => self.get_catalog(full_name).map(drop),
             "schema" => self.get_schema(full_name).map(drop),
             "table" => self.get_table(full_name).map(drop),
@@ -742,6 +935,14 @@ pub fn router(uc: UnityCatalog) -> Router {
             get(get_permissions).patch(update_permissions),
         )
         .route("/lineage/{full_name}", get(get_lineage))
+        .route(
+            "/external-locations",
+            get(list_external_locations).post(create_external_location),
+        )
+        .route(
+            "/external-locations/{name}",
+            get(get_external_location).delete(delete_external_location),
+        )
         .with_state(uc)
 }
 
@@ -873,4 +1074,84 @@ async fn get_lineage(
     UrlPath(name): UrlPath<String>,
 ) -> Json<Value> {
     Json(json!({ "events": uc.lineage(&name) }))
+}
+async fn list_external_locations(State(uc): State<UnityCatalog>) -> Json<Value> {
+    Json(json!({ "external_locations": uc.list_external_locations() }))
+}
+async fn create_external_location(
+    State(uc): State<UnityCatalog>,
+    Json(info): Json<ExternalLocationInfo>,
+) -> UcResult<Json<ExternalLocationInfo>> {
+    uc.create_external_location(info).map(Json)
+}
+async fn get_external_location(
+    State(uc): State<UnityCatalog>,
+    UrlPath(name): UrlPath<String>,
+) -> UcResult<Json<ExternalLocationInfo>> {
+    uc.get_external_location(&name).map(Json)
+}
+async fn delete_external_location(
+    State(uc): State<UnityCatalog>,
+    UrlPath(name): UrlPath<String>,
+) -> UcResult<Json<Value>> {
+    uc.delete_external_location(&name).map(|()| Json(json!({})))
+}
+
+#[cfg(test)]
+mod external_location_tests {
+    use super::*;
+
+    fn grant(uc: &UnityCatalog, securable: &str, name: &str, privileges: &[&str]) {
+        uc.update_permissions(
+            securable,
+            name,
+            &[PermissionsChange {
+                principal: "alice".into(),
+                add: privileges.iter().map(|p| p.to_string()).collect(),
+                remove: vec![],
+            }],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn create_external_table_follows_unity_catalog_rules() {
+        let dir = std::env::temp_dir().join(format!("sr-uc-extloc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let uc = UnityCatalog::open(&dir).unwrap();
+        let check = |location: &str| uc.check_create_external_table("alice", "main.default", location);
+        assert!(check("s3://lake/a").is_err(), "no grants");
+        grant(&uc, "catalog", "main", &["USE_CATALOG"]);
+        grant(&uc, "schema", "main.default", &["USE_SCHEMA", "CREATE_TABLE"]);
+        assert!(check("s3://lake/a").unwrap_err().message.contains("No external location"));
+        uc.create_external_location(ExternalLocationInfo {
+            name: "lake".into(),
+            url: "s3://lake/".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(uc
+            .create_external_location(ExternalLocationInfo {
+                name: "inner".into(),
+                url: "s3://lake/x".into(),
+                ..Default::default()
+            })
+            .is_err());
+        assert!(check("s3://lake/a").unwrap_err().message.contains("CREATE_EXTERNAL_TABLE"));
+        grant(&uc, "external_location", "lake", &["CREATE_EXTERNAL_TABLE"]);
+        check("s3://lake/a").unwrap();
+        assert!(check("s3://lakehouse/a").is_err(), "prefix must match whole segments");
+        uc.create_table(TableInfo {
+            name: "t".into(),
+            catalog_name: "main".into(),
+            schema_name: "default".into(),
+            table_type: "EXTERNAL".into(),
+            storage_location: Some("s3://lake/a".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(check("s3://lake/a/b").unwrap_err().message.contains("overlaps table"));
+        assert!(uc.delete_external_location("lake").is_err(), "in use");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
