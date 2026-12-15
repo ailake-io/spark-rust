@@ -41,7 +41,7 @@ textarea{width:100%;min-height:180px;font:12px ui-monospace,monospace;background
 <header><b>⚡ Spark Rust</b><nav id="nav"></nav><span class="muted" id="master" style="margin-left:auto"></span></header>
 <main id="main"></main>
 <script>
-const tabs=[["overview","Overview"],["workers","Workers"],["queries","Queries"],["sessions","Sessions"],["jobs","Jobs"],["pipelines","Pipelines"],["ingestion","Ingestion"],["catalog","Unity Catalog"],["access","Access"]];
+const tabs=[["overview","Overview"],["workers","Workers"],["queries","Queries"],["sessions","Sessions"],["jobs","Jobs"],["pipelines","Pipelines"],["ingestion","Ingestion"],["catalog","Unity Catalog"],["access","Access"],["groups","Groups"]];
 let tab=location.hash.slice(1)||"overview", sel={}, timer;
 const js=v=>esc(JSON.stringify(String(v??"")));
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -68,6 +68,8 @@ async function patchPerm(kind,name,principal,add,remove){await api(`${UC}/permis
 async function grant(kind,name,who){who=who.trim();if(!who||!name)return;try{await patchPerm(kind,name,who,[document.getElementById("gv").value],[]);render()}catch(e){document.getElementById("gerr").textContent=e.message}}
 async function revoke(kind,name,who,p){try{await patchPerm(kind,name,who,[],[p]);render()}catch(e){M().insertAdjacentHTML("afterbegin",`<div class=err>${esc(e.message)}</div>`)}}
 let QL=[],SL=[],WL=[];
+async function groupChange(name,add,remove){try{await api(`${UC}/groups/`+encodeURIComponent(name),{method:"PATCH",body:JSON.stringify({add,remove})});sel={group:name};render()}catch(e){const el=document.getElementById("gerr");if(el)el.textContent=e.message;else alert(e.message)}}
+async function deleteGroup(name){try{await api(`${UC}/groups/`+encodeURIComponent(name),{method:"DELETE"});sel={};render()}catch(e){document.getElementById("gerr").textContent=e.message}}
 function openWorker(i){sel={worker:WL[i].id};render()}
 async function workerLogs(id){let body;try{const r=await fetch(`/api/ui/workers/${encodeURIComponent(id)}/logs`,{headers:sessionStorage.token?{authorization:"Bearer "+sessionStorage.token}:{}});body=await r.text();if(!r.ok)throw new Error(body)}catch(e){body=null;M().innerHTML=`<div class="bar"><button onclick="sel={};render()">← Workers</button></div><div class="err">${esc(e.message)}</div>`;return}
  const lines=body.split("\n").filter(Boolean).reverse();
@@ -128,6 +130,18 @@ async catalog(){const r=await api("/api/2.1/unity-catalog/catalogs");if(!r){M().
  else if(sel.tbl&&sel.kind==="volume"){const v=await api("/api/2.1/unity-catalog/volumes/"+encodeURIComponent(sel.tbl));d=`<h2>${esc(v.full_name)}</h2><div class="grid">${card("Type",esc(v.volume_type))}${card("Owner",esc(v.owner))}</div><div class="muted">Path: <code>/Volumes/${esc(v.full_name.split(".").join("/"))}</code><br>Location: <code>${esc(v.storage_location)}</code></div>`+await permsEditor("volume",v.full_name)}
  else if(sel.cat){const kind=sel.sch?"schema":"catalog",name=sel.sch?sel.cat+"."+sel.sch:sel.cat;d=`<h2>${esc(name)}</h2>`+await permsEditor(kind,name)}
  M().innerHTML=`<div class="row"><div class="tree">${tree||'<div class="muted">No catalogs</div>'}</div><div>${d}</div></div>`},
+async groups(){const r=await api(UC+"/groups");if(!r){M().innerHTML=`<div class="empty">Unity Catalog is not enabled on this master.</div>`;return}
+ const gs=r.groups||[];const g=gs.find(x=>x.name===sel.group);
+ const tree=gs.map(x=>`<div class="${sel.group===x.name?"on":""}" onclick='sel={group:${js(x.name)}};render()'>👥 ${esc(x.name)} <span class="muted">${x.members.length}</span></div>`).join("")+
+  `<div style="cursor:default"><input id="ng" placeholder="New group ⏎" style="width:100%" onkeydown='if(event.key==="Enter"&&this.value.trim())groupChange(this.value.trim(),[],[])'></div>`;
+ let d=`<div class="empty">Pick a group, or type a name to create one. Members may be users or other groups; <code>account users</code> always contains everyone.</div>`;
+ if(g){const parents=gs.filter(x=>x.members.includes(g.name)).map(x=>x.name);
+  d=`<h2>👥 ${esc(g.name)}</h2>`+(parents.length?`<p class="muted">Member of: ${parents.map(esc).join(", ")}</p>`:"")+
+  `<h3>Members</h3>`+(g.members.length?g.members.map(m=>`<span class=pill>${gs.some(x=>x.name===m)?"👥":"👤"} ${esc(m)}<a title="Remove" onclick='groupChange(${js(g.name)},[],[${js(m)}])'>×</a></span>`).join(" "):`<div class="empty">No members yet.</div>`)+
+  `<div class="bar" style="margin-top:8px"><input id="gm" placeholder="user or group"><button class="primary" onclick='const v=document.getElementById("gm").value.trim();if(v)groupChange(${js(g.name)},[v],[])'>Add member</button>`+
+  `<button onclick='deleteGroup(${js(g.name)})'>Delete group</button><span id="gerr" class="err"></span></div>`+
+  `<p class="muted">Grants made to this group apply to all its members; see them in the Access tab.</p>`}
+ M().innerHTML=`<div class="row"><div class="tree">${tree}</div><div>${d}</div></div>`},
 async access(){const r=await api(UC+"/grants");if(!r){M().innerHTML=`<div class="empty">Unity Catalog is not enabled on this master.</div>`;return}
  PRIVS=r.privileges;const by={};for(const g of r.grants)(by[g.principal]=by[g.principal]||[]).push(g);if(sel.who&&!by[sel.who])by[sel.who]=[];
  const tree=Object.keys(by).sort().map(p=>`<div class="${sel.who===p?"on":""}" onclick='pickWho(${js(p)})'>👤 ${esc(p)}</div>`).join("")+

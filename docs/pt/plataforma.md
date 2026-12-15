@@ -105,4 +105,8 @@ atividade; os jobs do cluster se chamam `connect <id>`, um id opaco da sessão, 
 navegador do catálogo, jobs, pipelines e status das ingestões. Os grants são
 editados em cada catálogo, schema, tabela e volume, e a aba Access lista todos
 os grants de um usuário ou grupo, com conceder e revogar
-(`GET /api/2.1/unity-catalog/grants` lista todos os grants).
+(`GET /api/2.1/unity-catalog/grants` lista todos os grants). A aba Groups gerencia grupos
+(`GET /api/2.1/unity-catalog/groups`, `PATCH .../groups/{nome}` com membros
+em `add`/`remove`, `DELETE`); membros são usuários ou outros grupos, e grants
+ou propriedade dados a um grupo valem para todos os membros, de forma
+transitiva. `account users` contém todo mundo.

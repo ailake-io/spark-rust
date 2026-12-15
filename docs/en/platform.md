@@ -103,4 +103,7 @@ session, running and failed, last activity; cluster jobs are named
 jobs, pipelines and ingestion status. Grants are edited on each catalog,
 schema, table and volume, and the Access tab lists every grant of a user or
 group, with grant and revoke (`GET /api/2.1/unity-catalog/grants` lists all
-grants).
+grants). The Groups tab manages groups (`GET /api/2.1/unity-catalog/groups`,
+`PATCH .../groups/{name}` with `add`/`remove` members, `DELETE`); members
+are users or other groups, and grants or ownership given to a group apply
+to all its members, transitively. `account users` contains everyone.

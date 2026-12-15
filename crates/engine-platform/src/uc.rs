@@ -171,6 +171,9 @@ pub struct Metastore {
     pub lineage: Vec<LineageEvent>,
     #[serde(default)]
     pub external_locations: BTreeMap<String, ExternalLocationInfo>,
+    /// Group name → members (users or other groups).
+    #[serde(default)]
+    pub groups: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug)]
@@ -755,11 +758,81 @@ impl UnityCatalog {
     }
 
     fn holds(&self, principal: &str, securable: &str, name: &str, wanted: &str) -> bool {
+        let identities = self.identities(principal);
         self.read(|m| {
-            m.grants
-                .get(&format!("{securable}/{}", key(name)))
-                .and_then(|grants| grants.get(principal))
-                .is_some_and(|ps| ps.iter().any(|p| p == wanted || p == "ALL_PRIVILEGES"))
+            m.grants.get(&format!("{securable}/{}", key(name))).is_some_and(|grants| {
+                identities.iter().any(|who| {
+                    grants
+                        .get(who)
+                        .is_some_and(|ps| ps.iter().any(|p| p == wanted || p == "ALL_PRIVILEGES"))
+                })
+            })
+        })
+    }
+
+    /// `principal` and every group it belongs to, directly or through other
+    /// groups, plus `account users` (everyone), as in Unity Catalog.
+    pub fn identities(&self, principal: &str) -> Vec<String> {
+        self.read(|m| {
+            let mut out = vec![principal.to_string(), "account users".to_string()];
+            let mut i = 0;
+            while i < out.len() {
+                let who = out[i].clone();
+                for (group, members) in &m.groups {
+                    if members.contains(&who) && !out.contains(group) {
+                        out.push(group.clone());
+                    }
+                }
+                i += 1;
+            }
+            out
+        })
+    }
+
+    /// Whether `principal` is `owner` or a member of the owning group.
+    fn is_owner(&self, principal: &str, owner: &str) -> bool {
+        self.identities(principal).iter().any(|who| who == owner)
+    }
+
+    pub fn list_groups(&self) -> Vec<(String, Vec<String>)> {
+        self.read(|m| m.groups.iter().map(|(g, members)| (g.clone(), members.clone())).collect())
+    }
+
+    /// Create a group, or add/remove members of an existing one.
+    pub fn update_group(&self, name: &str, add: &[String], remove: &[String]) -> UcResult<Vec<String>> {
+        let name = name.trim();
+        if name.is_empty() || name.len() > 255 || name.chars().any(char::is_control) {
+            return Err(UcError::invalid("invalid group name"));
+        }
+        if name == "account users" {
+            return Err(UcError::invalid("'account users' contains everyone and cannot be edited"));
+        }
+        self.write(|m| {
+            let members = m.groups.entry(name.to_string()).or_default();
+            for member in add {
+                let member = member.trim();
+                if member.is_empty() || member.chars().any(char::is_control) {
+                    return Err(UcError::invalid("invalid member name"));
+                }
+                if member == name {
+                    return Err(UcError::invalid("a group cannot contain itself"));
+                }
+                if !members.iter().any(|m| m == member) {
+                    members.push(member.to_string());
+                }
+            }
+            members.retain(|m| !remove.contains(m));
+            members.sort();
+            Ok(members.clone())
+        })
+    }
+
+    pub fn delete_group(&self, name: &str) -> UcResult<()> {
+        self.write(|m| {
+            m.groups
+                .remove(name)
+                .map(drop)
+                .ok_or_else(|| UcError::not_found("Group", name))
         })
     }
 
@@ -772,8 +845,8 @@ impl UnityCatalog {
         let location = &canonical_location(location)?;
         let info = self.get_schema(schema)?;
         let catalog = info.catalog_name.clone();
-        let schema_ok = self.get_catalog(&catalog).is_ok_and(|c| c.owner == principal)
-            || info.owner == principal
+        let schema_ok = self.get_catalog(&catalog).is_ok_and(|c| self.is_owner(principal, &c.owner))
+            || self.is_owner(principal, &info.owner)
             || (self.holds(principal, "catalog", &catalog, "USE_CATALOG")
                 && (self.holds(principal, "schema", schema, "USE_SCHEMA")
                     || self.holds(principal, "catalog", &catalog, "USE_SCHEMA"))
@@ -789,7 +862,7 @@ impl UnityCatalog {
                 "No external location contains {location}; an administrator must create one."
             )));
         };
-        if external.owner != principal
+        if !self.is_owner(principal, &external.owner)
             && !self.holds(principal, "external_location", &external.name, "CREATE_EXTERNAL_TABLE")
         {
             return Err(UcError::denied(format!(
@@ -897,15 +970,8 @@ impl UnityCatalog {
         };
         let catalog = info.catalog_name.clone();
         let schema = format!("{}.{}", info.catalog_name, info.schema_name);
-        let holds = |securable: &str, name: &str, wanted: &str| {
-            self.read(|m| {
-                m.grants
-                    .get(&format!("{securable}/{}", key(name)))
-                    .and_then(|grants| grants.get(principal))
-                    .is_some_and(|ps| ps.iter().any(|p| p == wanted || p == "ALL_PRIVILEGES"))
-            })
-        };
-        let owner = |owner: &str| owner == principal;
+        let holds = |securable: &str, name: &str, wanted: &str| self.holds(principal, securable, name, wanted);
+        let owner = |owner: &str| self.is_owner(principal, owner);
         let catalog_owner = self.get_catalog(&catalog).is_ok_and(|c| owner(&c.owner));
         let schema_owner = self.get_schema(&schema).is_ok_and(|s| owner(&s.owner));
         if catalog_owner || schema_owner || owner(&info.owner) {
@@ -1033,6 +1099,8 @@ pub fn router(uc: UnityCatalog) -> Router {
             get(get_permissions).patch(update_permissions),
         )
         .route("/grants", get(list_grants))
+        .route("/groups", get(list_groups))
+        .route("/groups/{name}", get(get_group).patch(update_group).delete(delete_group))
         .route("/lineage/{full_name}", get(get_lineage))
         .route(
             "/external-locations",
@@ -1043,6 +1111,42 @@ pub fn router(uc: UnityCatalog) -> Router {
             get(get_external_location).delete(delete_external_location),
         )
         .with_state(uc)
+}
+
+#[derive(Deserialize)]
+struct GroupChange {
+    #[serde(default)]
+    add: Vec<String>,
+    #[serde(default)]
+    remove: Vec<String>,
+}
+
+async fn list_groups(State(uc): State<UnityCatalog>) -> Json<Value> {
+    let groups: Vec<Value> = uc
+        .list_groups()
+        .into_iter()
+        .map(|(name, members)| json!({"name": name, "members": members}))
+        .collect();
+    Json(json!({ "groups": groups }))
+}
+async fn get_group(State(uc): State<UnityCatalog>, UrlPath(name): UrlPath<String>) -> UcResult<Json<Value>> {
+    uc.list_groups()
+        .into_iter()
+        .find(|(g, _)| *g == name)
+        .map(|(name, members)| Json(json!({"name": name, "members": members})))
+        .ok_or_else(|| UcError::not_found("Group", &name))
+}
+/// Create the group if needed, then add/remove members.
+async fn update_group(
+    State(uc): State<UnityCatalog>,
+    UrlPath(name): UrlPath<String>,
+    Json(change): Json<GroupChange>,
+) -> UcResult<Json<Value>> {
+    let members = uc.update_group(&name, &change.add, &change.remove)?;
+    Ok(Json(json!({"name": name, "members": members})))
+}
+async fn delete_group(State(uc): State<UnityCatalog>, UrlPath(name): UrlPath<String>) -> UcResult<Json<Value>> {
+    uc.delete_group(&name).map(|()| Json(json!({})))
 }
 
 async fn list_catalogs(State(uc): State<UnityCatalog>) -> Json<Value> {
@@ -1276,6 +1380,58 @@ mod external_location_tests {
         .unwrap();
         assert!(check("s3://lake/a/b").unwrap_err().message.contains("overlaps table"));
         assert!(uc.delete_external_location("lake").is_err(), "in use");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+
+    #[test]
+    fn privileges_and_ownership_flow_through_nested_groups() {
+        let dir = std::env::temp_dir().join(format!("sr-uc-groups-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let uc = UnityCatalog::open(&dir).unwrap();
+        uc.create_table(TableInfo {
+            name: "t".into(),
+            catalog_name: "main".into(),
+            schema_name: "default".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let grant = |securable: &str, name: &str, who: &str, privileges: &[&str]| {
+            uc.update_permissions(
+                securable,
+                name,
+                &[PermissionsChange {
+                    principal: who.into(),
+                    add: privileges.iter().map(|p| p.to_string()).collect(),
+                    remove: vec![],
+                }],
+            )
+            .unwrap();
+        };
+        grant("catalog", "main", "analysts", &["USE_CATALOG"]);
+        grant("schema", "main.default", "analysts", &["USE_SCHEMA"]);
+        grant("table", "main.default.t", "analysts", &["SELECT"]);
+        assert!(!uc.has_table_privilege("alice", "main.default.t", "SELECT"));
+        // alice ∈ data-team ∈ analysts
+        uc.update_group("data-team", &["alice".into()], &[]).unwrap();
+        uc.update_group("analysts", &["data-team".into()], &[]).unwrap();
+        assert!(uc.has_table_privilege("alice", "main.default.t", "SELECT"));
+        assert!(!uc.has_table_privilege("alice", "main.default.t", "MODIFY"));
+        assert!(!uc.has_table_privilege("bob", "main.default.t", "SELECT"));
+        // Grants to everyone.
+        grant("table", "main.default.t", "account users", &["MODIFY"]);
+        assert!(uc.has_table_privilege("alice", "main.default.t", "MODIFY"));
+        // Removing the membership removes the access.
+        uc.update_group("data-team", &[], &["alice".into()]).unwrap();
+        assert!(!uc.has_table_privilege("alice", "main.default.t", "SELECT"));
+        assert!(uc.update_group("account users", &["x".into()], &[]).is_err());
+        assert!(uc.update_group("g", &["g".into()], &[]).is_err());
+        uc.delete_group("data-team").unwrap();
+        assert!(uc.delete_group("data-team").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
