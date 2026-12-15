@@ -116,7 +116,7 @@ Row filters and column masks: in a table's page (Catalog tab), or with
 `PATCH tables/{full_name}` and `{"row_filter": "<SQL>", "column_masks":
 {"<column>": "<SQL>"}}` (an empty string clears). They are SQL expressions
 over the table's columns where `current_user()` and
-`is_account_group_member('group')` refer to the reader; they apply to every
+`is_account_group_member('group')` refer to the reader (other functions: DataFusion built-ins; a reader's own temporary functions are never used); they apply to every
 reader authenticated as a user (Spark Connect user tokens or
 `SPARK_RUST_UC_PRINCIPAL`), including the owner, and the query's own
 predicates only see masked values. Reading the table's files directly by

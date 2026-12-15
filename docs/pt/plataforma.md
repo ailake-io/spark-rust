@@ -118,7 +118,7 @@ Row filters e column masks: na página da tabela (aba Catalog), ou com
 `PATCH tables/{nome}` e `{"row_filter": "<SQL>", "column_masks":
 {"<coluna>": "<SQL>"}}` (string vazia limpa). São expressões SQL sobre as
 colunas da tabela em que `current_user()` e
-`is_account_group_member('grupo')` se referem a quem lê; valem para todo
+`is_account_group_member('grupo')` se referem a quem lê (outras funções: as embutidas do DataFusion; funções temporárias de quem lê nunca são usadas); valem para todo
 leitor autenticado como usuário (tokens de usuário no Spark Connect ou
 `SPARK_RUST_UC_PRINCIPAL`), inclusive o owner, e os predicados da consulta
 só veem os valores mascarados. Ler os arquivos da tabela direto pelo path

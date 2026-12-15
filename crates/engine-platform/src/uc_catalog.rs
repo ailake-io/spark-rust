@@ -724,14 +724,15 @@ impl TableProvider for UcTable {
         let identities = tokio::task::spawn_blocking(move || backend.identities(&who))
             .await
             .map_err(|e| DataFusionError::External(Box::new(e)))??;
-        let state = state
-            .as_any()
-            .downcast_ref::<datafusion::execution::SessionState>()
-            .ok_or_else(|| DataFusionError::Internal("row filters need a SessionState".into()))?;
         let schema = self.inner.schema();
         let df_schema = datafusion::common::DFSchema::try_from(schema.as_ref().clone())?;
+        // Policies resolve functions in a private session with built-ins
+        // only, never in the reader's, where a temporary function could
+        // shadow one the policy calls.
+        static TRUSTED: std::sync::LazyLock<datafusion::execution::SessionState> =
+            std::sync::LazyLock::new(|| SessionContext::new().state());
         let parse = |sql: &str| {
-            state
+            TRUSTED
                 .create_logical_expr(&bind_identity(sql, principal, &identities), &df_schema)
                 .map_err(|e| DataFusionError::Plan(format!("policy of {}: {e}", self.info.full_name)))
         };
