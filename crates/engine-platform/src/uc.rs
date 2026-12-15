@@ -834,6 +834,22 @@ impl UnityCatalog {
         }))
     }
 
+    /// Every direct grant as (securable type, full name, principal,
+    /// privileges), for the per-principal access screen.
+    pub fn all_grants(&self) -> Vec<(String, String, String, Vec<String>)> {
+        self.read(|m| {
+            m.grants
+                .iter()
+                .flat_map(|(securable, grants)| {
+                    let (kind, name) = securable.split_once('/').unwrap_or((securable, ""));
+                    grants.iter().map(move |(principal, privileges)| {
+                        (kind.to_string(), name.to_string(), principal.clone(), privileges.clone())
+                    })
+                })
+                .collect()
+        })
+    }
+
     /// Apply `add`/`remove` changes per principal, as `PATCH permissions`.
     pub fn update_permissions(
         &self,
@@ -1016,6 +1032,7 @@ pub fn router(uc: UnityCatalog) -> Router {
             "/permissions/{securable}/{full_name}",
             get(get_permissions).patch(update_permissions),
         )
+        .route("/grants", get(list_grants))
         .route("/lineage/{full_name}", get(get_lineage))
         .route(
             "/external-locations",
@@ -1150,6 +1167,16 @@ async fn update_permissions(
     Ok(Json(json!({
         "privilege_assignments": uc.update_permissions(&securable, &name, &patch.changes)?
     })))
+}
+async fn list_grants(State(uc): State<UnityCatalog>) -> Json<Value> {
+    let grants: Vec<Value> = uc
+        .all_grants()
+        .into_iter()
+        .map(|(securable_type, full_name, principal, privileges)| {
+            json!({"securable_type": securable_type, "full_name": full_name, "principal": principal, "privileges": privileges})
+        })
+        .collect();
+    Json(json!({ "grants": grants, "privileges": PRIVILEGES }))
 }
 async fn get_lineage(
     State(uc): State<UnityCatalog>,

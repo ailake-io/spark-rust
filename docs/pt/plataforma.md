@@ -96,4 +96,7 @@ API (`/api/2.0/ingestion`): criar/listar, obter/apagar, `{id}/run`,
 ## UI web
 
 Visão geral do cluster, workers, consultas em execução e concluídas,
-navegador do catálogo, jobs, pipelines e status das ingestões.
+navegador do catálogo, jobs, pipelines e status das ingestões. Os grants são
+editados em cada catálogo, schema, tabela e volume, e a aba Access lista todos
+os grants de um usuário ou grupo, com conceder e revogar
+(`GET /api/2.1/unity-catalog/grants` lista todos os grants).

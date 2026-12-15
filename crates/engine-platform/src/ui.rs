@@ -31,6 +31,8 @@ button.primary{background:var(--accent);border-color:var(--accent);color:#fff}bu
 .tree div{padding:5px 8px;border-radius:6px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.tree div:hover,.tree div.on{background:var(--chip)}
 .empty{padding:28px;text-align:center;color:var(--muted);background:var(--panel);border:1px dashed var(--line);border-radius:12px}
 code,pre{font:12px ui-monospace,SFMono-Regular,Menlo,monospace}pre{background:var(--chip);padding:10px;border-radius:8px;overflow:auto;max-height:320px}
+input,select{font:inherit;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:5px 8px}
+.pill a{cursor:pointer;margin-left:4px;color:var(--muted)}.pill a:hover{color:var(--bad)}
 textarea{width:100%;min-height:180px;font:12px ui-monospace,monospace;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:8px}
 .err{color:var(--bad);margin:8px 0}.bar{display:flex;gap:8px;align-items:center;margin-bottom:12px}
 </style>
@@ -39,7 +41,7 @@ textarea{width:100%;min-height:180px;font:12px ui-monospace,monospace;background
 <header><b>⚡ Spark Rust</b><nav id="nav"></nav><span class="muted" id="master" style="margin-left:auto"></span></header>
 <main id="main"></main>
 <script>
-const tabs=[["overview","Overview"],["workers","Workers"],["queries","Queries"],["jobs","Jobs"],["pipelines","Pipelines"],["ingestion","Ingestion"],["catalog","Unity Catalog"]];
+const tabs=[["overview","Overview"],["workers","Workers"],["queries","Queries"],["jobs","Jobs"],["pipelines","Pipelines"],["ingestion","Ingestion"],["catalog","Unity Catalog"],["access","Access"]];
 let tab=location.hash.slice(1)||"overview", sel={}, timer;
 const js=v=>esc(JSON.stringify(String(v??"")));
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -54,7 +56,17 @@ function go(k){tab=k;location.hash=k;sel={};render()}
 const M=()=>document.getElementById("main");
 const card=(k,v)=>`<div class="card"><div class="k">${esc(k)}</div><div class="v">${v}</div></div>`;
 const tableOf=(cols,rows,click)=>rows.length?`<table><tr>${cols.map(c=>`<th>${esc(c)}</th>`).join("")}</tr>${rows.map((r,i)=>`<tr class="${click?"click":""}" ${click?`onclick="${click}(${i})"`:""}>${r.map(c=>`<td>${c}</td>`).join("")}</tr>`).join("")}</table>`:`<div class="empty">Nothing here yet.</div>`;
-async function render(){nav();clearTimeout(timer);try{await views[tab]()}catch(e){M().innerHTML=`<div class="err">${esc(e.message)}</div>`}timer=setTimeout(()=>{if(!document.querySelector("textarea:focus"))render()},5000)}
+async function render(){nav();clearTimeout(timer);try{await views[tab]()}catch(e){M().innerHTML=`<div class="err">${esc(e.message)}</div>`}timer=setTimeout(()=>{if(!document.querySelector("textarea:focus,input:focus,select:focus"))render()},5000)}
+const UC="/api/2.1/unity-catalog";let PRIVS=null;
+async function privs(){if(!PRIVS)PRIVS=(await api(UC+"/grants")).privileges;return PRIVS}
+const chip=(kind,name,who,p)=>`<span class=pill>${esc(p)}<a title="Revoke" onclick='revoke(${js(kind)},${js(name)},${js(who)},${js(p)})'>×</a></span>`;
+const opts=l=>l.map(x=>`<option>${esc(x)}</option>`).join("");
+async function permsEditor(kind,name){const g=(await api(`${UC}/permissions/${kind}/`+encodeURIComponent(name))).privilege_assignments;
+ return`<h3>Permissions</h3>`+tableOf(["Principal","Privileges"],g.map(x=>[esc(x.principal),x.privileges.map(p=>chip(kind,name,x.principal,p)).join(" ")]))+
+ `<div class="bar" style="margin-top:8px"><input id="gp" placeholder="user or group"><select id="gv">${opts(await privs())}</select><button class="primary" onclick='grant(${js(kind)},${js(name)},document.getElementById("gp").value)'>Grant</button><span id="gerr" class="err"></span></div>`}
+async function patchPerm(kind,name,principal,add,remove){await api(`${UC}/permissions/${kind}/`+encodeURIComponent(name),{method:"PATCH",body:JSON.stringify({changes:[{principal,add,remove}]})})}
+async function grant(kind,name,who){who=who.trim();if(!who||!name)return;try{await patchPerm(kind,name,who,[document.getElementById("gv").value],[]);render()}catch(e){document.getElementById("gerr").textContent=e.message}}
+async function revoke(kind,name,who,p){try{await patchPerm(kind,name,who,[],[p]);render()}catch(e){M().insertAdjacentHTML("afterbegin",`<div class=err>${esc(e.message)}</div>`)}}
 const views={
 async overview(){const o=await api("/api/ui/overview");const c=o.cluster||{};document.getElementById("master").textContent=c.master_url||"";
  const w=o.workers||[];const alive=w.filter(x=>x.status==="ALIVE").length;const cores=w.reduce((a,x)=>a+(x.cores||0),0);
@@ -88,14 +100,24 @@ async catalog(){const r=await api("/api/2.1/unity-catalog/catalogs");if(!r){M().
     for(const tb of ts)tree+=`<div style="padding-left:44px" class="${sel.tbl===tb.full_name?"on":""}" onclick='pickTbl(${js(tb.full_name)})'>▦ ${esc(tb.name)}</div>`;
     for(const v of vs)tree+=`<div style="padding-left:44px" class="${sel.tbl===v.full_name?"on":""}" onclick='pickVol(${js(v.full_name)})'>🗄 ${esc(v.name)}</div>`}}}}
  let d=`<div class="empty">Pick a catalog, schema or table.</div>`;
- if(sel.tbl&&sel.kind==="table"){const tb=await api("/api/2.1/unity-catalog/tables/"+encodeURIComponent(sel.tbl));const g=(await api("/api/2.1/unity-catalog/permissions/table/"+encodeURIComponent(sel.tbl))).privilege_assignments;const l=(await api("/api/2.1/unity-catalog/lineage/"+encodeURIComponent(sel.tbl))).events;
+ if(sel.tbl&&sel.kind==="table"){const tb=await api("/api/2.1/unity-catalog/tables/"+encodeURIComponent(sel.tbl));const pe=await permsEditor("table",sel.tbl);const l=(await api("/api/2.1/unity-catalog/lineage/"+encodeURIComponent(sel.tbl))).events;
   d=`<h2>${esc(tb.full_name)}</h2><div class="grid">${card("Type",esc(tb.table_type))}${card("Format",esc(tb.data_source_format))}${card("Owner",esc(tb.owner))}${card("Updated",`<span style="font-size:14px">${t(tb.updated_at)}</span>`)}</div><div class="muted">Location: <code>${esc(tb.storage_location||"—")}</code></div>`+(tb.comment?`<p>${esc(tb.comment)}</p>`:"")+
   `<h3>Columns</h3>`+tableOf(["#","Name","Type","Nullable"],tb.columns.map(c=>[c.position,`<b>${esc(c.name)}</b>`,`<code>${esc(c.type_text)}</code>`,c.nullable?"yes":"no"]))+
-  `<h3>Permissions</h3>`+tableOf(["Principal","Privileges"],g.map(x=>[esc(x.principal),x.privileges.map(p=>`<span class=pill>${esc(p)}</span>`).join(" ")]))+
-  `<h3>Lineage</h3>`+tableOf(["When","Sources","Target","By"],l.slice(-30).reverse().map(e=>[t(e.at),esc(e.sources.join(", ")),esc(e.target),esc(e.by)]))}
- else if(sel.tbl&&sel.kind==="volume"){const v=await api("/api/2.1/unity-catalog/volumes/"+encodeURIComponent(sel.tbl));d=`<h2>${esc(v.full_name)}</h2><div class="grid">${card("Type",esc(v.volume_type))}${card("Owner",esc(v.owner))}</div><div class="muted">Path: <code>/Volumes/${esc(v.full_name.split(".").join("/"))}</code><br>Location: <code>${esc(v.storage_location)}</code></div>`}
- else if(sel.cat){const kind=sel.sch?"schema":"catalog",name=sel.sch?sel.cat+"."+sel.sch:sel.cat;const g=(await api(`/api/2.1/unity-catalog/permissions/${kind}/`+encodeURIComponent(name))).privilege_assignments;d=`<h2>${esc(name)}</h2><h3>Permissions</h3>`+tableOf(["Principal","Privileges"],g.map(x=>[esc(x.principal),x.privileges.map(p=>`<span class=pill>${esc(p)}</span>`).join(" ")]))}
- M().innerHTML=`<div class="row"><div class="tree">${tree||'<div class="muted">No catalogs</div>'}</div><div>${d}</div></div>`}};
+  pe+`<h3>Lineage</h3>`+tableOf(["When","Sources","Target","By"],l.slice(-30).reverse().map(e=>[t(e.at),esc(e.sources.join(", ")),esc(e.target),esc(e.by)]))}
+ else if(sel.tbl&&sel.kind==="volume"){const v=await api("/api/2.1/unity-catalog/volumes/"+encodeURIComponent(sel.tbl));d=`<h2>${esc(v.full_name)}</h2><div class="grid">${card("Type",esc(v.volume_type))}${card("Owner",esc(v.owner))}</div><div class="muted">Path: <code>/Volumes/${esc(v.full_name.split(".").join("/"))}</code><br>Location: <code>${esc(v.storage_location)}</code></div>`+await permsEditor("volume",v.full_name)}
+ else if(sel.cat){const kind=sel.sch?"schema":"catalog",name=sel.sch?sel.cat+"."+sel.sch:sel.cat;d=`<h2>${esc(name)}</h2>`+await permsEditor(kind,name)}
+ M().innerHTML=`<div class="row"><div class="tree">${tree||'<div class="muted">No catalogs</div>'}</div><div>${d}</div></div>`},
+async access(){const r=await api(UC+"/grants");if(!r){M().innerHTML=`<div class="empty">Unity Catalog is not enabled on this master.</div>`;return}
+ PRIVS=r.privileges;const by={};for(const g of r.grants)(by[g.principal]=by[g.principal]||[]).push(g);if(sel.who&&!by[sel.who])by[sel.who]=[];
+ const tree=Object.keys(by).sort().map(p=>`<div class="${sel.who===p?"on":""}" onclick='pickWho(${js(p)})'>👤 ${esc(p)}</div>`).join("")+
+  `<div style="cursor:default"><input id="np" placeholder="Add user or group ⏎" style="width:100%" onkeydown='if(event.key==="Enter"&&this.value.trim())pickWho(this.value.trim())'></div>`;
+ let d=`<div class="empty">Pick a user or group to see and edit its grants.</div>`;
+ if(sel.who){const gs=by[sel.who].sort((a,b)=>(a.securable_type+a.full_name).localeCompare(b.securable_type+b.full_name));
+  d=`<h2>👤 ${esc(sel.who)}</h2>`+tableOf(["Securable","Name","Privileges"],gs.map(g=>[esc(g.securable_type),`<code>${esc(g.full_name)}</code>`,g.privileges.map(p=>chip(g.securable_type,g.full_name,sel.who,p)).join(" ")]))+
+  `<h3>Grant</h3><div class="bar"><select id="gk">${opts(["catalog","schema","table","volume","external_location"])}</select><input id="gn" placeholder="name, e.g. main.default.t" style="min-width:260px"><select id="gv">${opts(PRIVS)}</select><button class="primary" onclick='grant(document.getElementById("gk").value,document.getElementById("gn").value.trim(),${js(sel.who)})'>Grant</button><span id="gerr" class="err"></span></div>`+
+  `<p class="muted">Grants on a catalog or schema reach everything inside it; owners hold every privilege. Reading a table also needs USE_CATALOG and USE_SCHEMA.</p>`}
+ M().innerHTML=`<div class="row"><div class="tree">${tree}</div><div>${d}</div></div>`}};
+function pickWho(p){sel={who:p};render()}
 function pickJob(i){sel={job:window._jobs[i].job_id};render()}
 function newJob(){sel={...sel,newJob:true};render()}
 async function createJob(){try{await api("/api/2.2/jobs/create",{method:"POST",body:document.getElementById("jobjson").value});sel={};render()}catch(e){document.getElementById("joberr").textContent=e.message}}
