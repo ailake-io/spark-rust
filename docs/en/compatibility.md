@@ -75,5 +75,6 @@ How to read it:
   `distinct`, `sortBy`, `collect`/`count`/`reduce`/`take`, `toDF` and more,
   distributed through `mapInPandas`. Accumulators, custom partitioners,
   Hadoop formats and partition identity (`mapPartitionsWithIndex`) are not
-  covered; `sortBy` and `zipWithIndex` run on the driver. The rest needs
+  covered; `sortBy` and `zipWithIndex` run on the driver. RDD values are
+  pickled, so the client must trust the server it connects to. The rest needs
   [legacy JVM code](legacy-jvm.md).

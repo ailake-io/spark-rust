@@ -77,4 +77,5 @@ Como ler:
   outros, distribuídos via `mapInPandas`. Acumuladores, particionadores
   próprios, formatos Hadoop e identidade de partição
   (`mapPartitionsWithIndex`) ficam de fora; `sortBy` e `zipWithIndex` rodam
-  no driver. O resto precisa de [código JVM legado](jvm-legado.md).
+  no driver. Os valores das RDDs usam pickle, então o cliente precisa confiar
+  no servidor a que se conecta. O resto precisa de [código JVM legado](jvm-legado.md).

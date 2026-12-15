@@ -41,8 +41,10 @@ def _dumps(value):
     return cloudpickle.dumps(value)
 
 
-# Pickle is the same trust model as PySpark UDFs: only this client writes
-# the pickled values, and only its own Python workers read them.
+# Security: results come back from the server and are unpickled here, so a
+# malicious server can run code in this client. Use the shim only with a
+# server you trust (your own cluster, over TLS with a token); signing the
+# values would not help, as the key would travel through the server too.
 def _loads(data):
     return pickle.loads(data)
 
