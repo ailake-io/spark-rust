@@ -134,9 +134,9 @@ The lock needs a filesystem with working `flock` (local disks, NFSv4).
   `SPARK_RUST_CLUSTER_SECRET` (or `SPARK_RUST_TOKEN`); without a secret the
   cluster refuses them.
 - Workers serve their recent log lines to the master on their port + 2
-  (`--log-port`): over TLS with the cluster certificate when
-  `SPARK_RUST_CLUSTER_TLS_*` is set (and with the token, if any), otherwise
-  only on loopback.
+  (`--log-port`): with `SPARK_RUST_CLUSTER_TLS_*` over mutual TLS (only
+  holders of a certificate signed by the cluster CA can read them; no token
+  is sent), otherwise only on loopback.
 - Without a token, requests that change state (POST, PATCH, DELETE) coming
   from another site in a browser are refused (CSRF).
 - Without a token the UI/API only answers requests whose Host is

@@ -2,8 +2,10 @@
 //!
 //! The worker keeps its last log lines in memory (besides writing them to
 //! stderr as usual) and serves them on `GET /logs`; the master fetches
-//! them for `GET /api/ui/workers/{id}/logs`. With a token the endpoint
-//! requires it; without one it is only served on loopback.
+//! them for `GET /api/ui/workers/{id}/logs`. With cluster TLS the endpoint
+//! requires mutual TLS: only peers holding a certificate signed by the
+//! cluster CA (the master) can read it, and no token is sent. Without
+//! cluster TLS it is only served on loopback (requiring the token, if set).
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -97,10 +99,21 @@ impl ClusterTls {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("cluster TLS certificate: {e}"))?;
         let key = PrivateKeyDer::from_pem_slice(&self.key).map_err(|e| format!("cluster TLS key: {e}"))?;
-        rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let mut roots = rustls::RootCertStore::empty();
+        for ca in CertificateDer::pem_slice_iter(&self.ca) {
+            roots
+                .add(ca.map_err(|e| format!("cluster TLS CA: {e}"))?)
+                .map_err(|e| format!("cluster TLS CA: {e}"))?;
+        }
+        // Clients must present a certificate signed by the cluster CA.
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(roots.into(), provider.clone())
+            .build()
+            .map_err(|e| format!("cluster TLS client verifier: {e}"))?;
+        rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| e.to_string())?
-            .with_no_client_auth()
+            .with_client_cert_verifier(verifier)
             .with_single_cert(certs, key)
             .map_err(|e| format!("cluster TLS: {e}"))
     }
@@ -139,6 +152,9 @@ pub async fn serve(addr: SocketAddr, token: Option<String>, tls: Option<ClusterT
         }
         (StatusCode::OK, recent())
     }
+    // Under TLS the client certificate is the credential (the master does
+    // not send the token there).
+    let token = if tls.is_some() { None } else { token };
     let app = Router::new().route("/logs", get(logs)).with_state(token);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let Some(tls) = tls else {
@@ -160,9 +176,9 @@ pub async fn serve(addr: SocketAddr, token: Option<String>, tls: Option<ClusterT
     }
 }
 
-/// A worker's recent logs from its log endpoint. With cluster TLS the
-/// worker must present the cluster certificate before anything (the token
-/// included) is sent; without it only loopback workers are asked.
+/// A worker's recent logs from its log endpoint. With cluster TLS both
+/// sides prove cluster membership with their certificates (mutual TLS) and
+/// no token is sent; without it only loopback workers are asked.
 pub async fn fetch(host: &str, port: u16, token: Option<&str>, tls: Option<&ClusterTls>) -> Result<String, String> {
     if !valid_host(host) {
         return Err(format!("worker host {host:?} is not a valid host name"));
@@ -178,8 +194,11 @@ pub async fn fetch(host: &str, port: u16, token: Option<&str>, tls: Option<&Clus
                 .and_then(|mut addrs| addrs.next())
                 .ok_or_else(|| format!("cannot resolve worker {host}"))?;
             let ca = reqwest::Certificate::from_pem(&tls.ca).map_err(|e| format!("cluster TLS CA: {e}"))?;
+            let identity = reqwest::Identity::from_pem(&[tls.cert.as_slice(), b"\n", tls.key.as_slice()].concat())
+                .map_err(|e| format!("cluster TLS identity: {e}"))?;
             let client = builder
                 .tls_certs_only([ca])
+                .identity(identity)
                 .resolve(&tls.domain, ip)
                 .build()
                 .map_err(|e| e.to_string())?;
@@ -189,7 +208,9 @@ pub async fn fetch(host: &str, port: u16, token: Option<&str>, tls: Option<&Clus
         None => return Err("worker logs from other hosts need cluster TLS (SPARK_RUST_CLUSTER_TLS_*)".into()),
     };
     let mut request = client.get(url);
-    if let Some(token) = token {
+    // Over TLS the client certificate authenticates; the token never leaves
+    // this host.
+    if let (None, Some(token)) = (tls, token) {
         request = request.bearer_auth(token);
     }
     let response = request.send().await.map_err(|_| format!("worker {host}:{port} did not answer"))?;
