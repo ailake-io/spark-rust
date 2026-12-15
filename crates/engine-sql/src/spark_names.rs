@@ -415,6 +415,8 @@ fn function_call(name: &str, mut args: Vec<String>, distinct: bool) -> Option<St
         ("round" | "bround", 1) => args.push("0".into()),
         ("months_between", 2) => args.push("true".into()),
         ("div", 2) => return Some(format!("({} div {})", args[0], args[1])),
+        // Spark leaves the schema (and options) out of the name.
+        ("from_json", 2 | 3) => args.truncate(1),
         _ => {}
     }
     let display = match name {

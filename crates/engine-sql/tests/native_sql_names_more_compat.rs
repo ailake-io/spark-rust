@@ -15,6 +15,7 @@ fn names_match_spark() {
         ("typeof(1L)", "typeof(1)"),
         ("typeof(1e0)", "typeof(1.0)"),
         ("2.5e10 + 1", "(2.5E10 + 1)"),
+        ("from_json('{\"x\":2}', 'x INT').x", "from_json({\"x\":2}).x"),
     ];
     let mut wrong = Vec::new();
     for (sql, expected) in cases {
