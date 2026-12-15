@@ -11,8 +11,9 @@ callbacks on the workers, so the work stays distributed.
     sc.parallelize(range(10), 4).map(lambda x: x * x).filter(lambda x: x % 2).sum()
 
 Covered: parallelize, range, textFile, wholeTextFiles, emptyRDD, union,
-broadcast; map, flatMap, filter, mapPartitions(WithIndex is not), glom,
-distinct, union, cartesian, zipWithIndex, keyBy, keys, values, mapValues,
+broadcast, accumulator; map, flatMap, filter, mapPartitions(WithIndex is
+not), glom, partitionBy, distinct, union, cartesian, zipWithIndex, keyBy,
+keys, values, mapValues,
 flatMapValues, reduceByKey, groupByKey, aggregateByKey, foldByKey,
 combineByKey, countByKey, countByValue, sortBy, sortByKey, join,
 leftOuterJoin, rightOuterJoin, fullOuterJoin, cogroup, subtractByKey,
@@ -21,10 +22,17 @@ count, take, first, top, takeOrdered, reduce, fold, aggregate, sum, min,
 max, mean, isEmpty, foreach, foreachPartition, toDF, saveAsTextFile,
 cache/persist (no-ops), getNumPartitions.
 
-Not covered: accumulators, mapPartitionsWithIndex, partitionBy with a custom
-partitioner, Hadoop input/output formats, checkpointing, and anything that
-relies on partition identity. mapPartitions functions see one Arrow batch
-at a time, not one Spark partition.
+Not covered: mapPartitionsWithIndex, Hadoop input/output formats,
+checkpointing, and anything that relies on partition numbers.
+partitionBy(n, func) keeps keys with the same func(key) % n together in one
+partition (partition numbers themselves are not exposed). sortBy is a
+distributed range sort, as in Spark: one sampling pass, then each range is
+sorted on a worker.
+
+Accumulator updates made on the workers travel with the data and are
+applied when an RDD action (collect, count, reduce, foreach, ...) finishes;
+take/first/isEmpty, toDF and saveAsTextFile do not apply them, and updates
+made before a cartesian are dropped.
 """
 
 import heapq
@@ -35,6 +43,12 @@ import pickle
 from pyspark import cloudpickle
 
 _SCHEMA = "v binary"
+
+# Rows whose bytes start with this marker carry accumulator updates instead
+# of a value (pickles start with \x80, never \x00).
+_ACC = b"\x00ACC"
+
+_BATCH_ROWS = 8192
 
 
 def _dumps(value):
@@ -125,8 +139,155 @@ def _encode_batches(batches):
 
     import pandas as pd
 
+    def encode(b):
+        if b[:4] == _ACC:
+            return json.dumps({"$acc": [[aid, _to_safe(d)] for aid, d in _loads(b[4:]).items()]})
+        return json.dumps(_to_safe(_loads(b)))
+
     for batch in batches:
-        yield pd.DataFrame({"v": [json.dumps(_to_safe(_loads(b))) for b in batch["v"]]})
+        yield pd.DataFrame({"v": [encode(b) for b in batch["v"]]})
+
+
+def _values(batches, sink, column="v"):
+    """The values of a partition; accumulator rows go to `sink` instead."""
+    for batch in batches:
+        for b in batch[column]:
+            if b[:4] == _ACC:
+                sink.append(b)
+            else:
+                yield _loads(b)
+
+
+def _chunks(rows, names):
+    """Rows (tuples) as pandas DataFrames of at most _BATCH_ROWS rows."""
+    import pandas as pd
+
+    buf = []
+    for row in rows:
+        buf.append(row)
+        if len(buf) >= _BATCH_ROWS:
+            yield pd.DataFrame(buf, columns=names)
+            buf = []
+    if buf:
+        yield pd.DataFrame(buf, columns=names)
+
+
+def _portable_hash(value):
+    """Same on every worker (Python's str hash is salted per process)."""
+    import zlib
+
+    if value is None:
+        return 0
+    if isinstance(value, (bool, int)):
+        return int(value) & 0x7FFFFFFF
+    if isinstance(value, str):
+        return zlib.crc32(value.encode())
+    if isinstance(value, (bytes, bytearray)):
+        return zlib.crc32(bytes(value))
+    if isinstance(value, tuple):
+        h = 0x345678
+        for item in value:
+            h = (h * 1000003 ^ _portable_hash(item)) & 0x7FFFFFFF
+        return h
+    return hash(value) & 0x7FFFFFFF
+
+
+# -- accumulators ---------------------------------------------------------
+
+def _acc_registry():
+    """Pending worker-side updates: {id: (param, value)}. Kept on `sys` so
+    every by-value copy of this module in a worker shares it."""
+    import sys
+
+    return sys.__dict__.setdefault("_spark_rust_rdd_accumulators", {})
+
+
+def _drain(sink):
+    """Move this worker's pending accumulator updates into `sink`."""
+    registry = _acc_registry()
+    if registry:
+        deltas = {aid: value for aid, (_, value) in registry.items()}
+        registry.clear()
+        sink.append(_ACC + _dumps(deltas))
+
+
+class AccumulatorParam:
+    def zero(self, value):
+        raise NotImplementedError
+
+    def addInPlace(self, value1, value2):
+        raise NotImplementedError
+
+
+class _AddingParam(AccumulatorParam):
+    def zero(self, value):
+        return type(value)(0)
+
+    def addInPlace(self, value1, value2):
+        return value1 + value2
+
+
+_DRIVER_ACCUMULATORS = {}
+
+
+class Accumulator:
+    """`sc.accumulator(value)`: workers add, the driver reads `.value`."""
+
+    def __init__(self, aid, value, accum_param, driver=True):
+        self.aid = aid
+        self._value = value
+        self.accum_param = accum_param
+        self._driver = driver
+
+    def __reduce__(self):
+        return (_worker_accumulator, (self.aid, self.accum_param.zero(self._value), self.accum_param))
+
+    @property
+    def value(self):
+        if not self._driver:
+            raise RuntimeError("Accumulator.value cannot be accessed inside tasks")
+        return self._value
+
+    @value.setter
+    def value(self, value):
+        if not self._driver:
+            raise RuntimeError("Accumulator.value cannot be accessed inside tasks")
+        self._value = value
+
+    def add(self, term):
+        if self._driver:
+            self._value = self.accum_param.addInPlace(self._value, term)
+            return
+        registry = _acc_registry()
+        current = registry[self.aid][1] if self.aid in registry else self.accum_param.zero(self._value)
+        registry[self.aid] = (self.accum_param, self.accum_param.addInPlace(current, term))
+
+    def __iadd__(self, term):
+        self.add(term)
+        return self
+
+    def __str__(self):
+        return str(self._value)
+
+    def __repr__(self):
+        return f"Accumulator<id={self.aid}, value={self._value}>"
+
+
+def _worker_accumulator(aid, zero, accum_param):
+    return Accumulator(aid, zero, accum_param, driver=False)
+
+
+class _Updates:
+    """Accumulator updates read back by an action."""
+
+    def __init__(self, deltas):
+        self.deltas = deltas
+
+    def apply(self):
+        for aid, delta in self.deltas.items():
+            acc = _DRIVER_ACCUMULATORS.get(aid)
+            if acc is not None:
+                acc._value = acc.accum_param.addInPlace(acc._value, delta)
 
 
 class Broadcast:
@@ -150,12 +311,16 @@ class RDD:
 
     def mapPartitions(self, f, preservesPartitioning=False):
         def run(batches):
-            import pandas as pd
+            sink = []
 
-            for batch in batches:
-                out = [_dumps(x) for x in f(_loads(b) for b in batch["v"])]
-                if out:
-                    yield pd.DataFrame({"v": out})
+            def rows():
+                for x in f(_values(batches, sink)):
+                    yield (_dumps(x),)
+                _drain(sink)
+                for update in sink:
+                    yield (update,)
+
+            return _chunks(rows(), ["v"])
 
         return RDD(self._df.mapInPandas(run, _SCHEMA), self.context)
 
@@ -203,18 +368,39 @@ class RDD:
     def unpersist(self, blocking=False):
         return self
 
-    def _keyed(self):
-        """(pickled key, pickled value) columns, for shuffles on the key."""
+    def partitionBy(self, numPartitions, partitionFunc=None):
+        """Pairs with equal partitionFunc(key) % numPartitions end up in the
+        same partition."""
+        func = partitionFunc or _portable_hash
 
         def run(batches):
-            import pandas as pd
+            sink = []
 
-            for batch in batches:
-                pairs = [_loads(b) for b in batch["v"]]
-                if pairs:
-                    yield pd.DataFrame(
-                        {"k": [_dumps(k) for k, _ in pairs], "v": [_dumps(v) for _, v in pairs]}
-                    )
+            def rows():
+                for kv in _values(batches, sink):
+                    yield (func(kv[0]) % numPartitions, _dumps(kv))
+                for update in sink:
+                    yield (0, update)
+
+            return _chunks(rows(), ["p", "v"])
+
+        df = self._df.mapInPandas(run, "p long, v binary").repartition(numPartitions, "p").select("v")
+        return RDD(df, self.context)
+
+    def _keyed(self):
+        """(pickled key, pickled value) columns, for shuffles on the key;
+        accumulator rows travel under the key _ACC."""
+
+        def run(batches):
+            sink = []
+
+            def rows():
+                for k, v in _values(batches, sink):
+                    yield (_dumps(k), _dumps(v))
+                for update in sink:
+                    yield (_ACC, update)
+
+            return _chunks(rows(), ["k", "v"])
 
         return self._df.mapInPandas(run, "k binary, v binary")
 
@@ -225,15 +411,20 @@ class RDD:
         grouped = self._keyed().groupBy("k").agg(F.collect_list("v").alias("vs"))
 
         def run(batches):
-            import pandas as pd
+            def rows():
+                for batch in batches:
+                    for k, vs in zip(batch["k"], batch["vs"]):
+                        if k == _ACC:
+                            yield from ((v,) for v in vs)
+                            continue
+                        key = _loads(k)
+                        for pair in reduce_values(key, [_loads(v) for v in vs]):
+                            yield (_dumps(pair),)
+                sink = []
+                _drain(sink)
+                yield from ((update,) for update in sink)
 
-            for batch in batches:
-                out = []
-                for k, vs in zip(batch["k"], batch["vs"]):
-                    key = _loads(k)
-                    out.extend(_dumps(p) for p in reduce_values(key, [_loads(v) for v in vs]))
-                if out:
-                    yield pd.DataFrame({"v": out})
+            return _chunks(rows(), ["v"])
 
         return RDD(grouped.mapInPandas(run, _SCHEMA), self.context)
 
@@ -321,9 +512,69 @@ class RDD:
         return self.context.parallelize(list(enumerate(self.collect()))).map(lambda iv: (iv[1], iv[0]))
 
     def sortBy(self, keyfunc, ascending=True, numPartitions=None):
-        # ponytail: sorts on the driver; a distributed sort needs an orderable key column.
-        ordered = sorted(self.collect(), key=keyfunc, reverse=not ascending)
-        return self.context.parallelize(ordered, 1)
+        """Range sort, as in Spark: sample keys in one pass, pick range
+        bounds, send each element to its range, sort each range on a worker,
+        then order by (range, position)."""
+        import bisect
+
+        n = numPartitions or self.context.defaultParallelism
+        per_partition = 20 * n
+
+        def sample(it):
+            import random
+
+            keys = []
+            for i, x in enumerate(it):
+                if i < per_partition:
+                    keys.append(keyfunc(x))
+                else:
+                    j = random.randint(0, i)
+                    if j < per_partition:
+                        keys[j] = keyfunc(x)
+            return keys
+
+        keys = sorted(self.mapPartitions(sample).collect())
+        if not keys:
+            return self
+        bounds = sorted({keys[len(keys) * i // n] for i in range(1, n)})
+        ranges = len(bounds) + 1
+
+        def tag(batches):
+            sink = []
+
+            def rows():
+                for x in _values(batches, sink):
+                    r = bisect.bisect_left(bounds, keyfunc(x))
+                    yield (r if ascending else ranges - 1 - r, _dumps(x))
+                for update in sink:
+                    yield (-1, update)
+
+            return _chunks(rows(), ["r", "v"])
+
+        def sort_ranges(batches):
+            groups = {}
+            for batch in batches:
+                for r, v in zip(batch["r"], batch["v"]):
+                    groups.setdefault(int(r), []).append(v)
+
+            def rows():
+                for r, vs in groups.items():
+                    if r < 0:
+                        yield from ((r, 0, v) for v in vs)
+                        continue
+                    items = sorted(((_loads(v), v) for v in vs), key=lambda p: keyfunc(p[0]), reverse=not ascending)
+                    yield from ((r, i, v) for i, (_, v) in enumerate(items))
+
+            return _chunks(rows(), ["r", "i", "v"])
+
+        df = (
+            self._df.mapInPandas(tag, "r long, v binary")
+            .repartition(ranges, "r")
+            .mapInPandas(sort_ranges, "r long, i long, v binary")
+            .orderBy("r", "i")
+            .select("v")
+        )
+        return RDD(df, self.context)
 
     def sortByKey(self, ascending=True, numPartitions=None, keyfunc=lambda x: x):
         return self.sortBy(lambda kv: keyfunc(kv[0]), ascending)
@@ -336,13 +587,23 @@ class RDD:
     @staticmethod
     def _client_value(data):
         if _TRUST_SERVER:
-            return _loads(data)
+            return _Updates(_loads(data[4:])) if data[:4] == _ACC else _loads(data)
         import json
 
-        return _from_safe(json.loads(data))
+        value = json.loads(data)
+        if isinstance(value, dict) and "$acc" in value:
+            return _Updates({aid: _from_safe(d) for aid, d in value["$acc"]})
+        return _from_safe(value)
 
     def collect(self):
-        return [self._client_value(r.v) for r in self._for_client().collect()]
+        out = []
+        for r in self._for_client().collect():
+            value = self._client_value(r.v)
+            if isinstance(value, _Updates):
+                value.apply()
+            else:
+                out.append(value)
+        return out
 
     def toLocalIterator(self, prefetchPartitions=False):
         return iter(self.collect())
@@ -351,13 +612,18 @@ class RDD:
         return dict(self.collect())
 
     def count(self):
-        return self._df.count()
+        return sum(self.mapPartitions(lambda it: [sum(1 for _ in it)]).collect())
 
     def isEmpty(self):
-        return not self._df.take(1)
+        return not self.take(1)
 
     def take(self, num):
-        return [self._client_value(r.v) for r in self._for_client().take(num)]
+        rows = self._for_client().take(num)
+        values = [v for v in map(self._client_value, (r.v for r in rows)) if not isinstance(v, _Updates)]
+        if len(values) < num and len(values) < len(rows):
+            # Accumulator rows took slots; read everything instead.
+            return self.collect()[:num]
+        return values
 
     def first(self):
         rows = self.take(1)
@@ -433,10 +699,7 @@ class RDD:
 
     def toTextDF(self):
         def run(batches):
-            import pandas as pd
-
-            for batch in batches:
-                yield pd.DataFrame({"value": [str(_loads(b)) for b in batch["v"]]})
+            return _chunks(((str(x),) for x in _values(batches, [])), ["value"])
 
         return self._df.mapInPandas(run, "value string")
 
@@ -456,19 +719,16 @@ class RDD:
         names = inferred.fieldNames()
 
         def run(batches):
-            import pandas as pd
-
-            for batch in batches:
-                rows = []
-                for b in batch["v"]:
-                    item = _loads(b)
+            def rows():
+                for item in _values(batches, []):
                     if isinstance(item, dict):
-                        rows.append([item.get(n) for n in names])
+                        yield [item.get(n) for n in names]
                     elif isinstance(item, (tuple, list)):
-                        rows.append(list(item))
+                        yield list(item)
                     else:
-                        rows.append([item])
-                yield pd.DataFrame(rows, columns=names)
+                        yield [item]
+
+            return _chunks(rows(), names)
 
         return self._df.mapInPandas(run, inferred)
 
@@ -477,7 +737,9 @@ def _cartesian_pairs(batches):
     import pandas as pd
 
     for batch in batches:
-        yield pd.DataFrame({"v": [_dumps((_loads(a), _loads(b))) for a, b in zip(batch["a"], batch["b"])]})
+        pairs = [(a, b) for a, b in zip(batch["a"], batch["b"]) if a[:4] != _ACC and b[:4] != _ACC]
+        if pairs:
+            yield pd.DataFrame({"v": [_dumps((_loads(a), _loads(b))) for a, b in pairs]})
 
 
 class SparkContext:
@@ -491,7 +753,10 @@ class SparkContext:
 
     def parallelize(self, c, numSlices=None):
         rows = [(_dumps(x),) for x in c]
-        df = self._spark.createDataFrame(rows, _SCHEMA)
+        if rows:
+            df = self._spark.createDataFrame(rows, _SCHEMA)
+        else:
+            df = self._spark.range(0).selectExpr("CAST(NULL AS BINARY) AS v")
         return RDD(df.repartition(numSlices) if numSlices else df, self)
 
     def range(self, start, end=None, step=1, numSlices=None):
@@ -543,6 +808,17 @@ class SparkContext:
 
     def broadcast(self, value):
         return Broadcast(value)
+
+    def accumulator(self, value, accum_param=None):
+        import uuid
+
+        if accum_param is None:
+            if not isinstance(value, (int, float, complex)):
+                raise TypeError(f"No default accumulator param for type {type(value)}")
+            accum_param = _AddingParam()
+        acc = Accumulator(uuid.uuid4().hex, value, accum_param)
+        _DRIVER_ACCUMULATORS[acc.aid] = acc
+        return acc
 
     def setLogLevel(self, logLevel):
         pass

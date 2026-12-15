@@ -91,10 +91,13 @@ no máximo 100.000 campos.
   e `df.rdd`): `parallelize`, `textFile`, `broadcast`, `map`/`flatMap`/
   `filter`/`mapPartitions`, `reduceByKey`/`groupByKey`/`aggregateByKey`,
   joins, `distinct`, `sortBy`, `collect`/`count`/`reduce`/`take`, `toDF` e
-  outros, distribuídos via `mapInPandas`. Acumuladores, particionadores
-  próprios, formatos Hadoop e identidade de partição
-  (`mapPartitionsWithIndex`) ficam de fora; `sortBy` e `zipWithIndex` rodam
-  no driver. Os resultados chegam ao cliente como dados simples (tipos
+  outros, distribuídos via `mapInPandas`, além de acumuladores
+  (`sc.accumulator`, `AccumulatorParam` próprio), `partitionBy` com função de
+  partição própria e `sortBy` distribuído por faixas. As atualizações de
+  acumuladores valem quando uma ação como `collect`, `count`, `reduce` ou
+  `foreach` termina; `take`, `toDF` e `saveAsTextFile` não as aplicam.
+  Formatos Hadoop e números de partição (`mapPartitionsWithIndex`) ficam de
+  fora; `zipWithIndex` roda no driver. Os resultados chegam ao cliente como dados simples (tipos
   nativos, `Row`, `Decimal`, datas), nunca por pickle, então um servidor
   malicioso não executa código no cliente; outras classes exigem
   `install(trust_server=True)`, que as devolve por pickle. O resto precisa de [código JVM legado](jvm-legado.md).

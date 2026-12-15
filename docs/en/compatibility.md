@@ -89,9 +89,13 @@ may expand to at most 100,000 fields.
   `parallelize`, `textFile`, `broadcast`, `map`/`flatMap`/`filter`/
   `mapPartitions`, `reduceByKey`/`groupByKey`/`aggregateByKey`, joins,
   `distinct`, `sortBy`, `collect`/`count`/`reduce`/`take`, `toDF` and more,
-  distributed through `mapInPandas`. Accumulators, custom partitioners,
-  Hadoop formats and partition identity (`mapPartitionsWithIndex`) are not
-  covered; `sortBy` and `zipWithIndex` run on the driver. Results reach
+  distributed through `mapInPandas`, plus accumulators (`sc.accumulator`,
+  custom `AccumulatorParam`), `partitionBy` with custom partition functions
+  and a distributed range `sortBy`. Accumulator updates are applied when an
+  action such as `collect`, `count`, `reduce` or `foreach` finishes; `take`,
+  `toDF` and `saveAsTextFile` do not apply them. Hadoop formats and partition
+  numbers (`mapPartitionsWithIndex`) are not covered; `zipWithIndex` runs on
+  the driver. Results reach
   the client as plain data (built-in types, `Row`, `Decimal`, dates), never
   pickled, so a malicious server cannot run code in the client; other
   classes need `install(trust_server=True)`, which returns them pickled. The rest needs

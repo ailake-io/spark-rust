@@ -29,6 +29,29 @@ assert sorted(x.id for x in spark.range(3).rdd.collect()) == [0, 1, 2]
 assert spark.range(4).rdd.map(lambda row: row.id * 2).sum() == 12
 assert sorted(sc.parallelize([1, 2]).cartesian(sc.parallelize(["a"])).collect()) == [(1, "a"), (2, "a")]
 assert dict(sc.parallelize(["a", "b", "a"]).countByValue()) == {"a": 2, "b": 1}
+acc = sc.accumulator(0); r.foreach(lambda x: acc.add(x)); assert acc.value == 45, acc.value
+seen = sc.accumulator(0)
+def tick(x):
+    seen.add(1); return (x % 3, x)
+assert sorted(r.map(tick).reduceByKey(lambda a, b: a + b).collect()) == [(0, 18), (1, 12), (2, 15)]
+assert seen.value == 10, seen.value
+fl = sc.accumulator(0.5); r.foreach(lambda x: fl.add(1.0)); assert fl.value == 10.5
+class ListParam(spark_rust_rdd.AccumulatorParam):
+    def zero(self, v): return []
+    def addInPlace(self, a, b): return a + (b if isinstance(b, list) else [b])
+lst = sc.accumulator([], ListParam()); r.foreach(lambda x: lst.add(x)); assert sorted(lst.value) == list(range(10))
+assert sc.parallelize(range(10), 1).glom().collect() == [list(range(10))]
+parts = sc.parallelize([(i, i) for i in range(20)], 3).partitionBy(2, lambda k: k % 2).glom().collect()
+for parity in (0, 1):
+    assert sum(any(k % 2 == parity for k, _ in p) for p in parts) == 1, parts
+assert sorted(sc.parallelize([("a", 1), ("b", 2)]).partitionBy(3).collect()) == [("a", 1), ("b", 2)]
+import random
+data = [random.randint(-1000, 1000) for _ in range(3000)]
+big = sc.parallelize(data, 4)
+assert big.sortBy(lambda x: x, numPartitions=4).collect() == sorted(data)
+assert big.sortBy(lambda x: x, ascending=False).collect() == sorted(data, reverse=True)
+assert big.map(lambda x: (x, 1)).sortByKey().keys().collect() == sorted(data)
+assert sc.parallelize([], 2).sortBy(lambda x: x).collect() == [] and sc.emptyRDD().count() == 0
 import datetime, decimal
 from pyspark.sql import Row
 values = [None, True, 3, 1.5, "s", b"\x00b", (1, "a"), [1, [2]], {"k": (1,), 2: "x"}, {1, 2},

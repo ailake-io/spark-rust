@@ -99,4 +99,4 @@ Detailed per-function notes and the development log are in
 ## Not supported yet
 
 - `SparkContext`/RDD code beyond the common subset in `python/spark_rust_rdd.py`
-  (accumulators, custom partitioners, Hadoop formats).
+  (Hadoop formats, partition numbers).

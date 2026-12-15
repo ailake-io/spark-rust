@@ -100,4 +100,4 @@ Notas detalhadas por função e o registro de desenvolvimento ficam em
 ## Ainda não suportado
 
 - Código `SparkContext`/RDD além do subconjunto comum de `python/spark_rust_rdd.py`
-  (acumuladores, particionadores próprios, formatos Hadoop).
+  (formatos Hadoop, números de partição).
