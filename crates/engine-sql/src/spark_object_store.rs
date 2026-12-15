@@ -197,6 +197,14 @@ mod tests {
         let lines: Vec<&[u8]> = out.iter().map(Vec::as_slice).collect();
         assert_eq!(lines, [&b"a"[..], b"b", b"c", b"", b"longer"]);
         assert!(buf.is_empty());
+
+        // The byte budget closes a batch before the line limit.
+        let line = vec![b'x'; TEXT_BATCH_BYTES / 2];
+        let mut buf = [line.as_slice(), b"\n", line.as_slice(), b"\n", line.as_slice(), b"\n"].concat();
+        let (mut scanned, mut out) = (0, Vec::new());
+        take_lines(&mut buf, &mut scanned, true, &mut out, 100);
+        assert_eq!(out.len(), 2);
+        assert_eq!(buf.len(), line.len() + 1);
     }
 
     #[tokio::test]
@@ -246,6 +254,10 @@ const TEXT_BATCH_LINES: usize = 8192;
 /// Longest line a streamed text object may hold (memory stays bounded by it).
 pub(crate) const MAX_TEXT_LINE_BYTES: usize = 256 * 1024 * 1024;
 
+/// A batch closes once its lines hold this many bytes, so a batch stays far
+/// below the 2 GiB offset limit of a StringArray (at most budget + one line).
+const TEXT_BATCH_BYTES: usize = 64 * 1024 * 1024;
+
 /// Spark `text` rows (`value STRING`) of one object, read as a byte stream
 /// and split on `\n`, `\r` and `\r\n` as lines arrive, so the object never
 /// sits whole in memory.
@@ -264,20 +276,25 @@ impl TextLines {
     }
 }
 
-/// Splits complete lines off the front of `buf` into `out` (at most `max`).
+/// Splits complete lines off the front of `buf` into `out` (at most `max`
+/// lines, stopping once `out` holds TEXT_BATCH_BYTES).
 /// `scanned` is how far `buf` is known to hold no line break. A trailing
 /// `\r` waits for the next chunk (it may start `\r\n`) unless `eof`.
 fn take_lines(buf: &mut Vec<u8>, scanned: &mut usize, eof: bool, out: &mut Vec<Vec<u8>>, max: usize) {
     let (mut start, mut i) = (0, *scanned);
-    while i < buf.len() && out.len() < max {
+    let mut bytes: usize = out.iter().map(Vec::len).sum();
+    let full = |out: &Vec<Vec<u8>>, bytes: usize| out.len() >= max || bytes >= TEXT_BATCH_BYTES;
+    while i < buf.len() && !full(out, bytes) {
         match buf[i] {
             b'\n' => {
+                bytes += i - start;
                 out.push(buf[start..i].to_vec());
                 i += 1;
                 start = i;
             }
             b'\r' if i + 1 == buf.len() && !eof => break,
             b'\r' => {
+                bytes += i - start;
                 out.push(buf[start..i].to_vec());
                 i += if buf.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
                 start = i;
@@ -285,7 +302,7 @@ fn take_lines(buf: &mut Vec<u8>, scanned: &mut usize, eof: bool, out: &mut Vec<V
             _ => i += 1,
         }
     }
-    if eof && out.len() < max && i >= buf.len() && start < buf.len() {
+    if eof && !full(out, bytes) && i >= buf.len() && start < buf.len() {
         out.push(buf[start..].to_vec());
         start = buf.len();
         i = start;
@@ -322,7 +339,8 @@ impl datafusion::physical_plan::streaming::PartitionStream for TextLines {
                 let mut lines = Vec::new();
                 loop {
                     take_lines(&mut state.buf, &mut state.scanned, state.eof, &mut lines, TEXT_BATCH_LINES);
-                    if lines.len() == TEXT_BATCH_LINES || state.eof {
+                    let batch_bytes: usize = lines.iter().map(Vec::len).sum();
+                    if lines.len() == TEXT_BATCH_LINES || batch_bytes >= TEXT_BATCH_BYTES || state.eof {
                         break;
                     }
                     match state.chunks.as_mut().expect("stream opened above").next().await {
