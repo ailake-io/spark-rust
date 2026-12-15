@@ -18922,7 +18922,9 @@ impl NativeSession {
             if file != path && !file.ends_with(".orc") {
                 continue;
             }
-            let bytes = spark_object_store::get_bytes(&runtime, &file).await?;
+            let bytes =
+                spark_object_store::get_bytes(&runtime, &file, spark_object_store::MAX_IN_MEMORY_FILE_BYTES)
+                    .await?;
             let (file_schema, batches) = orc_reader::read_orc_bytes(bytes, &file, columns)?;
             schema.get_or_insert(file_schema);
             all.extend(batches);
@@ -18949,15 +18951,15 @@ impl NativeSession {
         let mut lines = Vec::<String>::new();
         let mut total = 0_usize;
         for file in files {
-            let bytes = spark_object_store::get_bytes(&runtime, &file).await?;
-            if wholetext {
-                total += bytes.len();
-                if bytes.len() > MAX_WHOLETEXT_FILE_BYTES || total > MAX_WHOLETEXT_TOTAL_BYTES {
-                    return Err(DataFusionError::Execution(format!(
-                        "text wholetext input {file:?} exceeds the {MAX_WHOLETEXT_FILE_BYTES} bytes per file / {MAX_WHOLETEXT_TOTAL_BYTES} bytes total limit"
-                    )));
-                }
-            }
+            // Size checked before download: wholetext against what is left of
+            // its per-file/total budget, line mode against the in-memory cap.
+            let max = if wholetext {
+                MAX_WHOLETEXT_FILE_BYTES.min(MAX_WHOLETEXT_TOTAL_BYTES - total) as u64
+            } else {
+                spark_object_store::MAX_IN_MEMORY_FILE_BYTES
+            };
+            let bytes = spark_object_store::get_bytes(&runtime, &file, max).await?;
+            total += bytes.len();
             let contents = String::from_utf8(bytes.to_vec()).map_err(|error| {
                 DataFusionError::Execution(format!("text path {file:?} is not valid UTF-8: {error}"))
             })?;

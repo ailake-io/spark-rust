@@ -306,6 +306,14 @@ pub async fn try_create_external_table(session: &NativeSession, sql: &str) -> Op
     };
     let provider = session.catalog(catalog)?;
     let uc = provider.as_ref().downcast_ref::<UcCatalog>()?;
+    // An external location can point at any path, including another
+    // table's files, which would bypass that table's SELECT grant. Sessions
+    // whose grants are enforced may not register one.
+    if let Some(principal) = &uc.principal {
+        return Some(Err(DataFusionError::Plan(format!(
+            "[INSUFFICIENT_PERMISSIONS] User '{principal}' may not create external tables (CREATE TABLE ... LOCATION); ask an administrator."
+        ))));
+    }
     Some(create_external(session, uc, catalog, schema, table, &location, &format, &create.columns, create.if_not_exists).await)
 }
 

@@ -113,7 +113,11 @@ Native `oci://` paths are not supported yet.
   buckets (Azure: `abfss://container@account.dfs.core.windows.net`). Unity
   Catalog grants apply to catalog tables, not to raw paths.
 - Unity Catalog grants are enforced for Connect sessions started with
-  `SPARK_RUST_UC_PRINCIPAL`.
+  `SPARK_RUST_UC_PRINCIPAL`; those sessions cannot create external tables
+  (`CREATE TABLE ... LOCATION`), since a location could expose another
+  table's files.
+- Text and ORC files on object storage are read whole into memory and refused
+  above 1 GiB per file (checked before download).
 
 ## Environment variables
 

@@ -114,7 +114,11 @@ Caminhos `oci://` nativos ainda não são suportados.
   listados (Azure: `abfss://container@conta.dfs.core.windows.net`). Os grants do Unity Catalog valem para tabelas do catálogo, não
   para caminhos diretos.
 - Os grants do Unity Catalog são aplicados às sessões Connect iniciadas com
-  `SPARK_RUST_UC_PRINCIPAL`.
+  `SPARK_RUST_UC_PRINCIPAL`; essas sessões não podem criar tabelas externas
+  (`CREATE TABLE ... LOCATION`), porque um local poderia expor os arquivos de
+  outra tabela.
+- Arquivos de texto e ORC em object storage são lidos inteiros na memória e
+  recusados acima de 1 GiB por arquivo (conferido antes do download).
 
 ## Variáveis de ambiente
 

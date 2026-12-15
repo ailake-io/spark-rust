@@ -148,6 +148,20 @@ mod tests {
         assert_ne!(bucket_name(&a), bucket_name(&b));
         assert_eq!(bucket_name(&Url::parse("s3://lake/t").unwrap()), "lake");
     }
+
+    #[tokio::test]
+    async fn get_bytes_refuses_objects_over_the_limit() {
+        let context = datafusion::prelude::SessionContext::new();
+        let store = std::sync::Arc::new(object_store::memory::InMemory::new());
+        context.register_object_store(&Url::parse("s3://bucket").unwrap(), store.clone());
+        object_store::ObjectStoreExt::put(store.as_ref(), &object_store::path::Path::from("f.txt"), vec![b'x'; 10].into())
+            .await
+            .unwrap();
+        let runtime = context.runtime_env();
+        assert_eq!(get_bytes(&runtime, "s3://bucket/f.txt", 10).await.unwrap().len(), 10);
+        let error = get_bytes(&runtime, "s3://bucket/f.txt", 9).await.unwrap_err();
+        assert!(error.to_string().contains("over the 9 bytes limit"), "{error}");
+    }
 }
 
 /// Whether `path` is an object storage URL (`s3://`, `gs://`, `abfss://`, ...).
@@ -240,15 +254,24 @@ pub(crate) async fn is_object(runtime: &RuntimeEnv, path: &str) -> Result<bool> 
 }
 
 /// Contents of one object.
-pub(crate) async fn get_bytes(runtime: &RuntimeEnv, path: &str) -> Result<bytes::Bytes> {
+/// Whole object in memory; refuses objects larger than `max_bytes` before
+/// downloading the body.
+pub(crate) async fn get_bytes(runtime: &RuntimeEnv, path: &str, max_bytes: u64) -> Result<bytes::Bytes> {
     let (store, key) = resolve(runtime, path)?;
-    object_store::ObjectStoreExt::get(store.as_ref(), &key)
+    let result = object_store::ObjectStoreExt::get(store.as_ref(), &key)
         .await
-        .map_err(store_error)?
-        .bytes()
-        .await
-        .map_err(store_error)
+        .map_err(store_error)?;
+    if result.meta.size > max_bytes {
+        return Err(DataFusionError::Execution(format!(
+            "object {path:?} is {} bytes, over the {max_bytes} bytes limit for in-memory reads",
+            result.meta.size
+        )));
+    }
+    result.bytes().await.map_err(store_error)
 }
+
+/// Per-file cap for formats read whole into memory (text, ORC).
+pub(crate) const MAX_IN_MEMORY_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Names of the "directories" directly below an object storage prefix.
 pub(crate) async fn child_prefixes(runtime: &RuntimeEnv, path: &str) -> Result<Vec<String>> {
