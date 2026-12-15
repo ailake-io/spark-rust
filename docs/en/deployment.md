@@ -85,11 +85,12 @@ table never lose a commit. Validated against S3 (moto, floci, SeaweedFS), Azure
 GCS emulators ignore the precondition, so concurrent GCS commits were checked
 only by reading the client code.
 
-Oracle Cloud (OCI) Object Storage works through its S3-compatible endpoint:
-`s3://bucket/...` with
-`AWS_ENDPOINT=https://<namespace>.compat.objectstorage.<region>.oraclecloud.com`
-and a Customer Secret Key as `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`.
-Native `oci://` paths are not supported yet.
+Oracle Cloud (OCI) Object Storage uses `oci://bucket@namespace/path`, as the
+Oracle HDFS connector does, through OCI's S3-compatible API: set
+`OCI_REGION` (for example `us-ashburn-1`) and a Customer Secret Key as
+`OCI_ACCESS_KEY_ID`/`OCI_SECRET_ACCESS_KEY` (the `AWS_*` variables also
+work). The endpoint `https://<namespace>.compat.objectstorage.<region>.oraclecloud.com`
+is derived from the path; `OCI_S3_ENDPOINT` overrides it.
 
 ## High availability
 
@@ -179,7 +180,6 @@ The lock needs a filesystem with working `flock` (local disks, NFSv4).
 
 - Text and ORC files on object storage are read whole into memory (one file
   at a time); very large single files need enough RAM.
-- OCI only through its S3-compatible endpoint (no native `oci://`).
 - A master failover loses the queries running at that moment (clients retry), as in Spark standalone.
 - `SparkContext`/RDD code has no Spark Connect form; see
   [legacy JVM code](legacy-jvm.md).

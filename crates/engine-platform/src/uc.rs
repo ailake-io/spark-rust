@@ -306,8 +306,9 @@ pub fn canonical_location(location: &str) -> UcResult<String> {
     if !prefix.is_empty() {
         let parsed = url::Url::parse(&canonical)
             .map_err(|e| UcError::invalid(format!("location {location} is not a valid URL: {e}")))?;
-        // Azure names the container as the URL user (container@account).
-        let azure = matches!(parsed.scheme(), "abfs" | "abfss" | "wasb" | "wasbs" | "az" | "adl");
+        // Azure names the container as the URL user (container@account), OCI
+        // the bucket (bucket@namespace).
+        let azure = matches!(parsed.scheme(), "abfs" | "abfss" | "wasb" | "wasbs" | "az" | "adl" | "oci");
         if parsed.password().is_some()
             || parsed.port().is_some()
             || (!azure && !parsed.username().is_empty())

@@ -29,8 +29,8 @@ spark = SparkSession.builder.remote("sc://localhost:15002").getOrCreate()
   clientes Connect funcionam sem mudança, inclusive `addArtifacts`, `explain`,
   análise de schema, comandos de catálogo e sessões.
 - **Arquivos e storage**: Parquet, CSV, JSON, ORC, Avro, texto, Arrow, tabelas
-  Delta e Iceberg, JDBC; lidos e gravados em disco local, `s3://`, `gs://` e
-  `abfss://`, sem Hadoop. Commits Delta e Iceberg em object storage são
+  Delta e Iceberg, JDBC; lidos e gravados em disco local, `s3://`, `gs://`,
+  `abfss://` e `oci://`, sem Hadoop. Commits Delta e Iceberg em object storage são
   atômicos; diretórios de partição `k=v/` são descobertos na leitura, como no
   Spark. Ingestão, pipelines e `CREATE TABLE ... LOCATION` no Unity Catalog
   também funcionam em buckets.

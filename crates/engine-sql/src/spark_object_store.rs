@@ -28,7 +28,7 @@ pub struct SparkObjectStoreRegistry {
 fn is_cloud_scheme(scheme: &str) -> bool {
     matches!(
         scheme,
-        "s3" | "s3a" | "s3n" | "gs" | "abfs" | "abfss" | "az" | "azure"
+        "s3" | "s3a" | "s3n" | "gs" | "abfs" | "abfss" | "az" | "azure" | "oci"
     )
 }
 
@@ -118,12 +118,48 @@ fn cloud_store(url: &Url) -> Result<Arc<dyn ObjectStore>> {
                 .build()
                 .map_err(error)?,
         ),
+        "oci" => Arc::new(oci_store(url)?.build().map_err(error)?),
         scheme => {
             return Err(DataFusionError::Configuration(format!(
                 "no object store for scheme '{scheme}' in {url}"
             )))
         }
     })
+}
+
+/// `oci://bucket@namespace/path` (the Oracle HDFS connector's form) through
+/// OCI Object Storage's S3-compatible API: endpoint
+/// `https://<namespace>.compat.objectstorage.<region>.oraclecloud.com`
+/// (`OCI_S3_ENDPOINT` overrides it), region `OCI_REGION` (or `AWS_REGION`),
+/// and a Customer Secret Key as `OCI_ACCESS_KEY_ID`/`OCI_SECRET_ACCESS_KEY`
+/// (or the `AWS_*` variables).
+fn oci_store(url: &Url) -> Result<object_store::aws::AmazonS3Builder> {
+    let bucket = url.username();
+    let namespace = url.host_str().unwrap_or_default();
+    if bucket.is_empty() || namespace.is_empty() {
+        return Err(DataFusionError::Configuration(format!(
+            "OCI paths look like oci://bucket@namespace/path, got {url}"
+        )));
+    }
+    let var = |names: &[&str]| names.iter().find_map(|n| std::env::var(n).ok().filter(|v| !v.is_empty()));
+    let region = var(&["OCI_REGION", "AWS_REGION"]).ok_or_else(|| {
+        DataFusionError::Configuration("oci:// paths need OCI_REGION (for example us-ashburn-1)".into())
+    })?;
+    let endpoint = var(&["OCI_S3_ENDPOINT"])
+        .unwrap_or_else(|| format!("https://{namespace}.compat.objectstorage.{region}.oraclecloud.com"));
+    let mut builder = object_store::aws::AmazonS3Builder::new()
+        .with_bucket_name(bucket)
+        .with_region(region)
+        .with_endpoint(&endpoint)
+        .with_virtual_hosted_style_request(false)
+        .with_allow_http(endpoint.starts_with("http://"));
+    if let (Some(key), Some(secret)) = (
+        var(&["OCI_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID"]),
+        var(&["OCI_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY"]),
+    ) {
+        builder = builder.with_access_key_id(key).with_secret_access_key(secret);
+    }
+    Ok(builder)
 }
 
 /// Runtime with cloud storage support; `temp_dir` holds spill files.
@@ -147,6 +183,7 @@ mod tests {
         assert_eq!(bucket_name(&a), "alpha@acct.dfs.core.windows.net");
         assert_ne!(bucket_name(&a), bucket_name(&b));
         assert_eq!(bucket_name(&Url::parse("s3://lake/t").unwrap()), "lake");
+        assert_eq!(bucket_name(&Url::parse("oci://lake@ns/t").unwrap()), "lake@ns");
     }
 
     #[tokio::test]

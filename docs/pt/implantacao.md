@@ -86,11 +86,12 @@ SeaweedFS), Azure (Azurite, floci-az, inclusive namespace hierárquico) e GCS
 (floci-gcp); os emuladores de GCS ignoram a pré-condição, então commits
 concorrentes no GCS foram conferidos só pelo código do cliente.
 
-O Object Storage da Oracle Cloud (OCI) funciona pelo endpoint compatível com
-S3: `s3://bucket/...` com
-`AWS_ENDPOINT=https://<namespace>.compat.objectstorage.<region>.oraclecloud.com`
-e uma Customer Secret Key como `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`.
-Caminhos `oci://` nativos ainda não são suportados.
+O Object Storage da Oracle Cloud (OCI) usa `oci://bucket@namespace/caminho`,
+como o conector HDFS da Oracle, pela API compatível com S3 da OCI: defina
+`OCI_REGION` (por exemplo `us-ashburn-1`) e uma Customer Secret Key como
+`OCI_ACCESS_KEY_ID`/`OCI_SECRET_ACCESS_KEY` (as variáveis `AWS_*` também
+servem). O endpoint `https://<namespace>.compat.objectstorage.<region>.oraclecloud.com`
+vem do caminho; `OCI_S3_ENDPOINT` o substitui.
 
 ## Alta disponibilidade
 
@@ -182,7 +183,6 @@ local, NFSv4).
 
 - Arquivos de texto e ORC em object storage são lidos inteiros na memória (um
   arquivo por vez); arquivos únicos muito grandes precisam de RAM suficiente.
-- OCI só pelo endpoint compatível com S3 (sem `oci://` nativo).
 - Uma troca de master perde as consultas em execução naquele momento (o cliente repete), como no Spark standalone.
 - Código com `SparkContext`/RDD não tem forma Spark Connect; veja
   [código JVM legado](jvm-legado.md).
