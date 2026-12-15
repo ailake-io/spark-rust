@@ -80,10 +80,17 @@ pub(crate) fn script(
                 }
                 None => String::new(),
             };
+            // Load what the catalog needs, then lock DuckDB before ATTACH sees
+            // client values.
+            let mut load = String::from("INSTALL ducklake; LOAD ducklake; ");
+            for (prefix, extension) in [("sqlite:", "sqlite"), ("postgres:", "postgres"), ("mysql:", "mysql")] {
+                if catalog.starts_with(prefix) {
+                    load.push_str(&format!("INSTALL {extension}; LOAD {extension}; "));
+                }
+            }
             Ok(format!(
-                "INSTALL ducklake; LOAD ducklake; \
-                 ATTACH {} AS lake ({}); \
-                 {LOCKDOWN}COPY (SELECT * FROM lake.{table}{at}) TO {out} (FORMAT parquet);",
+                "{load}{LOCKDOWN}ATTACH {} AS lake ({}); \
+                 COPY (SELECT * FROM lake.{table}{at}) TO {out} (FORMAT parquet);",
                 literal(&format!("ducklake:{catalog}")),
                 attach.join(", ")
             ))
@@ -94,16 +101,15 @@ pub(crate) fn script(
             if !allow_query {
                 return Err("format(\"duckdb\") runs client SQL in DuckDB; enable it on the server with SPARK_RUST_DUCKDB_QUERY=1".into());
             }
-            let query = query.trim().trim_end_matches(';');
-            // One statement only: it is embedded in COPY (...).
-            if query.contains(';') {
-                return Err("duckdb query must be a single statement without ';'".into());
-            }
+            // The client SQL is a string literal handed to DuckDB's query()
+            // table function, which runs exactly one SELECT; it is never
+            // spliced into the script.
+            let query = literal(query.trim().trim_end_matches(';'));
             let attach = match option(options, "database") {
                 Some(database) => format!("ATTACH {} AS db (READ_ONLY); USE db; ", literal(database)),
                 None => String::new(),
             };
-            Ok(format!("{attach}{LOCKDOWN}COPY ({query}) TO {out} (FORMAT parquet);"))
+            Ok(format!("{LOCKDOWN}{attach}COPY (SELECT * FROM query({query})) TO {out} (FORMAT parquet);"))
         }
         other => Err(format!("not a DuckDB format: {other}")),
     }
@@ -180,7 +186,7 @@ mod tests {
             ("version".to_string(), "3".to_string()),
         ]);
         let text = script("ducklake", Some("main.sa\"les"), &options, Path::new("/t/o.parquet"), false).unwrap();
-        assert!(text.contains("ATTACH 'ducklake:/x/it''s.ducklake' AS lake (READ_ONLY)"));
+        assert!(text.contains("SET lock_configuration = true; ATTACH 'ducklake:/x/it''s.ducklake' AS lake (READ_ONLY)"));
         assert!(text.contains("lake.\"main\".\"sa\"\"les\" AT (VERSION => 3)"));
         assert!(script("ducklake", Some("a.b.c"), &options, Path::new("/o"), true).is_err());
         let bad = HashMap::from([
@@ -193,11 +199,15 @@ mod tests {
         // Off unless the server opts in; then still one statement only.
         let query = HashMap::from([("query".to_string(), "SELECT 1".to_string())]);
         assert!(script("duckdb", None, &query, Path::new("/o"), false).is_err());
-        assert!(script("duckdb", None, &query, Path::new("/o"), true).unwrap().contains("SET lock_configuration = true; COPY (SELECT 1)"));
-        let stacked = HashMap::from([(
+        assert!(script("duckdb", None, &query, Path::new("/o"), true)
+            .unwrap()
+            .starts_with("SET allow_community_extensions"));
+        // Client SQL only ever appears as one quoted literal.
+        let breakout = HashMap::from([(
             "query".to_string(),
-            "SELECT 1) TO '/x'; INSTALL shellfs FROM community; (SELECT 1".to_string(),
+            "SELECT 1) TO '/x' (FORMAT csv) --".to_string(),
         )]);
-        assert!(script("duckdb", None, &stacked, Path::new("/o"), true).is_err());
+        let text = script("duckdb", None, &breakout, Path::new("/o"), true).unwrap();
+        assert!(text.contains("query('SELECT 1) TO ''/x'' (FORMAT csv) --')"));
     }
 }
