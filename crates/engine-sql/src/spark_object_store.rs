@@ -186,6 +186,45 @@ mod tests {
         assert_eq!(bucket_name(&Url::parse("oci://lake@ns/t").unwrap()), "lake@ns");
     }
 
+    #[test]
+    fn take_lines_splits_like_spark_across_chunks() {
+        let (mut buf, mut scanned, mut out) = (Vec::new(), 0, Vec::new());
+        for chunk in [&b"a\r"[..], b"\nb\rc", b"\n\nlong", b"er"] {
+            buf.extend_from_slice(chunk);
+            take_lines(&mut buf, &mut scanned, false, &mut out, 100);
+        }
+        take_lines(&mut buf, &mut scanned, true, &mut out, 100);
+        let lines: Vec<&[u8]> = out.iter().map(Vec::as_slice).collect();
+        assert_eq!(lines, [&b"a"[..], b"b", b"c", b"", b"longer"]);
+        assert!(buf.is_empty());
+    }
+
+    #[tokio::test]
+    async fn text_lines_stream_in_batches() {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        let context = datafusion::prelude::SessionContext::new();
+        let store = std::sync::Arc::new(object_store::memory::InMemory::new());
+        context.register_object_store(&Url::parse("s3://bucket").unwrap(), store.clone());
+        let body = (0..20_000).map(|i| format!("l{i}")).collect::<Vec<_>>().join("\r\n");
+        object_store::ObjectStoreExt::put(store.as_ref(), &object_store::path::Path::from("t.txt"), body.into_bytes().into())
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("value", DataType::Utf8, false)]));
+        let lines = TextLines::new(&context.runtime_env(), "s3://bucket/t.txt", schema.clone()).unwrap();
+        let table = datafusion::catalog::streaming::StreamingTable::try_new(schema, vec![Arc::new(lines)]).unwrap();
+        let batches = context.read_table(Arc::new(table)).unwrap().collect().await.unwrap();
+        assert!(batches.len() >= 3);
+        let values: Vec<String> = batches
+            .iter()
+            .flat_map(|b| {
+                let column = b.column(0).as_any().downcast_ref::<datafusion::arrow::array::StringArray>().unwrap();
+                column.iter().map(|v| v.unwrap().to_string()).collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(values.len(), 20_000);
+        assert_eq!((values[0].as_str(), values[19_999].as_str()), ("l0", "l19999"));
+    }
+
     #[tokio::test]
     async fn get_bytes_refuses_objects_over_the_limit() {
         let context = datafusion::prelude::SessionContext::new();
@@ -198,6 +237,126 @@ mod tests {
         assert_eq!(get_bytes(&runtime, "s3://bucket/f.txt", 10).await.unwrap().len(), 10);
         let error = get_bytes(&runtime, "s3://bucket/f.txt", 9).await.unwrap_err();
         assert!(error.to_string().contains("over the 9 bytes limit"), "{error}");
+    }
+}
+
+/// Lines per batch of a streamed text object.
+const TEXT_BATCH_LINES: usize = 8192;
+
+/// Longest line a streamed text object may hold (memory stays bounded by it).
+pub(crate) const MAX_TEXT_LINE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Spark `text` rows (`value STRING`) of one object, read as a byte stream
+/// and split on `\n`, `\r` and `\r\n` as lines arrive, so the object never
+/// sits whole in memory.
+#[derive(Debug)]
+pub(crate) struct TextLines {
+    store: Arc<dyn ObjectStore>,
+    key: object_store::path::Path,
+    path: String,
+    schema: datafusion::arrow::datatypes::SchemaRef,
+}
+
+impl TextLines {
+    pub(crate) fn new(runtime: &RuntimeEnv, path: &str, schema: datafusion::arrow::datatypes::SchemaRef) -> Result<Self> {
+        let (store, key) = resolve(runtime, path)?;
+        Ok(Self { store, key, path: path.to_string(), schema })
+    }
+}
+
+/// Splits complete lines off the front of `buf` into `out` (at most `max`).
+/// `scanned` is how far `buf` is known to hold no line break. A trailing
+/// `\r` waits for the next chunk (it may start `\r\n`) unless `eof`.
+fn take_lines(buf: &mut Vec<u8>, scanned: &mut usize, eof: bool, out: &mut Vec<Vec<u8>>, max: usize) {
+    let (mut start, mut i) = (0, *scanned);
+    while i < buf.len() && out.len() < max {
+        match buf[i] {
+            b'\n' => {
+                out.push(buf[start..i].to_vec());
+                i += 1;
+                start = i;
+            }
+            b'\r' if i + 1 == buf.len() && !eof => break,
+            b'\r' => {
+                out.push(buf[start..i].to_vec());
+                i += if buf.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if eof && out.len() < max && i >= buf.len() && start < buf.len() {
+        out.push(buf[start..].to_vec());
+        start = buf.len();
+        i = start;
+    }
+    buf.drain(..start);
+    *scanned = i - start;
+}
+
+impl datafusion::physical_plan::streaming::PartitionStream for TextLines {
+    fn schema(&self) -> &datafusion::arrow::datatypes::SchemaRef {
+        &self.schema
+    }
+
+    fn execute(&self, _ctx: Arc<datafusion::execution::TaskContext>) -> datafusion::execution::SendableRecordBatchStream {
+        use datafusion::arrow::array::StringArray;
+        use datafusion::arrow::record_batch::RecordBatch;
+        use futures::{StreamExt, TryStreamExt};
+
+        struct State {
+            chunks: Option<futures::stream::BoxStream<'static, object_store::Result<bytes::Bytes>>>,
+            buf: Vec<u8>,
+            scanned: usize,
+            eof: bool,
+        }
+        let (store, key, path, schema) = (self.store.clone(), self.key.clone(), self.path.clone(), self.schema.clone());
+        let state = State { chunks: None, buf: Vec::new(), scanned: 0, eof: false };
+        let batches = futures::stream::try_unfold(state, move |mut state| {
+            let (store, key, path, schema) = (store.clone(), key.clone(), path.clone(), schema.clone());
+            async move {
+                if state.chunks.is_none() {
+                    let result = object_store::ObjectStoreExt::get(store.as_ref(), &key).await.map_err(store_error)?;
+                    state.chunks = Some(result.into_stream());
+                }
+                let mut lines = Vec::new();
+                loop {
+                    take_lines(&mut state.buf, &mut state.scanned, state.eof, &mut lines, TEXT_BATCH_LINES);
+                    if lines.len() == TEXT_BATCH_LINES || state.eof {
+                        break;
+                    }
+                    match state.chunks.as_mut().expect("stream opened above").next().await {
+                        Some(chunk) => {
+                            state.buf.extend_from_slice(&chunk.map_err(store_error)?);
+                            if state.buf.len() > MAX_TEXT_LINE_BYTES && !lines.is_empty() {
+                                break;
+                            }
+                            if state.buf.len() > MAX_TEXT_LINE_BYTES + TEXT_BATCH_LINES {
+                                return Err(DataFusionError::Execution(format!(
+                                    "text path {path:?} has a line over {MAX_TEXT_LINE_BYTES} bytes"
+                                )));
+                            }
+                        }
+                        None => state.eof = true,
+                    }
+                }
+                if lines.is_empty() {
+                    return Ok(None);
+                }
+                let values = lines
+                    .into_iter()
+                    .map(|line| {
+                        String::from_utf8(line).map_err(|error| {
+                            DataFusionError::Execution(format!("text path {path:?} is not valid UTF-8: {error}"))
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let batch = RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(values))])?;
+                Ok(Some((batch, state)))
+            }
+        })
+        .map_err(|error: DataFusionError| error);
+        Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(self.schema.clone(), batches.boxed()))
     }
 }
 
@@ -319,8 +478,6 @@ pub(crate) async fn get_bytes(runtime: &RuntimeEnv, path: &str, max_bytes: u64) 
     Ok(buffer.into())
 }
 
-/// Per-file cap for formats read whole into memory (text, ORC).
-pub(crate) const MAX_IN_MEMORY_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Names of the "directories" directly below an object storage prefix.
 pub(crate) async fn child_prefixes(runtime: &RuntimeEnv, path: &str) -> Result<Vec<String>> {

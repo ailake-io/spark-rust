@@ -150,9 +150,10 @@ local, NFSv4).
   depois `PATCH .../permissions/external_location/<nome>`). External
   locations não podem se sobrepor, e nenhuma tabela pode dividir storage com
   outra tabela, um volume ou o storage gerenciado.
-- Arquivos de texto em object storage são lidos inteiros na memória e
-  recusados acima de 1 GiB por arquivo (conferido durante o download); ORC é
-  lido por faixas de bytes.
+- Arquivos de texto em object storage são lidos em streaming, linha a linha
+  (uma partição por arquivo, linhas de até 256 MiB); `wholetext` mantém os
+  limites de 64 MiB por arquivo / 256 MiB no total. ORC é lido por faixas de
+  bytes.
 
 ## Variáveis de ambiente
 
@@ -182,8 +183,9 @@ local, NFSv4).
 
 ## Lacunas conhecidas
 
-- Arquivos de texto em object storage são lidos inteiros na memória, até 1 GiB
-  por arquivo.
+- Em cluster, texto remoto no modo linha ainda passa pelo driver (não tem
+  forma de scan de arquivo), então texto muito grande deve ser dividido em
+  vários arquivos.
 - Uma troca de master perde as consultas em execução naquele momento (o cliente repete), como no Spark standalone.
 - Código com `SparkContext`/RDD não tem forma Spark Connect; veja
   [código JVM legado](jvm-legado.md).

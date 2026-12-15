@@ -147,8 +147,9 @@ The lock needs a filesystem with working `flock` (local disks, NFSv4).
   then `PATCH .../permissions/external_location/<name>`). External
   locations may not overlap each other, and no table may share storage
   with another table, a volume or the managed storage.
-- Text files on object storage are read whole into memory and refused above
-  1 GiB per file (checked while downloading); ORC is read by byte ranges.
+- Text files on object storage are streamed line by line (one partition per
+  file, lines up to 256 MiB); `wholetext` keeps its 64 MiB per file / 256 MiB
+  total limits. ORC is read by byte ranges.
 
 ## Environment variables
 
@@ -178,8 +179,9 @@ The lock needs a filesystem with working `flock` (local disks, NFSv4).
 
 ## Known gaps
 
-- Text files on object storage are read whole into memory, at most 1 GiB per
-  file.
+- On a cluster, remote text in line mode still passes through the driver
+  (it has no file-scan form yet), so very large text should be split into
+  several files or read locally per executor.
 - A master failover loses the queries running at that moment (clients retry), as in Spark standalone.
 - `SparkContext`/RDD code has no Spark Connect form; see
   [legacy JVM code](legacy-jvm.md).

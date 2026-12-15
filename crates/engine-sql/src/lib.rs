@@ -18939,8 +18939,8 @@ impl NativeSession {
         self.read_batches(schema, vec![all])
     }
 
-    /// Text from object storage, read in memory, with the same line
-    /// splitting and `wholetext` limits as local text.
+    /// Text from object storage with the same line splitting and
+    /// `wholetext` limits as local text; line mode streams each object.
     pub async fn read_text_remote(&self, path: &str, wholetext: bool) -> Result<NativeQuery> {
         use datafusion::arrow::array::StringArray;
         const MAX_WHOLETEXT_FILE_BYTES: usize = 64 * 1024 * 1024;
@@ -18948,7 +18948,24 @@ impl NativeSession {
         const MAX_WHOLETEXT_FILES: usize = 10_000;
         let runtime = self.context.runtime_env();
         let files = spark_object_store::list_files(&runtime, path).await?;
-        if wholetext && files.len() > MAX_WHOLETEXT_FILES {
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new("value", DataType::Utf8, false),
+        ]));
+        if !wholetext {
+            // One streamed partition per object: lines arrive in batches and
+            // no object is held whole in memory.
+            let partitions = files
+                .iter()
+                .map(|file| {
+                    spark_object_store::TextLines::new(&runtime, file, schema.clone()).map(|lines| {
+                        Arc::new(lines) as Arc<dyn datafusion::physical_plan::streaming::PartitionStream>
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let table = datafusion::catalog::streaming::StreamingTable::try_new(schema, partitions)?;
+            return self.context.read_table(Arc::new(table)).map(NativeQuery);
+        }
+        if files.len() > MAX_WHOLETEXT_FILES {
             return Err(DataFusionError::Execution(format!(
                 "text wholetext mode supports at most {MAX_WHOLETEXT_FILES} files"
             )));
@@ -18956,27 +18973,15 @@ impl NativeSession {
         let mut lines = Vec::<String>::new();
         let mut total = 0_usize;
         for file in files {
-            // Size checked before download: wholetext against what is left of
-            // its per-file/total budget, line mode against the in-memory cap.
-            let max = if wholetext {
-                MAX_WHOLETEXT_FILE_BYTES.min(MAX_WHOLETEXT_TOTAL_BYTES.saturating_sub(total)) as u64
-            } else {
-                spark_object_store::MAX_IN_MEMORY_FILE_BYTES
-            };
+            // Size checked before download against what is left of the
+            // per-file/total budget.
+            let max = MAX_WHOLETEXT_FILE_BYTES.min(MAX_WHOLETEXT_TOTAL_BYTES.saturating_sub(total)) as u64;
             let bytes = spark_object_store::get_bytes(&runtime, &file, max).await?;
             total += bytes.len();
-            let contents = String::from_utf8(bytes.to_vec()).map_err(|error| {
+            lines.push(String::from_utf8(bytes.to_vec()).map_err(|error| {
                 DataFusionError::Execution(format!("text path {file:?} is not valid UTF-8: {error}"))
-            })?;
-            if wholetext {
-                lines.push(contents);
-            } else {
-                lines.extend(split_spark_text_lines(&contents).into_iter().map(str::to_owned));
-            }
+            })?);
         }
-        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
-            datafusion::arrow::datatypes::Field::new("value", DataType::Utf8, false),
-        ]));
         let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(lines))])?;
         self.read_batches(schema, vec![vec![batch]])
     }
