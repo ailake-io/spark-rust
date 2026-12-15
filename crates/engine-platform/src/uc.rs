@@ -258,10 +258,47 @@ const PRIVILEGES: &[&str] = &[
     "WRITE_FILES",
 ];
 
+/// The one form storage locations are stored and compared in, so a path
+/// cannot pass a prefix check while pointing elsewhere: `.`/`..` and empty
+/// segments are refused, local paths must be absolute (`file://` is
+/// dropped), scheme and host are lowercased, no trailing `/`. Nothing in the
+/// engine percent-decodes keys, so `%` stays literal on both sides.
+pub fn canonical_location(location: &str) -> UcResult<String> {
+    let location = location.trim();
+    let (prefix, path) = match location.split_once("://") {
+        Some(("file", rest)) => (String::new(), rest.to_string()),
+        Some((scheme, rest)) => {
+            let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+            if host.is_empty() {
+                return Err(UcError::invalid(format!("location {location} has no bucket or host")));
+            }
+            (
+                format!("{}://{}", scheme.to_ascii_lowercase(), host.to_ascii_lowercase()),
+                format!("/{path}"),
+            )
+        }
+        None => (String::new(), location.to_string()),
+    };
+    if !path.starts_with('/') {
+        return Err(UcError::invalid(format!("location {location} must be an absolute path or URL")));
+    }
+    let trimmed = path.trim_end_matches('/');
+    for segment in trimmed.split('/').skip(1) {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(UcError::invalid(format!(
+                "location {location} has an empty, '.' or '..' segment"
+            )));
+        }
+    }
+    Ok(format!("{prefix}{trimmed}"))
+}
+
 /// Whether two storage paths overlap (one equals or contains the other),
-/// comparing whole path segments.
+/// comparing whole path segments of their canonical forms.
 fn paths_overlap(a: &str, b: &str) -> bool {
-    let (a, b) = (a.trim_end_matches('/'), b.trim_end_matches('/'));
+    let canonical = |p: &str| canonical_location(p).unwrap_or_else(|_| p.trim_end_matches('/').to_string());
+    let (a, b) = (canonical(a), canonical(b));
+    let (a, b) = (a.as_str(), b.as_str());
     let below = |child: &str, parent: &str| {
         child == parent || child.strip_prefix(parent).is_some_and(|rest| rest.starts_with('/'))
     };
@@ -445,7 +482,9 @@ impl UnityCatalog {
             let Some(location) = &info.storage_location else {
                 return Err(UcError::invalid("EXTERNAL tables need a storage_location"));
             };
-            self.check_location_free(location)?;
+            let location = canonical_location(location)?;
+            self.check_location_free(&location)?;
+            info.storage_location = Some(location);
         }
         if info.table_type == "MANAGED" && info.storage_location.is_none() {
             let dir = self.managed_dir("tables", &info.full_name);
@@ -582,10 +621,7 @@ impl UnityCatalog {
 
     pub fn create_external_location(&self, mut info: ExternalLocationInfo) -> UcResult<ExternalLocationInfo> {
         check_name(&info.name)?;
-        info.url = info.url.trim_end_matches('/').to_string();
-        if info.url.is_empty() {
-            return Err(UcError::invalid("external location needs a url"));
-        }
+        info.url = canonical_location(&info.url)?;
         if paths_overlap(&info.url, &self.storage_root.to_string_lossy()) {
             return Err(UcError::invalid(format!(
                 "external location {} overlaps the metastore's managed storage",
@@ -636,7 +672,8 @@ impl UnityCatalog {
 
     /// The external location whose url contains `path`.
     fn covering_location(&self, path: &str) -> Option<ExternalLocationInfo> {
-        let path = path.trim_end_matches('/');
+        let path = canonical_location(path).ok()?;
+        let path = path.as_str();
         self.read(|m| {
             m.external_locations
                 .values()
@@ -688,6 +725,7 @@ impl UnityCatalog {
     /// (or ownership of it). The path must also be free (see
     /// [`Self::check_location_free`]).
     pub fn check_create_external_table(&self, principal: &str, schema: &str, location: &str) -> UcResult<()> {
+        let location = &canonical_location(location)?;
         let info = self.get_schema(schema)?;
         let catalog = info.catalog_name.clone();
         let schema_ok = self.get_catalog(&catalog).is_ok_and(|c| c.owner == principal)
@@ -1141,6 +1179,11 @@ mod external_location_tests {
         grant(&uc, "external_location", "lake", &["CREATE_EXTERNAL_TABLE"]);
         check("s3://lake/a").unwrap();
         assert!(check("s3://lakehouse/a").is_err(), "prefix must match whole segments");
+        assert!(check("s3://lake/a/../../other").is_err(), "no '..' escapes");
+        assert!(check("s3://lake//a").is_err(), "no empty segments");
+        assert!(check("relative/a").is_err(), "local paths must be absolute");
+        assert_eq!(canonical_location("S3://Lake/a/").unwrap(), "s3://lake/a");
+        assert_eq!(canonical_location("file:///data/x").unwrap(), "/data/x");
         uc.create_table(TableInfo {
             name: "t".into(),
             catalog_name: "main".into(),
