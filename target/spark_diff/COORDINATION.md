@@ -2688,3 +2688,9 @@ Prioridades sugeridas: (1) temporal/intervalos (Codex); (2) último dígito kurt
   Ambiente: testes Python do Connect precisam de `cloudpickle` (não instalado). Disco: compilar com
   CARGO_PROFILE_DEV_DEBUG=0 (binários de teste com debug ~830MB cada encheram 938G).
   Próximo: plugin JVM (auto-start do sidecar, health/timeout, reflect/java_method fallback, JARs de terceiros, e2e).
+
+## 2026-12-14 (Claude)
+- Done: legacy JVM (addArtifacts JARs, Java/Scala lambdas via JVM Connect client, UDFs on cluster executors with HMAC-signed payloads).
+- Done: Spark 4.3.0 comparison fixes (Connect result schema, range in UNION, struct field access, round, names). Commits afab6a6..97a7b8d.
+- Done 2026-12-15: duplicate output names, DuckDB/DuckLake plugin (hardened), F.expr/where(str) everywhere, equal-resources benchmark, bilingual README/docs. Commits 4d01ec0..1666d14.
+- Open (documented gaps): Delta on object storage, HA master, cluster-internal auth (network-level by decision), notebook job tasks.
