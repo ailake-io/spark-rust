@@ -67,7 +67,14 @@ falhou terminam como `UPSTREAM_FAILED`. API (`/api/2.2/jobs`): `create`,
 ]}
 ```
 
-Tarefas de notebook não são suportadas.
+Tarefas de notebook (`"notebook_task": {"notebook_path": "/jobs/relatorio", "base_parameters": {"n": "10"}}`)
+rodam notebooks Jupyter (`.ipynb`) e notebooks fonte do Databricks
+(`.py`/`.sql` com `# COMMAND ----------`; a extensão é opcional) como scripts
+Python contra o Spark Connect. Células `%sql` rodam por `spark.sql` e são
+exibidas, células `%md` são puladas; `spark`, `display`,
+`dbutils.widgets.get` (`base_parameters`, sobrescritos pelos parâmetros do
+job) e `dbutils.notebook.exit` estão disponíveis. `%sh`, `%pip`, `%run` e
+outras linguagens fazem a tarefa falhar.
 
 ## Ingestão (estilo Lakeflow Connect)
 

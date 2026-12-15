@@ -181,6 +181,5 @@ The lock needs a filesystem with working `flock` (local disks, NFSv4).
   at a time); very large single files need enough RAM.
 - OCI only through its S3-compatible endpoint (no native `oci://`).
 - A master failover loses the queries running at that moment (clients retry), as in Spark standalone.
-- Notebook tasks are not supported in Jobs (use Python or SQL tasks).
 - `SparkContext`/RDD code has no Spark Connect form; see
   [legacy JVM code](legacy-jvm.md).

@@ -615,10 +615,56 @@ impl Jobs {
                 .run_pipeline(&pipeline.pipeline_id, pipeline.full_refresh)
                 .await;
         }
-        if task.notebook_task.is_some() {
-            return Err("notebook_task is not supported: notebooks need the Databricks runtime; use spark_python_task or sql_task".into());
+        if let Some(notebook) = &task.notebook_task {
+            return self.run_notebook(notebook, parameters).await;
         }
         Err(format!("task '{}' has no task type", task.task_key))
+    }
+
+    /// `notebook_task: {notebook_path, base_parameters}`: the notebook runs
+    /// as a Python script (see [`crate::notebook`]). Job parameters override
+    /// `base_parameters`, as in Databricks.
+    async fn run_notebook(
+        &self,
+        task: &Value,
+        parameters: &BTreeMap<String, String>,
+    ) -> Result<String, String> {
+        let path = task["notebook_path"]
+            .as_str()
+            .ok_or("notebook_task needs notebook_path")?;
+        let path = ["", ".ipynb", ".py", ".sql"]
+            .iter()
+            .map(|ext| format!("{path}{ext}"))
+            .find(|p| std::path::Path::new(p).is_file())
+            .ok_or_else(|| format!("notebook {path} not found (.ipynb, .py or .sql)"))?;
+        let text = tokio::fs::read_to_string(&path)
+            .await
+            .map_err(|e| format!("cannot read {path}: {e}"))?;
+        let mut values: BTreeMap<String, String> = task["base_parameters"]
+            .as_object()
+            .map(|o| {
+                o.iter()
+                    .map(|(k, v)| (k.clone(), v.as_str().map_or_else(|| v.to_string(), str::to_owned)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        values.extend(parameters.clone());
+        let script = crate::notebook::to_script(&path, &text, &values)?;
+        let file = tempfile_path("notebook", "py");
+        tokio::fs::write(&file, script)
+            .await
+            .map_err(|e| format!("cannot write notebook script: {e}"))?;
+        let result = self
+            .run_python(
+                &PythonTask {
+                    python_file: file.to_string_lossy().into_owned(),
+                    parameters: Vec::new(),
+                },
+                parameters,
+            )
+            .await;
+        let _ = tokio::fs::remove_file(&file).await;
+        result
     }
 
     async fn run_python(
@@ -910,4 +956,16 @@ impl TaskExecutor for SessionTaskExecutor {
     fn python(&self) -> (String, Option<String>) {
         (self.python.clone(), self.spark_remote.clone())
     }
+}
+
+/// A fresh path in the temp directory (process id + counter + time).
+fn tempfile_path(prefix: &str, extension: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    std::env::temp_dir().join(format!(
+        "spark-rust-{prefix}-{}-{}-{}.{extension}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed),
+        now_ms()
+    ))
 }

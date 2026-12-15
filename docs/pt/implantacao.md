@@ -184,6 +184,5 @@ local, NFSv4).
   arquivo por vez); arquivos únicos muito grandes precisam de RAM suficiente.
 - OCI só pelo endpoint compatível com S3 (sem `oci://` nativo).
 - Uma troca de master perde as consultas em execução naquele momento (o cliente repete), como no Spark standalone.
-- Tarefas de notebook não são suportadas em Jobs (use tarefas Python ou SQL).
 - Código com `SparkContext`/RDD não tem forma Spark Connect; veja
   [código JVM legado](jvm-legado.md).

@@ -66,7 +66,14 @@ cron schedules and cancellation; downstream tasks of a failure end as
 ]}
 ```
 
-Notebook tasks are not supported.
+Notebook tasks (`"notebook_task": {"notebook_path": "/jobs/report", "base_parameters": {"n": "10"}}`)
+run Jupyter (`.ipynb`) and Databricks source notebooks (`.py`/`.sql` with
+`# COMMAND ----------`; the extension may be omitted) as Python scripts
+against Spark Connect. `%sql` cells run through `spark.sql` and are shown,
+`%md` cells are skipped; `spark`, `display`, `dbutils.widgets.get`
+(`base_parameters`, overridden by job parameters) and
+`dbutils.notebook.exit` are available. `%sh`, `%pip`, `%run` and other
+languages fail the task.
 
 ## Ingestion (Lakeflow Connect-style)
 

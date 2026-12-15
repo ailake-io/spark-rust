@@ -100,4 +100,3 @@ Notas detalhadas por função e o registro de desenvolvimento ficam em
 ## Ainda não suportado
 
 - Código com `SparkContext`/RDD (não tem forma Spark Connect, nem no Spark).
-- Tarefas de notebook em jobs.
