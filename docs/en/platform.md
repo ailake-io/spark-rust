@@ -130,9 +130,12 @@ works wherever the platform token does; `GET .../users/me` shows who you
 are and your groups. Users who are not administrators use their token with Spark Connect,
 where their grants apply; in the UI and REST APIs they can only call
 `users/me`. With `SPARK_RUST_UC_URL` (or `SPARK_RUST_UC_DIR`) set, the Spark
-Connect server accepts a user's token besides `SPARK_RUST_TOKEN`
+Connect server accepts the token of a user marked administrator besides `SPARK_RUST_TOKEN`
 (`sc://host:15002/;token=srpat-…`) and checks that user's grants, including
-those given to their groups; sessions of different users are kept apart.
+those given to their groups; sessions of different users are kept apart. Ordinary users are refused for now: a Connect session can run Python and
+JVM UDFs and read paths on the server, so it is no sandbox; until sessions
+are isolated, give non-administrators access through administrators'
+pipelines and jobs.
 Tokens are checked against Unity Catalog at most every 30 seconds, so a
 rotated or deleted token can keep working for up to 30 seconds. The platform token (`--token`) is always an administrator;
 without one, only loopback is served and callers without a bearer are

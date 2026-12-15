@@ -112,7 +112,11 @@ fn user_for_token(given: &str) -> Option<String> {
         }
     }
     let backend = engine_platform::uc_catalog::UcBackend::from_env()?;
-    let user = tokio::task::block_in_place(|| backend.user_for_token(given));
+    // Only administrators for now: a Connect session can run Python/JVM
+    // UDFs and read paths on this server, so it is not a sandbox for
+    // ordinary users (their code could read this process's secrets).
+    let user = tokio::task::block_in_place(|| backend.user_for_token(given))
+        .and_then(|(name, admin)| admin.then_some(name));
     let mut cache = TOKEN_CACHE.lock().ok()?;
     if cache.len() > 10_000 {
         cache.clear();

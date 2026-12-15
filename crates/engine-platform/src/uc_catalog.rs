@@ -199,13 +199,14 @@ impl UcBackend {
 
     /// The user a personal access token belongs to, or `None` when it is
     /// not a user's token (remote: asks `GET /users/me` with that token).
-    pub fn user_for_token(&self, token: &str) -> Option<String> {
+    /// Returns (name, admin).
+    pub fn user_for_token(&self, token: &str) -> Option<(String, bool)> {
         match self {
-            Self::Local(uc) => uc.user_for_token(token).map(|(name, _)| name),
+            Self::Local(uc) => uc.user_for_token(token),
             Self::Remote { url, .. } => {
                 let as_user = Self::Remote { url: url.clone(), token: Some(token.to_owned()) };
                 let v: serde_json::Value = as_user.call(reqwest::Method::GET, "/users/me".into(), None).ok()?;
-                v["name"].as_str().map(str::to_owned)
+                Some((v["name"].as_str()?.to_owned(), v["admin"].as_bool() == Some(true)))
             }
         }
     }
