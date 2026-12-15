@@ -119,6 +119,24 @@ impl VisitorMut for CallArgsRewriter {
     }
 
     fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Self::Break> {
+        // Spark's round(x) is round(x, 0): a DECIMAL drops its scale.
+        if let Expr::Function(function) = expression {
+            if function.name.to_string().eq_ignore_ascii_case("round") && function.over.is_none() {
+                if let FunctionArguments::List(list) = &mut function.args {
+                    if list.args.len() == 1 && list.clauses.is_empty() {
+                        list.args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::value(
+                            Value::Number("0".into(), false),
+                        ))));
+                        self.changed = true;
+                    }
+                }
+            }
+        }
+        if let Some(access) = function_field_access(expression) {
+            *expression = access;
+            self.changed = true;
+            return ControlFlow::Continue(());
+        }
         if let Some(refusal) = integer_literal_to_date(expression) {
             *expression = refusal;
             self.changed = true;
@@ -614,10 +632,47 @@ fn outer_rows(value: &Expr) -> Expr {
 /// `FROM t LATERAL VIEW [OUTER] gen(..) v AS a, b` becomes
 /// `FROM (SELECT *, gen(..) AS (a, b) FROM t) AS __lateral_view`; column
 /// references qualified by `t` or `v` lose the qualifier.
+/// `f(..).a.b` (a struct field of a function result, e.g.
+/// `named_struct(..).x` or `from_json(..).x`) as `get_field(get_field(f(..), 'a'), 'b')`;
+/// DataFusion only resolves dot access on column references.
+fn function_field_access(expression: &Expr) -> Option<Expr> {
+    use sqlparser::ast::AccessExpr;
+    let Expr::CompoundFieldAccess { root, access_chain } = expression else {
+        return None;
+    };
+    if !matches!(root.as_ref(), Expr::Function(_)) {
+        return None;
+    }
+    let mut result = root.as_ref().clone();
+    for access in access_chain {
+        let AccessExpr::Dot(Expr::Identifier(field)) = access else {
+            return None;
+        };
+        result = crate::spark_dialect::call(
+            "get_field",
+            vec![result, Expr::value(Value::SingleQuotedString(field.value.clone()))],
+        );
+    }
+    Some(result)
+}
+
+fn set_operation_generators(body: &mut sqlparser::ast::SetExpr) -> bool {
+    use sqlparser::ast::SetExpr;
+    match body {
+        SetExpr::SetOperation { left, right, .. } => {
+            let left = set_operation_generators(left);
+            set_operation_generators(right) | left
+        }
+        SetExpr::Select(select) => generators_from_relations(select),
+        _ => false,
+    }
+}
+
 fn rewrite_lateral_views(query: &mut sqlparser::ast::Query) -> bool {
     use sqlparser::ast::{SetExpr, TableAlias, TableFactor, TableWithJoins};
     let SetExpr::Select(select) = query.body.as_mut() else {
-        return false;
+        // UNION/INTERSECT/EXCEPT branches: range() and FROM generators.
+        return set_operation_generators(query.body.as_mut());
     };
     let table_generators = generators_from_relations(select);
     if select.lateral_views.is_empty() || select.from.len() != 1 {

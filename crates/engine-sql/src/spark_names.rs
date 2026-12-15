@@ -124,7 +124,12 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
                 Value::SingleQuotedString(text) => text.clone(),
                 _ => return None,
             };
-            format!("{} '{text}'", typed.data_type.to_string().to_ascii_uppercase())
+            let type_name = typed.data_type.to_string().to_ascii_uppercase();
+            // Exponent literals (`1e0`) are DOUBLE values, named by value.
+            match (type_name.as_str(), text.parse::<f64>()) {
+                ("DOUBLE", Ok(value)) => java_double(value),
+                _ => format!("{type_name} '{text}'"),
+            }
         }
         Expr::BinaryOp { left, op, right } => {
             let (l, r) = (spark_name(left)?, spark_name(right)?);
@@ -226,7 +231,8 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
             text
         }
         Expr::Function(function) => {
-            let name = function.name.to_string().to_ascii_lowercase();
+            // The dialect parses `a DIV b` as a call to a quoted `div`.
+            let name = function.name.to_string().to_ascii_lowercase().replace('`', "");
             let (distinct, args) = match &function.args {
                 FunctionArguments::None => (false, Vec::new()),
                 FunctionArguments::List(list) => {
@@ -236,7 +242,7 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
                     let mut args = Vec::with_capacity(list.args.len());
                     for arg in &list.args {
                         args.push(match arg {
-                            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => spark_name(e)?,
+                            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => argument_name(e)?,
                             FunctionArg::Unnamed(FunctionArgExpr::Wildcard)
                                 if name == "count" =>
                             {
@@ -301,6 +307,13 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
                     sqlparser::ast::AccessExpr::Subscript(sqlparser::ast::Subscript::Index {
                         index,
                     }) => text.push_str(&format!("[{}]", spark_name(index)?)),
+                    // A struct field of a function result: `struct(1, 2).col1`.
+                    sqlparser::ast::AccessExpr::Dot(Expr::Identifier(field))
+                        if matches!(root.as_ref(), Expr::Function(_) | Expr::Struct { .. }) =>
+                    {
+                        text.push('.');
+                        text.push_str(&field.value);
+                    }
                     _ => return None,
                 }
             }
@@ -308,6 +321,34 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
         }
         _ => return None,
     })
+}
+
+/// A function argument's name: a cast column keeps its CAST, unlike a
+/// top-level cast column (named after the column).
+fn argument_name(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Cast {
+            kind: CastKind::Cast | CastKind::DoubleColon,
+            expr: inner,
+            data_type,
+            format: None,
+        } if matches!(inner.as_ref(), Expr::Identifier(_) | Expr::CompoundIdentifier(_)) => Some(
+            format!("CAST({} AS {})", spark_name(inner)?, data_type.to_string().to_ascii_uppercase()),
+        ),
+        _ => spark_name(expr),
+    }
+}
+
+/// Java's `Double.toString` for ordinary magnitudes (`1.0`, `0.5`, `1.0E10`).
+fn java_double(value: f64) -> String {
+    let magnitude = value.abs();
+    if magnitude != 0.0 && !(1e-3..1e7).contains(&magnitude) {
+        let text = format!("{value:E}");
+        let (mantissa, exponent) = text.split_once('E').unwrap_or((&text, "0"));
+        let mantissa = if mantissa.contains('.') { mantissa.to_string() } else { format!("{mantissa}.0") };
+        return format!("{mantissa}E{exponent}");
+    }
+    format!("{value:?}")
 }
 
 fn negate(inner: String, negated: bool) -> String {
@@ -371,10 +412,15 @@ fn function_call(name: &str, mut args: Vec<String>, distinct: bool) -> Option<St
         ("percentile_approx" | "approx_percentile", 2) => args.push("10000".into()),
         ("regexp_replace", 3) => args.push("1".into()),
         ("split", 2) => args.push("-1".into()),
+        ("round" | "bround", 1) => args.push("0".into()),
+        ("months_between", 2) => args.push("true".into()),
+        ("div", 2) => return Some(format!("({} div {})", args[0], args[1])),
         _ => {}
     }
     let display = match name {
         "sqrt" => "SQRT",
+        "floor" if args.len() == 1 => "FLOOR",
+        "ceil" if args.len() == 1 => "CEIL",
         "rank" => "RANK",
         "dense_rank" => "DENSE_RANK",
         "percent_rank" => "PERCENT_RANK",

@@ -31,3 +31,18 @@ async fn range_inside_ctas() {
     let out = run(&session, "SELECT sum(v) AS s FROM r").await;
     assert!(out.contains("| 90 |"), "{out}");
 }
+
+#[tokio::test]
+async fn range_in_union_branches() {
+    let session = NativeSession::new();
+    let batches = session
+        .sql("SELECT id FROM range(3) UNION ALL SELECT id FROM range(2) ORDER BY id")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(rows, 5);
+    assert_eq!(batches[0].schema().field(0).name(), "id");
+}

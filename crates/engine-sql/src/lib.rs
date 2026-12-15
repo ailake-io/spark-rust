@@ -20399,8 +20399,15 @@ impl NativeQuery {
     }
 
     /// Schema Arrow sem qualifiers internos do plano DataFusion.
+    /// Output schema after the analyzer: the Spark rules change result types
+    /// (`3 / 2` is DOUBLE), so the unanalyzed plan's schema can be wrong.
     pub fn arrow_schema(&self) -> SchemaRef {
-        Arc::new(self.0.schema().as_arrow().clone())
+        let (state, plan) = self.0.clone().into_parts();
+        state
+            .analyzer()
+            .execute_and_check(plan, state.config_options(), |_, _| {})
+            .map(|plan| Arc::new(plan.schema().as_arrow().clone()))
+            .unwrap_or_else(|_| Arc::new(self.0.schema().as_arrow().clone()))
     }
 }
 

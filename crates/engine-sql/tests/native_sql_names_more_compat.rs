@@ -1,0 +1,51 @@
+//! More Spark output names; expected values come from Spark 4.3.0.
+
+use engine_sql::spark_expression_name;
+
+#[test]
+fn names_match_spark() {
+    let cases = [
+        ("7 div 2", "(7 div 2)"),
+        ("round(2.5)", "round(2.5, 0)"),
+        ("bround(2.5)", "bround(2.5, 0)"),
+        ("floor(-1.5)", "FLOOR(-1.5)"),
+        ("ceil(1.2)", "CEIL(1.2)"),
+        ("months_between(DATE'2024-03-31', DATE'2024-01-31')", "months_between(DATE '2024-03-31', DATE '2024-01-31', true)"),
+        ("sum(CAST(id AS DECIMAL(10,2)))", "sum(CAST(id AS DECIMAL(10,2)))"),
+        ("typeof(1L)", "typeof(1)"),
+        ("typeof(1e0)", "typeof(1.0)"),
+        ("2.5e10 + 1", "(2.5E10 + 1)"),
+    ];
+    let mut wrong = Vec::new();
+    for (sql, expected) in cases {
+        let got = spark_expression_name(sql);
+        if got.as_deref() != Some(expected) {
+            wrong.push(format!("{sql}: got {got:?}, want {expected}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `round`/`bround` of a DECIMAL without a scale keep a DECIMAL result.
+#[tokio::test]
+async fn round_decimal_without_scale() {
+    use datafusion::arrow::util::display::array_value_to_string;
+    let session = engine_sql::NativeSession::new();
+    let cases = [
+        ("typeof(round(2.5))", "decimal(2,0)"),
+        ("round(2.5)", "3"),
+        ("round(-2.5)", "-3"),
+        ("typeof(bround(2.5))", "decimal(2,0)"),
+        ("bround(2.5)", "2"),
+        ("typeof(round(2.5, 0))", "decimal(2,0)"),
+    ];
+    let mut wrong = Vec::new();
+    for (sql, expected) in cases {
+        let batches = session.sql(&format!("SELECT {sql}")).await.unwrap().collect().await.unwrap();
+        let got = array_value_to_string(batches[0].column(0), 0).unwrap();
+        if got != expected {
+            wrong.push(format!("{sql}: got {got}, want {expected}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

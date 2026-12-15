@@ -46,3 +46,14 @@ async fn division_by_zero_fails_like_spark() {
         );
     }
 }
+
+/// The reported schema must match the data: Connect encodes results with it.
+#[tokio::test]
+async fn division_schema_is_double() {
+    let session = NativeSession::new();
+    let query = session.sql("SELECT 3 / 2 AS a").await.unwrap();
+    assert_eq!(
+        query.arrow_schema().field(0).data_type(),
+        &datafusion::arrow::datatypes::DataType::Float64
+    );
+}
