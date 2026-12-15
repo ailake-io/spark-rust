@@ -17325,6 +17325,51 @@ fn sort_batches_by_clustering(
 }
 
 impl NativeSession {
+    /// A SQL expression (`F.expr("id * 2")`) planned without an input
+    /// relation: its column names stay unresolved until the expression is used
+    /// in a plan.
+    pub fn parse_sql_expr_unbound(&self, expression: &str) -> Result<Expr> {
+        let wrapped = format!("SELECT {expression}");
+        let wrapped = spark_string_literals::normalize_string_literals(&wrapped).unwrap_or(wrapped);
+        let wrapped = spark_dialect::to_standard_sql(&wrapped).unwrap_or(wrapped);
+        let expression = spark_typeof::rewrite_integer_literals(&wrapped)
+            .unwrap_or(wrapped)
+            .strip_prefix("SELECT ")
+            .map(str::to_owned)
+            .unwrap_or_else(|| expression.to_owned());
+        // Placeholder fields for the names it mentions; their real types come
+        // from the plan the expression ends up in.
+        let mut fields: Vec<(Option<datafusion::common::TableReference>, Arc<datafusion::arrow::datatypes::Field>)> =
+            Vec::new();
+        if let Ok(parsed) = sqlparser::parser::Parser::new(&sqlparser::dialect::GenericDialect {})
+            .try_with_sql(&expression)
+            .and_then(|mut parser| parser.parse_expr())
+        {
+            let _ = sqlparser::ast::visit_expressions(&parsed, |e| {
+                let (qualifier, name) = match e {
+                    sqlparser::ast::Expr::Identifier(ident) => (None, ident.value.clone()),
+                    sqlparser::ast::Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
+                        (Some(datafusion::common::TableReference::bare(parts[0].value.clone())), parts[1].value.clone())
+                    }
+                    _ => return std::ops::ControlFlow::<()>::Continue(()),
+                };
+                if !fields.iter().any(|(q, f)| q == &qualifier && f.name() == &name) {
+                    fields.push((
+                        qualifier,
+                        Arc::new(datafusion::arrow::datatypes::Field::new(
+                            name,
+                            datafusion::arrow::datatypes::DataType::Null,
+                            true,
+                        )),
+                    ));
+                }
+                std::ops::ControlFlow::Continue(())
+            });
+        }
+        let schema = datafusion::common::DFSchema::new_with_metadata(fields, std::collections::HashMap::<String, String>::new())?;
+        self.context.state().create_logical_expr(&expression, &schema)
+    }
+
     pub fn new() -> Self {
         Self::with_options(SparkSessionOptions::default())
     }

@@ -14,6 +14,7 @@ pub mod plugin_proto {
 }
 
 mod catalog;
+mod duckdb_plugin;
 mod jvm_plugin;
 pub use jvm_plugin::register_cluster_codec as register_jvm_cluster_codec;
 mod ml_command;
@@ -7116,6 +7117,23 @@ impl ConnectSession {
                         if format == "jdbc" {
                             return self.read_jdbc(source).await;
                         }
+                        if format == "ducklake" || format == "duckdb" {
+                            let batches = duckdb_plugin::read(
+                                &format,
+                                source.paths.first().map(String::as_str),
+                                &source.options,
+                            )
+                            .await
+                            .map_err(ConnectError::UnsupportedPlan)?;
+                            let schema = match batches.first() {
+                                Some(batch) => batch.schema(),
+                                None => Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+                            };
+                            return self
+                                .sql
+                                .read_batches(schema, vec![batches])
+                                .map_err(ConnectError::Sql);
+                        }
                         let schema = source
                             .schema
                             .as_deref()
@@ -8533,10 +8551,15 @@ impl ConnectSession {
                     let condition = filter.condition.as_ref().ok_or_else(|| {
                         ConnectError::UnsupportedPlan("Filter has no condition".into())
                     })?;
-                    self.plan_relation(input)
-                        .await?
-                        .filter(connect_expression(condition, &self.sql)?)
-                        .map_err(ConnectError::Sql)
+                    let input = self.plan_relation(input).await?;
+                    // where("a = 2") arrives as SQL text.
+                    let condition = match condition.expr_type.as_ref() {
+                        Some(proto::expression::ExprType::ExpressionString(text)) => input
+                            .parse_sql_expr(&text.expression)
+                            .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?,
+                        _ => connect_expression(condition, &self.sql)?,
+                    };
+                    input.filter(condition).map_err(ConnectError::Sql)
                 }
                 Some(proto::relation::RelType::Limit(limit)) => {
                     // PySpark Connect 4.3 implements DataFrame.isEmpty as
@@ -12055,7 +12078,12 @@ fn encode_batches(
     let batches = batches
         .iter()
         .map(|batch| {
-            RecordBatch::try_new(schema.clone(), batch.columns().to_vec())
+            RecordBatch::try_new_with_options(
+                schema.clone(),
+                batch.columns().to_vec(),
+                &datafusion::arrow::record_batch::RecordBatchOptions::new()
+                    .with_row_count(Some(batch.num_rows())),
+            )
                 .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -12551,6 +12579,9 @@ fn connect_expression(
         Some(proto::expression::ExprType::UnresolvedAttribute(attribute)) => {
             Ok(col(&attribute.unparsed_identifier))
         }
+        Some(proto::expression::ExprType::ExpressionString(text)) => session
+            .parse_sql_expr_unbound(&text.expression)
+            .map_err(ConnectError::Sql),
         Some(proto::expression::ExprType::Alias(alias)) => {
             let expression = alias
                 .expr
