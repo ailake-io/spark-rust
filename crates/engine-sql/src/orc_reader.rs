@@ -60,21 +60,6 @@ pub(crate) fn read_orc_batches(
     read_orc_from(file, path, columns)
 }
 
-/// Read ORC already in memory (an object storage download).
-pub(crate) fn read_orc_bytes(
-    bytes: bytes::Bytes,
-    path: &str,
-    columns: Option<&[String]>,
-) -> Result<
-    (
-        datafusion::arrow::datatypes::SchemaRef,
-        Vec<Arrow60RecordBatch>,
-    ),
-    DataFusionError,
-> {
-    read_orc_from(bytes, path, columns)
-}
-
 fn read_orc_from<R: orc_rust::reader::ChunkReader>(
     file: R,
     path: &str,
@@ -86,11 +71,99 @@ fn read_orc_from<R: orc_rust::reader::ChunkReader>(
     ),
     DataFusionError,
 > {
-    let mut builder = ArrowReaderBuilder::try_new(file).map_err(|error| {
+    let builder = ArrowReaderBuilder::try_new(file).map_err(|error| {
         DataFusionError::Execution(format!(
             "failed to read ORC metadata from {path:?}: {error}"
         ))
     })?;
+    let reader = project(builder, path, columns)?.build();
+    let schema59 = reader.schema();
+    let mut batches = Vec::new();
+    for batch in reader {
+        let batch = batch.map_err(|error| {
+            DataFusionError::Execution(format!("failed while decoding ORC file {path:?}: {error}"))
+        })?;
+        batches.push(bridge_batch(&batch)?);
+    }
+    finish(schema59, batches)
+}
+
+/// ORC from object storage through range reads: only the footer and the
+/// stripes of the projected columns are fetched, never the whole object.
+pub(crate) async fn read_orc_object(
+    store: Arc<dyn object_store::ObjectStore>,
+    key: object_store::path::Path,
+    path: &str,
+    columns: Option<&[String]>,
+) -> Result<
+    (
+        datafusion::arrow::datatypes::SchemaRef,
+        Vec<Arrow60RecordBatch>,
+    ),
+    DataFusionError,
+> {
+    use futures::StreamExt;
+    let reader = ObjectChunkReader { store, key, size: None };
+    let builder = ArrowReaderBuilder::try_new_async(reader).await.map_err(|error| {
+        DataFusionError::Execution(format!(
+            "failed to read ORC metadata from {path:?}: {error}"
+        ))
+    })?;
+    let mut stream = project(builder, path, columns)?.build_async();
+    let schema59 = stream.schema();
+    let mut batches = Vec::new();
+    while let Some(batch) = stream.next().await {
+        let batch = batch.map_err(|error| {
+            DataFusionError::Execution(format!("failed while decoding ORC file {path:?}: {error}"))
+        })?;
+        batches.push(bridge_batch(&batch)?);
+    }
+    finish(schema59, batches)
+}
+
+/// Range reads on an object store object, for the async ORC reader.
+struct ObjectChunkReader {
+    store: Arc<dyn object_store::ObjectStore>,
+    key: object_store::path::Path,
+    size: Option<u64>,
+}
+
+impl orc_rust::reader::AsyncChunkReader for ObjectChunkReader {
+    fn len(&mut self) -> futures::future::BoxFuture<'_, std::io::Result<u64>> {
+        Box::pin(async move {
+            if let Some(size) = self.size {
+                return Ok(size);
+            }
+            let meta = object_store::ObjectStoreExt::head(self.store.as_ref(), &self.key)
+                .await
+                .map_err(std::io::Error::other)?;
+            self.size = Some(meta.size);
+            Ok(meta.size)
+        })
+    }
+
+    fn get_bytes(
+        &mut self,
+        offset_from_start: u64,
+        length: u64,
+    ) -> futures::future::BoxFuture<'_, std::io::Result<bytes::Bytes>> {
+        Box::pin(async move {
+            object_store::ObjectStoreExt::get_range(
+                self.store.as_ref(),
+                &self.key,
+                offset_from_start..offset_from_start + length,
+            )
+            .await
+            .map_err(std::io::Error::other)
+        })
+    }
+}
+
+fn project<R>(
+    mut builder: ArrowReaderBuilder<R>,
+    path: &str,
+    columns: Option<&[String]>,
+) -> Result<ArrowReaderBuilder<R>, DataFusionError> {
     if let Some(columns) = columns {
         let projection = {
             let root = builder.file_metadata().root_data_type();
@@ -105,15 +178,19 @@ fn read_orc_from<R: orc_rust::reader::ChunkReader>(
         };
         builder = builder.with_projection(projection);
     }
-    let reader = builder.build();
-    let schema59 = reader.schema();
-    let mut batches = Vec::new();
-    for batch in reader {
-        let batch = batch.map_err(|error| {
-            DataFusionError::Execution(format!("failed while decoding ORC file {path:?}: {error}"))
-        })?;
-        batches.push(bridge_batch(&batch)?);
-    }
+    Ok(builder)
+}
+
+fn finish(
+    schema59: arrow59::datatypes::SchemaRef,
+    batches: Vec<Arrow60RecordBatch>,
+) -> Result<
+    (
+        datafusion::arrow::datatypes::SchemaRef,
+        Vec<Arrow60RecordBatch>,
+    ),
+    DataFusionError,
+> {
     // IPC schema conversion is also needed for empty ORC files.
     let schema = if let Some(batch) = batches.first() {
         batch.schema()
@@ -134,4 +211,42 @@ fn read_orc_from<R: orc_rust::reader::ChunkReader>(
     // Retain owned schema independently of any batch.
     let schema = Arc::new(schema.as_ref().clone());
     Ok((schema, batches))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::array::{Int64Array, StringArray};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+
+    #[tokio::test]
+    async fn reads_orc_from_object_store_by_ranges() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("s", DataType::Utf8, true),
+        ]));
+        let batch = Arrow60RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..1000)),
+                Arc::new(StringArray::from_iter_values((0..1000).map(|i| format!("v{i}")))),
+            ],
+        )
+        .unwrap();
+        let file = std::env::temp_dir().join(format!("sr-orc-{}.orc", std::process::id()));
+        let local = file.to_string_lossy().into_owned();
+        crate::orc_writer::write_orc_file(&local, schema, &[batch]).unwrap();
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let key = object_store::path::Path::from("t/part.orc");
+        object_store::ObjectStoreExt::put(store.as_ref(), &key, std::fs::read(&file).unwrap().into())
+            .await
+            .unwrap();
+        let _ = std::fs::remove_file(&file);
+        let columns = vec!["s".to_string()];
+        let (schema, batches) = read_orc_object(store, key, "mem://t/part.orc", Some(&columns))
+            .await
+            .unwrap();
+        assert_eq!(schema.fields().len(), 1);
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1000);
+    }
 }

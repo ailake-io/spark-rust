@@ -18922,10 +18922,8 @@ impl NativeSession {
             if file != path && !file.ends_with(".orc") {
                 continue;
             }
-            let bytes =
-                spark_object_store::get_bytes(&runtime, &file, spark_object_store::MAX_IN_MEMORY_FILE_BYTES)
-                    .await?;
-            let (file_schema, batches) = orc_reader::read_orc_bytes(bytes, &file, columns)?;
+            let (store, key) = spark_object_store::resolve(&runtime, &file)?;
+            let (file_schema, batches) = orc_reader::read_orc_object(store, key, &file, columns).await?;
             schema.get_or_insert(file_schema);
             all.extend(batches);
         }
