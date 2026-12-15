@@ -22,7 +22,8 @@ use engine_platform::uc_catalog::{register_unity_catalog, UcBackend};
 use engine_sql::NativeSession;
 use serde_json::{json, Value};
 
-struct Cluster(Arc<OnceLock<ClusterView>>, String);
+/// Scheduler view, master URL and the cluster token (for worker logs).
+struct Cluster(Arc<OnceLock<ClusterView>>, String, Option<String>);
 
 #[async_trait::async_trait]
 impl ClusterInfo for Cluster {
@@ -65,6 +66,18 @@ impl ClusterInfo for Cluster {
                 "output_rows": s.output_rows, "plan": s.plan, "error": s.error,
             })).collect::<Vec<_>>(),
         }))
+    }
+
+    async fn worker_logs(&self, id: &str) -> Option<Result<String, String>> {
+        let view = self.0.get()?;
+        let worker = view.workers().await.ok()?.into_iter().find(|w| w.id == id)?;
+        // Workers serve their logs on their port + 2 (see worker --log-port).
+        let port = worker.port.saturating_add(2);
+        let tls = match engine_platform::worker_logs::ClusterTls::from_env() {
+            Ok(tls) => tls,
+            Err(error) => return Some(Err(error)),
+        };
+        Some(engine_platform::worker_logs::fetch(&worker.host, port, self.2.as_deref(), tls.as_ref()).await)
     }
 
     async fn cancel_query(&self, id: &str) -> Result<(), String> {
@@ -175,7 +188,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let view = Arc::new(OnceLock::new());
     let platform = Platform {
-        cluster: Some(Arc::new(Cluster(Arc::clone(&view), master_url))),
+        cluster: Some(Arc::new(Cluster(Arc::clone(&view), master_url, token.clone()))),
         uc: Some(uc),
         jobs: Some(jobs.clone()),
         pipelines: Some(pipelines),

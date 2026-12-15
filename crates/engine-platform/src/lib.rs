@@ -12,3 +12,4 @@ pub mod pipelines;
 pub mod ingest;
 pub mod server;
 pub mod ui;
+pub mod worker_logs;

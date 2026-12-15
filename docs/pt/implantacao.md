@@ -136,6 +136,10 @@ local, NFSv4).
 - UDFs Java/Scala enviadas aos workers são assinadas (HMAC) com
   `SPARK_RUST_CLUSTER_SECRET` (ou `SPARK_RUST_TOKEN`); sem segredo o cluster
   as recusa.
+- Os workers servem as linhas de log recentes ao master na porta + 2
+  (`--log-port`): por TLS com o certificado do cluster quando
+  `SPARK_RUST_CLUSTER_TLS_*` está definido (e com o token, se houver); sem
+  isso, só em loopback.
 - Sem token, requisições que alteram estado (POST, PATCH, DELETE) vindas de
   outro site num navegador são recusadas (CSRF).
 - Sem token, a UI/API só responde a requisições com Host

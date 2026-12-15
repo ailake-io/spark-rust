@@ -67,7 +67,11 @@ async function permsEditor(kind,name){const g=(await api(`${UC}/permissions/${ki
 async function patchPerm(kind,name,principal,add,remove){await api(`${UC}/permissions/${kind}/`+encodeURIComponent(name),{method:"PATCH",body:JSON.stringify({changes:[{principal,add,remove}]})})}
 async function grant(kind,name,who){who=who.trim();if(!who||!name)return;try{await patchPerm(kind,name,who,[document.getElementById("gv").value],[]);render()}catch(e){document.getElementById("gerr").textContent=e.message}}
 async function revoke(kind,name,who,p){try{await patchPerm(kind,name,who,[],[p]);render()}catch(e){M().insertAdjacentHTML("afterbegin",`<div class=err>${esc(e.message)}</div>`)}}
-let QL=[],SL=[];
+let QL=[],SL=[],WL=[];
+function openWorker(i){sel={worker:WL[i].id};render()}
+async function workerLogs(id){let body;try{const r=await fetch(`/api/ui/workers/${encodeURIComponent(id)}/logs`,{headers:sessionStorage.token?{authorization:"Bearer "+sessionStorage.token}:{}});body=await r.text();if(!r.ok)throw new Error(body)}catch(e){body=null;M().innerHTML=`<div class="bar"><button onclick="sel={};render()">← Workers</button></div><div class="err">${esc(e.message)}</div>`;return}
+ const lines=body.split("\n").filter(Boolean).reverse();
+ M().innerHTML=`<div class="bar"><button onclick="sel={};render()">← Workers</button></div><h2>Logs of <code>${esc(id)}</code></h2><p class="muted">Most recent first; the worker keeps its last 2000 lines (RUST_LOG sets the level).</p>`+(lines.length?`<pre style="overflow:auto;max-height:70vh">${esc(lines.join("\n"))}</pre>`:`<div class="empty">No log lines yet.</div>`)}
 function openSession(i){tab="queries";location.hash="queries";sel={session:SL[i].id};render()}
 function openQuery(i){sel={query:QL[i].id,session:sel.session};render()}
 async function cancelQuery(id){try{await api(`/api/ui/queries/${encodeURIComponent(id)}/cancel`,{method:"POST"});render()}catch(e){M().insertAdjacentHTML("afterbegin",`<div class=err>${esc(e.message)}</div>`)}}
@@ -87,7 +91,7 @@ async overview(){const o=await api("/api/ui/overview");const c=o.cluster||{};doc
   (j.upcoming.length?`<h3>Next scheduled runs</h3>`+tableOf(["Job","Next run"],j.upcoming.sort((a,b)=>a.next_run_time-b.next_run_time).slice(0,8).map(u=>[esc(u.name),t(u.next_run_time)])):"");
  if(o.unity_catalog)h+=`<h2>Unity Catalog</h2><div class="grid">${card("Catalogs",o.unity_catalog.catalogs)}${card("Ingestions",o.ingestions??0)}</div>`;
  M().innerHTML=h},
-async workers(){const w=await api("/api/ui/workers")||[];M().innerHTML=`<h2>Workers</h2>`+tableOf(["Worker","Address","Cores","Status","Last heartbeat"],w.map(x=>[esc(x.id),esc(x.host+":"+x.port),esc(x.cores),pill(x.status),x.last_heartbeat?t(x.last_heartbeat*1000):"—"]))},
+async workers(){if(sel.worker)return workerLogs(sel.worker);const w=await api("/api/ui/workers")||[];WL=w;M().innerHTML=`<h2>Workers</h2>`+tableOf(["Worker","Address","Cores","Status","Last heartbeat"],w.map(x=>[esc(x.id),esc(x.host+":"+x.port),esc(x.cores),pill(x.status),x.last_heartbeat?t(x.last_heartbeat*1000):"—"]),"openWorker")},
 async sessions(){const q=await api("/api/ui/queries")||[];const by={};
  const skey=x=>/^connect /.test(x.name||"")?x.name.slice(8):(x.session||"(unknown)");
  for(const x of q){const k=skey(x);const s=by[k]||(by[k]={id:k,n:0,run:0,fail:0,last:0});s.n++;if(x.status==="RUNNING"||x.status==="QUEUED")s.run++;if(x.status==="FAILED")s.fail++;s.last=Math.max(s.last,x.end_time||x.start_time||0)}

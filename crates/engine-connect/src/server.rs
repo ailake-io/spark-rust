@@ -171,11 +171,14 @@ impl SparkConnectServer {
         // Construct outside the lock: NativeSession creation is heavy
         // and must not block unrelated session lookups.
         let connect = ConnectSession::new();
-        // Cluster jobs carry the Connect session so the master UI can group
-        // them (fails harmlessly when the session runs locally).
+        // Cluster jobs carry an opaque id of this session so the master UI
+        // can group them. Never the client's session_id: it identifies the
+        // session to this server, so showing it would let others reuse it.
+        // (Fails harmlessly when the session runs locally.)
+        let server_side_session_id = Uuid::new_v4().to_string();
         let _ = connect
             .sql_session()
-            .set_spark_config("ballista.job.name", &format!("connect {user_id} {session_id}"));
+            .set_spark_config("ballista.job.name", &format!("connect {server_side_session_id}"));
         let mut configs =
             HashMap::from([("spark.sql.ansi.enabled".to_owned(), "true".to_owned())]);
         if let Some(timezone) = connect
@@ -186,7 +189,7 @@ impl SparkConnectServer {
         }
         let created = Arc::new(SessionState {
             connect,
-            server_side_session_id: Uuid::new_v4().to_string(),
+            server_side_session_id,
             configs: RwLock::new(configs),
         });
         let mut sessions = self

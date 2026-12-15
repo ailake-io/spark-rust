@@ -32,6 +32,10 @@ pub trait ClusterInfo: Send + Sync {
     async fn query(&self, _id: &str) -> Option<Value> {
         None
     }
+    /// Recent log lines of a worker; `None` if the worker is unknown.
+    async fn worker_logs(&self, _id: &str) -> Option<Result<String, String>> {
+        None
+    }
     /// Cancel a running query.
     async fn cancel_query(&self, _id: &str) -> Result<(), String> {
         Err("this master cannot cancel queries".into())
@@ -53,6 +57,7 @@ pub fn router(platform: Platform) -> Router {
         .route("/api/ui/overview", get(overview))
         .route("/api/ui/workers", get(workers))
         .route("/api/ui/queries", get(queries))
+        .route("/api/ui/workers/{id}/logs", get(worker_logs))
         .route("/api/ui/queries/{id}", get(query))
         .route("/api/ui/queries/{id}/cancel", axum::routing::post(cancel_query))
         .with_state(platform.clone());
@@ -264,6 +269,21 @@ async fn query(
         None => None,
     };
     found.map(Json).ok_or((axum::http::StatusCode::NOT_FOUND, format!("query {id} not found")))
+}
+
+async fn worker_logs(
+    State(p): State<Platform>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<String, (axum::http::StatusCode, String)> {
+    let found = match &p.cluster {
+        Some(c) => c.worker_logs(&id).await,
+        None => None,
+    };
+    match found {
+        Some(Ok(logs)) => Ok(logs),
+        Some(Err(error)) => Err((axum::http::StatusCode::BAD_GATEWAY, error)),
+        None => Err((axum::http::StatusCode::NOT_FOUND, format!("worker {id} not found"))),
+    }
 }
 
 async fn cancel_query(
