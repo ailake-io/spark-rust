@@ -67,5 +67,13 @@ How to read it:
 
 ## Known differences
 
-- `SparkContext`/RDD APIs are not part of Spark Connect and are not offered
-  through it (see [legacy JVM code](legacy-jvm.md)).
+- `SparkContext`/RDD APIs are not part of Spark Connect. `python/spark_rust_rdd.py`
+  adds the common part on top of DataFrames (`import spark_rust_rdd;
+  spark_rust_rdd.install()` gives `spark.sparkContext` and `df.rdd`):
+  `parallelize`, `textFile`, `broadcast`, `map`/`flatMap`/`filter`/
+  `mapPartitions`, `reduceByKey`/`groupByKey`/`aggregateByKey`, joins,
+  `distinct`, `sortBy`, `collect`/`count`/`reduce`/`take`, `toDF` and more,
+  distributed through `mapInPandas`. Accumulators, custom partitioners,
+  Hadoop formats and partition identity (`mapPartitionsWithIndex`) are not
+  covered; `sortBy` and `zipWithIndex` run on the driver. The rest needs
+  [legacy JVM code](legacy-jvm.md).

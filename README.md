@@ -98,4 +98,5 @@ Detailed per-function notes and the development log are in
 
 ## Not supported yet
 
-- `SparkContext`/RDD code (it has no Spark Connect form, in Spark either).
+- `SparkContext`/RDD code beyond the common subset in `python/spark_rust_rdd.py`
+  (accumulators, custom partitioners, Hadoop formats).
