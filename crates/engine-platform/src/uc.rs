@@ -282,15 +282,36 @@ pub fn canonical_location(location: &str) -> UcResult<String> {
     if !path.starts_with('/') {
         return Err(UcError::invalid(format!("location {location} must be an absolute path or URL")));
     }
+    if path.contains('\\') {
+        return Err(UcError::invalid(format!("location {location} contains '\\'")));
+    }
     let trimmed = path.trim_end_matches('/');
     for segment in trimmed.split('/').skip(1) {
-        if segment.is_empty() || segment == "." || segment == ".." {
+        // URL parsers treat %2e like '.', so encoded dots are refused too.
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.to_ascii_lowercase().contains("%2e")
+        {
             return Err(UcError::invalid(format!(
                 "location {location} has an empty, '.' or '..' segment"
             )));
         }
     }
-    Ok(format!("{prefix}{trimmed}"))
+    let canonical = format!("{prefix}{trimmed}");
+    // The storage layer parses locations as URLs; refuse any the parser
+    // would rewrite, so the checked string is the one that gets used.
+    if !prefix.is_empty() {
+        let parsed = url::Url::parse(&canonical)
+            .map_err(|e| UcError::invalid(format!("location {location} is not a valid URL: {e}")))?;
+        let parsed_path = parsed.path().trim_end_matches('/');
+        if parsed_path != trimmed {
+            return Err(UcError::invalid(format!(
+                "location {location} is not in normal form (parses as {parsed_path})"
+            )));
+        }
+    }
+    Ok(canonical)
 }
 
 /// Whether two storage paths overlap (one equals or contains the other),
@@ -1182,6 +1203,8 @@ mod external_location_tests {
         assert!(check("s3://lake/a/../../other").is_err(), "no '..' escapes");
         assert!(check("s3://lake//a").is_err(), "no empty segments");
         assert!(check("relative/a").is_err(), "local paths must be absolute");
+        assert!(check("s3://lake/a/%2e%2e/%2E%2e/other").is_err(), "encoded dots");
+        assert!(check("s3://lake/a\\..\\x").is_err(), "backslashes");
         assert_eq!(canonical_location("S3://Lake/a/").unwrap(), "s3://lake/a");
         assert_eq!(canonical_location("file:///data/x").unwrap(), "/data/x");
         uc.create_table(TableInfo {

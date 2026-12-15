@@ -352,6 +352,9 @@ async fn create_external(
     declared: &[datafusion::sql::sqlparser::ast::ColumnDef],
     if_not_exists: bool,
 ) -> Result<()> {
+    let canonical = crate::uc::canonical_location(location)
+        .map_err(|e| DataFusionError::Plan(e.message))?;
+    let location = canonical.as_str();
     let full_name = format!("{catalog}.{schema}.{table}");
     if uc.backend.get_table(&full_name)?.is_some() {
         return if if_not_exists {
