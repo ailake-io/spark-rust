@@ -15,7 +15,7 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::execution::context::SessionContext;
 
-use crate::spark_delta::{scalar_to_partition_string, urlencode_segment};
+use crate::spark_delta::{scalar_to_partition_string, urlencode_segment, DeltaRoot};
 
 fn resolve_table_path(root: &Path, raw: &str) -> PathBuf {
     let cleaned = raw.strip_prefix("file://").unwrap_or(raw);
@@ -42,6 +42,17 @@ fn resolve_table_path(root: &Path, raw: &str) -> PathBuf {
         }
     }
     direct
+}
+
+/// A file path recorded in Iceberg metadata, as a location to read: local
+/// paths are resolved against the table root (tables may have moved);
+/// object storage locations are used as written.
+fn resolve(root: &DeltaRoot, raw: &str) -> String {
+    match root {
+        DeltaRoot::Local(dir) => resolve_table_path(dir, raw).to_string_lossy().into_owned(),
+        DeltaRoot::Remote { .. } if raw.contains("://") => raw.to_string(),
+        DeltaRoot::Remote { .. } => root.file_url(&normalize_data_path(raw)),
+    }
 }
 
 fn normalize_data_path(raw: &str) -> String {
@@ -193,45 +204,28 @@ fn iceberg_fields_to_arrow(
     Ok(DataType::Struct(arrow_fields.into()))
 }
 
-fn select_metadata_file(root: &Path) -> Result<PathBuf> {
-    let metadata_dir = root.join("metadata");
-    let hint = metadata_dir.join("version-hint.text");
-    if let Ok(text) = std::fs::read_to_string(&hint) {
-        if let Ok(version) = text.trim().parse::<u64>() {
-            let prefix = format!("{version:05}-");
-            if let Ok(entries) = std::fs::read_dir(&metadata_dir) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    let name = name.to_string_lossy();
-                    if name.starts_with(&prefix) && name.ends_with(".metadata.json") {
-                        return Ok(entry.path());
-                    }
-                }
+/// `metadata/<name>` of the current metadata file, or `None` when the
+/// table has none yet.
+async fn select_metadata_file(root: &DeltaRoot) -> Result<Option<String>> {
+    let names = root.list_dir("metadata").await?;
+    let version_of = |name: &str| -> Option<u64> {
+        if !name.ends_with(".metadata.json") {
+            return None;
+        }
+        name.split('-').next()?.parse::<u64>().ok()
+    };
+    if let Ok(hint) = root.read_text("metadata/version-hint.text").await {
+        if let Ok(version) = hint.trim().parse::<u64>() {
+            if let Some(name) = names.iter().find(|name| version_of(name) == Some(version)) {
+                return Ok(Some(format!("metadata/{name}")));
             }
         }
     }
-    let mut candidates: Vec<(u64, PathBuf)> = Vec::new();
-    for entry in std::fs::read_dir(&metadata_dir).map_err(|error| {
-        DataFusionError::Execution(format!("cannot read Iceberg metadata dir: {error}"))
-    })? {
-        let entry = entry.map_err(|error| {
-            DataFusionError::Execution(format!("cannot read Iceberg metadata entry: {error}"))
-        })?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if let Some(prefix) = name.split('-').next() {
-            if let Ok(version) = prefix.parse::<u64>() {
-                if name.ends_with(".metadata.json") {
-                    candidates.push((version, entry.path()));
-                }
-            }
-        }
-    }
-    candidates.sort();
-    candidates
-        .into_iter()
-        .last()
-        .map(|(_, path)| path)
-        .ok_or_else(|| DataFusionError::Plan("no Iceberg metadata file found".into()))
+    Ok(names
+        .iter()
+        .filter_map(|name| version_of(name).map(|version| (version, name)))
+        .max()
+        .map(|(_, name)| format!("metadata/{name}")))
 }
 
 #[derive(Clone, Debug)]
@@ -255,9 +249,9 @@ fn struct_string_field(array: &StructArray, field: &str, row: usize) -> Option<S
         .map(|values| values.value(row).to_owned())
 }
 
-async fn read_avro_batches(context: &SessionContext, path: &Path) -> Result<Vec<RecordBatch>> {
+async fn read_avro_batches(context: &SessionContext, path: &str) -> Result<Vec<RecordBatch>> {
     context
-        .read_avro(path.to_string_lossy().as_ref(), Default::default())
+        .read_avro(path, Default::default())
         .await?
         .collect()
         .await
@@ -265,7 +259,7 @@ async fn read_avro_batches(context: &SessionContext, path: &Path) -> Result<Vec<
 
 async fn read_manifest_entries(
     context: &SessionContext,
-    manifest_path: &Path,
+    manifest_path: &str,
 ) -> Result<Vec<ManifestEntry>> {
     let batches = read_avro_batches(context, manifest_path).await?;
     let mut entries = Vec::new();
@@ -360,12 +354,12 @@ struct EqualityDelete {
 
 pub(crate) async fn read_iceberg_table(
     context: &SessionContext,
-    root: &Path,
+    root: &DeltaRoot,
 ) -> Result<(SchemaRef, Vec<RecordBatch>)> {
-    let metadata_path = select_metadata_file(root)?;
-    let metadata_text = std::fs::read_to_string(&metadata_path).map_err(|error| {
-        DataFusionError::Execution(format!("cannot read Iceberg metadata: {error}"))
-    })?;
+    let metadata_path = select_metadata_file(root)
+        .await?
+        .ok_or_else(|| DataFusionError::Plan("no Iceberg metadata file found".into()))?;
+    let metadata_text = root.read_text(&metadata_path).await?;
     let metadata: serde_json::Value = serde_json::from_str(&metadata_text)
         .map_err(|error| DataFusionError::Plan(format!("invalid Iceberg metadata: {error}")))?;
     let current_schema_id = metadata
@@ -422,7 +416,7 @@ pub(crate) async fn read_iceberg_table(
         .and_then(|v| v.as_str())
         .ok_or_else(|| DataFusionError::Plan("Iceberg snapshot has no manifest list".into()))?;
     let manifest_list_batches =
-        read_avro_batches(context, &resolve_table_path(root, manifest_list_path)).await?;
+        read_avro_batches(context, &resolve(root, manifest_list_path)).await?;
 
     let mut data_entries: Vec<ManifestEntry> = Vec::new();
     let mut position_deletes: Vec<ManifestEntry> = Vec::new();
@@ -451,7 +445,7 @@ pub(crate) async fn read_iceberg_table(
                         .map(|values| values.value(row))
                 })
                 .unwrap_or(0);
-            let manifest_path = resolve_table_path(root, paths.value(row));
+            let manifest_path = resolve(root, paths.value(row));
             let entries = read_manifest_entries(context, &manifest_path).await?;
             match content {
                 0 => data_entries.extend(entries),
@@ -475,9 +469,9 @@ pub(crate) async fn read_iceberg_table(
                 entry.file_format
             )));
         }
-        let resolved = resolve_table_path(root, &entry.file_path);
+        let resolved = resolve(root, &entry.file_path);
         let batches = context
-            .read_parquet(resolved.to_string_lossy().as_ref(), Default::default())
+            .read_parquet(&resolved, Default::default())
             .await?
             .collect()
             .await?;
@@ -520,9 +514,9 @@ pub(crate) async fn read_iceberg_table(
                 entry.file_format
             )));
         }
-        let resolved = resolve_table_path(root, &entry.file_path);
+        let resolved = resolve(root, &entry.file_path);
         let batches = context
-            .read_parquet(resolved.to_string_lossy().as_ref(), Default::default())
+            .read_parquet(&resolved, Default::default())
             .await?
             .collect()
             .await?;
@@ -564,9 +558,9 @@ pub(crate) async fn read_iceberg_table(
                 entry.file_format
             )));
         }
-        let resolved = resolve_table_path(root, &entry.file_path);
+        let resolved = resolve(root, &entry.file_path);
         let batches = context
-            .read_parquet(resolved.to_string_lossy().as_ref(), Default::default())
+            .read_parquet(&resolved, Default::default())
             .await?
             .collect()
             .await?;
@@ -908,11 +902,7 @@ fn avro_encode(
     }
 }
 
-fn write_avro_ocf(
-    path: &Path,
-    schema: &serde_json::Value,
-    records: &[serde_json::Value],
-) -> Result<()> {
+fn write_avro_ocf(schema: &serde_json::Value, records: &[serde_json::Value]) -> Result<Vec<u8>> {
     let mut block: Vec<u8> = Vec::new();
     for record in records {
         avro_encode(schema, record, &mut block)?;
@@ -947,9 +937,7 @@ fn write_avro_ocf(
         out.extend_from_slice(&block);
         out.extend_from_slice(&sync);
     }
-    std::fs::write(path, &out).map_err(|e| {
-        DataFusionError::Execution(format!("cannot write Avro file {}: {e}", path.display()))
-    })
+    Ok(out)
 }
 
 fn manifest_partition_avro_schema(
@@ -1200,7 +1188,7 @@ fn new_snapshot_id() -> i64 {
 /// of parquet data files to an Iceberg table at `root`.
 pub(crate) async fn write_iceberg_table(
     context: &SessionContext,
-    root: &Path,
+    root: &DeltaRoot,
     batches: &[RecordBatch],
     partition_columns: &[String],
     clustering_columns: &[String],
@@ -1212,16 +1200,9 @@ pub(crate) async fn write_iceberg_table(
     use parquet::basic::Compression;
     use parquet::file::properties::WriterProperties;
 
-    let metadata_dir = root.join("metadata");
-    let existing_metadata_path = if metadata_dir.is_dir() {
-        select_metadata_file(root).ok()
-    } else {
-        None
-    };
+    let existing_metadata_path = select_metadata_file(root).await?;
     let mut metadata: serde_json::Value = if let Some(path) = &existing_metadata_path {
-        let text = std::fs::read_to_string(path).map_err(|e| {
-            DataFusionError::Execution(format!("cannot read Iceberg metadata: {e}"))
-        })?;
+        let text = root.read_text(path).await?;
         serde_json::from_str(&text)
             .map_err(|e| DataFusionError::Plan(format!("invalid Iceberg metadata: {e}")))?
     } else {
@@ -1331,11 +1312,6 @@ pub(crate) async fn write_iceberg_table(
         }
     }
 
-    std::fs::create_dir_all(root.join("data"))
-        .map_err(|e| DataFusionError::Execution(format!("cannot create Iceberg data dir: {e}")))?;
-    std::fs::create_dir_all(&metadata_dir).map_err(|e| {
-        DataFusionError::Execution(format!("cannot create Iceberg metadata dir: {e}"))
-    })?;
     let now_millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -1453,20 +1429,17 @@ pub(crate) async fn write_iceberg_table(
     let mut added_rows: i64 = 0;
     let mut added_bytes: i64 = 0;
     for (signature, members) in &groups {
-        let mut partition_dir = root.join("data");
+        let mut relative_path = String::from("data/");
         for (column, value) in signature {
             let text = scalar_to_partition_string(value)?;
-            partition_dir.push(format!(
-                "{}={}",
+            relative_path.push_str(&format!(
+                "{}={}/",
                 column,
                 urlencode_segment(text.as_deref().unwrap_or("__HIVE_DEFAULT_PARTITION__"))
             ));
         }
-        std::fs::create_dir_all(&partition_dir).map_err(|e| {
-            DataFusionError::Execution(format!("cannot create Iceberg partition dir: {e}"))
-        })?;
-        let file_name = format!("00000-0-{}.parquet", uuid_string());
-        let file_path = partition_dir.join(&file_name);
+        relative_path.push_str(&format!("00000-0-{}.parquet", uuid_string()));
+        let file_path = root.file_url(&relative_path);
         let mut by_batch: HashMap<usize, Vec<bool>> = HashMap::new();
         for (batch_index, row) in members {
             let entry = by_batch.entry(*batch_index).or_default();
@@ -1521,14 +1494,12 @@ pub(crate) async fn write_iceberg_table(
                 DataFusionError::Execution(format!("cannot stamp Iceberg field ids: {e}"))
             })?
         };
-        let file = std::fs::File::create(&file_path).map_err(|e| {
-            DataFusionError::Execution(format!("cannot create Iceberg data file: {e}"))
-        })?;
+        let mut file: Vec<u8> = Vec::new();
         let props = WriterProperties::builder()
             .set_compression(Compression::SNAPPY)
             .build();
         let mut writer =
-            ArrowWriter::try_new(file, combined.schema(), Some(props)).map_err(|e| {
+            ArrowWriter::try_new(&mut file, combined.schema(), Some(props)).map_err(|e| {
                 DataFusionError::Execution(format!("cannot create Iceberg parquet writer: {e}"))
             })?;
         writer.write(&combined).map_err(|e| {
@@ -1537,9 +1508,8 @@ pub(crate) async fn write_iceberg_table(
         writer.close().map_err(|e| {
             DataFusionError::Execution(format!("cannot close Iceberg parquet writer: {e}"))
         })?;
-        let size = std::fs::metadata(&file_path)
-            .map(|m| m.len() as i64)
-            .unwrap_or(0);
+        let size = file.len() as i64;
+        root.put(&relative_path, file).await?;
         added_rows += combined.num_rows() as i64;
         added_bytes += size;
         let mut partition_object = serde_json::Map::new();
@@ -1554,7 +1524,7 @@ pub(crate) async fn write_iceberg_table(
             "file_sequence_number": sequence_number,
             "data_file": {
                 "content": 0,
-                "file_path": file_path.to_string_lossy().to_string(),
+                "file_path": file_path,
                 "file_format": "PARQUET",
                 "partition": partition_object,
                 "record_count": combined.num_rows() as i64,
@@ -1604,11 +1574,10 @@ pub(crate) async fn write_iceberg_table(
             }, "field-id": 2},
         ],
     });
-    let manifest_abs_path = root.join(&manifest_path_rel);
-    write_avro_ocf(&manifest_abs_path, &manifest_schema, &manifest_entries)?;
-    let manifest_length = std::fs::metadata(&manifest_abs_path)
-        .map(|m| m.len() as i64)
-        .unwrap_or(0);
+    let manifest_abs_path = root.file_url(&manifest_path_rel);
+    let manifest_bytes = write_avro_ocf(&manifest_schema, &manifest_entries)?;
+    let manifest_length = manifest_bytes.len() as i64;
+    root.put(&manifest_path_rel, manifest_bytes).await?;
 
     // Carry over previous manifests unless overwriting.
     let mut list_entries: Vec<serde_json::Value> = Vec::new();
@@ -1629,7 +1598,7 @@ pub(crate) async fn write_iceberg_table(
             .and_then(|v| v.as_str())
         {
             let previous_batches =
-                read_avro_batches(context, &resolve_table_path(root, previous_list)).await?;
+                read_avro_batches(context, &resolve(root, previous_list)).await?;
             for batch in &previous_batches {
                 for row in 0..batch.num_rows() {
                     let mut entry = serde_json::Map::new();
@@ -1707,7 +1676,7 @@ pub(crate) async fn write_iceberg_table(
         }
     }
     list_entries.push(serde_json::json!({
-        "manifest_path": manifest_abs_path.to_string_lossy().to_string(),
+        "manifest_path": manifest_abs_path,
         "manifest_length": manifest_length,
         "partition_spec_id": default_spec_id,
         "content": 0,
@@ -1724,7 +1693,8 @@ pub(crate) async fn write_iceberg_table(
         "key_metadata": null,
     }));
     let manifest_list_name = format!("snap-{snapshot_id}-0-{}.avro", uuid_string());
-    let manifest_list_path = metadata_dir.join(&manifest_list_name);
+    let manifest_list_rel = format!("metadata/{manifest_list_name}");
+    let manifest_list_path = root.file_url(&manifest_list_rel);
     let manifest_list_schema = serde_json::json!({
         "type": "record",
         "name": "manifest_file",
@@ -1753,7 +1723,7 @@ pub(crate) async fn write_iceberg_table(
             {"name": "key_metadata", "type": ["null", "bytes"], "field-id": 519, "default": null},
         ],
     });
-    write_avro_ocf(&manifest_list_path, &manifest_list_schema, &list_entries)?;
+    root.put(&manifest_list_rel, write_avro_ocf(&manifest_list_schema, &list_entries)?).await?;
 
     if is_new {
         let last_column_id = schema.fields().len() as i64;
@@ -1761,7 +1731,7 @@ pub(crate) async fn write_iceberg_table(
         metadata = serde_json::json!({
             "format-version": 2,
             "table-uuid": uuid_string(),
-            "location": root.to_string_lossy().to_string(),
+            "location": root.location(),
             "last-sequence-number": 0,
             "last-updated-ms": now_millis,
             "last-column-id": last_column_id,
@@ -1804,7 +1774,7 @@ pub(crate) async fn write_iceberg_table(
     let snapshot = serde_json::json!({
         "snapshot-id": snapshot_id,
         "timestamp-ms": now_millis,
-        "manifest-list": manifest_list_path.to_string_lossy().to_string(),
+        "manifest-list": manifest_list_path,
         "summary": {
             "operation": operation,
             "spark.app.id": "spark-rust",
@@ -1832,30 +1802,30 @@ pub(crate) async fn write_iceberg_table(
     metadata["last-updated-ms"] = serde_json::json!(now_millis);
 
     let version = existing_metadata_path
-        .as_ref()
-        .and_then(|path| {
-            path.file_name().and_then(|name| {
-                name.to_string_lossy()
-                    .split('-')
-                    .next()?
-                    .parse::<u64>()
-                    .ok()
-            })
-        })
+        .as_deref()
+        .and_then(|path| path.trim_start_matches("metadata/").split('-').next()?.parse::<u64>().ok())
         .map(|v| v + 1)
         .unwrap_or(0);
-    let new_metadata_path =
-        metadata_dir.join(format!("{version:05}-{}.metadata.json", uuid_string()));
-    std::fs::write(
-        &new_metadata_path,
-        serde_json::to_string(&metadata).map_err(|e| {
-            DataFusionError::Execution(format!("cannot serialize Iceberg metadata: {e}"))
-        })?,
-    )
-    .map_err(|e| DataFusionError::Execution(format!("cannot write Iceberg metadata: {e}")))?;
-    std::fs::write(metadata_dir.join("version-hint.text"), version.to_string()).map_err(|e| {
-        DataFusionError::Execution(format!("cannot write Iceberg version hint: {e}"))
+    // Claim the version first, so two writers never both commit it. The
+    // marker is not a `*.metadata.json`, so Iceberg readers ignore it.
+    if !root
+        .put_if_absent(&format!("metadata/_commit-{version:05}"), Vec::new())
+        .await?
+    {
+        return Err(DataFusionError::Execution(format!(
+            "concurrent Iceberg commit of version {version} at {}; retry the write",
+            root.location()
+        )));
+    }
+    let metadata_text = serde_json::to_string(&metadata).map_err(|e| {
+        DataFusionError::Execution(format!("cannot serialize Iceberg metadata: {e}"))
     })?;
+    root.put(
+        &format!("metadata/{version:05}-{}.metadata.json", uuid_string()),
+        metadata_text.into_bytes(),
+    )
+    .await?;
+    root.put("metadata/version-hint.text", version.to_string().into_bytes()).await?;
     Ok(())
 }
 

@@ -46,12 +46,58 @@ impl DeltaRoot {
         Ok(Self::Remote { store, url })
     }
 
-    fn key(url: &url::Url, relative: &str) -> Result<ObjectPath> {
-        // ponytail: keys follow DataFusion's URL decoding, so partition values
-        // with '%' map to the same keys spark-rust reads, not byte-for-byte
-        // the keys Spark would write for them.
-        ObjectPath::from_url_path(format!("{}/{relative}", url.path().trim_end_matches('/')))
-            .map_err(|e| DataFusionError::Plan(format!("invalid Delta object path: {e}")))
+    /// Object key of `relative` under the table root. The root comes from a
+    /// URL (decoded once); `relative` is used verbatim, so a partition
+    /// directory such as `k=a%20b` is the same key Spark writes.
+    pub(crate) fn key(url: &url::Url, relative: &str) -> Result<ObjectPath> {
+        let invalid = |e: object_store::path::Error| {
+            DataFusionError::Plan(format!("invalid Delta object path: {e}"))
+        };
+        let base = ObjectPath::from_url_path(url.path()).map_err(invalid)?;
+        let relative = relative.trim_start_matches('/');
+        if relative.is_empty() {
+            return Ok(base);
+        }
+        ObjectPath::parse(format!("{base}/{relative}")).map_err(invalid)
+    }
+
+    /// Read one parquet file of the table. Remote files are fetched by exact
+    /// key, not through a URL that would be percent-decoded again.
+    async fn read_parquet(&self, context: &SessionContext, relative: &str) -> Result<Vec<RecordBatch>> {
+        match self {
+            Self::Local(root) => {
+                context
+                    .read_parquet(root.join(relative).to_string_lossy().as_ref(), Default::default())
+                    .await?
+                    .collect()
+                    .await
+            }
+            Self::Remote { store, url } => {
+                let bytes = store
+                    .get(&Self::key(url, relative)?)
+                    .await
+                    .map_err(store_error)?
+                    .bytes()
+                    .await
+                    .map_err(store_error)?;
+                parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes)?
+                    .build()?
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(DataFusionError::from)
+            }
+        }
+    }
+
+    /// The table location as written into table metadata.
+    pub(crate) fn location(&self) -> String {
+        match self {
+            Self::Local(root) => root.to_string_lossy().trim_end_matches('/').to_string(),
+            Self::Remote { url, .. } => url.as_str().trim_end_matches('/').to_string(),
+        }
+    }
+
+    pub(crate) fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote { .. })
     }
 
     /// Location string for `SessionContext::read_parquet`.
@@ -62,12 +108,16 @@ impl DeltaRoot {
         }
     }
 
-    /// `(name, relative path)` of every entry in `_delta_log`; empty when
-    /// the log does not exist.
     async fn list_log(&self) -> Result<Vec<String>> {
+        self.list_dir("_delta_log").await
+    }
+
+    /// Names of the files directly in directory `relative` of the table;
+    /// empty when it does not exist.
+    pub(crate) async fn list_dir(&self, relative: &str) -> Result<Vec<String>> {
         match self {
             Self::Local(root) => {
-                let log_dir = root.join("_delta_log");
+                let log_dir = root.join(relative);
                 if !log_dir.is_dir() {
                     return Ok(Vec::new());
                 }
@@ -86,7 +136,7 @@ impl DeltaRoot {
                 Ok(names)
             }
             Self::Remote { store, url } => {
-                let prefix = Self::key(url, "_delta_log")?;
+                let prefix = Self::key(url, relative)?;
                 let listing = store
                     .list_with_delimiter(Some(&prefix))
                     .await
@@ -104,7 +154,7 @@ impl DeltaRoot {
         Ok(!self.list_log().await?.is_empty())
     }
 
-    async fn read_text(&self, relative: &str) -> Result<String> {
+    pub(crate) async fn read_text(&self, relative: &str) -> Result<String> {
         match self {
             Self::Local(root) => {
                 let path = root.join(relative);
@@ -141,7 +191,7 @@ impl DeltaRoot {
         }
     }
 
-    async fn put(&self, relative: &str, bytes: Vec<u8>) -> Result<()> {
+    pub(crate) async fn put(&self, relative: &str, bytes: Vec<u8>) -> Result<()> {
         match self {
             Self::Local(root) => {
                 let path = root.join(relative);
@@ -166,7 +216,7 @@ impl DeltaRoot {
 
     /// Create `relative` only if it does not exist; `Ok(false)` when another
     /// writer got there first. This is the Delta commit protocol.
-    async fn put_if_absent(&self, relative: &str, bytes: Vec<u8>) -> Result<bool> {
+    pub(crate) async fn put_if_absent(&self, relative: &str, bytes: Vec<u8>) -> Result<bool> {
         match self {
             Self::Local(root) => {
                 let final_path = root.join(relative);
@@ -344,13 +394,10 @@ struct CheckpointActions {
 
 async fn read_checkpoint_actions(
     context: &SessionContext,
+    root: &DeltaRoot,
     path: &str,
 ) -> Result<CheckpointActions> {
-    let batches = context
-        .read_parquet(path, Default::default())
-        .await?
-        .collect()
-        .await?;
+    let batches = root.read_parquet(context, path).await?;
     let mut actions = CheckpointActions {
         adds: Vec::new(),
         removes: Vec::new(),
@@ -707,7 +754,7 @@ pub(crate) async fn load_delta_state(
     let mut state = DeltaState::default();
     let mut start_version = 0_u64;
     if let Some((version, path)) = checkpoints.last() {
-        let checkpoint = read_checkpoint_actions(context, &root.file_url(path)).await?;
+        let checkpoint = read_checkpoint_actions(context, root, path).await?;
         if let Some(metadata) = &checkpoint.metadata {
             state.apply_metadata(metadata);
         }
@@ -761,11 +808,7 @@ pub(crate) async fn read_delta_table(
         };
         // Delta paths are URL-encoded relative paths.
         let decoded_path = urlencoding_decode(relative_path);
-        let file_batches = context
-            .read_parquet(&root.file_url(&decoded_path), Default::default())
-            .await?
-            .collect()
-            .await?;
+        let file_batches = root.read_parquet(context, &decoded_path).await?;
         for batch in file_batches {
             let projected = project_to_delta_schema(&batch, add, &schema, &partition_columns)?;
             all_batches.push(projected);
@@ -837,7 +880,7 @@ fn project_to_delta_schema(
 // Delta writing (append / overwrite)
 // ---------------------------------------------------------------------------
 
-fn new_uuid() -> String {
+pub(crate) fn new_uuid() -> String {
     let mut bytes = [0_u8; 16];
     getrandom::fill(&mut bytes).expect("getrandom available");
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
@@ -1430,7 +1473,7 @@ pub(crate) async fn read_delta_cdf(
         .last()
     {
         let checkpoint =
-            read_checkpoint_actions(context, &root.file_url(checkpoint_path)).await?;
+            read_checkpoint_actions(context, root, checkpoint_path).await?;
         if let Some(metadata) = &checkpoint.metadata {
             apply_metadata(metadata, &mut schema_string, &mut partition_columns);
         }
@@ -1493,7 +1536,7 @@ pub(crate) async fn read_delta_cdf(
     {
         if in_range(checkpoint_version, None) {
             let checkpoint =
-                read_checkpoint_actions(context, &root.file_url(&checkpoint_path)).await?;
+                read_checkpoint_actions(context, root, &checkpoint_path).await?;
             for (relative_path, partition_values) in &checkpoint.adds {
                 let rows = read_cdf_file(
                     context,
@@ -1597,18 +1640,14 @@ async fn read_cdf_file(
     version: u64,
     commit_ts_ms: Option<i64>,
 ) -> Result<Vec<RecordBatch>> {
-    use datafusion::arrow::array::{ArrayRef, StringArray, TimestampMicrosecondArray};
+    use datafusion::arrow::array::{ArrayRef, StringArray};
     use datafusion::arrow::compute::concat_batches;
     let decoded_path = urlencoding_decode(relative_path);
     if kind == "delete" && !root.exists(&decoded_path).await? {
         // Physically removed data files cannot resurrect deleted rows.
         return Ok(Vec::new());
     }
-    let file_batches = context
-        .read_parquet(&root.file_url(&decoded_path), Default::default())
-        .await?
-        .collect()
-        .await?;
+    let file_batches = root.read_parquet(context, &decoded_path).await?;
     let mut out = Vec::new();
     for batch in &file_batches {
         let mut columns: Vec<ArrayRef> = Vec::with_capacity(data_schema.fields().len() + 3);
@@ -1753,6 +1792,15 @@ mod object_store_tests {
             .await
             .unwrap();
         assert!(root.is_delta_table().await.unwrap());
+        // Partition value "a b" lives under the literal key `k=a%20b/`, as
+        // Spark writes it.
+        let DeltaRoot::Remote { store, .. } = &root else { unreachable!() };
+        let listing = store
+            .list_with_delimiter(Some(&ObjectPath::from("tables/t")))
+            .await
+            .unwrap();
+        let dirs: Vec<String> = listing.common_prefixes.iter().map(|p| p.to_string()).collect();
+        assert!(dirs.contains(&"tables/t/k=a%20b".to_string()), "{dirs:?}");
         let count = |batches: &[RecordBatch]| batches.iter().map(|b| b.num_rows()).sum::<usize>();
         let (_, batches) = read_delta_table(&context, &root).await.unwrap();
         assert_eq!(count(&batches), 3);

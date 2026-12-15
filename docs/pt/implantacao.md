@@ -78,6 +78,20 @@ Credenciais e endpoints vêm das variáveis padrão em cada nó:
 (+ `AWS_ALLOW_HTTP=true` para servidores S3 locais), `GOOGLE_SERVICE_ACCOUNT`,
 `AZURE_*`.
 
+Todos os formatos, Delta e Iceberg são lidos e gravados ali. Commits Delta e
+Iceberg usam as gravações condicionais do storage (S3 `If-None-Match`, GCS
+`ifGenerationMatch=0`, Azure `If-None-Match`), então gravadores concorrentes na
+mesma tabela nunca perdem um commit. Validado contra S3 (moto, floci,
+SeaweedFS), Azure (Azurite, floci-az, inclusive namespace hierárquico) e GCS
+(floci-gcp); os emuladores de GCS ignoram a pré-condição, então commits
+concorrentes no GCS foram conferidos só pelo código do cliente.
+
+O Object Storage da Oracle Cloud (OCI) funciona pelo endpoint compatível com
+S3: `s3://bucket/...` com
+`AWS_ENDPOINT=https://<namespace>.compat.objectstorage.<region>.oraclecloud.com`
+e uma Customer Secret Key como `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`.
+Caminhos `oci://` nativos ainda não são suportados.
+
 ## Segurança
 
 - `SPARK_RUST_TOKEN` / `--token`: token bearer da UI web, das APIs REST e do
@@ -129,9 +143,9 @@ Credenciais e endpoints vêm das variáveis padrão em cada nó:
 
 ## Lacunas conhecidas
 
-- Só tabelas Delta são gravadas em `s3://`/`gs://`/`abfss://`; os outros
-  formatos (Parquet, CSV, ...) são lidos de lá, mas gravados só em sistemas de
-  arquivos locais ou compartilhados.
+- Arquivos de texto e ORC em object storage são lidos inteiros na memória (um
+  arquivo por vez); arquivos únicos muito grandes precisam de RAM suficiente.
+- OCI só pelo endpoint compatível com S3 (sem `oci://` nativo).
 - Sem autenticação interna do cluster (ver Segurança); sem master em alta
   disponibilidade.
 - Tarefas de notebook não são suportadas em Jobs (use tarefas Python ou SQL).

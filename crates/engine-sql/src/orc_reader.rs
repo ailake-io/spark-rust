@@ -57,6 +57,35 @@ pub(crate) fn read_orc_batches(
     let file = File::open(path).map_err(|error| {
         DataFusionError::Execution(format!("failed to open ORC file {path:?}: {error}"))
     })?;
+    read_orc_from(file, path, columns)
+}
+
+/// Read ORC already in memory (an object storage download).
+pub(crate) fn read_orc_bytes(
+    bytes: bytes::Bytes,
+    path: &str,
+    columns: Option<&[String]>,
+) -> Result<
+    (
+        datafusion::arrow::datatypes::SchemaRef,
+        Vec<Arrow60RecordBatch>,
+    ),
+    DataFusionError,
+> {
+    read_orc_from(bytes, path, columns)
+}
+
+fn read_orc_from<R: orc_rust::reader::ChunkReader>(
+    file: R,
+    path: &str,
+    columns: Option<&[String]>,
+) -> Result<
+    (
+        datafusion::arrow::datatypes::SchemaRef,
+        Vec<Arrow60RecordBatch>,
+    ),
+    DataFusionError,
+> {
     let mut builder = ArrowReaderBuilder::try_new(file).map_err(|error| {
         DataFusionError::Execution(format!(
             "failed to read ORC metadata from {path:?}: {error}"

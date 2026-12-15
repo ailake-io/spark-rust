@@ -76,7 +76,9 @@ impl ObjectStoreRegistry for SparkObjectStoreRegistry {
 
     fn get_store(&self, url: &Url) -> Result<Arc<dyn ObjectStore>> {
         if !is_cloud_scheme(url.scheme()) {
-            return self.inner.get_store(url);
+            // Registered stores (file://, test stores); anything else gets
+            // cloud_store's clear "no object store for scheme" error.
+            return self.inner.get_store(url).or_else(|_| cloud_store(url));
         }
         // Checked on every lookup, not only when the client is created.
         check_allowed(url)?;
@@ -146,4 +148,148 @@ mod tests {
         assert_ne!(bucket_name(&a), bucket_name(&b));
         assert_eq!(bucket_name(&Url::parse("s3://lake/t").unwrap()), "lake");
     }
+}
+
+/// Whether `path` is an object storage URL (`s3://`, `gs://`, `abfss://`, ...).
+pub fn is_object_store_path(path: &str) -> bool {
+    Url::parse(path).is_ok_and(|url| is_cloud_scheme(url.scheme()))
+}
+
+/// Store and key prefix for an object storage path.
+pub(crate) fn resolve(
+    runtime: &RuntimeEnv,
+    path: &str,
+) -> Result<(Arc<dyn ObjectStore>, object_store::path::Path)> {
+    let url = Url::parse(path)
+        .map_err(|e| DataFusionError::Plan(format!("invalid object storage path {path}: {e}")))?;
+    let store_url = datafusion::execution::object_store::ObjectStoreUrl::parse(
+        &url[..url::Position::BeforePath],
+    )?;
+    let store = runtime.object_store(&store_url)?;
+    let key = object_store::path::Path::from_url_path(url.path())
+        .map_err(|e| DataFusionError::Plan(format!("invalid object storage path {path}: {e}")))?;
+    Ok((store, key))
+}
+
+fn store_error(error: object_store::Error) -> DataFusionError {
+    DataFusionError::External(Box::new(error))
+}
+
+/// Whether any object exists at `path` or below it.
+pub(crate) async fn exists(runtime: &RuntimeEnv, path: &str) -> Result<bool> {
+    let (store, key) = resolve(runtime, path)?;
+    let listing = store
+        .list_with_delimiter(Some(&key))
+        .await
+        .map_err(store_error)?;
+    if !listing.objects.is_empty() || !listing.common_prefixes.is_empty() {
+        return Ok(true);
+    }
+    match object_store::ObjectStoreExt::head(store.as_ref(), &key).await {
+        Ok(_) => Ok(true),
+        Err(object_store::Error::NotFound { .. }) => Ok(false),
+        Err(error) => Err(store_error(error)),
+    }
+}
+
+/// Delete the object at `path` and every object below it.
+pub(crate) async fn delete_all(runtime: &RuntimeEnv, path: &str) -> Result<()> {
+    use futures::TryStreamExt;
+    let (store, key) = resolve(runtime, path)?;
+    let mut locations: Vec<object_store::path::Path> = store
+        .list(Some(&key))
+        .map_ok(|meta| meta.location)
+        .try_collect()
+        .await
+        .map_err(store_error)?;
+    locations.push(key);
+    for location in locations {
+        match object_store::ObjectStoreExt::delete(store.as_ref(), &location).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+            Err(error) => return Err(store_error(error)),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn put(runtime: &RuntimeEnv, path: &str, bytes: Vec<u8>) -> Result<()> {
+    let (store, key) = resolve(runtime, path)?;
+    object_store::ObjectStoreExt::put(store.as_ref(), &key, bytes.into())
+        .await
+        .map_err(store_error)?;
+    Ok(())
+}
+
+/// Whether `path` names a single object (not a directory). Anything below
+/// the path makes it a directory: with a hierarchical namespace (ADLS Gen2,
+/// `abfss://`) directories are entries of their own and answer HEAD too.
+pub(crate) async fn is_object(runtime: &RuntimeEnv, path: &str) -> Result<bool> {
+    let (store, key) = resolve(runtime, path)?;
+    let below = store
+        .list_with_delimiter(Some(&key))
+        .await
+        .map_err(store_error)?;
+    if !below.objects.is_empty() || !below.common_prefixes.is_empty() {
+        return Ok(false);
+    }
+    match object_store::ObjectStoreExt::head(store.as_ref(), &key).await {
+        Ok(_) => Ok(true),
+        Err(object_store::Error::NotFound { .. }) => Ok(false),
+        Err(error) => Err(store_error(error)),
+    }
+}
+
+/// Contents of one object.
+pub(crate) async fn get_bytes(runtime: &RuntimeEnv, path: &str) -> Result<bytes::Bytes> {
+    let (store, key) = resolve(runtime, path)?;
+    object_store::ObjectStoreExt::get(store.as_ref(), &key)
+        .await
+        .map_err(store_error)?
+        .bytes()
+        .await
+        .map_err(store_error)
+}
+
+/// Names of the "directories" directly below an object storage prefix.
+pub(crate) async fn child_prefixes(runtime: &RuntimeEnv, path: &str) -> Result<Vec<String>> {
+    let (store, key) = resolve(runtime, path.trim_end_matches('/'))?;
+    let listing = store
+        .list_with_delimiter(Some(&key))
+        .await
+        .map_err(store_error)?;
+    Ok(listing
+        .common_prefixes
+        .iter()
+        .filter_map(|prefix| prefix.filename().map(str::to_owned))
+        .collect())
+}
+
+/// Every visible object below an object storage path (or the path itself
+/// when it names one object), as full URLs. Names starting with `_` or `.`
+/// at any level below the path are skipped, as Spark does.
+pub(crate) async fn list_files(runtime: &RuntimeEnv, path: &str) -> Result<Vec<String>> {
+    use futures::TryStreamExt;
+    if is_object(runtime, path).await? {
+        return Ok(vec![path.to_string()]);
+    }
+    let (store, key) = resolve(runtime, path.trim_end_matches('/'))?;
+    let url = Url::parse(path)
+        .map_err(|e| DataFusionError::Plan(format!("invalid object storage path {path}: {e}")))?;
+    let root = &url[..url::Position::BeforePath];
+    let prefix = format!("{key}/");
+    let objects: Vec<object_store::ObjectMeta> = store
+        .list(Some(&key))
+        .try_collect()
+        .await
+        .map_err(store_error)?;
+    let mut files: Vec<String> = objects
+        .into_iter()
+        .filter(|meta| {
+            let relative = meta.location.as_ref().strip_prefix(&prefix).unwrap_or(meta.location.as_ref());
+            !relative.split('/').any(|part| part.starts_with('_') || part.starts_with('.'))
+        })
+        .map(|meta| format!("{root}/{}", meta.location))
+        .collect();
+    files.sort();
+    Ok(files)
 }

@@ -259,6 +259,109 @@ pub fn register_unity_catalog(
     Ok(())
 }
 
+/// `CREATE TABLE [IF NOT EXISTS] cat.schema.t [(cols)] [USING fmt]
+/// LOCATION 'path'` on a Unity Catalog: register an EXTERNAL table over
+/// existing (or future) data at `path`, local or object storage. Returns
+/// `None` when the statement is anything else, so normal SQL handles it.
+pub async fn try_create_external_table(session: &NativeSession, sql: &str) -> Option<Result<()>> {
+    use datafusion::sql::parser::{DFParser, Statement as DfStatement};
+    use datafusion::sql::sqlparser::ast::Statement;
+
+    let head = sql.trim_start().get(..12)?.to_ascii_uppercase();
+    if !head.starts_with("CREATE TABLE") {
+        return None;
+    }
+    // `USING fmt` is Spark syntax the SQL parser rejects: take the format
+    // from it, then parse the rest.
+    let upper = sql.to_ascii_uppercase();
+    let (format, sql) = match upper.find(" USING ") {
+        Some(at) => {
+            let rest = &sql[at + 7..];
+            let word_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            (
+                rest[..word_len].to_ascii_uppercase(),
+                format!("{}{}", &sql[..at], &rest[word_len..]),
+            )
+        }
+        None => ("DELTA".to_string(), sql.to_string()),
+    };
+    let parsed = DFParser::parse_sql(&sql);
+    let mut statements = parsed.ok()?;
+    if statements.len() != 1 {
+        return None;
+    }
+    let DfStatement::Statement(statement) = statements.pop_front()? else {
+        return None;
+    };
+    let Statement::CreateTable(create) = *statement else {
+        return None;
+    };
+    let location = create.hive_formats.as_ref()?.location.clone()?;
+    if create.query.is_some() {
+        return None;
+    }
+    let parts: Vec<String> = create.name.0.iter().map(|p| p.to_string().trim_matches('`').to_string()).collect();
+    let [catalog, schema, table] = parts.as_slice() else {
+        return None;
+    };
+    let provider = session.catalog(catalog)?;
+    let uc = provider.as_ref().downcast_ref::<UcCatalog>()?;
+    Some(create_external(session, uc, catalog, schema, table, &location, &format, &create.columns, create.if_not_exists).await)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn create_external(
+    session: &NativeSession,
+    uc: &UcCatalog,
+    catalog: &str,
+    schema: &str,
+    table: &str,
+    location: &str,
+    format: &str,
+    declared: &[datafusion::sql::sqlparser::ast::ColumnDef],
+    if_not_exists: bool,
+) -> Result<()> {
+    let full_name = format!("{catalog}.{schema}.{table}");
+    if uc.backend.get_table(&full_name)?.is_some() {
+        return if if_not_exists {
+            Ok(())
+        } else {
+            Err(DataFusionError::Plan(format!("[TABLE_OR_VIEW_ALREADY_EXISTS] {full_name}")))
+        };
+    }
+    let columns = if declared.is_empty() {
+        // Columns of the data already at the location.
+        let query = if format == "DELTA" {
+            session.read_delta(location).await?
+        } else {
+            session
+                .sql(&format!("SELECT * FROM {}.`{}`", format.to_ascii_lowercase(), location.replace('`', "``")))
+                .await?
+        };
+        columns(&query.arrow_schema())
+    } else {
+        declared
+            .iter()
+            .map(|column| ColumnInfo {
+                name: column.name.value.clone(),
+                type_text: column.data_type.to_string().to_ascii_lowercase(),
+                ..Default::default()
+            })
+            .collect()
+    };
+    uc.backend.create_table(TableInfo {
+        name: table.to_string(),
+        catalog_name: catalog.to_string(),
+        schema_name: schema.to_string(),
+        table_type: "EXTERNAL".into(),
+        data_source_format: format.to_string(),
+        storage_location: Some(location.to_string()),
+        columns,
+        ..Default::default()
+    })?;
+    Ok(())
+}
+
 #[derive(Debug)]
 struct UcCatalog {
     backend: UcBackend,

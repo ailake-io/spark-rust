@@ -80,7 +80,7 @@ mod spark_bitmap_agg;
 mod spark_call_args;
 mod spark_names;
 mod spark_object_store;
-pub use spark_object_store::{spark_runtime_env, SparkObjectStoreRegistry};
+pub use spark_object_store::{is_object_store_path, spark_runtime_env, SparkObjectStoreRegistry};
 pub use spark_names::{
     spark_duplicate_name, spark_expression_name, spark_output_name, spark_output_schema,
 };
@@ -18791,10 +18791,7 @@ impl NativeSession {
     }
 
     pub async fn read_parquet(&self, path: &str) -> Result<NativeQuery> {
-        self.context
-            .read_parquet(path, ParquetReadOptions::default())
-            .await
-            .map(NativeQuery)
+        self.read_parquet_with_schema(path, None).await
     }
 
     pub async fn read_parquet_with_schema(
@@ -18802,12 +18799,14 @@ impl NativeSession {
         path: &str,
         schema: Option<SchemaRef>,
     ) -> Result<NativeQuery> {
-        let mut options = ParquetReadOptions::default();
-        if let Some(schema) = schema.as_deref() {
+        let path = self.listing_path(path).await?;
+        let (schema, partitions) = self.hive_partitions(&path, schema).await?;
+        let mut options = ParquetReadOptions::default().table_partition_cols(partitions);
+        if let Some(schema) = schema.as_ref() {
             options = options.schema(schema);
         }
         self.context
-            .read_parquet(path, options)
+            .read_parquet(&path, options)
             .await
             .map(NativeQuery)
     }
@@ -18821,6 +18820,200 @@ impl NativeSession {
     ) -> Result<(SchemaRef, Vec<RecordBatch>, u64)> {
         let root = spark_delta::DeltaRoot::new(&self.context, path)?;
         spark_delta::read_delta_cdf(&self.context, &root, options).await
+    }
+
+    /// Spark reads `s3://b/dir` as a directory; DataFusion needs the trailing
+    /// slash to list it, so add one when the path names a prefix, not an
+    /// object. Local paths are returned unchanged.
+    async fn listing_path(&self, path: &str) -> Result<String> {
+        if !spark_object_store::is_object_store_path(path) || path.ends_with('/') {
+            return Ok(path.to_string());
+        }
+        let runtime = self.context.runtime_env();
+        if spark_object_store::is_object(&runtime, path).await? {
+            Ok(path.to_string())
+        } else {
+            Ok(format!("{path}/"))
+        }
+    }
+
+    /// Names of the visible subdirectories of a local directory or an object
+    /// storage prefix.
+    async fn child_dirs(&self, dir: &str) -> Result<Vec<String>> {
+        let mut names = if spark_object_store::is_object_store_path(dir) {
+            spark_object_store::child_prefixes(&self.context.runtime_env(), dir).await?
+        } else {
+            match std::fs::read_dir(dir.strip_prefix("file://").unwrap_or(dir)) {
+                Ok(entries) => entries
+                    .filter_map(|entry| entry.ok())
+                    .filter(|entry| entry.path().is_dir())
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect(),
+                Err(_) => Vec::new(),
+            }
+        };
+        names.retain(|name| !name.starts_with('_') && !name.starts_with('.'));
+        names.sort();
+        Ok(names)
+    }
+
+    /// Spark partition discovery: `dir/k=v/j=w/file` adds columns `k` and
+    /// `j`, typed from their values as Spark infers them (int, bigint,
+    /// double, else string) unless the user schema names them. Returns the
+    /// file schema without the partition columns, and the partition columns.
+    async fn hive_partitions(
+        &self,
+        path: &str,
+        schema: Option<SchemaRef>,
+    ) -> Result<(Option<datafusion::arrow::datatypes::Schema>, Vec<(String, DataType)>)> {
+        let mut partitions = Vec::new();
+        let mut current = path.trim_end_matches('/').to_string();
+        loop {
+            let dirs = self.child_dirs(&current).await?;
+            let Some(column) = dirs.first().and_then(|d| d.split_once('=')).map(|(k, _)| k.to_string())
+            else {
+                break;
+            };
+            let prefix = format!("{column}=");
+            if dirs.iter().any(|d| !d.starts_with(&prefix)) {
+                break;
+            }
+            let values: Vec<&str> = dirs
+                .iter()
+                .map(|d| &d[prefix.len()..])
+                .filter(|v| *v != "__HIVE_DEFAULT_PARTITION__")
+                .collect();
+            let inferred = if values.iter().all(|v| v.parse::<i32>().is_ok()) {
+                DataType::Int32
+            } else if values.iter().all(|v| v.parse::<i64>().is_ok()) {
+                DataType::Int64
+            } else if values.iter().all(|v| v.parse::<f64>().is_ok()) {
+                DataType::Float64
+            } else {
+                DataType::Utf8
+            };
+            let data_type = schema
+                .as_ref()
+                .and_then(|s| s.field_with_name(&column).ok().map(|f| f.data_type().clone()))
+                .unwrap_or(inferred);
+            current = format!("{current}/{}", dirs[0]);
+            partitions.push((column, data_type));
+        }
+        let schema = schema.map(|schema| {
+            datafusion::arrow::datatypes::Schema::new(
+                schema
+                    .fields()
+                    .iter()
+                    .filter(|f| !partitions.iter().any(|(name, _)| name == f.name()))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        });
+        Ok((schema, partitions))
+    }
+
+    /// ORC from object storage: one object, or every visible `.orc` object
+    /// below a prefix, decoded in memory.
+    pub async fn read_orc_remote(&self, path: &str, columns: Option<&[String]>) -> Result<NativeQuery> {
+        let runtime = self.context.runtime_env();
+        let mut schema = None;
+        let mut all = Vec::new();
+        for file in spark_object_store::list_files(&runtime, path).await? {
+            if file != path && !file.ends_with(".orc") {
+                continue;
+            }
+            let bytes = spark_object_store::get_bytes(&runtime, &file).await?;
+            let (file_schema, batches) = orc_reader::read_orc_bytes(bytes, &file, columns)?;
+            schema.get_or_insert(file_schema);
+            all.extend(batches);
+        }
+        let schema = schema
+            .ok_or_else(|| DataFusionError::Plan(format!("no ORC files at {path:?}")))?;
+        self.read_batches(schema, vec![all])
+    }
+
+    /// Text from object storage, read in memory, with the same line
+    /// splitting and `wholetext` limits as local text.
+    pub async fn read_text_remote(&self, path: &str, wholetext: bool) -> Result<NativeQuery> {
+        use datafusion::arrow::array::StringArray;
+        const MAX_WHOLETEXT_FILE_BYTES: usize = 64 * 1024 * 1024;
+        const MAX_WHOLETEXT_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+        const MAX_WHOLETEXT_FILES: usize = 10_000;
+        let runtime = self.context.runtime_env();
+        let files = spark_object_store::list_files(&runtime, path).await?;
+        if wholetext && files.len() > MAX_WHOLETEXT_FILES {
+            return Err(DataFusionError::Execution(format!(
+                "text wholetext mode supports at most {MAX_WHOLETEXT_FILES} files"
+            )));
+        }
+        let mut lines = Vec::<String>::new();
+        let mut total = 0_usize;
+        for file in files {
+            let bytes = spark_object_store::get_bytes(&runtime, &file).await?;
+            if wholetext {
+                total += bytes.len();
+                if bytes.len() > MAX_WHOLETEXT_FILE_BYTES || total > MAX_WHOLETEXT_TOTAL_BYTES {
+                    return Err(DataFusionError::Execution(format!(
+                        "text wholetext input {file:?} exceeds the {MAX_WHOLETEXT_FILE_BYTES} bytes per file / {MAX_WHOLETEXT_TOTAL_BYTES} bytes total limit"
+                    )));
+                }
+            }
+            let contents = String::from_utf8(bytes.to_vec()).map_err(|error| {
+                DataFusionError::Execution(format!("text path {file:?} is not valid UTF-8: {error}"))
+            })?;
+            if wholetext {
+                lines.push(contents);
+            } else {
+                lines.extend(split_spark_text_lines(&contents).into_iter().map(str::to_owned));
+            }
+        }
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+            datafusion::arrow::datatypes::Field::new("value", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(lines))])?;
+        self.read_batches(schema, vec![vec![batch]])
+    }
+
+    /// Visible data files at or below `path` (local directory or object
+    /// storage prefix), recursively; `path` itself when it is a file.
+    pub async fn list_files(&self, path: &str) -> Result<Vec<String>> {
+        if spark_object_store::is_object_store_path(path) {
+            return spark_object_store::list_files(&self.context.runtime_env(), path).await;
+        }
+        fn walk(dir: &std::path::Path, out: &mut Vec<String>) {
+            let Ok(entries) = std::fs::read_dir(dir) else { return };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') || name.starts_with('_') {
+                    continue;
+                }
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else {
+                    out.push(path.to_string_lossy().into_owned());
+                }
+            }
+        }
+        let local = std::path::Path::new(path.strip_prefix("file://").unwrap_or(path));
+        let mut files = Vec::new();
+        if local.is_file() {
+            files.push(local.to_string_lossy().into_owned());
+        } else {
+            walk(local, &mut files);
+        }
+        files.sort();
+        Ok(files)
+    }
+
+    /// Whether any object exists at or below an object storage path.
+    pub async fn object_store_exists(&self, path: &str) -> Result<bool> {
+        spark_object_store::exists(&self.context.runtime_env(), path).await
+    }
+
+    /// Delete everything at or below an object storage path (overwrite).
+    pub async fn object_store_delete(&self, path: &str) -> Result<()> {
+        spark_object_store::delete_all(&self.context.runtime_env(), path).await
     }
 
     /// Whether `path` (local or object storage) holds a Delta `_delta_log`.
@@ -18869,7 +19062,7 @@ impl NativeSession {
         let sorted = sort_batches_by_clustering(batches, clustering_columns)?;
         spark_iceberg::write_iceberg_table(
             &self.context,
-            std::path::Path::new(path),
+            &spark_delta::DeltaRoot::new(&self.context, path)?,
             &sorted,
             partition_columns,
             clustering_columns,
@@ -18888,7 +19081,7 @@ impl NativeSession {
     /// Read an Iceberg table directory (Hadoop-style layout).
     pub async fn read_iceberg(&self, path: &str) -> Result<NativeQuery> {
         let (schema, batches) =
-            spark_iceberg::read_iceberg_table(&self.context, std::path::Path::new(path)).await?;
+            spark_iceberg::read_iceberg_table(&self.context, &spark_delta::DeltaRoot::new(&self.context, path)?).await?;
         self.read_batches(schema, vec![batches])
     }
 
@@ -18909,6 +19102,10 @@ impl NativeSession {
     }
 
     /// Attach a catalog (e.g. Unity Catalog) addressable as `name.schema.table`.
+    pub fn catalog(&self, name: &str) -> Option<Arc<dyn datafusion::catalog::CatalogProvider>> {
+        self.context.catalog(name)
+    }
+
     pub fn register_catalog(&self, name: &str, catalog: Arc<dyn datafusion::catalog::CatalogProvider>) {
         self.context.register_catalog(name, catalog);
     }
@@ -19244,7 +19441,7 @@ impl NativeSession {
 
     pub async fn read_csv(&self, path: &str) -> Result<NativeQuery> {
         self.context
-            .read_csv(path, CsvReadOptions::new())
+            .read_csv(&self.listing_path(path).await?, CsvReadOptions::new())
             .await
             .map(NativeQuery)
     }
@@ -19261,8 +19458,35 @@ impl NativeSession {
         path: &str,
         columns: Option<&[String]>,
     ) -> Result<NativeQuery> {
-        let (schema, batches) = orc_reader::read_orc_batches(path, columns)?;
-        self.read_batches(schema, vec![batches])
+        let dir = std::path::Path::new(path);
+        if !dir.is_dir() {
+            let (schema, batches) = orc_reader::read_orc_batches(path, columns)?;
+            return self.read_batches(schema, vec![batches]);
+        }
+        // A directory, as Spark writes it: read every visible ORC file.
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+            .map_err(|e| DataFusionError::Execution(format!("cannot list ORC directory {path:?}: {e}")))?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|file| {
+                file.is_file()
+                    && file.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                        !name.starts_with('_') && !name.starts_with('.') && name.ends_with(".orc")
+                    })
+            })
+            .collect();
+        files.sort();
+        let mut schema = None;
+        let mut all = Vec::new();
+        for file in &files {
+            let (file_schema, batches) =
+                orc_reader::read_orc_batches(&file.to_string_lossy(), columns)?;
+            schema.get_or_insert(file_schema);
+            all.extend(batches);
+        }
+        let schema = schema.ok_or_else(|| {
+            DataFusionError::Plan(format!("no ORC files in directory {path:?}"))
+        })?;
+        self.read_batches(schema, vec![all])
     }
 
     /// Lê CSV com opções que o Spark Connect envia na relação `DataSource`.
@@ -19281,7 +19505,10 @@ impl NativeSession {
         infer_schema: bool,
         null_regex: Option<String>,
     ) -> Result<NativeQuery> {
+        let path = self.listing_path(path).await?;
+        let (schema, partitions) = self.hive_partitions(&path, schema).await?;
         let mut options = CsvReadOptions::new()
+            .table_partition_cols(partitions)
             .has_header(has_header)
             .delimiter(delimiter)
             .quote(quote)
@@ -19295,10 +19522,10 @@ impl NativeSession {
         if let Some(comment) = comment {
             options = options.comment(comment);
         }
-        if let Some(schema) = schema.as_deref() {
+        if let Some(schema) = schema.as_ref() {
             options = options.schema(schema);
         }
-        self.context.read_csv(path, options).await.map(NativeQuery)
+        self.context.read_csv(&path, options).await.map(NativeQuery)
     }
 
     pub async fn register_json(&self, table: &str, path: &str) -> Result<()> {
@@ -19309,7 +19536,7 @@ impl NativeSession {
 
     pub async fn read_json(&self, path: &str) -> Result<NativeQuery> {
         self.context
-            .read_json(path, JsonReadOptions::default())
+            .read_json(&self.listing_path(path).await?, JsonReadOptions::default())
             .await
             .map(NativeQuery)
     }
@@ -19322,13 +19549,16 @@ impl NativeSession {
         multiline: bool,
         infer_schema: bool,
     ) -> Result<NativeQuery> {
+        let path = self.listing_path(path).await?;
+        let (schema, partitions) = self.hive_partitions(&path, schema).await?;
         let mut options = JsonReadOptions::default()
+            .table_partition_cols(partitions)
             .newline_delimited(!multiline)
             .schema_infer_max_records(if infer_schema { usize::MAX } else { 0 });
-        if let Some(schema) = schema.as_deref() {
+        if let Some(schema) = schema.as_ref() {
             options = options.schema(schema);
         }
-        self.context.read_json(path, options).await.map(NativeQuery)
+        self.context.read_json(&path, options).await.map(NativeQuery)
     }
 
     /// Lê arquivos UTF-8 locais como uma linha por registro, no formato
@@ -19507,7 +19737,7 @@ impl NativeSession {
 
     pub async fn read_arrow(&self, path: &str) -> Result<NativeQuery> {
         self.context
-            .read_arrow(path, ArrowReadOptions::default())
+            .read_arrow(&self.listing_path(path).await?, ArrowReadOptions::default())
             .await
             .map(NativeQuery)
     }
@@ -19520,7 +19750,7 @@ impl NativeSession {
 
     pub async fn read_avro(&self, path: &str) -> Result<NativeQuery> {
         self.context
-            .read_avro(path, AvroReadOptions::default())
+            .read_avro(&self.listing_path(path).await?, AvroReadOptions::default())
             .await
             .map(NativeQuery)
     }
@@ -19534,7 +19764,7 @@ impl NativeSession {
         if let Some(schema) = schema.as_deref() {
             options = options.schema(schema);
         }
-        self.context.read_avro(path, options).await.map(NativeQuery)
+        self.context.read_avro(&self.listing_path(path).await?, options).await.map(NativeQuery)
     }
 
     /// Lê uma tabela do catálogo da sessão como plano colunar preguiçoso.
@@ -20254,14 +20484,29 @@ impl NativeQuery {
     /// Grava um arquivo ORC local usando `orc-rust`, sem JVM. O caminho aponta
     /// para um arquivo `.orc` (não para diretório Spark); suporte a tipos e
     /// codecs é limitado pela implementação atual do writer ORC.
+    /// Write one ORC file at `path`: a local file or an object storage key.
     pub async fn write_orc(&self, path: &str) -> Result<Vec<RecordBatch>> {
+        let batches = self.collect().await?;
+        if spark_object_store::is_object_store_path(path) {
+            // The ORC encoder writes to a file; stage it locally, then upload.
+            let staging = std::env::temp_dir().join(format!("spark-rust-{}.orc", spark_delta::new_uuid()));
+            let staged = staging.to_string_lossy().into_owned();
+            let result = orc_writer::write_orc_file(&staged, self.arrow_schema(), &batches)
+                .and_then(|()| {
+                    std::fs::read(&staging)
+                        .map_err(|e| DataFusionError::Execution(format!("cannot read staged ORC: {e}")))
+                });
+            let _ = std::fs::remove_file(&staging);
+            let runtime = self.0.task_ctx().runtime_env();
+            spark_object_store::put(&runtime, path, result?).await?;
+            return Ok(batches);
+        }
         let local_path = path.strip_prefix("file://").unwrap_or(path);
         if local_path.is_empty() || local_path.contains("://") {
             return Err(DataFusionError::Plan(format!(
-                "native ORC writer supports local file paths, got {path:?}"
+                "native ORC writer supports local and object storage paths, got {path:?}"
             )));
         }
-        let batches = self.collect().await?;
         orc_writer::write_orc_file(local_path, self.arrow_schema(), &batches)?;
         Ok(batches)
     }
@@ -20315,10 +20560,11 @@ impl NativeQuery {
                 compression.as_deref().unwrap_or_default()
             )));
         }
+        let remote = spark_object_store::is_object_store_path(path);
         let local_path = path.strip_prefix("file://").unwrap_or(path);
-        if local_path.is_empty() || local_path.contains("://") {
+        if local_path.is_empty() || (local_path.contains("://") && !remote) {
             return Err(DataFusionError::Plan(format!(
-                "native text writer supports local filesystem paths, got {path:?}"
+                "native text writer supports local and object storage paths, got {path:?}"
             )));
         }
         let schema = self.arrow_schema();
@@ -20334,6 +20580,18 @@ impl NativeQuery {
         }
 
         let batches = self.collect().await?;
+        if remote {
+            let (extension, content) =
+                text_file_content(&batches, line_sep, compression.is_some())
+                    .map_err(|error| DataFusionError::Execution(error.to_string()))?;
+            // Unique name, so appends add a file next to the existing ones.
+            let base = path.trim_end_matches('/');
+            let runtime = self.0.task_ctx().runtime_env();
+            let file = format!("{base}/part-00000-{}.{extension}", spark_delta::new_uuid());
+            spark_object_store::put(&runtime, &file, content).await?;
+            spark_object_store::put(&runtime, &format!("{base}/_SUCCESS"), Vec::new()).await?;
+            return Ok(batches);
+        }
         let output_dir = std::path::Path::new(local_path);
         std::fs::create_dir(output_dir).map_err(|error| {
             DataFusionError::Execution(format!(
@@ -20341,35 +20599,8 @@ impl NativeQuery {
             ))
         })?;
         let result = (|| -> std::io::Result<()> {
-            let mut content = Vec::new();
-            for batch in &batches {
-                for row in 0..batch.num_rows() {
-                    match ScalarValue::try_from_array(batch.column(0), row)
-                        .map_err(|error| std::io::Error::other(error.to_string()))?
-                    {
-                        ScalarValue::Utf8(Some(value))
-                        | ScalarValue::LargeUtf8(Some(value))
-                        | ScalarValue::Utf8View(Some(value)) => {
-                            content.write_all(value.as_bytes())?
-                        }
-                        value if value.is_null() => {}
-                        value => {
-                            return Err(std::io::Error::other(format!(
-                                "text data source requires string values, received {value:?}"
-                            )));
-                        }
-                    }
-                    content.write_all(line_sep.as_bytes())?;
-                }
-            }
-            let (extension, content) = if compression.is_some() {
-                let mut encoder =
-                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-                encoder.write_all(&content)?;
-                ("txt.gz", encoder.finish()?)
-            } else {
-                ("txt", content)
-            };
+            let (extension, content) =
+                text_file_content(&batches, line_sep, compression.is_some())?;
             std::fs::write(output_dir.join(format!("part-00000.{extension}")), content)?;
             std::fs::File::create(output_dir.join("_SUCCESS"))?;
             Ok(())
@@ -20463,6 +20694,42 @@ impl NativeQuery {
             .execute_and_check(plan, state.config_options(), |_, _| {})
             .map(|plan| Arc::new(plan.schema().as_arrow().clone()))
             .unwrap_or_else(|_| Arc::new(self.0.schema().as_arrow().clone()))
+    }
+}
+
+/// Lines of a one-string-column result, as Spark's text writer emits them
+/// (nulls write only the separator), optionally gzip-compressed.
+fn text_file_content(
+    batches: &[RecordBatch],
+    line_sep: &str,
+    gzip: bool,
+) -> std::io::Result<(&'static str, Vec<u8>)> {
+    use std::io::Write;
+    let mut content = Vec::new();
+    for batch in batches {
+        for row in 0..batch.num_rows() {
+            match ScalarValue::try_from_array(batch.column(0), row)
+                .map_err(|error| std::io::Error::other(error.to_string()))?
+            {
+                ScalarValue::Utf8(Some(value))
+                | ScalarValue::LargeUtf8(Some(value))
+                | ScalarValue::Utf8View(Some(value)) => content.write_all(value.as_bytes())?,
+                value if value.is_null() => {}
+                value => {
+                    return Err(std::io::Error::other(format!(
+                        "text data source requires string values, received {value:?}"
+                    )));
+                }
+            }
+            content.write_all(line_sep.as_bytes())?;
+        }
+    }
+    if gzip {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&content)?;
+        Ok(("txt.gz", encoder.finish()?))
+    } else {
+        Ok(("txt", content))
     }
 }
 

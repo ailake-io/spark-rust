@@ -674,8 +674,7 @@ impl Runner<'_> {
                 .get(source)
                 .map(|f| f.iter().cloned().collect())
                 .unwrap_or_default();
-            let mut files = list_files(Path::new(&path));
-            files.sort();
+            let files = self.session.list_files(&path).await.map_err(|e| format!("{path}: {e}"))?;
             let new: Vec<String> = files
                 .into_iter()
                 .filter(|f| !incremental || !seen.contains(f))

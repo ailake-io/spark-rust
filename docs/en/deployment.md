@@ -77,6 +77,20 @@ Credentials and endpoints come from the standard variables on every node:
 (+ `AWS_ALLOW_HTTP=true` for local S3 servers), `GOOGLE_SERVICE_ACCOUNT`,
 `AZURE_*`.
 
+All formats, Delta and Iceberg are read and written there. Delta and Iceberg
+commits use the store's conditional writes (S3 `If-None-Match`, GCS
+`ifGenerationMatch=0`, Azure `If-None-Match`), so concurrent writers to one
+table never lose a commit. Validated against S3 (moto, floci, SeaweedFS), Azure
+(Azurite, floci-az, including hierarchical namespaces) and GCS (floci-gcp); the
+GCS emulators ignore the precondition, so concurrent GCS commits were checked
+only by reading the client code.
+
+Oracle Cloud (OCI) Object Storage works through its S3-compatible endpoint:
+`s3://bucket/...` with
+`AWS_ENDPOINT=https://<namespace>.compat.objectstorage.<region>.oraclecloud.com`
+and a Customer Secret Key as `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`.
+Native `oci://` paths are not supported yet.
+
 ## Security
 
 - `SPARK_RUST_TOKEN` / `--token`: bearer token for the web UI, REST APIs and
@@ -128,9 +142,9 @@ Credentials and endpoints come from the standard variables on every node:
 
 ## Known gaps
 
-- Only Delta tables are written to `s3://`/`gs://`/`abfss://`; other formats
-  (Parquet, CSV, ...) are read from there but written only to local or shared
-  filesystems.
+- Text and ORC files on object storage are read whole into memory (one file
+  at a time); very large single files need enough RAM.
+- OCI only through its S3-compatible endpoint (no native `oci://`).
 - No cluster-internal authentication (see Security); no HA master.
 - Notebook tasks are not supported in Jobs (use Python or SQL tasks).
 - `SparkContext`/RDD code has no Spark Connect form; see

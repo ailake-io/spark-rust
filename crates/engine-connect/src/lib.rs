@@ -3138,11 +3138,31 @@ impl ConnectSession {
     /// `spark.sql`: comandos de catálogo rodam no catálogo de sessão; o resto
     /// segue ao DataFusion.
     async fn run_sql(&self, query: &str) -> Result<NativeQuery, ConnectError> {
+        if let Some(created) =
+            engine_platform::uc_catalog::try_create_external_table(&self.sql, query).await
+        {
+            created?;
+            let schema = Arc::new(datafusion::arrow::datatypes::Schema::empty());
+            return Ok(self.sql.read_batches(schema, vec![Vec::new()])?);
+        }
         if let Some(udtf_query) = self.try_run_registered_udtf_sql(query).await? {
             return Ok(udtf_query);
         }
         let Some(statement) = catalog::parse_catalog_statement(query) else {
-            return Ok(self.sql.sql(query).await?);
+            let result = self.sql.sql(query).await?;
+            // DataFusion DML answers with a `count: UInt64` row; Spark's
+            // INSERT runs eagerly and returns no columns.
+            let schema = result.arrow_schema();
+            if query.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("INSERT"))
+                && schema.fields().len() == 1
+                && schema.field(0).name() == "count"
+                && schema.field(0).data_type() == &datafusion::arrow::datatypes::DataType::UInt64
+            {
+                result.collect().await?;
+                let empty = Arc::new(datafusion::arrow::datatypes::Schema::empty());
+                return Ok(self.sql.read_batches(empty, vec![Vec::new()])?);
+            }
+            return Ok(result);
         };
         let batch = self.execute_catalog_statement(statement?).await?;
         self.sync_catalog_tables().await?;
@@ -5200,12 +5220,13 @@ impl ConnectSession {
             }
         };
         let local_path = path.strip_prefix("file://").unwrap_or(path);
-        let delta_on_object_store = local_path.contains("://")
+        let remote = engine_sql::is_object_store_path(local_path);
+        let delta_on_object_store = remote
             && write
                 .source
                 .as_deref()
                 .is_some_and(|source| source.eq_ignore_ascii_case("delta"));
-        if local_path.is_empty() || (local_path.contains("://") && !delta_on_object_store) {
+        if local_path.is_empty() || (local_path.contains("://") && !remote) {
             return Err(ConnectError::UnsupportedPlan(format!(
                 "native DataFrameWriter only supports local filesystem paths, got {path:?}"
             )));
@@ -5298,8 +5319,14 @@ impl ConnectSession {
                     "native Iceberg writer does not yet support per-write options".into(),
                 ));
             }
-            let path_obj = std::path::Path::new(local_path);
-            let exists = path_obj.exists();
+            let exists = if remote {
+                self.sql
+                    .object_store_exists(local_path)
+                    .await
+                    .map_err(ConnectError::Sql)?
+            } else {
+                std::path::Path::new(local_path).exists()
+            };
             match mode {
                 SaveMode::ErrorIfExists if exists => {
                     return Err(ConnectError::UnsupportedPlan(format!(
@@ -5313,7 +5340,12 @@ impl ConnectSession {
                 ConnectError::UnsupportedPlan("WriteOperation has no input relation".into())
             })?;
             let query = self.plan_relation(input).await?;
-            let batches = query.collect().await.map_err(ConnectError::Sql)?;
+            let schema = Arc::new(query.schema().as_arrow().clone());
+            let mut batches = query.collect().await.map_err(ConnectError::Sql)?;
+            // An empty DataFrame still creates the table, as in Spark.
+            if batches.is_empty() {
+                batches.push(RecordBatch::new_empty(schema));
+            }
             self.sql
                 .write_iceberg_batches(
                     local_path,
@@ -5367,13 +5399,26 @@ impl ConnectSession {
             return Ok(());
         }
         let path_obj = std::path::Path::new(local_path);
-        let exists = path_obj.exists();
+        let exists = if remote {
+            self.sql
+                .object_store_exists(local_path)
+                .await
+                .map_err(ConnectError::Sql)?
+        } else {
+            path_obj.exists()
+        };
         match mode {
             SaveMode::Ignore if exists => return Ok(()),
             SaveMode::ErrorIfExists if exists => {
                 return Err(ConnectError::UnsupportedPlan(format!(
                     "output path already exists: {local_path}"
                 )));
+            }
+            SaveMode::Overwrite if exists && remote => {
+                self.sql
+                    .object_store_delete(local_path)
+                    .await
+                    .map_err(ConnectError::Sql)?;
             }
             SaveMode::Overwrite if exists => {
                 if path_obj.is_dir() {
@@ -5390,7 +5435,7 @@ impl ConnectSession {
                     })?;
                 }
             }
-            SaveMode::Append if exists && !path_obj.is_dir() => {
+            SaveMode::Append if exists && !remote && !path_obj.is_dir() => {
                 return Err(ConnectError::UnsupportedPlan(format!(
                     "append output path must be a directory: {local_path}"
                 )));
@@ -5403,7 +5448,7 @@ impl ConnectSession {
         })?;
         let query = self.plan_relation(input).await?;
         if format == "text" {
-            if mode == SaveMode::Append && exists {
+            if mode == SaveMode::Append && exists && !remote {
                 let output_name = path_obj
                     .file_name()
                     .and_then(|name| name.to_str())
@@ -5462,6 +5507,15 @@ impl ConnectSession {
                     csv_options,
                 )
                 .await?;
+        }
+        if format == "orc" && remote {
+            let file = format!(
+                "{}/part-{}.orc",
+                local_path.trim_end_matches('/'),
+                uuid::Uuid::new_v4()
+            );
+            query.write_orc(&file).await?;
+            return Ok(());
         }
         if format == "orc" {
             std::fs::create_dir_all(path_obj).map_err(|error| {
@@ -6259,7 +6313,11 @@ impl ConnectSession {
                         unsupported.join(", ")
                     )));
                 }
-                let query = self.sql.read_orc(path)?;
+                let query = if engine_sql::is_object_store_path(path) {
+                    self.sql.read_orc_remote(path, None).await?
+                } else {
+                    self.sql.read_orc(path)?
+                };
                 match schema {
                     Some(schema) => {
                         let schema = parse_spark_schema(schema)?;
@@ -6297,6 +6355,9 @@ impl ConnectSession {
                         "native text reader does not yet support options: {}",
                         unsupported.join(", ")
                     )));
+                }
+                if engine_sql::is_object_store_path(path) {
+                    return Ok(self.sql.read_text_remote(path, wholetext).await?);
                 }
                 self.sql
                     .read_text_with_wholetext(path, wholetext)

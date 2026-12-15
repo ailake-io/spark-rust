@@ -28,9 +28,12 @@ spark = SparkSession.builder.remote("sc://localhost:15002").getOrCreate()
 - **Servidor Spark Connect 4.3.0**: PySpark, o cliente Scala/Java e outros
   clientes Connect funcionam sem mudança, inclusive `addArtifacts`, `explain`,
   análise de schema, comandos de catálogo e sessões.
-- **Arquivos e storage**: Parquet, CSV, JSON, Avro, texto, Arrow, tabelas
-  Delta, JDBC; disco local, `s3://`, `gs://` e `abfss://`, sem Hadoop (tabelas
-  Delta são lidas e gravadas em object storage com commits atômicos).
+- **Arquivos e storage**: Parquet, CSV, JSON, ORC, Avro, texto, Arrow, tabelas
+  Delta e Iceberg, JDBC; lidos e gravados em disco local, `s3://`, `gs://` e
+  `abfss://`, sem Hadoop. Commits Delta e Iceberg em object storage são
+  atômicos; diretórios de partição `k=v/` são descobertos na leitura, como no
+  Spark. Ingestão, pipelines e `CREATE TABLE ... LOCATION` no Unity Catalog
+  também funcionam em buckets.
 - **UDFs Python**: UDFs escalares, Arrow e pandas, `mapInPandas`,
   `applyInPandas` e UDTFs em processos worker Python.
 - **Código JVM legado, opcional**: UDFs Java/Scala, JARs e apps JVM do Spark
@@ -97,8 +100,7 @@ Notas detalhadas por função e o registro de desenvolvimento ficam em
 ## Ainda não suportado
 
 - Código com `SparkContext`/RDD (não tem forma Spark Connect, nem no Spark).
-- Gravar arquivos não-Delta (Parquet, CSV, ...) em object storage; master em
-  alta disponibilidade;
+- Master em alta disponibilidade;
   autenticação entre os nós do cluster (mantenha as portas do cluster em rede
   privada).
 - Tarefas de notebook em jobs.

@@ -251,8 +251,7 @@ impl Ingestions {
         let (batches, files, watermark) = match source.kind.as_str() {
             "files" => {
                 let path = source.path.as_deref().unwrap_or_default();
-                let mut all = list(Path::new(path));
-                all.sort();
+                let all = session.list_files(path).await.map_err(|e| format!("{path}: {e}"))?;
                 let new: Vec<String> = all
                     .into_iter()
                     .filter(|f| !ingestion.ingested_files.contains(f))
@@ -382,28 +381,6 @@ fn full_name(destination: &Destination) -> Option<String> {
         destination.schema.as_deref().unwrap_or("default"),
         destination.table
     ))
-}
-
-fn list(path: &Path) -> Vec<String> {
-    if path.is_file() {
-        return vec![path.to_string_lossy().into_owned()];
-    }
-    let mut out = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(path) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || name.starts_with('_') {
-                continue;
-            }
-            let p = entry.path();
-            if p.is_dir() {
-                out.extend(list(&p));
-            } else {
-                out.push(p.to_string_lossy().into_owned());
-            }
-        }
-    }
-    out
 }
 
 /// Largest value of `column` as text (rows arrive ordered by it).
