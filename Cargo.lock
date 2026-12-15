@@ -2439,6 +2439,7 @@ dependencies = [
  "datafusion",
  "datafusion-proto",
  "engine-sql",
+ "futures",
  "rustls",
  "tokio",
  "tonic",

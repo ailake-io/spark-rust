@@ -305,36 +305,63 @@ impl<T: 'static + AsLogicalPlan> ExecutionPlan for DistributedQueryExec<T> {
         let metric_total_bytes =
             MetricBuilder::new(&self.metrics).counter("transferred_bytes", partition);
 
-        let session_config = context.session_config();
-
         // Prefer the BallistaConfig registered on the task's session config.
         // It can be missing when the task context comes from a session not
         // set up by Ballista (as seen with Ballista Python), so fall back to
         // the config this plan was created with.
-        let bc = session_config
+        let bc = context
+            .session_config()
             .options()
             .extensions
             .get::<BallistaConfig>()
-            .unwrap_or(&self.config);
+            .unwrap_or(&self.config)
+            .clone();
 
-        let grpc_config = GrpcClientConfig::from(bc);
+        let (session_id, metrics, job_id) = (
+            self.session_id.clone(),
+            Arc::new(self.metrics.clone()),
+            Arc::clone(&self.job_id),
+        );
+        let attempt = move |scheduler_url: String| -> BoxStream<'static, Result<RecordBatch>> {
+            let session_config = context.session_config();
+            let grpc_config = GrpcClientConfig::from(&bc);
+            if bc.client_pull() {
+                futures::stream::once(execute_query_pull(
+                    scheduler_url,
+                    session_id.clone(),
+                    query.clone(),
+                    bc.grpc_client_max_message_size(),
+                    grpc_config,
+                    Arc::clone(&metrics),
+                    Arc::clone(&job_id),
+                    partition,
+                    session_config.ballista_grpc_interceptor(),
+                    session_config.ballista_override_create_grpc_client_endpoint(),
+                    bc.use_tls(),
+                    bc.pipelined_registration_timeout(),
+                ))
+                .try_flatten()
+                .boxed()
+            } else {
+                futures::stream::once(execute_query_push(
+                    scheduler_url,
+                    query.clone(),
+                    bc.grpc_client_max_message_size(),
+                    grpc_config,
+                    Arc::clone(&metrics),
+                    Arc::clone(&job_id),
+                    partition,
+                    session_config.ballista_grpc_interceptor(),
+                    session_config.ballista_override_create_grpc_client_endpoint(),
+                    bc.use_tls(),
+                    bc.pipelined_registration_timeout(),
+                ))
+                .try_flatten()
+                .boxed()
+            }
+        };
 
-        if bc.client_pull() {
-            let stream = futures::stream::once(execute_query_pull(
-                self.scheduler_url.clone(),
-                self.session_id.clone(),
-                query,
-                bc.grpc_client_max_message_size(),
-                grpc_config,
-                Arc::new(self.metrics.clone()),
-                Arc::clone(&self.job_id),
-                partition,
-                session_config.ballista_grpc_interceptor(),
-                session_config.ballista_override_create_grpc_client_endpoint(),
-                bc.use_tls(),
-                bc.pipelined_registration_timeout(),
-            ))
-            .try_flatten()
+        let stream = failover_stream(self.scheduler_url.clone(), !writes_data(&self.plan), attempt)
             .inspect(move |batch| {
                 metric_total_bytes.add(
                     batch
@@ -346,37 +373,8 @@ impl<T: 'static + AsLogicalPlan> ExecutionPlan for DistributedQueryExec<T> {
                 metric_row_count.add(batch.as_ref().map(|b| b.num_rows()).unwrap_or(0));
             });
 
-            let schema = self.schema();
-            Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
-        } else {
-            let stream = futures::stream::once(execute_query_push(
-                self.scheduler_url.clone(),
-                query,
-                bc.grpc_client_max_message_size(),
-                grpc_config,
-                Arc::new(self.metrics.clone()),
-                Arc::clone(&self.job_id),
-                partition,
-                session_config.ballista_grpc_interceptor(),
-                session_config.ballista_override_create_grpc_client_endpoint(),
-                bc.use_tls(),
-                bc.pipelined_registration_timeout(),
-            ))
-            .try_flatten()
-            .inspect(move |batch| {
-                metric_total_bytes.add(
-                    batch
-                        .as_ref()
-                        .map(|b| b.get_array_memory_size())
-                        .unwrap_or(0),
-                );
-
-                metric_row_count.add(batch.as_ref().map(|b| b.num_rows()).unwrap_or(0));
-            });
-
-            let schema = self.schema();
-            Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
-        }
+        let schema = self.schema();
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -386,6 +384,119 @@ impl<T: 'static + AsLogicalPlan> ExecutionPlan for DistributedQueryExec<T> {
 
 /// Builds the job submission request for a logical plan, carrying all
 /// options of `session_config` as settings and a new operation id.
+/// Finds the current leader when the scheduler at a URL went away:
+/// `Some(url)` is the active scheduler (maybe the same), `None` means no
+/// scheduler is reachable right now. Set by hosts that run standby masters.
+pub type SchedulerResolver = dyn Fn(&str) -> Option<String> + Send + Sync;
+
+static SCHEDULER_RESOLVER: std::sync::OnceLock<Box<SchedulerResolver>> =
+    std::sync::OnceLock::new();
+
+/// Install the resolver used to resubmit queries after a master failover.
+pub fn set_scheduler_resolver(resolver: Box<SchedulerResolver>) {
+    let _ = SCHEDULER_RESOLVER.set(resolver);
+}
+
+/// How long a query waits for a new leader after its scheduler failed.
+fn failover_timeout() -> Duration {
+    std::env::var("SPARK_RUST_FAILOVER_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::from_secs(120))
+}
+
+/// Whether running `plan` writes data (resubmitting it could write twice).
+fn writes_data(plan: &LogicalPlan) -> bool {
+    use datafusion::common::tree_node::TreeNode;
+    plan.exists(|node| {
+        Ok(matches!(
+            node,
+            LogicalPlan::Dml(_) | LogicalPlan::Copy(_) | LogicalPlan::Ddl(_)
+        ))
+    })
+    .unwrap_or(true)
+}
+
+/// A different active scheduler than `failed`, waiting up to the failover
+/// timeout for one; `None` when the scheduler did not change. A scheduler
+/// that is `draining` (shutting down) still listens for a while, so then
+/// the wait goes on until a standby takes over.
+async fn new_leader(failed: &str, draining: bool) -> Option<String> {
+    SCHEDULER_RESOLVER.get()?;
+    let deadline = tokio::time::Instant::now() + failover_timeout();
+    loop {
+        let failed_url = failed.to_string();
+        let found = tokio::task::spawn_blocking(move || {
+            SCHEDULER_RESOLVER.get().and_then(|r| r(&failed_url))
+        })
+        .await
+        .ok()
+        .flatten();
+        match found {
+            Some(url) if url != failed => return Some(url),
+            Some(_) if !draining => return None,
+            _ if tokio::time::Instant::now() >= deadline => return None,
+            _ => tokio::time::sleep(Duration::from_secs(2)).await,
+        }
+    }
+}
+
+/// Runs `attempt(url)`; if it fails before yielding any batch and a
+/// standby master has taken over, runs it again on the new leader.
+/// Write plans are never resubmitted.
+pub fn failover_stream(
+    url: String,
+    retry: bool,
+    attempt: impl Fn(String) -> BoxStream<'static, Result<RecordBatch>> + Send + 'static,
+) -> BoxStream<'static, Result<RecordBatch>> {
+    struct State<F> {
+        url: String,
+        current: Option<BoxStream<'static, Result<RecordBatch>>>,
+        delivered: bool,
+        done: bool,
+        attempt: F,
+    }
+    let state = State { url, current: None, delivered: !retry, done: false, attempt };
+    futures::stream::unfold(state, |mut state| async move {
+        loop {
+            if state.done {
+                return None;
+            }
+            let url = state.url.clone();
+            let stream = state.current.get_or_insert_with(|| (state.attempt)(url));
+            match stream.next().await {
+                Some(Ok(batch)) => {
+                    state.delivered = true;
+                    return Some((Ok(batch), state));
+                }
+                Some(Err(error)) if !state.delivered => match new_leader(
+                    &state.url,
+                    error.to_string().contains("shutting down"),
+                )
+                .await
+                {
+                    Some(leader) => {
+                        warn!("scheduler {} failed ({error}); resubmitting on {leader}", state.url);
+                        state.url = leader;
+                        state.current = None;
+                    }
+                    None => {
+                        state.done = true;
+                        return Some((Err(error), state));
+                    }
+                },
+                Some(Err(error)) => {
+                    state.done = true;
+                    return Some((Err(error), state));
+                }
+                None => return None,
+            }
+        }
+    })
+    .boxed()
+}
+
 pub fn execute_query_params<T: 'static + AsLogicalPlan>(
     plan: &LogicalPlan,
     extension_codec: &dyn LogicalExtensionCodec,

@@ -182,6 +182,10 @@ The lock needs a filesystem with working `flock` (local disks, NFSv4).
 - On a cluster, remote text in line mode still passes through the driver
   (it has no file-scan form yet), so very large text should be split into
   several files or read locally per executor.
-- A master failover loses the queries running at that moment (clients retry), as in Spark standalone.
+- On a master failover, read queries that had not returned rows yet are
+  resubmitted on the new leader (waiting up to
+  `SPARK_RUST_FAILOVER_TIMEOUT_SECS`, default 120); writes and queries that
+  were already streaming results fail and must be retried by the client. A
+  master stopped with SIGTERM first finishes its running queries.
 - `SparkContext`/RDD code has no Spark Connect form; see
   [legacy JVM code](legacy-jvm.md).

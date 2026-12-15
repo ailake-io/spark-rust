@@ -179,9 +179,43 @@ pub fn active_master(master: &str) -> Result<String> {
     Err(DataFusionError::Execution(format!("no master in '{master}' is reachable")))
 }
 
+/// Master lists by the scheduler URL of each of their masters, so a query
+/// whose scheduler went away can find the new leader.
+static MASTER_LISTS: std::sync::RwLock<Vec<(String, String)>> = std::sync::RwLock::new(Vec::new());
+
+/// With standby masters, queries that fail because their master went away
+/// are resubmitted on the new leader (see `failover_stream` in Ballista).
+fn register_failover(master: &str) -> Result<()> {
+    if master_list(master).len() <= 1 {
+        return Ok(());
+    }
+    let mut lists = MASTER_LISTS.write().expect("master lists lock");
+    for candidate in master_list(master) {
+        let url = scheduler_url(&candidate)?;
+        if !lists.iter().any(|(known, _)| known == &url) {
+            lists.push((url, master.to_string()));
+        }
+    }
+    drop(lists);
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        ballista_core::execution_plans::set_scheduler_resolver(Box::new(|failed| {
+            let list = MASTER_LISTS
+                .read()
+                .expect("master lists lock")
+                .iter()
+                .find(|(url, _)| url == failed)
+                .map(|(_, list)| list.clone())?;
+            active_master(&list).ok().and_then(|m| scheduler_url(&m).ok())
+        }));
+    });
+    Ok(())
+}
+
 /// Make `session` run its queries on the cluster whose scheduler is `master`.
 pub fn attach(session: &mut NativeSession, master: &str) -> Result<()> {
     init_cluster_tls()?;
+    register_failover(master)?;
     let master = &active_master(master)?;
     let local = session.session_state();
     let config = local
@@ -457,5 +491,41 @@ mod tests {
         assert!(scheduler_url("sr://").is_err());
         assert_eq!(super::master_list("sr://a:1, b:2"), ["sr://a:1", "sr://b:2"]);
         assert_eq!(super::master_list("a"), ["sr://a"]);
+    }
+}
+
+#[cfg(test)]
+mod failover_test {
+    use std::sync::Arc;
+
+    use ballista_core::execution_plans::{failover_stream, set_scheduler_resolver};
+    use datafusion::arrow::datatypes::Schema;
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::error::{DataFusionError, Result};
+    use futures::stream::BoxStream;
+    use futures::StreamExt;
+
+    fn attempt(url: String) -> BoxStream<'static, Result<RecordBatch>> {
+        if url == "new" {
+            futures::stream::once(async { Ok(RecordBatch::new_empty(Arc::new(Schema::empty()))) })
+                .boxed()
+        } else {
+            futures::stream::once(async { Err(DataFusionError::Execution("gone".into())) }).boxed()
+        }
+    }
+
+    #[tokio::test]
+    async fn failover_stream_resubmits_reads_on_a_new_leader() {
+        set_scheduler_resolver(Box::new(|failed| {
+            Some(if failed == "old" { "new".into() } else { failed.into() })
+        }));
+        let out: Vec<_> = failover_stream("old".into(), true, attempt).collect().await;
+        assert!(out.len() == 1 && out[0].is_ok());
+        // Writes are not resubmitted.
+        let out: Vec<_> = failover_stream("old".into(), false, attempt).collect().await;
+        assert!(out.len() == 1 && out[0].is_err());
+        // Same leader: a real error, returned as is.
+        let out: Vec<_> = failover_stream("other".into(), true, attempt).collect().await;
+        assert!(out.len() == 1 && out[0].is_err());
     }
 }

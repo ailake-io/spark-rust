@@ -186,6 +186,10 @@ local, NFSv4).
 - Em cluster, texto remoto no modo linha ainda passa pelo driver (não tem
   forma de scan de arquivo), então texto muito grande deve ser dividido em
   vários arquivos.
-- Uma troca de master perde as consultas em execução naquele momento (o cliente repete), como no Spark standalone.
+- Numa troca de master, consultas de leitura que ainda não tinham devolvido
+  linhas são reenviadas ao novo líder (esperando até
+  `SPARK_RUST_FAILOVER_TIMEOUT_SECS`, padrão 120); escritas e consultas que já
+  devolviam resultados falham e o cliente repete. Um master parado com SIGTERM
+  antes termina as consultas em execução.
 - Código com `SparkContext`/RDD não tem forma Spark Connect; veja
   [código JVM legado](jvm-legado.md).

@@ -56,6 +56,7 @@ pub use distributed_explain_analyze::{
 };
 pub use distributed_query::{
     DistributedQueryExec, execute_physical_plan, execute_query_params,
+    failover_stream, set_scheduler_resolver,
 };
 pub use ordered_range_repartition::OrderedRangeRepartitionExec;
 pub use partition_id_repartition::PartitionIdRepartitionExec;
