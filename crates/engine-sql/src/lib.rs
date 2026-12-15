@@ -18954,7 +18954,7 @@ impl NativeSession {
             // Size checked before download: wholetext against what is left of
             // its per-file/total budget, line mode against the in-memory cap.
             let max = if wholetext {
-                MAX_WHOLETEXT_FILE_BYTES.min(MAX_WHOLETEXT_TOTAL_BYTES - total) as u64
+                MAX_WHOLETEXT_FILE_BYTES.min(MAX_WHOLETEXT_TOTAL_BYTES.saturating_sub(total)) as u64
             } else {
                 spark_object_store::MAX_IN_MEMORY_FILE_BYTES
             };

@@ -261,13 +261,25 @@ pub(crate) async fn get_bytes(runtime: &RuntimeEnv, path: &str, max_bytes: u64) 
     let result = object_store::ObjectStoreExt::get(store.as_ref(), &key)
         .await
         .map_err(store_error)?;
+    let too_big = || {
+        DataFusionError::Execution(format!(
+            "object {path:?} is over the {max_bytes} bytes limit for in-memory reads"
+        ))
+    };
+    // Reported size first (no download), then the bytes actually received.
     if result.meta.size > max_bytes {
-        return Err(DataFusionError::Execution(format!(
-            "object {path:?} is {} bytes, over the {max_bytes} bytes limit for in-memory reads",
-            result.meta.size
-        )));
+        return Err(too_big());
     }
-    result.bytes().await.map_err(store_error)
+    let mut stream = result.into_stream();
+    let mut buffer = Vec::new();
+    while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
+        let chunk = chunk.map_err(store_error)?;
+        if (buffer.len() + chunk.len()) as u64 > max_bytes {
+            return Err(too_big());
+        }
+        buffer.extend_from_slice(&chunk);
+    }
+    Ok(buffer.into())
 }
 
 /// Per-file cap for formats read whole into memory (text, ORC).
