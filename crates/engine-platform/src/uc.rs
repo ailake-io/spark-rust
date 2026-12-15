@@ -174,6 +174,32 @@ pub struct Metastore {
     /// Group name → members (users or other groups).
     #[serde(default)]
     pub groups: BTreeMap<String, Vec<String>>,
+    /// User name → account (personal access token hash, admin flag).
+    #[serde(default)]
+    pub users: BTreeMap<String, UserInfo>,
+}
+
+/// A user who signs in with a personal access token. Only the token's
+/// SHA-256 is stored; the token itself is shown once, when issued.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct UserInfo {
+    pub name: String,
+    #[serde(default)]
+    pub admin: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub token_sha256: String,
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+fn token_hash(token: &str) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(token.as_bytes()))
+}
+
+/// A new random personal access token (244 random bits).
+fn new_token() -> String {
+    format!("srpat-{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
 }
 
 #[derive(Debug)]
@@ -794,6 +820,61 @@ impl UnityCatalog {
         self.identities(principal).iter().any(|who| who == owner)
     }
 
+    /// Users without their token hashes.
+    pub fn list_users(&self) -> Vec<UserInfo> {
+        self.read(|m| {
+            m.users
+                .values()
+                .map(|u| UserInfo { token_sha256: String::new(), ..u.clone() })
+                .collect()
+        })
+    }
+
+    /// Create `name` (or rotate its token) and return the new token; the
+    /// old one stops working.
+    pub fn issue_token(&self, name: &str, admin: Option<bool>) -> UcResult<String> {
+        let name = name.trim();
+        if name.is_empty() || name.len() > 255 || name.chars().any(char::is_control) || name == "account users" {
+            return Err(UcError::invalid("invalid user name"));
+        }
+        let token = new_token();
+        let hash = token_hash(&token);
+        self.write(|m| {
+            if m.groups.contains_key(name) {
+                return Err(UcError::invalid(format!("'{name}' is a group")));
+            }
+            let user = m.users.entry(name.to_string()).or_insert_with(|| UserInfo {
+                name: name.to_string(),
+                created_at: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or_default(),
+                ..Default::default()
+            });
+            if let Some(admin) = admin {
+                user.admin = admin;
+            }
+            user.token_sha256 = hash;
+            Ok(())
+        })?;
+        Ok(token)
+    }
+
+    pub fn delete_user(&self, name: &str) -> UcResult<()> {
+        self.write(|m| m.users.remove(name).map(drop).ok_or_else(|| UcError::not_found("User", name)))
+    }
+
+    /// The user a personal access token belongs to: (name, admin).
+    pub fn user_for_token(&self, token: &str) -> Option<(String, bool)> {
+        let hash = token_hash(token);
+        self.read(|m| {
+            m.users
+                .values()
+                .find(|u| !u.token_sha256.is_empty() && u.token_sha256 == hash)
+                .map(|u| (u.name.clone(), u.admin))
+        })
+    }
+
     pub fn list_groups(&self) -> Vec<(String, Vec<String>)> {
         self.read(|m| m.groups.iter().map(|(g, members)| (g.clone(), members.clone())).collect())
     }
@@ -1099,6 +1180,10 @@ pub fn router(uc: UnityCatalog) -> Router {
             get(get_permissions).patch(update_permissions),
         )
         .route("/grants", get(list_grants))
+        .route("/users", get(list_users))
+        .route("/users/me", get(current_user))
+        .route("/users/{name}", axum::routing::delete(delete_user))
+        .route("/users/{name}/token", axum::routing::post(issue_token))
         .route("/groups", get(list_groups))
         .route("/groups/{name}", get(get_group).patch(update_group).delete(delete_group))
         .route("/lineage/{full_name}", get(get_lineage))
@@ -1111,6 +1196,45 @@ pub fn router(uc: UnityCatalog) -> Router {
             get(get_external_location).delete(delete_external_location),
         )
         .with_state(uc)
+}
+
+/// Who made a request, set by the platform's auth middleware.
+#[derive(Clone, Debug)]
+pub struct Caller {
+    pub name: String,
+    pub admin: bool,
+}
+
+async fn list_users(State(uc): State<UnityCatalog>) -> Json<Value> {
+    Json(json!({ "users": uc.list_users() }))
+}
+async fn current_user(
+    State(uc): State<UnityCatalog>,
+    caller: Option<axum::Extension<Caller>>,
+) -> UcResult<Json<Value>> {
+    let Some(axum::Extension(caller)) = caller else {
+        return Err(UcError::not_found("User", "current"));
+    };
+    let groups: Vec<String> = uc.identities(&caller.name).into_iter().skip(1).collect();
+    Ok(Json(json!({"name": caller.name, "admin": caller.admin, "groups": groups})))
+}
+#[derive(Deserialize)]
+struct IssueToken {
+    #[serde(default)]
+    admin: Option<bool>,
+}
+/// Create the user or rotate its token; the token is returned only here.
+async fn issue_token(
+    State(uc): State<UnityCatalog>,
+    UrlPath(name): UrlPath<String>,
+    body: Option<Json<IssueToken>>,
+) -> UcResult<Json<Value>> {
+    let admin = body.and_then(|Json(b)| b.admin);
+    let token = uc.issue_token(&name, admin)?;
+    Ok(Json(json!({"name": name, "token": token})))
+}
+async fn delete_user(State(uc): State<UnityCatalog>, UrlPath(name): UrlPath<String>) -> UcResult<Json<Value>> {
+    uc.delete_user(&name).map(|()| Json(json!({})))
 }
 
 #[derive(Deserialize)]
@@ -1432,6 +1556,30 @@ mod group_tests {
         assert!(uc.update_group("g", &["g".into()], &[]).is_err());
         uc.delete_group("data-team").unwrap();
         assert!(uc.delete_group("data-team").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod user_tests {
+    use super::*;
+
+    #[test]
+    fn tokens_identify_users_and_rotate() {
+        let dir = std::env::temp_dir().join(format!("sr-uc-users-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let uc = UnityCatalog::open(&dir).unwrap();
+        let token = uc.issue_token("alice", None).unwrap();
+        assert_eq!(uc.user_for_token(&token), Some(("alice".into(), false)));
+        assert_eq!(uc.user_for_token("srpat-wrong"), None);
+        assert!(uc.list_users().iter().all(|u| u.token_sha256.is_empty()), "hashes stay private");
+        let rotated = uc.issue_token("alice", Some(true)).unwrap();
+        assert_eq!(uc.user_for_token(&token), None, "old token revoked");
+        assert_eq!(uc.user_for_token(&rotated), Some(("alice".into(), true)));
+        uc.update_group("g", &[], &[]).unwrap();
+        assert!(uc.issue_token("g", None).is_err(), "names are users or groups, not both");
+        uc.delete_user("alice").unwrap();
+        assert_eq!(uc.user_for_token(&rotated), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

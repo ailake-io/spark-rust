@@ -107,3 +107,11 @@ grants). The Groups tab manages groups (`GET /api/2.1/unity-catalog/groups`,
 `PATCH .../groups/{name}` with `add`/`remove` members, `DELETE`); members
 are users or other groups, and grants or ownership given to a group apply
 to all its members, transitively. `account users` contains everyone.
+
+Users: the Users tab (or `POST /api/2.1/unity-catalog/users/{name}/token`,
+body `{"admin": bool}`) creates a user or rotates its personal access token;
+the token is shown once and only its SHA-256 is stored. A user's token
+works wherever the platform token does; `GET .../users/me` shows who you
+are and your groups. Users who are not administrators can only read through
+the UI and REST APIs; the platform token (`--token`) is always an
+administrator.

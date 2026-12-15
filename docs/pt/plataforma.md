@@ -110,3 +110,10 @@ os grants de um usuário ou grupo, com conceder e revogar
 em `add`/`remove`, `DELETE`); membros são usuários ou outros grupos, e grants
 ou propriedade dados a um grupo valem para todos os membros, de forma
 transitiva. `account users` contém todo mundo.
+
+Usuários: a aba Users (ou `POST /api/2.1/unity-catalog/users/{nome}/token`,
+corpo `{"admin": bool}`) cria um usuário ou gera um novo token pessoal; o
+token aparece uma vez e só o SHA-256 dele é guardado. O token do usuário
+vale onde o token da plataforma vale; `GET .../users/me` mostra quem você é
+e seus grupos. Quem não é administrador só lê pela UI e pelas APIs REST; o
+token da plataforma (`--token`) é sempre administrador.

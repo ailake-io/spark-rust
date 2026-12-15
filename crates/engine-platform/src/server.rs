@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use crate::ingest::Ingestions;
 use crate::jobs::Jobs;
 use crate::pipelines::Pipelines;
-use crate::uc::UnityCatalog;
+use crate::uc::{Caller, UnityCatalog};
 
 /// What the master knows about the cluster.
 #[async_trait::async_trait]
@@ -76,7 +76,10 @@ pub fn router(platform: Platform) -> Router {
     if let Some(ingestions) = platform.ingestions.clone() {
         api = api.nest("/api/2.0/ingestion", crate::ingest::router(ingestions));
     }
-    let api = api.layer(middleware::from_fn_with_state(platform.token.clone(), require_token));
+    let api = api.layer(middleware::from_fn_with_state(
+        (platform.token.clone(), platform.uc.clone()),
+        require_token,
+    ));
     Router::new()
         .route("/", get(|| async { Html(crate::ui::INDEX_HTML) }))
         .route("/health", get(|| async { "ok" }))
@@ -159,57 +162,69 @@ fn from_other_site(request: &Request) -> bool {
     })
 }
 
+fn deny(status: StatusCode, code: &str, message: &str) -> Response {
+    (status, Json(json!({"error_code": code, "message": message}))).into_response()
+}
+
+/// Authenticate the caller: the platform token (an administrator) or a
+/// user's personal access token. Without a platform token only loopback is
+/// served and an anonymous caller is an administrator. Users who are not
+/// administrators can only read.
 async fn require_token(
-    State(token): State<Option<String>>,
-    request: Request,
+    State((token, uc)): State<(Option<String>, Option<UnityCatalog>)>,
+    mut request: Request,
     next: Next,
 ) -> Response {
-    let Some(token) = token else {
-        // Without a token only loopback is served; also require a loopback
-        // Host header so a web page cannot reach it through DNS rebinding.
-        let host = request
-            .headers()
-            .get(header::HOST)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default();
-        let name = host.rsplit_once(':').map_or(host, |(name, port)| {
-            if port.chars().all(|c| c.is_ascii_digit()) { name } else { host }
-        });
-        if matches!(name, "localhost" | "127.0.0.1" | "[::1]") {
-            if changes_state(&request) && from_other_site(&request) {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({"error_code": "PERMISSION_DENIED", "message": "cross-site requests cannot change state"})),
-                )
-                    .into_response();
-            }
-            return next.run(request).await;
-        }
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error_code": "PERMISSION_DENIED", "message": "set a token to serve requests for other host names"})),
-        )
-            .into_response();
-    };
     let given = request
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
-    // Constant-time comparison of the shared secret.
-    let ok = given.is_some_and(|g| {
-        g.len() == token.len()
-            && g.bytes().zip(token.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
-    });
-    if ok {
-        next.run(request).await
-    } else {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"error_code": "UNAUTHENTICATED", "message": "missing or invalid bearer token"})),
-        )
-            .into_response()
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::to_owned);
+    let user = given.as_deref().and_then(|g| uc.as_ref()?.user_for_token(g));
+    let caller = match &token {
+        None => {
+            // Also require a loopback Host header so a web page cannot
+            // reach it through DNS rebinding.
+            let host = request
+                .headers()
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            let name = host.rsplit_once(':').map_or(host, |(name, port)| {
+                if port.chars().all(|c| c.is_ascii_digit()) { name } else { host }
+            });
+            if !matches!(name, "localhost" | "127.0.0.1" | "[::1]") {
+                return deny(StatusCode::FORBIDDEN, "PERMISSION_DENIED", "set a token to serve requests for other host names");
+            }
+            if changes_state(&request) && from_other_site(&request) {
+                return deny(StatusCode::FORBIDDEN, "PERMISSION_DENIED", "cross-site requests cannot change state");
+            }
+            match user {
+                Some((name, admin)) => Caller { name, admin },
+                None => Caller { name: "admin".into(), admin: true },
+            }
+        }
+        Some(token) => {
+            // Constant-time comparison of the shared secret.
+            let platform = given.as_deref().is_some_and(|g| {
+                g.len() == token.len()
+                    && g.bytes().zip(token.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+            });
+            match (platform, user) {
+                (true, _) => Caller { name: "admin".into(), admin: true },
+                (false, Some((name, admin))) => Caller { name, admin },
+                (false, None) => {
+                    return deny(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED", "missing or invalid bearer token")
+                }
+            }
+        }
+    };
+    if !caller.admin && changes_state(&request) {
+        return deny(StatusCode::FORBIDDEN, "PERMISSION_DENIED", "only administrators can change this");
     }
+    request.extensions_mut().insert(caller);
+    next.run(request).await
 }
 
 async fn overview(State(p): State<Platform>) -> Json<Value> {

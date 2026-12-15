@@ -41,7 +41,7 @@ textarea{width:100%;min-height:180px;font:12px ui-monospace,monospace;background
 <header><b>⚡ Spark Rust</b><nav id="nav"></nav><span class="muted" id="master" style="margin-left:auto"></span></header>
 <main id="main"></main>
 <script>
-const tabs=[["overview","Overview"],["workers","Workers"],["queries","Queries"],["sessions","Sessions"],["jobs","Jobs"],["pipelines","Pipelines"],["ingestion","Ingestion"],["catalog","Unity Catalog"],["access","Access"],["groups","Groups"]];
+const tabs=[["overview","Overview"],["workers","Workers"],["queries","Queries"],["sessions","Sessions"],["jobs","Jobs"],["pipelines","Pipelines"],["ingestion","Ingestion"],["catalog","Unity Catalog"],["access","Access"],["users","Users"],["groups","Groups"]];
 let tab=location.hash.slice(1)||"overview", sel={}, timer;
 const js=v=>esc(JSON.stringify(String(v??"")));
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -52,7 +52,7 @@ async function api(path,opt={}){const h={"content-type":"application/json"};cons
  const r=await fetch(path,{...opt,headers:h});if(r.status===401){const v=prompt("Access token for this cluster:");if(v){sessionStorage.token=v;return api(path,opt)}throw new Error("unauthorized")}
  if(r.status===404&&!opt.method)return null;const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.message||r.statusText);return j}
 function nav(){document.getElementById("nav").innerHTML=tabs.map(([k,v])=>`<a class="${k===tab?"on":""}" onclick='go(${js(k)})'>${v}</a>`).join("")}
-function go(k){tab=k;location.hash=k;sel={};render()}
+function go(k){tab=k;location.hash=k;sel={};NEWTOKEN=null;render()}
 const M=()=>document.getElementById("main");
 const card=(k,v)=>`<div class="card"><div class="k">${esc(k)}</div><div class="v">${v}</div></div>`;
 const tableOf=(cols,rows,click)=>rows.length?`<table><tr>${cols.map(c=>`<th>${esc(c)}</th>`).join("")}</tr>${rows.map((r,i)=>`<tr class="${click?"click":""}" ${click?`onclick="${click}(${i})"`:""}>${r.map(c=>`<td>${c}</td>`).join("")}</tr>`).join("")}</table>`:`<div class="empty">Nothing here yet.</div>`;
@@ -67,7 +67,9 @@ async function permsEditor(kind,name){const g=(await api(`${UC}/permissions/${ki
 async function patchPerm(kind,name,principal,add,remove){await api(`${UC}/permissions/${kind}/`+encodeURIComponent(name),{method:"PATCH",body:JSON.stringify({changes:[{principal,add,remove}]})})}
 async function grant(kind,name,who){who=who.trim();if(!who||!name)return;try{await patchPerm(kind,name,who,[document.getElementById("gv").value],[]);render()}catch(e){document.getElementById("gerr").textContent=e.message}}
 async function revoke(kind,name,who,p){try{await patchPerm(kind,name,who,[],[p]);render()}catch(e){M().insertAdjacentHTML("afterbegin",`<div class=err>${esc(e.message)}</div>`)}}
-let QL=[],SL=[],WL=[];
+let QL=[],SL=[],WL=[],NEWTOKEN=null;
+async function issueToken(name,admin){try{const r=await api(`${UC}/users/`+encodeURIComponent(name)+"/token",{method:"POST",body:JSON.stringify(admin===null?{}:{admin})});NEWTOKEN=r;render()}catch(e){document.getElementById("uerr").textContent=e.message}}
+async function deleteUser(name){try{await api(`${UC}/users/`+encodeURIComponent(name),{method:"DELETE"});render()}catch(e){document.getElementById("uerr").textContent=e.message}}
 async function groupChange(name,add,remove){try{await api(`${UC}/groups/`+encodeURIComponent(name),{method:"PATCH",body:JSON.stringify({add,remove})});sel={group:name};render()}catch(e){const el=document.getElementById("gerr");if(el)el.textContent=e.message;else alert(e.message)}}
 async function deleteGroup(name){try{await api(`${UC}/groups/`+encodeURIComponent(name),{method:"DELETE"});sel={};render()}catch(e){document.getElementById("gerr").textContent=e.message}}
 function openWorker(i){sel={worker:WL[i].id};render()}
@@ -130,6 +132,14 @@ async catalog(){const r=await api("/api/2.1/unity-catalog/catalogs");if(!r){M().
  else if(sel.tbl&&sel.kind==="volume"){const v=await api("/api/2.1/unity-catalog/volumes/"+encodeURIComponent(sel.tbl));d=`<h2>${esc(v.full_name)}</h2><div class="grid">${card("Type",esc(v.volume_type))}${card("Owner",esc(v.owner))}</div><div class="muted">Path: <code>/Volumes/${esc(v.full_name.split(".").join("/"))}</code><br>Location: <code>${esc(v.storage_location)}</code></div>`+await permsEditor("volume",v.full_name)}
  else if(sel.cat){const kind=sel.sch?"schema":"catalog",name=sel.sch?sel.cat+"."+sel.sch:sel.cat;d=`<h2>${esc(name)}</h2>`+await permsEditor(kind,name)}
  M().innerHTML=`<div class="row"><div class="tree">${tree||'<div class="muted">No catalogs</div>'}</div><div>${d}</div></div>`},
+async users(){const r=await api(UC+"/users");if(!r){M().innerHTML=`<div class="empty">Unity Catalog is not enabled on this master.</div>`;return}
+ const me=await api(UC+"/users/me").catch(()=>null);
+ M().innerHTML=`<h2>Users</h2>`+(me?`<p class="muted">Signed in as <b>${esc(me.name)}</b>${me.admin?" (administrator)":""}${me.groups&&me.groups.length?" · groups: "+me.groups.map(esc).join(", "):""}</p>`:"")+
+ (NEWTOKEN?`<div class="card" style="margin-bottom:12px"><div class="k">Personal access token for ${esc(NEWTOKEN.name)} — copy it now, it is not shown again</div><div class="v"><code>${esc(NEWTOKEN.token)}</code></div></div>`:"")+
+ tableOf(["User","Administrator","Created",""],r.users.map(u=>[`👤 ${esc(u.name)}`,u.admin?"yes":"no",u.created_at?t(u.created_at):"—",
+  `<button onclick='issueToken(${js(u.name)},null)'>New token</button> <button onclick='issueToken(${js(u.name)},${!u.admin})'>${u.admin?"Remove admin":"Make admin"}</button> <button onclick='deleteUser(${js(u.name)})'>Delete</button>`]))+
+ `<div class="bar" style="margin-top:8px"><input id="nu" placeholder="user name"><label><input type="checkbox" id="na"> administrator</label><button class="primary" onclick='const v=document.getElementById("nu").value.trim();if(v)issueToken(v,document.getElementById("na").checked)'>Create user</button><span id="uerr" class="err"></span></div>`+
+ `<p class="muted">Users sign in to the UI, the REST APIs and Spark Connect (<code>sc://host:15002/;token=…</code>) with their token. Only administrators can change anything; grants decide which tables a user can read or write.</p>`},
 async groups(){const r=await api(UC+"/groups");if(!r){M().innerHTML=`<div class="empty">Unity Catalog is not enabled on this master.</div>`;return}
  const gs=r.groups||[];const g=gs.find(x=>x.name===sel.group);
  const tree=gs.map(x=>`<div class="${sel.group===x.name?"on":""}" onclick='sel={group:${js(x.name)}};render()'>👥 ${esc(x.name)} <span class="muted">${x.members.length}</span></div>`).join("")+
