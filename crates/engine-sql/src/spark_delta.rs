@@ -3,7 +3,7 @@
 //! data with partition columns restored from the log values.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, RecordBatch, StringArray};
@@ -11,6 +11,226 @@ use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::execution::context::SessionContext;
+use object_store::path::Path as ObjectPath;
+use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutPayload};
+
+fn store_error(error: object_store::Error) -> DataFusionError {
+    DataFusionError::External(Box::new(error))
+}
+
+/// Where a Delta table lives: a local directory, or a prefix in object
+/// storage (`s3://`, `gs://`, `abfss://`, ...) reached through the session's
+/// object store registry. Paths given to it are relative to the table root,
+/// as they appear on disk (already URL-decoded once).
+pub(crate) enum DeltaRoot {
+    Local(PathBuf),
+    Remote {
+        store: Arc<dyn ObjectStore>,
+        url: url::Url,
+    },
+}
+
+impl DeltaRoot {
+    pub(crate) fn new(context: &SessionContext, root: &str) -> Result<Self> {
+        let trimmed = root.trim_end_matches('/');
+        if !trimmed.contains("://") || trimmed.starts_with("file://") {
+            let local = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+            return Ok(Self::Local(PathBuf::from(if local.is_empty() { "/" } else { local })));
+        }
+        let url = url::Url::parse(trimmed)
+            .map_err(|e| DataFusionError::Plan(format!("invalid Delta table path {root}: {e}")))?;
+        let store_url = datafusion::execution::object_store::ObjectStoreUrl::parse(
+            &url[..url::Position::BeforePath],
+        )?;
+        let store = context.runtime_env().object_store(&store_url)?;
+        Ok(Self::Remote { store, url })
+    }
+
+    fn key(url: &url::Url, relative: &str) -> Result<ObjectPath> {
+        // ponytail: keys follow DataFusion's URL decoding, so partition values
+        // with '%' map to the same keys spark-rust reads, not byte-for-byte
+        // the keys Spark would write for them.
+        ObjectPath::from_url_path(format!("{}/{relative}", url.path().trim_end_matches('/')))
+            .map_err(|e| DataFusionError::Plan(format!("invalid Delta object path: {e}")))
+    }
+
+    /// Location string for `SessionContext::read_parquet`.
+    pub(crate) fn file_url(&self, relative: &str) -> String {
+        match self {
+            Self::Local(root) => root.join(relative).to_string_lossy().into_owned(),
+            Self::Remote { url, .. } => format!("{}/{relative}", url.as_str().trim_end_matches('/')),
+        }
+    }
+
+    /// `(name, relative path)` of every entry in `_delta_log`; empty when
+    /// the log does not exist.
+    async fn list_log(&self) -> Result<Vec<String>> {
+        match self {
+            Self::Local(root) => {
+                let log_dir = root.join("_delta_log");
+                if !log_dir.is_dir() {
+                    return Ok(Vec::new());
+                }
+                let mut names = Vec::new();
+                for entry in std::fs::read_dir(&log_dir).map_err(|error| {
+                    DataFusionError::Execution(format!(
+                        "cannot read Delta log {}: {error}",
+                        log_dir.display()
+                    ))
+                })? {
+                    let entry = entry.map_err(|error| {
+                        DataFusionError::Execution(format!("cannot read Delta log entry: {error}"))
+                    })?;
+                    names.push(entry.file_name().to_string_lossy().into_owned());
+                }
+                Ok(names)
+            }
+            Self::Remote { store, url } => {
+                let prefix = Self::key(url, "_delta_log")?;
+                let listing = store
+                    .list_with_delimiter(Some(&prefix))
+                    .await
+                    .map_err(store_error)?;
+                Ok(listing
+                    .objects
+                    .iter()
+                    .filter_map(|object| object.location.filename().map(str::to_owned))
+                    .collect())
+            }
+        }
+    }
+
+    pub(crate) async fn is_delta_table(&self) -> Result<bool> {
+        Ok(!self.list_log().await?.is_empty())
+    }
+
+    async fn read_text(&self, relative: &str) -> Result<String> {
+        match self {
+            Self::Local(root) => {
+                let path = root.join(relative);
+                std::fs::read_to_string(&path).map_err(|error| {
+                    DataFusionError::Execution(format!(
+                        "cannot read Delta log {}: {error}",
+                        path.display()
+                    ))
+                })
+            }
+            Self::Remote { store, url } => {
+                let bytes = store
+                    .get(&Self::key(url, relative)?)
+                    .await
+                    .map_err(store_error)?
+                    .bytes()
+                    .await
+                    .map_err(store_error)?;
+                String::from_utf8(bytes.to_vec()).map_err(|error| {
+                    DataFusionError::Execution(format!("Delta log {relative} is not UTF-8: {error}"))
+                })
+            }
+        }
+    }
+
+    async fn exists(&self, relative: &str) -> Result<bool> {
+        match self {
+            Self::Local(root) => Ok(root.join(relative).exists()),
+            Self::Remote { store, url } => match store.head(&Self::key(url, relative)?).await {
+                Ok(_) => Ok(true),
+                Err(object_store::Error::NotFound { .. }) => Ok(false),
+                Err(error) => Err(store_error(error)),
+            },
+        }
+    }
+
+    async fn put(&self, relative: &str, bytes: Vec<u8>) -> Result<()> {
+        match self {
+            Self::Local(root) => {
+                let path = root.join(relative);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        DataFusionError::Execution(format!("cannot create Delta dir: {e}"))
+                    })?;
+                }
+                std::fs::write(&path, bytes).map_err(|error| {
+                    DataFusionError::Execution(format!("cannot write Delta file: {error}"))
+                })
+            }
+            Self::Remote { store, url } => {
+                store
+                    .put(&Self::key(url, relative)?, PutPayload::from(bytes))
+                    .await
+                    .map_err(store_error)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Create `relative` only if it does not exist; `Ok(false)` when another
+    /// writer got there first. This is the Delta commit protocol.
+    async fn put_if_absent(&self, relative: &str, bytes: Vec<u8>) -> Result<bool> {
+        match self {
+            Self::Local(root) => {
+                let final_path = root.join(relative);
+                if let Some(parent) = final_path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        DataFusionError::Execution(format!("cannot create Delta log dir: {e}"))
+                    })?;
+                }
+                let tmp_path = PathBuf::from(format!(
+                    "{}.tmp-{}",
+                    final_path.display(),
+                    new_uuid().replace('-', "")
+                ));
+                std::fs::write(&tmp_path, &bytes).map_err(|e| {
+                    DataFusionError::Execution(format!("cannot write Delta log: {e}"))
+                })?;
+                let linked = std::fs::hard_link(&tmp_path, &final_path);
+                let _ = std::fs::remove_file(&tmp_path);
+                match linked {
+                    Ok(()) => Ok(true),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                    Err(error) => Err(DataFusionError::Execution(format!(
+                        "cannot commit Delta log: {error}"
+                    ))),
+                }
+            }
+            Self::Remote { store, url } => {
+                match store
+                    .put_opts(
+                        &Self::key(url, relative)?,
+                        PutPayload::from(bytes),
+                        PutMode::Create.into(),
+                    )
+                    .await
+                {
+                    Ok(_) => Ok(true),
+                    Err(object_store::Error::AlreadyExists { .. }) => Ok(false),
+                    Err(error) => Err(store_error(error)),
+                }
+            }
+        }
+    }
+
+    /// Sorted `(version, relative path)` of JSON commits and checkpoints.
+    async fn log_files(&self) -> Result<(Vec<(u64, String)>, Vec<(u64, String)>)> {
+        let mut json_logs = Vec::new();
+        let mut checkpoints = Vec::new();
+        for name in self.list_log().await? {
+            if name.ends_with(".crc") {
+                continue;
+            }
+            if let Some((version, kind)) = parse_log_version(&name) {
+                let relative = format!("_delta_log/{name}");
+                match kind {
+                    LogKind::Json => json_logs.push((version, relative)),
+                    LogKind::Checkpoint => checkpoints.push((version, relative)),
+                }
+            }
+        }
+        json_logs.sort();
+        checkpoints.sort();
+        Ok((json_logs, checkpoints))
+    }
+}
 
 #[derive(Clone, Debug)]
 struct AddFile {
@@ -124,10 +344,10 @@ struct CheckpointActions {
 
 async fn read_checkpoint_actions(
     context: &SessionContext,
-    path: &Path,
+    path: &str,
 ) -> Result<CheckpointActions> {
     let batches = context
-        .read_parquet(path.to_string_lossy().as_ref(), Default::default())
+        .read_parquet(path, Default::default())
         .await?
         .collect()
         .await?;
@@ -474,38 +694,20 @@ fn partition_value_scalar(text: Option<&str>, data_type: &DataType) -> Result<Sc
 /// the underlying parquet files.
 pub(crate) async fn load_delta_state(
     context: &SessionContext,
-    root: &Path,
+    root: &DeltaRoot,
 ) -> Result<(DeltaState, u64)> {
-    let log_dir = root.join("_delta_log");
-    let mut json_logs: Vec<(u64, PathBuf)> = Vec::new();
-    let mut checkpoints: Vec<(u64, PathBuf)> = Vec::new();
-    for entry in std::fs::read_dir(&log_dir).map_err(|error| {
-        DataFusionError::Execution(format!(
-            "cannot read Delta log {}: {error}",
-            log_dir.display()
-        ))
-    })? {
-        let entry = entry.map_err(|error| {
-            DataFusionError::Execution(format!("cannot read Delta log entry: {error}"))
-        })?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".crc") {
-            continue;
-        }
-        if let Some((version, kind)) = parse_log_version(&name) {
-            match kind {
-                LogKind::Json => json_logs.push((version, entry.path())),
-                LogKind::Checkpoint => checkpoints.push((version, entry.path())),
-            }
-        }
+    let (json_logs, checkpoints) = root.log_files().await?;
+    if json_logs.is_empty() && checkpoints.is_empty() {
+        return Err(DataFusionError::Execution(format!(
+            "{} is not a Delta table (no _delta_log)",
+            root.file_url("")
+        )));
     }
-    json_logs.sort();
-    checkpoints.sort();
 
     let mut state = DeltaState::default();
     let mut start_version = 0_u64;
     if let Some((version, path)) = checkpoints.last() {
-        let checkpoint = read_checkpoint_actions(context, path).await?;
+        let checkpoint = read_checkpoint_actions(context, &root.file_url(path)).await?;
         if let Some(metadata) = &checkpoint.metadata {
             state.apply_metadata(metadata);
         }
@@ -521,9 +723,7 @@ pub(crate) async fn load_delta_state(
         if *version < start_version {
             continue;
         }
-        let text = std::fs::read_to_string(path).map_err(|error| {
-            DataFusionError::Execution(format!("cannot read Delta log {}: {error}", path.display()))
-        })?;
+        let text = root.read_text(path).await?;
         for line in text.lines() {
             if !line.trim().is_empty() {
                 apply_json_action(&mut state, line)?;
@@ -542,7 +742,7 @@ pub(crate) async fn load_delta_state(
 
 pub(crate) async fn read_delta_table(
     context: &SessionContext,
-    root: &Path,
+    root: &DeltaRoot,
 ) -> Result<(SchemaRef, Vec<RecordBatch>)> {
     let (state, _) = load_delta_state(context, root).await?;
     let schema_string = state
@@ -561,9 +761,8 @@ pub(crate) async fn read_delta_table(
         };
         // Delta paths are URL-encoded relative paths.
         let decoded_path = urlencoding_decode(relative_path);
-        let file_path = root.join(&decoded_path);
         let file_batches = context
-            .read_parquet(file_path.to_string_lossy().as_ref(), Default::default())
+            .read_parquet(&root.file_url(&decoded_path), Default::default())
             .await?
             .collect()
             .await?;
@@ -844,7 +1043,7 @@ fn stats_json(batch: &RecordBatch) -> String {
 /// rows). Existing schema is preserved on overwrite unless the table is new.
 pub(crate) async fn write_delta_table(
     context: &SessionContext,
-    root: &Path,
+    root: &DeltaRoot,
     batches: &[RecordBatch],
     partition_columns: &[String],
     clustering_columns: &[String],
@@ -856,13 +1055,24 @@ pub(crate) async fn write_delta_table(
     use parquet::basic::Compression;
     use parquet::file::properties::WriterProperties;
 
-    let log_dir = root.join("_delta_log");
-    let (state, mut next_version) = if log_dir.is_dir() {
+    let (state, mut next_version) = if root.is_delta_table().await? {
         load_delta_state(context, root).await?
     } else {
         (DeltaState::default(), 0)
     };
     let is_new_table = state.schema_string.is_none();
+    // Like Spark: appends/overwrites keep the table's partitioning; a
+    // different partitionBy is an error.
+    let partition_columns: &[String] = if is_new_table || partition_columns.is_empty() {
+        if is_new_table { partition_columns } else { &state.partition_columns }
+    } else if partition_columns == state.partition_columns.as_slice() {
+        partition_columns
+    } else {
+        return Err(DataFusionError::Plan(format!(
+            "Delta partitioning {partition_columns:?} does not match the table's {:?}",
+            state.partition_columns
+        )));
+    };
     let schema: SchemaRef = if is_new_table {
         let Some(first) = batches.first() else {
             return Err(DataFusionError::Plan(
@@ -907,10 +1117,6 @@ pub(crate) async fn write_delta_table(
         }
     }
 
-    std::fs::create_dir_all(root)
-        .map_err(|e| DataFusionError::Execution(format!("cannot create Delta table dir: {e}")))?;
-    std::fs::create_dir_all(&log_dir)
-        .map_err(|e| DataFusionError::Execution(format!("cannot create Delta log dir: {e}")))?;
     let now_millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -1026,34 +1232,23 @@ pub(crate) async fn write_delta_table(
     signatures.sort();
     for signature in &signatures {
         let members = &group_rows[signature];
-        let mut partition_dir = root.to_path_buf();
+        let mut relative_path = String::new();
         for (column, value) in signature {
-            let segment = format!(
-                "{}={}",
+            relative_path.push_str(&format!(
+                "{}={}/",
                 column,
                 urlencode_segment(value.as_deref().unwrap_or("__HIVE_DEFAULT_PARTITION__"))
-            );
-            partition_dir.push(segment);
+            ));
         }
-        std::fs::create_dir_all(&partition_dir).map_err(|e| {
-            DataFusionError::Execution(format!("cannot create Delta partition dir: {e}"))
-        })?;
-        let file_name = format!(
+        relative_path.push_str(&format!(
             "part-00000-{}-c000.snappy.parquet",
             new_uuid().replace('-', "")
-        );
-        let relative_path = partition_dir
-            .strip_prefix(root)
-            .unwrap_or(&partition_dir)
-            .join(&file_name)
-            .to_string_lossy()
-            .replace('\\', "/");
+        ));
         let relative_encoded = relative_path
             .split('/')
             .map(urlencode_segment)
             .collect::<Vec<_>>()
             .join("/");
-        let file_path = partition_dir.join(&file_name);
         let mut written_batches: Vec<RecordBatch> = Vec::new();
         for (batch_index, _) in members.iter().map(|(batch_index, _)| (*batch_index, ())) {
             match written_batches.iter().position(|_| false) {
@@ -1096,13 +1291,11 @@ pub(crate) async fn write_delta_table(
         let partition_batch = first_batch
             .ok_or_else(|| DataFusionError::Plan("Delta partition group has no rows".into()))?;
         let schema_for_write = partition_batch.schema();
-        let file = std::fs::File::create(&file_path).map_err(|error| {
-            DataFusionError::Execution(format!("cannot create Delta data file: {error}"))
-        })?;
+        let mut file: Vec<u8> = Vec::new();
         let props = WriterProperties::builder()
             .set_compression(Compression::SNAPPY)
             .build();
-        let mut writer = ArrowWriter::try_new(file, schema_for_write.clone(), Some(props))
+        let mut writer = ArrowWriter::try_new(&mut file, schema_for_write.clone(), Some(props))
             .map_err(|error| {
                 DataFusionError::Execution(format!("cannot create Delta parquet writer: {error}"))
             })?;
@@ -1112,9 +1305,8 @@ pub(crate) async fn write_delta_table(
         writer.close().map_err(|error| {
             DataFusionError::Execution(format!("cannot close Delta parquet writer: {error}"))
         })?;
-        let size = std::fs::metadata(&file_path)
-            .map(|metadata| metadata.len())
-            .unwrap_or(0);
+        let size = file.len() as u64;
+        root.put(&relative_path, file).await?;
         let mut partition_values = serde_json::Map::new();
         for (column, value) in signature {
             partition_values.insert(
@@ -1150,33 +1342,14 @@ pub(crate) async fn write_delta_table(
         .join("\n")
         + "\n";
 
-    // Atomic commit: hard-link a temp log file into place, retrying the
-    // next version on contention.
+    // Atomic commit: create the next log version only if absent, retrying
+    // the following version on contention.
     for _attempt in 0..16 {
-        let version = next_version;
-        let tmp_path = log_dir.join(format!(
-            "{version:020}.json.tmp-{}",
-            new_uuid().replace('-', "")
-        ));
-        std::fs::write(&tmp_path, &content)
-            .map_err(|e| DataFusionError::Execution(format!("cannot write Delta log: {e}")))?;
-        let final_path = log_dir.join(format!("{version:020}.json"));
-        match std::fs::hard_link(&tmp_path, &final_path) {
-            Ok(()) => {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Ok(());
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                let _ = std::fs::remove_file(&tmp_path);
-                next_version += 1;
-                continue;
-            }
-            Err(error) => {
-                return Err(DataFusionError::Execution(format!(
-                    "cannot commit Delta log: {error}"
-                )));
-            }
+        let relative = format!("_delta_log/{next_version:020}.json");
+        if root.put_if_absent(&relative, content.clone().into_bytes()).await? {
+            return Ok(());
         }
+        next_version += 1;
     }
     Err(DataFusionError::Execution(
         "cannot commit Delta log after retries".into(),
@@ -1209,37 +1382,19 @@ struct CdfFileAction {
 
 pub(crate) async fn read_delta_cdf(
     context: &SessionContext,
-    root: &Path,
+    root: &DeltaRoot,
     options: &DeltaCdfOptions,
 ) -> Result<(SchemaRef, Vec<RecordBatch>, u64)> {
     use datafusion::arrow::array::{ArrayRef as CDFArrayRef, StringArray, TimestampMicrosecondArray};
     use datafusion::arrow::datatypes::{Field as CDFField, TimeUnit};
 
-    let log_dir = root.join("_delta_log");
-    let mut json_logs: Vec<(u64, PathBuf)> = Vec::new();
-    let mut checkpoints: Vec<(u64, PathBuf)> = Vec::new();
-    for entry in std::fs::read_dir(&log_dir).map_err(|error| {
-        DataFusionError::Execution(format!(
-            "cannot read Delta log {}: {error}",
-            log_dir.display()
-        ))
-    })? {
-        let entry = entry.map_err(|error| {
-            DataFusionError::Execution(format!("cannot read Delta log entry: {error}"))
-        })?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".crc") {
-            continue;
-        }
-        if let Some((version, kind)) = parse_log_version(&name) {
-            match kind {
-                LogKind::Json => json_logs.push((version, entry.path())),
-                LogKind::Checkpoint => checkpoints.push((version, entry.path())),
-            }
-        }
+    let (json_logs, checkpoints) = root.log_files().await?;
+    if json_logs.is_empty() && checkpoints.is_empty() {
+        return Err(DataFusionError::Execution(format!(
+            "{} is not a Delta table (no _delta_log)",
+            root.file_url("")
+        )));
     }
-    json_logs.sort();
-    checkpoints.sort();
     let latest_version = json_logs
         .iter()
         .map(|(version, _)| *version)
@@ -1274,7 +1429,8 @@ pub(crate) async fn read_delta_cdf(
         .filter(|(version, _)| *version <= end_version)
         .last()
     {
-        let checkpoint = read_checkpoint_actions(context, checkpoint_path).await?;
+        let checkpoint =
+            read_checkpoint_actions(context, &root.file_url(checkpoint_path)).await?;
         if let Some(metadata) = &checkpoint.metadata {
             apply_metadata(metadata, &mut schema_string, &mut partition_columns);
         }
@@ -1284,9 +1440,7 @@ pub(crate) async fn read_delta_cdf(
         if *version > end_version {
             break;
         }
-        let text = std::fs::read_to_string(path).map_err(|error| {
-            DataFusionError::Execution(format!("cannot read Delta log {}: {error}", path.display()))
-        })?;
+        let text = root.read_text(path).await?;
         for line in text.lines() {
             if line.trim().is_empty() {
                 continue;
@@ -1338,7 +1492,8 @@ pub(crate) async fn read_delta_cdf(
         .cloned()
     {
         if in_range(checkpoint_version, None) {
-            let checkpoint = read_checkpoint_actions(context, &checkpoint_path).await?;
+            let checkpoint =
+                read_checkpoint_actions(context, &root.file_url(&checkpoint_path)).await?;
             for (relative_path, partition_values) in &checkpoint.adds {
                 let rows = read_cdf_file(
                     context,
@@ -1370,9 +1525,7 @@ pub(crate) async fn read_delta_cdf(
         if *version < json_start_version {
             continue;
         }
-        let text = std::fs::read_to_string(path).map_err(|error| {
-            DataFusionError::Execution(format!("cannot read Delta log {}: {error}", path.display()))
-        })?;
+        let text = root.read_text(path).await?;
         let mut commit_ts: Option<i64> = None;
         let mut actions: Vec<CdfFileAction> = Vec::new();
         for line in text.lines() {
@@ -1435,7 +1588,7 @@ fn end_or_zero(end: Option<u64>) -> u64 {
 
 async fn read_cdf_file(
     context: &SessionContext,
-    root: &Path,
+    root: &DeltaRoot,
     relative_path: &str,
     partition_values: &HashMap<String, Option<String>>,
     data_schema: &SchemaRef,
@@ -1447,13 +1600,12 @@ async fn read_cdf_file(
     use datafusion::arrow::array::{ArrayRef, StringArray, TimestampMicrosecondArray};
     use datafusion::arrow::compute::concat_batches;
     let decoded_path = urlencoding_decode(relative_path);
-    let file_path = root.join(&decoded_path);
-    if kind == "delete" && !file_path.exists() {
+    if kind == "delete" && !root.exists(&decoded_path).await? {
         // Physically removed data files cannot resurrect deleted rows.
         return Ok(Vec::new());
     }
     let file_batches = context
-        .read_parquet(file_path.to_string_lossy().as_ref(), Default::default())
+        .read_parquet(&root.file_url(&decoded_path), Default::default())
         .await?
         .collect()
         .await?;
@@ -1564,4 +1716,62 @@ async fn read_cdf_file(
         out.push(RecordBatch::try_new(target_schema, columns)?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod object_store_tests {
+    use super::*;
+    use datafusion::arrow::array::Int64Array;
+
+    #[tokio::test]
+    async fn delta_round_trip_on_object_store() {
+        let context = SessionContext::new();
+        let url = url::Url::parse("s3://bucket").unwrap();
+        context.register_object_store(&url, Arc::new(object_store::memory::InMemory::new()));
+        let root = DeltaRoot::new(&context, "s3://bucket/tables/t/").unwrap();
+        assert!(!root.is_delta_table().await.unwrap());
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("k", DataType::Utf8, true),
+        ]));
+        let batch = |ids: Vec<i64>, keys: Vec<&str>| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(ids)) as ArrayRef,
+                    Arc::new(StringArray::from(keys)) as ArrayRef,
+                ],
+            )
+            .unwrap()
+        };
+        let partitions = vec!["k".to_string()];
+        write_delta_table(&context, &root, &[batch(vec![1, 2], vec!["a", "b"])], &partitions, &[], false)
+            .await
+            .unwrap();
+        write_delta_table(&context, &root, &[batch(vec![3], vec!["a b"])], &[], &[], false)
+            .await
+            .unwrap();
+        assert!(root.is_delta_table().await.unwrap());
+        let count = |batches: &[RecordBatch]| batches.iter().map(|b| b.num_rows()).sum::<usize>();
+        let (_, batches) = read_delta_table(&context, &root).await.unwrap();
+        assert_eq!(count(&batches), 3);
+
+        write_delta_table(&context, &root, &[batch(vec![9], vec!["z"])], &partitions, &[], true)
+            .await
+            .unwrap();
+        let (_, batches) = read_delta_table(&context, &root).await.unwrap();
+        assert_eq!(count(&batches), 1);
+
+        let (_, changes, latest) =
+            read_delta_cdf(&context, &root, &DeltaCdfOptions::default()).await.unwrap();
+        assert_eq!(latest, 2);
+        assert_eq!(count(&changes), 3 + 3 + 1);
+
+        // A version that already exists is never overwritten.
+        assert!(!root
+            .put_if_absent("_delta_log/00000000000000000000.json", b"{}".to_vec())
+            .await
+            .unwrap());
+    }
 }

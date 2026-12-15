@@ -29,7 +29,8 @@ spark = SparkSession.builder.remote("sc://localhost:15002").getOrCreate()
   Connect clients work unchanged, including `addArtifacts`, `explain`, schema
   analysis, catalog commands and sessions.
 - **Files and storage**: Parquet, CSV, JSON, Avro, text, Arrow, Delta tables,
-  JDBC; local disk, `s3://`, `gs://` and `abfss://`, with no Hadoop.
+  JDBC; local disk, `s3://`, `gs://` and `abfss://`, with no Hadoop (Delta
+  tables are read and written on object storage with atomic commits).
 - **Python UDFs**: scalar, Arrow and pandas UDFs, `mapInPandas`,
   `applyInPandas` and UDTFs in Python worker processes.
 - **Legacy JVM code, optional**: Java/Scala UDFs, JARs and existing Spark
@@ -95,6 +96,6 @@ Detailed per-function notes and the development log are in
 ## Not supported yet
 
 - `SparkContext`/RDD code (it has no Spark Connect form, in Spark either).
-- Delta tables directly on object storage; HA master; authentication between
-  cluster nodes (keep cluster ports on a private network).
+- Writing non-Delta files (Parquet, CSV, ...) to object storage; HA master;
+  authentication between cluster nodes (keep cluster ports on a private network).
 - Notebook tasks in jobs.

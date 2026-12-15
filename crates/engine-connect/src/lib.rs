@@ -5200,7 +5200,12 @@ impl ConnectSession {
             }
         };
         let local_path = path.strip_prefix("file://").unwrap_or(path);
-        if local_path.is_empty() || local_path.contains("://") {
+        let delta_on_object_store = local_path.contains("://")
+            && write
+                .source
+                .as_deref()
+                .is_some_and(|source| source.eq_ignore_ascii_case("delta"));
+        if local_path.is_empty() || (local_path.contains("://") && !delta_on_object_store) {
             return Err(ConnectError::UnsupportedPlan(format!(
                 "native DataFrameWriter only supports local filesystem paths, got {path:?}"
             )));
@@ -5327,8 +5332,14 @@ impl ConnectSession {
                     "native Delta writer does not yet support per-write options".into(),
                 ));
             }
-            let path_obj = std::path::Path::new(local_path);
-            let exists = path_obj.exists();
+            let exists = if delta_on_object_store {
+                self.sql
+                    .is_delta_table(local_path)
+                    .await
+                    .map_err(ConnectError::Sql)?
+            } else {
+                std::path::Path::new(local_path).exists()
+            };
             match mode {
                 SaveMode::ErrorIfExists if exists => {
                     return Err(ConnectError::UnsupportedPlan(format!(

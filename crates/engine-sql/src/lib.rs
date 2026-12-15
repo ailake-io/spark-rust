@@ -18819,12 +18819,20 @@ impl NativeSession {
         path: &str,
         options: &spark_delta::DeltaCdfOptions,
     ) -> Result<(SchemaRef, Vec<RecordBatch>, u64)> {
-        spark_delta::read_delta_cdf(&self.context, std::path::Path::new(path), options).await
+        let root = spark_delta::DeltaRoot::new(&self.context, path)?;
+        spark_delta::read_delta_cdf(&self.context, &root, options).await
+    }
+
+    /// Whether `path` (local or object storage) holds a Delta `_delta_log`.
+    pub async fn is_delta_table(&self, path: &str) -> Result<bool> {
+        spark_delta::DeltaRoot::new(&self.context, path)?
+            .is_delta_table()
+            .await
     }
 
     pub async fn read_delta(&self, path: &str) -> Result<NativeQuery> {
-        let (schema, batches) =
-            spark_delta::read_delta_table(&self.context, std::path::Path::new(path)).await?;
+        let root = spark_delta::DeltaRoot::new(&self.context, path)?;
+        let (schema, batches) = spark_delta::read_delta_table(&self.context, &root).await?;
         self.read_batches(schema, vec![batches])
     }
 
@@ -18840,7 +18848,7 @@ impl NativeSession {
         let sorted = sort_batches_by_clustering(batches, clustering_columns)?;
         spark_delta::write_delta_table(
             &self.context,
-            std::path::Path::new(path),
+            &spark_delta::DeltaRoot::new(&self.context, path)?,
             &sorted,
             partition_columns,
             clustering_columns,

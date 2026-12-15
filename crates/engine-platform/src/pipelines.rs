@@ -510,7 +510,7 @@ impl Runner<'_> {
                     Kind::Flow { target } => target.clone(),
                     _ => dataset.name.clone(),
                 };
-                let first = !self.exists(&target);
+                let first = !self.exists(&target).await;
                 let batches = self.query(&dataset.query, true).await?;
                 let batches = self.expect(dataset, batches, metrics).await?;
                 metrics.rows_written = rows(&batches);
@@ -531,15 +531,19 @@ impl Runner<'_> {
         Ok(())
     }
 
-    fn exists(&self, name: &str) -> bool {
-        Path::new(&self.location(name)).join("_delta_log").exists()
-            || self.full_name(name).is_some_and(|full| {
-                self.uc
-                    .as_ref()
-                    .and_then(|uc| uc.get_table(&full).ok().flatten())
-                    .and_then(|t| t.storage_location)
-                    .is_some_and(|l| Path::new(&l).join("_delta_log").exists())
-            })
+    async fn exists(&self, name: &str) -> bool {
+        let catalog_location = self.full_name(name).and_then(|full| {
+            self.uc
+                .as_ref()
+                .and_then(|uc| uc.get_table(&full).ok().flatten())
+                .and_then(|t| t.storage_location)
+        });
+        for location in std::iter::once(self.location(name)).chain(catalog_location) {
+            if self.session.is_delta_table(&location).await.unwrap_or(false) {
+                return true;
+            }
+        }
+        false
     }
 
     async fn read_target(&self, name: &str) -> Result<Vec<RecordBatch>, String> {
@@ -551,7 +555,7 @@ impl Runner<'_> {
                 .unwrap_or_else(|| self.location(name)),
             _ => self.location(name),
         };
-        if !Path::new(&location).join("_delta_log").exists() {
+        if !self.session.is_delta_table(&location).await.unwrap_or(false) {
             return Ok(Vec::new());
         }
         self.session

@@ -97,7 +97,7 @@ Credenciais e endpoints vêm das variáveis padrão em cada nó:
   localhost/127.0.0.1 (proteção contra DNS rebinding).
 - Caminhos diretos `s3://`/`gs://`/`abfss://` usam as credenciais do nó, como
   no Spark; `SPARK_RUST_ALLOWED_BUCKETS=s3://a,s3://b` limita aos buckets
-  listados. Os grants do Unity Catalog valem para tabelas do catálogo, não
+  listados (Azure: `abfss://container@conta.dfs.core.windows.net`). Os grants do Unity Catalog valem para tabelas do catálogo, não
   para caminhos diretos.
 - Os grants do Unity Catalog são aplicados às sessões Connect iniciadas com
   `SPARK_RUST_UC_PRINCIPAL`.
@@ -129,8 +129,9 @@ Credenciais e endpoints vêm das variáveis padrão em cada nó:
 
 ## Lacunas conhecidas
 
-- Tabelas Delta são lidas e gravadas só em sistemas de arquivos locais ou
-  compartilhados (ainda não direto em object storage).
+- Só tabelas Delta são gravadas em `s3://`/`gs://`/`abfss://`; os outros
+  formatos (Parquet, CSV, ...) são lidos de lá, mas gravados só em sistemas de
+  arquivos locais ou compartilhados.
 - Sem autenticação interna do cluster (ver Segurança); sem master em alta
   disponibilidade.
 - Tarefas de notebook não são suportadas em Jobs (use tarefas Python ou SQL).

@@ -96,7 +96,8 @@ Credentials and endpoints come from the standard variables on every node:
   localhost/127.0.0.1 (DNS rebinding protection).
 - Direct `s3://`/`gs://`/`abfss://` paths use the node's credentials, as in
   Spark; `SPARK_RUST_ALLOWED_BUCKETS=s3://a,s3://b` limits them to the listed
-  buckets. Unity Catalog grants apply to catalog tables, not to raw paths.
+  buckets (Azure: `abfss://container@account.dfs.core.windows.net`). Unity
+  Catalog grants apply to catalog tables, not to raw paths.
 - Unity Catalog grants are enforced for Connect sessions started with
   `SPARK_RUST_UC_PRINCIPAL`.
 
@@ -127,8 +128,9 @@ Credentials and endpoints come from the standard variables on every node:
 
 ## Known gaps
 
-- Delta tables are read and written on local or shared filesystems only (not
-  yet directly on object storage).
+- Only Delta tables are written to `s3://`/`gs://`/`abfss://`; other formats
+  (Parquet, CSV, ...) are read from there but written only to local or shared
+  filesystems.
 - No cluster-internal authentication (see Security); no HA master.
 - Notebook tasks are not supported in Jobs (use Python or SQL tasks).
 - `SparkContext`/RDD code has no Spark Connect form; see

@@ -435,7 +435,7 @@ async fn open_table(info: &TableInfo) -> Result<Arc<dyn TableProvider>> {
         .ok_or_else(|| DataFusionError::Plan(format!("table {} has no location", info.full_name)))?;
     let query = match info.data_source_format.as_str() {
         "DELTA" => {
-            if !std::path::Path::new(location).join("_delta_log").exists() {
+            if !session.is_delta_table(location).await? {
                 // Created but never written: empty table with the catalog schema.
                 return empty_table(&session, info).await;
             }
