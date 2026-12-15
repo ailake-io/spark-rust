@@ -75,6 +75,8 @@ How to read it:
   `distinct`, `sortBy`, `collect`/`count`/`reduce`/`take`, `toDF` and more,
   distributed through `mapInPandas`. Accumulators, custom partitioners,
   Hadoop formats and partition identity (`mapPartitionsWithIndex`) are not
-  covered; `sortBy` and `zipWithIndex` run on the driver. RDD values are
-  pickled, so the client must trust the server it connects to. The rest needs
+  covered; `sortBy` and `zipWithIndex` run on the driver. Results reach
+  the client as plain data (built-in types, `Row`, `Decimal`, dates), never
+  pickled, so a malicious server cannot run code in the client; other
+  classes need `install(trust_server=True)`, which returns them pickled. The rest needs
   [legacy JVM code](legacy-jvm.md).

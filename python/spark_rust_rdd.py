@@ -41,12 +41,92 @@ def _dumps(value):
     return cloudpickle.dumps(value)
 
 
-# Security: results come back from the server and are unpickled here, so a
-# malicious server can run code in this client. Use the shim only with a
-# server you trust (your own cluster, over TLS with a token); signing the
-# values would not help, as the key would travel through the server too.
+# Pickled values only travel between this client and its Python workers,
+# which already run code shipped through the server. Values coming back to
+# the client never go through pickle (see _to_safe) unless install() was
+# called with trust_server=True.
 def _loads(data):
     return pickle.loads(data)
+
+
+_TRUST_SERVER = False
+
+
+def _to_safe(value):
+    """`value` as plain JSON data with type tags; runs on the workers."""
+    import base64
+    import datetime
+    import decimal
+
+    from pyspark.sql import Row
+
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, Row):
+        names = value.__fields__ if hasattr(value, "__fields__") else None
+        return {"$row": names, "v": [_to_safe(x) for x in value]}
+    if isinstance(value, tuple):
+        return {"$t": [_to_safe(x) for x in value]}
+    if isinstance(value, list):
+        return [_to_safe(x) for x in value]
+    if isinstance(value, dict):
+        return {"$d": [[_to_safe(k), _to_safe(v)] for k, v in value.items()]}
+    if isinstance(value, (set, frozenset)):
+        return {"$s": [_to_safe(x) for x in value]}
+    if isinstance(value, (bytes, bytearray)):
+        return {"$b": base64.b64encode(bytes(value)).decode()}
+    if isinstance(value, decimal.Decimal):
+        return {"$dec": str(value)}
+    if isinstance(value, datetime.datetime):
+        return {"$ts": value.isoformat()}
+    if isinstance(value, datetime.date):
+        return {"$date": value.isoformat()}
+    raise TypeError(
+        f"an RDD value of type {type(value).__name__} cannot be returned to the client "
+        "safely: map it to built-in types first, or call "
+        "spark_rust_rdd.install(trust_server=True) if you trust the server"
+    )
+
+
+def _from_safe(value):
+    """Inverse of _to_safe; builds only built-in types and Row."""
+    import base64
+    import datetime
+    import decimal
+
+    from pyspark.sql import Row
+
+    if isinstance(value, list):
+        return [_from_safe(x) for x in value]
+    if not isinstance(value, dict):
+        return value
+    if "$row" in value:
+        items = [_from_safe(x) for x in value["v"]]
+        return Row(*value["$row"])(*items) if value["$row"] is not None else Row(*items)
+    if "$t" in value:
+        return tuple(_from_safe(x) for x in value["$t"])
+    if "$d" in value:
+        return {_from_safe(k): _from_safe(v) for k, v in value["$d"]}
+    if "$s" in value:
+        return {_from_safe(x) for x in value["$s"]}
+    if "$b" in value:
+        return base64.b64decode(value["$b"])
+    if "$dec" in value:
+        return decimal.Decimal(value["$dec"])
+    if "$ts" in value:
+        return datetime.datetime.fromisoformat(value["$ts"])
+    if "$date" in value:
+        return datetime.date.fromisoformat(value["$date"])
+    raise ValueError(f"unexpected value from the server: {value!r}")
+
+
+def _encode_batches(batches):
+    import json
+
+    import pandas as pd
+
+    for batch in batches:
+        yield pd.DataFrame({"v": [json.dumps(_to_safe(_loads(b))) for b in batch["v"]]})
 
 
 class Broadcast:
@@ -250,8 +330,19 @@ class RDD:
 
     # -- actions ----------------------------------------------------------
 
+    def _for_client(self):
+        return self._df if _TRUST_SERVER else self._df.mapInPandas(_encode_batches, "v string")
+
+    @staticmethod
+    def _client_value(data):
+        if _TRUST_SERVER:
+            return _loads(data)
+        import json
+
+        return _from_safe(json.loads(data))
+
     def collect(self):
-        return [_loads(r.v) for r in self._df.collect()]
+        return [self._client_value(r.v) for r in self._for_client().collect()]
 
     def toLocalIterator(self, prefetchPartitions=False):
         return iter(self.collect())
@@ -266,7 +357,7 @@ class RDD:
         return not self._df.take(1)
 
     def take(self, num):
-        return [_loads(r.v) for r in self._df.take(num)]
+        return [self._client_value(r.v) for r in self._for_client().take(num)]
 
     def first(self):
         rows = self.take(1)
@@ -479,10 +570,17 @@ def _dataframe_rdd(df):
     return RDD(df.mapInPandas(run, _SCHEMA), SparkContext(df.sparkSession))
 
 
-def install():
-    """Add `spark.sparkContext`, `df.rdd` and `rdd.toDF()` to Spark Connect."""
+def install(trust_server=False):
+    """Add `spark.sparkContext`, `df.rdd` and `rdd.toDF()` to Spark Connect.
+
+    Results reach the client as plain data (built-in types, Row, Decimal,
+    dates). trust_server=True returns them pickled instead, which allows any
+    picklable class but lets a malicious server run code in this client.
+    """
     import sys
 
+    global _TRUST_SERVER
+    _TRUST_SERVER = trust_server
     # Workers do not have this module installed: ship its code with the closures.
     cloudpickle.register_pickle_by_value(sys.modules[__name__])
     from pyspark.sql.connect.dataframe import DataFrame

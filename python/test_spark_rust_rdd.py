@@ -29,5 +29,22 @@ assert sorted(x.id for x in spark.range(3).rdd.collect()) == [0, 1, 2]
 assert spark.range(4).rdd.map(lambda row: row.id * 2).sum() == 12
 assert sorted(sc.parallelize([1, 2]).cartesian(sc.parallelize(["a"])).collect()) == [(1, "a"), (2, "a")]
 assert dict(sc.parallelize(["a", "b", "a"]).countByValue()) == {"a": 2, "b": 1}
+import datetime, decimal
+from pyspark.sql import Row
+values = [None, True, 3, 1.5, "s", b"\x00b", (1, "a"), [1, [2]], {"k": (1,), 2: "x"}, {1, 2},
+          decimal.Decimal("1.10"), datetime.date(2026, 1, 2), datetime.datetime(2026, 1, 2, 3, 4, 5),
+          Row(a=1, b="x")]
+assert sc.parallelize(values, 1).collect() == values, sc.parallelize(values, 1).collect()
+class Point:
+    def __init__(self, x): self.x = x
+try:
+    sc.parallelize([Point(1)]).collect()
+    raise AssertionError("custom class must not reach the client without trust_server")
+except AssertionError:
+    raise
+except Exception as error:
+    assert "trust_server" in str(error), error
+spark_rust_rdd.install(trust_server=True)
+assert sc.parallelize([Point(7)]).collect()[0].x == 7
 print("RDD OK", flush=True)
 os._exit(0)

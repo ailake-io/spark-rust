@@ -77,5 +77,7 @@ Como ler:
   outros, distribuídos via `mapInPandas`. Acumuladores, particionadores
   próprios, formatos Hadoop e identidade de partição
   (`mapPartitionsWithIndex`) ficam de fora; `sortBy` e `zipWithIndex` rodam
-  no driver. Os valores das RDDs usam pickle, então o cliente precisa confiar
-  no servidor a que se conecta. O resto precisa de [código JVM legado](jvm-legado.md).
+  no driver. Os resultados chegam ao cliente como dados simples (tipos
+  nativos, `Row`, `Decimal`, datas), nunca por pickle, então um servidor
+  malicioso não executa código no cliente; outras classes exigem
+  `install(trust_server=True)`, que as devolve por pickle. O resto precisa de [código JVM legado](jvm-legado.md).
