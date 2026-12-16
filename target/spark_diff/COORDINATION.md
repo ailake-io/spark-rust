@@ -3020,3 +3020,15 @@ nenhuma implementação nem asserção de teste foi alterada por Codex.
   `--jars` o spark-sql/spark-shell 4.3.0 dá UNRESOLVED_ROUTINE, não
   conseguimos referência com módulo); 704 python_worker_logs (feature
   desligada no Spark, função ausente no engine).
+
+- Claude 2026-12-16 (cont.): referência Avro resolvida. Causa do
+  UNRESOLVED_ROUTINE: o ambiente exporta `SPARK_HOME=/opt/spark` (outra
+  versão) e os scripts do 4.3.0 o respeitam; rodar com
+  `SPARK_HOME=~/.local/share/spark-dist/spark-4.3.0-bin-hadoop3` e
+  `--jars spark-avro/spark-protobuf_2.13-4.3.0`. Snapshot Spark novo
+  `examples.spark_2026-12-16.jsonl` (spark_final2 + 6 exemplos Avro/Protobuf
+  com módulos). Engine ganhou `python_worker_logs()` (FEATURE_NOT_ENABLED,
+  como Spark padrão). Auditoria: **1263 match, 33 nondeterministic,
+  10 both_error, 1 error_class_mismatch; 573/574 funções**. Único restante:
+  i=375 from_avro com entrada STRUCT — Spark 4.3.0 dá INTERNAL_ERROR (bug do
+  Spark), engine dá DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE; não imitado.

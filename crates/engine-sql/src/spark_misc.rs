@@ -1840,3 +1840,21 @@ impl ScalarUDFImpl for UnwrapUdtFunction {
             .unwrap_or(ColumnarValue::Scalar(ScalarValue::Null)))
     }
 }
+
+/// `python_worker_logs()`: Spark serves it only with
+/// spark.sql.pyspark.worker.logging.enabled, which this engine does not
+/// implement, so it always reports the feature as disabled, as Spark does by
+/// default.
+#[derive(Debug)]
+pub(crate) struct PythonWorkerLogsFunction;
+
+impl datafusion::catalog::TableFunctionImpl for PythonWorkerLogsFunction {
+    fn call(
+        &self,
+        _args: &[datafusion::logical_expr::Expr],
+    ) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
+        Err(datafusion::error::DataFusionError::Plan(
+            "[FEATURE_NOT_ENABLED] The feature Python Worker Logging is not enabled. Consider setting the config spark.sql.pyspark.worker.logging.enabled to true to enable this capability. SQLSTATE: 56038".into(),
+        ))
+    }
+}

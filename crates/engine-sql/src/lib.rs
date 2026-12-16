@@ -17739,6 +17739,7 @@ impl NativeSession {
         }
         context.register_udtf("sql_keywords", Arc::new(spark_misc::SqlKeywordsFunction));
         context.register_udtf("collations", Arc::new(spark_misc::CollationsFunction));
+        context.register_udtf("python_worker_logs", Arc::new(spark_misc::PythonWorkerLogsFunction));
         context.register_udaf(AggregateUDF::new_from_impl(
             spark_variant::SchemaOfVariantAggFunction::new(),
         ));
