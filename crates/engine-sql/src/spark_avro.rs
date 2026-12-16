@@ -309,6 +309,14 @@ impl ScalarUDFImpl for FromAvroFunction {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let input_type = args.arg_fields.first().map(|field| field.data_type());
+        if let Some(input_type) = input_type.filter(|t| {
+            !matches!(t, DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::Null)
+        }) {
+            return Err(DataFusionError::Plan(format!(
+                "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"from_avro\" due to data type mismatch: The first parameter requires the \"BINARY\" type, however it has the type {input_type}."
+            )));
+        }
         let schema = constant_string(scalar_argument(&args, 1).as_ref(), "from_avro jsonFormatSchema")?;
         let mut permissive = false;
         for (key, value) in options(scalar_argument(&args, 2).as_ref())? {

@@ -22,7 +22,7 @@ async fn run(sql: String) -> Result<Value, String> {
     let width = session
         .sql(&sql)
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(|error| engine_sql::user_error_message(&error))?
         .schema()
         .fields()
         .len();
@@ -36,10 +36,10 @@ async fn run(sql: String) -> Result<Value, String> {
     let batches = session
         .sql(&wrapped)
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(|error| engine_sql::user_error_message(&error))?
         .collect()
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| engine_sql::user_error_message(&error))?;
     let cell = |column: &dyn Array, row: usize| -> Value {
         if column.is_null(row) {
             Value::Null

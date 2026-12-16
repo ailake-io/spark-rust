@@ -956,6 +956,13 @@ impl ScalarUDFImpl for ToProtobufFunction {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        // Spark checks the input type before it reads the descriptor.
+        let input_type = args.arg_fields.first().map(|field| field.data_type());
+        if let Some(input_type) = input_type.filter(|t| !matches!(t, DataType::Struct(_))) {
+            return Err(plan_error(format!(
+                "[DATATYPE_MISMATCH.NON_STRUCT_TYPE] Cannot resolve \"to_protobuf\" due to data type mismatch: the input data should be a struct expression, got {input_type}."
+            )));
+        }
         let scalars = scalars(&args);
         let refs: Vec<Option<&ScalarValue>> = scalars.iter().map(Option::as_ref).collect();
         let (descriptors, name, options) = call_arguments("to_protobuf", &refs)?;
@@ -964,10 +971,6 @@ impl ScalarUDFImpl for ToProtobufFunction {
         let rows = args.number_rows;
         let input = args.args[0].to_array(rows)?;
         let mut builder = BinaryBuilder::new();
-        if input.data_type() == &DataType::Null {
-            builder.append_nulls(rows);
-            return Ok(ColumnarValue::Array(Arc::new(builder.finish())));
-        }
         let DataType::Struct(_) = input.data_type() else {
             return Err(exec_error(format!("to_protobuf needs a STRUCT, got {}", input.data_type())));
         };

@@ -11201,6 +11201,35 @@ pub fn to_timestamp_ntz(expression: Expr, format: Option<Expr>) -> Expr {
     ScalarUDF::new_from_impl(TimestampVariantFunction::new(TimestampFlavor::Ntz)).call(arguments)
 }
 
+/// Message shown to users for an engine error: DataFusion wraps errors raised
+/// inside optimizer rules as "Optimizer rule '...' failed / caused by ...";
+/// the cause (which carries the Spark error class) is what Spark reports.
+pub fn user_error_message(error: &DataFusionError) -> String {
+    let mut error = error;
+    loop {
+        error = match error {
+            DataFusionError::Context(_, inner) | DataFusionError::Diagnostic(_, inner) => inner,
+            _ => break,
+        };
+    }
+    // DataFusion's "table 'catalog.schema.name' not found".
+    let missing_table = match error {
+        DataFusionError::Plan(message) => message
+            .strip_prefix("table '")
+            .and_then(|rest| rest.strip_suffix("' not found")),
+        _ => None,
+    };
+    if let Some(name) = missing_table {
+        let name = name.strip_prefix("datafusion.public.").unwrap_or(name);
+        let quoted: Vec<String> = name.split('.').map(|part| format!("`{part}`")).collect();
+        return format!(
+            "[TABLE_OR_VIEW_NOT_FOUND] The table or view {} cannot be found. Verify the spelling and correctness of the schema and catalog.",
+            quoted.join(".")
+        );
+    }
+    error.to_string()
+}
+
 /// Constrói `make_timestamp_ntz` com campos numéricos ou DATE e TIME.
 pub fn make_timestamp_ntz(arguments: Vec<Expr>) -> Expr {
     ScalarUDF::new_from_impl(MakeTimestampNtzFunction::new(false)).call(arguments)

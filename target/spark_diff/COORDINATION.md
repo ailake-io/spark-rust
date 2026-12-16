@@ -2946,3 +2946,77 @@ versionado além deste COORDINATION.md foi modificado por Codex.
 - Codex (2026-12-15 20:55 BRT): auditoria ampla de testes autorizada pelo usuário. Snapshot congelado em /tmp/spark-rust-audit-20261215-BXZyHc/source, HEAD f0be804 (hash completo em results/head.txt), incluindo alterações locais de entrada. Não editará implementação; Docker isolado, target separado e limite monitorado <100 GB. Relatório detalhado será publicado em docs/pt/auditoria-testes-2026-12-15.md; coordenação atualizada ao terminar.
 
 - Codex (auditoria ampla, andamento): 173/452 alvos concluídos; 597 casos aprovados. Única falha inicial: native_sql_make_timestamp_compat assume America/Sao_Paulo sem definir timezone; Docker TZ=UTC retorna UTC. Repetição focal com TZ=America/Sao_Paulo passou 1/1. Classificação: teste dependente do ambiente, sem bug do motor confirmado. Relatório atualizado em docs/pt/auditoria-testes-2026-12-15.md. Código preservado; builds/logs no Docker snapshot /tmp/spark-rust-audit-20261215-BXZyHc.
+
+## Codex — auditoria ampla concluída (2026-12-15)
+Relatório: docs/pt/auditoria-testes-2026-12-15.md.
+Evidências locais: target/project_audit/2026-12-15/ (593 arquivos de resultados
+conferidos por SHA256, mais scripts de execução). Incluem summary.json,
+progress.jsonl, logs completos, ambiente, patch de entrada, manifesto e
+source-snapshot.tar.gz com 1.317 arquivos de fonte/fixtures.
+
+Escopo: snapshot congelado f0be80476448b8f636d9af6ef9ce461720df5710,
+incluindo mudanças locais presentes às 20:55 BRT. O checkout avançou durante
+a auditoria (HEAD 40c3757 no fechamento); não estender os resultados
+automaticamente às edições posteriores de catálogo/autenticação/UI.
+Docker isolado spark-rust:local, 3 CPUs/6 GiB, Rust 1.97.1, Java 21,
+Python 3.12, PySpark 4.3.0, pandas 2.3.3 e pyarrow 24. Sem edição de runtime.
+
+Rodada Rust padrão: 452/452 alvos executados; 449 aprovados e 3 com falha
+inicial de asserção. Casos: 1.167 aprovados, 3 falhos, 0 ignorados.
+Por pacote (casos aprovados/falhos na primeira rodada): SQL 605/1;
+Connect 379/2; ML 90/0; RDD 58/0; Graph 18/0; plataforma 14/0; cluster 3/0.
+Engine-core, engine-spi e cinco binários compilaram sem casos de teste;
+lib tests de ML/Graph também têm zero casos (integrações exercitadas).
+
+Investigação das falhas:
+- native_sql_make_timestamp_compat: teste espera America/Sao_Paulo sem
+  configurar timezone; Docker usa TZ=UTC. Repetição idêntica com
+  TZ=America/Sao_Paulo passou 1/1. Dependência ambiental do teste; nenhum
+  bug de timezone do motor confirmado por essa falha.
+- native_connect_regexp_aliases e native_connect_regexp_substr: casos
+  válidos passaram; casos inválidos foram rejeitados corretamente, mas
+  assert exigia substring antiga "regular expression". Repetição isolada
+  confirmou o mesmo resultado. Comparação com Spark real confirmou
+  INVALID_PARAMETER_VALUE.PATTERN para regexp/rlike/regexp_substr em ambos
+  (3/3). Asserções de mensagem desatualizadas; não foram corrigidas.
+
+Comparação adicional real: 24/24 consultas coincidiram entre Spark 4.3.0
+clássico local[1] e spark-rust via PySpark Connect, em valores, tipos e nomes
+(inclusive nomes duplicados, range/UNION, lateral view, JSON e casts).
+Linhas normalizadas como multiconjunto, floats arredondados a 12 casas;
+não certifica nulabilidade/metadata ou ordem final. Não substitui a auditoria
+completa dos 1.307 exemplos. SQLs e saídas preservados nos JSONs e2e-*.
+Doctests de workspace: exit 0, porém zero casos nas nove bibliotecas.
+
+Conclusão restrita à cobertura executada: nenhuma nova falha funcional
+confirmada além dos problemas de testes acima. Permanecem os limites reais
+já reproduzidos na seção anterior (RDD shim, streaming, correlação Connect,
+ML/Graph distribuídos, opções de formatos e pixels YCCK); testes verdes não
+os eliminam. UI no navegador, carga prolongada, todas as clouds e todo o
+plugin JVM real não foram validados por essa bateria. O teste JVM usa mock.
+
+Limpeza: container spark-rust-codex-full-audit removido; cargo clean apenas
+no target temporário próprio liberou 11.2 GiB. Target do projeto 47 GB,
+abaixo de 100 GB. Apenas este documento e o relatório foram editados;
+nenhuma implementação nem asserção de teste foi alterada por Codex.
+
+- Claude 2026-12-16: achados da auditoria do Codex (2026-12-15) tratados em
+  `bbd48ad`: testes regex esperam `[INVALID_PARAMETER_VALUE.PATTERN]` (engine
+  já igual ao Spark); teste make_timestamp fixa `spark.sql.session.timeZone`;
+  e bug real exposto: `set_spark_config("spark.sql.session.timeZone")` não
+  reconstruía UDFs dependentes do fuso (make_timestamp prometia UTC no plano e
+  devolvia o fuso novo), corrigido via `with_updated_config`.
+  Auditoria SQL refeita (engine regenerado `examples.engine_2026-12-16.jsonl`
+  vs `examples.spark_final2.jsonl`): **1259 match, 34 nondeterministic,
+  9 both_error, 2 error_class_mismatch, 3 engine_accepts_spark_error;
+  570/574 funções**. Corrigidos nesta rodada: `engine_sql::user_error_message`
+  (Connect e spark_diff) desembrulha Context/Diagnostic do DataFusion
+  (from_protobuf mostrava "Optimizer rule ... failed") e mapeia
+  "table '...' not found" → `[TABLE_OR_VIEW_NOT_FOUND]`; to_protobuf recusa
+  entrada não-struct com `DATATYPE_MISMATCH.NON_STRUCT_TYPE` antes de ler o
+  descriptor; from_avro recusa entrada não-binária com
+  `DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE`. Restantes explicados: 375/809/
+  968/969 = Spark de referência sem módulo Avro (`AVRO_NOT_LOADED`; com
+  `--jars` o spark-sql/spark-shell 4.3.0 dá UNRESOLVED_ROUTINE, não
+  conseguimos referência com módulo); 704 python_worker_logs (feature
+  desligada no Spark, função ausente no engine).

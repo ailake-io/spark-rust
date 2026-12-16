@@ -219,7 +219,11 @@ pub enum ConnectError {
 impl fmt::Display for ConnectError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Sql(error) => write!(formatter, "Spark SQL execution failed: {error}"),
+            Self::Sql(error) => write!(
+                formatter,
+                "Spark SQL execution failed: {}",
+                engine_sql::user_error_message(error)
+            ),
             Self::Arrow(error) => write!(formatter, "Arrow IPC encoding failed: {error}"),
             Self::UnsupportedPlan(reason) => {
                 write!(formatter, "Unsupported Spark Connect plan: {reason}")
