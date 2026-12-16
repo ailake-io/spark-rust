@@ -43,11 +43,25 @@ For several machines, Docker and Kubernetes see [deployment](deployment.md).
 
 Python UDFs, pandas UDFs, `mapInPandas`/`applyInPandas` and UDTFs run in
 Python worker processes, as in Spark. Point the server to a Python that has
-`pyarrow` and `pandas`:
+`pyarrow`, `pandas`, `cloudpickle` and `py4j`, plus whatever your functions
+import, and start it with `SPARK_HOME` set to the Spark 4.x distribution whose
+`python/` the clients use (the workers load PySpark from there):
 
 ```bash
+SPARK_HOME=/path/to/spark-4.3.0 \
 SPARK_RUST_PYTHON_EXECUTABLE=/path/to/venv/bin/python target/release/connect
 ```
+
+## Polars
+
+Polars works with spark-rust through Arrow, with no extra setup on the server:
+
+- `pl.from_arrow(df.toArrow())` brings a DataFrame to Polars, and
+  `spark.createDataFrame(pl_df.to_arrow())` sends one back;
+- `pl.read_delta` / `pl.scan_delta` read catalog tables straight from their
+  storage location, and spark-rust reads Delta and Parquet written by Polars;
+- Polars runs inside `mapInArrow` / `mapInPandas` when the workers' Python
+  has `polars` installed.
 
 ## SQL demo without a client
 
