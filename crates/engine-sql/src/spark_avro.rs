@@ -314,7 +314,9 @@ impl ScalarUDFImpl for FromAvroFunction {
             !matches!(t, DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::Null)
         }) {
             return Err(DataFusionError::Plan(format!(
-                "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"from_avro\" due to data type mismatch: The first parameter requires the \"BINARY\" type, however it has the type {input_type}."
+                // Spark 4.3.0 fails this type check inside the runtime
+                // replacement and reports it as an internal error.
+                "[INTERNAL_ERROR] Cannot resolve the runtime replaceable expression \"from_avro\". The replacement is unresolved: from_avro needs a BINARY input, got {input_type}. SQLSTATE: XX000"
             )));
         }
         let schema = constant_string(scalar_argument(&args, 1).as_ref(), "from_avro jsonFormatSchema")?;

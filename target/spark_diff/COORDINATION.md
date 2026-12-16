@@ -3032,3 +3032,6 @@ nenhuma implementação nem asserção de teste foi alterada por Codex.
   10 both_error, 1 error_class_mismatch; 573/574 funções**. Único restante:
   i=375 from_avro com entrada STRUCT — Spark 4.3.0 dá INTERNAL_ERROR (bug do
   Spark), engine dá DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE; não imitado.
+- Claude 2026-12-16: from_avro com entrada não-binária agora devolve
+  [INTERNAL_ERROR] como o Spark 4.3.0. Auditoria: **1263 match,
+  33 nondeterministic, 11 both_error, 0 divergências; 574/574 funções**.
