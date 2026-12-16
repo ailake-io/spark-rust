@@ -3507,6 +3507,45 @@ impl ConnectSession {
                 }
                 Ok(empty())
             }
+            CatalogStatement::ShowInCatalog { catalog, schema, pattern } => {
+                let state = self.sql.state_snapshot();
+                let provider = state.catalog_list().catalog(&catalog).ok_or_else(|| {
+                    ConnectError::UnsupportedPlan(format!(
+                        "[CATALOG_NOT_FOUND] The catalog `{catalog}` not found."
+                    ))
+                })?;
+                let names = match &schema {
+                    None => provider.schema_names(),
+                    Some(name) => provider
+                        .schema(name)
+                        .ok_or_else(|| catalog::schema_not_found(name))?
+                        .table_names(),
+                };
+                let mut names = match pattern {
+                    Some(pattern) => catalog::filter_pattern(&names, &pattern),
+                    None => names,
+                };
+                names.sort();
+                let rows = names.len();
+                match schema {
+                    None => Ok(RecordBatch::try_new(
+                        Arc::new(Schema::new(vec![Field::new("namespace", DataType::Utf8, false)])),
+                        vec![Arc::new(StringArray::from(names))],
+                    )?),
+                    Some(schema) => Ok(RecordBatch::try_new(
+                        Arc::new(Schema::new(vec![
+                            Field::new("namespace", DataType::Utf8, false),
+                            Field::new("tableName", DataType::Utf8, false),
+                            Field::new("isTemporary", DataType::Boolean, false),
+                        ])),
+                        vec![
+                            Arc::new(StringArray::from(vec![schema; rows])),
+                            Arc::new(StringArray::from(names)),
+                            Arc::new(datafusion::arrow::array::BooleanArray::from(vec![false; rows])),
+                        ],
+                    )?),
+                }
+            }
             CatalogStatement::ShowDatabases { pattern } => {
                 let names = self
                     .catalog

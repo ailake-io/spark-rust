@@ -24,7 +24,7 @@ use datafusion::prelude::SessionContext;
 use engine_sql::NativeSession;
 use futures_util::StreamExt;
 
-use crate::uc::{ColumnInfo, TableInfo, UnityCatalog};
+use crate::uc::{ColumnInfo, SchemaInfo, TableInfo, UnityCatalog};
 
 /// Where the metastore lives.
 #[derive(Clone)]
@@ -179,6 +179,54 @@ impl UcBackend {
                     None,
                 )
                 .map(drop),
+        }
+    }
+
+    pub fn create_schema(&self, info: SchemaInfo) -> Result<()> {
+        match self {
+            Self::Local(uc) => uc.create_schema(info).map(drop).map_err(uc_error),
+            Self::Remote { .. } => self
+                .call::<serde_json::Value>(
+                    reqwest::Method::POST,
+                    "/schemas".into(),
+                    Some(serde_json::to_value(info).map_err(uc_error)?),
+                )
+                .map(drop),
+        }
+    }
+
+    pub fn delete_schema(&self, full_name: &str, force: bool) -> Result<()> {
+        match self {
+            Self::Local(uc) => uc.delete_schema(full_name, force).map_err(uc_error),
+            Self::Remote { .. } => self
+                .call::<serde_json::Value>(
+                    reqwest::Method::DELETE,
+                    format!("/schemas/{}?force={force}", enc(&full_name)),
+                    None,
+                )
+                .map(drop),
+        }
+    }
+
+    /// `action` "create" (name = catalog) or "drop" (name = schema).
+    pub fn schema_allowed(&self, principal: &str, action: &str, name: &str) -> Result<bool> {
+        match self {
+            Self::Local(uc) => Ok(match action {
+                "create" => uc.can_create_schema(principal, name),
+                _ => uc.owns_schema(principal, name),
+            }),
+            Self::Remote { .. } => {
+                let v: serde_json::Value = self.call(
+                    reqwest::Method::GET,
+                    format!(
+                        "/effective-permissions/schema?principal={}&name={}&action={action}",
+                        enc(&principal),
+                        enc(&name)
+                    ),
+                    None,
+                )?;
+                Ok(v["allowed"].as_bool() == Some(true))
+            }
         }
     }
 
@@ -448,6 +496,43 @@ struct UcCatalog {
 }
 
 impl CatalogProvider for UcCatalog {
+    fn register_schema(
+        &self,
+        name: &str,
+        _schema: Arc<dyn SchemaProvider>,
+    ) -> Result<Option<Arc<dyn SchemaProvider>>> {
+        let mut owner = String::new();
+        if let Some(principal) = &self.principal {
+            if !self.backend.schema_allowed(principal, "create", &self.catalog)? {
+                return Err(DataFusionError::Plan(format!(
+                    "[INSUFFICIENT_PERMISSIONS] User '{principal}' does not have CREATE_SCHEMA on Catalog '{}'.",
+                    self.catalog
+                )));
+            }
+            owner = principal.clone();
+        }
+        self.backend.create_schema(SchemaInfo {
+            name: name.to_owned(),
+            catalog_name: self.catalog.clone(),
+            owner,
+            ..Default::default()
+        })?;
+        Ok(None)
+    }
+
+    fn deregister_schema(&self, name: &str, cascade: bool) -> Result<Option<Arc<dyn SchemaProvider>>> {
+        let full_name = format!("{}.{name}", self.catalog);
+        if let Some(principal) = &self.principal {
+            if !self.backend.schema_allowed(principal, "drop", &full_name)? {
+                return Err(DataFusionError::Plan(format!(
+                    "[INSUFFICIENT_PERMISSIONS] User '{principal}' does not own Schema '{full_name}'."
+                )));
+            }
+        }
+        let schema = self.schema(name);
+        self.backend.delete_schema(&full_name, cascade)?;
+        Ok(schema)
+    }
 
     fn schema_names(&self) -> Vec<String> {
         self.backend.schema_names(&self.catalog).unwrap_or_default()

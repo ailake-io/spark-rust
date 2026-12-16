@@ -98,6 +98,13 @@ fn effective_permissions(uc: UnityCatalog) -> Router {
         principal: String,
         schema: String,
     }
+    /// `action=create` with a catalog name, `action=drop` with a schema name.
+    #[derive(serde::Deserialize)]
+    struct SchemaAction {
+        principal: String,
+        name: String,
+        action: String,
+    }
     #[derive(serde::Deserialize)]
     struct Lineage {
         sources: Vec<String>,
@@ -120,6 +127,23 @@ fn effective_permissions(uc: UnityCatalog) -> Router {
                 async move {
                     uc.check_create_external_table(&q.principal, &q.schema, &q.location)
                         .map(|()| Json(json!({})))
+                }
+            }),
+        )
+        .route(
+            "/effective-permissions/schema",
+            get({
+                let uc = uc.clone();
+                move |Query(q): Query<SchemaAction>| {
+                    let uc = uc.clone();
+                    async move {
+                        let allowed = match q.action.as_str() {
+                            "create" => uc.can_create_schema(&q.principal, &q.name),
+                            "drop" => uc.owns_schema(&q.principal, &q.name),
+                            _ => false,
+                        };
+                        Json(json!({ "allowed": allowed }))
+                    }
                 }
             }),
         )

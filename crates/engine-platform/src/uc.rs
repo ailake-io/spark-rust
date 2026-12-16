@@ -841,6 +841,23 @@ impl UnityCatalog {
                     || self.holds(principal, "catalog", &catalog, "CREATE_TABLE")))
     }
 
+    /// Unity Catalog's rule for creating a schema: ownership of the catalog,
+    /// or USE_CATALOG and CREATE_SCHEMA on it.
+    pub fn can_create_schema(&self, principal: &str, catalog: &str) -> bool {
+        self.get_catalog(catalog).is_ok_and(|c| self.is_owner(principal, &c.owner))
+            || (self.holds(principal, "catalog", catalog, "USE_CATALOG")
+                && self.holds(principal, "catalog", catalog, "CREATE_SCHEMA"))
+    }
+
+    /// Whether `principal` owns the schema or its catalog (needed to drop it).
+    pub fn owns_schema(&self, principal: &str, schema: &str) -> bool {
+        let Ok(info) = self.get_schema(schema) else {
+            return false;
+        };
+        self.is_owner(principal, &info.owner)
+            || self.get_catalog(&info.catalog_name).is_ok_and(|c| self.is_owner(principal, &c.owner))
+    }
+
     /// Whether `principal` owns the table, its schema or its catalog (needed
     /// to drop it).
     pub fn owns_table(&self, principal: &str, table: &str) -> bool {

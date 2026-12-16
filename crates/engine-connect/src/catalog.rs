@@ -607,6 +607,13 @@ pub(crate) enum CatalogStatement {
     ShowDatabases {
         pattern: Option<String>,
     },
+    /// SHOW SCHEMAS / SHOW TABLES over another catalog (e.g. Unity Catalog):
+    /// `schema` None lists the catalog's schemas.
+    ShowInCatalog {
+        catalog: String,
+        schema: Option<String>,
+        pattern: Option<String>,
+    },
     ShowTables {
         database: Option<String>,
         pattern: Option<String>,
@@ -741,6 +748,10 @@ impl Parser {
 }
 
 /// Nome de banco aceito pelo catálogo de sessão: `db` ou `spark_catalog.db`.
+fn other_catalog(parts: &Option<Vec<String>>) -> bool {
+    matches!(parts.as_deref(), Some([catalog, _]) if catalog != "spark_catalog")
+}
+
 fn database_name(parts: Vec<String>) -> Option<String> {
     match parts.as_slice() {
         [name] => Some(name.clone()),
@@ -760,7 +771,13 @@ pub(crate) fn parse_catalog_statement(sql: &str) -> Option<Result<CatalogStateme
     const NAMESPACES: &[&str] = &["DATABASES", "SCHEMAS", "NAMESPACES"];
     let statement = if parser.keyword("CREATE") && parser.any_keyword(NAMESPACE) {
         let if_not_exists = parser.keywords(&["IF", "NOT", "EXISTS"]);
-        let name = parser.identifier().and_then(database_name);
+        let parts = parser.identifier();
+        // A schema of another catalog (e.g. Unity Catalog) is created by
+        // that catalog through the SQL engine.
+        if other_catalog(&parts) {
+            return None;
+        }
+        let name = parts.and_then(database_name);
         let mut comment = None;
         let mut location = None;
         loop {
@@ -789,7 +806,11 @@ pub(crate) fn parse_catalog_statement(sql: &str) -> Option<Result<CatalogStateme
         parser.keyword("DROP") && parser.any_keyword(NAMESPACE)
     } {
         let if_exists = parser.keywords(&["IF", "EXISTS"]);
-        let name = parser.identifier().and_then(database_name);
+        let parts = parser.identifier();
+        if other_catalog(&parts) {
+            return None;
+        }
+        let name = parts.and_then(database_name);
         let cascade = parser.keyword("CASCADE");
         if !cascade {
             parser.keyword("RESTRICT");
@@ -811,6 +832,20 @@ pub(crate) fn parse_catalog_statement(sql: &str) -> Option<Result<CatalogStateme
         parser.position = 0;
         parser.keyword("SHOW") && parser.any_keyword(NAMESPACES)
     } {
+        if parser.any_keyword(&["FROM", "IN"]) {
+            match parser.identifier().as_deref() {
+                Some([catalog]) if catalog != "spark_catalog" => {
+                    parser.keyword("LIKE");
+                    return Some(Ok(CatalogStatement::ShowInCatalog {
+                        catalog: catalog.clone(),
+                        schema: None,
+                        pattern: parser.text(),
+                    }));
+                }
+                Some([_]) => {}
+                _ => return Some(Err(syntax_error(sql))),
+            }
+        }
         parser.keyword("LIKE");
         let pattern = parser.text();
         Some(CatalogStatement::ShowDatabases { pattern })
@@ -819,7 +854,17 @@ pub(crate) fn parse_catalog_statement(sql: &str) -> Option<Result<CatalogStateme
         parser.keywords(&["SHOW", "TABLES"])
     } {
         let database = if parser.any_keyword(&["FROM", "IN"]) {
-            match parser.identifier().and_then(database_name) {
+            let parts = parser.identifier();
+            if let Some([catalog, schema]) = parts.as_deref().filter(|p| p.len() == 2 && p[0] != "spark_catalog") {
+                let (catalog, schema) = (catalog.clone(), schema.clone());
+                parser.keyword("LIKE");
+                return Some(Ok(CatalogStatement::ShowInCatalog {
+                    catalog,
+                    schema: Some(schema),
+                    pattern: parser.text(),
+                }));
+            }
+            match parts.and_then(database_name) {
                 Some(name) => Some(name),
                 None => return Some(Err(syntax_error(sql))),
             }

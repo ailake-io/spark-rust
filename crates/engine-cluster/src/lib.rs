@@ -387,7 +387,13 @@ impl ClusterView {
                     id: *id,
                     state: stage.variant_name().to_string(),
                     partitions,
-                    tasks_done: count(|s| matches!(s, Status::Successful(_))),
+                    // One task may run several partitions, so a finished
+                    // stage has done all of them whatever its task count.
+                    tasks_done: if matches!(stage, ExecutionStage::Successful(_)) {
+                        partitions
+                    } else {
+                        count(|s| matches!(s, Status::Successful(_))).min(partitions)
+                    },
                     tasks_running: count(|s| matches!(s, Status::Running(_))),
                     tasks_failed: count(|s| matches!(s, Status::Failed(_))),
                     output_rows: metrics.and_then(|m| m.first()).and_then(|m| m.output_rows()),
