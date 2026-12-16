@@ -5,6 +5,11 @@ use engine_sql::NativeSession;
 #[tokio::test]
 async fn make_timestamp_date_time_overload_stays_ltz_when_default_is_ntz() {
     let session = NativeSession::new();
+    // The LTZ type carries the session time zone; pin it so the test does
+    // not depend on the machine's TZ.
+    session
+        .set_spark_config("spark.sql.session.timeZone", "America/Sao_Paulo")
+        .expect("set session time zone");
     session
         .set_spark_config("spark.sql.timestampType", "TIMESTAMP_NTZ")
         .expect("set timestamp type");

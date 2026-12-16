@@ -18796,6 +18796,19 @@ impl NativeSession {
         let state_ref = self.context.state_ref();
         let mut state = state_ref.write();
         state.config_mut().options_mut().set(backend_key, value)?;
+        if key == "spark.sql.session.timeZone" {
+            // As DataFusion's own `SET`: functions whose return type
+            // depends on the time zone are rebuilt for the new one.
+            let options = state.config().options().clone();
+            let updated: Vec<_> = state
+                .scalar_functions()
+                .values()
+                .filter_map(|udf| udf.inner().with_updated_config(&options))
+                .collect();
+            for udf in updated {
+                state.register_udf(Arc::new(udf))?;
+            }
+        }
         if key == "spark.sql.ansi.enabled" {
             let ansi_enabled = state.config().options().execution.enable_ansi_mode;
             self.legacy_size_of_null.store(
