@@ -848,3 +848,113 @@ fn enc(value: &str) -> String {
         })
         .collect()
 }
+
+/// Analyzer rule of a restricted session (an ordinary user's): plans may
+/// only read Unity Catalog tables (or data already in memory), write
+/// through `INSERT` into Unity Catalog tables, and call the functions the
+/// session was created with. Anything else (path or local tables, COPY,
+/// DDL, statements, user-defined functions) is refused.
+#[derive(Debug)]
+pub struct RestrictedSessionRule {
+    /// (name, implementation type) of every built-in function.
+    builtins: std::collections::HashSet<(String, std::any::TypeId)>,
+}
+
+impl RestrictedSessionRule {
+    pub fn new(state: &datafusion::execution::SessionState) -> Self {
+        let mut builtins = std::collections::HashSet::new();
+        for (name, f) in state.scalar_functions() {
+            builtins.insert((name.clone(), impl_type(f.inner().as_ref())));
+        }
+        for (name, f) in state.aggregate_functions() {
+            builtins.insert((name.clone(), impl_type(f.inner().as_ref())));
+        }
+        for (name, f) in state.window_functions() {
+            builtins.insert((name.clone(), impl_type(f.inner().as_ref())));
+        }
+        Self { builtins }
+    }
+
+    fn builtin(&self, name: &str, kind: std::any::TypeId) -> Result<()> {
+        if self.builtins.contains(&(name.to_string(), kind)) {
+            Ok(())
+        } else {
+            Err(denied(format!("function {name} is not available to this user")))
+        }
+    }
+
+    fn check(&self, plan: &datafusion::logical_expr::LogicalPlan) -> Result<()> {
+        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+        use datafusion::logical_expr::expr::WindowFunctionDefinition;
+        use datafusion::logical_expr::LogicalPlan;
+        plan.apply_with_subqueries(|node| {
+            match node {
+                LogicalPlan::TableScan(scan) => {
+                    self.check_source(&datafusion::datasource::source_as_provider(&scan.source)?, &scan.table_name.to_string())?
+                }
+                LogicalPlan::Dml(dml) => {
+                    let target = datafusion::datasource::source_as_provider(&dml.target)?;
+                    if !(target.as_ref() as &dyn std::any::Any).is::<UcTable>() {
+                        return Err(denied(format!("{} is not a Unity Catalog table", dml.table_name)));
+                    }
+                }
+                LogicalPlan::Copy(_) | LogicalPlan::Ddl(_) | LogicalPlan::Statement(_) => {
+                    return Err(denied(format!("{} is not available to this user", node.display())));
+                }
+                _ => {}
+            }
+            node.apply_expressions(|expr| {
+                expr.apply(|e| {
+                    match e {
+                        Expr::ScalarFunction(f) => self.builtin(f.name(), impl_type(f.func.inner().as_ref()))?,
+                        Expr::AggregateFunction(f) => self.builtin(f.func.name(), impl_type(f.func.inner().as_ref()))?,
+                        Expr::WindowFunction(w) => match &w.fun {
+                            WindowFunctionDefinition::AggregateUDF(f) => self.builtin(f.name(), impl_type(f.inner().as_ref()))?,
+                            WindowFunctionDefinition::WindowUDF(f) => self.builtin(f.name(), impl_type(f.inner().as_ref()))?,
+                        },
+                        _ => {}
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+            })?;
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(())
+    }
+
+    fn check_source(&self, provider: &Arc<dyn TableProvider>, name: &str) -> Result<()> {
+        let any: &dyn std::any::Any = provider.as_ref();
+        if any.is::<UcTable>() || any.is::<datafusion::datasource::MemTable>() {
+            return Ok(());
+        }
+        if let Some(view) = any.downcast_ref::<datafusion::datasource::ViewTable>() {
+            return self.check(view.logical_plan());
+        }
+        log::debug!("restricted session refused {name}: {provider:?}");
+        Err(denied(format!("{name} is not a Unity Catalog table")))
+    }
+}
+
+/// The concrete type behind a function's trait object.
+fn impl_type(f: &dyn std::any::Any) -> std::any::TypeId {
+    f.type_id()
+}
+
+fn denied(message: String) -> DataFusionError {
+    DataFusionError::Plan(format!("[INSUFFICIENT_PERMISSIONS] {message}"))
+}
+
+impl datafusion::optimizer::AnalyzerRule for RestrictedSessionRule {
+    fn analyze(
+        &self,
+        plan: datafusion::logical_expr::LogicalPlan,
+        _config: &datafusion::config::ConfigOptions,
+    ) -> Result<datafusion::logical_expr::LogicalPlan> {
+        self.check(&plan)?;
+        Ok(plan)
+    }
+
+    fn name(&self) -> &str {
+        "spark_rust_restricted_session"
+    }
+}

@@ -3,11 +3,32 @@
 Os dois trabalham no mesmo checkout de `spark-rust`, em `develop`. Objetivo: auditoria
 diferencial contra o **Spark 4.3.0** sem que um mexa nos arquivos do outro.
 
-## Claude — 2026-12-15
+## Claude — 2026-12-15 (atualizado no fim do dia)
 
-- Agora: `e5b68af`/`f55e7d6` Avro/Protobuf nativos (spark_avro.rs, spark_protobuf.rs);
-  docs atualizadas. Próximo: texto remoto em streaming (lib.rs read_text_remote,
-  spark_object_store.rs), depois RDD shim (python/spark_rust_rdd.py) e failover.
+- Agora: nada em andamento. Próximo: re-rodar a comparação da auditoria (esperado: somem os
+  6 mismatches Avro/Protobuf de error_class), depois teste em nuvem real.
+- Feito hoje (todos em develop, docs EN/PT atualizadas):
+  - `e5b68af`/`f55e7d6` Avro/Protobuf nativos (spark_avro.rs, spark_protobuf.rs).
+  - `444a5fb`/`fc6024c` texto remoto em streaming (spark_object_store.rs TextLines, lib.rs
+    read_text_remote), sem teto de 1 GiB.
+  - `e546641` RDD shim: accumulators, partitionBy, sortBy distribuído (python/spark_rust_rdd.py).
+  - `79b9a39` failover de master com consulta sobrevivendo (vendor/ballista-core
+    distributed_query.rs, engine-cluster).
+  - UI de acompanhamento: detalhe/cancel de query, aba Sessions, logs de worker com mTLS
+    (engine-platform server.rs, ui.rs, worker_logs.rs; apps master/worker).
+  - Permissões (engine-platform uc.rs, uc_catalog.rs, server.rs, ui.rs; engine-connect
+    server.rs, lib.rs): grupos, usuários com token pessoal, perfis admin/writer/reader/custom,
+    troca de owner, row filters/column masks, aba Locations, sessões Connect restritas para
+    não administradores (allowlist proto/SQL/config + `RestrictedSessionRule` no analyzer),
+    escrita de DataFrame em tabelas UC (`insertInto`/`saveAsTable`/`writeTo`).
+- Tocado em arquivo compartilhado: `crates/engine-sql/src/lib.rs` só ganhou dois métodos em
+  `impl NativeSession` (`state_snapshot`, `add_analyzer_rule`); nada mais no engine-sql.
+- Codex: não mexer em engine-platform/{uc,uc_catalog,server,ui,worker_logs}.rs nem em
+  engine-connect/src/server.rs sem avisar aqui; em engine-connect/src/lib.rs, meus trechos são
+  `restricted_*`, `ConnectSession::{for_principal,restricted_command_ok,registered_catalog_table,
+  write_catalog_table}` e os ramos UC em `execute_save_table`/`execute_write_operation_v2`.
+- Suítes rodadas: engine-platform (lib + tests/platform), engine-connect `server::` e
+  `restricted_sql`; teste ao vivo de perfis com 30 casos (scratchpad, fora do repo).
 
 - `fed3f7e` em develop: todos os formatos + Iceberg gravam em object storage; ingestão,
   pipelines e UC `CREATE TABLE ... LOCATION` em buckets; INSERT sem linha UInt64.
@@ -2714,3 +2735,214 @@ Prioridades sugeridas: (1) temporal/intervalos (Codex); (2) último dígito kurt
   INVALID_PARAMETER_VALUE.PATTERN); stack tokio 16 MiB nos binários (stack
   overflow com mapInPandas aninhado); shim RDD python/spark_rust_rdd.py.
   Nada rodando.
+
+- Codex (2026-12-15): revisão solicitada do que falta para completar o projeto.
+  Leitura de código/docs/6 CSVs, sem build nem edição de runtime. Target 47 GB
+  (<100 GB); sem cargo/rustc/Claude/OpenCode visível. Arquivos modificados
+  engine-cluster/Cargo.toml, lib.rs, Cargo.lock e vendor/ballista-core
+  distributed_query/mod pertencem ao trabalho atual de failover; preservados.
+  Docs atuais confirmam cluster, object storage Delta/Iceberg, standby master
+  com flock e mTLS; não repetir gaps antigos que alegam inexistência disso.
+  Recomparação de snapshots (examples.spark_final2 + engine_latest17) com
+  compare.py atual: 1259 match, 34 nondeterministic, 3 both_error, 11
+  error_class_mismatch, 564/574 funções sem divergência. Snapshots são antigos
+  frente a Avro/Protobuf/regex recentes: precisa regenerar ambos antes de
+  concluir paridade atual. Não é teste do runtime de hoje.
+  Pendências confirmadas: fechar/validar failover em andamento (docs ainda
+  dizem que consultas em execução se perdem); RDD shim sem checkpoint,
+  mapPartitionsWithIndex e formatos Hadoop, cache/persist no-op, zipWithIndex
+  no driver, acumuladores não atualizados por take/toDF/saveAsTextFile;
+  streaming Scala foreach e listeners rejeitados; fontes locais limitadas
+  a rate/file/table snapshot; LateralJoin correlacionado/plan-id pendente.
+  Avro: reader schema avroSchema ausente e nullability de literal altera
+  bytes de to_avro sem schema; Protobuf sem classe Java, grupos wire sem
+  suporte e opções limitadas. Confirmar também durabilidade/retomada de
+  streaming após falha, ML/GraphX distribuídos, bordas numéricas/imagens
+  e carga em cluster por evidência atual, sem promover implementação a
+  compatibilidade total. Não há .github/workflows neste checkout.
+  Matrizes antigas misturam audit_verified com audit_pending: 37+9 linhas
+  DataFrame pendentes, RDD 49 sem evidência+20 auditorias+7 ausências,
+  SQL Connect 60 unverified e 38 frontend_unverified (inclui mean);
+  esses números são pendências documentais, não confirmação de falha atual.
+  Atualização durante a revisão: failover foi commitado por outro agente
+  em 79b9a39 (Resubmit read queries on the new leader after a master failover);
+  docs de implantação também mudaram. Portanto implementação já commitada,
+  restando conferir evidência de teste real de troca de master sob carga.
+
+## Codex — revisão das pendências versus código (2026-12-15)
+Pedido: não modificar implementação; conferir itens anteriores e atualizar apenas este arquivo.
+Base: HEAD 79b9a39; somente COORDINATION.md estava modificado e continua sendo o único arquivo alterado nesta rodada.
+
+### Corrigido: documentação antiga / recursos já implementados
+- Failover: NÃO está faltando implementação nem toda validação. O commit
+  79b9a39 registra teste real com dois masters, storage compartilhado, worker
+  supervisionado e kill -9 do líder durante consulta, com resultado correto
+  via standby e consultas seguintes no novo líder. Há teste focal no módulo
+  failover_test de engine-cluster/src/lib.rs. Evidência de execução = relato
+  no commit, não nova execução Codex. Limites reais: retry só para leitura,
+  antes de entregar o primeiro batch; DML/COPY/DDL não são reenviados e não há
+  retomada transparente depois de resultados parciais (failover_stream em
+  vendor/ballista-core/src/execution_plans/distributed_query.rs).
+- CDC changes(): JÁ implementado em batch e streaming Delta CDF, com relato
+  e2e insert/delete por versão e polling após append. Commit 6b5c7cb;
+  streaming.rs possui SourceKind::Cdc e read_delta_cdf com last_version.
+  A lista anterior de fontes limitada a rate/file/table estava incompleta.
+- foreach/foreachBatch Python: JÁ implementados (7968efe), com execução por
+  worker e spawn_blocking; não continuar listando como ausentes.
+- Processadores stateful Python: applyInPandasWithState e
+  transformWithStateInPandas existem; TWS usa snapshots em memória por grupo
+  (239a2e7) e tem relato e2e no histórico acima.
+- MLCommand: não falta integração Connect como um todo. ml_command.rs
+  implementa Fit/Transform/Write/Read/Evaluate/Fetch, vários estimators e
+  transformers. CSV ML contém frases antigas negando a integração seguidas
+  de notas posteriores comprovando-a; contar todas as 143 linhas como
+  funcionalidades ausentes é incorreto. PIC também ganhou persistência e
+  tratamento como Transformer (histórico Build de 13-14/12).
+- Cluster, Delta/Iceberg em object storage, HA standby, mTLS, notebook jobs,
+  JVM legado e shim RDD já existem. Notas antigas alegando ausência são
+  superadas pelos commits e docs atuais.
+
+### Pendências/limites confirmados na implementação atual
+- RDD shim python/spark_rust_rdd.py: cache/persist/unpersist são no-op;
+  zipWithIndex faz collect no driver; getNumPartitions devolve 1 fixo;
+  mapPartitionsWithIndex, checkpoint e I/O Hadoop não são cobertos.
+  Acumuladores: take não aplica updates no caminho normal (pode fazer collect
+  no fallback); toDF/saveAsTextFile descartam as linhas de atualização.
+  Estes limites são do shim Python; não equivalem à ausência do cluster
+  DataFrame nem de todas as operações do crate engine-rdd.
+- Streaming: Scala foreach/foreachBatch e listeners rejeitados explicitamente
+  em streaming.rs. Trigger Continuous/RealTime é mapeado para execução sem
+  intervalo específico, não para um runtime contínuo equivalente ao Spark.
+  Estado/offsets e snapshots atuais são mantidos em memória; não localizado
+  mecanismo de restore de checkpoint durável nesse runtime. Portanto
+  recuperação após reinício não está comprovada nem implementada ali como
+  checkpoint Structured Streaming completo.
+- Connect: LateralJoin correlacionado e condições ambíguas que dependem de
+  plan-id continuam com UnsupportedPlan em lib.rs. sameSemantics usa igualdade
+  estrutural DataFusion e semanticHash usa DefaultHasher do plano; não
+  reproduzem canonicalização/hash Catalyst (server.rs).
+- ML: execute_ml_fit em ml_command.rs coleta batches do dataset e chama os
+  cores locais fit; treino distribuído completo não existe nesse caminho.
+  GraphX: engine-graph continua single-process. Cache/lineage/checkpoint
+  locais existem; não confundir esses recursos com execução/checkpoint JVM
+  distribuídos. Não afirmar que toda persistência ML falta: há inúmeros
+  modelos com fixtures e roundtrip Spark registrados.
+- Avro/Protobuf: limites descritos em docs/en/compatibility.md confirmados
+  no código: from_avro aceita mode e datetimeRebaseMode, rejeita avroSchema;
+  to_avro sem schema tem diferença de nullability de literais. Protobuf
+  depende de descriptor, não classe Java; grupos wire são rejeitados e o
+  conjunto de opções é limitado. recursive.fields.max.depth aparece aceito
+  mas sem implementação de profundidade configurável; schemas recursivos
+  continuam rejeitados por validação.
+- YCCK bit-exact: ainda há fórmula gamma ajustada e IDCT float no decoder;
+  fixtures/probes existentes mostram aproximação, não igualdade universal.
+  Não faltam suporte a YCCK nem testes básicos de imagem.
+
+### Evidência ainda desatualizada ou insuficiente
+- Auditoria completa: o último engine_latest17 é de 14/12 e o Spark final2
+  de 13/12. O comparador foi endurecido depois; 11 error_class_mismatch
+  nesses snapshots não comprovam 11 bugs atuais. Avro/Protobuf e correções
+  regex vieram depois; há conferência focal registrada com pacotes oficiais.
+  Falta snapshot completo novo no HEAD e ambos os lados com mesmo ambiente.
+- CI: não localizados .github/workflows, GitLab/Jenkins ou pipeline equivalente
+  versionado no checkout. Há muitos testes e fixtures e relatos de execução;
+  ausência de CI no repo não significa ausência de testes nem prova que não
+  existe automação externa. Pipeline externo não verificado nesta revisão.
+- CSVs: os números 37+9 DataFrame, RDD 49+20+7 e SQL wrappers pendentes são
+  rótulos antigos/escopos diferentes; NÃO tratá-los como contagem confirmada
+  de falhas atuais. Reconciliar cada linha com código/teste mais novo.
+
+Validação desta rodada: leitura de código, commits, fixtures e histórico;
+nenhum teste/build executado e nenhum arquivo de implementação modificado.
+Usuário orientou usar Docker se testes forem necessários. docker ps nesta
+sessão não acessou /var/run/docker.sock (permission denied); não houve
+solicitação de escalonamento, pois as conclusões acima não exigiram execução.
+Relatos e2e de outros agentes são identificados como relatos, não testes
+repetidos por Codex. Target permanece 47 GB (<100 GB).
+
+## Codex — reprodução em testes Docker das limitações (2026-12-15)
+Pedido: conferir em testes os seis grupos de limitações, sem editar código.
+HEAD 79b9a39. Container temporário spark-rust-codex-verify baseado na imagem
+spark-rust:local, workspace somente leitura (target gravável), 3 CPUs/4 GiB.
+Dependências de teste instaladas apenas no container: compilador, venv,
+pyspark-client 4.3.0, pandas/pyarrow/cloudpickle. O cliente emitiu warning
+sobre pandas >=3; sondas/asserts reportados abaixo concluíram. Sem Spark JVM
+referência novo: bytes de referência são os fixtures/comentários dos testes.
+Servidor: target/debug/connect do checkout, porta privada 15992 dentro do
+container; segunda instância isolada 15993 no teste de reinício. Nenhuma
+porta publicada no host. Container removido após conclusão. Target 47 GB.
+
+Resultados efetivamente executados:
+1. RDD: python/test_spark_rust_rdd.py terminou com exit 0 e `RDD OK`.
+   Sondas adicionais reais contra Connect:
+   - parallelize(range(12),3).glom() => tamanhos [4,4,4], mas
+     getNumPartitions() => 1: limite reproduzido.
+   - RDD map com acumulador + cache, dois collect: contador 5 e depois 10;
+     cache não evitou recomputação: limite reproduzido.
+   - checkpoint/mapPartitionsWithIndex/saveAsHadoopFile/saveAsNewAPIHadoopFile
+     ausentes via hasattr no shim. Não confundir com o crate Rust engine-rdd.
+   - zipWithIndex acionou collect substituído por sentinela somente na sonda;
+     exceção PROBE_collect_called_on_driver confirmou o caminho no driver.
+2. Streaming:
+   - comando protobuf com foreach_batch.scala_function => UNIMPLEMENTED,
+     mensagem explicitando que apenas Python foreachBatch/foreach é suportado.
+   - addListener não levantou exceção síncrona, mas emitiu warning de falha
+     UNIMPLEMENTED e listener não adicionado: registrar como falha, não sucesso.
+   - readStream text -> memory, availableNow, checkpointLocation fixo: ao
+     reabrir a query, a linha `one` reapareceu e nenhum diretório de checkpoint
+     foi criado. Teste adicional matou o processo Connect e iniciou outro:
+     a segunda execução releu `one`, gerou outro query_id e novamente não
+     criou checkpoint. Retomada durável por checkpoint não funcionou nesse
+     cenário. Isto não é teste de todos os sinks/fontes nem de exactly-once.
+3. Connect:
+   - filtros equivalentes id > 1 e 1 < id sobre range(5): sameSemantics=False.
+     Demonstra limitação de equivalência estrutural; não foi iniciado Spark
+     JVM para comparar o hash Catalyst nesta rodada.
+   - lateralJoin com referência externa l.id.outer() => UNIMPLEMENTED,
+     mensagem pedindo resolução de plan-reference correlacionada.
+4. ML/GraphX:
+   - cargo test --offline --locked -j 2 -p engine-ml --test smoke dataframe_ml
+     passou: dataframe_ml_pipeline_end_to_end, 1/1.
+   - cargo test --offline --locked -j 2 -p engine-graph --test smoke passou
+     18/18, incluindo checkpoint/lineage/cache/algoritmos locais.
+   - Estes testes provam comportamento local. Não validam treino/GraphX
+     distribuídos; a conclusão de execução local continua sustentada pela
+     coleta explícita de batches antes de fit e pela implementação de grafo
+     single-process, não por um teste multiworker negativo que não foi feito.
+5. Avro/Protobuf/YCCK:
+   - SQL Avro literal struct => 0002000278; com schema explícito não nulável
+     => 020278 (referência Spark registrada no teste existente).
+   - from_avro(...,map('avroSchema',...)) rejeitou opção avroschema.
+   - roundtrip Avro scalar int e union explícita => 42 em ambos. Uma sonda
+     inicial usou reader union para bytes scalar sem branch e retornou NULL;
+     corrigida a premissa, não é classificada como bug do motor.
+   - from_protobuf com fixture Person e bytes 1007 => JSON esperado
+     {"id":7,"emails":[],"scores":{},"lucky":[]}; sonda passou.
+   - from_protobuf sem descriptor/classe Java rejeitado; opção desconhecida
+     rejeitada; descriptor Node recursivo com recursive.fields.max.depth=2
+     ainda rejeitado com RECURSIVE_PROTOBUF_SCHEMA. Limites reproduzidos.
+   - cargo test --offline --locked -j 2 -p engine-ml --test smoke jpeg_ycck
+     passou 3/3. Fixture completo: median=1 p95=10 max=22 por canal.
+     Os testes aceitam tolerância; passam sem comprovar igualdade bit-exact.
+     Grupos Protobuf wire e todas as demais opções não foram exercitados.
+6. Failover:
+   - teste existente failover_stream_resubmits_reads_on_a_new_leader passou
+     1/1 no Docker: leitura reenviada, escrita não reenviada, mesmo líder
+     retorna erro.
+   - harness Rust temporário ligado ao ballista_core compilado do checkout:
+     entregou um RecordBatch e depois erro; observou exatamente 1 tentativa,
+     erro propagado, stream encerrado. PARTIAL_RESULT_NO_RETRY_CONFIRMED.
+   - Não houve nova interrupção de master em cluster nesta rodada; o teste
+     real kill -9 com dois masters continua sendo evidência do commit 79b9a39.
+
+Sondas criadas somente em /tmp, não adicionadas à implementação/suíte.
+Resultados de sondas de API em /tmp/spark-rust-gap-probe-results.json;
+streaming_listener no JSON diz OBSERVED/null porque o cliente usa warning:
+prevalece a conclusão de rejeição registrada acima. Os testes de SQL foram
+sondas Connect com asserts/erros esperados, não execução das suítes Rust
+native_sql_avro_compat/native_sql_protobuf_compat completas. Nenhum arquivo
+versionado além deste COORDINATION.md foi modificado por Codex.
+
+- Codex (2026-12-15 20:55 BRT): auditoria ampla de testes autorizada pelo usuário. Snapshot congelado em /tmp/spark-rust-audit-20261215-BXZyHc/source, HEAD f0be804 (hash completo em results/head.txt), incluindo alterações locais de entrada. Não editará implementação; Docker isolado, target separado e limite monitorado <100 GB. Relatório detalhado será publicado em docs/pt/auditoria-testes-2026-12-15.md; coordenação atualizada ao terminar.
+
+- Codex (auditoria ampla, andamento): 173/452 alvos concluídos; 597 casos aprovados. Única falha inicial: native_sql_make_timestamp_compat assume America/Sao_Paulo sem definir timezone; Docker TZ=UTC retorna UTC. Repetição focal com TZ=America/Sao_Paulo passou 1/1. Classificação: teste dependente do ambiente, sem bug do motor confirmado. Relatório atualizado em docs/pt/auditoria-testes-2026-12-15.md. Código preservado; builds/logs no Docker snapshot /tmp/spark-rust-audit-20261215-BXZyHc.

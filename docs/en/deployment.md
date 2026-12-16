@@ -133,6 +133,12 @@ The lock needs a filesystem with working `flock` (local disks, NFSv4).
 - Java/Scala UDFs sent to workers are HMAC-signed with
   `SPARK_RUST_CLUSTER_SECRET` (or `SPARK_RUST_TOKEN`); without a secret the
   cluster refuses them.
+- Users: give people their own token (Users tab) with a profile instead of
+  sharing `SPARK_RUST_TOKEN`. Non-administrators get restricted Spark
+  Connect sessions (no UDFs, file paths or artifacts), so only
+  administrators can run code next to the server's credentials; set
+  `SPARK_RUST_UC_URL` and `SPARK_RUST_UC_TOKEN` on the Connect server so it
+  can check user tokens. See [platform](platform.md#users-profiles-and-access).
 - Workers serve their recent log lines to the master on their port + 2
   (`--log-port`): with `SPARK_RUST_CLUSTER_TLS_*` over mutual TLS (only
   holders of a certificate signed by the cluster CA can read them; no token

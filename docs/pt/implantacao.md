@@ -136,6 +136,12 @@ local, NFSv4).
 - UDFs Java/Scala enviadas aos workers são assinadas (HMAC) com
   `SPARK_RUST_CLUSTER_SECRET` (ou `SPARK_RUST_TOKEN`); sem segredo o cluster
   as recusa.
+- Usuários: dê a cada pessoa um token próprio (aba Users) com um perfil, em
+  vez de compartilhar o `SPARK_RUST_TOKEN`. Quem não é administrador recebe
+  sessões Spark Connect restritas (sem UDFs, paths ou artefatos), então só
+  administradores rodam código junto das credenciais do servidor; defina
+  `SPARK_RUST_UC_URL` e `SPARK_RUST_UC_TOKEN` no servidor Connect para ele
+  validar os tokens. Veja [plataforma](plataforma.md#usuários-perfis-e-acesso).
 - Os workers servem as linhas de log recentes ao master na porta + 2
   (`--log-port`): com `SPARK_RUST_CLUSTER_TLS_*`, por TLS mútuo (só quem
   tem certificado assinado pela CA do cluster lê; nenhum token é enviado);

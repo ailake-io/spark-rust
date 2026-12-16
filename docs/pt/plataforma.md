@@ -126,18 +126,65 @@ contorna o catálogo, então mantenha o storage das tabelas fora do alcance
 dos usuários. A aba Locations lista, cria e apaga external
 locations e edita owner e grants delas.
 
-Usuários: a aba Users (ou `POST /api/2.1/unity-catalog/users/{nome}/token`,
-corpo `{"admin": bool}`) cria um usuário ou gera um novo token pessoal; o
-token aparece uma vez e só o SHA-256 dele é guardado. O token do usuário
-vale onde o token da plataforma vale; `GET .../users/me` mostra quem você é
-e seus grupos. Quem não é administrador usa o token no Spark Connect, onde os
-grants dele valem; na UI e nas APIs REST só pode chamar `users/me`. Com `SPARK_RUST_UC_URL` (ou `SPARK_RUST_UC_DIR`), o servidor
-Spark Connect aceita o token de um usuário marcado como administrador além do `SPARK_RUST_TOKEN`
-(`sc://host:15002/;token=srpat-…`) e confere os grants desse usuário,
-inclusive os dados aos grupos dele; sessões de usuários diferentes ficam
-separadas. Usuários comuns são recusados por enquanto: uma sessão Connect roda UDFs
-Python e JVM e lê paths no servidor, então não é sandbox; até as sessões
-serem isoladas, dê acesso a não administradores por pipelines e jobs. O token é revalidado no Unity Catalog a cada 30 segundos no
-máximo, então um token trocado ou apagado pode valer por até 30 segundos. O token
-da plataforma (`--token`) é sempre administrador; sem ele, só loopback é
-servido e quem chama sem bearer é administrador.
+### Usuários, perfis e acesso
+
+Usuários entram com um token pessoal: a aba Users (ou
+`POST /api/2.1/unity-catalog/users/{nome}/token`) cria o usuário ou gera um
+novo token; o token aparece uma vez e só o SHA-256 dele é guardado.
+`GET .../users/me` mostra quem você é e seus grupos. Cada usuário tem um
+perfil, escolhido na aba Users ou com `PATCH .../users/{nome}` e
+`{"profile": "admin" | "writer" | "reader" | "custom"}`:
+
+| Perfil | O que é | Sessão Spark Connect |
+|---|---|---|
+| `admin` | flag de administrador do usuário | sem restrição: UDFs, paths, artefatos, qualquer config |
+| `writer` | membro do grupo `writers` | restrita |
+| `reader` | membro do grupo `readers` | restrita |
+| `custom` | só os grants e grupos que você der | restrita |
+
+Um metastore novo cria `readers` (USE_CATALOG, USE_SCHEMA, SELECT no
+catálogo `main`) e `writers` (o mesmo mais MODIFY); mude os grants deles na
+aba Access como os de qualquer grupo. Quem decide tudo continua sendo
+grants, propriedade, row filters e column masks; o perfil só define o grupo
+e a flag de administrador.
+
+Sessões restritas não rodam código do usuário e só tocam tabelas do Unity
+Catalog:
+
+- relações: SQL, `spark.table`/`read.table` e operações relacionais de
+  DataFrame (select, filter, join, agregação, janela, sort, union,
+  `createDataFrame`, `range`, views temporárias, `describe`/`summary`, …);
+  sem `mapInPandas`/`applyInPandas`/`cogroup`, ML, leitura de arquivos ou
+  artefatos em cache;
+- SQL: exatamente uma consulta, ou um `INSERT INTO`/`INSERT OVERWRITE` em
+  tabela (com parser, não por palavra-chave); sem DDL, `SET`, `ADD JAR`,
+  `INSERT … DIRECTORY` ou vários comandos;
+- todo plano: só lê tabelas do Unity Catalog (ou linhas já em memória, como
+  `createDataFrame`), só escreve em tabelas do Unity Catalog, só usa as
+  funções embutidas com que a sessão começou (nada de funções Python, JVM
+  ou outras definidas pelo usuário), sem `COPY`, DDL ou statements;
+- escrita: `INSERT`, `insertInto`, `saveAsTable` (append/overwrite) e
+  `writeTo(...).append()` em tabelas `catalogo.schema.tabela` existentes
+  (exige MODIFY); sem paths, opções de path ou tabelas novas;
+- configs: só `spark.sql.session.timeZone`, `spark.sql.ansi.enabled`,
+  `spark.sql.shuffle.partitions`, `spark.sql.caseSensitive`,
+  `spark.sql.execution.arrow.pyspark.enabled` e
+  `spark.sql.repl.eagerEval.*`; sem artefatos.
+
+Recusas são erros `[INSUFFICIENT_PERMISSIONS]`. O que passar disso (UDFs,
+arquivos, tabelas novas) é para administradores, ou para pipelines e jobs
+de administradores.
+
+O servidor Spark Connect aceita tokens de usuário quando `SPARK_RUST_UC_URL`
+(ou `SPARK_RUST_UC_DIR`) está definido, além do `SPARK_RUST_TOKEN`
+(`sc://host:15002/;token=srpat-…`); sessões de usuários diferentes ficam
+separadas. O token é revalidado no Unity Catalog a cada 30 segundos no
+máximo, então um token trocado ou apagado, ou uma mudança de perfil, pode
+levar até 30 segundos para valer (mudança de perfil vale para sessões
+novas). Na UI e nas APIs REST, quem não é administrador só pode chamar
+`users/me`. O token da plataforma (`--token`) é sempre administrador; sem
+ele, só loopback é servido e quem chama sem bearer é administrador.
+
+Escritas de DataFrame em tabelas do Unity Catalog (`insertInto`,
+`saveAsTable`, `writeTo`) funcionam em qualquer sessão; rodam como SQL,
+então grants e policies da tabela valem.

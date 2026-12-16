@@ -44,7 +44,10 @@ spark = SparkSession.builder.remote("sc://localhost:15002").getOrCreate()
   → [DuckDB and DuckLake](docs/en/duckdb.md)
 - **Cluster**: master + workers (Apache Ballista), Arrow Flight shuffle,
   Docker Compose and Kubernetes manifests; no YARN, Hadoop or ZooKeeper.
-- **Platform**: Unity Catalog with grants and lineage, Lakeflow-style
+- **Platform**: Unity Catalog with grants, groups, owners, row filters,
+  column masks and lineage; users with personal access tokens and
+  admin / writer / reader profiles (restricted Spark Connect sessions for
+  non-administrators); Lakeflow-style
   declarative pipelines with expectations and CDC, jobs with DAGs, retries
   and cron, managed incremental ingestion, and a web UI.
   → [platform](docs/en/platform.md)

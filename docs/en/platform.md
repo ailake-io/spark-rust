@@ -123,20 +123,65 @@ predicates only see masked values. Reading the table's files directly by
 path bypasses the catalog, so keep table storage out of users' reach. The Locations tab lists, creates and
 deletes external locations and edits their owner and grants.
 
-Users: the Users tab (or `POST /api/2.1/unity-catalog/users/{name}/token`,
-body `{"admin": bool}`) creates a user or rotates its personal access token;
-the token is shown once and only its SHA-256 is stored. A user's token
-works wherever the platform token does; `GET .../users/me` shows who you
-are and your groups. Users who are not administrators use their token with Spark Connect,
-where their grants apply; in the UI and REST APIs they can only call
-`users/me`. With `SPARK_RUST_UC_URL` (or `SPARK_RUST_UC_DIR`) set, the Spark
-Connect server accepts the token of a user marked administrator besides `SPARK_RUST_TOKEN`
-(`sc://host:15002/;token=srpat-…`) and checks that user's grants, including
-those given to their groups; sessions of different users are kept apart. Ordinary users are refused for now: a Connect session can run Python and
-JVM UDFs and read paths on the server, so it is no sandbox; until sessions
-are isolated, give non-administrators access through administrators'
+### Users, profiles and access
+
+Users sign in with a personal access token: the Users tab (or
+`POST /api/2.1/unity-catalog/users/{name}/token`) creates a user or rotates
+its token; the token is shown once and only its SHA-256 is stored.
+`GET .../users/me` shows who you are and your groups. Each user has a
+profile, chosen in the Users tab or with `PATCH .../users/{name}` and
+`{"profile": "admin" | "writer" | "reader" | "custom"}`:
+
+| Profile | What it is | Spark Connect session |
+|---|---|---|
+| `admin` | the user's administrator flag | unrestricted: UDFs, file paths, artifacts, every config |
+| `writer` | member of the `writers` group | restricted |
+| `reader` | member of the `readers` group | restricted |
+| `custom` | only the grants and groups you give it | restricted |
+
+A new metastore creates `readers` (USE_CATALOG, USE_SCHEMA, SELECT on
+catalog `main`) and `writers` (the same plus MODIFY); change their grants in
+the Access tab like any group's. Everything is still decided by grants,
+ownership, row filters and column masks; profiles only set the group and
+the administrator flag.
+
+Restricted sessions run no user code and touch nothing but Unity Catalog
+tables:
+
+- relations: SQL, `spark.table`/`read.table`, and relational DataFrame
+  operations (select, filter, join, aggregate, window, sort, union,
+  `createDataFrame`, `range`, temporary views, `describe`/`summary`, …);
+  no `mapInPandas`/`applyInPandas`/`cogroup`, ML, file reads or cached
+  artifacts;
+- SQL: exactly one query, or one `INSERT INTO`/`INSERT OVERWRITE` into a
+  table (parsed, not keyword-matched); no DDL, `SET`, `ADD JAR`,
+  `INSERT … DIRECTORY` or multiple statements;
+- every plan: scans only of Unity Catalog tables (or rows already in
+  memory, such as `createDataFrame`), writes only into Unity Catalog tables,
+  only the built-in functions the session started with (no Python, JVM or
+  other user-defined functions), no `COPY`, DDL or statements;
+- writes: `INSERT`, `insertInto`, `saveAsTable` (append/overwrite) and
+  `writeTo(...).append()` into existing `catalog.schema.table` tables (MODIFY
+  required); no paths, path options or new tables;
+- configs: only `spark.sql.session.timeZone`, `spark.sql.ansi.enabled`,
+  `spark.sql.shuffle.partitions`, `spark.sql.caseSensitive`,
+  `spark.sql.execution.arrow.pyspark.enabled` and
+  `spark.sql.repl.eagerEval.*`; no artifacts.
+
+Refusals are `[INSUFFICIENT_PERMISSIONS]` errors. Anything beyond this
+(UDFs, files, new tables) is for administrators, or for administrators'
 pipelines and jobs.
-Tokens are checked against Unity Catalog at most every 30 seconds, so a
-rotated or deleted token can keep working for up to 30 seconds. The platform token (`--token`) is always an administrator;
-without one, only loopback is served and callers without a bearer are
-administrators.
+
+The Spark Connect server accepts user tokens when `SPARK_RUST_UC_URL` (or
+`SPARK_RUST_UC_DIR`) is set, besides `SPARK_RUST_TOKEN`
+(`sc://host:15002/;token=srpat-…`); sessions of different users are kept
+apart. Tokens are checked against Unity Catalog at most every 30 seconds, so
+a rotated or deleted token, or a profile change, can take up to 30 seconds
+to apply (a profile change applies to new sessions). In the UI and REST
+APIs, users who are not administrators can only call `users/me`. The
+platform token (`--token`) is always an administrator; without one, only
+loopback is served and callers without a bearer are administrators.
+
+DataFrame writes into Unity Catalog tables (`insertInto`, `saveAsTable`,
+`writeTo`) work for every session; they run as SQL, so grants and the
+table's policies apply.

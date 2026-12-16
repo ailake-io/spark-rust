@@ -247,6 +247,9 @@ impl From<datafusion::arrow::error::ArrowError> for ConnectError {
 #[derive(Clone)]
 pub struct ConnectSession {
     sql: NativeSession,
+    /// An ordinary user's session: only relational work on Unity Catalog
+    /// tables (see [`ConnectSession::for_principal`]).
+    restricted: bool,
     cached_relations: Arc<RwLock<Vec<(proto::Relation, CachedRelation)>>>,
     cached_remote_relations: Arc<RwLock<HashMap<String, CachedRelation>>>,
     checkpoint_directory: Arc<RwLock<Option<PathBuf>>>,
@@ -467,6 +470,80 @@ fn parse_iso8601_or_epoch_ms(text: &str) -> Option<i64> {
     Some(((days * 86400 + hour * 3600 + minute * 60 + second) * 1000) + millis - offset_ms)
 }
 
+struct CatalogTarget {
+    /// Quoted `catalog.schema.table`.
+    quoted: String,
+    exists: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CatalogWrite {
+    Append,
+    Overwrite,
+    Create,
+}
+
+fn table_exists(name: &str) -> ConnectError {
+    ConnectError::UnsupportedPlan(format!(
+        "[TABLE_OR_VIEW_ALREADY_EXISTS] Cannot create table or view {name} because it already exists."
+    ))
+}
+
+fn table_not_found(name: &str) -> ConnectError {
+    ConnectError::UnsupportedPlan(format!(
+        "[TABLE_OR_VIEW_NOT_FOUND] The table or view {name} cannot be found."
+    ))
+}
+
+fn restricted_error(what: &str) -> ConnectError {
+    ConnectError::UnsupportedPlan(format!(
+        "[INSUFFICIENT_PERMISSIONS] {what} is not available to this user; ask an administrator"
+    ))
+}
+
+/// Relations a restricted session may use: relational operators over
+/// catalog tables and client-sent rows. No user code (map/apply
+/// functions, ML), no path reads, no cached artifacts.
+fn restricted_relation_ok(relation: &proto::Relation) -> Result<(), ConnectError> {
+    use proto::relation::RelType as R;
+    match relation.rel_type.as_ref() {
+        Some(R::Read(read)) => match read.read_type {
+            Some(proto::read::ReadType::NamedTable(_)) => Ok(()),
+            _ => Err(restricted_error("reading files")),
+        },
+        Some(
+            R::Sql(_) | R::Project(_) | R::Filter(_) | R::Join(_) | R::SetOp(_) | R::Sort(_)
+            | R::Limit(_) | R::Aggregate(_) | R::LocalRelation(_) | R::Sample(_) | R::Offset(_)
+            | R::Deduplicate(_) | R::Range(_) | R::SubqueryAlias(_) | R::Repartition(_) | R::ToDf(_)
+            | R::WithColumnsRenamed(_) | R::ShowString(_) | R::Drop(_) | R::Tail(_)
+            | R::WithColumns(_) | R::Hint(_) | R::Unpivot(_) | R::ToSchema(_)
+            | R::RepartitionByExpression(_) | R::Describe(_) | R::Summary(_) | R::Crosstab(_)
+            | R::Cov(_) | R::Corr(_) | R::ApproxQuantile(_) | R::FreqItems(_) | R::SampleBy(_)
+            | R::DropNa(_) | R::FillNa(_) | R::Replace(_) | R::Transpose(_) | R::WithRelations(_)
+            | R::LateralJoin(_),
+        ) => Ok(()),
+        _ => Err(restricted_error("this operation")),
+    }
+}
+
+/// SQL a restricted session may run: exactly one query, or one `INSERT`
+/// into a table (functions and tables are then checked by the session's
+/// analyzer rule). DDL runs before the analyzer, so everything else
+/// (and anything that does not parse) is refused here.
+fn restricted_sql_ok(sql: &str) -> bool {
+    use datafusion::sql::sqlparser::ast::{Statement, TableObject};
+    use datafusion::sql::sqlparser::dialect::HiveDialect;
+    use datafusion::sql::sqlparser::parser::Parser;
+    let Ok(statements) = Parser::parse_sql(&HiveDialect {}, sql) else {
+        return false;
+    };
+    match statements.as_slice() {
+        [Statement::Query(_)] => true,
+        [Statement::Insert(insert)] => matches!(insert.table, TableObject::TableName(_)),
+        _ => false,
+    }
+}
+
 /// `SPARK_RUST_MASTER=sr://host:7077` (like `spark.master`) runs every
 /// session's queries on that cluster; unset or `local[...]` runs in-process.
 fn cluster_or_local_session(principal: Option<String>) -> NativeSession {
@@ -492,14 +569,26 @@ fn cluster_or_local_session(principal: Option<String>) -> NativeSession {
 
 impl ConnectSession {
     pub fn new() -> Self {
-        Self::for_principal(None)
+        Self::for_principal(None, false)
     }
 
     /// A session whose Unity Catalog grants are checked for `principal`
-    /// (default: `SPARK_RUST_UC_PRINCIPAL`).
-    pub fn for_principal(principal: Option<String>) -> Self {
+    /// (default: `SPARK_RUST_UC_PRINCIPAL`). A `restricted` session (an
+    /// ordinary user's) runs no user code and reads or writes nothing but
+    /// Unity Catalog tables: allowlisted relations, commands, SQL
+    /// statements and configs, plus [`RestrictedSessionRule`] on every
+    /// plan.
+    ///
+    /// [`RestrictedSessionRule`]: engine_platform::uc_catalog::RestrictedSessionRule
+    pub fn for_principal(principal: Option<String>, restricted: bool) -> Self {
+        let sql = cluster_or_local_session(principal);
+        if restricted {
+            let rule = engine_platform::uc_catalog::RestrictedSessionRule::new(&sql.state_snapshot());
+            sql.add_analyzer_rule(Arc::new(rule));
+        }
         Self {
-            sql: cluster_or_local_session(principal),
+            sql,
+            restricted,
             cached_relations: Arc::new(RwLock::new(Vec::new())),
             cached_remote_relations: Arc::new(RwLock::new(HashMap::new())),
             checkpoint_directory: Arc::new(RwLock::new(configured_checkpoint_directory())),
@@ -522,6 +611,7 @@ impl ConnectSession {
     pub fn from_native_session(sql: NativeSession) -> Self {
         Self {
             sql,
+            restricted: false,
             cached_relations: Arc::new(RwLock::new(Vec::new())),
             cached_remote_relations: Arc::new(RwLock::new(HashMap::new())),
             checkpoint_directory: Arc::new(RwLock::new(configured_checkpoint_directory())),
@@ -563,6 +653,90 @@ impl ConnectSession {
 
     pub fn sql_session(&self) -> &NativeSession {
         &self.sql
+    }
+
+    /// `catalog.schema.table` in a catalog registered in this session other
+    /// than `spark_catalog` (Unity Catalog), with whether it exists.
+    fn registered_catalog_table(&self, name: &str) -> Result<Option<CatalogTarget>, ConnectError> {
+        let parts = parse_name_parts(name)?;
+        let [catalog, schema, table] = parts.as_slice() else {
+            return Ok(None);
+        };
+        if catalog.eq_ignore_ascii_case("spark_catalog") {
+            return Ok(None);
+        }
+        let Some(provider) = self.sql.state_snapshot().catalog_list().catalog(catalog) else {
+            return Ok(None);
+        };
+        let exists = provider.schema(schema).is_some_and(|s| s.table_exist(table));
+        let quoted = [catalog, schema, table].map(|p| quote_sql_identifier(p)).join(".");
+        Ok(Some(CatalogTarget { quoted, exists }))
+    }
+
+    /// Write `input` into a catalog table with SQL (`INSERT` or CTAS), so
+    /// the catalog's own checks (grants, policies) apply.
+    async fn write_catalog_table(
+        &self,
+        input: &proto::Relation,
+        target: &CatalogTarget,
+        mode: CatalogWrite,
+    ) -> Result<(), ConnectError> {
+        if self.restricted && mode == CatalogWrite::Create {
+            return Err(restricted_error("creating tables"));
+        }
+        let query = self.plan_relation(input).await?;
+        let view = format!("__spark_rust_write_{}", uuid::Uuid::new_v4().simple());
+        self.sql.register_view(&view, &query, true)?;
+        let statement = match mode {
+            CatalogWrite::Append => format!("INSERT INTO {} SELECT * FROM {view}", target.quoted),
+            CatalogWrite::Overwrite => format!("INSERT OVERWRITE {} SELECT * FROM {view}", target.quoted),
+            CatalogWrite::Create => format!("CREATE TABLE {} AS SELECT * FROM {view}", target.quoted),
+        };
+        let result = async { self.sql.sql(&statement).await?.collect().await }.await;
+        let _ = self.sql.deregister_table(&view);
+        result.map(drop).map_err(ConnectError::Sql)
+    }
+
+    pub fn is_restricted(&self) -> bool {
+        self.restricted
+    }
+
+    /// Commands a restricted session may run: SQL, temporary views and
+    /// writes into catalog tables (`saveAsTable`, `insertInto`,
+    /// `writeTo`), without path options.
+    pub fn restricted_command_ok(command: &proto::Command) -> Result<(), ConnectError> {
+        use proto::command::CommandType;
+        let no_paths = |options: &HashMap<String, String>| {
+            if options.keys().any(|k| matches!(k.to_ascii_lowercase().as_str(), "path" | "paths" | "location")) {
+                Err(restricted_error("path options"))
+            } else {
+                Ok(())
+            }
+        };
+        let catalog_table = |name: &str| {
+            let parts = parse_name_parts(name)?;
+            if parts.len() == 3 && !parts[0].eq_ignore_ascii_case("spark_catalog") {
+                Ok(())
+            } else {
+                Err(restricted_error(&format!("writing {name} (only catalog.schema.table)")))
+            }
+        };
+        match command.command_type.as_ref() {
+            Some(CommandType::SqlCommand(_)) | Some(CommandType::CreateDataframeView(_)) => Ok(()),
+            Some(CommandType::WriteOperation(write)) => {
+                no_paths(&write.options)?;
+                match write.save_type.as_ref() {
+                    Some(proto::write_operation::SaveType::Table(table)) => catalog_table(&table.table_name),
+                    _ => Err(restricted_error("writing to a path")),
+                }
+            }
+            Some(CommandType::WriteOperationV2(write)) => {
+                no_paths(&write.options)?;
+                no_paths(&write.table_properties)?;
+                catalog_table(&write.table_name)
+            }
+            _ => Err(restricted_error("this command")),
+        }
     }
 
     /// Configures the durable directory used by reliable Spark Connect
@@ -1070,6 +1244,9 @@ impl ConnectSession {
     /// preservam o plano lógico como um provider lazy; demais comandos não
     /// relacionais continuam fora desta rota.
     pub async fn execute_command(&self, command: &proto::Command) -> Result<(), ConnectError> {
+        if self.restricted {
+            Self::restricted_command_ok(command)?;
+        }
         self.sync_catalog_tables().await?;
         match command.command_type.as_ref() {
             Some(proto::command::CommandType::RegisterFunction(function)) => {
@@ -1717,6 +1894,30 @@ impl ConnectSession {
     ) -> Result<(), ConnectError> {
         use proto::write_operation::SaveMode;
         use proto::write_operation_v2::Mode;
+
+        if let Some(target) = self.registered_catalog_table(&write.table_name)? {
+            let input = write
+                .input
+                .as_ref()
+                .ok_or_else(|| ConnectError::UnsupportedPlan("write has no input".into()))?;
+            let mode = Mode::try_from(write.mode).unwrap_or(Mode::Unspecified);
+            let write_mode = match (mode, target.exists) {
+                (Mode::Append, true) => CatalogWrite::Append,
+                (Mode::Overwrite | Mode::OverwritePartitions | Mode::Replace | Mode::CreateOrReplace, true) => {
+                    CatalogWrite::Overwrite
+                }
+                (Mode::Create | Mode::CreateOrReplace, false) => CatalogWrite::Create,
+                (Mode::Create, true) => return Err(table_exists(&write.table_name)),
+                (_, false) => return Err(table_not_found(&write.table_name)),
+                (_, true) => {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "writeTo mode {mode:?} is not supported for {}",
+                        write.table_name
+                    )))
+                }
+            };
+            return self.write_catalog_table(input, &target, write_mode).await;
+        }
 
         let local_path = write
             .table_name
@@ -3144,6 +3345,9 @@ impl ConnectSession {
     /// `spark.sql`: comandos de catálogo rodam no catálogo de sessão; o resto
     /// segue ao DataFusion.
     async fn run_sql(&self, query: &str) -> Result<NativeQuery, ConnectError> {
+        if self.restricted && !restricted_sql_ok(query) {
+            return Err(restricted_error("this SQL statement"));
+        }
         if let Some(created) =
             engine_platform::uc_catalog::try_create_external_table(&self.sql, query).await
         {
@@ -4494,6 +4698,25 @@ impl ConnectSession {
             return Err(ConnectError::UnsupportedPlan(
                 "schema evolution is not supported by the native table writer yet".into(),
             ));
+        }
+        if let Some(target) = self.registered_catalog_table(&table.table_name)? {
+            let input = write
+                .input
+                .as_ref()
+                .ok_or_else(|| ConnectError::UnsupportedPlan("write has no input".into()))?;
+            let write_mode = match (method, mode, target.exists) {
+                (TableSaveMethod::InsertInto, _, false) => {
+                    return Err(table_not_found(&table.table_name));
+                }
+                (TableSaveMethod::InsertInto, SaveMode::Overwrite, true) => CatalogWrite::Overwrite,
+                (TableSaveMethod::InsertInto, _, true) => CatalogWrite::Append,
+                (_, _, false) => CatalogWrite::Create,
+                (_, SaveMode::Append, true) => CatalogWrite::Append,
+                (_, SaveMode::Overwrite, true) => CatalogWrite::Overwrite,
+                (_, SaveMode::Ignore, true) => return Ok(()),
+                (_, _, true) => return Err(table_exists(&table.table_name)),
+            };
+            return self.write_catalog_table(input, &target, write_mode).await;
         }
         match method {
             TableSaveMethod::SaveAsTable => {
@@ -7104,6 +7327,9 @@ impl ConnectSession {
         relation: &'a proto::Relation,
     ) -> Pin<Box<dyn Future<Output = Result<NativeQuery, ConnectError>> + Send + 'a>> {
         Box::pin(async move {
+            if self.restricted {
+                restricted_relation_ok(relation)?;
+            }
             let cached = self
                 .cached_relations
                 .read()
@@ -14218,4 +14444,36 @@ fn quote_name_parts(name: &str) -> String {
         .map(|part| format!("`{}`", part.trim_matches('`')))
         .collect::<Vec<_>>()
         .join(".")
+}
+
+#[cfg(test)]
+mod restricted_sql_tests {
+    use super::restricted_sql_ok;
+
+    #[test]
+    fn only_single_queries_and_table_inserts() {
+        for ok in [
+            "SELECT * FROM main.default.t",
+            "  -- c\n WITH x AS (SELECT 1) SELECT * FROM x;",
+            "INSERT INTO main.default.t VALUES (1, 'a')",
+            "INSERT OVERWRITE TABLE main.default.t SELECT * FROM main.default.u",
+            "(SELECT 1) UNION ALL (SELECT 2)",
+        ] {
+            assert!(restricted_sql_ok(ok), "{ok}");
+        }
+        for denied in [
+            "SELECT 1; DROP TABLE main.default.t",
+            "INSERT OVERWRITE DIRECTORY '/tmp/x' SELECT 1",
+            "INSERT OVERWRITE LOCAL DIRECTORY '/tmp/x' SELECT 1",
+            "FROM main.default.t INSERT OVERWRITE DIRECTORY '/tmp/x' SELECT *",
+            "CREATE TABLE x AS SELECT 1",
+            "SET spark.sql.warehouse.dir=/tmp",
+            "CREATE TEMPORARY FUNCTION f AS 'x'",
+            "ADD JAR /tmp/x.jar",
+            "DROP TABLE main.default.t",
+            "not sql at all",
+        ] {
+            assert!(!restricted_sql_ok(denied), "{denied}");
+        }
+    }
 }

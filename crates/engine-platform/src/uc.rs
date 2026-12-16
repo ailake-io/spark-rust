@@ -201,6 +201,10 @@ pub struct UserInfo {
     pub created_at: u64,
 }
 
+/// Groups behind the reader and writer profiles.
+pub const READERS: &str = "readers";
+pub const WRITERS: &str = "writers";
+
 fn token_hash(token: &str) -> String {
     use sha2::Digest;
     hex::encode(sha2::Sha256::digest(token.as_bytes()))
@@ -416,6 +420,22 @@ impl UnityCatalog {
                 catalog_name: "main".into(),
                 ..Default::default()
             })?;
+            // Profiles of a new metastore: readers and writers of `main`.
+            for (group, privileges) in [
+                (READERS, &["USE_CATALOG", "USE_SCHEMA", "SELECT"][..]),
+                (WRITERS, &["USE_CATALOG", "USE_SCHEMA", "SELECT", "MODIFY"][..]),
+            ] {
+                catalog.update_group(group, &[], &[])?;
+                catalog.update_permissions(
+                    "catalog",
+                    "main",
+                    &[PermissionsChange {
+                        principal: group.into(),
+                        add: privileges.iter().map(|p| p.to_string()).collect(),
+                        remove: vec![],
+                    }],
+                )?;
+            }
         }
         Ok(catalog)
     }
@@ -869,6 +889,46 @@ impl UnityCatalog {
         Ok(token)
     }
 
+    /// A user's profile: `admin` (flag), `writer` / `reader` (member of
+    /// the writers / readers group), or `custom`.
+    pub fn profile(&self, name: &str) -> String {
+        let admin = self.read(|m| m.users.get(name).is_some_and(|u| u.admin));
+        let member = |g: &str| self.read(|m| m.groups.get(g).is_some_and(|ms| ms.iter().any(|x| x == name)));
+        if admin {
+            "admin"
+        } else if member(WRITERS) {
+            "writer"
+        } else if member(READERS) {
+            "reader"
+        } else {
+            "custom"
+        }
+        .into()
+    }
+
+    /// Set a user's profile: the admin flag plus membership of the readers
+    /// and writers groups (other groups are left alone).
+    pub fn set_profile(&self, name: &str, profile: &str) -> UcResult<()> {
+        let (admin, group) = match profile {
+            "admin" => (true, None),
+            "writer" => (false, Some(WRITERS)),
+            "reader" => (false, Some(READERS)),
+            "custom" => (false, None),
+            other => return Err(UcError::invalid(format!("unknown profile {other}"))),
+        };
+        self.write(|m| {
+            let user = m.users.get_mut(name).ok_or_else(|| UcError::not_found("User", name))?;
+            user.admin = admin;
+            Ok(())
+        })?;
+        for g in [READERS, WRITERS] {
+            let add: Vec<String> = (group == Some(g)).then(|| name.to_string()).into_iter().collect();
+            let remove: Vec<String> = (group != Some(g)).then(|| name.to_string()).into_iter().collect();
+            self.update_group(g, &add, &remove)?;
+        }
+        Ok(())
+    }
+
     pub fn delete_user(&self, name: &str) -> UcResult<()> {
         self.write(|m| m.users.remove(name).map(drop).ok_or_else(|| UcError::not_found("User", name)))
     }
@@ -1265,7 +1325,7 @@ pub fn router(uc: UnityCatalog) -> Router {
         .route("/grants", get(list_grants))
         .route("/users", get(list_users))
         .route("/users/me", get(current_user))
-        .route("/users/{name}", axum::routing::delete(delete_user))
+        .route("/users/{name}", axum::routing::delete(delete_user).patch(update_user))
         .route("/users/{name}/token", axum::routing::post(issue_token))
         .route("/groups", get(list_groups))
         .route("/groups/{name}", get(get_group).patch(update_group).delete(delete_group))
@@ -1334,7 +1394,28 @@ pub struct Caller {
 }
 
 async fn list_users(State(uc): State<UnityCatalog>) -> Json<Value> {
-    Json(json!({ "users": uc.list_users() }))
+    let users: Vec<Value> = uc
+        .list_users()
+        .into_iter()
+        .map(|u| {
+            let mut v = serde_json::to_value(&u).unwrap_or_default();
+            v["profile"] = json!(uc.profile(&u.name));
+            v
+        })
+        .collect();
+    Json(json!({ "users": users }))
+}
+#[derive(Deserialize)]
+struct UserChange {
+    profile: String,
+}
+async fn update_user(
+    State(uc): State<UnityCatalog>,
+    UrlPath(name): UrlPath<String>,
+    Json(change): Json<UserChange>,
+) -> UcResult<Json<Value>> {
+    uc.set_profile(&name, &change.profile)?;
+    Ok(Json(json!({"name": name, "profile": uc.profile(&name)})))
 }
 async fn current_user(
     State(uc): State<UnityCatalog>,
@@ -1737,6 +1818,40 @@ mod owner_tests {
         assert!(uc.set_owner("catalog", "main", " ").is_err());
         uc.set_owner("catalog", "main", "bob").unwrap();
         assert_eq!(uc.get_catalog("main").unwrap().owner, "bob");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn profiles_map_to_admin_flag_and_default_groups() {
+        let dir = std::env::temp_dir().join(format!("sr-uc-profiles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let uc = UnityCatalog::open(&dir).unwrap();
+        uc.create_table(TableInfo {
+            name: "t".into(),
+            catalog_name: "main".into(),
+            schema_name: "default".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let token = uc.issue_token("ana", None).unwrap();
+        assert_eq!(uc.profile("ana"), "custom");
+        assert!(!uc.has_table_privilege("ana", "main.default.t", "SELECT"));
+        uc.set_profile("ana", "reader").unwrap();
+        assert_eq!(uc.profile("ana"), "reader");
+        assert!(uc.has_table_privilege("ana", "main.default.t", "SELECT"));
+        assert!(!uc.has_table_privilege("ana", "main.default.t", "MODIFY"));
+        uc.set_profile("ana", "writer").unwrap();
+        assert!(uc.has_table_privilege("ana", "main.default.t", "MODIFY"));
+        assert!(!uc.list_groups().iter().any(|(g, ms)| g == READERS && ms.contains(&"ana".to_string())));
+        uc.set_profile("ana", "admin").unwrap();
+        assert_eq!(uc.user_for_token(&token), Some(("ana".into(), true)));
+        assert!(uc.set_profile("ana", "root").is_err());
+        assert!(uc.set_profile("nobody", "reader").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

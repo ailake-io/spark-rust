@@ -17327,6 +17327,19 @@ fn sort_batches_by_clustering(
 }
 
 impl NativeSession {
+    /// A snapshot of the session state (functions, catalogs, config).
+    pub fn state_snapshot(&self) -> datafusion::execution::SessionState {
+        self.context.state()
+    }
+
+    /// Run `rule` on every plan this session analyzes, after the others.
+    pub fn add_analyzer_rule(
+        &self,
+        rule: Arc<dyn datafusion::optimizer::AnalyzerRule + Send + Sync>,
+    ) {
+        self.context.add_analyzer_rule(rule);
+    }
+
     /// A SQL expression (`F.expr("id * 2")`) planned without an input
     /// relation: its column names stay unresolved until the expression is used
     /// in a plan.

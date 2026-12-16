@@ -93,16 +93,21 @@ fn artifact_path(name: &str) -> Result<std::path::PathBuf, Status> {
 /// The Unity Catalog user a call authenticated as with a personal access
 /// token; `None` for the shared token or when no token is configured.
 #[derive(Clone, Default)]
-struct Caller(Option<String>);
+struct Caller {
+    user: Option<String>,
+    /// An ordinary user (not an administrator): restricted session.
+    restricted: bool,
+}
 
 /// Personal access tokens recently checked against Unity Catalog, by
 /// SHA-256: (user, when checked). A rotated or deleted token keeps working
 /// here for at most [`TOKEN_CACHE_TTL`].
-static TOKEN_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<[u8; 32], (Option<String>, std::time::Instant)>>> =
+static TOKEN_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<[u8; 32], (Option<(String, bool)>, std::time::Instant)>>> =
     std::sync::LazyLock::new(Default::default);
 const TOKEN_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
-fn user_for_token(given: &str) -> Option<String> {
+/// (user, administrator) of a personal access token.
+fn user_for_token(given: &str) -> Option<(String, bool)> {
     use sha2::Digest;
     let hash: [u8; 32] = sha2::Sha256::digest(given.as_bytes()).into();
     let now = std::time::Instant::now();
@@ -112,11 +117,7 @@ fn user_for_token(given: &str) -> Option<String> {
         }
     }
     let backend = engine_platform::uc_catalog::UcBackend::from_env()?;
-    // Only administrators for now: a Connect session can run Python/JVM
-    // UDFs and read paths on this server, so it is not a sandbox for
-    // ordinary users (their code could read this process's secrets).
-    let user = tokio::task::block_in_place(|| backend.user_for_token(given))
-        .and_then(|(name, admin)| admin.then_some(name));
+    let user = tokio::task::block_in_place(|| backend.user_for_token(given));
     let mut cache = TOKEN_CACHE.lock().ok()?;
     if cache.len() > 10_000 {
         cache.clear();
@@ -130,7 +131,7 @@ fn user_for_token(given: &str) -> Option<String> {
 /// user's grants then apply to the session).
 fn check_token(token: Option<&str>, mut request: Request<()>) -> Result<Request<()>, Status> {
     let Some(token) = token else {
-        request.extensions_mut().insert(Caller(None));
+        request.extensions_mut().insert(Caller::default());
         return Ok(request);
     };
     let given = request
@@ -144,9 +145,11 @@ fn check_token(token: Option<&str>, mut request: Request<()>) -> Result<Request<
     let same = given.len() == token.len()
         && given.bytes().zip(token.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
     let caller = if same {
-        Caller(None)
-    } else if let Some(user) = (!given.is_empty()).then(|| user_for_token(&given)).flatten() {
-        Caller(Some(user))
+        Caller::default()
+    } else if let Some((user, admin)) = (!given.is_empty()).then(|| user_for_token(&given)).flatten() {
+        // Ordinary users get restricted sessions: their code would run in
+        // this process, next to its credentials.
+        Caller { user: Some(user), restricted: !admin }
     } else {
         return Err(Status::unauthenticated("missing or invalid bearer token"));
     };
@@ -159,13 +162,14 @@ fn check_token(token: Option<&str>, mut request: Request<()>) -> Result<Request<
 /// so no claimed user_id can name an authenticated user's sessions.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum SessionOwner {
-    User(String),
+    /// User name and whether the session is restricted.
+    User(String, bool),
     Claimed(String),
 }
 
 fn session_owner(caller: &Caller, user_context: Option<&proto::UserContext>) -> SessionOwner {
-    match &caller.0 {
-        Some(user) => SessionOwner::User(user.clone()),
+    match &caller.user {
+        Some(user) => SessionOwner::User(user.clone(), caller.restricted),
         None => SessionOwner::Claimed(
             user_context.map(|c| c.user_id.clone()).unwrap_or_else(|| "anonymous".into()),
         ),
@@ -232,7 +236,7 @@ impl SparkConnectServer {
         }
         // Construct outside the lock: NativeSession creation is heavy
         // and must not block unrelated session lookups.
-        let connect = ConnectSession::for_principal(caller.0.clone());
+        let connect = ConnectSession::for_principal(caller.user.clone(), caller.restricted);
         // Cluster jobs carry an opaque id of this session so the master UI
         // can group them. Never the client's session_id: it identifies the
         // session to this server, so showing it would let others reuse it.
@@ -667,6 +671,11 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
             .plan
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("plan is required"))?;
+        if let (true, Some(proto::plan::OpType::Command(command))) =
+            (session.connect.is_restricted(), plan.op_type.as_ref())
+        {
+            ConnectSession::restricted_command_ok(command).map_err(|e| Status::permission_denied(e.to_string()))?;
+        }
         if let Some(proto::plan::OpType::Command(command)) = plan.op_type.as_ref() {
             // PySpark wraps relation plans in SqlCommand{input} (and SQL text
             // in SqlCommand{sql}); execute those as root relations.
@@ -1248,6 +1257,23 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         match operation {
             proto::config_request::operation::OpType::Set(set) => {
                 for pair in set.pairs {
+                    // Restricted sessions may only tune query semantics.
+                    if session.connect.is_restricted()
+                        && !(pair.key.starts_with("spark.sql.repl.eagerEval.")
+                            || matches!(
+                                pair.key.as_str(),
+                                "spark.sql.session.timeZone"
+                                    | "spark.sql.ansi.enabled"
+                                    | "spark.sql.shuffle.partitions"
+                                    | "spark.sql.caseSensitive"
+                                    | "spark.sql.execution.arrow.pyspark.enabled"
+                            ))
+                    {
+                        return Err(Status::permission_denied(format!(
+                            "[INSUFFICIENT_PERMISSIONS] config {} cannot be set by this user",
+                            pair.key
+                        )));
+                    }
                     let value = pair.value.ok_or_else(|| {
                         Status::invalid_argument(format!("config {} has no value", pair.key))
                     })?;
@@ -1397,6 +1423,11 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
     ) -> Result<Response<proto::AddArtifactsResponse>, Status> {
         use proto::add_artifacts_request::Payload;
         let caller = request.extensions().get::<Caller>().cloned().unwrap_or_default();
+        if caller.restricted {
+            return Err(Status::permission_denied(
+                "[INSUFFICIENT_PERMISSIONS] artifacts are not available to this user",
+            ));
+        }
         let mut stream = request.into_inner();
         let mut summaries = Vec::new();
         let mut session_ids = None;
