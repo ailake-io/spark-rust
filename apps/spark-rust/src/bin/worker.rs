@@ -23,6 +23,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Java/Scala UDFs in distributed plans.
     engine_connect::register_jvm_cluster_codec();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if !check_args(
+        &args,
+        "usage: worker [MASTER] [--port 50051] [--cores N] [--host ADVERTISED_HOST] [--bind 127.0.0.1]\n\
+         \x20             [--work-dir DIR] [--log-port PORT+2]\n\
+         MASTER is host:port or sr://host:port (several, comma-separated, for standby masters);\n\
+         it also comes from SPARK_RUST_MASTER. SPARK_RUST_TOKEN and SPARK_RUST_CLUSTER_TLS_* as on the master.",
+        &["--port", "--cores", "--host", "--bind", "--work-dir", "--log-port"],
+        1,
+    ) {
+        return Ok(());
+    }
     let flag = |name: &str| {
         args.iter()
             .position(|a| a == name)
@@ -67,4 +78,33 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     println!("spark-rust worker for {} on port {}", options.master, options.port);
     run_worker(options).await?;
     Ok(())
+}
+
+/// `--help` prints `usage` and returns false; an unknown flag, a flag
+/// without a value or an extra positional argument exits with status 2.
+fn check_args(args: &[String], usage: &str, flags: &[&str], positionals: usize) -> bool {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{usage}");
+        return false;
+    }
+    let mut seen = 0;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let error = if flags.contains(&arg.as_str()) {
+            i += 1;
+            args.get(i).is_none().then(|| format!("{arg} needs a value"))
+        } else if arg.starts_with('-') {
+            Some(format!("unknown option {arg}"))
+        } else {
+            seen += 1;
+            (seen > positionals).then(|| format!("unexpected argument {arg}"))
+        };
+        if let Some(error) = error {
+            eprintln!("{error}\n\n{usage}");
+            std::process::exit(2);
+        }
+        i += 1;
+    }
+    true
 }
