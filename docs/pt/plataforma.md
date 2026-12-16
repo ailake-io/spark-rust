@@ -153,12 +153,12 @@ Catalog:
 
 - relações: SQL, `spark.table`/`read.table` e operações relacionais de
   DataFrame (select, filter, join, agregação, janela, sort, union,
-  `createDataFrame`, `range`, views temporárias, `describe`/`summary`, …);
+  `createDataFrame`, `range`, views temporárias locais (não globais), `describe`/`summary`, …);
   sem `mapInPandas`/`applyInPandas`/`cogroup`, ML, leitura de arquivos ou
   artefatos em cache;
 - SQL: exatamente uma consulta, ou um `INSERT INTO`/`INSERT OVERWRITE` em
   tabela (com parser, não por palavra-chave); sem DDL, `SET`, `ADD JAR`,
-  `INSERT … DIRECTORY` ou vários comandos;
+  `INSERT … DIRECTORY`, `SELECT … INTO` ou vários comandos;
 - todo plano: só lê tabelas do Unity Catalog (ou linhas já em memória, como
   `createDataFrame`), só escreve em tabelas do Unity Catalog, só usa as
   funções embutidas com que a sessão começou (nada de funções Python, JVM

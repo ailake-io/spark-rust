@@ -538,10 +538,29 @@ fn restricted_sql_ok(sql: &str) -> bool {
         return false;
     };
     match statements.as_slice() {
-        [Statement::Query(_)] => true,
-        [Statement::Insert(insert)] => matches!(insert.table, TableObject::TableName(_)),
+        [Statement::Query(query)] => !has_select_into(query),
+        [Statement::Insert(insert)] => {
+            matches!(insert.table, TableObject::TableName(_))
+                && !insert.source.as_ref().is_some_and(|q| has_select_into(q))
+        }
         _ => false,
     }
+}
+
+/// `SELECT ... INTO t` anywhere (body, set operations, CTEs): it creates a
+/// table, so it is DDL even though it parses as a query.
+fn has_select_into(query: &datafusion::sql::sqlparser::ast::Query) -> bool {
+    use datafusion::sql::sqlparser::ast::SetExpr;
+    fn body(set: &SetExpr) -> bool {
+        match set {
+            SetExpr::Select(select) => select.into.is_some(),
+            SetExpr::Query(query) => has_select_into(query),
+            SetExpr::SetOperation { left, right, .. } => body(left) || body(right),
+            _ => false,
+        }
+    }
+    body(&query.body)
+        || query.with.as_ref().is_some_and(|with| with.cte_tables.iter().any(|cte| has_select_into(&cte.query)))
 }
 
 /// `SPARK_RUST_MASTER=sr://host:7077` (like `spark.master`) runs every
@@ -722,7 +741,10 @@ impl ConnectSession {
             }
         };
         match command.command_type.as_ref() {
-            Some(CommandType::SqlCommand(_)) | Some(CommandType::CreateDataframeView(_)) => Ok(()),
+            Some(CommandType::SqlCommand(_)) => Ok(()),
+            // Global views are read by other sessions, including
+            // administrators', so a restricted session may not create them.
+            Some(CommandType::CreateDataframeView(view)) if !view.is_global => Ok(()),
             Some(CommandType::WriteOperation(write)) => {
                 no_paths(&write.options)?;
                 match write.save_type.as_ref() {
@@ -14467,6 +14489,9 @@ mod restricted_sql_tests {
             "INSERT OVERWRITE LOCAL DIRECTORY '/tmp/x' SELECT 1",
             "FROM main.default.t INSERT OVERWRITE DIRECTORY '/tmp/x' SELECT *",
             "CREATE TABLE x AS SELECT 1",
+            "SELECT * INTO newt FROM main.default.t",
+            "SELECT 1 UNION SELECT * INTO newt FROM main.default.t",
+            "WITH c AS (SELECT * INTO newt FROM main.default.t) SELECT 1",
             "SET spark.sql.warehouse.dir=/tmp",
             "CREATE TEMPORARY FUNCTION f AS 'x'",
             "ADD JAR /tmp/x.jar",

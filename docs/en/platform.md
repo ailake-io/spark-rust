@@ -150,12 +150,12 @@ tables:
 
 - relations: SQL, `spark.table`/`read.table`, and relational DataFrame
   operations (select, filter, join, aggregate, window, sort, union,
-  `createDataFrame`, `range`, temporary views, `describe`/`summary`, …);
+  `createDataFrame`, `range`, local temporary views (not global ones), `describe`/`summary`, …);
   no `mapInPandas`/`applyInPandas`/`cogroup`, ML, file reads or cached
   artifacts;
 - SQL: exactly one query, or one `INSERT INTO`/`INSERT OVERWRITE` into a
   table (parsed, not keyword-matched); no DDL, `SET`, `ADD JAR`,
-  `INSERT … DIRECTORY` or multiple statements;
+  `INSERT … DIRECTORY`, `SELECT … INTO` or multiple statements;
 - every plan: scans only of Unity Catalog tables (or rows already in
   memory, such as `createDataFrame`), writes only into Unity Catalog tables,
   only the built-in functions the session started with (no Python, JVM or
