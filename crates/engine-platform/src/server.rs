@@ -94,6 +94,11 @@ fn effective_permissions(uc: UnityCatalog) -> Router {
         principal: String,
     }
     #[derive(serde::Deserialize)]
+    struct SchemaOf {
+        principal: String,
+        schema: String,
+    }
+    #[derive(serde::Deserialize)]
     struct Lineage {
         sources: Vec<String>,
         target: String,
@@ -119,6 +124,16 @@ fn effective_permissions(uc: UnityCatalog) -> Router {
             }),
         )
         .route(
+            "/effective-permissions/create-table",
+            get({
+                let uc = uc.clone();
+                move |Query(q): Query<SchemaOf>| {
+                    let uc = uc.clone();
+                    async move { Json(json!({ "allowed": uc.can_create_table(&q.principal, &q.schema) })) }
+                }
+            }),
+        )
+        .route(
             "/effective-permissions/identities",
             get({
                 let uc = uc.clone();
@@ -133,10 +148,13 @@ fn effective_permissions(uc: UnityCatalog) -> Router {
             get(move |Path(name): Path<String>, Query(who): Query<Who>| {
                 let uc = read.clone();
                 async move {
-                    let privileges: Vec<&str> = ["SELECT", "MODIFY"]
+                    let mut privileges: Vec<&str> = ["SELECT", "MODIFY"]
                         .into_iter()
                         .filter(|p| uc.has_table_privilege(&who.principal, &name, p))
                         .collect();
+                    if uc.owns_table(&who.principal, &name) {
+                        privileges.push("OWNER");
+                    }
                     Json(json!({ "privileges": privileges }))
                 }
             }),

@@ -182,6 +182,20 @@ impl UcBackend {
         }
     }
 
+    pub fn can_create_table(&self, principal: &str, schema: &str) -> Result<bool> {
+        match self {
+            Self::Local(uc) => Ok(uc.can_create_table(principal, schema)),
+            Self::Remote { .. } => {
+                let v: serde_json::Value = self.call(
+                    reqwest::Method::GET,
+                    format!("/effective-permissions/create-table?principal={}&schema={}", enc(&principal), enc(&schema)),
+                    None,
+                )?;
+                Ok(v["allowed"].as_bool() == Some(true))
+            }
+        }
+    }
+
     /// `principal` and the groups it belongs to (transitively).
     pub fn identities(&self, principal: &str) -> Result<Vec<String>> {
         match self {
@@ -213,6 +227,7 @@ impl UcBackend {
 
     pub fn has_table_privilege(&self, principal: &str, table: &str, privilege: &str) -> Result<bool> {
         match self {
+            Self::Local(uc) if privilege == "OWNER" => Ok(uc.owns_table(principal, table)),
             Self::Local(uc) => Ok(uc.has_table_privilege(principal, table, privilege)),
             Self::Remote { .. } => {
                 let v: serde_json::Value = self.call(
@@ -523,6 +538,14 @@ impl SchemaProvider for UcSchema {
         name: String,
         table: Arc<dyn TableProvider>,
     ) -> Result<Option<Arc<dyn TableProvider>>> {
+        if let Some(principal) = &self.principal {
+            let schema = format!("{}.{}", self.catalog, self.schema);
+            if !self.backend.can_create_table(principal, &schema)? {
+                return Err(DataFusionError::Plan(format!(
+                    "[INSUFFICIENT_PERMISSIONS] User '{principal}' does not have USE_CATALOG, USE_SCHEMA and CREATE_TABLE on Schema '{schema}'."
+                )));
+            }
+        }
         let schema = table.schema();
         let info = self.backend.create_table(TableInfo {
             name: name.clone(),
@@ -553,7 +576,9 @@ impl SchemaProvider for UcSchema {
         if self.backend.get_table(&full_name)?.is_none() {
             return Ok(None);
         }
-        self.require(&full_name, "MODIFY")?;
+        // Dropping a table is for its owners (of the table, schema or
+        // catalog), as in Unity Catalog.
+        self.require(&full_name, "OWNER")?;
         self.backend.delete_table(&full_name)?;
         Ok(None)
     }

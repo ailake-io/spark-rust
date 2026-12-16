@@ -104,7 +104,7 @@ jobs, pipelines and ingestion status. Grants are edited on each catalog,
 schema, table and volume, and the Access tab lists every grant of a user or
 group, with grant and revoke (`GET /api/2.1/unity-catalog/grants` lists all
 grants). The Groups tab manages groups (`GET /api/2.1/unity-catalog/groups`,
-`PATCH .../groups/{name}` with `add`/`remove` members, `DELETE`); members
+`PATCH .../groups/{name}` with `add`/`remove` members, `DELETE`). For users with a principal, creating a table needs ownership of its schema or catalog or USE_CATALOG, USE_SCHEMA and CREATE_TABLE, and dropping it needs ownership of the table, schema or catalog; members
 are users or other groups, and grants or ownership given to a group apply
 to all its members, transitively. `account users` contains everyone. Owners are
 changed in the Catalog tab (the Owner card) or with `PATCH` on
@@ -150,7 +150,7 @@ tables:
 
 - relations: SQL, `spark.table`/`read.table`, and relational DataFrame
   operations (select, filter, join, aggregate, window, sort, union,
-  `createDataFrame`, `range`, local temporary views (not global ones), `describe`/`summary`, …);
+  `createDataFrame`, `range`, local temporary views with plain names (not global or qualified ones), `describe`/`summary`, …);
   no `mapInPandas`/`applyInPandas`/`cogroup`, ML, file reads or cached
   artifacts;
 - SQL: exactly one query, or one `INSERT INTO`/`INSERT OVERWRITE` into a

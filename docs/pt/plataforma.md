@@ -107,7 +107,7 @@ editados em cada catálogo, schema, tabela e volume, e a aba Access lista todos
 os grants de um usuário ou grupo, com conceder e revogar
 (`GET /api/2.1/unity-catalog/grants` lista todos os grants). A aba Groups gerencia grupos
 (`GET /api/2.1/unity-catalog/groups`, `PATCH .../groups/{nome}` com membros
-em `add`/`remove`, `DELETE`); membros são usuários ou outros grupos, e grants
+em `add`/`remove`, `DELETE`). Para usuários com principal, criar tabela exige ser owner do schema ou catálogo ou ter USE_CATALOG, USE_SCHEMA e CREATE_TABLE, e apagar exige ser owner da tabela, schema ou catálogo; membros são usuários ou outros grupos, e grants
 ou propriedade dados a um grupo valem para todos os membros, de forma
 transitiva. `account users` contém todo mundo. O owner
 muda na aba Catalog (card Owner) ou com `PATCH` em `catalogs/{nome}`,
@@ -153,7 +153,7 @@ Catalog:
 
 - relações: SQL, `spark.table`/`read.table` e operações relacionais de
   DataFrame (select, filter, join, agregação, janela, sort, union,
-  `createDataFrame`, `range`, views temporárias locais (não globais), `describe`/`summary`, …);
+  `createDataFrame`, `range`, views temporárias locais com nome simples (não globais nem qualificadas), `describe`/`summary`, …);
   sem `mapInPandas`/`applyInPandas`/`cogroup`, ML, leitura de arquivos ou
   artefatos em cache;
 - SQL: exatamente uma consulta, ou um `INSERT INTO`/`INSERT OVERWRITE` em

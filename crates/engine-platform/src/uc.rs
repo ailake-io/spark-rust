@@ -825,6 +825,34 @@ impl UnityCatalog {
         })
     }
 
+    /// Unity Catalog's rule for creating a table: ownership of the schema or
+    /// catalog, or USE_CATALOG, USE_SCHEMA and CREATE_TABLE.
+    pub fn can_create_table(&self, principal: &str, schema: &str) -> bool {
+        let Ok(info) = self.get_schema(schema) else {
+            return false;
+        };
+        let catalog = info.catalog_name.clone();
+        self.get_catalog(&catalog).is_ok_and(|c| self.is_owner(principal, &c.owner))
+            || self.is_owner(principal, &info.owner)
+            || (self.holds(principal, "catalog", &catalog, "USE_CATALOG")
+                && (self.holds(principal, "schema", schema, "USE_SCHEMA")
+                    || self.holds(principal, "catalog", &catalog, "USE_SCHEMA"))
+                && (self.holds(principal, "schema", schema, "CREATE_TABLE")
+                    || self.holds(principal, "catalog", &catalog, "CREATE_TABLE")))
+    }
+
+    /// Whether `principal` owns the table, its schema or its catalog (needed
+    /// to drop it).
+    pub fn owns_table(&self, principal: &str, table: &str) -> bool {
+        let Ok(info) = self.get_table(table) else {
+            return false;
+        };
+        let schema = format!("{}.{}", info.catalog_name, info.schema_name);
+        self.is_owner(principal, &info.owner)
+            || self.get_schema(&schema).is_ok_and(|s| self.is_owner(principal, &s.owner))
+            || self.get_catalog(&info.catalog_name).is_ok_and(|c| self.is_owner(principal, &c.owner))
+    }
+
     /// `principal` and every group it belongs to, directly or through other
     /// groups, plus `account users` (everyone), as in Unity Catalog.
     pub fn identities(&self, principal: &str) -> Vec<String> {

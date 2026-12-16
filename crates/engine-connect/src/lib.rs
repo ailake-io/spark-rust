@@ -556,7 +556,10 @@ fn has_select_into(query: &datafusion::sql::sqlparser::ast::Query) -> bool {
             SetExpr::Select(select) => select.into.is_some(),
             SetExpr::Query(query) => has_select_into(query),
             SetExpr::SetOperation { left, right, .. } => body(left) || body(right),
-            _ => false,
+            SetExpr::Values(_) | SetExpr::Table(_) => false,
+            // Anything else (INSERT/UPDATE/DELETE/MERGE bodies, new
+            // variants) is refused.
+            _ => true,
         }
     }
     body(&query.body)
@@ -744,7 +747,13 @@ impl ConnectSession {
             Some(CommandType::SqlCommand(_)) => Ok(()),
             // Global views are read by other sessions, including
             // administrators', so a restricted session may not create them.
-            Some(CommandType::CreateDataframeView(view)) if !view.is_global => Ok(()),
+            // ... and the name must be a bare identifier: a qualified one
+            // would register into a catalog (creating a table).
+            Some(CommandType::CreateDataframeView(view))
+                if !view.is_global && parse_name_parts(&view.name).is_ok_and(|p| p.len() == 1) =>
+            {
+                Ok(())
+            }
             Some(CommandType::WriteOperation(write)) => {
                 no_paths(&write.options)?;
                 match write.save_type.as_ref() {
