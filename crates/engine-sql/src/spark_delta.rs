@@ -35,7 +35,11 @@ impl DeltaRoot {
         let trimmed = root.trim_end_matches('/');
         if !trimmed.contains("://") || trimmed.starts_with("file://") {
             let local = trimmed.strip_prefix("file://").unwrap_or(trimmed);
-            return Ok(Self::Local(PathBuf::from(if local.is_empty() { "/" } else { local })));
+            return Ok(Self::Local(PathBuf::from(if local.is_empty() {
+                "/"
+            } else {
+                local
+            })));
         }
         let url = url::Url::parse(trimmed)
             .map_err(|e| DataFusionError::Plan(format!("invalid Delta table path {root}: {e}")))?;
@@ -63,11 +67,18 @@ impl DeltaRoot {
 
     /// Read one parquet file of the table. Remote files are fetched by exact
     /// key, not through a URL that would be percent-decoded again.
-    async fn read_parquet(&self, context: &SessionContext, relative: &str) -> Result<Vec<RecordBatch>> {
+    async fn read_parquet(
+        &self,
+        context: &SessionContext,
+        relative: &str,
+    ) -> Result<Vec<RecordBatch>> {
         match self {
             Self::Local(root) => {
                 context
-                    .read_parquet(root.join(relative).to_string_lossy().as_ref(), Default::default())
+                    .read_parquet(
+                        root.join(relative).to_string_lossy().as_ref(),
+                        Default::default(),
+                    )
                     .await?
                     .collect()
                     .await
@@ -104,7 +115,9 @@ impl DeltaRoot {
     pub(crate) fn file_url(&self, relative: &str) -> String {
         match self {
             Self::Local(root) => root.join(relative).to_string_lossy().into_owned(),
-            Self::Remote { url, .. } => format!("{}/{relative}", url.as_str().trim_end_matches('/')),
+            Self::Remote { url, .. } => {
+                format!("{}/{relative}", url.as_str().trim_end_matches('/'))
+            }
         }
     }
 
@@ -174,7 +187,9 @@ impl DeltaRoot {
                     .await
                     .map_err(store_error)?;
                 String::from_utf8(bytes.to_vec()).map_err(|error| {
-                    DataFusionError::Execution(format!("Delta log {relative} is not UTF-8: {error}"))
+                    DataFusionError::Execution(format!(
+                        "Delta log {relative} is not UTF-8: {error}"
+                    ))
                 })
             }
         }
@@ -1107,7 +1122,11 @@ pub(crate) async fn write_delta_table(
     // Like Spark: appends/overwrites keep the table's partitioning; a
     // different partitionBy is an error.
     let partition_columns: &[String] = if is_new_table || partition_columns.is_empty() {
-        if is_new_table { partition_columns } else { &state.partition_columns }
+        if is_new_table {
+            partition_columns
+        } else {
+            &state.partition_columns
+        }
     } else if partition_columns == state.partition_columns.as_slice() {
         partition_columns
     } else {
@@ -1389,7 +1408,10 @@ pub(crate) async fn write_delta_table(
     // the following version on contention.
     for _attempt in 0..16 {
         let relative = format!("_delta_log/{next_version:020}.json");
-        if root.put_if_absent(&relative, content.clone().into_bytes()).await? {
+        if root
+            .put_if_absent(&relative, content.clone().into_bytes())
+            .await?
+        {
             return Ok(());
         }
         next_version += 1;
@@ -1428,7 +1450,9 @@ pub(crate) async fn read_delta_cdf(
     root: &DeltaRoot,
     options: &DeltaCdfOptions,
 ) -> Result<(SchemaRef, Vec<RecordBatch>, u64)> {
-    use datafusion::arrow::array::{ArrayRef as CDFArrayRef, StringArray, TimestampMicrosecondArray};
+    use datafusion::arrow::array::{
+        ArrayRef as CDFArrayRef, StringArray, TimestampMicrosecondArray,
+    };
     use datafusion::arrow::datatypes::{Field as CDFField, TimeUnit};
 
     let (json_logs, checkpoints) = root.log_files().await?;
@@ -1444,13 +1468,18 @@ pub(crate) async fn read_delta_cdf(
         .chain(checkpoints.iter().map(|(version, _)| *version))
         .max()
         .unwrap_or(0);
-    let end_version = options.end_version.unwrap_or(latest_version).min(latest_version.max(end_or_zero(options.end_version)));
+    let end_version = options
+        .end_version
+        .unwrap_or(latest_version)
+        .min(latest_version.max(end_or_zero(options.end_version)));
     let start_version = options.start_version.unwrap_or(0);
 
     // Target schema at end_version: replay metadata actions in order.
     let mut schema_string: Option<String> = None;
     let mut partition_columns: Vec<String> = Vec::new();
-    let mut apply_metadata = |value: &serde_json::Value, schema_string: &mut Option<String>, partition_columns: &mut Vec<String>| {
+    let mut apply_metadata = |value: &serde_json::Value,
+                              schema_string: &mut Option<String>,
+                              partition_columns: &mut Vec<String>| {
         if let Some(text) = value
             .pointer("/metaData/schemaString")
             .and_then(|v| v.as_str())
@@ -1472,8 +1501,7 @@ pub(crate) async fn read_delta_cdf(
         .filter(|(version, _)| *version <= end_version)
         .last()
     {
-        let checkpoint =
-            read_checkpoint_actions(context, root, checkpoint_path).await?;
+        let checkpoint = read_checkpoint_actions(context, root, checkpoint_path).await?;
         if let Some(metadata) = &checkpoint.metadata {
             apply_metadata(metadata, &mut schema_string, &mut partition_columns);
         }
@@ -1494,11 +1522,11 @@ pub(crate) async fn read_delta_cdf(
             apply_metadata(&value, &mut schema_string, &mut partition_columns);
         }
     }
-    let schema_string = schema_string.ok_or_else(|| {
-        DataFusionError::Plan("Delta table has no metadata schema".into())
-    })?;
+    let schema_string = schema_string
+        .ok_or_else(|| DataFusionError::Plan("Delta table has no metadata schema".into()))?;
     let data_schema = delta_schema_from_string(&schema_string)?;
-    let mut target_fields: Vec<CDFField> = data_schema.fields().iter().map(|f| (**f).clone()).collect();
+    let mut target_fields: Vec<CDFField> =
+        data_schema.fields().iter().map(|f| (**f).clone()).collect();
     target_fields.push(CDFField::new("_change_type", DataType::Utf8, false));
     target_fields.push(CDFField::new("_commit_version", DataType::Utf8, false));
     target_fields.push(CDFField::new(
@@ -1535,8 +1563,7 @@ pub(crate) async fn read_delta_cdf(
         .cloned()
     {
         if in_range(checkpoint_version, None) {
-            let checkpoint =
-                read_checkpoint_actions(context, root, &checkpoint_path).await?;
+            let checkpoint = read_checkpoint_actions(context, root, &checkpoint_path).await?;
             for (relative_path, partition_values) in &checkpoint.adds {
                 let rows = read_cdf_file(
                     context,
@@ -1690,23 +1717,34 @@ async fn read_cdf_file(
                         .column(idx)
                         .as_any()
                         .downcast_ref::<StringArray>()
-                        .map(|arr| (0..arr.len()).map(|i| if arr.is_null(i) { None } else { Some(arr.value(i).to_string()) }).collect())
+                        .map(|arr| {
+                            (0..arr.len())
+                                .map(|i| {
+                                    if arr.is_null(i) {
+                                        None
+                                    } else {
+                                        Some(arr.value(i).to_string())
+                                    }
+                                })
+                                .collect()
+                        })
                         .unwrap_or_default()
                 })
             };
             let types = read_str("_change_type");
             let versions = read_str("_commit_version");
-            let make = |values: &Option<Vec<Option<String>>>, fallback: &str, rows: usize| -> ArrayRef {
-                match values {
-                    Some(values) if values.len() == rows => {
-                        Arc::new(StringArray::from(
+            let make =
+                |values: &Option<Vec<Option<String>>>, fallback: &str, rows: usize| -> ArrayRef {
+                    match values {
+                        Some(values) if values.len() == rows => Arc::new(StringArray::from(
                             values.iter().map(|v| v.as_deref()).collect::<Vec<_>>(),
-                        )) as ArrayRef
+                        ))
+                            as ArrayRef,
+                        _ => Arc::new(StringArray::from(vec![fallback; rows])) as ArrayRef,
                     }
-                    _ => Arc::new(StringArray::from(vec![fallback; rows])) as ArrayRef,
-                }
-            };
-            let ts_col: Option<ArrayRef> = from_file("_commit_timestamp").map(|idx| batch.column(idx).clone());
+                };
+            let ts_col: Option<ArrayRef> =
+                from_file("_commit_timestamp").map(|idx| batch.column(idx).clone());
             (
                 make(&types, "insert", batch.num_rows()),
                 make(&versions, &version.to_string(), batch.num_rows()),
@@ -1715,7 +1753,10 @@ async fn read_cdf_file(
         } else {
             (
                 Arc::new(StringArray::from(vec![kind; batch.num_rows()])) as ArrayRef,
-                Arc::new(StringArray::from(vec![version.to_string(); batch.num_rows()])) as ArrayRef,
+                Arc::new(StringArray::from(vec![
+                    version.to_string();
+                    batch.num_rows()
+                ])) as ArrayRef,
                 None::<ArrayRef>,
             )
         };
@@ -1785,41 +1826,71 @@ mod object_store_tests {
             .unwrap()
         };
         let partitions = vec!["k".to_string()];
-        write_delta_table(&context, &root, &[batch(vec![1, 2], vec!["a", "b"])], &partitions, &[], false)
-            .await
-            .unwrap();
-        write_delta_table(&context, &root, &[batch(vec![3], vec!["a b"])], &[], &[], false)
-            .await
-            .unwrap();
+        write_delta_table(
+            &context,
+            &root,
+            &[batch(vec![1, 2], vec!["a", "b"])],
+            &partitions,
+            &[],
+            false,
+        )
+        .await
+        .unwrap();
+        write_delta_table(
+            &context,
+            &root,
+            &[batch(vec![3], vec!["a b"])],
+            &[],
+            &[],
+            false,
+        )
+        .await
+        .unwrap();
         assert!(root.is_delta_table().await.unwrap());
         // Partition value "a b" lives under the literal key `k=a%20b/`, as
         // Spark writes it.
-        let DeltaRoot::Remote { store, .. } = &root else { unreachable!() };
+        let DeltaRoot::Remote { store, .. } = &root else {
+            unreachable!()
+        };
         let listing = store
             .list_with_delimiter(Some(&ObjectPath::from("tables/t")))
             .await
             .unwrap();
-        let dirs: Vec<String> = listing.common_prefixes.iter().map(|p| p.to_string()).collect();
+        let dirs: Vec<String> = listing
+            .common_prefixes
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
         assert!(dirs.contains(&"tables/t/k=a%20b".to_string()), "{dirs:?}");
         let count = |batches: &[RecordBatch]| batches.iter().map(|b| b.num_rows()).sum::<usize>();
         let (_, batches) = read_delta_table(&context, &root).await.unwrap();
         assert_eq!(count(&batches), 3);
 
-        write_delta_table(&context, &root, &[batch(vec![9], vec!["z"])], &partitions, &[], true)
-            .await
-            .unwrap();
+        write_delta_table(
+            &context,
+            &root,
+            &[batch(vec![9], vec!["z"])],
+            &partitions,
+            &[],
+            true,
+        )
+        .await
+        .unwrap();
         let (_, batches) = read_delta_table(&context, &root).await.unwrap();
         assert_eq!(count(&batches), 1);
 
-        let (_, changes, latest) =
-            read_delta_cdf(&context, &root, &DeltaCdfOptions::default()).await.unwrap();
+        let (_, changes, latest) = read_delta_cdf(&context, &root, &DeltaCdfOptions::default())
+            .await
+            .unwrap();
         assert_eq!(latest, 2);
         assert_eq!(count(&changes), 3 + 3 + 1);
 
         // A version that already exists is never overwritten.
-        assert!(!root
-            .put_if_absent("_delta_log/00000000000000000000.json", b"{}".to_vec())
-            .await
-            .unwrap());
+        assert!(
+            !root
+                .put_if_absent("_delta_log/00000000000000000000.json", b"{}".to_vec())
+                .await
+                .unwrap()
+        );
     }
 }

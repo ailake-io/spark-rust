@@ -139,8 +139,7 @@ async fn connect_try_arithmetic_supports_calendar_intervals_natively() {
     let batch = &batches[0];
     // Generic month intervals surface as INTERVAL YEAR TO MONTH in Spark;
     // through Connect they materialize as YearMonth-typed columns.
-    let year_month_type =
-        DataType::Interval(datafusion::arrow::datatypes::IntervalUnit::YearMonth);
+    let year_month_type = DataType::Interval(datafusion::arrow::datatypes::IntervalUnit::YearMonth);
     for column in batch.columns().iter().take(4) {
         assert_eq!(column.data_type(), &year_month_type);
     }

@@ -6,11 +6,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use datafusion::arrow::util::pretty::pretty_format_batches;
-use engine_cluster::{attach, run_master_until, run_worker, WorkerOptions};
+use engine_cluster::{WorkerOptions, attach, run_master_until, run_worker};
 use engine_sql::NativeSession;
 
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 async fn rows(session: &NativeSession, sql: &str, mode: &str) -> String {
@@ -50,12 +54,16 @@ async fn cluster_returns_same_rows_as_local() {
     let view_slot = Arc::clone(&view);
     tokio::spawn(async move {
         let stopped = stopped.clone();
-        run_master_until(addr, move || {
-            let mut stopped = stopped.clone();
-            async move {
-                let _ = stopped.changed().await;
-            }
-        }, move |v| *view_slot.lock().unwrap() = Some(v))
+        run_master_until(
+            addr,
+            move || {
+                let mut stopped = stopped.clone();
+                async move {
+                    let _ = stopped.changed().await;
+                }
+            },
+            move |v| *view_slot.lock().unwrap() = Some(v),
+        )
         .await
         .unwrap();
     });
@@ -83,8 +91,14 @@ async fn cluster_returns_same_rows_as_local() {
     let view = view.lock().unwrap().clone().expect("scheduler started");
     let workers = view.workers().await.unwrap();
     assert_eq!(workers.len(), 2, "{workers:?}");
-    assert!(workers.iter().all(|w| w.status == "ALIVE" && w.cores == 2), "{workers:?}");
+    assert!(
+        workers.iter().all(|w| w.status == "ALIVE" && w.cores == 2),
+        "{workers:?}"
+    );
     let queries = view.queries().await.unwrap();
-    assert!(queries.iter().any(|q| q.status == "SUCCESSFUL"), "{queries:?}");
+    assert!(
+        queries.iter().any(|q| q.status == "SUCCESSFUL"),
+        "{queries:?}"
+    );
     let _ = stop.send(true);
 }

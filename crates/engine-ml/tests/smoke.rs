@@ -29,6 +29,23 @@ fn sparse_vector_validates_indices() {
 }
 
 #[test]
+fn vector_udt_tags_match_spark_dense_and_sparse_encoding() {
+    let dense = dense(&[1.0, 0.0, 3.0]);
+    let dense_udt = dense.to_udt().unwrap();
+    assert_eq!(dense_udt.kind, 1);
+    assert_eq!(dense_udt.size, None);
+    assert_eq!(dense_udt.indices, None);
+    assert_eq!(MlVector::from_udt(dense_udt).unwrap(), dense);
+
+    let sparse = MlVector::Sparse(SparseVector::new(3, vec![0, 2], vec![1.0, 3.0]).unwrap());
+    let sparse_udt = sparse.to_udt().unwrap();
+    assert_eq!(sparse_udt.kind, 0);
+    assert_eq!(sparse_udt.size, Some(3));
+    assert_eq!(sparse_udt.indices, Some(vec![0, 2]));
+    assert_eq!(MlVector::from_udt(sparse_udt).unwrap(), sparse);
+}
+
+#[test]
 fn minmax_scaler_scales_to_unit_range() {
     let fitted = MinMaxScaler::new(0.0, 1.0)
         .unwrap()
@@ -43,6 +60,25 @@ fn minmax_scaler_scales_to_unit_range() {
 }
 
 #[test]
+fn minmax_scaler_builds_from_distributed_extrema_with_sparse_zeros() {
+    let vectors = [
+        dense(&[1.0, 10.0, 2.0]),
+        MlVector::Sparse(SparseVector::new(3, vec![1, 2], vec![-5.0, 4.0]).unwrap()),
+    ];
+    let local = MinMaxScaler::new(-1.0, 1.0).unwrap().fit(&vectors).unwrap();
+    let distributed = MinMaxScaler::new(-1.0, 1.0)
+        .unwrap()
+        .fit_from_min_max(vec![0.0, -5.0, 2.0], vec![1.0, 10.0, 4.0])
+        .unwrap();
+    assert_eq!(distributed.minima(), local.minima());
+    assert_eq!(distributed.maxima(), local.maxima());
+    assert_eq!(
+        distributed.transform(&vectors[1]).unwrap(),
+        local.transform(&vectors[1]).unwrap()
+    );
+}
+
+#[test]
 fn standard_scaler_uses_sample_standard_deviation() {
     let fitted = StandardScaler::new()
         .with_mean(true)
@@ -52,6 +88,31 @@ fn standard_scaler_uses_sample_standard_deviation() {
     assert_eq!(fitted.standard_deviations(), [1.0]);
     assert_eq!(fitted.transform(&dense(&[1.0])).unwrap(), dense(&[-1.0]));
     assert_eq!(fitted.transform(&dense(&[3.0])).unwrap(), dense(&[1.0]));
+}
+
+#[test]
+fn standard_scaler_builds_from_distributed_mean_and_stddev() {
+    let vectors = [dense(&[1.0, 0.0]), dense(&[2.0, 4.0]), dense(&[3.0, 0.0])];
+    let local = StandardScaler::new().with_mean(true).fit(&vectors).unwrap();
+    let distributed = StandardScaler::new()
+        .with_mean(true)
+        .fit_from_mean_std(vec![2.0, 4.0 / 3.0], vec![1.0, (16.0_f64 / 3.0).sqrt()])
+        .unwrap();
+    for (actual, expected) in local.means().iter().zip(distributed.means()).chain(
+        local
+            .standard_deviations()
+            .iter()
+            .zip(distributed.standard_deviations()),
+    ) {
+        assert!((actual - expected).abs() < 1e-12);
+    }
+    for vector in vectors {
+        let local_values = local.transform(&vector).unwrap().to_dense();
+        let distributed_values = distributed.transform(&vector).unwrap().to_dense();
+        for (actual, expected) in local_values.iter().zip(distributed_values) {
+            assert!((actual - expected).abs() < 1e-12);
+        }
+    }
 }
 
 #[test]
@@ -380,6 +441,28 @@ fn idf_persistence_round_trip_and_spark_fixture() {
 }
 
 #[test]
+fn idf_fit_from_distributed_document_frequencies_matches_local_fit() {
+    let documents = [
+        dense(&[1.0, 0.0, 2.0, 0.0]),
+        MlVector::Sparse(SparseVector::new(4, vec![0, 2], vec![0.0, 3.0]).unwrap()),
+        dense(&[0.0, 4.0, 0.0, 0.0]),
+    ];
+    let local = IDF::new()
+        .with_min_doc_freq(2)
+        .unwrap()
+        .fit(&documents)
+        .unwrap();
+    let distributed = IDF::new()
+        .with_min_doc_freq(2)
+        .unwrap()
+        .fit_from_document_frequencies(4, 3, &[(2, 1), (0, 1), (2, 1), (1, 1)])
+        .unwrap();
+    assert_eq!(distributed.doc_freq(), local.doc_freq());
+    assert_eq!(distributed.idf(), local.idf());
+    assert_eq!(distributed.num_docs(), 3);
+}
+
+#[test]
 fn vector_indexer_persistence_round_trip_and_spark_fixture() {
     let rows = [
         dense(&[1.0, 10.0]),
@@ -466,6 +549,30 @@ fn count_vectorizer_persistence_round_trip_and_spark_fixture() {
 }
 
 #[test]
+fn count_vectorizer_aggregated_counts_match_local_fit() {
+    let documents = vec![
+        vec!["a".to_string(), "a".to_string(), "b".to_string()],
+        vec!["b".to_string(), "c".to_string()],
+        vec!["a".to_string(), "c".to_string(), "c".to_string()],
+    ];
+    let estimator = CountVectorizer::new("words", "features").unwrap();
+    let local = estimator.fit(&documents).unwrap();
+    let from_counts = estimator
+        .fit_from_counts(
+            3,
+            &[
+                ("a".into(), 1, 1),
+                ("a".into(), 2, 1),
+                ("b".into(), 2, 2),
+                ("c".into(), 3, 2),
+            ],
+        )
+        .unwrap();
+
+    assert_eq!(from_counts.vocabulary(), local.vocabulary());
+}
+
+#[test]
 fn index_to_string_persistence_round_trip_and_spark_fixture() {
     let transformer =
         IndexToString::new("idx", "label", vec!["x".to_string(), "y".to_string()]).unwrap();
@@ -496,6 +603,51 @@ fn index_to_string_persistence_round_trip_and_spark_fixture() {
 }
 
 #[test]
+fn index_to_string_matches_spark_cast_and_invalid_index_semantics() {
+    let transformer =
+        IndexToString::new("idx", "label", vec!["zero".to_string(), "one".to_string()]).unwrap();
+    assert_eq!(
+        transformer
+            .transform(&[Some(-0.9), Some(0.9), Some(1.9)])
+            .unwrap(),
+        ["zero", "zero", "one"]
+    );
+    assert!(matches!(
+        transformer.transform(&[Some(f64::NAN)]),
+        Err(engine_ml::IndexToStringError::CastOverflow { row: 0, .. })
+    ));
+    assert!(matches!(
+        transformer.transform(&[Some(f64::INFINITY)]),
+        Err(engine_ml::IndexToStringError::CastOverflow { row: 0, .. })
+    ));
+    assert!(matches!(
+        transformer.transform(&[Some(2.0)]),
+        Err(engine_ml::IndexToStringError::UnseenIndex {
+            row: 0,
+            index: Some(2)
+        })
+    ));
+    assert!(matches!(
+        transformer.transform(&[Some(2_147_483_647.9)]),
+        Err(engine_ml::IndexToStringError::UnseenIndex {
+            row: 0,
+            index: Some(i32::MAX)
+        })
+    ));
+    assert!(matches!(
+        transformer.transform(&[Some(2_147_483_648.0)]),
+        Err(engine_ml::IndexToStringError::CastOverflow { row: 0, .. })
+    ));
+    assert!(matches!(
+        transformer.transform(&[None]),
+        Err(engine_ml::IndexToStringError::UnseenIndex {
+            row: 0,
+            index: None
+        })
+    ));
+}
+
+#[test]
 fn one_hot_encoder_persistence_round_trip_and_spark_fixture() {
     let fitted = OneHotEncoder::new()
         .with_handle_invalid(OneHotEncoderHandleInvalid::Keep)
@@ -514,6 +666,48 @@ fn one_hot_encoder_persistence_round_trip_and_spark_fixture() {
     assert_eq!(loaded.output_col(), "idx_ohe");
     let _ = std::fs::remove_dir_all(&dir);
 
+    let multi_dir = std::env::temp_dir().join(format!(
+        "spark_rust_one_hot_multi_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&multi_dir);
+    let multi = engine_ml::OneHotEncoderModel::from_category_sizes(
+        vec![2, 3],
+        false,
+        OneHotEncoderHandleInvalid::Keep,
+    )
+    .unwrap()
+    .with_column_lists(
+        vec!["first_index".into(), "second_index".into()],
+        vec!["first_encoded".into(), "second_encoded".into()],
+    )
+    .unwrap();
+    multi.save(&multi_dir).unwrap();
+    let loaded_multi = engine_ml::OneHotEncoderModel::load(&multi_dir).unwrap();
+    assert_eq!(loaded_multi.category_sizes(), [2, 3]);
+    assert_eq!(loaded_multi.input_cols(), ["first_index", "second_index"]);
+    assert_eq!(
+        loaded_multi.output_cols(),
+        ["first_encoded", "second_encoded"]
+    );
+    assert_eq!(
+        loaded_multi
+            .transform_nullable_at(Some(1.0), 0)
+            .unwrap()
+            .unwrap()
+            .to_dense(),
+        [0.0, 1.0, 0.0]
+    );
+    assert_eq!(
+        loaded_multi
+            .transform_nullable_at(Some(2.0), 1)
+            .unwrap()
+            .unwrap()
+            .to_dense(),
+        [0.0, 0.0, 1.0, 0.0]
+    );
+    let _ = std::fs::remove_dir_all(&multi_dir);
+
     let fixture = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/one_hot_encoder_4_3_0"
@@ -525,6 +719,35 @@ fn one_hot_encoder_persistence_round_trip_and_spark_fixture() {
     assert_eq!(loaded.output_col(), "idx_ohe");
     assert_eq!(loaded.handle_invalid(), OneHotEncoderHandleInvalid::Keep);
     assert!(loaded.drop_last());
+}
+
+#[test]
+fn one_hot_encoder_truncates_fractional_indices_like_spark() {
+    let keep = OneHotEncoder::new()
+        .with_drop_last(false)
+        .with_handle_invalid(OneHotEncoderHandleInvalid::Keep)
+        .fit([Some(0.0), Some(1.0), Some(2.0)])
+        .unwrap();
+    assert_eq!(
+        keep.transform(1.5).unwrap().to_dense(),
+        [0.0, 1.0, 0.0, 0.0]
+    );
+    assert_eq!(
+        keep.transform(f64::NAN).unwrap().to_dense(),
+        [0.0, 0.0, 0.0, 1.0]
+    );
+    assert_eq!(
+        keep.transform(-0.9).unwrap().to_dense(),
+        [1.0, 0.0, 0.0, 0.0]
+    );
+    assert!(keep.transform_nullable(None).unwrap().is_none());
+
+    let error = OneHotEncoder::new()
+        .fit([Some(0.0), Some(1.0), Some(2.0)])
+        .unwrap();
+    assert_eq!(error.transform(1.5).unwrap().to_dense(), [0.0, 1.0]);
+    assert_eq!(error.transform(-0.9).unwrap().to_dense(), [1.0, 0.0]);
+    assert!(error.transform(3.0).is_err());
 }
 
 #[test]
@@ -1306,6 +1529,21 @@ fn max_abs_scaler_persistence_round_trip_and_spark_fixture() {
 }
 
 #[test]
+fn max_abs_scaler_builds_from_distributed_maxima_and_ignores_nan() {
+    let vectors = [dense(&[f64::NAN, -4.0, 0.0]), dense(&[0.0, 2.0, 0.0])];
+    let local = MaxAbsScaler::new().fit(&vectors).unwrap();
+    let distributed = MaxAbsScaler::new()
+        .fit_from_max_abs(vec![0.0, 4.0, 0.0])
+        .unwrap();
+    assert_eq!(local.max_abs(), distributed.max_abs());
+    assert_eq!(distributed.max_abs(), [0.0, 4.0, 0.0]);
+    assert_eq!(
+        MaxAbsScaler::new().fit_from_max_abs(Vec::new()),
+        Err(engine_ml::MaxAbsScalerError::NoFeatures)
+    );
+}
+
+#[test]
 fn robust_scaler_persistence_round_trip_and_spark_fixture() {
     let fitted = RobustScaler::new()
         .with_input_col("features")
@@ -2061,6 +2299,29 @@ fn mlp_persistence_round_trip_and_spark_fixture() {
     assert_eq!(loaded.weights().len(), 22);
     assert_eq!(loaded.predict(&dense(&[1.0, 2.0])).unwrap(), 0.0);
     assert_eq!(loaded.predict(&dense(&[8.0, 9.0])).unwrap(), 1.0);
+}
+
+#[test]
+fn quantile_discretizer_accepts_distributed_splits() {
+    let fitted = engine_ml::QuantileDiscretizer::new()
+        .with_input_col("value")
+        .with_output_col("bucket")
+        .with_num_buckets(4)
+        .unwrap()
+        .fit_from_quantiles(&[2.0, 2.0, -0.0])
+        .unwrap();
+    assert_eq!(fitted.splits(), [f64::NEG_INFINITY, 2.0, f64::INFINITY]);
+    assert_eq!(
+        engine_ml::QuantileDiscretizer::new()
+            .fit_from_quantiles(&[1.0, 1.0])
+            .unwrap()
+            .splits(),
+        [f64::NEG_INFINITY, 1.0, f64::INFINITY]
+    );
+    assert!(matches!(
+        engine_ml::QuantileDiscretizer::new().fit_from_quantiles(&[]),
+        Err(engine_ml::QuantileDiscretizerError::EmptyInput)
+    ));
 }
 
 #[test]
@@ -3542,7 +3803,12 @@ fn jpeg_assert_matches_ffmpeg(
     height: i32,
 ) {
     assert_eq!(
-        (decoded.width, decoded.height, decoded.n_channels, decoded.mode),
+        (
+            decoded.width,
+            decoded.height,
+            decoded.n_channels,
+            decoded.mode
+        ),
         (width, height, 3, 16)
     );
     assert_eq!(decoded.data.len(), expected_rgb.len());
@@ -3776,4 +4042,30 @@ fn png_interlaced_decode_matches_spark_probe() {
         .map(|i| (((i % 8) * 16 + (i / 8) * 8) % 256) as u8)
         .collect();
     assert_eq!(decoded.data, expected);
+}
+
+#[test]
+fn idf_transform_matches_spark_coordinate_bounds() {
+    use engine_ml::{IDFModel, MlVector, SparseVector};
+    let weights = [2.0, 3.0];
+    assert_eq!(IDFModel::transform_with_weights(&weights, &MlVector::Dense(vec![4.0])).unwrap(), MlVector::Dense(vec![8.0]));
+    assert!(IDFModel::transform_with_weights(&weights, &MlVector::Dense(vec![1.0; 3])).is_err());
+    let sparse = MlVector::Sparse(SparseVector::new(5, vec![1], vec![2.0]).unwrap());
+    let scaled = IDFModel::transform_with_weights(&weights, &sparse).unwrap();
+    assert_eq!(scaled, MlVector::Sparse(SparseVector::new(5, vec![1], vec![6.0]).unwrap()));
+    let invalid = MlVector::Sparse(SparseVector::new(5, vec![4], vec![2.0]).unwrap());
+    assert!(IDFModel::transform_with_weights(&weights, &invalid).is_err());
+}
+
+#[test]
+fn count_vectorizer_nullable_tokens_count_toward_relative_min_tf() {
+    use engine_ml::CountVectorizerModel;
+    let documents = vec![vec![Some("a".to_string()), None, None, None], vec![Some("a".to_string()), Some("a".to_string()), Some("unknown".to_string())], vec![]];
+    let model = CountVectorizerModel::new(vec!["a".to_string()]).unwrap().with_min_tf(0.5).unwrap();
+    let output = model.transform_nullable_batch(&documents).unwrap();
+    assert_eq!(output[0].to_dense(), vec![0.0]);
+    assert_eq!(output[1].to_dense(), vec![2.0]);
+    assert_eq!(output[2].to_dense(), vec![0.0]);
+    let output = model.with_binary(true).transform_nullable_batch(&documents).unwrap();
+    assert_eq!(output[1].to_dense(), vec![1.0]);
 }

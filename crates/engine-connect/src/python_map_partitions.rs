@@ -199,7 +199,7 @@ pub(super) async fn execute(
     let mut total_output_rows = 0_usize;
     let mut total_output_bytes = 0_usize;
     let mut total_output_batches = 0_usize;
-    for partition in input_partitions {
+    for (partition_id, partition) in input_partitions.into_iter().enumerate() {
         let (input_ipc, rows, arrow_bytes) = encode_partition(&input_schema, &partition)?;
         total_input_rows = total_input_rows.saturating_add(rows);
         total_input_bytes = total_input_bytes.saturating_add(arrow_bytes);
@@ -223,6 +223,7 @@ pub(super) async fn execute(
             &python.command,
             &python.python_ver,
             python.eval_type,
+            partition_id,
             &input_ipc,
             &schema_ipc,
             &scalar_args,
@@ -347,6 +348,7 @@ fn run_worker(
     command: &[u8],
     python_version: &str,
     eval_type: i32,
+    partition_id: usize,
     input_ipc: &[u8],
     schema_ipc: &[u8],
     scalar_args: &[serde_json::Value],
@@ -359,6 +361,7 @@ fn run_worker(
         .arg(python_version)
         .arg(eval_type.to_string())
         .arg(MAX_PARTITION_ARROW_BYTES.to_string())
+        .env("SPARK_RUST_PARTITION_ID", partition_id.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -470,6 +473,7 @@ mod tests {
             b"invalid cloudpickle payload",
             "0.0",
             207,
+            0,
             &vec![0; 8 * 1024 * 1024],
             &[],
             &[],

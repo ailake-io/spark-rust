@@ -15,9 +15,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
-use crate::store::{now_ms, JsonFile};
+use crate::store::{JsonFile, now_ms};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct CatalogInfo {
@@ -212,7 +212,11 @@ fn token_hash(token: &str) -> String {
 
 /// A new random personal access token (244 random bits).
 fn new_token() -> String {
-    format!("srpat-{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
+    format!(
+        "srpat-{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
 }
 
 #[derive(Debug)]
@@ -309,7 +313,10 @@ pub fn canonical_location(location: &str) -> UcResult<String> {
     let location = location.trim();
     // '%' (encodings), '?'/'#' (URL query/fragment) and control characters
     // could make the checked string and the resolved key differ.
-    if location.chars().any(|c| c == '%' || c == '?' || c == '#' || c.is_control()) {
+    if location
+        .chars()
+        .any(|c| c == '%' || c == '?' || c == '#' || c.is_control())
+    {
         return Err(UcError::invalid(format!(
             "location {location} may not contain '%', '?', '#' or control characters"
         )));
@@ -319,20 +326,30 @@ pub fn canonical_location(location: &str) -> UcResult<String> {
         Some((scheme, rest)) => {
             let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
             if host.is_empty() {
-                return Err(UcError::invalid(format!("location {location} has no bucket or host")));
+                return Err(UcError::invalid(format!(
+                    "location {location} has no bucket or host"
+                )));
             }
             (
-                format!("{}://{}", scheme.to_ascii_lowercase(), host.to_ascii_lowercase()),
+                format!(
+                    "{}://{}",
+                    scheme.to_ascii_lowercase(),
+                    host.to_ascii_lowercase()
+                ),
                 format!("/{path}"),
             )
         }
         None => (String::new(), location.to_string()),
     };
     if !path.starts_with('/') {
-        return Err(UcError::invalid(format!("location {location} must be an absolute path or URL")));
+        return Err(UcError::invalid(format!(
+            "location {location} must be an absolute path or URL"
+        )));
     }
     if path.contains('\\') {
-        return Err(UcError::invalid(format!("location {location} contains '\\'")));
+        return Err(UcError::invalid(format!(
+            "location {location} contains '\\'"
+        )));
     }
     let trimmed = path.trim_end_matches('/');
     for segment in trimmed.split('/').skip(1) {
@@ -346,11 +363,15 @@ pub fn canonical_location(location: &str) -> UcResult<String> {
     // The storage layer parses locations as URLs; refuse any the parser
     // would rewrite, so the checked string is the one that gets used.
     if !prefix.is_empty() {
-        let parsed = url::Url::parse(&canonical)
-            .map_err(|e| UcError::invalid(format!("location {location} is not a valid URL: {e}")))?;
+        let parsed = url::Url::parse(&canonical).map_err(|e| {
+            UcError::invalid(format!("location {location} is not a valid URL: {e}"))
+        })?;
         // Azure names the container as the URL user (container@account), OCI
         // the bucket (bucket@namespace).
-        let azure = matches!(parsed.scheme(), "abfs" | "abfss" | "wasb" | "wasbs" | "az" | "adl" | "oci");
+        let azure = matches!(
+            parsed.scheme(),
+            "abfs" | "abfss" | "wasb" | "wasbs" | "az" | "adl" | "oci"
+        );
         if parsed.password().is_some()
             || parsed.port().is_some()
             || (!azure && !parsed.username().is_empty())
@@ -382,11 +403,15 @@ pub fn canonical_location(location: &str) -> UcResult<String> {
 /// Whether two storage paths overlap (one equals or contains the other),
 /// comparing whole path segments of their canonical forms.
 fn paths_overlap(a: &str, b: &str) -> bool {
-    let canonical = |p: &str| canonical_location(p).unwrap_or_else(|_| p.trim_end_matches('/').to_string());
+    let canonical =
+        |p: &str| canonical_location(p).unwrap_or_else(|_| p.trim_end_matches('/').to_string());
     let (a, b) = (canonical(a), canonical(b));
     let (a, b) = (a.as_str(), b.as_str());
     let below = |child: &str, parent: &str| {
-        child == parent || child.strip_prefix(parent).is_some_and(|rest| rest.starts_with('/'))
+        child == parent
+            || child
+                .strip_prefix(parent)
+                .is_some_and(|rest| rest.starts_with('/'))
     };
     below(a, b) || below(b, a)
 }
@@ -423,7 +448,10 @@ impl UnityCatalog {
             // Profiles of a new metastore: readers and writers of `main`.
             for (group, privileges) in [
                 (READERS, &["USE_CATALOG", "USE_SCHEMA", "SELECT"][..]),
-                (WRITERS, &["USE_CATALOG", "USE_SCHEMA", "SELECT", "MODIFY"][..]),
+                (
+                    WRITERS,
+                    &["USE_CATALOG", "USE_SCHEMA", "SELECT", "MODIFY"][..],
+                ),
             ] {
                 catalog.update_group(group, &[], &[])?;
                 catalog.update_permissions(
@@ -535,7 +563,11 @@ impl UnityCatalog {
                 .remove(&key(full_name))
                 .ok_or_else(|| UcError::not_found("Schema", full_name))?;
             let prefix = format!("{}.", key(full_name));
-            let nested = m.tables.keys().chain(m.volumes.keys()).any(|k| k.starts_with(&prefix));
+            let nested = m
+                .tables
+                .keys()
+                .chain(m.volumes.keys())
+                .any(|k| k.starts_with(&prefix));
             if nested && !force {
                 return Err(UcError::invalid(format!(
                     "Schema '{full_name}' is not empty; use force=true."
@@ -578,7 +610,10 @@ impl UnityCatalog {
             f => f,
         };
         if !matches!(info.table_type.as_str(), "MANAGED" | "EXTERNAL" | "VIEW") {
-            return Err(UcError::invalid(format!("unknown table_type {}", info.table_type)));
+            return Err(UcError::invalid(format!(
+                "unknown table_type {}",
+                info.table_type
+            )));
         }
         if info.table_type == "EXTERNAL" {
             let Some(location) = &info.storage_location else {
@@ -692,7 +727,9 @@ impl UnityCatalog {
                 .remove(&key(full_name))
                 .ok_or_else(|| UcError::not_found("Volume", full_name))
         })?;
-        if volume.volume_type == "MANAGED" && Path::new(&volume.storage_location).starts_with(&self.storage_root) {
+        if volume.volume_type == "MANAGED"
+            && Path::new(&volume.storage_location).starts_with(&self.storage_root)
+        {
             let _ = std::fs::remove_dir_all(&volume.storage_location);
         }
         Ok(())
@@ -704,7 +741,9 @@ impl UnityCatalog {
         let mut parts = rest.splitn(4, '/');
         let (catalog, schema, volume) = (parts.next()?, parts.next()?, parts.next()?);
         let tail = parts.next().unwrap_or("");
-        let info = self.get_volume(&format!("{catalog}.{schema}.{volume}")).ok()?;
+        let info = self
+            .get_volume(&format!("{catalog}.{schema}.{volume}"))
+            .ok()?;
         Some(if tail.is_empty() {
             info.storage_location
         } else {
@@ -721,7 +760,10 @@ impl UnityCatalog {
             .ok_or_else(|| UcError::not_found("External location", name))
     }
 
-    pub fn create_external_location(&self, mut info: ExternalLocationInfo) -> UcResult<ExternalLocationInfo> {
+    pub fn create_external_location(
+        &self,
+        mut info: ExternalLocationInfo,
+    ) -> UcResult<ExternalLocationInfo> {
         check_name(&info.name)?;
         info.url = canonical_location(&info.url)?;
         if paths_overlap(&info.url, &self.storage_root.to_string_lossy()) {
@@ -739,7 +781,11 @@ impl UnityCatalog {
                 return Err(UcError::exists("External location", &info.name));
             }
             // As in Unity Catalog, external locations may not overlap.
-            if let Some(other) = m.external_locations.values().find(|l| paths_overlap(&l.url, &info.url)) {
+            if let Some(other) = m
+                .external_locations
+                .values()
+                .find(|l| paths_overlap(&l.url, &info.url))
+            {
                 return Err(UcError::invalid(format!(
                     "external location {} overlaps existing location '{}' ({})",
                     info.url, other.name, other.url
@@ -759,7 +805,9 @@ impl UnityCatalog {
                 .ok_or_else(|| UcError::not_found("External location", name))?;
             if let Some(table) = m.tables.values().find(|t| {
                 t.table_type == "EXTERNAL"
-                    && t.storage_location.as_deref().is_some_and(|l| paths_overlap(l, &location.url))
+                    && t.storage_location
+                        .as_deref()
+                        .is_some_and(|l| paths_overlap(l, &location.url))
             }) {
                 return Err(UcError::invalid(format!(
                     "external location '{name}' is used by table {}",
@@ -779,7 +827,12 @@ impl UnityCatalog {
         self.read(|m| {
             m.external_locations
                 .values()
-                .find(|l| path == l.url || path.strip_prefix(l.url.as_str()).is_some_and(|r| r.starts_with('/')))
+                .find(|l| {
+                    path == l.url
+                        || path
+                            .strip_prefix(l.url.as_str())
+                            .is_some_and(|r| r.starts_with('/'))
+                })
                 .cloned()
         })
     }
@@ -795,14 +848,20 @@ impl UnityCatalog {
         }
         self.read(|m| {
             if let Some(table) = m.tables.values().find(|t| {
-                t.storage_location.as_deref().is_some_and(|l| paths_overlap(l, location))
+                t.storage_location
+                    .as_deref()
+                    .is_some_and(|l| paths_overlap(l, location))
             }) {
                 return Err(UcError::invalid(format!(
                     "location {location} overlaps table {}",
                     table.full_name
                 )));
             }
-            if let Some(volume) = m.volumes.values().find(|v| paths_overlap(&v.storage_location, location)) {
+            if let Some(volume) = m
+                .volumes
+                .values()
+                .find(|v| paths_overlap(&v.storage_location, location))
+            {
                 return Err(UcError::invalid(format!(
                     "location {location} overlaps volume {}",
                     volume.full_name
@@ -815,13 +874,15 @@ impl UnityCatalog {
     fn holds(&self, principal: &str, securable: &str, name: &str, wanted: &str) -> bool {
         let identities = self.identities(principal);
         self.read(|m| {
-            m.grants.get(&format!("{securable}/{}", key(name))).is_some_and(|grants| {
-                identities.iter().any(|who| {
-                    grants
-                        .get(who)
-                        .is_some_and(|ps| ps.iter().any(|p| p == wanted || p == "ALL_PRIVILEGES"))
+            m.grants
+                .get(&format!("{securable}/{}", key(name)))
+                .is_some_and(|grants| {
+                    identities.iter().any(|who| {
+                        grants.get(who).is_some_and(|ps| {
+                            ps.iter().any(|p| p == wanted || p == "ALL_PRIVILEGES")
+                        })
+                    })
                 })
-            })
         })
     }
 
@@ -832,7 +893,8 @@ impl UnityCatalog {
             return false;
         };
         let catalog = info.catalog_name.clone();
-        self.get_catalog(&catalog).is_ok_and(|c| self.is_owner(principal, &c.owner))
+        self.get_catalog(&catalog)
+            .is_ok_and(|c| self.is_owner(principal, &c.owner))
             || self.is_owner(principal, &info.owner)
             || (self.holds(principal, "catalog", &catalog, "USE_CATALOG")
                 && (self.holds(principal, "schema", schema, "USE_SCHEMA")
@@ -844,7 +906,8 @@ impl UnityCatalog {
     /// Unity Catalog's rule for creating a schema: ownership of the catalog,
     /// or USE_CATALOG and CREATE_SCHEMA on it.
     pub fn can_create_schema(&self, principal: &str, catalog: &str) -> bool {
-        self.get_catalog(catalog).is_ok_and(|c| self.is_owner(principal, &c.owner))
+        self.get_catalog(catalog)
+            .is_ok_and(|c| self.is_owner(principal, &c.owner))
             || (self.holds(principal, "catalog", catalog, "USE_CATALOG")
                 && self.holds(principal, "catalog", catalog, "CREATE_SCHEMA"))
     }
@@ -855,7 +918,9 @@ impl UnityCatalog {
             return false;
         };
         self.is_owner(principal, &info.owner)
-            || self.get_catalog(&info.catalog_name).is_ok_and(|c| self.is_owner(principal, &c.owner))
+            || self
+                .get_catalog(&info.catalog_name)
+                .is_ok_and(|c| self.is_owner(principal, &c.owner))
     }
 
     /// Whether `principal` owns the table, its schema or its catalog (needed
@@ -866,8 +931,12 @@ impl UnityCatalog {
         };
         let schema = format!("{}.{}", info.catalog_name, info.schema_name);
         self.is_owner(principal, &info.owner)
-            || self.get_schema(&schema).is_ok_and(|s| self.is_owner(principal, &s.owner))
-            || self.get_catalog(&info.catalog_name).is_ok_and(|c| self.is_owner(principal, &c.owner))
+            || self
+                .get_schema(&schema)
+                .is_ok_and(|s| self.is_owner(principal, &s.owner))
+            || self
+                .get_catalog(&info.catalog_name)
+                .is_ok_and(|c| self.is_owner(principal, &c.owner))
     }
 
     /// `principal` and every group it belongs to, directly or through other
@@ -899,7 +968,10 @@ impl UnityCatalog {
         self.read(|m| {
             m.users
                 .values()
-                .map(|u| UserInfo { token_sha256: String::new(), ..u.clone() })
+                .map(|u| UserInfo {
+                    token_sha256: String::new(),
+                    ..u.clone()
+                })
                 .collect()
         })
     }
@@ -908,7 +980,11 @@ impl UnityCatalog {
     /// old one stops working.
     pub fn issue_token(&self, name: &str, admin: Option<bool>) -> UcResult<String> {
         let name = name.trim();
-        if name.is_empty() || name.len() > 255 || name.chars().any(char::is_control) || name == "account users" {
+        if name.is_empty()
+            || name.len() > 255
+            || name.chars().any(char::is_control)
+            || name == "account users"
+        {
             return Err(UcError::invalid("invalid user name"));
         }
         let token = new_token();
@@ -938,7 +1014,13 @@ impl UnityCatalog {
     /// the writers / readers group), or `custom`.
     pub fn profile(&self, name: &str) -> String {
         let admin = self.read(|m| m.users.get(name).is_some_and(|u| u.admin));
-        let member = |g: &str| self.read(|m| m.groups.get(g).is_some_and(|ms| ms.iter().any(|x| x == name)));
+        let member = |g: &str| {
+            self.read(|m| {
+                m.groups
+                    .get(g)
+                    .is_some_and(|ms| ms.iter().any(|x| x == name))
+            })
+        };
         if admin {
             "admin"
         } else if member(WRITERS) {
@@ -962,20 +1044,34 @@ impl UnityCatalog {
             other => return Err(UcError::invalid(format!("unknown profile {other}"))),
         };
         self.write(|m| {
-            let user = m.users.get_mut(name).ok_or_else(|| UcError::not_found("User", name))?;
+            let user = m
+                .users
+                .get_mut(name)
+                .ok_or_else(|| UcError::not_found("User", name))?;
             user.admin = admin;
             Ok(())
         })?;
         for g in [READERS, WRITERS] {
-            let add: Vec<String> = (group == Some(g)).then(|| name.to_string()).into_iter().collect();
-            let remove: Vec<String> = (group != Some(g)).then(|| name.to_string()).into_iter().collect();
+            let add: Vec<String> = (group == Some(g))
+                .then(|| name.to_string())
+                .into_iter()
+                .collect();
+            let remove: Vec<String> = (group != Some(g))
+                .then(|| name.to_string())
+                .into_iter()
+                .collect();
             self.update_group(g, &add, &remove)?;
         }
         Ok(())
     }
 
     pub fn delete_user(&self, name: &str) -> UcResult<()> {
-        self.write(|m| m.users.remove(name).map(drop).ok_or_else(|| UcError::not_found("User", name)))
+        self.write(|m| {
+            m.users
+                .remove(name)
+                .map(drop)
+                .ok_or_else(|| UcError::not_found("User", name))
+        })
     }
 
     /// The user a personal access token belongs to: (name, admin).
@@ -1022,14 +1118,23 @@ impl UnityCatalog {
     ) -> UcResult<TableInfo> {
         let k = key(full_name);
         self.write(|m| {
-            let table = m.tables.get_mut(&k).ok_or_else(|| UcError::not_found("Table", full_name))?;
+            let table = m
+                .tables
+                .get_mut(&k)
+                .ok_or_else(|| UcError::not_found("Table", full_name))?;
             if let Some(filter) = row_filter {
                 table.row_filter = Some(filter.trim().to_string()).filter(|f| !f.is_empty());
             }
             if let Some(masks) = column_masks {
                 for column in masks.keys() {
-                    if !table.columns.iter().any(|c| c.name.eq_ignore_ascii_case(column)) {
-                        return Err(UcError::invalid(format!("no column {column} in {full_name}")));
+                    if !table
+                        .columns
+                        .iter()
+                        .any(|c| c.name.eq_ignore_ascii_case(column))
+                    {
+                        return Err(UcError::invalid(format!(
+                            "no column {column} in {full_name}"
+                        )));
                     }
                 }
                 table.column_masks = masks
@@ -1043,17 +1148,29 @@ impl UnityCatalog {
     }
 
     pub fn list_groups(&self) -> Vec<(String, Vec<String>)> {
-        self.read(|m| m.groups.iter().map(|(g, members)| (g.clone(), members.clone())).collect())
+        self.read(|m| {
+            m.groups
+                .iter()
+                .map(|(g, members)| (g.clone(), members.clone()))
+                .collect()
+        })
     }
 
     /// Create a group, or add/remove members of an existing one.
-    pub fn update_group(&self, name: &str, add: &[String], remove: &[String]) -> UcResult<Vec<String>> {
+    pub fn update_group(
+        &self,
+        name: &str,
+        add: &[String],
+        remove: &[String],
+    ) -> UcResult<Vec<String>> {
         let name = name.trim();
         if name.is_empty() || name.len() > 255 || name.chars().any(char::is_control) {
             return Err(UcError::invalid("invalid group name"));
         }
         if name == "account users" {
-            return Err(UcError::invalid("'account users' contains everyone and cannot be edited"));
+            return Err(UcError::invalid(
+                "'account users' contains everyone and cannot be edited",
+            ));
         }
         self.write(|m| {
             let members = m.groups.entry(name.to_string()).or_default();
@@ -1089,11 +1206,18 @@ impl UnityCatalog {
     /// CREATE_EXTERNAL_TABLE on the external location that contains the path
     /// (or ownership of it). The path must also be free (see
     /// [`Self::check_location_free`]).
-    pub fn check_create_external_table(&self, principal: &str, schema: &str, location: &str) -> UcResult<()> {
+    pub fn check_create_external_table(
+        &self,
+        principal: &str,
+        schema: &str,
+        location: &str,
+    ) -> UcResult<()> {
         let location = &canonical_location(location)?;
         let info = self.get_schema(schema)?;
         let catalog = info.catalog_name.clone();
-        let schema_ok = self.get_catalog(&catalog).is_ok_and(|c| self.is_owner(principal, &c.owner))
+        let schema_ok = self
+            .get_catalog(&catalog)
+            .is_ok_and(|c| self.is_owner(principal, &c.owner))
             || self.is_owner(principal, &info.owner)
             || (self.holds(principal, "catalog", &catalog, "USE_CATALOG")
                 && (self.holds(principal, "schema", schema, "USE_SCHEMA")
@@ -1111,7 +1235,12 @@ impl UnityCatalog {
             )));
         };
         if !self.is_owner(principal, &external.owner)
-            && !self.holds(principal, "external_location", &external.name, "CREATE_EXTERNAL_TABLE")
+            && !self.holds(
+                principal,
+                "external_location",
+                &external.name,
+                "CREATE_EXTERNAL_TABLE",
+            )
         {
             return Err(UcError::denied(format!(
                 "User '{principal}' does not have CREATE_EXTERNAL_TABLE on External Location '{}'.",
@@ -1164,7 +1293,12 @@ impl UnityCatalog {
                 .flat_map(|(securable, grants)| {
                     let (kind, name) = securable.split_once('/').unwrap_or((securable, ""));
                     grants.iter().map(move |(principal, privileges)| {
-                        (kind.to_string(), name.to_string(), principal.clone(), privileges.clone())
+                        (
+                            kind.to_string(),
+                            name.to_string(),
+                            principal.clone(),
+                            privileges.clone(),
+                        )
                     })
                 })
                 .collect()
@@ -1218,7 +1352,9 @@ impl UnityCatalog {
         };
         let catalog = info.catalog_name.clone();
         let schema = format!("{}.{}", info.catalog_name, info.schema_name);
-        let holds = |securable: &str, name: &str, wanted: &str| self.holds(principal, securable, name, wanted);
+        let holds = |securable: &str, name: &str, wanted: &str| {
+            self.holds(principal, securable, name, wanted)
+        };
         let owner = |owner: &str| self.is_owner(principal, owner);
         let catalog_owner = self.get_catalog(&catalog).is_ok_and(|c| owner(&c.owner));
         let schema_owner = self.get_schema(&schema).is_ok_and(|s| owner(&s.owner));
@@ -1352,7 +1488,9 @@ pub fn router(uc: UnityCatalog) -> Router {
         .route("/tables", get(list_tables).post(create_table))
         .route(
             "/tables/{full_name}",
-            get(get_table).delete(delete_table).patch(update_table_route),
+            get(get_table)
+                .delete(delete_table)
+                .patch(update_table_route),
         )
         .route("/volumes", get(list_volumes).post(create_volume))
         .route(
@@ -1370,10 +1508,16 @@ pub fn router(uc: UnityCatalog) -> Router {
         .route("/grants", get(list_grants))
         .route("/users", get(list_users))
         .route("/users/me", get(current_user))
-        .route("/users/{name}", axum::routing::delete(delete_user).patch(update_user))
+        .route(
+            "/users/{name}",
+            axum::routing::delete(delete_user).patch(update_user),
+        )
         .route("/users/{name}/token", axum::routing::post(issue_token))
         .route("/groups", get(list_groups))
-        .route("/groups/{name}", get(get_group).patch(update_group).delete(delete_group))
+        .route(
+            "/groups/{name}",
+            get(get_group).patch(update_group).delete(delete_group),
+        )
         .route("/lineage/{full_name}", get(get_lineage))
         .route(
             "/external-locations",
@@ -1381,11 +1525,13 @@ pub fn router(uc: UnityCatalog) -> Router {
         )
         .route(
             "/external-locations/{name}",
-            get(get_external_location).delete(delete_external_location).patch(
-                |uc: State<UnityCatalog>, UrlPath(n): UrlPath<String>, b: Json<OwnerChange>| {
-                    change_owner(uc, "external_location", n, b)
-                },
-            ),
+            get(get_external_location)
+                .delete(delete_external_location)
+                .patch(
+                    |uc: State<UnityCatalog>, UrlPath(n): UrlPath<String>, b: Json<OwnerChange>| {
+                        change_owner(uc, "external_location", n, b)
+                    },
+                ),
         )
         .with_state(uc)
 }
@@ -1470,7 +1616,9 @@ async fn current_user(
         return Err(UcError::not_found("User", "current"));
     };
     let groups: Vec<String> = uc.identities(&caller.name).into_iter().skip(1).collect();
-    Ok(Json(json!({"name": caller.name, "admin": caller.admin, "groups": groups})))
+    Ok(Json(
+        json!({"name": caller.name, "admin": caller.admin, "groups": groups}),
+    ))
 }
 #[derive(Deserialize)]
 struct IssueToken {
@@ -1487,7 +1635,10 @@ async fn issue_token(
     let token = uc.issue_token(&name, admin)?;
     Ok(Json(json!({"name": name, "token": token})))
 }
-async fn delete_user(State(uc): State<UnityCatalog>, UrlPath(name): UrlPath<String>) -> UcResult<Json<Value>> {
+async fn delete_user(
+    State(uc): State<UnityCatalog>,
+    UrlPath(name): UrlPath<String>,
+) -> UcResult<Json<Value>> {
     uc.delete_user(&name).map(|()| Json(json!({})))
 }
 
@@ -1507,7 +1658,10 @@ async fn list_groups(State(uc): State<UnityCatalog>) -> Json<Value> {
         .collect();
     Json(json!({ "groups": groups }))
 }
-async fn get_group(State(uc): State<UnityCatalog>, UrlPath(name): UrlPath<String>) -> UcResult<Json<Value>> {
+async fn get_group(
+    State(uc): State<UnityCatalog>,
+    UrlPath(name): UrlPath<String>,
+) -> UcResult<Json<Value>> {
     uc.list_groups()
         .into_iter()
         .find(|(g, _)| *g == name)
@@ -1523,7 +1677,10 @@ async fn update_group(
     let members = uc.update_group(&name, &change.add, &change.remove)?;
     Ok(Json(json!({"name": name, "members": members})))
 }
-async fn delete_group(State(uc): State<UnityCatalog>, UrlPath(name): UrlPath<String>) -> UcResult<Json<Value>> {
+async fn delete_group(
+    State(uc): State<UnityCatalog>,
+    UrlPath(name): UrlPath<String>,
+) -> UcResult<Json<Value>> {
     uc.delete_group(&name).map(|()| Json(json!({})))
 }
 
@@ -1584,9 +1741,13 @@ async fn list_tables(
     Query(params): Query<ListParams>,
 ) -> UcResult<Json<Value>> {
     let (Some(catalog), Some(schema)) = (params.catalog_name, params.schema_name) else {
-        return Err(UcError::invalid("catalog_name and schema_name are required"));
+        return Err(UcError::invalid(
+            "catalog_name and schema_name are required",
+        ));
     };
-    Ok(Json(json!({ "tables": uc.list_tables(&catalog, &schema)? })))
+    Ok(Json(
+        json!({ "tables": uc.list_tables(&catalog, &schema)? }),
+    ))
 }
 async fn create_table(
     State(uc): State<UnityCatalog>,
@@ -1611,9 +1772,13 @@ async fn list_volumes(
     Query(params): Query<ListParams>,
 ) -> UcResult<Json<Value>> {
     let (Some(catalog), Some(schema)) = (params.catalog_name, params.schema_name) else {
-        return Err(UcError::invalid("catalog_name and schema_name are required"));
+        return Err(UcError::invalid(
+            "catalog_name and schema_name are required",
+        ));
     };
-    Ok(Json(json!({ "volumes": uc.list_volumes(&catalog, &schema)? })))
+    Ok(Json(
+        json!({ "volumes": uc.list_volumes(&catalog, &schema)? }),
+    ))
 }
 async fn create_volume(
     State(uc): State<UnityCatalog>,
@@ -1710,32 +1875,55 @@ mod external_location_tests {
         let dir = std::env::temp_dir().join(format!("sr-uc-extloc-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let uc = UnityCatalog::open(&dir).unwrap();
-        let check = |location: &str| uc.check_create_external_table("alice", "main.default", location);
+        let check =
+            |location: &str| uc.check_create_external_table("alice", "main.default", location);
         assert!(check("s3://lake/a").is_err(), "no grants");
         grant(&uc, "catalog", "main", &["USE_CATALOG"]);
-        grant(&uc, "schema", "main.default", &["USE_SCHEMA", "CREATE_TABLE"]);
-        assert!(check("s3://lake/a").unwrap_err().message.contains("No external location"));
+        grant(
+            &uc,
+            "schema",
+            "main.default",
+            &["USE_SCHEMA", "CREATE_TABLE"],
+        );
+        assert!(
+            check("s3://lake/a")
+                .unwrap_err()
+                .message
+                .contains("No external location")
+        );
         uc.create_external_location(ExternalLocationInfo {
             name: "lake".into(),
             url: "s3://lake/".into(),
             ..Default::default()
         })
         .unwrap();
-        assert!(uc
-            .create_external_location(ExternalLocationInfo {
+        assert!(
+            uc.create_external_location(ExternalLocationInfo {
                 name: "inner".into(),
                 url: "s3://lake/x".into(),
                 ..Default::default()
             })
-            .is_err());
-        assert!(check("s3://lake/a").unwrap_err().message.contains("CREATE_EXTERNAL_TABLE"));
+            .is_err()
+        );
+        assert!(
+            check("s3://lake/a")
+                .unwrap_err()
+                .message
+                .contains("CREATE_EXTERNAL_TABLE")
+        );
         grant(&uc, "external_location", "lake", &["CREATE_EXTERNAL_TABLE"]);
         check("s3://lake/a").unwrap();
-        assert!(check("s3://lakehouse/a").is_err(), "prefix must match whole segments");
+        assert!(
+            check("s3://lakehouse/a").is_err(),
+            "prefix must match whole segments"
+        );
         assert!(check("s3://lake/a/../../other").is_err(), "no '..' escapes");
         assert!(check("s3://lake//a").is_err(), "no empty segments");
         assert!(check("relative/a").is_err(), "local paths must be absolute");
-        assert!(check("s3://lake/a/%2e%2e/%2E%2e/other").is_err(), "encoded dots");
+        assert!(
+            check("s3://lake/a/%2e%2e/%2E%2e/other").is_err(),
+            "encoded dots"
+        );
         assert!(check("s3://lake/a/%41").is_err(), "any encoding");
         assert!(check("s3://user@lake/a").is_err(), "user in non-Azure URL");
         assert!(check("s3://lake:9/a").is_err(), "port");
@@ -1756,7 +1944,12 @@ mod external_location_tests {
             ..Default::default()
         })
         .unwrap();
-        assert!(check("s3://lake/a/b").unwrap_err().message.contains("overlaps table"));
+        assert!(
+            check("s3://lake/a/b")
+                .unwrap_err()
+                .message
+                .contains("overlaps table")
+        );
         assert!(uc.delete_external_location("lake").is_err(), "in use");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1795,8 +1988,10 @@ mod group_tests {
         grant("table", "main.default.t", "analysts", &["SELECT"]);
         assert!(!uc.has_table_privilege("alice", "main.default.t", "SELECT"));
         // alice ∈ data-team ∈ analysts
-        uc.update_group("data-team", &["alice".into()], &[]).unwrap();
-        uc.update_group("analysts", &["data-team".into()], &[]).unwrap();
+        uc.update_group("data-team", &["alice".into()], &[])
+            .unwrap();
+        uc.update_group("analysts", &["data-team".into()], &[])
+            .unwrap();
         assert!(uc.has_table_privilege("alice", "main.default.t", "SELECT"));
         assert!(!uc.has_table_privilege("alice", "main.default.t", "MODIFY"));
         assert!(!uc.has_table_privilege("bob", "main.default.t", "SELECT"));
@@ -1804,9 +1999,13 @@ mod group_tests {
         grant("table", "main.default.t", "account users", &["MODIFY"]);
         assert!(uc.has_table_privilege("alice", "main.default.t", "MODIFY"));
         // Removing the membership removes the access.
-        uc.update_group("data-team", &[], &["alice".into()]).unwrap();
+        uc.update_group("data-team", &[], &["alice".into()])
+            .unwrap();
         assert!(!uc.has_table_privilege("alice", "main.default.t", "SELECT"));
-        assert!(uc.update_group("account users", &["x".into()], &[]).is_err());
+        assert!(
+            uc.update_group("account users", &["x".into()], &[])
+                .is_err()
+        );
         assert!(uc.update_group("g", &["g".into()], &[]).is_err());
         uc.delete_group("data-team").unwrap();
         assert!(uc.delete_group("data-team").is_err());
@@ -1826,12 +2025,18 @@ mod user_tests {
         let token = uc.issue_token("alice", None).unwrap();
         assert_eq!(uc.user_for_token(&token), Some(("alice".into(), false)));
         assert_eq!(uc.user_for_token("srpat-wrong"), None);
-        assert!(uc.list_users().iter().all(|u| u.token_sha256.is_empty()), "hashes stay private");
+        assert!(
+            uc.list_users().iter().all(|u| u.token_sha256.is_empty()),
+            "hashes stay private"
+        );
         let rotated = uc.issue_token("alice", Some(true)).unwrap();
         assert_eq!(uc.user_for_token(&token), None, "old token revoked");
         assert_eq!(uc.user_for_token(&rotated), Some(("alice".into(), true)));
         uc.update_group("g", &[], &[]).unwrap();
-        assert!(uc.issue_token("g", None).is_err(), "names are users or groups, not both");
+        assert!(
+            uc.issue_token("g", None).is_err(),
+            "names are users or groups, not both"
+        );
         uc.delete_user("alice").unwrap();
         assert_eq!(uc.user_for_token(&rotated), None);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1857,7 +2062,10 @@ mod owner_tests {
         assert!(!uc.has_table_privilege("bob", "main.default.t", "MODIFY"));
         uc.set_owner("table", "main.default.t", "owners").unwrap();
         uc.update_group("owners", &["bob".into()], &[]).unwrap();
-        assert!(uc.has_table_privilege("bob", "main.default.t", "MODIFY"), "group owns it");
+        assert!(
+            uc.has_table_privilege("bob", "main.default.t", "MODIFY"),
+            "group owns it"
+        );
         assert_eq!(uc.get_table("main.default.t").unwrap().owner, "owners");
         assert!(uc.set_owner("table", "main.default.nope", "bob").is_err());
         assert!(uc.set_owner("catalog", "main", " ").is_err());
@@ -1892,7 +2100,11 @@ mod profile_tests {
         assert!(!uc.has_table_privilege("ana", "main.default.t", "MODIFY"));
         uc.set_profile("ana", "writer").unwrap();
         assert!(uc.has_table_privilege("ana", "main.default.t", "MODIFY"));
-        assert!(!uc.list_groups().iter().any(|(g, ms)| g == READERS && ms.contains(&"ana".to_string())));
+        assert!(
+            !uc.list_groups()
+                .iter()
+                .any(|(g, ms)| g == READERS && ms.contains(&"ana".to_string()))
+        );
         uc.set_profile("ana", "admin").unwrap();
         assert_eq!(uc.user_for_token(&token), Some(("ana".into(), true)));
         assert!(uc.set_profile("ana", "root").is_err());

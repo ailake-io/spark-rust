@@ -44,6 +44,10 @@ async fn union_inputs_widen_decimal_and_double_to_double() {
         .collect()
         .await
         .unwrap();
-    let types = batches[0].column(0).as_any().downcast_ref::<StringArray>().unwrap();
+    let types = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
     assert_eq!(types.value(0), "double");
 }

@@ -156,10 +156,7 @@ async fn connect_try_add_and_subtract_support_time_intervals() {
 
     let batch = &batches[0];
     for field in batch.schema().fields() {
-        assert_eq!(
-            field.data_type(),
-            &DataType::Time64(TimeUnit::Microsecond)
-        );
+        assert_eq!(field.data_type(), &DataType::Time64(TimeUnit::Microsecond));
     }
     let added = batch
         .column(0)

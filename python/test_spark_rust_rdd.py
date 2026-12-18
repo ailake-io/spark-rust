@@ -10,6 +10,40 @@ import tempfile
 WORDS = os.path.join(tempfile.mkdtemp(), "words.txt")
 open(WORDS, "w").write("a b\nb c\n")
 r = sc.parallelize(range(10), 3)
+assert r.getNumPartitions() == 3
+assert r.map(lambda x: x).getNumPartitions() == 3
+assert r.filter(lambda x: x % 2 == 0).getNumPartitions() == 3
+assert r.repartition(4).getNumPartitions() == 4
+assert r.coalesce(2).getNumPartitions() == 2
+assert r.coalesce(4, shuffle=True).getNumPartitions() == 4
+known_partitions = spark.range(4).select("id").rdd
+known_count = known_partitions.getNumPartitions()
+assert known_count == 1
+assert sorted(known_partitions.mapPartitionsWithIndex(lambda i, _: [i]).collect()) == list(range(known_count))
+known_zip = known_partitions.zipWithIndex()
+assert known_zip.getNumPartitions() == known_count
+assert sorted(index for _, index in known_zip.collect()) == list(range(4))
+assert sc.parallelize(range(6)).getNumPartitions() == sc.defaultParallelism
+assert sc.range(6).getNumPartitions() == sc.defaultParallelism
+for create_rdd in (lambda: sc.parallelize([1], 0), lambda: sc.range(2, numSlices=0)):
+    try:
+        create_rdd()
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("numSlices <= 0 must be rejected")
+indexed_partitions = r.mapPartitionsWithIndex(lambda i, it: [(i, list(it))]).collect()
+assert sorted(i for i, _ in indexed_partitions) == [0, 1, 2], indexed_partitions
+expected_indices = {}
+offset = 0
+for partition_id, values in sorted(indexed_partitions):
+    for local_index, value in enumerate(values):
+        expected_indices[value] = offset + local_index
+    offset += len(values)
+assert dict(r.zipWithIndex().collect()) == expected_indices
+assert sorted(index for _, index in r.filter(lambda x: x % 2 == 0).zipWithIndex().collect()) == list(range(5))
+assert sc.parallelize([], 3).zipWithIndex().collect() == []
+assert sc.parallelize(range(4), 1).zipWithIndex().collect() == [(0, 0), (1, 1), (2, 2), (3, 3)]
 assert r.map(lambda x: x*x).filter(lambda x: x % 2).collect() == [1, 9, 25, 49, 81] or sorted(r.map(lambda x: x*x).filter(lambda x: x % 2).collect()) == [1, 9, 25, 49, 81]
 assert r.sum() == 45 and r.count() == 10 and r.reduce(lambda a, b: a + b) == 45 and r.max() == 9 and r.mean() == 4.5
 assert r.take(3) == [0, 1, 2] or len(r.take(3)) == 3
@@ -30,6 +64,31 @@ assert spark.range(4).rdd.map(lambda row: row.id * 2).sum() == 12
 assert sorted(sc.parallelize([1, 2]).cartesian(sc.parallelize(["a"])).collect()) == [(1, "a"), (2, "a")]
 assert dict(sc.parallelize(["a", "b", "a"]).countByValue()) == {"a": 2, "b": 1}
 acc = sc.accumulator(0); r.foreach(lambda x: acc.add(x)); assert acc.value == 45, acc.value
+from pyspark import StorageLevel
+import os
+cached_rdd = sc.parallelize([0], 1).map(lambda _: os.urandom(16)).cache()
+assert cached_rdd.getStorageLevel() == StorageLevel.MEMORY_ONLY, cached_rdd.getStorageLevel()
+cached_once = cached_rdd.collect()
+assert cached_rdd.collect() == cached_once, "cache should reuse materialized RDD results"
+assert cached_rdd.unpersist() is cached_rdd
+assert cached_rdd.getStorageLevel() == StorageLevel.NONE, cached_rdd.getStorageLevel()
+for level in [StorageLevel.MEMORY_AND_DISK, StorageLevel.DISK_ONLY]:
+    cached_rdd.persist(level)
+    assert cached_rdd.getStorageLevel() == level
+    once = cached_rdd.collect()
+    assert cached_rdd.collect() == once
+    cached_rdd.unpersist()
+for level in [StorageLevel.MEMORY_ONLY_2, StorageLevel.OFF_HEAP]:
+    try:
+        cached_rdd.persist(level)
+    except NotImplementedError:
+        pass
+    else:
+        raise AssertionError("replicated and off-heap levels must be rejected")
+persisted_rdd = sc.parallelize([0], 1).map(lambda _: os.urandom(16)).persist(StorageLevel.MEMORY_ONLY)
+assert persisted_rdd.getStorageLevel() == StorageLevel.MEMORY_ONLY
+assert persisted_rdd.collect() == persisted_rdd.collect(), "persist should reuse materialized RDD results"
+persisted_rdd.unpersist()
 seen = sc.accumulator(0)
 def tick(x):
     seen.add(1); return (x % 3, x)
@@ -52,6 +111,7 @@ assert big.sortBy(lambda x: x, numPartitions=4).collect() == sorted(data)
 assert big.sortBy(lambda x: x, ascending=False).collect() == sorted(data, reverse=True)
 assert big.map(lambda x: (x, 1)).sortByKey().keys().collect() == sorted(data)
 assert sc.parallelize([], 2).sortBy(lambda x: x).collect() == [] and sc.emptyRDD().count() == 0
+assert sc.emptyRDD().getNumPartitions() == 0
 import datetime, decimal
 from pyspark.sql import Row
 values = [None, True, 3, 1.5, "s", b"\x00b", (1, "a"), [1, [2]], {"k": (1,), 2: "x"}, {1, 2},

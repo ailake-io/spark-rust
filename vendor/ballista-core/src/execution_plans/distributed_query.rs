@@ -56,6 +56,7 @@ use futures::stream::BoxStream;
 use futures::{Stream, StreamExt, TryStreamExt};
 use log::{debug, error, info, warn};
 use parking_lot::Mutex;
+use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::future::Future;
 use std::marker::PhantomData;
@@ -442,12 +443,25 @@ async fn new_leader(failed: &str, draining: bool) -> Option<String> {
     }
 }
 
-/// Runs `attempt(url)`; if it fails before yielding any batch and a
-/// standby master has taken over, runs it again on the new leader.
-/// Write plans are never resubmitted.
+const FAILOVER_READ_BUFFER_LIMIT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Runs `attempt(url)`; small read results are buffered until the attempt
+/// completes so a failed scheduler can be retried without exposing duplicate
+/// batches to the caller. Once the buffer limit is reached, results stream
+/// immediately and later failures are returned without retry. Write plans are
+/// never resubmitted.
 pub fn failover_stream(
     url: String,
     retry: bool,
+    attempt: impl Fn(String) -> BoxStream<'static, Result<RecordBatch>> + Send + 'static,
+) -> BoxStream<'static, Result<RecordBatch>> {
+    failover_stream_with_buffer_limit(url, retry, FAILOVER_READ_BUFFER_LIMIT_BYTES, attempt)
+}
+
+fn failover_stream_with_buffer_limit(
+    url: String,
+    retry: bool,
+    buffer_limit_bytes: usize,
     attempt: impl Fn(String) -> BoxStream<'static, Result<RecordBatch>> + Send + 'static,
 ) -> BoxStream<'static, Result<RecordBatch>> {
     struct State<F> {
@@ -455,17 +469,47 @@ pub fn failover_stream(
         current: Option<BoxStream<'static, Result<RecordBatch>>>,
         delivered: bool,
         done: bool,
+        buffering: bool,
+        buffered: VecDeque<RecordBatch>,
+        buffered_bytes: usize,
         attempt: F,
     }
-    let state = State { url, current: None, delivered: !retry, done: false, attempt };
-    futures::stream::unfold(state, |mut state| async move {
+    let state = State {
+        url,
+        current: None,
+        delivered: !retry,
+        done: false,
+        buffering: retry,
+        buffered: VecDeque::new(),
+        buffered_bytes: 0,
+        attempt,
+    };
+    futures::stream::unfold(state, move |mut state| async move {
         loop {
+            if !state.buffering {
+                if let Some(batch) = state.buffered.pop_front() {
+                    state.delivered = true;
+                    return Some((Ok(batch), state));
+                }
+            }
             if state.done {
                 return None;
             }
             let url = state.url.clone();
             let stream = state.current.get_or_insert_with(|| (state.attempt)(url));
             match stream.next().await {
+                Some(Ok(batch)) if !state.delivered => {
+                    let batch_bytes = batch.get_array_memory_size();
+                    if state.buffered_bytes.saturating_add(batch_bytes) <= buffer_limit_bytes {
+                        state.buffered_bytes = state.buffered_bytes.saturating_add(batch_bytes);
+                        state.buffered.push_back(batch);
+                    } else {
+                        // The memory cap makes this attempt non-retryable from
+                        // this point; release the bounded prefix to the caller.
+                        state.buffered.push_back(batch);
+                        state.buffering = false;
+                    }
+                }
                 Some(Ok(batch)) => {
                     state.delivered = true;
                     return Some((Ok(batch), state));
@@ -480,6 +524,8 @@ pub fn failover_stream(
                         warn!("scheduler {} failed ({error}); resubmitting on {leader}", state.url);
                         state.url = leader;
                         state.current = None;
+                        state.buffered.clear();
+                        state.buffered_bytes = 0;
                     }
                     None => {
                         state.done = true;
@@ -490,7 +536,13 @@ pub fn failover_stream(
                     state.done = true;
                     return Some((Err(error), state));
                 }
-                None => return None,
+                None => {
+                    state.done = true;
+                    state.buffering = false;
+                    if state.buffered.is_empty() {
+                        return None;
+                    }
+                }
             }
         }
     })
@@ -2137,4 +2189,5 @@ mod test {
             "unexpected error: {err}"
         );
     }
+
 }

@@ -855,7 +855,10 @@ pub(crate) fn parse_catalog_statement(sql: &str) -> Option<Result<CatalogStateme
     } {
         let database = if parser.any_keyword(&["FROM", "IN"]) {
             let parts = parser.identifier();
-            if let Some([catalog, schema]) = parts.as_deref().filter(|p| p.len() == 2 && p[0] != "spark_catalog") {
+            if let Some([catalog, schema]) = parts
+                .as_deref()
+                .filter(|p| p.len() == 2 && p[0] != "spark_catalog")
+            {
                 let (catalog, schema) = (catalog.clone(), schema.clone());
                 parser.keyword("LIKE");
                 return Some(Ok(CatalogStatement::ShowInCatalog {

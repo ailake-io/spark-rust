@@ -36,12 +36,26 @@ spark-rust-worker 10.0.0.1:7077 --bind 10.0.0.2 --host 10.0.0.2 --cores 8 --work
 # Connect (qualquer máquina)
 SPARK_RUST_MASTER=sr://10.0.0.1:7077 SPARK_RUST_TOKEN="$TOKEN" \
 SPARK_RUST_UC_URL=http://10.0.0.1:8080 SPARK_RUST_UC_TOKEN="$TOKEN" \
+SPARK_RUST_TLS_CERT=/etc/spark-rust/connect.pem SPARK_RUST_TLS_KEY=/etc/spark-rust/connect.key \
 SPARK_RUST_CONNECT_ADDR=10.0.0.3:15002 spark-rust-connect
 ```
 
-```python
-spark = SparkSession.builder.remote("sc://10.0.0.3:15002/;token=" + TOKEN).getOrCreate()
+```bash
+# No cliente, antes de iniciar o processo Python
+export GRPC_DEFAULT_SSL_ROOTS_FILE_PATH=/etc/spark-rust/ca.pem
 ```
+
+```python
+spark = SparkSession.builder.remote(
+    "sc://10.0.0.3:15002/;use_ssl=true;token=" + TOKEN
+).getOrCreate()
+```
+
+O certificado do Connect precisa ser assinado pela CA confiada pelo cliente e
+incluir o IP `10.0.0.3` no Subject Alternative Name (ou use um nome DNS coberto
+pelo certificado na URL). Com PySpark 4.3, token com host remoto seleciona TLS;
+`use_ssl=false` não desabilita isso. Para conexão local sem TLS com token,
+use `localhost`, como no exemplo Docker.
 
 Com `--host 0.0.0.0`, defina `SPARK_RUST_MASTER_ADVERTISE_HOST` com o nome
 que os workers usam para alcançar o master (padrão: o hostname da máquina).
@@ -63,6 +77,15 @@ rede). UI em http://localhost:8080 (pede o token), Connect em
 `sc://localhost:15002/;token=...`. Cada container é limitado a `NODE_MEMORY`
 (padrão `3g`).
 
+Se o Docker informar `all predefined address pools have been fully subnetted`,
+escolha uma sub-rede livre, sem sobreposição com rotas do host ou redes Docker,
+e use o override opcional (o CIDR abaixo é apenas exemplo):
+
+```bash
+SPARK_RUST_TOKEN="$TOKEN" SPARK_RUST_SUBNET=10.250.16.0/24 \
+  docker compose -f deploy/docker/compose.yaml -f deploy/docker/compose-subnet.yaml up
+```
+
 ## Kubernetes
 
 `deploy/k8s/spark-rust.yaml`: Deployment do master, StatefulSet de workers,
@@ -70,6 +93,19 @@ Deployment do Connect, token vindo de um Secret, um volume ReadWriteMany
 `spark-rust-data` e uma NetworkPolicy que mantém as portas do cluster
 privadas. Os workers drenam no SIGTERM (tarefas em execução terminam) antes de
 sair; escale com `kubectl scale statefulset spark-rust-worker --replicas N`.
+
+O manifesto desativa as variáveis automáticas de Services para evitar colisão
+com `SPARK_RUST_MASTER_PORT`. Os workers anunciam seu IP de pod ao scheduler,
+evitando a corrida de publicação DNS durante o registro. O Service headless
+também publica nomes antes de `Ready`. Um initContainer espera a porta do
+scheduler antes de iniciar o worker. Provisione
+o Secret e o PVC antes de aplicar o manifesto. Para acesso local ao Connect:
+
+```bash
+kubectl port-forward deployment/spark-rust-connect 15002:15002
+```
+
+Use `sc://localhost:15002/;token=...` nesse túnel.
 
 ## Object storage
 

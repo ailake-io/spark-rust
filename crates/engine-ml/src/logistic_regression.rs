@@ -1351,11 +1351,15 @@ impl MulticlassLogisticRegressionModel {
             ]))
             .build();
         let mut writer = ArrowWriter::try_new(file, Arc::new(schema), Some(writer_properties))
-            .map_err(|e| LogisticRegressionError::Persistence(format!("create parquet writer: {e}")))?;
+            .map_err(|e| {
+                LogisticRegressionError::Persistence(format!("create parquet writer: {e}"))
+            })?;
         writer
             .write(&batch)
             .map_err(|e| LogisticRegressionError::Persistence(format!("write parquet: {e}")))?;
-        writer.close().map_err(|e| LogisticRegressionError::Persistence(format!("close parquet writer: {e}")))?;
+        writer.close().map_err(|e| {
+            LogisticRegressionError::Persistence(format!("close parquet writer: {e}"))
+        })?;
         std::fs::write(data_dir.join("_SUCCESS"), [])
             .map_err(|e| LogisticRegressionError::Persistence(format!("write _SUCCESS: {e}")))?;
         Ok(())
@@ -1397,12 +1401,16 @@ impl MulticlassLogisticRegressionModel {
                 .map_err(|e| LogisticRegressionError::Persistence(format!("open parquet: {e}")))?;
         let batch = reader
             .build()
-            .map_err(|e| LogisticRegressionError::Persistence(format!("build parquet reader: {e}")))?
+            .map_err(|e| {
+                LogisticRegressionError::Persistence(format!("build parquet reader: {e}"))
+            })?
             .next()
             .ok_or_else(|| LogisticRegressionError::Persistence("no data rows".to_string()))?
             .map_err(|e| LogisticRegressionError::Persistence(format!("read parquet: {e}")))?;
         if batch.num_rows() == 0 {
-            return Err(LogisticRegressionError::Persistence("no data rows".to_string()));
+            return Err(LogisticRegressionError::Persistence(
+                "no data rows".to_string(),
+            ));
         }
         let column = |name: &str| -> Result<arrow::array::ArrayRef, LogisticRegressionError> {
             let index = batch.schema().index_of(name).map_err(|e| {
@@ -1415,7 +1423,9 @@ impl MulticlassLogisticRegressionModel {
             Ok(array
                 .as_any()
                 .downcast_ref::<Int32Array>()
-                .ok_or_else(|| LogisticRegressionError::Persistence(format!("{name} is not Int32")))?
+                .ok_or_else(|| {
+                    LogisticRegressionError::Persistence(format!("{name} is not Int32"))
+                })?
                 .value(0))
         };
         let num_classes = int_value("numClasses")?;
@@ -1428,7 +1438,9 @@ impl MulticlassLogisticRegressionModel {
         let is_multinomial = column("isMultinomial")?
             .as_any()
             .downcast_ref::<BooleanArray>()
-            .ok_or_else(|| LogisticRegressionError::Persistence("isMultinomial is not Boolean".to_string()))?
+            .ok_or_else(|| {
+                LogisticRegressionError::Persistence("isMultinomial is not Boolean".to_string())
+            })?
             .value(0);
         if !is_multinomial {
             return Err(LogisticRegressionError::Persistence(
@@ -1437,15 +1449,22 @@ impl MulticlassLogisticRegressionModel {
         }
         let decode_dense_vector =
             |array: &arrow::array::ArrayRef| -> Result<Vec<f64>, LogisticRegressionError> {
-                let struct_array = array
-                    .as_any()
-                    .downcast_ref::<StructArray>()
-                    .ok_or_else(|| LogisticRegressionError::Persistence("column is not a VectorUDT struct".to_string()))?;
+                let struct_array =
+                    array
+                        .as_any()
+                        .downcast_ref::<StructArray>()
+                        .ok_or_else(|| {
+                            LogisticRegressionError::Persistence(
+                                "column is not a VectorUDT struct".to_string(),
+                            )
+                        })?;
                 let kind = struct_array
                     .column(0)
                     .as_any()
                     .downcast_ref::<Int8Array>()
-                    .ok_or_else(|| LogisticRegressionError::Persistence("vector type is not Int8".to_string()))?
+                    .ok_or_else(|| {
+                        LogisticRegressionError::Persistence("vector type is not Int8".to_string())
+                    })?
                     .value(0);
                 if kind != 1 {
                     return Err(LogisticRegressionError::Persistence(format!(
@@ -1456,12 +1475,20 @@ impl MulticlassLogisticRegressionModel {
                     .column(3)
                     .as_any()
                     .downcast_ref::<ListArray>()
-                    .ok_or_else(|| LogisticRegressionError::Persistence("vector values is not a list".to_string()))?;
+                    .ok_or_else(|| {
+                        LogisticRegressionError::Persistence(
+                            "vector values is not a list".to_string(),
+                        )
+                    })?;
                 let values_array = values_list.value(0);
                 Ok(values_array
                     .as_any()
                     .downcast_ref::<Float64Array>()
-                    .ok_or_else(|| LogisticRegressionError::Persistence("vector values are not Float64".to_string()))?
+                    .ok_or_else(|| {
+                        LogisticRegressionError::Persistence(
+                            "vector values are not Float64".to_string(),
+                        )
+                    })?
                     .values()
                     .to_vec())
             };
@@ -1476,12 +1503,20 @@ impl MulticlassLogisticRegressionModel {
         let matrix_struct = matrix_struct
             .as_any()
             .downcast_ref::<StructArray>()
-            .ok_or_else(|| LogisticRegressionError::Persistence("coefficientMatrix is not a MatrixUDT struct".to_string()))?;
+            .ok_or_else(|| {
+                LogisticRegressionError::Persistence(
+                    "coefficientMatrix is not a MatrixUDT struct".to_string(),
+                )
+            })?;
         let matrix_type = matrix_struct
             .column(0)
             .as_any()
             .downcast_ref::<Int8Array>()
-            .ok_or_else(|| LogisticRegressionError::Persistence("coefficientMatrix type is not Int8".to_string()))?
+            .ok_or_else(|| {
+                LogisticRegressionError::Persistence(
+                    "coefficientMatrix type is not Int8".to_string(),
+                )
+            })?
             .value(0);
         if matrix_type != 1 {
             return Err(LogisticRegressionError::Persistence(format!(
@@ -1492,13 +1527,21 @@ impl MulticlassLogisticRegressionModel {
             .column(1)
             .as_any()
             .downcast_ref::<Int32Array>()
-            .ok_or_else(|| LogisticRegressionError::Persistence("coefficientMatrix numRows is not Int32".to_string()))?
+            .ok_or_else(|| {
+                LogisticRegressionError::Persistence(
+                    "coefficientMatrix numRows is not Int32".to_string(),
+                )
+            })?
             .value(0);
         let num_cols = matrix_struct
             .column(2)
             .as_any()
             .downcast_ref::<Int32Array>()
-            .ok_or_else(|| LogisticRegressionError::Persistence("coefficientMatrix numCols is not Int32".to_string()))?
+            .ok_or_else(|| {
+                LogisticRegressionError::Persistence(
+                    "coefficientMatrix numCols is not Int32".to_string(),
+                )
+            })?
             .value(0);
         if num_rows != num_classes || num_cols != num_features {
             return Err(LogisticRegressionError::Persistence(format!(
@@ -1509,12 +1552,20 @@ impl MulticlassLogisticRegressionModel {
             .column(5)
             .as_any()
             .downcast_ref::<ListArray>()
-            .ok_or_else(|| LogisticRegressionError::Persistence("coefficientMatrix values is not a list".to_string()))?;
+            .ok_or_else(|| {
+                LogisticRegressionError::Persistence(
+                    "coefficientMatrix values is not a list".to_string(),
+                )
+            })?;
         let values_array = values_list.value(0);
         let coefficients = values_array
             .as_any()
             .downcast_ref::<Float64Array>()
-            .ok_or_else(|| LogisticRegressionError::Persistence("coefficientMatrix values are not Float64".to_string()))?
+            .ok_or_else(|| {
+                LogisticRegressionError::Persistence(
+                    "coefficientMatrix values are not Float64".to_string(),
+                )
+            })?
             .values()
             .to_vec();
         if coefficients.len() != num_classes as usize * num_features as usize {
@@ -1562,7 +1613,9 @@ impl LogisticRegression {
         classes.dedup();
         let num_classes = classes.len();
         if num_classes < 2 {
-            return Err(LogisticRegressionError::TooFewClasses { classes: num_classes });
+            return Err(LogisticRegressionError::TooFewClasses {
+                classes: num_classes,
+            });
         }
         let class_indexes: Vec<usize> = labels
             .iter()
@@ -1574,7 +1627,8 @@ impl LogisticRegression {
             })
             .collect();
         let fit_intercept = config.fit_intercept;
-        let parameter_count = feature_count * num_classes + if fit_intercept { num_classes } else { 0 };
+        let parameter_count =
+            feature_count * num_classes + if fit_intercept { num_classes } else { 0 };
         let mut parameters = vec![0.0; parameter_count];
         if fit_intercept {
             let mut freq = vec![0.0; num_classes];
@@ -1717,7 +1771,8 @@ fn multiclass_objective_and_gradient(
         let target = class_indexes[sample];
         objective += weight * (max_margin + sum.ln() - margins[target]) / weight_sum;
         for k in 0..num_classes {
-            let residual = weight * (exps[k] / sum - if k == target { 1.0 } else { 0.0 }) / weight_sum;
+            let residual =
+                weight * (exps[k] / sum - if k == target { 1.0 } else { 0.0 }) / weight_sum;
             for f in 0..feature_count {
                 gradient[k * feature_count + f] += residual * x[f];
             }

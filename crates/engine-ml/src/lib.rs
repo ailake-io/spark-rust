@@ -282,8 +282,9 @@ impl SparseVector {
 
 /// The four-field SQL representation used by Spark's `VectorUDT`.
 ///
-/// `kind` is 0 for dense and 1 for sparse. Dense values leave `size` and
-/// `indices` null; sparse values provide all three payload fields.
+/// `kind` is 0 for sparse and 1 for dense, matching Spark 4.3.0. Dense values
+/// leave `size` and `indices` null; sparse values provide all three payload
+/// fields.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VectorUdtValue {
     pub kind: u8,
@@ -417,6 +418,7 @@ impl std::error::Error for KMeansError {}
 pub enum MinMaxScalerError {
     EmptyInput,
     InvalidRange,
+    InvalidStatistics,
     DimensionMismatch {
         sample: usize,
         expected: usize,
@@ -442,6 +444,7 @@ impl fmt::Display for MinMaxScalerError {
             Self::InvalidRange => {
                 write!(f, "MinMaxScaler output range must be finite and increasing")
             }
+            Self::InvalidStatistics => write!(f, "MinMaxScaler statistics are invalid"),
             Self::DimensionMismatch {
                 sample,
                 expected,
@@ -486,6 +489,7 @@ pub enum StandardScalerError {
     NonFiniteStatistics {
         index: usize,
     },
+    InvalidStatistics,
     NonFiniteOutput {
         index: usize,
     },
@@ -512,6 +516,7 @@ impl fmt::Display for StandardScalerError {
                 f,
                 "StandardScaler statistics for feature {index} are not finite"
             ),
+            Self::InvalidStatistics => write!(f, "StandardScaler statistics are invalid"),
             Self::NonFiniteOutput { index } => write!(
                 f,
                 "StandardScaler transformed value at index {index} is not finite"
@@ -609,6 +614,35 @@ impl MinMaxScaler {
             uid: self.uid.clone(),
             input_col: self.input_col.clone(),
             output_col: self.output_col.clone(),
+            minima,
+            maxima,
+            output_min: self.min,
+            output_max: self.max,
+        })
+    }
+
+    /// Build a model from per-coordinate extrema reduced by a distributed query.
+    pub fn fit_from_min_max(
+        self,
+        minima: Vec<f64>,
+        maxima: Vec<f64>,
+    ) -> Result<FittedMinMaxScaler, MinMaxScalerError> {
+        if minima.is_empty() || minima.len() != maxima.len() {
+            return Err(MinMaxScalerError::InvalidStatistics);
+        }
+        for (index, (&minimum, &maximum)) in minima.iter().zip(&maxima).enumerate() {
+            if !minimum.is_finite()
+                || !maximum.is_finite()
+                || minimum > maximum
+                || !(maximum - minimum).is_finite()
+            {
+                return Err(MinMaxScalerError::NonFiniteFeatureRange { index });
+            }
+        }
+        Ok(FittedMinMaxScaler {
+            uid: self.uid,
+            input_col: self.input_col,
+            output_col: self.output_col,
             minima,
             maxima,
             output_min: self.min,
@@ -790,6 +824,34 @@ impl StandardScaler {
             uid: self.uid.clone(),
             input_col: self.input_col.clone(),
             output_col: self.output_col.clone(),
+            means,
+            standard_deviations,
+            with_mean: self.with_mean,
+            with_std: self.with_std,
+        })
+    }
+
+    /// Build a model from per-coordinate mean/sample-standard-deviation
+    /// statistics reduced by a distributed query.
+    pub fn fit_from_mean_std(
+        self,
+        means: Vec<f64>,
+        standard_deviations: Vec<f64>,
+    ) -> Result<FittedStandardScaler, StandardScalerError> {
+        if means.is_empty() || means.len() != standard_deviations.len() {
+            return Err(StandardScalerError::InvalidStatistics);
+        }
+        for (index, (&mean, &standard_deviation)) in
+            means.iter().zip(&standard_deviations).enumerate()
+        {
+            if !mean.is_finite() || !standard_deviation.is_finite() || standard_deviation < 0.0 {
+                return Err(StandardScalerError::NonFiniteStatistics { index });
+            }
+        }
+        Ok(FittedStandardScaler {
+            uid: self.uid,
+            input_col: self.input_col,
+            output_col: self.output_col,
             means,
             standard_deviations,
             with_mean: self.with_mean,
@@ -3512,7 +3574,7 @@ impl MlVector {
     pub fn to_udt(&self) -> Result<VectorUdtValue, VectorError> {
         match self {
             Self::Dense(values) => Ok(VectorUdtValue {
-                kind: 0,
+                kind: 1,
                 size: None,
                 indices: None,
                 values: Some(values.clone()),
@@ -3528,7 +3590,7 @@ impl MlVector {
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(VectorUdtValue {
-                    kind: 1,
+                    kind: 0,
                     size: Some(size),
                     indices: Some(indices),
                     values: Some(sparse.values.clone()),
@@ -3541,8 +3603,8 @@ impl MlVector {
     pub fn from_udt(value: VectorUdtValue) -> Result<Self, VectorError> {
         let values = value.values.ok_or(VectorError::MissingUdtField("values"))?;
         match value.kind {
-            0 => Ok(Self::Dense(values)),
-            1 => {
+            1 => Ok(Self::Dense(values)),
+            0 => {
                 let size = value.size.ok_or(VectorError::MissingUdtField("size"))?;
                 let size = usize::try_from(size).map_err(|_| VectorError::NegativeSize(size))?;
                 let indices = value

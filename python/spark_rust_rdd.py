@@ -11,8 +11,8 @@ callbacks on the workers, so the work stays distributed.
     sc.parallelize(range(10), 4).map(lambda x: x * x).filter(lambda x: x % 2).sum()
 
 Covered: parallelize, range, textFile, wholeTextFiles, emptyRDD, union,
-broadcast, accumulator; map, flatMap, filter, mapPartitions(WithIndex is
-not), glom, partitionBy, distinct, union, cartesian, zipWithIndex, keyBy,
+broadcast, accumulator; map, flatMap, filter, mapPartitionsWithIndex, glom,
+partitionBy, distinct, union, cartesian, zipWithIndex, keyBy,
 keys, values, mapValues,
 flatMapValues, reduceByKey, groupByKey, aggregateByKey, foldByKey,
 combineByKey, countByKey, countByValue, sortBy, sortByKey, join,
@@ -20,14 +20,28 @@ leftOuterJoin, rightOuterJoin, fullOuterJoin, cogroup, subtractByKey,
 subtract, intersection, repartition, coalesce, collect, collectAsMap,
 count, take, first, top, takeOrdered, reduce, fold, aggregate, sum, min,
 max, mean, isEmpty, foreach, foreachPartition, toDF, saveAsTextFile,
-cache/persist (no-ops), getNumPartitions.
+cache/persist/unpersist with memory and local disk storage through the Connect session
+cache, getStorageLevel, getNumPartitions.
 
-Not covered: mapPartitionsWithIndex, Hadoop input/output formats,
-checkpointing, and anything that relies on partition numbers.
-partitionBy(n, func) keeps keys with the same func(key) % n together in one
-partition (partition numbers themselves are not exposed). sortBy is a
+Checkpointing: checkpoint/localCheckpoint register a lazy checkpoint in the
+Connect session; durable paths are server-local and configured through
+SparkContext.setCheckpointDir or SPARK_RUST_CHECKPOINT_DIR. Descendants rebuild
+their plans after an ancestor is checkpointed.
+
+Not covered: Hadoop input/output formats. Partition IDs
+are assigned by the Rust Connect executor when it materializes each partition.
+Partition counts exposed by supported Connect plan nodes are read without
+executing the data; the native server also answers a private AnalyzePlan
+metadata request for other physical plans. A server without that extension
+causes `getNumPartitions()` to raise `NotImplementedError` instead of running
+the query.
+`partitionBy(n, func)` keeps
+keys with the same func(key) % n together in one partition. sortBy is a
 distributed range sort, as in Spark: one sampling pass, then each range is
-sorted on a worker.
+sorted on a worker. `zipWithIndex()` counts rows per partition, collects only
+those counts on the driver, computes prefix offsets, and indexes each
+partition locally. As with Spark's two-pass implementation, the source must
+produce consistent partition contents across the count and indexing actions.
 
 Accumulator updates made on the workers travel with the data and are
 applied when an RDD action (collect, count, reduce, foreach, ...) finishes;
@@ -114,6 +128,7 @@ def _from_safe(value):
         return [_from_safe(x) for x in value]
     if not isinstance(value, dict):
         return value
+
     if "$row" in value:
         items = [_from_safe(x) for x in value["v"]]
         return Row(*value["$row"])(*items) if value["$row"] is not None else Row(*items)
@@ -132,6 +147,127 @@ def _from_safe(value):
     if "$date" in value:
         return datetime.date.fromisoformat(value["$date"])
     raise ValueError(f"unexpected value from the server: {value!r}")
+
+
+_PARTITION_PRESERVING_RELATIONS = {
+    "drop",
+    "filter",
+    "hint",
+    "map_partitions",
+    "project",
+    "sample",
+    "subquery_alias",
+    "to_df",
+    "with_columns",
+    "with_columns_renamed",
+}
+
+
+_PARTITION_COUNT_EXPLAIN_MODE = 99
+_PARTITION_COUNT_EXPLAIN_PREFIX = "SPARK_RUST_PARTITION_COUNT="
+_EAGER_PYTHON_RELATIONS = {
+    "apply_in_pandas_with_state",
+    "co_group_map",
+    "common_inline_user_defined_data_source",
+    "common_inline_user_defined_table_function",
+    "group_map",
+    "map_partitions",
+}
+
+
+def _known_dataframe_partition_count(df):
+    """Return partition metadata available from the unresolved Connect plan."""
+    try:
+        client = df.sparkSession.client
+        plan = df._plan.to_proto(client)
+        known_count = _known_relation_partition_count(plan.root)
+        if known_count is not None:
+            return known_count
+        if _contains_eager_python_relation(plan.root):
+            return None
+        return _remote_dataframe_partition_count(client, plan)
+    except (AttributeError, TypeError, ValueError):
+        # Unknown plans and clients without this Connect plan shape retain no guess.
+        return None
+
+
+def _contains_eager_python_relation(relation):
+    relation_type = relation.WhichOneof("rel_type")
+    if relation_type in _EAGER_PYTHON_RELATIONS:
+        return True
+    if relation_type is None:
+        return False
+    payload = getattr(relation, relation_type)
+    for field in payload.DESCRIPTOR.fields:
+        if not field.message_type or field.message_type.name != "Relation":
+            continue
+        children = getattr(payload, field.name)
+        if field.is_repeated:
+            if any(_contains_eager_python_relation(child) for child in children):
+                return True
+        elif children is not None and _contains_eager_python_relation(children):
+            return True
+    return False
+
+
+def _remote_dataframe_partition_count(client, plan):
+    """Ask the native server to plan partition metadata without executing rows."""
+    if not all(
+        hasattr(client, name)
+        for name in ("_analyze_plan_request_with_metadata", "_stub", "_builder")
+    ):
+        return None
+
+    request = client._analyze_plan_request_with_metadata()
+    request.explain.plan.CopyFrom(plan)
+    request.explain.explain_mode = _PARTITION_COUNT_EXPLAIN_MODE
+    try:
+        response = client._stub.AnalyzePlan(
+            request,
+            metadata=client._builder.metadata(),
+            timeout=client._rpc_deadlines.analyze_plan,
+        )
+    except Exception as error:
+        # Spark 4.3.0 servers do not know this private spark-rust ExplainMode.
+        try:
+            import grpc
+
+            status = error.code()
+            details = error.details().lower()
+        except (AttributeError, TypeError):
+            raise
+        if status in (grpc.StatusCode.INVALID_ARGUMENT, grpc.StatusCode.UNIMPLEMENTED) and (
+            "explain mode" in details or "enum" in details
+        ):
+            return None
+        raise
+
+    client._verify_response_integrity(response)
+    if not response.HasField("explain"):
+        return None
+    result = response.explain.explain_string
+    if not result.startswith(_PARTITION_COUNT_EXPLAIN_PREFIX):
+        return None
+    try:
+        return int(result[len(_PARTITION_COUNT_EXPLAIN_PREFIX) :])
+    except ValueError:
+        return None
+
+
+def _known_relation_partition_count(relation):
+    """Inspect a relation already serialized by the PySpark Connect client."""
+    relation_type = relation.WhichOneof("rel_type")
+    if relation_type == "range":
+        return relation.range.num_partitions or 1
+    if relation_type == "repartition":
+        count = int(relation.repartition.num_partitions)
+        if relation.repartition.shuffle:
+            return count
+        child_count = _known_relation_partition_count(relation.repartition.input)
+        return min(child_count, count) if child_count is not None else None
+    if relation_type in _PARTITION_PRESERVING_RELATIONS:
+        return _known_relation_partition_count(getattr(relation, relation_type).input)
+    return None
 
 
 def _encode_batches(batches):
@@ -303,13 +439,84 @@ class Broadcast:
 
 
 class RDD:
-    def __init__(self, df, sc):
-        self._df = df
+    def __init__(self, df, sc, partition_count=None, *, parents=(), builder=None):
+        self._frame = df
         self.context = sc
+        self._partition_count = partition_count
+        self._parents = parents
+        self._builder = builder
+        self._resolved_parents = None
+        self._revision = 0
+        self._checkpoint_relation_id = None
+        self._local_checkpoint = False
+
+    def _lineage_token(self):
+        return (self._revision, tuple(parent._lineage_token() for parent in self._parents))
+
+    @property
+    def _df(self):
+        if self._builder is not None:
+            token = tuple(parent._lineage_token() for parent in self._parents)
+            if self._frame is None or token != self._resolved_parents:
+                self._frame = self._builder()
+                self._resolved_parents = token
+        return self._frame
+
+    def _derived(self, builder, partition_count=None, other=None):
+        parents = (self,) if other is None else (self, other)
+        return RDD(None, self.context, partition_count, parents=parents, builder=builder)
+
+    def _mark_checkpoint(self, local):
+        if self._checkpoint_relation_id is not None:
+            return
+        frame = self._df
+        checkpoint = frame.localCheckpoint(eager=False) if local else frame.checkpoint(eager=False)
+        self._frame = checkpoint
+        self._checkpoint_relation_id = checkpoint._plan._relation_id
+        self._local_checkpoint = local
+        self._builder = None
+        self._parents = ()
+        self._revision += 1
+
+    def checkpoint(self):
+        """Mark for durable checkpoint on the next action, using the server directory."""
+        self._mark_checkpoint(False)
+
+    def localCheckpoint(self):
+        """Mark for a session-local memory checkpoint on the next action."""
+        self._mark_checkpoint(True)
+
+    def isLocallyCheckpointed(self):
+        return self._local_checkpoint
+
+    def _checkpoint_status(self):
+        import json
+        if self._checkpoint_relation_id is None:
+            return None
+        key = f"spark.rust.checkpoint.{self._checkpoint_relation_id}.status"
+        return json.loads(self.context._spark.conf.get(key))
+
+    def isCheckpointed(self):
+        status = self._checkpoint_status()
+        return status is not None and status["materialized"]
+
+    @property
+    def is_checkpointed(self):
+        return self.isCheckpointed()
+
+    def getCheckpointFile(self):
+        status = self._checkpoint_status()
+        if status is None or not status["materialized"] or status["local"]:
+            return None
+        from urllib.parse import quote
+        return "file://" + quote(status["path"], safe="/")
 
     # -- transformations --------------------------------------------------
 
     def mapPartitions(self, f, preservesPartitioning=False):
+        if self._partition_count == 0:
+            return self._derived(lambda: self._df, 0)
+
         def run(batches):
             sink = []
 
@@ -322,7 +529,21 @@ class RDD:
 
             return _chunks(rows(), ["v"])
 
-        return RDD(self._df.mapInPandas(run, _SCHEMA), self.context)
+        return self._derived(lambda: self._df.mapInPandas(run, _SCHEMA), self._partition_count)
+
+    def mapPartitionsWithIndex(self, f, preservesPartitioning=False):
+        """Apply ``f(partition_id, iterator)`` once to each Connect partition."""
+        import os
+
+        def indexed(it):
+            raw_partition_id = os.environ.get("SPARK_RUST_PARTITION_ID")
+            if raw_partition_id is None:
+                raise RuntimeError(
+                    "mapPartitionsWithIndex requires a partition ID from the spark-rust Connect worker"
+                )
+            return f(int(raw_partition_id), it)
+
+        return self.mapPartitions(indexed, preservesPartitioning)
 
     def map(self, f, preservesPartitioning=False):
         return self.mapPartitions(lambda it: map(f, it))
@@ -352,21 +573,56 @@ class RDD:
         return self.flatMap(lambda kv: ((kv[0], v) for v in f(kv[1])))
 
     def union(self, other):
-        return RDD(self._df.unionAll(other._df), self.context)
+        if self._partition_count == 0:
+            return other
+        if other._partition_count == 0:
+            return self
+        count = (
+            self._partition_count + other._partition_count
+            if self._partition_count is not None and other._partition_count is not None
+            else None
+        )
+        return self._derived(lambda: self._df.unionAll(other._df), count, other)
 
     def repartition(self, numPartitions):
-        return RDD(self._df.repartition(numPartitions), self.context)
+        return self._derived(lambda: self._df.repartition(numPartitions), numPartitions)
 
     def coalesce(self, numPartitions, shuffle=False):
-        return RDD(self._df.coalesce(numPartitions), self.context)
+        if self._partition_count == 0 and not shuffle:
+            return self
+        if shuffle:
+            builder = lambda: self._df.repartition(numPartitions)
+            count = numPartitions
+        else:
+            builder = lambda: self._df.coalesce(numPartitions)
+            count = (
+                min(self._partition_count, numPartitions)
+                if self._partition_count is not None
+                else None
+            )
+        return self._derived(builder, count)
 
     def cache(self):
-        return self
+        return self.persist()
 
-    persist = cache
+    def persist(self, storageLevel=None):
+        if storageLevel is None:
+            from pyspark import StorageLevel
+
+            storageLevel = StorageLevel.MEMORY_ONLY
+        if storageLevel.useOffHeap or storageLevel.replication != 1:
+            raise NotImplementedError(
+                "the Spark Connect RDD cache supports on-heap data with replication=1"
+            )
+        self._df.persist(storageLevel=storageLevel)
+        return self
 
     def unpersist(self, blocking=False):
+        self._df.unpersist(blocking=blocking)
         return self
+
+    def getStorageLevel(self):
+        return self._df.storageLevel
 
     def partitionBy(self, numPartitions, partitionFunc=None):
         """Pairs with equal partitionFunc(key) % numPartitions end up in the
@@ -384,8 +640,7 @@ class RDD:
 
             return _chunks(rows(), ["p", "v"])
 
-        df = self._df.mapInPandas(run, "p long, v binary").repartition(numPartitions, "p").select("v")
-        return RDD(df, self.context)
+        return self._derived(lambda: self._df.mapInPandas(run, "p long, v binary").repartition(numPartitions, "p").select("v"), numPartitions)
 
     def _keyed(self):
         """(pickled key, pickled value) columns, for shuffles on the key;
@@ -408,7 +663,6 @@ class RDD:
         """Group by key, then `reduce_values(key, values)` -> output pairs."""
         from pyspark.sql import functions as F
 
-        grouped = self._keyed().groupBy("k").agg(F.collect_list("v").alias("vs"))
 
         def run(batches):
             def rows():
@@ -426,7 +680,7 @@ class RDD:
 
             return _chunks(rows(), ["v"])
 
-        return RDD(grouped.mapInPandas(run, _SCHEMA), self.context)
+        return self._derived(lambda: self._keyed().groupBy("k").agg(F.collect_list("v").alias("vs")).mapInPandas(run, _SCHEMA))
 
     def groupByKey(self, numPartitions=None, partitionFunc=None):
         return self._grouped(lambda k, vs: [(k, vs)])
@@ -501,15 +755,43 @@ class RDD:
         )
 
     def cartesian(self, other):
-        return RDD(
-            self._df.withColumnRenamed("v", "a").crossJoin(other._df.withColumnRenamed("v", "b"))
-            .mapInPandas(_cartesian_pairs, _SCHEMA),
-            self.context,
+        return self._derived(
+            lambda: self._df.withColumnRenamed("v", "a").crossJoin(other._df.withColumnRenamed("v", "b"))
+                .mapInPandas(_cartesian_pairs, _SCHEMA),
+            other=other,
         )
 
     def zipWithIndex(self):
-        # ponytail: indexes on the driver; a distributed version needs per-partition counts.
-        return self.context.parallelize(list(enumerate(self.collect()))).map(lambda iv: (iv[1], iv[0]))
+        counts = self.mapPartitionsWithIndex(
+            lambda partition_id, values: [(partition_id, sum(1 for _ in values))]
+        ).collect()
+        partition_count = self._partition_count
+        if partition_count is None:
+            partition_count = len(counts)
+        by_partition = {}
+        for partition_id, count in counts:
+            if partition_id in by_partition:
+                raise RuntimeError(f"Connect returned duplicate partition ID {partition_id}")
+            by_partition[partition_id] = count
+        expected_ids = set(range(partition_count))
+        if set(by_partition) != expected_ids:
+            raise RuntimeError(
+                "Connect returned inconsistent partition IDs while computing zipWithIndex: "
+                f"expected {sorted(expected_ids)}, got {sorted(by_partition)}"
+            )
+        offsets = {}
+        offset = 0
+        for partition_id in range(partition_count):
+            offsets[partition_id] = offset
+            offset += by_partition[partition_id]
+
+        def add_partition_indices(partition_id, values):
+            start = offsets[partition_id]
+            return ((value, start + local_index) for local_index, value in enumerate(values))
+
+        indexed = self.mapPartitionsWithIndex(add_partition_indices, preservesPartitioning=True)
+        indexed._partition_count = partition_count
+        return indexed
 
     def sortBy(self, keyfunc, ascending=True, numPartitions=None):
         """Range sort, as in Spark: sample keys in one pass, pick range
@@ -567,14 +849,15 @@ class RDD:
 
             return _chunks(rows(), ["r", "i", "v"])
 
-        df = (
-            self._df.mapInPandas(tag, "r long, v binary")
-            .repartition(ranges, "r")
-            .mapInPandas(sort_ranges, "r long, i long, v binary")
-            .orderBy("r", "i")
-            .select("v")
-        )
-        return RDD(df, self.context)
+        def build():
+            return (
+                self._df.mapInPandas(tag, "r long, v binary")
+                .repartition(ranges, "r")
+                .mapInPandas(sort_ranges, "r long, i long, v binary")
+                .orderBy("r", "i")
+                .select("v")
+            )
+        return self._derived(build)
 
     def sortByKey(self, ascending=True, numPartitions=None, keyfunc=lambda x: x):
         return self.sortBy(lambda kv: keyfunc(kv[0]), ascending)
@@ -691,8 +974,14 @@ class RDD:
         self.mapPartitions(lambda it: f(it) or []).count()
 
     def getNumPartitions(self):
-        # ponytail: Spark Connect does not expose partition counts.
-        return 1
+        if self._partition_count is None:
+            self._partition_count = _known_dataframe_partition_count(self._df)
+        if self._partition_count is None:
+            raise NotImplementedError(
+                "the Spark Connect server did not expose partition-count metadata for this plan; "
+                "getNumPartitions() will not execute the upstream RDD to guess it"
+            )
+        return self._partition_count
 
     def saveAsTextFile(self, path, compressionCodecClass=None):
         self.toTextDF().write.text(path)
@@ -751,17 +1040,29 @@ class SparkContext:
         self.master = "spark-rust"
         self.defaultParallelism = 2
 
+    def setCheckpointDir(self, dirName):
+        self._spark.conf.set("spark.rust.checkpoint.dir", dirName)
+
+    def getCheckpointDir(self):
+        return self._spark.conf.get("spark.rust.checkpoint.dir", "") or None
+
     def parallelize(self, c, numSlices=None):
+        numSlices = int(numSlices) if numSlices is not None else self.defaultParallelism
+        if numSlices <= 0:
+            raise ValueError("numSlices must be greater than 0")
         rows = [(_dumps(x),) for x in c]
         if rows:
             df = self._spark.createDataFrame(rows, _SCHEMA)
         else:
             df = self._spark.range(0).selectExpr("CAST(NULL AS BINARY) AS v")
-        return RDD(df.repartition(numSlices) if numSlices else df, self)
+        return RDD(df.repartition(numSlices), self, numSlices)
 
     def range(self, start, end=None, step=1, numSlices=None):
         if end is None:
             start, end = 0, start
+        numSlices = int(numSlices) if numSlices is not None else self.defaultParallelism
+        if numSlices <= 0:
+            raise ValueError("numSlices must be greater than 0")
         df = self._spark.range(start, end, step, numSlices)
 
         def run(batches):
@@ -770,10 +1071,11 @@ class SparkContext:
             for batch in batches:
                 yield pd.DataFrame({"v": [_dumps(int(i)) for i in batch["id"]]})
 
-        return RDD(df.mapInPandas(run, _SCHEMA), self)
+        return RDD(df.mapInPandas(run, _SCHEMA), self, numSlices)
 
     def emptyRDD(self):
-        return self.parallelize([])
+        df = self._spark.range(0, 0, 1, 1).selectExpr("CAST(NULL AS BINARY) AS v")
+        return RDD(df, self, 0)
 
     def textFile(self, name, minPartitions=None, use_unicode=True):
         return self._text(self._spark.read.text(name), "value")
@@ -782,6 +1084,7 @@ class SparkContext:
         from pyspark.sql import functions as F
 
         df = self._spark.read.text(path, wholetext=True).select(F.input_file_name().alias("p"), "value")
+        partition_count = _known_dataframe_partition_count(df)
 
         def run(batches):
             import pandas as pd
@@ -789,16 +1092,18 @@ class SparkContext:
             for batch in batches:
                 yield pd.DataFrame({"v": [_dumps((p, t)) for p, t in zip(batch["p"], batch["value"])]})
 
-        return RDD(df.mapInPandas(run, _SCHEMA), self)
+        return RDD(df.mapInPandas(run, _SCHEMA), self, partition_count)
 
     def _text(self, df, column):
+        partition_count = _known_dataframe_partition_count(df)
+
         def run(batches):
             import pandas as pd
 
             for batch in batches:
                 yield pd.DataFrame({"v": [_dumps(t) for t in batch[column]]})
 
-        return RDD(df.mapInPandas(run, _SCHEMA), self)
+        return RDD(df.mapInPandas(run, _SCHEMA), self, partition_count)
 
     def union(self, rdds):
         out = rdds[0]
@@ -843,7 +1148,11 @@ def _dataframe_rdd(df):
                 {"v": [_dumps(Row(**dict(zip(names, values)))) for values in batch.itertuples(index=False)]}
             )
 
-    return RDD(df.mapInPandas(run, _SCHEMA), SparkContext(df.sparkSession))
+    return RDD(
+        df.mapInPandas(run, _SCHEMA),
+        SparkContext(df.sparkSession),
+        _known_dataframe_partition_count(df),
+    )
 
 
 def install(trust_server=False):

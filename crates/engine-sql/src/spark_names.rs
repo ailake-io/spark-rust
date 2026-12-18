@@ -10,12 +10,12 @@
 
 use std::ops::ControlFlow;
 
-use sqlparser::ast::{
-    BinaryOperator, CastKind, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident,
-    Select, SelectItem, Statement, UnaryOperator, Value, VisitorMut, WindowFrameBound,
-    WindowFrameUnits, WindowType,
-};
 use sqlparser::ast::VisitMut;
+use sqlparser::ast::{
+    BinaryOperator, CastKind, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, Select,
+    SelectItem, Statement, UnaryOperator, Value, VisitorMut, WindowFrameBound, WindowFrameUnits,
+    WindowType,
+};
 use sqlparser::parser::Parser;
 
 /// Generators and functions whose output names other rewrites assign.
@@ -54,14 +54,19 @@ pub fn spark_duplicate_name(name: &str, n: usize) -> String {
 
 /// The name Spark shows for an output column (duplicate names restored).
 pub fn spark_output_name(name: &str) -> &str {
-    name.split_once(DUPLICATE_MARKER).map_or(name, |(name, _)| name)
+    name.split_once(DUPLICATE_MARKER)
+        .map_or(name, |(name, _)| name)
 }
 
 /// `schema` with Spark's output names.
 pub fn spark_output_schema(
     schema: &datafusion::arrow::datatypes::SchemaRef,
 ) -> datafusion::arrow::datatypes::SchemaRef {
-    if !schema.fields().iter().any(|f| f.name().contains(DUPLICATE_MARKER)) {
+    if !schema
+        .fields()
+        .iter()
+        .any(|f| f.name().contains(DUPLICATE_MARKER))
+    {
         return schema.clone();
     }
     let fields: Vec<_> = schema
@@ -116,7 +121,10 @@ impl VisitorMut for Namer {
                 let name = value.clone();
                 if !used.insert(name.to_ascii_lowercase()) {
                     let alias = duplicate_alias(&name, &mut used);
-                    *item = SelectItem::ExprWithAlias { expr: expr.clone(), alias };
+                    *item = SelectItem::ExprWithAlias {
+                        expr: expr.clone(),
+                        alias,
+                    };
                     self.changed = true;
                 }
                 continue;
@@ -271,11 +279,18 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
             for when in conditions {
                 let condition = match operand {
                     Some(operand) => {
-                        format!("({} = {})", spark_name(operand)?, spark_name(&when.condition)?)
+                        format!(
+                            "({} = {})",
+                            spark_name(operand)?,
+                            spark_name(&when.condition)?
+                        )
                     }
                     None => spark_name(&when.condition)?,
                 };
-                text.push_str(&format!(" WHEN {condition} THEN {}", spark_name(&when.result)?));
+                text.push_str(&format!(
+                    " WHEN {condition} THEN {}",
+                    spark_name(&when.result)?
+                ));
             }
             if let Some(otherwise) = else_result {
                 text.push_str(&format!(" ELSE {}", spark_name(otherwise)?));
@@ -285,7 +300,11 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
         }
         Expr::Function(function) => {
             // The dialect parses `a DIV b` as a call to a quoted `div`.
-            let name = function.name.to_string().to_ascii_lowercase().replace('`', "");
+            let name = function
+                .name
+                .to_string()
+                .to_ascii_lowercase()
+                .replace('`', "");
             let (distinct, args) = match &function.args {
                 FunctionArguments::None => (false, Vec::new()),
                 FunctionArguments::List(list) => {
@@ -296,9 +315,7 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
                     for arg in &list.args {
                         args.push(match arg {
                             FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => argument_name(e)?,
-                            FunctionArg::Unnamed(FunctionArgExpr::Wildcard)
-                                if name == "count" =>
-                            {
+                            FunctionArg::Unnamed(FunctionArgExpr::Wildcard) if name == "count" => {
                                 "1".to_string()
                             }
                             _ => return None,
@@ -385,9 +402,17 @@ fn argument_name(expr: &Expr) -> Option<String> {
             expr: inner,
             data_type,
             format: None,
-        } if matches!(inner.as_ref(), Expr::Identifier(_) | Expr::CompoundIdentifier(_)) => Some(
-            format!("CAST({} AS {})", spark_name(inner)?, data_type.to_string().to_ascii_uppercase()),
-        ),
+        } if matches!(
+            inner.as_ref(),
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_)
+        ) =>
+        {
+            Some(format!(
+                "CAST({} AS {})",
+                spark_name(inner)?,
+                data_type.to_string().to_ascii_uppercase()
+            ))
+        }
         _ => spark_name(expr),
     }
 }
@@ -398,7 +423,11 @@ fn java_double(value: f64) -> String {
     if magnitude != 0.0 && !(1e-3..1e7).contains(&magnitude) {
         let text = format!("{value:E}");
         let (mantissa, exponent) = text.split_once('E').unwrap_or((&text, "0"));
-        let mantissa = if mantissa.contains('.') { mantissa.to_string() } else { format!("{mantissa}.0") };
+        let mantissa = if mantissa.contains('.') {
+            mantissa.to_string()
+        } else {
+            format!("{mantissa}.0")
+        };
         return format!("{mantissa}E{exponent}");
     }
     format!("{value:?}")
@@ -481,12 +510,12 @@ fn function_call(name: &str, mut args: Vec<String>, distinct: bool) -> Option<St
         "percent_rank" => "PERCENT_RANK",
         "cume_dist" => "CUME_DIST",
         "rlike" | "regexp" | "regexp_like" => {
-            return (args.len() == 2).then(|| format!("RLIKE({}, {})", args[0], args[1]))
+            return (args.len() == 2).then(|| format!("RLIKE({}, {})", args[0], args[1]));
         }
         "if" | "iff" => return (args.len() == 3).then(|| format!("(IF({}))", args.join(", "))),
         // Spark folds these to other expressions with names of their own.
-        "lag" | "lead" | "nth_value" | "current_timestamp" | "now" | "rand" | "randn"
-        | "uuid" | "shuffle" => return None,
+        "lag" | "lead" | "nth_value" | "current_timestamp" | "now" | "rand" | "randn" | "uuid"
+        | "shuffle" => return None,
         other => other,
     };
     let distinct = if distinct { "DISTINCT " } else { "" };
@@ -535,7 +564,10 @@ fn window_spec(function: &str, spec: &sqlparser::ast::WindowSpec) -> Option<Stri
                 WindowFrameUnits::Range => "RANGE",
                 WindowFrameUnits::Groups => return None,
             };
-            let end = frame.end_bound.as_ref().unwrap_or(&WindowFrameBound::CurrentRow);
+            let end = frame
+                .end_bound
+                .as_ref()
+                .unwrap_or(&WindowFrameBound::CurrentRow);
             format!(
                 "{units} BETWEEN {} AND {}",
                 frame_bound(&frame.start_bound)?,

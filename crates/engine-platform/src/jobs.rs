@@ -14,11 +14,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::cron::Cron;
-use crate::store::{now_ms, JsonFile};
+use crate::store::{JsonFile, now_ms};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct JobSettings {
@@ -254,7 +254,9 @@ impl Jobs {
         // Runs interrupted by a restart did not finish.
         let _ = jobs.update(|s| {
             for run in s.runs.values_mut() {
-                if run.state.life_cycle_state != "TERMINATED" && run.state.life_cycle_state != "SKIPPED" {
+                if run.state.life_cycle_state != "TERMINATED"
+                    && run.state.life_cycle_state != "SKIPPED"
+                {
                     run.state = RunState::done("FAILED", "interrupted by a server restart");
                     run.end_time = now_ms();
                 }
@@ -306,8 +308,13 @@ impl Jobs {
     }
 
     pub fn delete(&self, job_id: u64) -> Result<(), JobsError> {
-        self.update(|s| s.jobs.remove(&job_id).map(drop).ok_or_else(|| not_found_job(job_id)))
-            .map_err(|e| invalid(e.to_string()))?
+        self.update(|s| {
+            s.jobs
+                .remove(&job_id)
+                .map(drop)
+                .ok_or_else(|| not_found_job(job_id))
+        })
+        .map_err(|e| invalid(e.to_string()))?
     }
 
     pub fn list(&self) -> Vec<Job> {
@@ -331,8 +338,12 @@ impl Jobs {
     }
 
     pub fn run(&self, run_id: u64) -> Result<Run, JobsError> {
-        self.read(|s| s.runs.get(&run_id).cloned())
-            .ok_or_else(|| JobsError(StatusCode::NOT_FOUND, format!("Run {run_id} does not exist.")))
+        self.read(|s| s.runs.get(&run_id).cloned()).ok_or_else(|| {
+            JobsError(
+                StatusCode::NOT_FOUND,
+                format!("Run {run_id} does not exist."),
+            )
+        })
     }
 
     /// Next scheduled fire time of a job, if scheduled and not paused.
@@ -366,7 +377,10 @@ impl Jobs {
         let active = self.read(|s| {
             s.runs
                 .values()
-                .filter(|r| r.job_id == job_id && matches!(r.state.life_cycle_state.as_str(), "QUEUED" | "RUNNING"))
+                .filter(|r| {
+                    r.job_id == job_id
+                        && matches!(r.state.life_cycle_state.as_str(), "QUEUED" | "RUNNING")
+                })
                 .count()
         });
         let skipped = active >= job.settings.max_concurrent_runs.max(1);
@@ -386,7 +400,8 @@ impl Jobs {
                             RunState {
                                 life_cycle_state: "SKIPPED".into(),
                                 result_state: Some("SKIPPED".into()),
-                                state_message: "skipped: max_concurrent_runs reached (concurrent)".into(),
+                                state_message: "skipped: max_concurrent_runs reached (concurrent)"
+                                    .into(),
                             }
                         } else {
                             RunState::new("QUEUED")
@@ -407,7 +422,10 @@ impl Jobs {
             .map_err(|e| invalid(e.to_string()))?;
         if !skipped {
             let (cancel, cancelled) = watch::channel(false);
-            self.active.lock().expect("active lock").insert(run_id, cancel);
+            self.active
+                .lock()
+                .expect("active lock")
+                .insert(run_id, cancel);
             let jobs = self.clone();
             tokio::spawn(async move { jobs.execute(run_id, job, cancelled).await });
         }
@@ -432,13 +450,26 @@ impl Jobs {
 
     async fn execute(&self, run_id: u64, job: Job, cancelled: watch::Receiver<bool>) {
         self.set_run(run_id, |r| r.state = RunState::new("RUNNING"));
-        let parameters = self.run(run_id).map(|r| r.job_parameters).unwrap_or_default();
-        notify(&job.settings.webhook_notifications.on_start, &job, run_id, "RUNNING").await;
+        let parameters = self
+            .run(run_id)
+            .map(|r| r.job_parameters)
+            .unwrap_or_default();
+        notify(
+            &job.settings.webhook_notifications.on_start,
+            &job,
+            run_id,
+            "RUNNING",
+        )
+        .await;
         let run = self.run_tasks(run_id, &job, &parameters, cancelled.clone());
         let result = if job.settings.timeout_seconds > 0 {
-            match tokio::time::timeout(Duration::from_secs(job.settings.timeout_seconds), run).await {
+            match tokio::time::timeout(Duration::from_secs(job.settings.timeout_seconds), run).await
+            {
                 Ok(result) => result,
-                Err(_) => RunState::done("TIMEDOUT", format!("job exceeded {}s", job.settings.timeout_seconds)),
+                Err(_) => RunState::done(
+                    "TIMEDOUT",
+                    format!("job exceeded {}s", job.settings.timeout_seconds),
+                ),
             }
         } else {
             run.await
@@ -479,12 +510,18 @@ impl Jobs {
                 return RunState::done("CANCELED", "run canceled");
             }
             let (ready, waiting): (Vec<_>, Vec<_>) = pending.into_iter().partition(|t| {
-                t.depends_on.iter().all(|d| finished.contains_key(&d.task_key))
+                t.depends_on
+                    .iter()
+                    .all(|d| finished.contains_key(&d.task_key))
             });
             pending = waiting;
             let mut batch = Vec::new();
             for task in ready {
-                if task.depends_on.iter().any(|d| finished.get(&d.task_key) == Some(&false)) {
+                if task
+                    .depends_on
+                    .iter()
+                    .any(|d| finished.get(&d.task_key) == Some(&false))
+                {
                     let now = now_ms();
                     self.set_run(run_id, |r| {
                         r.tasks.push(TaskRun {
@@ -544,7 +581,9 @@ impl Jobs {
                 if task.timeout_seconds > 0 {
                     tokio::time::timeout(Duration::from_secs(task.timeout_seconds), work)
                         .await
-                        .unwrap_or_else(|_| Err(format!("TIMEDOUT: task exceeded {}s", task.timeout_seconds)))
+                        .unwrap_or_else(|_| {
+                            Err(format!("TIMEDOUT: task exceeded {}s", task.timeout_seconds))
+                        })
                 } else {
                     work.await
                 }
@@ -555,8 +594,12 @@ impl Jobs {
             };
             let (state, ok) = match &result {
                 Ok(output) => (RunState::done("SUCCESS", ""), Some(output.clone())),
-                Err(error) if error.starts_with("TIMEDOUT") => (RunState::done("TIMEDOUT", error), None),
-                Err(error) if error.starts_with("CANCELED") => (RunState::done("CANCELED", error), None),
+                Err(error) if error.starts_with("TIMEDOUT") => {
+                    (RunState::done("TIMEDOUT", error), None)
+                }
+                Err(error) if error.starts_with("CANCELED") => {
+                    (RunState::done("CANCELED", error), None)
+                }
                 Err(error) => (RunState::done("FAILED", error), None),
             };
             let result_state = state.result_state.clone().unwrap_or_default();
@@ -644,7 +687,12 @@ impl Jobs {
             .as_object()
             .map(|o| {
                 o.iter()
-                    .map(|(k, v)| (k.clone(), v.as_str().map_or_else(|| v.to_string(), str::to_owned)))
+                    .map(|(k, v)| {
+                        (
+                            k.clone(),
+                            v.as_str().map_or_else(|| v.to_string(), str::to_owned),
+                        )
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -697,7 +745,11 @@ impl Jobs {
         if output.status.success() {
             Ok(tail(&output.stdout))
         } else {
-            Err(format!("python exited with {}: {}", output.status, tail(&output.stderr)))
+            Err(format!(
+                "python exited with {}: {}",
+                output.status,
+                tail(&output.stderr)
+            ))
         }
     }
 
@@ -751,7 +803,10 @@ impl Jobs {
 }
 
 fn not_found_job(job_id: u64) -> JobsError {
-    JobsError(StatusCode::NOT_FOUND, format!("Job {job_id} does not exist."))
+    JobsError(
+        StatusCode::NOT_FOUND,
+        format!("Job {job_id} does not exist."),
+    )
 }
 
 fn validate(settings: &JobSettings) -> Result<(), JobsError> {
@@ -778,7 +833,10 @@ fn validate(settings: &JobSettings) -> Result<(), JobsError> {
             task.notebook_task.is_some(),
         ];
         if kinds.iter().filter(|k| **k).count() != 1 {
-            return Err(invalid(format!("task '{}' needs exactly one task type", task.task_key)));
+            return Err(invalid(format!(
+                "task '{}' needs exactly one task type",
+                task.task_key
+            )));
         }
     }
     // Reject dependency cycles.
@@ -786,7 +844,11 @@ fn validate(settings: &JobSettings) -> Result<(), JobsError> {
     while done.len() < settings.tasks.len() {
         let before = done.len();
         for task in &settings.tasks {
-            if task.depends_on.iter().all(|d| done.contains(d.task_key.as_str())) {
+            if task
+                .depends_on
+                .iter()
+                .all(|d| done.contains(d.task_key.as_str()))
+            {
                 done.insert(&task.task_key);
             }
         }
@@ -883,14 +945,23 @@ fn job_json(jobs: &Jobs, job: &Job) -> Value {
     })
 }
 
-async fn create_job(State(jobs): State<Jobs>, Json(settings): Json<JobSettings>) -> Result<Json<Value>, JobsError> {
+async fn create_job(
+    State(jobs): State<Jobs>,
+    Json(settings): Json<JobSettings>,
+) -> Result<Json<Value>, JobsError> {
     Ok(Json(json!({"job_id": jobs.create(settings)?})))
 }
-async fn reset_job(State(jobs): State<Jobs>, Json(body): Json<ResetBody>) -> Result<Json<Value>, JobsError> {
+async fn reset_job(
+    State(jobs): State<Jobs>,
+    Json(body): Json<ResetBody>,
+) -> Result<Json<Value>, JobsError> {
     jobs.reset(body.job_id, body.new_settings)?;
     Ok(Json(json!({})))
 }
-async fn delete_job(State(jobs): State<Jobs>, Json(body): Json<JobId>) -> Result<Json<Value>, JobsError> {
+async fn delete_job(
+    State(jobs): State<Jobs>,
+    Json(body): Json<JobId>,
+) -> Result<Json<Value>, JobsError> {
     jobs.delete(body.job_id)?;
     Ok(Json(json!({})))
 }
@@ -898,11 +969,17 @@ async fn list_jobs(State(jobs): State<Jobs>) -> Json<Value> {
     let list: Vec<Value> = jobs.list().iter().map(|j| job_json(&jobs, j)).collect();
     Json(json!({"jobs": list}))
 }
-async fn get_job(State(jobs): State<Jobs>, Query(q): Query<JobId>) -> Result<Json<Value>, JobsError> {
+async fn get_job(
+    State(jobs): State<Jobs>,
+    Query(q): Query<JobId>,
+) -> Result<Json<Value>, JobsError> {
     let job = jobs.get(q.job_id)?;
     Ok(Json(job_json(&jobs, &job)))
 }
-async fn run_now(State(jobs): State<Jobs>, Json(body): Json<RunNowBody>) -> Result<Json<Value>, JobsError> {
+async fn run_now(
+    State(jobs): State<Jobs>,
+    Json(body): Json<RunNowBody>,
+) -> Result<Json<Value>, JobsError> {
     let run_id = jobs.run_now(body.job_id, body.job_parameters, "ONE_TIME")?;
     Ok(Json(json!({"run_id": run_id})))
 }
@@ -912,7 +989,10 @@ async fn list_runs(State(jobs): State<Jobs>, Query(q): Query<RunsQuery>) -> Json
 async fn get_run(State(jobs): State<Jobs>, Query(q): Query<RunId>) -> Result<Json<Run>, JobsError> {
     jobs.run(q.run_id).map(Json)
 }
-async fn cancel_run(State(jobs): State<Jobs>, Json(body): Json<RunId>) -> Result<Json<Value>, JobsError> {
+async fn cancel_run(
+    State(jobs): State<Jobs>,
+    Json(body): Json<RunId>,
+) -> Result<Json<Value>, JobsError> {
     jobs.cancel(body.run_id)?;
     Ok(Json(json!({})))
 }

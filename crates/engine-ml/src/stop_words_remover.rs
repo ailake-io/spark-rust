@@ -290,21 +290,53 @@ impl StopWordsRemover {
     }
 
     /// Remove configured words, preserving null tokens and propagating a null
-    /// input array as Spark does by default.
+    /// input array through the nullable local core.
     pub fn transform(&self, input: Option<&[Option<String>]>) -> Option<Vec<Option<String>>> {
-        let normalize = |word: &str| normalize(word, self.case_sensitive, self.locale.as_deref());
-        let stop_words: HashSet<String> =
-            self.stop_words.iter().map(|word| normalize(word)).collect();
-        input.map(|tokens| {
-            tokens
-                .iter()
-                .filter(|token| match token {
-                    Some(token) => !stop_words.contains(&normalize(token)),
-                    None => true,
-                })
-                .cloned()
-                .collect()
-        })
+        let stop_words = self.normalized_stop_words();
+        input.map(|tokens| self.filter_tokens(tokens, &stop_words))
+    }
+
+    /// Transform a batch while normalizing the stop-word set once. DataFrame
+    /// executors use this to avoid rebuilding the set for every row.
+    pub fn transform_batch(
+        &self,
+        inputs: &[Option<Vec<Option<String>>>],
+    ) -> Vec<Option<Vec<Option<String>>>> {
+        let stop_words = self.normalized_stop_words();
+        inputs
+            .iter()
+            .map(|input| {
+                input
+                    .as_deref()
+                    .map(|tokens| self.filter_tokens(tokens, &stop_words))
+            })
+            .collect()
+    }
+
+    fn normalized_stop_words(&self) -> HashSet<String> {
+        self.stop_words
+            .iter()
+            .map(|word| normalize(word, self.case_sensitive, self.locale.as_deref()))
+            .collect()
+    }
+
+    fn filter_tokens(
+        &self,
+        tokens: &[Option<String>],
+        stop_words: &HashSet<String>,
+    ) -> Vec<Option<String>> {
+        tokens
+            .iter()
+            .filter(|token| match token {
+                Some(token) => !stop_words.contains(&normalize(
+                    token,
+                    self.case_sensitive,
+                    self.locale.as_deref(),
+                )),
+                None => true,
+            })
+            .cloned()
+            .collect()
     }
 
     /// Validate the caller's knowledge of array-of-string input columns and

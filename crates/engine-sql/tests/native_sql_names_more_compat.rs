@@ -10,12 +10,21 @@ fn names_match_spark() {
         ("bround(2.5)", "bround(2.5, 0)"),
         ("floor(-1.5)", "FLOOR(-1.5)"),
         ("ceil(1.2)", "CEIL(1.2)"),
-        ("months_between(DATE'2024-03-31', DATE'2024-01-31')", "months_between(DATE '2024-03-31', DATE '2024-01-31', true)"),
-        ("sum(CAST(id AS DECIMAL(10,2)))", "sum(CAST(id AS DECIMAL(10,2)))"),
+        (
+            "months_between(DATE'2024-03-31', DATE'2024-01-31')",
+            "months_between(DATE '2024-03-31', DATE '2024-01-31', true)",
+        ),
+        (
+            "sum(CAST(id AS DECIMAL(10,2)))",
+            "sum(CAST(id AS DECIMAL(10,2)))",
+        ),
         ("typeof(1L)", "typeof(1)"),
         ("typeof(1e0)", "typeof(1.0)"),
         ("2.5e10 + 1", "(2.5E10 + 1)"),
-        ("from_json('{\"x\":2}', 'x INT').x", "from_json({\"x\":2}).x"),
+        (
+            "from_json('{\"x\":2}', 'x INT').x",
+            "from_json({\"x\":2}).x",
+        ),
     ];
     let mut wrong = Vec::new();
     for (sql, expected) in cases {
@@ -42,7 +51,13 @@ async fn round_decimal_without_scale() {
     ];
     let mut wrong = Vec::new();
     for (sql, expected) in cases {
-        let batches = session.sql(&format!("SELECT {sql}")).await.unwrap().collect().await.unwrap();
+        let batches = session
+            .sql(&format!("SELECT {sql}"))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
         let got = array_value_to_string(batches[0].column(0), 0).unwrap();
         if got != expected {
             wrong.push(format!("{sql}: got {got}, want {expected}"));

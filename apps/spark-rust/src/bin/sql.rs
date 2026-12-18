@@ -16,6 +16,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         legacy_lpad_rpad_always_return_string: false,
         legacy_java_charsets: false,
         legacy_coding_error_action: false,
+        avro_datetime_rebase_mode_in_read: engine_sql::AvroDatetimeRebaseMode::Exception,
         time_zone: Some("UTC".into()),
         timestamp_nanos_types_enabled: false,
         timestamp_type_ntz: false,

@@ -106,7 +106,13 @@ impl Cron {
     }
 }
 
-fn field(text: &str, min: u32, max: u32, names: &[&str], name_base: u32) -> Result<Vec<u32>, String> {
+fn field(
+    text: &str,
+    min: u32,
+    max: u32,
+    names: &[&str],
+    name_base: u32,
+) -> Result<Vec<u32>, String> {
     let mut values = Vec::new();
     for part in text.split(',') {
         let (range, step) = match part.split_once('/') {
@@ -123,7 +129,8 @@ fn field(text: &str, min: u32, max: u32, names: &[&str], name_base: u32) -> Resu
             if let Some(index) = names.iter().position(|n| n.eq_ignore_ascii_case(v)) {
                 return Ok(index as u32 + name_base);
             }
-            v.parse::<u32>().map_err(|_| format!("bad value '{v}' in '{text}'"))
+            v.parse::<u32>()
+                .map_err(|_| format!("bad value '{v}' in '{text}'"))
         };
         let (start, end) = if range == "*" || range == "?" {
             (min, max)
@@ -148,7 +155,9 @@ mod tests {
     use super::*;
 
     fn at(text: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(text).unwrap().with_timezone(&Utc)
+        DateTime::parse_from_rfc3339(text)
+            .unwrap()
+            .with_timezone(&Utc)
     }
 
     #[test]

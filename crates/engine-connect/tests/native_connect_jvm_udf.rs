@@ -44,11 +44,9 @@ impl ExternalPlugin for MockBridge {
             let mut total: i64 = 0;
             for batch in reader {
                 let batch = batch.map_err(|e| tonic::Status::invalid_argument(e.to_string()))?;
-                let cast_i64 = datafusion::arrow::compute::cast(
-                    batch.column(0).as_ref(),
-                    &DataType::Int64,
-                )
-                .expect("mock cast to Int64");
+                let cast_i64 =
+                    datafusion::arrow::compute::cast(batch.column(0).as_ref(), &DataType::Int64)
+                        .expect("mock cast to Int64");
                 let values = cast_i64
                     .as_any()
                     .downcast_ref::<Int64Array>()
@@ -93,11 +91,9 @@ impl ExternalPlugin for MockBridge {
             let mut values_out = Vec::new();
             for batch in reader {
                 let batch = batch.map_err(|e| tonic::Status::invalid_argument(e.to_string()))?;
-                let cast_i64 = datafusion::arrow::compute::cast(
-                    batch.column(0).as_ref(),
-                    &DataType::Int64,
-                )
-                .expect("mock cast to Int64");
+                let cast_i64 =
+                    datafusion::arrow::compute::cast(batch.column(0).as_ref(), &DataType::Int64)
+                        .expect("mock cast to Int64");
                 let values = cast_i64
                     .as_any()
                     .downcast_ref::<Int64Array>()

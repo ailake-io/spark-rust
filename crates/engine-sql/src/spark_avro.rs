@@ -10,21 +10,217 @@ use std::sync::Arc;
 
 use arrow_avro::codec::Tz;
 use arrow_avro::reader::{Decoder, DecoderMode, ReaderBuilder};
-use arrow_avro::schema::{AvroSchema, SchemaStore, SCHEMA_METADATA_KEY};
-use arrow_avro::writer::format::AvroBinaryFormat;
+use arrow_avro::schema::{AvroSchema, SCHEMA_METADATA_KEY, SchemaStore};
 use arrow_avro::writer::WriterBuilder;
+use arrow_avro::writer::format::AvroBinaryFormat;
+use chrono::Offset;
 use datafusion::arrow::array::{
-    new_null_array, Array, ArrayRef, AsArray, BinaryBuilder, ListArray, MapArray, RecordBatch,
-    StructArray, UInt32Array,
+    Array, ArrayRef, AsArray, BinaryBuilder, Date32Array, ListArray, MapArray, RecordBatch,
+    StructArray, TimestampMicrosecondArray, UInt32Array, new_null_array,
 };
 use datafusion::arrow::compute::{cast, concat, take};
-use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit, UnionMode};
+use datafusion::arrow::datatypes::{
+    DataType, Date32Type, Field, Fields, Schema, TimeUnit, TimestampMicrosecondType, UnionMode,
+};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 
 const WRAPPER_FIELD: &str = "value";
+const MICROS_PER_DAY: i64 = 86_400_000_000;
+const DATE_REBASE_SWITCH_DAYS: [i32; 14] = [
+    -719_164, -682_945, -646_420, -609_895, -536_845, -500_320, -463_795, -390_745, -354_220,
+    -317_695, -244_645, -208_120, -171_595, -141_427,
+];
+const DATE_REBASE_DIFFS: [i32; 14] = [2, 1, 0, -1, -2, -3, -4, -5, -6, -7, -8, -9, -10, 0];
+// Spark 4.3.0's RebaseDateTime.lastSwitchJulianTs is 1900-01-01T00:00:00Z.
+const EXCEPTION_TIMESTAMP_CUTOFF_MICROS: i64 = -2_208_988_800_000_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+enum DatetimeRebaseMode {
+    #[default]
+    Exception,
+    Corrected,
+    Legacy,
+}
+
+impl DatetimeRebaseMode {
+    fn parse(value: &str) -> Result<Self> {
+        match value.to_ascii_uppercase().as_str() {
+            "EXCEPTION" => Ok(Self::Exception),
+            "CORRECTED" => Ok(Self::Corrected),
+            "LEGACY" => Ok(Self::Legacy),
+            _ => Err(DataFusionError::Execution(format!(
+                "[INVALID_DATETIME_REBASE_MODE] Unsupported from_avro datetimeRebaseMode {value:?}. Acceptable modes are EXCEPTION, CORRECTED and LEGACY."
+            ))),
+        }
+    }
+}
+
+fn rebase_julian_day_to_gregorian(day: i32) -> Result<i32> {
+    if day >= DATE_REBASE_SWITCH_DAYS[0] {
+        let index = DATE_REBASE_SWITCH_DAYS
+            .iter()
+            .rposition(|switch| day >= *switch)
+            .unwrap_or(0);
+        return day.checked_add(DATE_REBASE_DIFFS[index]).ok_or_else(|| {
+            DataFusionError::Execution("Avro date calendar rebasing overflowed".to_string())
+        });
+    }
+
+    // Spark falls back to its hybrid Gregorian calendar for dates before 0001-01-01.
+    // Convert the Julian epoch day to an astronomical year/month/day, then to a
+    // proleptic Gregorian epoch day. Astronomical year 0 is 1 BCE.
+    let julian_day_number = i64::from(day) + 2_440_588;
+    let l = julian_day_number + 32_082;
+    let n = (4 * l + 3).div_euclid(1_461);
+    let e = l - (1_461 * n).div_euclid(4);
+    let m = (5 * e + 2).div_euclid(153);
+    let date = e - (153 * m + 2).div_euclid(5) + 1;
+    let month = m + 3 - 12 * m.div_euclid(10);
+    let year = n - 4_800 + m.div_euclid(10);
+
+    let adjusted_year = year - i64::from(month <= 2);
+    let era = adjusted_year.div_euclid(400);
+    let year_of_era = adjusted_year - era * 400;
+    let month_prime = month + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * month_prime + 2).div_euclid(5) + date - 1;
+    let day_of_era =
+        year_of_era * 365 + year_of_era.div_euclid(4) - year_of_era.div_euclid(100) + day_of_year;
+    let gregorian_day = era * 146_097 + day_of_era - 719_468;
+    i32::try_from(gregorian_day).map_err(|_| {
+        DataFusionError::Execution("Avro date calendar rebasing overflowed".to_string())
+    })
+}
+
+fn rebase_date(day: i32, mode: DatetimeRebaseMode) -> Result<i32> {
+    match mode {
+        DatetimeRebaseMode::Corrected => Ok(day),
+        DatetimeRebaseMode::Exception if day < DATE_REBASE_SWITCH_DAYS[13] => {
+            Err(DataFusionError::Execution(
+                "[INCONSISTENT_BEHAVIOR_CROSS_VERSION.READ_ANCIENT_DATETIME] Avro date is ambiguous between the Julian and Gregorian calendars; set datetimeRebaseMode to LEGACY or CORRECTED.".to_string(),
+            ))
+        }
+        DatetimeRebaseMode::Exception => Ok(day),
+        DatetimeRebaseMode::Legacy => rebase_julian_day_to_gregorian(day),
+    }
+}
+
+fn rebase_timestamp(micros: i64, mode: DatetimeRebaseMode, session_timezone: &str) -> Result<i64> {
+    match mode {
+        DatetimeRebaseMode::Corrected => Ok(micros),
+        DatetimeRebaseMode::Exception if micros < EXCEPTION_TIMESTAMP_CUTOFF_MICROS => {
+            Err(DataFusionError::Execution(
+                "[INCONSISTENT_BEHAVIOR_CROSS_VERSION.READ_ANCIENT_DATETIME] Avro timestamp is ambiguous between the Julian and Gregorian calendars; set datetimeRebaseMode to LEGACY or CORRECTED.".to_string(),
+            ))
+        }
+        DatetimeRebaseMode::Exception => Ok(micros),
+        DatetimeRebaseMode::Legacy => {
+            let seconds = micros.div_euclid(1_000_000);
+            let nanos = (micros.rem_euclid(1_000_000) * 1_000) as u32;
+            let instant = chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, nanos)
+                .ok_or_else(|| {
+                    DataFusionError::Execution(
+                        "Avro timestamp calendar rebasing overflowed".to_string(),
+                    )
+                })?;
+            let timezone = crate::date_trunc::parse_timezone(session_timezone)?;
+            let offset_seconds = match &timezone {
+                crate::date_trunc::ParsedTimezone::Fixed(offset) => offset.local_minus_utc(),
+                crate::date_trunc::ParsedTimezone::Iana(timezone) => {
+                    instant.with_timezone(timezone).offset().fix().local_minus_utc()
+                }
+            };
+            let offset_micros = i64::from(offset_seconds) * 1_000_000;
+            let local_micros = micros.checked_add(offset_micros).ok_or_else(|| {
+                DataFusionError::Execution(
+                    "Avro timestamp calendar rebasing overflowed".to_string(),
+                )
+            })?;
+            let day = i32::try_from(local_micros.div_euclid(MICROS_PER_DAY)).map_err(|_| {
+                DataFusionError::Execution("Avro timestamp calendar rebasing overflowed".to_string())
+            })?;
+            let time_of_day = local_micros.rem_euclid(MICROS_PER_DAY);
+            i64::from(rebase_julian_day_to_gregorian(day)?)
+                .checked_mul(MICROS_PER_DAY)
+                .and_then(|rebased| rebased.checked_add(time_of_day))
+                .and_then(|rebased| rebased.checked_sub(offset_micros))
+                .ok_or_else(|| {
+                    DataFusionError::Execution("Avro timestamp calendar rebasing overflowed".to_string())
+                })
+        }
+    }
+}
+
+/// Apply Spark's `from_avro` read rebasing after Arrow has decoded the datum.
+/// Avro timestamps are normalized to UTC by `decoder`; local timestamps without
+/// a timezone remain unchanged, matching Spark's Avro deserializer.
+fn rebase_avro_array(
+    array: &ArrayRef,
+    mode: DatetimeRebaseMode,
+    session_timezone: &str,
+) -> Result<ArrayRef> {
+    Ok(match array.data_type() {
+        DataType::Date32 => {
+            let values = array
+                .as_primitive::<Date32Type>()
+                .iter()
+                .map(|value| value.map(|day| rebase_date(day, mode)).transpose())
+                .collect::<Result<Vec<_>>>()?;
+            Arc::new(Date32Array::from(values))
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, Some(timezone)) => {
+            let values = array
+                .as_primitive::<TimestampMicrosecondType>()
+                .iter()
+                .map(|value| {
+                    value
+                        .map(|micros| rebase_timestamp(micros, mode, session_timezone))
+                        .transpose()
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Arc::new(
+                TimestampMicrosecondArray::from(values).with_timezone_opt(Some(timezone.clone())),
+            )
+        }
+        DataType::Struct(fields) => {
+            let structure = array.as_struct();
+            let columns = structure
+                .columns()
+                .iter()
+                .map(|column| rebase_avro_array(column, mode, session_timezone))
+                .collect::<Result<Vec<_>>>()?;
+            Arc::new(StructArray::try_new(
+                fields.clone(),
+                columns,
+                structure.nulls().cloned(),
+            )?)
+        }
+        DataType::List(item) => {
+            let list = array.as_list::<i32>();
+            Arc::new(ListArray::try_new(
+                item.clone(),
+                list.offsets().clone(),
+                rebase_avro_array(list.values(), mode, session_timezone)?,
+                list.nulls().cloned(),
+            )?)
+        }
+        DataType::Map(entries, sorted) => {
+            let map = array.as_map();
+            let entry_array: ArrayRef = Arc::new(map.entries().clone());
+            let rebased = rebase_avro_array(&entry_array, mode, session_timezone)?;
+            Arc::new(MapArray::try_new(
+                entries.clone(),
+                map.offsets().clone(),
+                rebased.as_struct().clone(),
+                map.nulls().cloned(),
+                *sorted,
+            )?)
+        }
+        _ => array.clone(),
+    })
+}
 
 fn plan_error(message: impl Into<String>) -> DataFusionError {
     DataFusionError::Plan(message.into())
@@ -48,18 +244,28 @@ fn record_schema(json: &str) -> Result<(String, bool)> {
     Ok((wrapper.to_string(), false))
 }
 
-fn decoder(json: &str, rows: usize) -> Result<(Decoder, bool)> {
+fn decoder(json: &str, reader_json: Option<&str>, rows: usize) -> Result<(Decoder, bool)> {
     let (record, is_record) = record_schema(json)?;
     let mut store = SchemaStore::new();
     let fingerprint = store
         .register(AvroSchema::new(record))
         .map_err(|error| plan_error(format!("[INVALID_AVRO_SCHEMA] {error}")))?;
-    let decoder = ReaderBuilder::new()
+    let mut builder = ReaderBuilder::new()
         .with_writer_schema_store(store)
         .with_active_fingerprint(fingerprint)
         .with_decoder_mode(DecoderMode::UnframedDatum)
         .with_batch_size(rows.max(1))
-        .with_tz(Tz::Utc)
+        .with_tz(Tz::Utc);
+    if let Some(reader_json) = reader_json {
+        let (reader_record, reader_is_record) = record_schema(reader_json)?;
+        if reader_is_record != is_record {
+            return Err(plan_error(
+                "avroSchema must have the same top-level record/primitive shape as jsonFormatSchema",
+            ));
+        }
+        builder = builder.with_reader_schema(AvroSchema::new(reader_record));
+    }
+    let decoder = builder
         .build_decoder()
         .map_err(|error| plan_error(format!("[INVALID_AVRO_SCHEMA] {error}")))?;
     Ok((decoder, is_record))
@@ -72,9 +278,10 @@ fn spark_type(data_type: &DataType) -> Result<DataType> {
         DataType::FixedSizeBinary(_) | DataType::BinaryView | DataType::LargeBinary => {
             DataType::Binary
         }
-        DataType::Timestamp(_, zone) => {
-            DataType::Timestamp(TimeUnit::Microsecond, zone.as_ref().map(|_| Arc::from("UTC")))
-        }
+        DataType::Timestamp(_, zone) => DataType::Timestamp(
+            TimeUnit::Microsecond,
+            zone.as_ref().map(|_| Arc::from("UTC")),
+        ),
         DataType::Struct(fields) => DataType::Struct(spark_fields(fields)?),
         DataType::List(item) | DataType::LargeList(item) => {
             DataType::List(Arc::new(spark_field(item)?))
@@ -86,7 +293,11 @@ fn spark_type(data_type: &DataType) -> Result<DataType> {
                 .filter(|(_, field)| field.data_type() != &DataType::Null)
                 .enumerate()
                 .map(|(index, (_, field))| {
-                    Ok(Field::new(format!("member{index}"), spark_type(field.data_type())?, true))
+                    Ok(Field::new(
+                        format!("member{index}"),
+                        spark_type(field.data_type())?,
+                        true,
+                    ))
                 })
                 .collect::<Result<Vec<_>>>()?
                 .into(),
@@ -96,11 +307,19 @@ fn spark_type(data_type: &DataType) -> Result<DataType> {
 }
 
 fn spark_field(field: &Field) -> Result<Field> {
-    Ok(Field::new(field.name(), spark_type(field.data_type())?, field.is_nullable()))
+    Ok(Field::new(
+        field.name(),
+        spark_type(field.data_type())?,
+        field.is_nullable(),
+    ))
 }
 
 fn spark_fields(fields: &Fields) -> Result<Fields> {
-    Ok(fields.iter().map(|f| spark_field(f)).collect::<Result<Vec<_>>>()?.into())
+    Ok(fields
+        .iter()
+        .map(|f| spark_field(f))
+        .collect::<Result<Vec<_>>>()?
+        .into())
 }
 
 /// `array` converted to `spark_type(array.data_type())`.
@@ -109,19 +328,33 @@ fn to_spark(array: &ArrayRef) -> Result<ArrayRef> {
     Ok(match array.data_type() {
         DataType::Struct(_) => {
             let array = array.as_struct();
-            let DataType::Struct(fields) = &target else { unreachable!() };
-            let columns = array.columns().iter().map(to_spark).collect::<Result<Vec<_>>>()?;
-            Arc::new(StructArray::try_new(fields.clone(), columns, array.nulls().cloned())?)
+            let DataType::Struct(fields) = &target else {
+                unreachable!()
+            };
+            let columns = array
+                .columns()
+                .iter()
+                .map(to_spark)
+                .collect::<Result<Vec<_>>>()?;
+            Arc::new(StructArray::try_new(
+                fields.clone(),
+                columns,
+                array.nulls().cloned(),
+            )?)
         }
         DataType::List(_) | DataType::LargeList(_) => {
             let array = if matches!(array.data_type(), DataType::LargeList(_)) {
-                let DataType::LargeList(item) = array.data_type() else { unreachable!() };
+                let DataType::LargeList(item) = array.data_type() else {
+                    unreachable!()
+                };
                 cast(array, &DataType::List(item.clone()))?
             } else {
                 array.clone()
             };
             let list = array.as_list::<i32>();
-            let DataType::List(item) = &target else { unreachable!() };
+            let DataType::List(item) = &target else {
+                unreachable!()
+            };
             Arc::new(ListArray::try_new(
                 item.clone(),
                 list.offsets().clone(),
@@ -131,8 +364,12 @@ fn to_spark(array: &ArrayRef) -> Result<ArrayRef> {
         }
         DataType::Map(_, sorted) => {
             let map = array.as_map();
-            let DataType::Map(entries, _) = &target else { unreachable!() };
-            let DataType::Struct(entry_fields) = entries.data_type() else { unreachable!() };
+            let DataType::Map(entries, _) = &target else {
+                unreachable!()
+            };
+            let DataType::Struct(entry_fields) = entries.data_type() else {
+                unreachable!()
+            };
             let inner: ArrayRef = Arc::new(map.entries().clone());
             let converted = to_spark(&inner)?;
             Arc::new(MapArray::try_new(
@@ -149,7 +386,9 @@ fn to_spark(array: &ArrayRef) -> Result<ArrayRef> {
         }
         DataType::Union(fields, mode) => {
             let union = array.as_union();
-            let DataType::Struct(members) = &target else { unreachable!() };
+            let DataType::Struct(members) = &target else {
+                unreachable!()
+            };
             let mut columns = Vec::new();
             let mut row_valid = vec![false; union.len()];
             for (type_id, field) in fields.iter() {
@@ -167,7 +406,11 @@ fn to_spark(array: &ArrayRef) -> Result<ArrayRef> {
                         })
                     })
                     .collect();
-                columns.push(take(to_spark(union.child(type_id))?.as_ref(), &indices, None)?);
+                columns.push(take(
+                    to_spark(union.child(type_id))?.as_ref(),
+                    &indices,
+                    None,
+                )?);
             }
             let nulls = datafusion::arrow::buffer::NullBuffer::from(row_valid);
             Arc::new(StructArray::try_new(members.clone(), columns, Some(nulls))?)
@@ -180,9 +423,16 @@ fn to_spark(array: &ArrayRef) -> Result<ArrayRef> {
 /// Spark's `DataType.sql` (as `schema_of_avro` prints it).
 fn sql_type(data_type: &DataType) -> Result<String> {
     let quote = |name: &str| {
-        let plain = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        let plain = name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
             && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if plain { name.to_string() } else { format!("`{}`", name.replace('`', "``")) }
+        if plain {
+            name.to_string()
+        } else {
+            format!("`{}`", name.replace('`', "``"))
+        }
     };
     Ok(match data_type {
         DataType::Null => "VOID".into(),
@@ -202,7 +452,11 @@ fn sql_type(data_type: &DataType) -> Result<String> {
             let DataType::Struct(kv) = entries.data_type() else {
                 return Err(plan_error("malformed map type"));
             };
-            format!("MAP<{}, {}>", sql_type(kv[0].data_type())?, sql_type(kv[1].data_type())?)
+            format!(
+                "MAP<{}, {}>",
+                sql_type(kv[0].data_type())?,
+                sql_type(kv[1].data_type())?
+            )
         }
         DataType::Struct(fields) => {
             let fields = fields
@@ -218,17 +472,25 @@ fn sql_type(data_type: &DataType) -> Result<String> {
                 .collect::<Result<Vec<_>>>()?;
             format!("STRUCT<{}>", fields.join(", "))
         }
-        other => return Err(plan_error(format!("no Spark type for Avro-derived Arrow type {other}"))),
+        other => {
+            return Err(plan_error(format!(
+                "no Spark type for Avro-derived Arrow type {other}"
+            )));
+        }
     })
 }
 
 /// The Spark type `from_avro` returns for `json`, and whether it can be null
 /// on its own (a non-record schema keeps the wrapper field's nullability).
-fn output_field(json: &str) -> Result<Field> {
-    let (decoder, is_record) = decoder(json, 1)?;
+fn output_field(json: &str, reader_json: Option<&str>) -> Result<Field> {
+    let (decoder, is_record) = decoder(json, reader_json, 1)?;
     let schema = decoder.schema();
     let field = if is_record {
-        Field::new("from_avro", DataType::Struct(schema.fields().clone()), false)
+        Field::new(
+            "from_avro",
+            DataType::Struct(schema.fields().clone()),
+            false,
+        )
     } else {
         let inner = schema.field(0);
         Field::new("from_avro", inner.data_type().clone(), inner.is_nullable())
@@ -241,7 +503,9 @@ fn constant_string(value: Option<&ScalarValue>, what: &str) -> Result<String> {
         Some(ScalarValue::Utf8(Some(text)))
         | Some(ScalarValue::LargeUtf8(Some(text)))
         | Some(ScalarValue::Utf8View(Some(text))) => Ok(text.clone()),
-        _ => Err(plan_error(format!("{what} must be a constant, non-null STRING"))),
+        _ => Err(plan_error(format!(
+            "{what} must be a constant, non-null STRING"
+        ))),
     }
 }
 
@@ -260,8 +524,15 @@ fn options(value: Option<&ScalarValue>) -> Result<Vec<(String, String)>> {
     let entries = map.value(0);
     let keys = cast(entries.column(0), &DataType::Utf8)?;
     let values = cast(entries.column(1), &DataType::Utf8)?;
-    for (key, value) in keys.as_string::<i32>().iter().zip(values.as_string::<i32>().iter()) {
-        out.push((key.unwrap_or_default().to_string(), value.unwrap_or_default().to_string()));
+    for (key, value) in keys
+        .as_string::<i32>()
+        .iter()
+        .zip(values.as_string::<i32>().iter())
+    {
+        out.push((
+            key.unwrap_or_default().to_string(),
+            value.unwrap_or_default().to_string(),
+        ));
     }
     Ok(out)
 }
@@ -276,11 +547,25 @@ fn scalar_argument(args: &ScalarFunctionArgs, index: usize) -> Option<ScalarValu
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(crate) struct FromAvroFunction {
     signature: Signature,
+    default_datetime_rebase_mode: DatetimeRebaseMode,
 }
 
 impl FromAvroFunction {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
-        Self { signature: Signature::variadic_any(Volatility::Immutable) }
+        Self::with_default_mode(crate::AvroDatetimeRebaseMode::Exception)
+    }
+
+    pub(crate) fn with_default_mode(mode: crate::AvroDatetimeRebaseMode) -> Self {
+        let default_datetime_rebase_mode = match mode {
+            crate::AvroDatetimeRebaseMode::Exception => DatetimeRebaseMode::Exception,
+            crate::AvroDatetimeRebaseMode::Corrected => DatetimeRebaseMode::Corrected,
+            crate::AvroDatetimeRebaseMode::Legacy => DatetimeRebaseMode::Legacy,
+        };
+        Self {
+            signature: Signature::variadic_any(Volatility::Immutable),
+            default_datetime_rebase_mode,
+        }
     }
 }
 
@@ -301,17 +586,30 @@ impl ScalarUDFImpl for FromAvroFunction {
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<Arc<Field>> {
         if !(2..=3).contains(&args.arg_fields.len()) {
-            return Err(plan_error("from_avro expects (data, jsonFormatSchema[, options])"));
+            return Err(plan_error(
+                "from_avro expects (data, jsonFormatSchema[, options])",
+            ));
         }
         let schema = constant_string(args.scalar_arguments[1], "from_avro jsonFormatSchema")?;
-        let field = output_field(&schema)?;
-        Ok(Arc::new(Field::new(self.name(), field.data_type().clone(), true)))
+        let reader_schema = options(args.scalar_arguments.get(2).copied().flatten())?
+            .into_iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("avroSchema"))
+            .map(|(_, value)| value);
+        let field = output_field(&schema, reader_schema.as_deref())?;
+        Ok(Arc::new(Field::new(
+            self.name(),
+            field.data_type().clone(),
+            true,
+        )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let input_type = args.arg_fields.first().map(|field| field.data_type());
         if let Some(input_type) = input_type.filter(|t| {
-            !matches!(t, DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::Null)
+            !matches!(
+                t,
+                DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::Null
+            )
         }) {
             return Err(DataFusionError::Plan(format!(
                 // Spark 4.3.0 fails this type check inside the runtime
@@ -319,8 +617,20 @@ impl ScalarUDFImpl for FromAvroFunction {
                 "[INTERNAL_ERROR] Cannot resolve the runtime replaceable expression \"from_avro\". The replacement is unresolved: from_avro needs a BINARY input, got {input_type}. SQLSTATE: XX000"
             )));
         }
-        let schema = constant_string(scalar_argument(&args, 1).as_ref(), "from_avro jsonFormatSchema")?;
+        let schema = constant_string(
+            scalar_argument(&args, 1).as_ref(),
+            "from_avro jsonFormatSchema",
+        )?;
+        let session_timezone = args
+            .config_options
+            .execution
+            .time_zone
+            .as_ref()
+            .map(|timezone| timezone.as_str().to_owned())
+            .unwrap_or_else(|| "UTC".to_owned());
         let mut permissive = false;
+        let mut reader_schema = None;
+        let mut datetime_rebase_mode = self.default_datetime_rebase_mode;
         for (key, value) in options(scalar_argument(&args, 2).as_ref())? {
             match key.to_ascii_lowercase().as_str() {
                 "mode" if value.eq_ignore_ascii_case("PERMISSIVE") => permissive = true,
@@ -328,13 +638,14 @@ impl ScalarUDFImpl for FromAvroFunction {
                 "mode" => {
                     return Err(DataFusionError::Execution(format!(
                         "[PARSE_MODE_UNSUPPORTED] The function from_avro doesn't support the {value} mode. Acceptable modes are PERMISSIVE and FAILFAST."
-                    )))
+                    )));
                 }
-                "datetimerebasemode" => {}
+                "avroschema" => reader_schema = Some(value),
+                "datetimerebasemode" => datetime_rebase_mode = DatetimeRebaseMode::parse(&value)?,
                 other => {
                     return Err(DataFusionError::Execution(format!(
                         "from_avro option {other:?} is not supported"
-                    )))
+                    )));
                 }
             }
         }
@@ -346,7 +657,7 @@ impl ScalarUDFImpl for FromAvroFunction {
         // Decode the non-null, well-formed rows; `slots` maps output rows to
         // decoded rows. A failed row leaves the decoder in an unknown state,
         // so it is rebuilt and the rows since the last flush decoded again.
-        let (mut decoder, is_record) = decoder(&schema, rows)?;
+        let (mut decoder, is_record) = decoder(&schema, reader_schema.as_deref(), rows)?;
         let mut batches: Vec<RecordBatch> = Vec::new();
         let mut pending: Vec<usize> = Vec::new();
         let mut slots: Vec<Option<u32>> = Vec::with_capacity(rows);
@@ -365,17 +676,17 @@ impl ScalarUDFImpl for FromAvroFunction {
                 Err(error) if permissive => {
                     slots.push(None);
                     let _ = error;
-                    decoder = self::decoder(&schema, rows)?.0;
+                    decoder = self::decoder(&schema, reader_schema.as_deref(), rows)?.0;
                     for &again in &pending {
-                        decoder.decode(data.value(again)).map_err(|e| {
-                            DataFusionError::Execution(format!("from_avro: {e}"))
-                        })?;
+                        decoder
+                            .decode(data.value(again))
+                            .map_err(|e| DataFusionError::Execution(format!("from_avro: {e}")))?;
                     }
                 }
                 Err(error) => {
                     return Err(DataFusionError::Execution(format!(
                         "Malformed records are detected in record parsing. Current parse Mode: FAILFAST. To process malformed records as null result, try setting the option 'mode' as 'PERMISSIVE'. ({error})"
-                    )))
+                    )));
                 }
             }
         }
@@ -400,7 +711,8 @@ impl ScalarUDFImpl for FromAvroFunction {
                     batches.iter().map(|b| b.column(0).clone()).collect()
                 };
                 let refs: Vec<&dyn Array> = columns.iter().map(|c| c.as_ref()).collect();
-                to_spark(&concat(&refs)?)?
+                let spark_values = to_spark(&concat(&refs)?)?;
+                rebase_avro_array(&spark_values, datetime_rebase_mode, &session_timezone)?
             }
         };
         let indices: UInt32Array = slots.into_iter().collect();
@@ -451,7 +763,10 @@ fn avro_type(data_type: &DataType, nullable: bool, names: &mut usize) -> Result<
             let DataType::Struct(kv) = entries.data_type() else {
                 return Err(plan_error("malformed map type"));
             };
-            if !matches!(kv[0].data_type(), DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) {
+            if !matches!(
+                kv[0].data_type(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            ) {
                 return Err(DataFusionError::Execution(
                     "[AVRO_INCOMPATIBLE_TYPE] Avro maps need STRING keys".into(),
                 ));
@@ -470,10 +785,14 @@ fn avro_type(data_type: &DataType, nullable: bool, names: &mut usize) -> Result<
         other => {
             return Err(DataFusionError::Execution(format!(
                 "[AVRO_INCOMPATIBLE_TYPE] to_avro cannot convert {other} to Avro"
-            )))
+            )));
         }
     };
-    Ok(if nullable { json!([base, "null"]) } else { base })
+    Ok(if nullable {
+        json!([base, "null"])
+    } else {
+        base
+    })
 }
 
 /// `array` shaped for the Avro writer under the Avro type `avro`: enums
@@ -488,11 +807,15 @@ fn prepare(
     let avro = match avro {
         Value::String(name) if named.contains_key(name) => named[name].clone(),
         Value::Array(branches) => {
-            let non_null: Vec<&Value> = branches.iter().filter(|b| b.as_str() != Some("null")).collect();
+            let non_null: Vec<&Value> = branches
+                .iter()
+                .filter(|b| b.as_str() != Some("null"))
+                .collect();
             return match non_null.as_slice() {
                 [only] => prepare(array, only, named),
                 _ => Err(DataFusionError::Execution(
-                    "[AVRO_INCOMPATIBLE_TYPE] to_avro supports only unions of one type with null".into(),
+                    "[AVRO_INCOMPATIBLE_TYPE] to_avro supports only unions of one type with null"
+                        .into(),
                 )),
             };
         }
@@ -506,28 +829,46 @@ fn prepare(
         ("record", DataType::Struct(_)) => {
             let input = array.as_struct();
             let empty = Vec::new();
-            let fields = avro.get("fields").and_then(Value::as_array).unwrap_or(&empty);
+            let fields = avro
+                .get("fields")
+                .and_then(Value::as_array)
+                .unwrap_or(&empty);
             let mut out_fields = Vec::new();
             let mut columns = Vec::new();
             for field in fields {
-                let name = field.get("name").and_then(Value::as_str).unwrap_or_default();
+                let name = field
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let column = input.column_by_name(name).ok_or_else(|| {
                     DataFusionError::Execution(format!(
                         "[AVRO_INCOMPATIBLE_TYPE] Cannot find field {name:?} of the Avro schema in the SQL struct"
                     ))
                 })?;
-                let nullable = input.fields().find(name).map(|(_, f)| f.is_nullable()).unwrap_or(true);
+                let nullable = input
+                    .fields()
+                    .find(name)
+                    .map(|(_, f)| f.is_nullable())
+                    .unwrap_or(true);
                 let converted = prepare(column, &field["type"], named)?;
                 out_fields.push(Field::new(name, converted.data_type().clone(), nullable));
                 columns.push(converted);
             }
-            Arc::new(StructArray::try_new(out_fields.into(), columns, input.nulls().cloned())?)
+            Arc::new(StructArray::try_new(
+                out_fields.into(),
+                columns,
+                input.nulls().cloned(),
+            )?)
         }
         ("array", DataType::List(item)) => {
             let list = array.as_list::<i32>();
             let values = prepare(list.values(), &avro["items"], named)?;
             Arc::new(ListArray::try_new(
-                Arc::new(Field::new(item.name(), values.data_type().clone(), item.is_nullable())),
+                Arc::new(Field::new(
+                    item.name(),
+                    values.data_type().clone(),
+                    item.is_nullable(),
+                )),
                 list.offsets().clone(),
                 values,
                 list.nulls().cloned(),
@@ -537,14 +878,24 @@ fn prepare(
             let map = array.as_map();
             let keys = writer_array(map.keys())?;
             let values = prepare(map.values(), &avro["values"], named)?;
-            let DataType::Struct(kv) = entries.data_type() else { unreachable!() };
+            let DataType::Struct(kv) = entries.data_type() else {
+                unreachable!()
+            };
             let fields: Fields = vec![
                 Field::new(kv[0].name(), keys.data_type().clone(), false),
-                Field::new(kv[1].name(), values.data_type().clone(), kv[1].is_nullable()),
+                Field::new(
+                    kv[1].name(),
+                    values.data_type().clone(),
+                    kv[1].is_nullable(),
+                ),
             ]
             .into();
             Arc::new(MapArray::try_new(
-                Arc::new(Field::new(entries.name(), DataType::Struct(fields.clone()), false)),
+                Arc::new(Field::new(
+                    entries.name(),
+                    DataType::Struct(fields.clone()),
+                    false,
+                )),
                 map.offsets().clone(),
                 StructArray::try_new(fields, vec![keys, values], None)?,
                 map.nulls().cloned(),
@@ -555,7 +906,11 @@ fn prepare(
             let symbols: Vec<String> = avro
                 .get("symbols")
                 .and_then(Value::as_array)
-                .map(|s| s.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                .map(|s| {
+                    s.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
                 .unwrap_or_default();
             let strings = cast(array, &DataType::Utf8)?;
             let keys = strings
@@ -583,7 +938,11 @@ fn prepare(
 /// `array` with the Arrow types the Avro writer expects for Spark values.
 fn writer_array(array: &ArrayRef) -> Result<ArrayRef> {
     let target = writer_type(array.data_type());
-    Ok(if &target == array.data_type() { array.clone() } else { cast(array, &target)? })
+    Ok(if &target == array.data_type() {
+        array.clone()
+    } else {
+        cast(array, &target)?
+    })
 }
 
 fn writer_type(data_type: &DataType) -> DataType {
@@ -591,9 +950,11 @@ fn writer_type(data_type: &DataType) -> DataType {
         DataType::Int8 | DataType::Int16 => DataType::Int32,
         DataType::LargeUtf8 | DataType::Utf8View => DataType::Utf8,
         DataType::LargeBinary | DataType::BinaryView => DataType::Binary,
-        DataType::List(item) | DataType::LargeList(item) => DataType::List(Arc::new(
-            Field::new(item.name(), writer_type(item.data_type()), item.is_nullable()),
-        )),
+        DataType::List(item) | DataType::LargeList(item) => DataType::List(Arc::new(Field::new(
+            item.name(),
+            writer_type(item.data_type()),
+            item.is_nullable(),
+        ))),
         DataType::Struct(fields) => DataType::Struct(
             fields
                 .iter()
@@ -602,7 +963,11 @@ fn writer_type(data_type: &DataType) -> DataType {
                 .into(),
         ),
         DataType::Map(entries, sorted) => DataType::Map(
-            Arc::new(Field::new(entries.name(), writer_type(entries.data_type()), false)),
+            Arc::new(Field::new(
+                entries.name(),
+                writer_type(entries.data_type()),
+                false,
+            )),
             *sorted,
         ),
         other => other.clone(),
@@ -616,7 +981,9 @@ pub(crate) struct ToAvroFunction {
 
 impl ToAvroFunction {
     pub(crate) fn new() -> Self {
-        Self { signature: Signature::variadic_any(Volatility::Immutable) }
+        Self {
+            signature: Signature::variadic_any(Volatility::Immutable),
+        }
     }
 }
 
@@ -631,6 +998,18 @@ impl ScalarUDFImpl for ToAvroFunction {
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
         Ok(DataType::Binary)
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<Arc<Field>> {
+        if !(1..=2).contains(&args.arg_fields.len()) {
+            return Err(plan_error("to_avro expects (data[, jsonFormatSchema])"));
+        }
+        let nullable = args.arg_fields[0].is_nullable();
+        Ok(Arc::new(Field::new(
+            self.name(),
+            DataType::Binary,
+            nullable,
+        )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -649,7 +1028,9 @@ impl ScalarUDFImpl for ToAvroFunction {
             Some(ColumnarValue::Scalar(value)) => serde_json::from_str::<serde_json::Value>(
                 &constant_string(Some(value), "to_avro jsonFormatSchema")?,
             )
-            .map_err(|error| DataFusionError::Execution(format!("[INVALID_AVRO_SCHEMA] {error}")))?,
+            .map_err(|error| {
+                DataFusionError::Execution(format!("[INVALID_AVRO_SCHEMA] {error}"))
+            })?,
             Some(_) => return Err(plan_error("to_avro jsonFormatSchema must be a constant")),
             None => avro_type(input.data_type(), input_field.is_nullable(), &mut 0)?,
         };
@@ -660,21 +1041,31 @@ impl ScalarUDFImpl for ToAvroFunction {
         });
         // Null rows give null output (Spark evaluates to_avro null-safely);
         // the others are encoded together.
-        let present: UInt32Array = (0..rows as u32).filter(|&row| input.is_valid(row as usize)).collect();
-        let values = prepare(&take(input.as_ref(), &present, None)?, &avro, &mut Default::default())?;
+        let present: UInt32Array = (0..rows as u32)
+            .filter(|&row| input.is_valid(row as usize))
+            .collect();
+        let values = prepare(
+            &take(input.as_ref(), &present, None)?,
+            &avro,
+            &mut Default::default(),
+        )?;
         let schema = Schema::new(vec![Field::new(
             WRAPPER_FIELD,
             values.data_type().clone(),
             input_field.is_nullable(),
         )])
-        .with_metadata([(SCHEMA_METADATA_KEY.to_string(), record.to_string())].into_iter().collect::<std::collections::HashMap<_, _>>());
+        .with_metadata(
+            [(SCHEMA_METADATA_KEY.to_string(), record.to_string())]
+                .into_iter()
+                .collect::<std::collections::HashMap<_, _>>(),
+        );
         let batch = RecordBatch::try_new(Arc::new(schema.clone()), vec![values])?;
         let mut encoder = WriterBuilder::new(schema)
             .build_encoder::<AvroBinaryFormat>()
             .map_err(|error| DataFusionError::Execution(format!("to_avro: {error}")))?;
-        encoder
-            .encode(&batch)
-            .map_err(|error| DataFusionError::Execution(format!("[AVRO_INCOMPATIBLE_TYPE] to_avro: {error}")))?;
+        encoder.encode(&batch).map_err(|error| {
+            DataFusionError::Execution(format!("[AVRO_INCOMPATIBLE_TYPE] to_avro: {error}"))
+        })?;
         let encoded = encoder.flush();
         let mut next = encoded.iter();
         for row in 0..rows {
@@ -698,7 +1089,9 @@ pub(crate) struct SchemaOfAvroFunction {
 
 impl SchemaOfAvroFunction {
     pub(crate) fn new() -> Self {
-        Self { signature: Signature::variadic_any(Volatility::Immutable) }
+        Self {
+            signature: Signature::variadic_any(Volatility::Immutable),
+        }
     }
 }
 
@@ -716,9 +1109,82 @@ impl ScalarUDFImpl for SchemaOfAvroFunction {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let schema = constant_string(scalar_argument(&args, 0).as_ref(), "schema_of_avro jsonFormatSchema")?;
-        let field = output_field(&schema)?;
-        Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(sql_type(field.data_type())?))))
+        let schema = constant_string(
+            scalar_argument(&args, 0).as_ref(),
+            "schema_of_avro jsonFormatSchema",
+        )?;
+        let field = output_field(&schema, None)?;
+        Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(sql_type(
+            field.data_type(),
+        )?))))
+    }
+}
+
+/// Materialize literal option maps before schema-dependent `from_avro` inference.
+#[derive(Debug)]
+pub(crate) struct AvroOptionsPlanner;
+
+impl datafusion::logical_expr::planner::ExprPlanner for AvroOptionsPlanner {
+    fn plan_scalar(
+        &self,
+        mut raw: datafusion::logical_expr::planner::RawScalarExpr,
+        _schema: &datafusion::common::DFSchema,
+    ) -> Result<
+        datafusion::logical_expr::planner::PlannerResult<
+            datafusion::logical_expr::planner::RawScalarExpr,
+        >,
+    > {
+        use datafusion::logical_expr::{Expr, planner::PlannerResult};
+        if raw.func.name() != "from_avro" || raw.args.len() != 3 {
+            return Ok(PlannerResult::Original(raw));
+        }
+        let Expr::ScalarFunction(map) = &raw.args[2] else {
+            return Ok(PlannerResult::Original(raw));
+        };
+        if map.func.name() != "map" || map.args.len() % 2 != 0 {
+            return Ok(PlannerResult::Original(raw));
+        }
+        let pairs = match map.args.as_slice() {
+            [Expr::ScalarFunction(keys), Expr::ScalarFunction(values)]
+                if keys.func.name() == "make_array"
+                    && values.func.name() == "make_array"
+                    && keys.args.len() == values.args.len() =>
+            {
+                keys.args.iter().zip(&values.args).collect::<Vec<_>>()
+            }
+            _ => map
+                .args
+                .chunks_exact(2)
+                .map(|pair| (&pair[0], &pair[1]))
+                .collect::<Vec<_>>(),
+        };
+        let mut builder = datafusion::arrow::array::MapBuilder::new(
+            None,
+            datafusion::arrow::array::StringBuilder::new(),
+            datafusion::arrow::array::StringBuilder::new(),
+        );
+        let mut keys = std::collections::HashSet::new();
+        for (key_expr, value_expr) in pairs {
+            let string = |expr: &Expr| match expr.as_literal() {
+                Some(
+                    ScalarValue::Utf8(Some(v))
+                    | ScalarValue::Utf8View(Some(v))
+                    | ScalarValue::LargeUtf8(Some(v)),
+                ) => Some(v.clone()),
+                _ => None,
+            };
+            let (Some(key), Some(value)) = (string(key_expr), string(value_expr)) else {
+                return Ok(PlannerResult::Original(raw));
+            };
+            if !keys.insert(key.clone()) {
+                return Ok(PlannerResult::Original(raw));
+            }
+            builder.keys().append_value(key);
+            builder.values().append_value(value);
+        }
+        builder.append(true)?;
+        raw.args[2] = Expr::Literal(ScalarValue::Map(Arc::new(builder.finish())), None);
+        Ok(PlannerResult::Planned(raw.func.call(raw.args)))
     }
 }
 
@@ -729,15 +1195,40 @@ mod tests {
 
     async fn run(sql: &str) -> Vec<String> {
         let context = SessionContext::new();
-        context.register_udf(datafusion::logical_expr::ScalarUDF::new_from_impl(FromAvroFunction::new()));
-        context.register_udf(datafusion::logical_expr::ScalarUDF::new_from_impl(ToAvroFunction::new()));
-        context.register_udf(datafusion::logical_expr::ScalarUDF::new_from_impl(SchemaOfAvroFunction::new()));
+        context.register_udf(datafusion::logical_expr::ScalarUDF::new_from_impl(
+            FromAvroFunction::new(),
+        ));
+        context.register_udf(datafusion::logical_expr::ScalarUDF::new_from_impl(
+            ToAvroFunction::new(),
+        ));
+        context.register_udf(datafusion::logical_expr::ScalarUDF::new_from_impl(
+            SchemaOfAvroFunction::new(),
+        ));
         let batches = context.sql(sql).await.unwrap().collect().await.unwrap();
-        let text = datafusion::arrow::util::pretty::pretty_format_batches(&batches).unwrap().to_string();
-        text.lines().skip(3).filter(|l| !l.starts_with('+')).map(|l| l.trim_matches('|').trim().to_string()).collect()
+        let text = datafusion::arrow::util::pretty::pretty_format_batches(&batches)
+            .unwrap()
+            .to_string();
+        text.lines()
+            .skip(3)
+            .filter(|l| !l.starts_with('+'))
+            .map(|l| l.trim_matches('|').trim().to_string())
+            .collect()
     }
 
     const UNION: &str = r#"{"type": "record", "name": "struct", "fields": [{"name": "u", "type": ["int", "string"]}]}"#;
+
+    #[test]
+    fn julian_date_rebase_matches_spark_switches_and_bce_fallback() {
+        assert_eq!(rebase_julian_day_to_gregorian(-141_704).unwrap(), -141_714);
+        assert_eq!(rebase_julian_day_to_gregorian(-141_427).unwrap(), -141_427);
+        assert_eq!(rebase_julian_day_to_gregorian(-719_164).unwrap(), -719_162);
+        assert_eq!(rebase_julian_day_to_gregorian(-719_165).unwrap(), -719_163);
+        assert_eq!(
+            rebase_date(-141_427, DatetimeRebaseMode::Exception).unwrap(),
+            -141_427
+        );
+        assert!(rebase_date(-141_428, DatetimeRebaseMode::Exception).is_err());
+    }
 
     #[tokio::test]
     async fn schema_of_avro_matches_spark() {
@@ -745,15 +1236,28 @@ mod tests {
             run(&format!("SELECT schema_of_avro('{UNION}')")).await,
             ["STRUCT<u: STRUCT<member0: INT, member1: STRING> NOT NULL>"]
         );
-        assert_eq!(run(r#"SELECT schema_of_avro('["null", "long"]')"#).await, ["BIGINT"]);
+        assert_eq!(
+            run(r#"SELECT schema_of_avro('["null", "long"]')"#).await,
+            ["BIGINT"]
+        );
     }
 
     #[tokio::test]
     async fn spark_encodings_round_trip() {
         // Spark wraps nullable values as ["T","null"]: index 0, then the value.
-        assert_eq!(run("SELECT encode(to_avro(CAST(1 AS INT)), 'hex')").await, ["02"]);
-        assert_eq!(run("SELECT encode(to_avro(a), 'hex') FROM (VALUES (CAST(1 AS INT)), (NULL)) t(a)").await, ["0002", ""]);
-        assert_eq!(run("SELECT to_avro(CAST(NULL AS INT)) IS NULL").await, ["true"]);
+        assert_eq!(
+            run("SELECT encode(to_avro(CAST(1 AS INT)), 'hex')").await,
+            ["02"]
+        );
+        assert_eq!(
+            run("SELECT encode(to_avro(a), 'hex') FROM (VALUES (CAST(1 AS INT)), (NULL)) t(a)")
+                .await,
+            ["0002", ""]
+        );
+        assert_eq!(
+            run("SELECT to_avro(CAST(NULL AS INT)) IS NULL").await,
+            ["true"]
+        );
         // union branch 1 (string) "a": index 1 (zigzag 02), length 1 (02), 'a'
         assert_eq!(
             run(&format!("SELECT from_avro(X'020261', '{UNION}')")).await,
@@ -766,9 +1270,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn to_avro_output_nullability_tracks_input() {
+        let context = SessionContext::new();
+        context.register_udf(datafusion::logical_expr::ScalarUDF::new_from_impl(
+            ToAvroFunction::new(),
+        ));
+
+        let non_nullable = context.sql("SELECT to_avro(CAST(1 AS INT))").await.unwrap();
+        assert!(!non_nullable.schema().field(0).is_nullable());
+
+        let nullable = context
+            .sql("SELECT to_avro(value) FROM (VALUES (CAST(1 AS INT)), (NULL)) t(value)")
+            .await
+            .unwrap();
+        assert!(nullable.schema().field(0).is_nullable());
+    }
+
+    #[tokio::test]
     async fn malformed_rows_fail_fast_or_become_null() {
         let context = SessionContext::new();
-        context.register_udf(datafusion::logical_expr::ScalarUDF::new_from_impl(FromAvroFunction::new()));
+        context.register_udf(datafusion::logical_expr::ScalarUDF::new_from_impl(
+            FromAvroFunction::new(),
+        ));
         let error = context
             .sql(r#"SELECT from_avro(X'02', '"string"')"#)
             .await
@@ -776,7 +1299,12 @@ mod tests {
             .collect()
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("Malformed records are detected in record parsing"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("Malformed records are detected in record parsing"),
+            "{error}"
+        );
         assert_eq!(
             run(r#"SELECT from_avro(b, '"string"', map('mode', 'PERMISSIVE')) FROM (VALUES (X'0461'), (X'026162')) t(b)"#).await,
             ["", "a"]

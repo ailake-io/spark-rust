@@ -98,8 +98,12 @@ impl OneHotEncoder {
         .map_err(|_| OneHotEncoderError::CategorySizeOverflow)?;
         let mut model =
             OneHotEncoderModel::new(category_size, self.drop_last, self.handle_invalid)?;
-        model.input_col = self.input_col.clone();
-        model.output_col = self.output_col.clone();
+        if !self.input_col.is_empty() {
+            model.input_cols.push(self.input_col.clone());
+        }
+        if !self.output_col.is_empty() {
+            model.output_cols.push(self.output_col.clone());
+        }
         Ok(model)
     }
 }
@@ -114,11 +118,11 @@ impl Default for OneHotEncoder {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OneHotEncoderModel {
     uid: String,
-    category_size: usize,
+    category_sizes: Vec<usize>,
     drop_last: bool,
     handle_invalid: OneHotEncoderHandleInvalid,
-    input_col: String,
-    output_col: String,
+    input_cols: Vec<String>,
+    output_cols: Vec<String>,
 }
 
 impl OneHotEncoderModel {
@@ -128,24 +132,37 @@ impl OneHotEncoderModel {
         drop_last: bool,
         handle_invalid: OneHotEncoderHandleInvalid,
     ) -> Result<Self, OneHotEncoderError> {
-        if category_size == 0 {
+        Self::from_category_sizes(vec![category_size], drop_last, handle_invalid)
+    }
+
+    /// Builds a model from one category count per input column.
+    pub fn from_category_sizes(
+        category_sizes: Vec<usize>,
+        drop_last: bool,
+        handle_invalid: OneHotEncoderHandleInvalid,
+    ) -> Result<Self, OneHotEncoderError> {
+        if category_sizes.is_empty() || category_sizes.contains(&0) {
             return Err(OneHotEncoderError::ZeroCategorySize);
         }
-        if category_size > i32::MAX as usize {
+        if category_sizes.iter().any(|size| *size > i32::MAX as usize) {
             return Err(OneHotEncoderError::CategorySizeOverflow);
         }
         Ok(Self {
             uid: crate::string_indexer::generate_ml_uid("OneHotEncoder"),
-            category_size,
+            category_sizes,
             drop_last,
             handle_invalid,
-            input_col: String::new(),
-            output_col: String::new(),
+            input_cols: Vec::new(),
+            output_cols: Vec::new(),
         })
     }
 
     pub fn category_size(&self) -> usize {
-        self.category_size
+        self.category_sizes[0]
+    }
+
+    pub fn category_sizes(&self) -> &[usize] {
+        &self.category_sizes
     }
 
     pub fn uid(&self) -> &str {
@@ -153,11 +170,19 @@ impl OneHotEncoderModel {
     }
 
     pub fn input_col(&self) -> &str {
-        &self.input_col
+        self.input_cols.first().map(String::as_str).unwrap_or("")
     }
 
     pub fn output_col(&self) -> &str {
-        &self.output_col
+        self.output_cols.first().map(String::as_str).unwrap_or("")
+    }
+
+    pub fn input_cols(&self) -> &[String] {
+        &self.input_cols
+    }
+
+    pub fn output_cols(&self) -> &[String] {
+        &self.output_cols
     }
 
     pub fn drop_last(&self) -> bool {
@@ -173,13 +198,33 @@ impl OneHotEncoderModel {
         input_col: impl Into<String>,
         output_col: impl Into<String>,
     ) -> Self {
-        self.input_col = input_col.into();
-        self.output_col = output_col.into();
+        self.input_cols = vec![input_col.into()];
+        self.output_cols = vec![output_col.into()];
         self
     }
 
-    /// Write in Spark 4.3.0's `OneHotEncoderModel` layout: a single
-    /// `categorySizes` array<int> column.
+    pub fn with_column_lists(
+        mut self,
+        input_cols: Vec<String>,
+        output_cols: Vec<String>,
+    ) -> Result<Self, OneHotEncoderError> {
+        if input_cols.is_empty()
+            || input_cols.len() != output_cols.len()
+            || input_cols.len() != self.category_sizes.len()
+        {
+            return Err(OneHotEncoderError::ColumnCountMismatch {
+                inputs: input_cols.len(),
+                outputs: output_cols.len(),
+                category_sizes: self.category_sizes.len(),
+            });
+        }
+        self.input_cols = input_cols;
+        self.output_cols = output_cols;
+        Ok(self)
+    }
+
+    /// Write in Spark 4.3.0's `OneHotEncoderModel` layout with one
+    /// `categorySizes` array<int> entry per input column.
     pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), OneHotEncoderError> {
         use arrow::array::{ArrayRef, Int32Array, ListArray};
         use arrow::buffer::{OffsetBuffer, ScalarBuffer};
@@ -201,16 +246,16 @@ impl OneHotEncoderModel {
                 serde_json::Value::String("keep".to_string()),
             );
         }
-        if !self.input_col.is_empty() {
+        if !self.input_cols.is_empty() {
             param_map.insert(
                 "inputCols".to_string(),
-                serde_json::json!([self.input_col.clone()]),
+                serde_json::json!(self.input_cols.clone()),
             );
         }
-        if !self.output_col.is_empty() {
+        if !self.output_cols.is_empty() {
             param_map.insert(
                 "outputCols".to_string(),
-                serde_json::json!([self.output_col.clone()]),
+                serde_json::json!(self.output_cols.clone()),
             );
         }
         let mut default_map = serde_json::Map::new();
@@ -257,8 +302,17 @@ impl OneHotEncoderModel {
         );
         let sizes = ListArray::new(
             Arc::new(Field::new("element", DataType::Int32, false)),
-            OffsetBuffer::new(ScalarBuffer::new(vec![0_i32, 1_i32].into(), 0, 2)),
-            Arc::new(Int32Array::from(vec![self.category_size as i32])) as ArrayRef,
+            OffsetBuffer::new(ScalarBuffer::new(
+                vec![0_i32, self.category_sizes.len() as i32].into(),
+                0,
+                2,
+            )),
+            Arc::new(Int32Array::from(
+                self.category_sizes
+                    .iter()
+                    .map(|size| *size as i32)
+                    .collect::<Vec<_>>(),
+            )) as ArrayRef,
             None,
         );
         let batch =
@@ -293,8 +347,7 @@ impl OneHotEncoderModel {
         Ok(())
     }
 
-    /// Load a model written by Spark 4.3.0 (or by `save` above). Only the
-    /// single-feature case is represented by this local core.
+    /// Load a model written by Spark 4.3.0 (or by `save` above).
     pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, OneHotEncoderError> {
         use arrow::array::{Array, Int32Array, ListArray};
 
@@ -302,13 +355,16 @@ impl OneHotEncoderModel {
         let (uid, params) =
             crate::spark_ml_read_metadata(root, "org.apache.spark.ml.feature.OneHotEncoderModel")
                 .map_err(OneHotEncoderError::Persistence)?;
-        let first_col = |key: &str| -> String {
+        let cols = |key: &str| -> Vec<String> {
             params
                 .get(key)
                 .and_then(|v| v.as_array())
-                .and_then(|items| items.first())
-                .and_then(|item| item.as_str())
-                .map(str::to_owned)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_owned))
+                        .collect()
+                })
                 .unwrap_or_default()
         };
         let data_dir = root.join("data");
@@ -358,11 +414,18 @@ impl OneHotEncoderModel {
             .ok_or_else(|| {
                 OneHotEncoderError::Persistence("categorySizes entries are not Int32".to_string())
             })?;
-        let category_size = sizes.values().first().copied().ok_or_else(|| {
-            OneHotEncoderError::Persistence("empty categorySizes in model data".to_string())
-        })? as usize;
-        let mut model = Self::new(
-            category_size,
+        let category_sizes = sizes
+            .values()
+            .iter()
+            .map(|size| *size as usize)
+            .collect::<Vec<_>>();
+        if category_sizes.is_empty() {
+            return Err(OneHotEncoderError::Persistence(
+                "empty categorySizes in model data".to_string(),
+            ));
+        }
+        let mut model = Self::from_category_sizes(
+            category_sizes,
             params
                 .get("dropLast")
                 .and_then(|v| v.as_bool())
@@ -378,17 +441,30 @@ impl OneHotEncoderModel {
         } else {
             uid
         };
-        model.input_col = first_col("inputCols");
-        model.output_col = first_col("outputCols");
+        model.input_cols = cols("inputCols");
+        model.output_cols = cols("outputCols");
+        if (!model.input_cols.is_empty() && model.input_cols.len() != model.category_sizes.len())
+            || (!model.output_cols.is_empty()
+                && model.output_cols.len() != model.category_sizes.len())
+        {
+            return Err(OneHotEncoderError::Persistence(
+                "column lists and categorySizes have different lengths".to_string(),
+            ));
+        }
         Ok(model)
     }
 
     /// Number of output features after applying Spark's `dropLast`/`keep` rules.
     pub fn output_size(&self) -> usize {
+        self.output_size_for(0)
+    }
+
+    pub fn output_size_for(&self, column_index: usize) -> usize {
+        let category_size = self.category_sizes[column_index];
         match (self.drop_last, self.handle_invalid) {
-            (false, OneHotEncoderHandleInvalid::Keep) => self.category_size + 1,
-            (true, OneHotEncoderHandleInvalid::Error) => self.category_size - 1,
-            _ => self.category_size,
+            (false, OneHotEncoderHandleInvalid::Keep) => category_size + 1,
+            (true, OneHotEncoderHandleInvalid::Error) => category_size - 1,
+            _ => category_size,
         }
     }
 
@@ -403,13 +479,26 @@ impl OneHotEncoderModel {
         &self,
         category: Option<f64>,
     ) -> Result<Option<MlVector>, OneHotEncoderError> {
+        self.transform_nullable_at(category, 0)
+    }
+
+    /// Transforms a category for one of the fitted input columns.
+    pub fn transform_nullable_at(
+        &self,
+        category: Option<f64>,
+        column_index: usize,
+    ) -> Result<Option<MlVector>, OneHotEncoderError> {
         let Some(category) = category else {
             return Ok(None);
         };
-        let (index, valid) = checked_transform_index(category, self.category_size);
+        let category_size = *self
+            .category_sizes
+            .get(column_index)
+            .ok_or(OneHotEncoderError::ColumnIndexOutOfRange(column_index))?;
+        let (index, valid) = checked_transform_index(category, category_size);
         let index = match (valid, self.handle_invalid) {
             (true, _) => index,
-            (false, OneHotEncoderHandleInvalid::Keep) => self.category_size,
+            (false, OneHotEncoderHandleInvalid::Keep) => category_size,
             (false, OneHotEncoderHandleInvalid::Error) => {
                 if category < 0.0 {
                     return Err(OneHotEncoderError::NegativeCategory(category));
@@ -418,7 +507,7 @@ impl OneHotEncoderModel {
             }
         };
 
-        let output_size = self.output_size();
+        let output_size = self.output_size_for(column_index);
         let (indices, values) = if index < output_size {
             (vec![index], vec![1.0])
         } else {
@@ -440,13 +529,15 @@ fn checked_fit_index(category: f64, row: usize) -> Result<i32, OneHotEncoderErro
 }
 
 fn checked_transform_index(category: f64, category_size: usize) -> (usize, bool) {
-    if category.is_finite()
-        && category >= 0.0
-        && category.fract() == 0.0
-        && category < category_size as f64
-        && category <= usize::MAX as f64
+    if !category.is_finite()
+        || category >= i32::MAX as f64 + 1.0
+        || category <= i32::MIN as f64 - 1.0
     {
-        (category as usize, true)
+        return (0, false);
+    }
+    let index = category.trunc() as i32;
+    if index >= 0 && (index as usize) < category_size {
+        (index as usize, true)
     } else {
         (0, false)
     }
@@ -455,11 +546,25 @@ fn checked_transform_index(category: f64, category_size: usize) -> (usize, bool)
 /// Errors surfaced by the local one-hot encoder core.
 #[derive(Clone, Debug, PartialEq)]
 pub enum OneHotEncoderError {
-    NullDuringFit { row: usize },
-    InvalidFitCategory { row: usize, category: f64 },
-    CategoryIndexOverflow { row: usize, category: f64 },
+    NullDuringFit {
+        row: usize,
+    },
+    InvalidFitCategory {
+        row: usize,
+        category: f64,
+    },
+    CategoryIndexOverflow {
+        row: usize,
+        category: f64,
+    },
     CategorySizeOverflow,
     ZeroCategorySize,
+    ColumnCountMismatch {
+        inputs: usize,
+        outputs: usize,
+        category_sizes: usize,
+    },
+    ColumnIndexOutOfRange(usize),
     NegativeCategory(f64),
     UnseenCategory(f64),
     UnexpectedNullOutput,
@@ -481,6 +586,17 @@ impl fmt::Display for OneHotEncoderError {
             ),
             Self::CategorySizeOverflow => write!(f, "category size exceeds the supported range"),
             Self::ZeroCategorySize => write!(f, "OneHotEncoder requires at least one category"),
+            Self::ColumnCountMismatch {
+                inputs,
+                outputs,
+                category_sizes,
+            } => write!(
+                f,
+                "OneHotEncoder has mismatched input/output/categorySizes counts ({inputs}/{outputs}/{category_sizes})"
+            ),
+            Self::ColumnIndexOutOfRange(index) => {
+                write!(f, "OneHotEncoder column index {index} is out of range")
+            }
             Self::NegativeCategory(category) => write!(
                 f,
                 "Negative value: {category}. Input can't be negative. To handle invalid values, set Param handleInvalid to keep"

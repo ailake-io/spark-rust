@@ -1,8 +1,6 @@
 //! Sessão SQL local baseada em DataFusion e Arrow, sem runtime JVM.
 
 mod add_months;
-mod spark_avro;
-mod spark_protobuf;
 mod any_value;
 mod approx_count_distinct;
 mod approx_percentile;
@@ -17,6 +15,7 @@ mod array_join;
 mod array_position_rewrite;
 mod array_repeat;
 mod array_union;
+mod arrow_checkpoint;
 mod bround;
 mod byte_lengths;
 mod cardinality;
@@ -73,6 +72,8 @@ mod soundex;
 mod space;
 mod spark_aes;
 mod spark_ailake;
+mod spark_avro;
+mod spark_protobuf;
 
 pub use spark_ailake::ailake_vector_search;
 mod spark_arg_types;
@@ -80,12 +81,30 @@ mod spark_array;
 mod spark_avg;
 mod spark_bitmap_agg;
 mod spark_call_args;
+mod spark_ml_index_to_string;
+mod spark_ml_max_abs_scaler;
+mod spark_ml_min_max_scaler;
+mod spark_ml_standard_scaler;
+mod spark_ml_idf;
+mod spark_ml_count_vectorizer;
+mod spark_ml_hashing_tf;
+mod spark_ml_normalizer;
+mod spark_ml_elementwise_product;
+mod spark_ml_dct;
+mod spark_ml_polynomial_expansion;
+mod spark_ml_vector_slicer;
+mod spark_ml_binarizer_vector;
+mod spark_ml_ngram;
+mod spark_ml_one_hot_encoder;
+mod spark_ml_regex_tokenizer;
+mod spark_ml_stop_words_remover;
+mod spark_ml_string_indexer;
 mod spark_names;
 mod spark_object_store;
-pub use spark_object_store::{is_object_store_path, spark_runtime_env, SparkObjectStoreRegistry};
 pub use spark_names::{
     spark_duplicate_name, spark_expression_name, spark_output_name, spark_output_schema,
 };
+pub use spark_object_store::{SparkObjectStoreRegistry, is_object_store_path, spark_runtime_env};
 mod spark_clock_rewrite;
 mod spark_collation_rewrite;
 mod spark_complex_string;
@@ -94,13 +113,14 @@ mod spark_corr;
 mod spark_count_min_sketch;
 mod spark_counter_diff_rewrite;
 mod spark_csv;
-mod spark_json_tuple;
-mod spark_unbase64;
 mod spark_date_arithmetic;
 mod spark_date_part;
 mod spark_decimal_double;
 mod spark_delta;
+mod spark_json_tuple;
+mod spark_unbase64;
 pub use spark_delta::DeltaCdfOptions;
+mod spark_cast_rules;
 mod spark_dialect;
 mod spark_division;
 mod spark_extract_rewrite;
@@ -110,6 +130,7 @@ mod spark_hash;
 mod spark_histogram_numeric;
 mod spark_hmac;
 mod spark_iceberg;
+mod spark_implicit_casts;
 mod spark_interval_arithmetic;
 mod spark_interval_literal_rewrite;
 mod spark_listagg;
@@ -136,8 +157,6 @@ mod spark_top_k;
 mod spark_typeof;
 mod spark_unix_timestamp;
 mod spark_values_rewrite;
-mod spark_implicit_casts;
-mod spark_cast_rules;
 mod spark_variant;
 mod spark_variant_rewrite;
 mod spark_xml;
@@ -176,10 +195,12 @@ use datafusion::logical_expr::{
 };
 pub use datafusion::logical_expr::{Expr, JoinType, SortExpr};
 use datafusion::optimizer::analyzer::AnalyzerRule;
+use datafusion::physical_plan::ExecutionPlanProperties;
 use datafusion_spark::SessionStateBuilderSpark;
 use engine_rdd::Rdd;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 fn evaluate_indexed_array_lambda(
@@ -4054,9 +4075,9 @@ impl ScalarUDFImpl for TimestampVariantFunction {
                         .into(),
                 ));
             }
-            return Ok(ColumnarValue::Scalar(datafusion::common::ScalarValue::try_from(
-                args.return_type(),
-            )?));
+            return Ok(ColumnarValue::Scalar(
+                datafusion::common::ScalarValue::try_from(args.return_type())?,
+            ));
         }
         let output_type = args.return_type().clone();
         invoke_rowwise(
@@ -16440,6 +16461,38 @@ fn parse_summary_percentile(statistic: &str) -> Option<f64> {
     Some(percentage / 100.0)
 }
 
+/// Avro calendar-rebase policy used by `from_avro` when the call has no override.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AvroDatetimeRebaseMode {
+    #[default]
+    Exception,
+    Corrected,
+    Legacy,
+}
+
+impl AvroDatetimeRebaseMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Exception => "EXCEPTION",
+            Self::Corrected => "CORRECTED",
+            Self::Legacy => "LEGACY",
+        }
+    }
+
+    pub(crate) fn parse(
+        value: &str,
+    ) -> std::result::Result<Self, datafusion::common::DataFusionError> {
+        match value.to_ascii_uppercase().as_str() {
+            "EXCEPTION" => Ok(Self::Exception),
+            "CORRECTED" => Ok(Self::Corrected),
+            "LEGACY" => Ok(Self::Legacy),
+            _ => Err(datafusion::common::DataFusionError::Configuration(format!(
+                "Invalid value for spark.sql.avro.datetimeRebaseModeInRead: {value}; expected EXCEPTION, CORRECTED or LEGACY"
+            ))),
+        }
+    }
+}
+
 /// Opções com impacto visível na semântica de uma sessão Spark.
 #[derive(Clone, Debug)]
 pub struct SparkSessionOptions {
@@ -16453,6 +16506,9 @@ pub struct SparkSessionOptions {
     pub legacy_java_charsets: bool,
     /// Replace malformed/unmappable charset data instead of raising an error.
     pub legacy_coding_error_action: bool,
+    /// Default read calendar policy for Avro `from_avro`, matching
+    /// `spark.sql.avro.datetimeRebaseModeInRead`.
+    pub avro_datetime_rebase_mode_in_read: AvroDatetimeRebaseMode,
     /// Fuso horário IANA/offset, equivalente a `spark.sql.session.timeZone`.
     /// Por padrão, detectado de `TZ` ou `/etc/localtime`, como o timezone local
     /// do Spark. `None` deixa o timezone sem definir no backend.
@@ -16471,6 +16527,7 @@ impl Default for SparkSessionOptions {
             legacy_lpad_rpad_always_return_string: false,
             legacy_java_charsets: false,
             legacy_coding_error_action: false,
+            avro_datetime_rebase_mode_in_read: AvroDatetimeRebaseMode::Exception,
             time_zone: local_time_zone(),
             timestamp_nanos_types_enabled: false,
             timestamp_type_ntz: false,
@@ -17270,6 +17327,7 @@ pub struct NativeSession {
     legacy_lpad_rpad_always_return_string: Arc<AtomicBool>,
     legacy_java_charsets: Arc<AtomicBool>,
     legacy_coding_error_action: Arc<AtomicBool>,
+    avro_datetime_rebase_mode_in_read: Arc<RwLock<AvroDatetimeRebaseMode>>,
 }
 
 fn split_spark_text_lines(contents: &str) -> Vec<&str> {
@@ -17333,8 +17391,8 @@ fn sort_batches_by_clustering(
         return Ok(batches.to_vec());
     }
     let schema = batches[0].schema();
-    let batch = concat_batches(&schema, batches)
-        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+    let batch =
+        concat_batches(&schema, batches).map_err(|e| DataFusionError::Execution(e.to_string()))?;
     let keys: Vec<SortColumn> = clustering_columns
         .iter()
         .map(|column| {
@@ -17344,8 +17402,8 @@ fn sort_batches_by_clustering(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let order = lexsort_to_indices(&keys, None)
-        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+    let order =
+        lexsort_to_indices(&keys, None).map_err(|e| DataFusionError::Execution(e.to_string()))?;
     let columns: Vec<datafusion::arrow::array::ArrayRef> = batch
         .columns()
         .iter()
@@ -17383,8 +17441,10 @@ impl NativeSession {
             .unwrap_or_else(|| expression.to_owned());
         // Placeholder fields for the names it mentions; their real types come
         // from the plan the expression ends up in.
-        let mut fields: Vec<(Option<datafusion::common::TableReference>, Arc<datafusion::arrow::datatypes::Field>)> =
-            Vec::new();
+        let mut fields: Vec<(
+            Option<datafusion::common::TableReference>,
+            Arc<datafusion::arrow::datatypes::Field>,
+        )> = Vec::new();
         if let Ok(parsed) = sqlparser::parser::Parser::new(&sqlparser::dialect::GenericDialect {})
             .try_with_sql(&expression)
             .and_then(|mut parser| parser.parse_expr())
@@ -17392,12 +17452,18 @@ impl NativeSession {
             let _ = sqlparser::ast::visit_expressions(&parsed, |e| {
                 let (qualifier, name) = match e {
                     sqlparser::ast::Expr::Identifier(ident) => (None, ident.value.clone()),
-                    sqlparser::ast::Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
-                        (Some(datafusion::common::TableReference::bare(parts[0].value.clone())), parts[1].value.clone())
-                    }
+                    sqlparser::ast::Expr::CompoundIdentifier(parts) if parts.len() == 2 => (
+                        Some(datafusion::common::TableReference::bare(
+                            parts[0].value.clone(),
+                        )),
+                        parts[1].value.clone(),
+                    ),
                     _ => return std::ops::ControlFlow::<()>::Continue(()),
                 };
-                if !fields.iter().any(|(q, f)| q == &qualifier && f.name() == &name) {
+                if !fields
+                    .iter()
+                    .any(|(q, f)| q == &qualifier && f.name() == &name)
+                {
                     fields.push((
                         qualifier,
                         Arc::new(datafusion::arrow::datatypes::Field::new(
@@ -17410,8 +17476,13 @@ impl NativeSession {
                 std::ops::ControlFlow::Continue(())
             });
         }
-        let schema = datafusion::common::DFSchema::new_with_metadata(fields, std::collections::HashMap::<String, String>::new())?;
-        self.context.state().create_logical_expr(&expression, &schema)
+        let schema = datafusion::common::DFSchema::new_with_metadata(
+            fields,
+            std::collections::HashMap::<String, String>::new(),
+        )?;
+        self.context
+            .state()
+            .create_logical_expr(&expression, &schema)
     }
 
     pub fn new() -> Self {
@@ -17449,6 +17520,8 @@ impl NativeSession {
         let legacy_java_charsets = Arc::new(AtomicBool::new(options.legacy_java_charsets));
         let legacy_coding_error_action =
             Arc::new(AtomicBool::new(options.legacy_coding_error_action));
+        let avro_datetime_rebase_mode_in_read =
+            Arc::new(RwLock::new(options.avro_datetime_rebase_mode_in_read));
         let pivot_max_values = Arc::new(AtomicUsize::new(10_000));
         let transpose_max_values = Arc::new(AtomicUsize::new(500));
         let session_timezone = options.time_zone.clone();
@@ -17457,7 +17530,10 @@ impl NativeSession {
             .set_bool("datafusion.sql_parser.parse_float_as_decimal", true)
             .set_str("datafusion.sql_parser.default_null_ordering", "nulls_min")
             // Spark keeps ORDER BY inside derived tables (output order).
-            .set_bool("datafusion.sql_parser.enable_subquery_sort_elimination", false)
+            .set_bool(
+                "datafusion.sql_parser.enable_subquery_sort_elimination",
+                false,
+            )
             .set_bool(
                 "datafusion.execution.enable_ansi_mode",
                 options.ansi_enabled,
@@ -17500,7 +17576,7 @@ impl NativeSession {
                 .with_analyzer_rule(Arc::new(window_rank_types::SparkWindowRankTypesRule)),
         )
         .build();
-        let context = SessionContext::new_with_state(state);
+        let mut context = SessionContext::new_with_state(state);
         let timestamp_state = context.state();
         let timestamp_config = timestamp_state.config_options();
         // DataFusion-Spark's default AVG provider coerces DECIMAL to DOUBLE,
@@ -17718,11 +17794,27 @@ impl NativeSession {
         context.register_udf(ScalarUDF::new_from_impl(overlay::OverlayFunction::new()));
         context.deregister_udf("to_json");
         context.register_udf(ScalarUDF::new_from_impl(to_json::ToJsonFunction::new()));
-        context.register_udf(ScalarUDF::new_from_impl(spark_avro::FromAvroFunction::new()));
-        context.register_udf(ScalarUDF::new_from_impl(spark_protobuf::FromProtobufFunction::new()));
-        context.register_udf(ScalarUDF::new_from_impl(spark_protobuf::ToProtobufFunction::new()));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_avro::FromAvroFunction::with_default_mode(
+                options.avro_datetime_rebase_mode_in_read,
+            ),
+        ));
+        context
+            .register_expr_planner(Arc::new(spark_avro::AvroOptionsPlanner))
+            .expect("register Avro options planner");
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_protobuf::FromProtobufFunction::new(),
+        ));
+        context
+            .register_expr_planner(Arc::new(spark_protobuf::ProtobufOptionsPlanner))
+            .expect("register Protobuf options planner");
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_protobuf::ToProtobufFunction::new(),
+        ));
         context.register_udf(ScalarUDF::new_from_impl(spark_avro::ToAvroFunction::new()));
-        context.register_udf(ScalarUDF::new_from_impl(spark_avro::SchemaOfAvroFunction::new()));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_avro::SchemaOfAvroFunction::new(),
+        ));
         context.deregister_udf("from_json");
         context.register_udf(ScalarUDF::new_from_impl(
             from_json_schema::FromJsonFunction::new(),
@@ -17739,7 +17831,10 @@ impl NativeSession {
         }
         context.register_udtf("sql_keywords", Arc::new(spark_misc::SqlKeywordsFunction));
         context.register_udtf("collations", Arc::new(spark_misc::CollationsFunction));
-        context.register_udtf("python_worker_logs", Arc::new(spark_misc::PythonWorkerLogsFunction));
+        context.register_udtf(
+            "python_worker_logs",
+            Arc::new(spark_misc::PythonWorkerLogsFunction),
+        );
         context.register_udaf(AggregateUDF::new_from_impl(
             spark_variant::SchemaOfVariantAggFunction::new(),
         ));
@@ -17878,7 +17973,9 @@ impl NativeSession {
         context.deregister_udf("json_tuple");
         context.register_udf(ScalarUDF::new_from_impl(spark_json_tuple::JsonTuple::new()));
         context.deregister_udf("version");
-        context.register_udf(ScalarUDF::new_from_impl(spark_misc::ConstantScalar::version()));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_misc::ConstantScalar::version(),
+        ));
         context.deregister_udf("input_file_name");
         context.register_udf(ScalarUDF::new_from_impl(
             spark_misc::ConstantScalar::input_file_name(),
@@ -18357,6 +18454,42 @@ impl NativeSession {
         context.register_udf(ScalarUDF::new_from_impl(repeat::RepeatFunction::new()));
         context.deregister_udf("split");
         context.register_udf(ScalarUDF::new_from_impl(split::SplitFunction::new()));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_ml_regex_tokenizer::RegexTokenizerFunction::new(),
+        ));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_ml_ngram::NGramFunction::new(),
+        ));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_ml_string_indexer::StringIndexerFunction::new(),
+        ));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_ml_index_to_string::IndexToStringFunction::new(),
+        ));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_ml_max_abs_scaler::MaxAbsScalerFunction::new(),
+        ));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_ml_min_max_scaler::MinMaxScalerFunction::new(),
+        ));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_ml_standard_scaler::StandardScalerFunction::new(),
+        ));
+        context.register_udf(ScalarUDF::new_from_impl(spark_ml_idf::IdfFunction::new()));
+        context.register_udf(ScalarUDF::new_from_impl(spark_ml_count_vectorizer::CountVectorizerFunction::new()));
+        context.register_udf(ScalarUDF::new_from_impl(spark_ml_hashing_tf::HashingTFFunction::new()));
+        context.register_udf(ScalarUDF::new_from_impl(spark_ml_normalizer::NormalizerFunction::new()));
+        context.register_udf(ScalarUDF::new_from_impl(spark_ml_elementwise_product::ElementwiseProductFunction::new()));
+        context.register_udf(ScalarUDF::new_from_impl(spark_ml_dct::DCTFunction::new()));
+        context.register_udf(ScalarUDF::new_from_impl(spark_ml_polynomial_expansion::PolynomialExpansionFunction::new()));
+        context.register_udf(ScalarUDF::new_from_impl(spark_ml_vector_slicer::VectorSlicerFunction::new()));
+        context.register_udf(ScalarUDF::new_from_impl(spark_ml_binarizer_vector::BinarizerVectorFunction::new()));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_ml_one_hot_encoder::OneHotEncoderFunction::new(),
+        ));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_ml_stop_words_remover::StopWordsRemoverFunction::new(),
+        ));
         context.deregister_udf("format_number");
         context.register_udf(ScalarUDF::new_from_impl(
             format_number::FormatNumberFunction::new(),
@@ -18433,12 +18566,39 @@ impl NativeSession {
             legacy_lpad_rpad_always_return_string,
             legacy_java_charsets,
             legacy_coding_error_action,
+            avro_datetime_rebase_mode_in_read,
         }
     }
 
     /// Constrói uma chamada para uma função registrada no catálogo da sessão,
     /// incluindo UDFs, UDAFs e funções Spark fornecidas pelo backend Rust.
     pub fn call_native_function(&self, name: &str, arguments: Vec<Expr>) -> Result<Expr> {
+        if name == "from_avro" {
+            use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
+            let raw = RawScalarExpr {
+                func: self.context.udf(name)?,
+                args: arguments,
+            };
+            return match spark_avro::AvroOptionsPlanner
+                .plan_scalar(raw, &datafusion::common::DFSchema::empty())?
+            {
+                PlannerResult::Planned(expr) => Ok(expr),
+                PlannerResult::Original(raw) => Ok(raw.func.call(raw.args)),
+            };
+        }
+        if name == "from_protobuf" {
+            use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
+            let raw = RawScalarExpr {
+                func: self.context.udf(name)?,
+                args: arguments,
+            };
+            return match spark_protobuf::ProtobufOptionsPlanner
+                .plan_scalar(raw, &datafusion::common::DFSchema::empty())?
+            {
+                PlannerResult::Planned(expr) => Ok(expr),
+                PlannerResult::Original(raw) => Ok(raw.func.call(raw.args)),
+            };
+        }
         // The registry entry for date_trunc is nondeterministically the DF
         // builtin (state rebuilds re-extend DF defaults over registrations),
         // so build the Spark provider directly here.
@@ -18473,20 +18633,22 @@ impl NativeSession {
                 return Ok(
                     ScalarUDF::new_from_impl(SearchPositionFunction::new("position"))
                         .call(arguments),
-                )
+                );
             }
             "locate" => {
                 return Ok(
-                    ScalarUDF::new_from_impl(SearchPositionFunction::new("locate")).call(arguments)
-                )
+                    ScalarUDF::new_from_impl(SearchPositionFunction::new("locate")).call(arguments),
+                );
             }
             "unbase64" => {
-                return Ok(ScalarUDF::new_from_impl(spark_unbase64::Unbase64::new()).call(arguments))
+                return Ok(
+                    ScalarUDF::new_from_impl(spark_unbase64::Unbase64::new()).call(arguments)
+                );
             }
             "json_tuple" => {
                 return Ok(
                     ScalarUDF::new_from_impl(spark_json_tuple::JsonTuple::new()).call(arguments)
-                )
+                );
             }
             _ => {}
         }
@@ -18606,6 +18768,11 @@ impl NativeSession {
                 .time_zone
                 .as_ref()
                 .map(|timezone| timezone.as_str().to_owned()),
+            "spark.sql.avro.datetimeRebaseModeInRead" => self
+                .avro_datetime_rebase_mode_in_read
+                .read()
+                .ok()
+                .map(|mode| mode.as_str().to_owned()),
             "spark.sql.timestampNanosTypes.enabled" => Some(
                 self.timestamp_nanos_types_enabled
                     .load(Ordering::Relaxed)
@@ -18630,6 +18797,21 @@ impl NativeSession {
 
     /// Atualiza configurações Spark que o executor nativo implementa.
     pub fn set_spark_config(&self, key: &str, value: &str) -> Result<()> {
+        if key.eq_ignore_ascii_case("spark.sql.avro.datetimeRebaseModeInRead") {
+            let mode = AvroDatetimeRebaseMode::parse(value)?;
+            self.context.deregister_udf("from_avro");
+            self.context.register_udf(ScalarUDF::new_from_impl(
+                spark_avro::FromAvroFunction::with_default_mode(mode),
+            ));
+            let mut configured_mode =
+                self.avro_datetime_rebase_mode_in_read
+                    .write()
+                    .map_err(|_| {
+                        DataFusionError::Execution("Avro session config lock is poisoned".into())
+                    })?;
+            *configured_mode = mode;
+            return Ok(());
+        }
         if key == "spark.sql.execution.pythonUDF.arrow.enabled"
             || key == "spark.sql.execution.pythonUDTF.arrow.enabled"
         {
@@ -18930,12 +19112,18 @@ impl NativeSession {
         &self,
         path: &str,
         schema: Option<SchemaRef>,
-    ) -> Result<(Option<datafusion::arrow::datatypes::Schema>, Vec<(String, DataType)>)> {
+    ) -> Result<(
+        Option<datafusion::arrow::datatypes::Schema>,
+        Vec<(String, DataType)>,
+    )> {
         let mut partitions = Vec::new();
         let mut current = path.trim_end_matches('/').to_string();
         loop {
             let dirs = self.child_dirs(&current).await?;
-            let Some(column) = dirs.first().and_then(|d| d.split_once('=')).map(|(k, _)| k.to_string())
+            let Some(column) = dirs
+                .first()
+                .and_then(|d| d.split_once('='))
+                .map(|(k, _)| k.to_string())
             else {
                 break;
             };
@@ -18959,7 +19147,11 @@ impl NativeSession {
             };
             let data_type = schema
                 .as_ref()
-                .and_then(|s| s.field_with_name(&column).ok().map(|f| f.data_type().clone()))
+                .and_then(|s| {
+                    s.field_with_name(&column)
+                        .ok()
+                        .map(|f| f.data_type().clone())
+                })
                 .unwrap_or(inferred);
             current = format!("{current}/{}", dirs[0]);
             partitions.push((column, data_type));
@@ -18979,7 +19171,11 @@ impl NativeSession {
 
     /// ORC from object storage: one object, or every visible `.orc` object
     /// below a prefix, decoded in memory.
-    pub async fn read_orc_remote(&self, path: &str, columns: Option<&[String]>) -> Result<NativeQuery> {
+    pub async fn read_orc_remote(
+        &self,
+        path: &str,
+        columns: Option<&[String]>,
+    ) -> Result<NativeQuery> {
         let runtime = self.context.runtime_env();
         let mut schema = None;
         let mut all = Vec::new();
@@ -18988,12 +19184,13 @@ impl NativeSession {
                 continue;
             }
             let (store, key) = spark_object_store::resolve(&runtime, &file)?;
-            let (file_schema, batches) = orc_reader::read_orc_object(store, key, &file, columns).await?;
+            let (file_schema, batches) =
+                orc_reader::read_orc_object(store, key, &file, columns).await?;
             schema.get_or_insert(file_schema);
             all.extend(batches);
         }
-        let schema = schema
-            .ok_or_else(|| DataFusionError::Plan(format!("no ORC files at {path:?}")))?;
+        let schema =
+            schema.ok_or_else(|| DataFusionError::Plan(format!("no ORC files at {path:?}")))?;
         self.read_batches(schema, vec![all])
     }
 
@@ -19015,12 +19212,16 @@ impl NativeSession {
             let partitions = files
                 .iter()
                 .map(|file| {
-                    spark_object_store::TextLines::new(&runtime, file, schema.clone()).map(|lines| {
-                        Arc::new(lines) as Arc<dyn datafusion::physical_plan::streaming::PartitionStream>
-                    })
+                    spark_object_store::TextLines::new(&runtime, file, schema.clone()).map(
+                        |lines| {
+                            Arc::new(lines)
+                                as Arc<dyn datafusion::physical_plan::streaming::PartitionStream>
+                        },
+                    )
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let table = datafusion::catalog::streaming::StreamingTable::try_new(schema, partitions)?;
+            let table =
+                datafusion::catalog::streaming::StreamingTable::try_new(schema, partitions)?;
             return self.context.read_table(Arc::new(table)).map(NativeQuery);
         }
         if files.len() > MAX_WHOLETEXT_FILES {
@@ -19033,11 +19234,14 @@ impl NativeSession {
         for file in files {
             // Size checked before download against what is left of the
             // per-file/total budget.
-            let max = MAX_WHOLETEXT_FILE_BYTES.min(MAX_WHOLETEXT_TOTAL_BYTES.saturating_sub(total)) as u64;
+            let max = MAX_WHOLETEXT_FILE_BYTES.min(MAX_WHOLETEXT_TOTAL_BYTES.saturating_sub(total))
+                as u64;
             let bytes = spark_object_store::get_bytes(&runtime, &file, max).await?;
             total += bytes.len();
             lines.push(String::from_utf8(bytes.to_vec()).map_err(|error| {
-                DataFusionError::Execution(format!("text path {file:?} is not valid UTF-8: {error}"))
+                DataFusionError::Execution(format!(
+                    "text path {file:?} is not valid UTF-8: {error}"
+                ))
             })?);
         }
         let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(lines))])?;
@@ -19051,7 +19255,9 @@ impl NativeSession {
             return spark_object_store::list_files(&self.context.runtime_env(), path).await;
         }
         fn walk(dir: &std::path::Path, out: &mut Vec<String>) {
-            let Ok(entries) = std::fs::read_dir(dir) else { return };
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if name.starts_with('.') || name.starts_with('_') {
@@ -19150,8 +19356,11 @@ impl NativeSession {
 
     /// Read an Iceberg table directory (Hadoop-style layout).
     pub async fn read_iceberg(&self, path: &str) -> Result<NativeQuery> {
-        let (schema, batches) =
-            spark_iceberg::read_iceberg_table(&self.context, &spark_delta::DeltaRoot::new(&self.context, path)?).await?;
+        let (schema, batches) = spark_iceberg::read_iceberg_table(
+            &self.context,
+            &spark_delta::DeltaRoot::new(&self.context, path)?,
+        )
+        .await?;
         self.read_batches(schema, vec![batches])
     }
 
@@ -19176,7 +19385,11 @@ impl NativeSession {
         self.context.catalog(name)
     }
 
-    pub fn register_catalog(&self, name: &str, catalog: Arc<dyn datafusion::catalog::CatalogProvider>) {
+    pub fn register_catalog(
+        &self,
+        name: &str,
+        catalog: Arc<dyn datafusion::catalog::CatalogProvider>,
+    ) {
         self.context.register_catalog(name, catalog);
     }
 
@@ -19535,13 +19748,20 @@ impl NativeSession {
         }
         // A directory, as Spark writes it: read every visible ORC file.
         let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
-            .map_err(|e| DataFusionError::Execution(format!("cannot list ORC directory {path:?}: {e}")))?
+            .map_err(|e| {
+                DataFusionError::Execution(format!("cannot list ORC directory {path:?}: {e}"))
+            })?
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
             .filter(|file| {
                 file.is_file()
-                    && file.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
-                        !name.starts_with('_') && !name.starts_with('.') && name.ends_with(".orc")
-                    })
+                    && file
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|name| {
+                            !name.starts_with('_')
+                                && !name.starts_with('.')
+                                && name.ends_with(".orc")
+                        })
             })
             .collect();
         files.sort();
@@ -19553,9 +19773,8 @@ impl NativeSession {
             schema.get_or_insert(file_schema);
             all.extend(batches);
         }
-        let schema = schema.ok_or_else(|| {
-            DataFusionError::Plan(format!("no ORC files in directory {path:?}"))
-        })?;
+        let schema = schema
+            .ok_or_else(|| DataFusionError::Plan(format!("no ORC files in directory {path:?}")))?;
         self.read_batches(schema, vec![all])
     }
 
@@ -19628,7 +19847,10 @@ impl NativeSession {
         if let Some(schema) = schema.as_ref() {
             options = options.schema(schema);
         }
-        self.context.read_json(&path, options).await.map(NativeQuery)
+        self.context
+            .read_json(&path, options)
+            .await
+            .map(NativeQuery)
     }
 
     /// Lê arquivos UTF-8 locais como uma linha por registro, no formato
@@ -19812,6 +20034,30 @@ impl NativeSession {
             .map(NativeQuery)
     }
 
+    /// Read local IPC files without regrouping checkpoint partitions.
+    pub fn read_arrow_partitions(
+        &self,
+        schema: SchemaRef,
+        paths: &[std::path::PathBuf],
+    ) -> Result<NativeQuery> {
+        self.read_arrow_partitions_with_owner(schema, paths, None)
+    }
+
+    /// Keep temporary backing files alive while queries or scan streams use them.
+    pub fn read_arrow_partitions_with_owner(
+        &self,
+        schema: SchemaRef,
+        paths: &[std::path::PathBuf],
+        owner: Option<Arc<dyn std::fmt::Debug + Send + Sync>>,
+    ) -> Result<NativeQuery> {
+        if paths.is_empty() {
+            return self.read_batches(schema, Vec::new());
+        }
+        self.context
+            .read_table(arrow_checkpoint::table(schema, paths, owner)?)
+            .map(NativeQuery)
+    }
+
     pub async fn register_avro(&self, table: &str, path: &str) -> Result<()> {
         self.context
             .register_avro(table, path, AvroReadOptions::default())
@@ -19834,7 +20080,10 @@ impl NativeSession {
         if let Some(schema) = schema.as_deref() {
             options = options.schema(schema);
         }
-        self.context.read_avro(&self.listing_path(path).await?, options).await.map(NativeQuery)
+        self.context
+            .read_avro(&self.listing_path(path).await?, options)
+            .await
+            .map(NativeQuery)
     }
 
     /// Lê uma tabela do catálogo da sessão como plano colunar preguiçoso.
@@ -20559,12 +20808,14 @@ impl NativeQuery {
         let batches = self.collect().await?;
         if spark_object_store::is_object_store_path(path) {
             // The ORC encoder writes to a file; stage it locally, then upload.
-            let staging = std::env::temp_dir().join(format!("spark-rust-{}.orc", spark_delta::new_uuid()));
+            let staging =
+                std::env::temp_dir().join(format!("spark-rust-{}.orc", spark_delta::new_uuid()));
             let staged = staging.to_string_lossy().into_owned();
             let result = orc_writer::write_orc_file(&staged, self.arrow_schema(), &batches)
                 .and_then(|()| {
-                    std::fs::read(&staging)
-                        .map_err(|e| DataFusionError::Execution(format!("cannot read staged ORC: {e}")))
+                    std::fs::read(&staging).map_err(|e| {
+                        DataFusionError::Execution(format!("cannot read staged ORC: {e}"))
+                    })
                 });
             let _ = std::fs::remove_file(&staging);
             let runtime = self.0.task_ctx().runtime_env();
@@ -20651,9 +20902,8 @@ impl NativeQuery {
 
         let batches = self.collect().await?;
         if remote {
-            let (extension, content) =
-                text_file_content(&batches, line_sep, compression.is_some())
-                    .map_err(|error| DataFusionError::Execution(error.to_string()))?;
+            let (extension, content) = text_file_content(&batches, line_sep, compression.is_some())
+                .map_err(|error| DataFusionError::Execution(error.to_string()))?;
             // Unique name, so appends add a file next to the existing ones.
             let base = path.trim_end_matches('/');
             let runtime = self.0.task_ctx().runtime_env();
@@ -20737,6 +20987,32 @@ impl NativeQuery {
         }
     }
 
+    /// Write one native file at the exact destination. Streaming append uses
+    /// this to stage a complete batch and atomically publish one file per batch.
+    pub async fn write_single_file_to_path_with_options(
+        &self,
+        format: &str,
+        path: &str,
+        csv_options: Option<CsvOptions>,
+    ) -> Result<Vec<RecordBatch>> {
+        let options = DataFrameWriteOptions::new().with_single_file_output(true);
+        match format.to_ascii_lowercase().as_str() {
+            "parquet" => self.0.clone().write_parquet(path, options, None).await,
+            "csv" => {
+                let csv_options =
+                    csv_options.unwrap_or_else(|| CsvOptions::default().with_has_header(false));
+                self.0
+                    .clone()
+                    .write_csv(path, options, Some(csv_options))
+                    .await
+            }
+            "json" => self.0.clone().write_json(path, options, None).await,
+            other => Err(DataFusionError::Plan(format!(
+                "native single-file writer does not support format {other}"
+            ))),
+        }
+    }
+
     /// Devolve a representação do plano lógico ainda não executado.
     pub fn logical_plan(&self) -> &datafusion::logical_expr::LogicalPlan {
         self.0.logical_plan()
@@ -20748,6 +21024,12 @@ impl NativeQuery {
         datafusion::arrow::util::pretty::pretty_format_batches(&batches)
             .map(|formatted| formatted.to_string())
             .map_err(|error| DataFusionError::ArrowError(Box::new(error), None))
+    }
+
+    /// Returns the planned output partition count without executing input rows.
+    pub async fn output_partition_count(&self) -> Result<usize> {
+        let physical_plan = self.0.clone().create_physical_plan().await?;
+        Ok(physical_plan.output_partitioning().partition_count())
     }
 
     pub fn schema(&self) -> &datafusion::common::DFSchema {

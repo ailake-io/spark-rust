@@ -31,7 +31,8 @@ async fn timestampadd_and_timestampdiff_match_spark() {
         ["2019-02-28 00:00:00"]
     );
     assert_eq!(
-        row("SELECT CAST(timestampadd('HOUR', 25, TIMESTAMP '2021-01-01 00:00:00') AS STRING)").await,
+        row("SELECT CAST(timestampadd('HOUR', 25, TIMESTAMP '2021-01-01 00:00:00') AS STRING)")
+            .await,
         ["2021-01-02 01:00:00"]
     );
     assert_eq!(

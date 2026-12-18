@@ -17,7 +17,11 @@ enum Cell {
 }
 
 /// The notebook at `path` (with `text`) as a runnable Python script.
-pub fn to_script(path: &str, text: &str, parameters: &BTreeMap<String, String>) -> Result<String, String> {
+pub fn to_script(
+    path: &str,
+    text: &str,
+    parameters: &BTreeMap<String, String>,
+) -> Result<String, String> {
     let cells = if path.ends_with(".ipynb") {
         jupyter_cells(text)?
     } else if path.ends_with(".sql") {
@@ -105,14 +109,18 @@ fn py_string(text: &str) -> String {
 fn jupyter_cells(text: &str) -> Result<Vec<Cell>, String> {
     let notebook: serde_json::Value =
         serde_json::from_str(text).map_err(|e| format!("invalid .ipynb: {e}"))?;
-    let cells = notebook["cells"].as_array().ok_or("invalid .ipynb: no cells")?;
+    let cells = notebook["cells"]
+        .as_array()
+        .ok_or("invalid .ipynb: no cells")?;
     let mut out = Vec::new();
     for cell in cells {
         if cell["cell_type"] != "code" {
             continue;
         }
         let source = match &cell["source"] {
-            serde_json::Value::Array(lines) => lines.iter().filter_map(|l| l.as_str()).collect::<String>(),
+            serde_json::Value::Array(lines) => {
+                lines.iter().filter_map(|l| l.as_str()).collect::<String>()
+            }
             serde_json::Value::String(s) => s.clone(),
             _ => continue,
         };
@@ -131,7 +139,9 @@ fn magic_cell(source: &str) -> Result<Option<Cell>, String> {
         "%python" => Some(Cell::Python(rest.to_string())),
         "%md" | "%md-sandbox" => None,
         m if m.starts_with('%') || m.starts_with('!') => {
-            return Err(format!("notebook magic {m} is not supported (only %sql, %python, %md)"));
+            return Err(format!(
+                "notebook magic {m} is not supported (only %sql, %python, %md)"
+            ));
         }
         _ if trimmed.is_empty() => None,
         _ => Some(Cell::Python(source.to_string())),
@@ -146,10 +156,7 @@ fn source_cells(text: &str, comment: &str, sql_default: bool) -> Result<Vec<Cell
     let magic_prefix = format!("{comment} MAGIC");
     let mut out = Vec::new();
     for raw in text.split(&separator) {
-        let lines: Vec<&str> = raw
-            .lines()
-            .filter(|line| line.trim() != header)
-            .collect();
+        let lines: Vec<&str> = raw.lines().filter(|line| line.trim() != header).collect();
         if lines.iter().all(|l| l.trim().is_empty()) {
             continue;
         }
@@ -168,7 +175,11 @@ fn source_cells(text: &str, comment: &str, sql_default: bool) -> Result<Vec<Cell
             out.extend(magic_cell(&code)?);
         } else {
             let code = lines.join("\n");
-            out.push(if sql_default { Cell::Sql(code) } else { Cell::Python(code) });
+            out.push(if sql_default {
+                Cell::Sql(code)
+            } else {
+                Cell::Python(code)
+            });
         }
     }
     Ok(out)
@@ -194,9 +205,17 @@ mod tests {
         assert!(script.contains("spark.sql(\"SELECT 3\")") && script.contains("print(1)"));
 
         let sql = "-- Databricks notebook source\nSELECT 4\n-- COMMAND ----------\nSELECT 5";
-        assert!(to_script("/n.sql", sql, &BTreeMap::new()).unwrap().contains("spark.sql(\"SELECT 5\")"));
+        assert!(
+            to_script("/n.sql", sql, &BTreeMap::new())
+                .unwrap()
+                .contains("spark.sql(\"SELECT 5\")")
+        );
 
         let shell = r#"{"cells":[{"cell_type":"code","source":"%sh ls"}]}"#;
-        assert!(to_script("/n.ipynb", shell, &BTreeMap::new()).unwrap_err().contains("%sh"));
+        assert!(
+            to_script("/n.ipynb", shell, &BTreeMap::new())
+                .unwrap_err()
+                .contains("%sh")
+        );
     }
 }

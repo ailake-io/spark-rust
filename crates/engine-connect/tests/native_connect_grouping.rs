@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use datafusion::arrow::array::{Array, Int32Array, Int64Array, Int8Array};
+use datafusion::arrow::array::{Array, Int8Array, Int32Array, Int64Array};
 use datafusion::arrow::record_batch::RecordBatch;
 use engine_connect::{ConnectSession, proto};
 

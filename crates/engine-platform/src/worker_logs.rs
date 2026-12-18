@@ -11,10 +11,10 @@ use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Mutex;
 
-use axum::extract::State;
-use axum::http::{header, HeaderMap, StatusCode};
-use axum::routing::get;
 use axum::Router;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::routing::get;
 
 /// Lines kept in memory.
 const MAX_LINES: usize = 2000;
@@ -51,7 +51,9 @@ pub fn install_logger(default_filter: &str) {
             self.0.flush()
         }
     }
-    let logger = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(default_filter)).build();
+    let logger =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(default_filter))
+            .build();
     let level = logger.filter();
     if log::set_boxed_logger(Box::new(Tee(logger))).is_ok() {
         log::set_max_level(level);
@@ -61,7 +63,11 @@ pub fn install_logger(default_filter: &str) {
 /// The lines kept so far, oldest first.
 pub fn recent() -> String {
     let lines = LINES.lock().unwrap_or_else(|e| e.into_inner());
-    lines.iter().map(String::as_str).collect::<Vec<_>>().join("\n")
+    lines
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Cluster TLS files (SPARK_RUST_CLUSTER_TLS_CERT/KEY/CA, and _DOMAIN, the
@@ -83,12 +89,14 @@ impl ClusterTls {
         ) else {
             return Ok(None);
         };
-        let read = |path: String| std::fs::read(&path).map_err(|e| format!("cannot read {path}: {e}"));
+        let read =
+            |path: String| std::fs::read(&path).map_err(|e| format!("cannot read {path}: {e}"));
         Ok(Some(Self {
             cert: read(cert)?,
             key: read(key)?,
             ca: read(ca)?,
-            domain: var("SPARK_RUST_CLUSTER_TLS_DOMAIN").unwrap_or_else(|| "spark-rust-cluster".into()),
+            domain: var("SPARK_RUST_CLUSTER_TLS_DOMAIN")
+                .unwrap_or_else(|| "spark-rust-cluster".into()),
         }))
     }
 
@@ -98,7 +106,8 @@ impl ClusterTls {
         let certs = CertificateDer::pem_slice_iter(&self.cert)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("cluster TLS certificate: {e}"))?;
-        let key = PrivateKeyDer::from_pem_slice(&self.key).map_err(|e| format!("cluster TLS key: {e}"))?;
+        let key = PrivateKeyDer::from_pem_slice(&self.key)
+            .map_err(|e| format!("cluster TLS key: {e}"))?;
         let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
         let mut roots = rustls::RootCertStore::empty();
         for ca in CertificateDer::pem_slice_iter(&self.ca) {
@@ -107,9 +116,12 @@ impl ClusterTls {
                 .map_err(|e| format!("cluster TLS CA: {e}"))?;
         }
         // Clients must present a certificate signed by the cluster CA.
-        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(roots.into(), provider.clone())
-            .build()
-            .map_err(|e| format!("cluster TLS client verifier: {e}"))?;
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            roots.into(),
+            provider.clone(),
+        )
+        .build()
+        .map_err(|e| format!("cluster TLS client verifier: {e}"))?;
         rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| e.to_string())?
@@ -120,7 +132,10 @@ impl ClusterTls {
 }
 
 fn is_loopback(host: &str) -> bool {
-    host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// A bare IP address or DNS name, nothing that could change the URL.
@@ -128,14 +143,22 @@ fn valid_host(host: &str) -> bool {
     host.parse::<std::net::IpAddr>().is_ok()
         || (!host.is_empty()
             && host.len() <= 253
-            && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-'))
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-'))
 }
 
 /// Serve `GET /logs` on `addr` until the process exits: over TLS with the
 /// cluster certificate when cluster TLS is on, otherwise only on loopback.
-pub async fn serve(addr: SocketAddr, token: Option<String>, tls: Option<ClusterTls>) -> std::io::Result<()> {
+pub async fn serve(
+    addr: SocketAddr,
+    token: Option<String>,
+    tls: Option<ClusterTls>,
+) -> std::io::Result<()> {
     if tls.is_none() && !addr.ip().is_loopback() {
-        return Err(std::io::Error::other("worker logs beyond loopback need cluster TLS (SPARK_RUST_CLUSTER_TLS_*)"));
+        return Err(std::io::Error::other(
+            "worker logs beyond loopback need cluster TLS (SPARK_RUST_CLUSTER_TLS_*)",
+        ));
     }
     async fn logs(State(token): State<Option<String>>, headers: HeaderMap) -> (StatusCode, String) {
         if let Some(token) = token {
@@ -145,9 +168,16 @@ pub async fn serve(addr: SocketAddr, token: Option<String>, tls: Option<ClusterT
                 .and_then(|v| v.strip_prefix("Bearer "))
                 .unwrap_or_default();
             let ok = given.len() == token.len()
-                && given.bytes().zip(token.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
+                && given
+                    .bytes()
+                    .zip(token.bytes())
+                    .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                    == 0;
             if !ok {
-                return (StatusCode::UNAUTHORIZED, "missing or invalid bearer token".into());
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    "missing or invalid bearer token".into(),
+                );
             }
         }
         (StatusCode::OK, recent())
@@ -167,11 +197,14 @@ pub async fn serve(addr: SocketAddr, token: Option<String>, tls: Option<ClusterT
         let (stream, _) = listener.accept().await?;
         let (acceptor, app) = (acceptor.clone(), app.clone());
         tokio::spawn(async move {
-            let Ok(stream) = acceptor.accept(stream).await else { return };
+            let Ok(stream) = acceptor.accept(stream).await else {
+                return;
+            };
             let service = hyper_util::service::TowerToHyperService::new(app);
-            let _ = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
-                .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
-                .await;
+            let _ =
+                hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                    .await;
         });
     }
 }
@@ -179,7 +212,12 @@ pub async fn serve(addr: SocketAddr, token: Option<String>, tls: Option<ClusterT
 /// A worker's recent logs from its log endpoint. With cluster TLS both
 /// sides prove cluster membership with their certificates (mutual TLS) and
 /// no token is sent; without it only loopback workers are asked.
-pub async fn fetch(host: &str, port: u16, token: Option<&str>, tls: Option<&ClusterTls>) -> Result<String, String> {
+pub async fn fetch(
+    host: &str,
+    port: u16,
+    token: Option<&str>,
+    tls: Option<&ClusterTls>,
+) -> Result<String, String> {
     if !valid_host(host) {
         return Err(format!("worker host {host:?} is not a valid host name"));
     }
@@ -193,9 +231,12 @@ pub async fn fetch(host: &str, port: u16, token: Option<&str>, tls: Option<&Clus
                 .ok()
                 .and_then(|mut addrs| addrs.next())
                 .ok_or_else(|| format!("cannot resolve worker {host}"))?;
-            let ca = reqwest::Certificate::from_pem(&tls.ca).map_err(|e| format!("cluster TLS CA: {e}"))?;
-            let identity = reqwest::Identity::from_pem(&[tls.cert.as_slice(), b"\n", tls.key.as_slice()].concat())
-                .map_err(|e| format!("cluster TLS identity: {e}"))?;
+            let ca = reqwest::Certificate::from_pem(&tls.ca)
+                .map_err(|e| format!("cluster TLS CA: {e}"))?;
+            let identity = reqwest::Identity::from_pem(
+                &[tls.cert.as_slice(), b"\n", tls.key.as_slice()].concat(),
+            )
+            .map_err(|e| format!("cluster TLS identity: {e}"))?;
             let client = builder
                 .tls_certs_only([ca])
                 .identity(identity)
@@ -204,8 +245,15 @@ pub async fn fetch(host: &str, port: u16, token: Option<&str>, tls: Option<&Clus
                 .map_err(|e| e.to_string())?;
             (client, format!("https://{}:{port}/logs", tls.domain))
         }
-        None if is_loopback(host) => (builder.build().map_err(|e| e.to_string())?, format!("http://{host}:{port}/logs")),
-        None => return Err("worker logs from other hosts need cluster TLS (SPARK_RUST_CLUSTER_TLS_*)".into()),
+        None if is_loopback(host) => (
+            builder.build().map_err(|e| e.to_string())?,
+            format!("http://{host}:{port}/logs"),
+        ),
+        None => {
+            return Err(
+                "worker logs from other hosts need cluster TLS (SPARK_RUST_CLUSTER_TLS_*)".into(),
+            );
+        }
     };
     let mut request = client.get(url);
     // Over TLS the client certificate authenticates; the token never leaves
@@ -213,12 +261,18 @@ pub async fn fetch(host: &str, port: u16, token: Option<&str>, tls: Option<&Clus
     if let (None, Some(token)) = (tls, token) {
         request = request.bearer_auth(token);
     }
-    let response = request.send().await.map_err(|_| format!("worker {host}:{port} did not answer"))?;
+    let response = request
+        .send()
+        .await
+        .map_err(|_| format!("worker {host}:{port} did not answer"))?;
     let status = response.status();
     if !status.is_success() {
         return Err(format!("worker {host}:{port} answered {status}"));
     }
-    response.text().await.map_err(|_| format!("worker {host}:{port} sent an unreadable answer"))
+    response
+        .text()
+        .await
+        .map_err(|_| format!("worker {host}:{port} sent an unreadable answer"))
 }
 
 #[cfg(test)]
@@ -227,7 +281,9 @@ mod tests {
 
     #[test]
     fn hosts_cannot_change_the_url() {
-        assert!(valid_host("10.0.0.5") && valid_host("::1") && valid_host("worker-1.cluster.local"));
+        assert!(
+            valid_host("10.0.0.5") && valid_host("::1") && valid_host("worker-1.cluster.local")
+        );
         for bad in ["", "a/b", "a@b", "a?b", "a#b", "a b", "a:80"] {
             assert!(!valid_host(bad), "{bad}");
         }

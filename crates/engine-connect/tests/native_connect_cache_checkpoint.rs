@@ -166,3 +166,137 @@ async fn reliable_checkpoint_writes_arrow_data_and_can_be_reused() {
         "reliable checkpoint should read the written data"
     );
 }
+
+#[tokio::test]
+async fn lazy_checkpoint_and_schema_analysis_do_not_invoke_python_workers() {
+    let session = ConnectSession::new();
+    let directory = TempCheckpointDirectory::new();
+    session.set_checkpoint_directory(&directory.0).unwrap();
+    let output_type = proto::DataType {
+        kind: Some(proto::data_type::Kind::Struct(proto::data_type::Struct {
+            fields: vec![proto::data_type::StructField {
+                name: "v".into(),
+                data_type: Some(proto::DataType {
+                    kind: Some(proto::data_type::Kind::Binary(
+                        proto::data_type::Binary::default(),
+                    )),
+                }),
+                nullable: true,
+                metadata: None,
+            }],
+            type_variation_reference: 0,
+        })),
+    };
+    let relation = proto::Relation {
+        common: None,
+        rel_type: Some(proto::relation::RelType::MapPartitions(Box::new(
+            proto::MapPartitions {
+                input: Some(Box::new(sql_relation("SELECT 1 AS v"))),
+                func: Some(proto::CommonInlineUserDefinedFunction {
+                    function_name: "must_not_execute".into(),
+                    deterministic: true,
+                    arguments: vec![],
+                    is_distinct: false,
+                    function: Some(
+                        proto::common_inline_user_defined_function::Function::PythonUdf(
+                            proto::PythonUdf {
+                                output_type: Some(output_type),
+                                eval_type: 205,
+                                command: b"invalid-pickle-do-not-run".to_vec(),
+                                python_ver: "3.12".into(),
+                                additional_includes: vec![],
+                            },
+                        ),
+                    ),
+                }),
+                is_barrier: Some(false),
+                profile_id: None,
+            },
+        ))),
+    };
+    for local in [false, true] {
+        let remote = session
+            .checkpoint_relation(&proto::CheckpointCommand {
+                relation: Some(relation.clone()),
+                local,
+                eager: false,
+                storage_level: None,
+            })
+            .await
+            .expect("lazy registration must not execute an invalid callback");
+        let key = format!("spark.rust.checkpoint.{}.status", remote.relation_id);
+        let status: serde_json::Value =
+            serde_json::from_str(&session.checkpoint_config_value(&key).unwrap().unwrap()).unwrap();
+        assert_eq!(status["materialized"], false);
+        let schema = session
+            .analyze_plan_schema(&root_plan(cached_remote_relation(remote.relation_id)))
+            .await
+            .unwrap();
+        assert_eq!(schema.field(0).name(), "v");
+        let status: serde_json::Value =
+            serde_json::from_str(&session.checkpoint_config_value(&key).unwrap().unwrap()).unwrap();
+        assert_eq!(
+            status["materialized"], false,
+            "schema analysis is not an action"
+        );
+    }
+    assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn disk_only_cache_reuses_snapshot_and_unpersist_recomputes() {
+    let session = ConnectSession::new();
+    let relation = sql_relation("SELECT random() AS value");
+    let level = proto::StorageLevel {
+        use_disk: true,
+        use_memory: false,
+        use_off_heap: false,
+        deserialized: false,
+        replication: 1,
+    };
+    assert_eq!(
+        session
+            .persist_relation(&relation, Some(&level))
+            .await
+            .unwrap(),
+        level
+    );
+    let first = collect_floats(&execute_relation(&session, relation.clone()).await);
+    assert_eq!(
+        collect_floats(&execute_relation(&session, relation.clone()).await),
+        first
+    );
+    assert_eq!(session.get_storage_level(&relation).unwrap(), level);
+    session.unpersist_relation(&relation).unwrap();
+    assert_ne!(
+        collect_floats(&execute_relation(&session, relation).await),
+        first
+    );
+}
+
+#[tokio::test]
+async fn memory_and_disk_cache_spills_past_row_budget_without_reexecuting_source() {
+    let session = ConnectSession::new();
+    // Native memory cache has a 1,000,000-row budget. This dataset is small
+    // in bytes but crosses that boundary and must spill instead of failing.
+    let relation = sql_relation("SELECT random() AS value, id FROM range(1000001)");
+    let level = proto::StorageLevel {
+        use_disk: true,
+        use_memory: true,
+        use_off_heap: false,
+        deserialized: false,
+        replication: 1,
+    };
+    session
+        .persist_relation(&relation, Some(&level))
+        .await
+        .unwrap();
+    let first = collect_floats(&execute_relation(&session, relation.clone()).await);
+    assert_eq!(first.len(), 1_000_001);
+    let reused = collect_floats(&execute_relation(&session, relation.clone()).await);
+    assert_eq!(
+        reused, first,
+        "spilled reads must reuse every random value, not re-run the source"
+    );
+    session.unpersist_relation(&relation).unwrap();
+}

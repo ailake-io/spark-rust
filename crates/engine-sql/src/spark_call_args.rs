@@ -124,9 +124,10 @@ impl VisitorMut for CallArgsRewriter {
             if function.name.to_string().eq_ignore_ascii_case("round") && function.over.is_none() {
                 if let FunctionArguments::List(list) = &mut function.args {
                     if list.args.len() == 1 && list.clauses.is_empty() {
-                        list.args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::value(
-                            Value::Number("0".into(), false),
-                        ))));
+                        list.args
+                            .push(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::value(
+                                Value::Number("0".into(), false),
+                            ))));
                         self.changed = true;
                     }
                 }
@@ -650,7 +651,10 @@ fn function_field_access(expression: &Expr) -> Option<Expr> {
         };
         result = crate::spark_dialect::call(
             "get_field",
-            vec![result, Expr::value(Value::SingleQuotedString(field.value.clone()))],
+            vec![
+                result,
+                Expr::value(Value::SingleQuotedString(field.value.clone())),
+            ],
         );
     }
     Some(result)

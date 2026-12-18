@@ -2,6 +2,7 @@
 
 use crate::{ConnectError, ConnectSession, proto};
 use datafusion::arrow::datatypes::{DataType as ArrowDataType, Schema};
+use prost::Message;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -77,15 +78,23 @@ fn private_artifact_root() -> Result<std::path::PathBuf, Status> {
 fn artifact_path(name: &str) -> Result<std::path::PathBuf, Status> {
     use std::path::Component;
     let relative = std::path::Path::new(name);
-    if name.is_empty() || !relative.components().all(|c| matches!(c, Component::Normal(_))) {
-        return Err(Status::invalid_argument(format!("invalid artifact name '{name}'")));
+    if name.is_empty()
+        || !relative
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err(Status::invalid_argument(format!(
+            "invalid artifact name '{name}'"
+        )));
     }
     let path = private_artifact_root()?.join(relative);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| Status::internal(e.to_string()))?;
     }
     if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(Status::invalid_argument(format!("artifact '{name}' is a symbolic link")));
+        return Err(Status::invalid_argument(format!(
+            "artifact '{name}' is a symbolic link"
+        )));
     }
     Ok(path)
 }
@@ -102,8 +111,9 @@ struct Caller {
 /// Personal access tokens recently checked against Unity Catalog, by
 /// SHA-256: (user, when checked). A rotated or deleted token keeps working
 /// here for at most [`TOKEN_CACHE_TTL`].
-static TOKEN_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<[u8; 32], (Option<(String, bool)>, std::time::Instant)>>> =
-    std::sync::LazyLock::new(Default::default);
+static TOKEN_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<[u8; 32], (Option<(String, bool)>, std::time::Instant)>>,
+> = std::sync::LazyLock::new(Default::default);
 const TOKEN_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// (user, administrator) of a personal access token.
@@ -143,13 +153,23 @@ fn check_token(token: Option<&str>, mut request: Request<()>) -> Result<Request<
         .to_owned();
     // Constant-time comparison of the shared secret.
     let same = given.len() == token.len()
-        && given.bytes().zip(token.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
+        && given
+            .bytes()
+            .zip(token.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0;
     let caller = if same {
         Caller::default()
-    } else if let Some((user, admin)) = (!given.is_empty()).then(|| user_for_token(&given)).flatten() {
+    } else if let Some((user, admin)) = (!given.is_empty())
+        .then(|| user_for_token(&given))
+        .flatten()
+    {
         // Ordinary users get restricted sessions: their code would run in
         // this process, next to its credentials.
-        Caller { user: Some(user), restricted: !admin }
+        Caller {
+            user: Some(user),
+            restricted: !admin,
+        }
     } else {
         return Err(Status::unauthenticated("missing or invalid bearer token"));
     };
@@ -171,7 +191,9 @@ fn session_owner(caller: &Caller, user_context: Option<&proto::UserContext>) -> 
     match &caller.user {
         Some(user) => SessionOwner::User(user.clone(), caller.restricted),
         None => SessionOwner::Claimed(
-            user_context.map(|c| c.user_id.clone()).unwrap_or_else(|| "anonymous".into()),
+            user_context
+                .map(|c| c.user_id.clone())
+                .unwrap_or_else(|| "anonymous".into()),
         ),
     }
 }
@@ -193,23 +215,34 @@ impl SparkConnectServer {
     /// `Authorization: Bearer <token>` (PySpark: `sc://host:15002/;token=...`,
     /// which also turns TLS on in the client); with `SPARK_RUST_TLS_CERT` and
     /// `SPARK_RUST_TLS_KEY` (PEM files) the server speaks TLS.
-    pub async fn serve(self, address: SocketAddr) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    pub async fn serve(
+        self,
+        address: SocketAddr,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         if std::env::var_os("SPARK_RUST_CONNECT_URL").is_none() {
             std::env::set_var("SPARK_RUST_CONNECT_URL", format!("sc://{address}"));
         }
-        let token = std::env::var("SPARK_RUST_TOKEN").ok().filter(|t| !t.is_empty());
+        let token = std::env::var("SPARK_RUST_TOKEN")
+            .ok()
+            .filter(|t| !t.is_empty());
         // Both rustls providers are compiled in; pick one for the process
         // (an error means one is already installed, which is fine).
         let _ = rustls::crypto::ring::default_provider().install_default();
         let mut builder = tonic::transport::Server::builder();
-        if let (Ok(cert), Ok(key)) = (std::env::var("SPARK_RUST_TLS_CERT"), std::env::var("SPARK_RUST_TLS_KEY")) {
-            let identity = tonic::transport::Identity::from_pem(std::fs::read(cert)?, std::fs::read(key)?);
-            builder = builder.tls_config(tonic::transport::ServerTlsConfig::new().identity(identity))?;
+        if let (Ok(cert), Ok(key)) = (
+            std::env::var("SPARK_RUST_TLS_CERT"),
+            std::env::var("SPARK_RUST_TLS_KEY"),
+        ) {
+            let identity =
+                tonic::transport::Identity::from_pem(std::fs::read(cert)?, std::fs::read(key)?);
+            builder =
+                builder.tls_config(tonic::transport::ServerTlsConfig::new().identity(identity))?;
         }
-        let service = proto::spark_connect_service_server::SparkConnectServiceServer::with_interceptor(
-            self,
-            move |request: Request<()>| check_token(token.as_deref(), request),
-        );
+        let service =
+            proto::spark_connect_service_server::SparkConnectServiceServer::with_interceptor(
+                self,
+                move |request: Request<()>| check_token(token.as_deref(), request),
+            );
         builder.add_service(service).serve(address).await?;
         Ok(())
     }
@@ -242,11 +275,11 @@ impl SparkConnectServer {
         // session to this server, so showing it would let others reuse it.
         // (Fails harmlessly when the session runs locally.)
         let server_side_session_id = Uuid::new_v4().to_string();
-        let _ = connect
-            .sql_session()
-            .set_spark_config("ballista.job.name", &format!("connect {server_side_session_id}"));
-        let mut configs =
-            HashMap::from([("spark.sql.ansi.enabled".to_owned(), "true".to_owned())]);
+        let _ = connect.sql_session().set_spark_config(
+            "ballista.job.name",
+            &format!("connect {server_side_session_id}"),
+        );
+        let mut configs = HashMap::from([("spark.sql.ansi.enabled".to_owned(), "true".to_owned())]);
         if let Some(timezone) = connect
             .sql_session()
             .get_spark_config("spark.sql.session.timeZone")
@@ -340,10 +373,9 @@ fn is_sql_command(query: &str) -> bool {
 fn sql_relation_is_command(relation: &proto::Relation) -> bool {
     match relation.rel_type.as_ref() {
         Some(proto::relation::RelType::Sql(sql)) => is_sql_command(&sql.query),
-        Some(proto::relation::RelType::WithRelations(with)) => with
-            .root
-            .as_deref()
-            .is_some_and(sql_relation_is_command),
+        Some(proto::relation::RelType::WithRelations(with)) => {
+            with.root.as_deref().is_some_and(sql_relation_is_command)
+        }
         _ => false,
     }
 }
@@ -660,7 +692,11 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         &self,
         request: Request<proto::ExecutePlanRequest>,
     ) -> Result<Response<Self::ExecutePlanStream>, Status> {
-        let caller = request.extensions().get::<Caller>().cloned().unwrap_or_default();
+        let caller = request
+            .extensions()
+            .get::<Caller>()
+            .cloned()
+            .unwrap_or_default();
         let request = request.into_inner();
         let session = self.session(&caller, &request.session_id, request.user_context.as_ref())?;
         Self::validate_observed_session_id(
@@ -674,7 +710,8 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         if let (true, Some(proto::plan::OpType::Command(command))) =
             (session.connect.is_restricted(), plan.op_type.as_ref())
         {
-            ConnectSession::restricted_command_ok(command).map_err(|e| Status::permission_denied(e.to_string()))?;
+            ConnectSession::restricted_command_ok(command)
+                .map_err(|e| Status::permission_denied(e.to_string()))?;
         }
         if let Some(proto::plan::OpType::Command(command)) = plan.op_type.as_ref() {
             // PySpark wraps relation plans in SqlCommand{input} (and SQL text
@@ -712,7 +749,10 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                     proto::Relation {
                         common: None,
                         rel_type: Some(proto::relation::RelType::LocalRelation(
-                            proto::LocalRelation { data: Some(data), schema: None },
+                            proto::LocalRelation {
+                                data: Some(data),
+                                schema: None,
+                            },
                         )),
                     }
                 } else {
@@ -901,8 +941,9 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                     Ok(complete),
                 ])));
             }
-            if let Some(proto::command::CommandType::StreamingQueryManagerCommand(manager_command)) =
-                command.command_type.as_ref()
+            if let Some(proto::command::CommandType::StreamingQueryManagerCommand(
+                manager_command,
+            )) = command.command_type.as_ref()
             {
                 let result = session
                     .connect
@@ -1008,7 +1049,11 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         &self,
         request: Request<proto::AnalyzePlanRequest>,
     ) -> Result<Response<proto::AnalyzePlanResponse>, Status> {
-        let caller = request.extensions().get::<Caller>().cloned().unwrap_or_default();
+        let caller = request
+            .extensions()
+            .get::<Caller>()
+            .cloned()
+            .unwrap_or_default();
         let request = request.into_inner();
         let session = self.session(&caller, &request.session_id, request.user_context.as_ref())?;
         Self::validate_observed_session_id(
@@ -1035,26 +1080,43 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                     .plan
                     .as_ref()
                     .ok_or_else(|| Status::invalid_argument("explain analysis requires a plan"))?;
-                let mode =
-                    proto::analyze_plan_request::explain::ExplainMode::try_from(query.explain_mode)
-                        .map_err(|_| Status::invalid_argument("unknown explain mode"))?;
-                let verbose = match mode {
-                    proto::analyze_plan_request::explain::ExplainMode::Simple => false,
-                    proto::analyze_plan_request::explain::ExplainMode::Extended => true,
-                    other => {
-                        return Err(Status::unimplemented(format!(
-                            "native explain mode {other:?} is not implemented"
-                        )));
-                    }
-                };
-                let explain_string = session
-                    .connect
-                    .explain_plan(plan, verbose)
-                    .await
-                    .map_err(connect_status)?;
-                proto::analyze_plan_response::Result::Explain(
-                    proto::analyze_plan_response::Explain { explain_string },
-                )
+                // Private spark-rust AnalyzePlan extension. Value 99 is outside
+                // Spark 4.3.0's ExplainMode enum and is used by the RDD shim to
+                // read physical partition metadata without running the query.
+                if query.explain_mode == 99 {
+                    let partition_count = session
+                        .connect
+                        .analyze_plan_partition_count(plan)
+                        .await
+                        .map_err(connect_status)?;
+                    proto::analyze_plan_response::Result::Explain(
+                        proto::analyze_plan_response::Explain {
+                            explain_string: format!("SPARK_RUST_PARTITION_COUNT={partition_count}"),
+                        },
+                    )
+                } else {
+                    let mode = proto::analyze_plan_request::explain::ExplainMode::try_from(
+                        query.explain_mode,
+                    )
+                    .map_err(|_| Status::invalid_argument("unknown explain mode"))?;
+                    let verbose = match mode {
+                        proto::analyze_plan_request::explain::ExplainMode::Simple => false,
+                        proto::analyze_plan_request::explain::ExplainMode::Extended => true,
+                        other => {
+                            return Err(Status::unimplemented(format!(
+                                "native explain mode {other:?} is not implemented"
+                            )));
+                        }
+                    };
+                    let explain_string = session
+                        .connect
+                        .explain_plan(plan, verbose)
+                        .await
+                        .map_err(connect_status)?;
+                    proto::analyze_plan_response::Result::Explain(
+                        proto::analyze_plan_response::Explain { explain_string },
+                    )
+                }
             }
             Some(proto::analyze_plan_request::Analyze::TreeString(query)) => {
                 let plan = query.plan.as_ref().ok_or_else(|| {
@@ -1195,12 +1257,20 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                     .query_for_plan(other_plan)
                     .await
                     .map_err(connect_status)?;
+                let same_semantics = match (
+                    canonicalize_semantics_plan(target_plan),
+                    canonicalize_semantics_plan(other_plan),
+                ) {
+                    (Some(target), Some(other)) => target == other,
+                    _ => target.logical_plan() == other.logical_plan() && target_plan == other_plan,
+                };
                 proto::analyze_plan_response::Result::SameSemantics(
                     proto::analyze_plan_response::SameSemantics {
-                        // DataFusion equality is structural, not Catalyst
-                        // canonicalization. It only reports equality for plans
-                        // represented identically after native Connect planning.
-                        result: target.logical_plan() == other.logical_plan(),
+                        // For a deliberately small subset, normalize Catalyst's cosmetic
+                        // relation IDs, origins, projection aliases, and simple join inputs.
+                        // Unknown plans keep the conservative structural check because
+                        // DataFusion's TableScan equality can ignore its provider.
+                        result: same_semantics,
                     },
                 )
             }
@@ -1215,7 +1285,11 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                     .await
                     .map_err(connect_status)?;
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                std::hash::Hash::hash(query.logical_plan(), &mut hasher);
+                if let Some(canonical) = canonicalize_semantics_plan(plan) {
+                    std::hash::Hash::hash(&canonical.encode_to_vec(), &mut hasher);
+                } else {
+                    std::hash::Hash::hash(query.logical_plan(), &mut hasher);
+                }
                 proto::analyze_plan_response::Result::SemanticHash(
                     proto::analyze_plan_response::SemanticHash {
                         // Spark's Catalyst hashCode is not reproduced here;
@@ -1241,7 +1315,11 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         &self,
         request: Request<proto::ConfigRequest>,
     ) -> Result<Response<proto::ConfigResponse>, Status> {
-        let caller = request.extensions().get::<Caller>().cloned().unwrap_or_default();
+        let caller = request
+            .extensions()
+            .get::<Caller>()
+            .cloned()
+            .unwrap_or_default();
         let request = request.into_inner();
         let session = self.session(&caller, &request.session_id, request.user_context.as_ref())?;
         Self::validate_observed_session_id(
@@ -1277,6 +1355,18 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                     let value = pair.value.ok_or_else(|| {
                         Status::invalid_argument(format!("config {} has no value", pair.key))
                     })?;
+                    if pair.key == "spark.rust.checkpoint.dir" {
+                        session
+                            .connect
+                            .set_checkpoint_directory(&value)
+                            .map_err(connect_status)?;
+                        continue;
+                    }
+                    if pair.key.starts_with("spark.rust.checkpoint.") {
+                        return Err(Status::invalid_argument(
+                            "checkpoint status configs are read-only",
+                        ));
+                    }
                     if let Err(error) = session
                         .connect
                         .sql_session()
@@ -1301,9 +1391,11 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                     .read()
                     .map_err(|_| Status::internal("config lock is poisoned"))?;
                 for key in get.keys {
-                    let value = configs
-                        .get(&key)
-                        .cloned()
+                    let value = session
+                        .connect
+                        .checkpoint_config_value(&key)
+                        .map_err(connect_status)?
+                        .or_else(|| configs.get(&key).cloned())
                         .or_else(|| session.connect.sql_session().get_spark_config(&key))
                         .ok_or_else(|| Status::not_found(format!("unknown config {key}")))?;
                     pairs.push(proto::KeyValue {
@@ -1318,9 +1410,11 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                     .read()
                     .map_err(|_| Status::internal("config lock is poisoned"))?;
                 for pair in get.pairs {
-                    let value = configs
-                        .get(&pair.key)
-                        .cloned()
+                    let value = session
+                        .connect
+                        .checkpoint_config_value(&pair.key)
+                        .map_err(connect_status)?
+                        .or_else(|| configs.get(&pair.key).cloned())
                         .or_else(|| session.connect.sql_session().get_spark_config(&pair.key))
                         .or_else(|| pair.value.clone())
                         .unwrap_or_default();
@@ -1336,9 +1430,11 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                     .read()
                     .map_err(|_| Status::internal("config lock is poisoned"))?;
                 for key in get.keys {
-                    let value = configs
-                        .get(&key)
-                        .cloned()
+                    let value = session
+                        .connect
+                        .checkpoint_config_value(&key)
+                        .map_err(connect_status)?
+                        .or_else(|| configs.get(&key).cloned())
                         .or_else(|| session.connect.sql_session().get_spark_config(&key));
                     pairs.push(proto::KeyValue { value, key });
                 }
@@ -1422,7 +1518,11 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         request: Request<tonic::Streaming<proto::AddArtifactsRequest>>,
     ) -> Result<Response<proto::AddArtifactsResponse>, Status> {
         use proto::add_artifacts_request::Payload;
-        let caller = request.extensions().get::<Caller>().cloned().unwrap_or_default();
+        let caller = request
+            .extensions()
+            .get::<Caller>()
+            .cloned()
+            .unwrap_or_default();
         if caller.restricted {
             return Err(Status::permission_denied(
                 "[INSUFFICIENT_PERMISSIONS] artifacts are not available to this user",
@@ -1433,38 +1533,52 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         let mut session_ids = None;
         // Chunked artifact in progress: name, file, crc ok so far.
         let mut chunked: Option<(String, std::fs::File, bool)> = None;
-        let write_chunk = |file: &mut std::fs::File, chunk: &proto::add_artifacts_request::ArtifactChunk| {
-            use std::io::Write;
-            file.write_all(&chunk.data).map_err(|e| Status::internal(e.to_string()))?;
-            Ok::<bool, Status>(i64::from(crc32fast::hash(&chunk.data)) == chunk.crc)
-        };
+        let write_chunk =
+            |file: &mut std::fs::File, chunk: &proto::add_artifacts_request::ArtifactChunk| {
+                use std::io::Write;
+                file.write_all(&chunk.data)
+                    .map_err(|e| Status::internal(e.to_string()))?;
+                Ok::<bool, Status>(i64::from(crc32fast::hash(&chunk.data)) == chunk.crc)
+            };
         while let Some(message) = stream.message().await? {
             if session_ids.is_none() {
-                let session = self.session(&caller, &message.session_id, message.user_context.as_ref())?;
+                let session =
+                    self.session(&caller, &message.session_id, message.user_context.as_ref())?;
                 Self::validate_observed_session_id(
                     &session,
                     message.client_observed_server_side_session_id.as_deref(),
                 )?;
-                session_ids = Some((message.session_id.clone(), session.server_side_session_id.clone()));
+                session_ids = Some((
+                    message.session_id.clone(),
+                    session.server_side_session_id.clone(),
+                ));
             }
             match message.payload {
                 Some(Payload::Batch(batch)) => {
                     for artifact in batch.artifacts {
                         let path = artifact_path(&artifact.name)?;
-                        let mut file = std::fs::File::create(&path).map_err(|e| Status::internal(e.to_string()))?;
+                        let mut file = std::fs::File::create(&path)
+                            .map_err(|e| Status::internal(e.to_string()))?;
                         let ok = match &artifact.data {
                             Some(chunk) => write_chunk(&mut file, chunk)?,
                             None => true,
                         };
-                        summaries.push(proto::add_artifacts_response::ArtifactSummary { name: artifact.name, is_crc_successful: ok });
+                        summaries.push(proto::add_artifacts_response::ArtifactSummary {
+                            name: artifact.name,
+                            is_crc_successful: ok,
+                        });
                     }
                 }
                 Some(Payload::BeginChunk(begin)) => {
                     if let Some((name, _, ok)) = chunked.take() {
-                        summaries.push(proto::add_artifacts_response::ArtifactSummary { name, is_crc_successful: ok });
+                        summaries.push(proto::add_artifacts_response::ArtifactSummary {
+                            name,
+                            is_crc_successful: ok,
+                        });
                     }
                     let path = artifact_path(&begin.name)?;
-                    let mut file = std::fs::File::create(&path).map_err(|e| Status::internal(e.to_string()))?;
+                    let mut file = std::fs::File::create(&path)
+                        .map_err(|e| Status::internal(e.to_string()))?;
                     let ok = match &begin.initial_chunk {
                         Some(chunk) => write_chunk(&mut file, chunk)?,
                         None => true,
@@ -1473,7 +1587,9 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                 }
                 Some(Payload::Chunk(chunk)) => {
                     let Some((_, file, ok)) = chunked.as_mut() else {
-                        return Err(Status::invalid_argument("artifact chunk without a begin_chunk"));
+                        return Err(Status::invalid_argument(
+                            "artifact chunk without a begin_chunk",
+                        ));
                     };
                     let good = write_chunk(file, &chunk)?;
                     *ok &= good;
@@ -1482,17 +1598,28 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
             }
         }
         if let Some((name, _, ok)) = chunked.take() {
-            summaries.push(proto::add_artifacts_response::ArtifactSummary { name, is_crc_successful: ok });
+            summaries.push(proto::add_artifacts_response::ArtifactSummary {
+                name,
+                is_crc_successful: ok,
+            });
         }
         let (session_id, server_side_session_id) = session_ids.unwrap_or_default();
-        Ok(Response::new(proto::AddArtifactsResponse { session_id, server_side_session_id, artifacts: summaries }))
+        Ok(Response::new(proto::AddArtifactsResponse {
+            session_id,
+            server_side_session_id,
+            artifacts: summaries,
+        }))
     }
 
     async fn artifact_status(
         &self,
         request: Request<proto::ArtifactStatusesRequest>,
     ) -> Result<Response<proto::ArtifactStatusesResponse>, Status> {
-        let caller = request.extensions().get::<Caller>().cloned().unwrap_or_default();
+        let caller = request
+            .extensions()
+            .get::<Caller>()
+            .cloned()
+            .unwrap_or_default();
         let request = request.into_inner();
         let session = self.session(&caller, &request.session_id, request.user_context.as_ref())?;
         Self::validate_observed_session_id(
@@ -1504,7 +1631,10 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
             .iter()
             .map(|name| {
                 let exists = artifact_path(name).map(|p| p.exists()).unwrap_or(false);
-                (name.clone(), proto::artifact_statuses_response::ArtifactStatus { exists })
+                (
+                    name.clone(),
+                    proto::artifact_statuses_response::ArtifactStatus { exists },
+                )
             })
             .collect();
         Ok(Response::new(proto::ArtifactStatusesResponse {
@@ -1518,7 +1648,11 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         &self,
         request: Request<proto::InterruptRequest>,
     ) -> Result<Response<proto::InterruptResponse>, Status> {
-        let caller = request.extensions().get::<Caller>().cloned().unwrap_or_default();
+        let caller = request
+            .extensions()
+            .get::<Caller>()
+            .cloned()
+            .unwrap_or_default();
         let request = request.into_inner();
         let session = self.session(&caller, &request.session_id, request.user_context.as_ref())?;
         Self::validate_observed_session_id(
@@ -1532,7 +1666,11 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         &self,
         request: Request<proto::ReattachExecuteRequest>,
     ) -> Result<Response<Self::ReattachExecuteStream>, Status> {
-        let caller = request.extensions().get::<Caller>().cloned().unwrap_or_default();
+        let caller = request
+            .extensions()
+            .get::<Caller>()
+            .cloned()
+            .unwrap_or_default();
         let request = request.into_inner();
         let session = self.session(&caller, &request.session_id, request.user_context.as_ref())?;
         Self::validate_observed_session_id(
@@ -1553,7 +1691,11 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         &self,
         request: Request<proto::ReleaseExecuteRequest>,
     ) -> Result<Response<proto::ReleaseExecuteResponse>, Status> {
-        let caller = request.extensions().get::<Caller>().cloned().unwrap_or_default();
+        let caller = request
+            .extensions()
+            .get::<Caller>()
+            .cloned()
+            .unwrap_or_default();
         let request = request.into_inner();
         let session = self.session(&caller, &request.session_id, request.user_context.as_ref())?;
         Self::validate_observed_session_id(
@@ -1572,9 +1714,16 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         &self,
         request: Request<proto::ReleaseSessionRequest>,
     ) -> Result<Response<proto::ReleaseSessionResponse>, Status> {
-        let caller = request.extensions().get::<Caller>().cloned().unwrap_or_default();
+        let caller = request
+            .extensions()
+            .get::<Caller>()
+            .cloned()
+            .unwrap_or_default();
         let request = request.into_inner();
-        let key = (session_owner(&caller, request.user_context.as_ref()), request.session_id.clone());
+        let key = (
+            session_owner(&caller, request.user_context.as_ref()),
+            request.session_id.clone(),
+        );
         let state = self
             .sessions
             .write()
@@ -1592,7 +1741,11 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         &self,
         request: Request<proto::FetchErrorDetailsRequest>,
     ) -> Result<Response<proto::FetchErrorDetailsResponse>, Status> {
-        let caller = request.extensions().get::<Caller>().cloned().unwrap_or_default();
+        let caller = request
+            .extensions()
+            .get::<Caller>()
+            .cloned()
+            .unwrap_or_default();
         let request = request.into_inner();
         let session = self.session(&caller, &request.session_id, request.user_context.as_ref())?;
         Self::validate_observed_session_id(
@@ -1608,7 +1761,11 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         &self,
         request: Request<proto::CloneSessionRequest>,
     ) -> Result<Response<proto::CloneSessionResponse>, Status> {
-        let caller = request.extensions().get::<Caller>().cloned().unwrap_or_default();
+        let caller = request
+            .extensions()
+            .get::<Caller>()
+            .cloned()
+            .unwrap_or_default();
         let request = request.into_inner();
         let session = self.session(&caller, &request.session_id, request.user_context.as_ref())?;
         Self::validate_observed_session_id(
@@ -1622,7 +1779,11 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         &self,
         request: Request<proto::GetStatusRequest>,
     ) -> Result<Response<proto::GetStatusResponse>, Status> {
-        let caller = request.extensions().get::<Caller>().cloned().unwrap_or_default();
+        let caller = request
+            .extensions()
+            .get::<Caller>()
+            .cloned()
+            .unwrap_or_default();
         let request = request.into_inner();
         let session = self.session(&caller, &request.session_id, request.user_context.as_ref())?;
         Self::validate_observed_session_id(
@@ -1635,6 +1796,208 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
             operation_statuses: Vec::new(),
             extensions: Vec::new(),
         }))
+    }
+}
+
+/// Canonicalizes a safe subset of Connect plans for Catalyst-like semantic
+/// comparison. Unknown relation or expression forms return `None` so callers
+/// retain the conservative exact-plan behavior.
+fn canonicalize_semantics_plan(plan: &proto::Plan) -> Option<proto::Plan> {
+    let mut normalized = plan.clone();
+    match normalized.op_type.as_mut()? {
+        proto::plan::OpType::Root(root) => normalize_semantics_relation(root)?,
+        _ => return None,
+    }
+    Some(normalized)
+}
+
+fn normalize_semantics_relation(relation: &mut proto::Relation) -> Option<()> {
+    use proto::relation::RelType as RelationType;
+
+    relation.common = None;
+    match relation.rel_type.as_mut()? {
+        RelationType::Range(_) => Some(()),
+        RelationType::Project(project) => {
+            if let Some(input) = project.input.as_mut() {
+                normalize_semantics_relation(input)?;
+            }
+            for expression in &mut project.expressions {
+                normalize_semantics_expression(expression)?;
+            }
+            Some(())
+        }
+        RelationType::Filter(filter) => {
+            normalize_semantics_relation(filter.input.as_mut()?)?;
+            normalize_semantics_expression(filter.condition.as_mut()?)?;
+            Some(())
+        }
+        RelationType::Join(join) => {
+            normalize_semantics_relation(join.left.as_mut()?)?;
+            normalize_semantics_relation(join.right.as_mut()?)?;
+            if let Some(condition) = join.join_condition.as_mut() {
+                normalize_semantics_expression(condition)?;
+            }
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+fn normalize_semantics_expression(expression: &mut proto::Expression) -> Option<()> {
+    use proto::expression::ExprType as ExpressionType;
+
+    expression.common = None;
+    match expression.expr_type.as_mut()? {
+        ExpressionType::Literal(_) => Some(()),
+        ExpressionType::UnresolvedAttribute(attribute) => {
+            attribute.plan_id = None;
+            Some(())
+        }
+        ExpressionType::Alias(alias) => {
+            normalize_semantics_expression(alias.expr.as_mut()?)?;
+            // Catalyst's Alias.doCanonicalize removes display name and metadata.
+            alias.name.clear();
+            alias.metadata = None;
+            Some(())
+        }
+        ExpressionType::UnresolvedFunction(function) => {
+            for argument in &mut function.arguments {
+                normalize_semantics_expression(argument)?;
+            }
+            if let Some(arguments) = canonicalize_commutative_arguments(function) {
+                function.arguments = arguments;
+            }
+            Some(())
+        }
+        ExpressionType::Cast(cast) => {
+            normalize_semantics_expression(cast.expr.as_mut()?)?;
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+/// Catalyst canonicalizes deterministic AND/OR trees and symmetric equality
+/// comparisons. Connect preserves source argument order, so reproduce that
+/// behavior only for a small deterministic expression subset. Unknown
+/// functions (including random/UDFs) keep their original order.
+fn canonicalize_commutative_arguments(
+    function: &proto::expression::UnresolvedFunction,
+) -> Option<Vec<proto::Expression>> {
+    let operator = function.function_name.to_ascii_lowercase();
+    if function.is_user_defined_function || function.is_distinct || function.arguments.len() != 2 {
+        return None;
+    }
+
+    if matches!(operator.as_str(), "=" | "==" | "<=>" | "eqnullsafe")
+        && function
+            .arguments
+            .iter()
+            .all(semantics_expression_is_deterministic)
+    {
+        let mut arguments = function.arguments.clone();
+        arguments.sort_by_key(|argument| argument.encode_to_vec());
+        return Some(arguments);
+    }
+    if !matches!(operator.as_str(), "and" | "or") {
+        return None;
+    }
+
+    let mut operands = Vec::new();
+    if !collect_commutative_operands(function, &operator, &mut operands) || operands.len() < 2 {
+        return None;
+    }
+    operands.sort_by_key(|operand| operand.encode_to_vec());
+
+    let mut operands = operands.into_iter();
+    let mut expression = operands.next()?;
+    for right in operands {
+        let mut node = function.clone();
+        node.arguments = vec![expression, right];
+        expression = proto::Expression {
+            common: None,
+            expr_type: Some(proto::expression::ExprType::UnresolvedFunction(node)),
+        };
+    }
+    match expression.expr_type? {
+        proto::expression::ExprType::UnresolvedFunction(node) => Some(node.arguments),
+        _ => None,
+    }
+}
+
+fn collect_commutative_operands(
+    function: &proto::expression::UnresolvedFunction,
+    operator: &str,
+    operands: &mut Vec<proto::Expression>,
+) -> bool {
+    if function.function_name.eq_ignore_ascii_case(operator)
+        && !function.is_user_defined_function
+        && !function.is_distinct
+        && function.arguments.len() == 2
+    {
+        return function
+            .arguments
+            .iter()
+            .all(|argument| match argument.expr_type.as_ref() {
+                Some(proto::expression::ExprType::UnresolvedFunction(child))
+                    if child.function_name.eq_ignore_ascii_case(operator) =>
+                {
+                    collect_commutative_operands(child, operator, operands)
+                }
+                _ if semantics_expression_is_deterministic(argument) => {
+                    operands.push(argument.clone());
+                    true
+                }
+                _ => false,
+            });
+    }
+    false
+}
+
+fn semantics_expression_is_deterministic(expression: &proto::Expression) -> bool {
+    use proto::expression::ExprType as ExpressionType;
+
+    match expression.expr_type.as_ref() {
+        Some(ExpressionType::Literal(_)) | Some(ExpressionType::UnresolvedAttribute(_)) => true,
+        Some(ExpressionType::Alias(alias)) => alias
+            .expr
+            .as_deref()
+            .is_some_and(semantics_expression_is_deterministic),
+        Some(ExpressionType::Cast(cast)) => cast
+            .expr
+            .as_deref()
+            .is_some_and(semantics_expression_is_deterministic),
+        Some(ExpressionType::UnresolvedFunction(function)) => {
+            const DETERMINISTIC_FUNCTIONS: &[&str] = &[
+                "=",
+                "==",
+                "!=",
+                "<>",
+                "<",
+                "<=",
+                ">",
+                ">=",
+                "<=>",
+                "eqnullsafe",
+                "not",
+                "isnull",
+                "isnotnull",
+                "is_null",
+                "is_not_null",
+                "and",
+                "or",
+            ];
+            !function.is_user_defined_function
+                && !function.is_distinct
+                && DETERMINISTIC_FUNCTIONS
+                    .iter()
+                    .any(|name| function.function_name.eq_ignore_ascii_case(name))
+                && function
+                    .arguments
+                    .iter()
+                    .all(semantics_expression_is_deterministic)
+        }
+        _ => false,
     }
 }
 
@@ -1766,6 +2129,478 @@ mod tests {
             .into_inner()
             .result
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn same_semantics_distinguishes_ranges_with_different_values() {
+        use proto::analyze_plan_request::{Analyze, SameSemantics, SemanticHash};
+        use proto::analyze_plan_response::Result;
+
+        let server = SparkConnectServer::new();
+        let range = |end| {
+            relation_plan(proto::relation::RelType::Range(proto::Range {
+                start: Some(0),
+                end,
+                step: 1,
+                num_partitions: Some(1),
+            }))
+        };
+        let target = range(3);
+        let other = range(4);
+
+        let Result::SameSemantics(same) = analyze(
+            &server,
+            Analyze::SameSemantics(SameSemantics {
+                target_plan: Some(target.clone()),
+                other_plan: Some(other.clone()),
+            }),
+        )
+        .await
+        else {
+            panic!("sameSemantics response expected");
+        };
+        assert!(
+            !same.result,
+            "ranges with different values are not equivalent"
+        );
+
+        let Result::SameSemantics(same) = analyze(
+            &server,
+            Analyze::SameSemantics(SameSemantics {
+                target_plan: Some(target.clone()),
+                other_plan: Some(target.clone()),
+            }),
+        )
+        .await
+        else {
+            panic!("sameSemantics response expected");
+        };
+        assert!(same.result, "identical range plans are equivalent");
+
+        let Result::SemanticHash(target_hash) = analyze(
+            &server,
+            Analyze::SemanticHash(SemanticHash {
+                plan: Some(target.clone()),
+            }),
+        )
+        .await
+        else {
+            panic!("semanticHash response expected");
+        };
+        let Result::SemanticHash(other_hash) = analyze(
+            &server,
+            Analyze::SemanticHash(SemanticHash { plan: Some(target) }),
+        )
+        .await
+        else {
+            panic!("semanticHash response expected");
+        };
+        assert_eq!(target_hash.result, other_hash.result);
+    }
+
+    #[tokio::test]
+    async fn same_semantics_normalizes_simple_join_ids_and_preserves_join_type() {
+        use proto::analyze_plan_request::{Analyze, SameSemantics, SemanticHash};
+        use proto::analyze_plan_response::Result;
+
+        let server = SparkConnectServer::new();
+        let range = |end, plan_id| proto::Relation {
+            common: Some(proto::RelationCommon {
+                plan_id: Some(plan_id),
+                ..Default::default()
+            }),
+            rel_type: Some(proto::relation::RelType::Range(proto::Range {
+                start: Some(0),
+                end,
+                step: 1,
+                num_partitions: Some(1),
+            })),
+        };
+        let alias_input = |name: &str, end, source_id, project_id| proto::Relation {
+            common: Some(proto::RelationCommon {
+                plan_id: Some(project_id),
+                ..Default::default()
+            }),
+            rel_type: Some(proto::relation::RelType::Project(Box::new(
+                proto::Project {
+                    input: Some(Box::new(range(end, source_id))),
+                    expressions: vec![proto::Expression {
+                        common: None,
+                        expr_type: Some(proto::expression::ExprType::Alias(Box::new(
+                            proto::expression::Alias {
+                                expr: Some(Box::new(proto::Expression {
+                                    common: None,
+                                    expr_type: Some(
+                                        proto::expression::ExprType::UnresolvedAttribute(
+                                            proto::expression::UnresolvedAttribute {
+                                                unparsed_identifier: "id".into(),
+                                                plan_id: Some(source_id),
+                                                ..Default::default()
+                                            },
+                                        ),
+                                    ),
+                                })),
+                                name: vec![name.to_owned()],
+                                ..Default::default()
+                            },
+                        ))),
+                    }],
+                    ..Default::default()
+                },
+            ))),
+        };
+        let attribute = |name: &str, plan_id| proto::Expression {
+            common: None,
+            expr_type: Some(proto::expression::ExprType::UnresolvedAttribute(
+                proto::expression::UnresolvedAttribute {
+                    unparsed_identifier: name.into(),
+                    plan_id: Some(plan_id),
+                    ..Default::default()
+                },
+            )),
+        };
+        let join_plan = |left_end, right_end, left_id, right_id, join_type, reverse| {
+            let (left_input, right_input, left_name, right_name, left_project_id, right_project_id) =
+                if reverse {
+                    (
+                        alias_input("right_id", right_end, right_id, right_id + 1000),
+                        alias_input("left_id", left_end, left_id, left_id + 1000),
+                        "right_id",
+                        "left_id",
+                        right_id + 1000,
+                        left_id + 1000,
+                    )
+                } else {
+                    (
+                        alias_input("left_id", left_end, left_id, left_id + 1000),
+                        alias_input("right_id", right_end, right_id, right_id + 1000),
+                        "left_id",
+                        "right_id",
+                        left_id + 1000,
+                        right_id + 1000,
+                    )
+                };
+            let condition = proto::Expression {
+                common: None,
+                expr_type: Some(proto::expression::ExprType::UnresolvedFunction(
+                    proto::expression::UnresolvedFunction {
+                        function_name: "=".into(),
+                        arguments: vec![
+                            attribute(left_name, left_project_id),
+                            attribute(right_name, right_project_id),
+                        ],
+                        ..Default::default()
+                    },
+                )),
+            };
+            relation_plan(proto::relation::RelType::Join(Box::new(proto::Join {
+                left: Some(Box::new(left_input)),
+                right: Some(Box::new(right_input)),
+                join_condition: Some(condition),
+                join_type,
+                ..Default::default()
+            })))
+        };
+
+        let target = join_plan(8, 8, 101, 202, 1, false);
+        let aliases_and_ids = join_plan(8, 8, 303, 404, 1, false);
+        let swapped_inputs = join_plan(8, 8, 505, 606, 1, true);
+
+        async fn assert_same(server: &SparkConnectServer, target: proto::Plan, other: proto::Plan) {
+            let Result::SameSemantics(same) = analyze(
+                server,
+                Analyze::SameSemantics(SameSemantics {
+                    target_plan: Some(target.clone()),
+                    other_plan: Some(other.clone()),
+                }),
+            )
+            .await
+            else {
+                panic!("sameSemantics response expected");
+            };
+            assert!(same.result, "equivalent simple joins should match");
+            let Result::SemanticHash(target_hash) = analyze(
+                server,
+                Analyze::SemanticHash(SemanticHash { plan: Some(target) }),
+            )
+            .await
+            else {
+                panic!("semanticHash response expected");
+            };
+            let Result::SemanticHash(other_hash) = analyze(
+                server,
+                Analyze::SemanticHash(SemanticHash { plan: Some(other) }),
+            )
+            .await
+            else {
+                panic!("semanticHash response expected");
+            };
+            assert_eq!(target_hash.result, other_hash.result);
+        }
+
+        assert_same(&server, target.clone(), aliases_and_ids).await;
+        assert_same(&server, target.clone(), swapped_inputs).await;
+
+        let different_type = join_plan(8, 8, 707, 808, 3, false);
+        let Result::SameSemantics(same) = analyze(
+            &server,
+            Analyze::SameSemantics(SameSemantics {
+                target_plan: Some(target.clone()),
+                other_plan: Some(different_type),
+            }),
+        )
+        .await
+        else {
+            panic!("sameSemantics response expected");
+        };
+        assert!(!same.result, "inner and left joins are not equivalent");
+
+        let different_range = join_plan(8, 9, 909, 1001, 1, false);
+        let Result::SameSemantics(same) = analyze(
+            &server,
+            Analyze::SameSemantics(SameSemantics {
+                target_plan: Some(target),
+                other_plan: Some(different_range),
+            }),
+        )
+        .await
+        else {
+            panic!("sameSemantics response expected");
+        };
+        assert!(!same.result, "join child ranges remain part of semantics");
+    }
+
+    #[tokio::test]
+    async fn same_semantics_normalizes_simple_projection_aliases_and_plan_ids() {
+        use proto::analyze_plan_request::{Analyze, SameSemantics, SemanticHash};
+        use proto::analyze_plan_response::Result;
+
+        let server = SparkConnectServer::new();
+        let projected = |name: &str, source_id, project_id, reference_id| {
+            let source = proto::Relation {
+                common: Some(proto::RelationCommon {
+                    source_info: format!("source-{source_id}"),
+                    plan_id: Some(source_id),
+                    origin: None,
+                }),
+                rel_type: Some(proto::relation::RelType::Range(proto::Range {
+                    start: Some(0),
+                    end: 5,
+                    step: 1,
+                    num_partitions: Some(1),
+                })),
+            };
+            let attribute = proto::Expression {
+                common: Some(proto::ExpressionCommon::default()),
+                expr_type: Some(proto::expression::ExprType::UnresolvedAttribute(
+                    proto::expression::UnresolvedAttribute {
+                        unparsed_identifier: "id".into(),
+                        plan_id: Some(reference_id),
+                        is_metadata_column: None,
+                    },
+                )),
+            };
+            let alias = proto::Expression {
+                common: Some(proto::ExpressionCommon::default()),
+                expr_type: Some(proto::expression::ExprType::Alias(Box::new(
+                    proto::expression::Alias {
+                        expr: Some(Box::new(attribute)),
+                        name: vec![name.into()],
+                        metadata: Some(format!("{{\"display\":\"{name}\"}}")),
+                    },
+                ))),
+            };
+            proto::Plan {
+                op_type: Some(proto::plan::OpType::Root(proto::Relation {
+                    common: Some(proto::RelationCommon {
+                        source_info: format!("project-{project_id}"),
+                        plan_id: Some(project_id),
+                        origin: None,
+                    }),
+                    rel_type: Some(proto::relation::RelType::Project(Box::new(
+                        proto::Project {
+                            input: Some(Box::new(source)),
+                            expressions: vec![alias],
+                        },
+                    ))),
+                })),
+            }
+        };
+
+        let target = projected("left_name", 101, 201, 101);
+        let other = projected("right_name", 102, 202, 102);
+        let Result::SameSemantics(result) = analyze(
+            &server,
+            Analyze::SameSemantics(SameSemantics {
+                target_plan: Some(target.clone()),
+                other_plan: Some(other.clone()),
+            }),
+        )
+        .await
+        else {
+            panic!("sameSemantics response expected");
+        };
+        assert!(
+            result.result,
+            "cosmetic aliases and plan IDs should be canonicalized"
+        );
+
+        let Result::SemanticHash(target_hash) = analyze(
+            &server,
+            Analyze::SemanticHash(SemanticHash { plan: Some(target) }),
+        )
+        .await
+        else {
+            panic!("semanticHash response expected");
+        };
+        let Result::SemanticHash(other_hash) = analyze(
+            &server,
+            Analyze::SemanticHash(SemanticHash { plan: Some(other) }),
+        )
+        .await
+        else {
+            panic!("semanticHash response expected");
+        };
+        assert_eq!(
+            target_hash.result, other_hash.result,
+            "same-semantics plans must have the same semantic hash"
+        );
+    }
+
+    #[tokio::test]
+    async fn same_semantics_canonicalizes_deterministic_and_or_operands() {
+        use proto::analyze_plan_request::{Analyze, SameSemantics, SemanticHash};
+        use proto::analyze_plan_response::Result;
+
+        let server = SparkConnectServer::new();
+        let function = |name: &str, arguments| proto::Expression {
+            common: None,
+            expr_type: Some(proto::expression::ExprType::UnresolvedFunction(
+                proto::expression::UnresolvedFunction {
+                    function_name: name.into(),
+                    arguments,
+                    ..Default::default()
+                },
+            )),
+        };
+        let attribute = || proto::Expression {
+            common: None,
+            expr_type: Some(proto::expression::ExprType::UnresolvedAttribute(
+                proto::expression::UnresolvedAttribute {
+                    unparsed_identifier: "id".into(),
+                    ..Default::default()
+                },
+            )),
+        };
+        let literal = |value| proto::Expression {
+            common: None,
+            expr_type: Some(proto::expression::ExprType::Literal(
+                proto::expression::Literal {
+                    literal_type: Some(proto::expression::literal::LiteralType::Integer(value)),
+                    ..Default::default()
+                },
+            )),
+        };
+        let predicate =
+            |operator: &str, value| function(operator, vec![attribute(), literal(value)]);
+        let filtered_range = |condition| {
+            relation_plan(proto::relation::RelType::Filter(Box::new(proto::Filter {
+                input: Some(Box::new(proto::Relation {
+                    common: None,
+                    rel_type: Some(proto::relation::RelType::Range(proto::Range {
+                        start: Some(0),
+                        end: 10,
+                        step: 1,
+                        num_partitions: Some(1),
+                    })),
+                })),
+                condition: Some(condition),
+            })))
+        };
+
+        async fn assert_equivalent(
+            server: &SparkConnectServer,
+            target: proto::Plan,
+            other: proto::Plan,
+        ) {
+            let Result::SameSemantics(same) = analyze(
+                server,
+                Analyze::SameSemantics(SameSemantics {
+                    target_plan: Some(target.clone()),
+                    other_plan: Some(other.clone()),
+                }),
+            )
+            .await
+            else {
+                panic!("sameSemantics response expected");
+            };
+            assert!(same.result, "commutative deterministic plans should match");
+
+            let Result::SemanticHash(target_hash) = analyze(
+                server,
+                Analyze::SemanticHash(SemanticHash { plan: Some(target) }),
+            )
+            .await
+            else {
+                panic!("semanticHash response expected");
+            };
+            let Result::SemanticHash(other_hash) = analyze(
+                server,
+                Analyze::SemanticHash(SemanticHash { plan: Some(other) }),
+            )
+            .await
+            else {
+                panic!("semanticHash response expected");
+            };
+            assert_eq!(target_hash.result, other_hash.result);
+        }
+
+        let and_ab = function("and", vec![predicate(">", 1), predicate("<", 8)]);
+        let and_ba = function("and", vec![predicate("<", 8), predicate(">", 1)]);
+        assert_equivalent(&server, filtered_range(and_ab), filtered_range(and_ba)).await;
+
+        let or_ab = function("or", vec![predicate(">", 1), predicate("<", 8)]);
+        let or_ba = function("or", vec![predicate("<", 8), predicate(">", 1)]);
+        assert_equivalent(&server, filtered_range(or_ab), filtered_range(or_ba)).await;
+
+        let and_left = function(
+            "and",
+            vec![
+                function("and", vec![predicate(">", 1), predicate("<", 8)]),
+                predicate("!=", 5),
+            ],
+        );
+        let and_right = function(
+            "and",
+            vec![
+                predicate("!=", 5),
+                function("and", vec![predicate("<", 8), predicate(">", 1)]),
+            ],
+        );
+        assert_equivalent(&server, filtered_range(and_left), filtered_range(and_right)).await;
+
+        let random = function("rand", Vec::new());
+        let random_predicate = function(">", vec![random, literal(0)]);
+        let ordered = filtered_range(function(
+            "and",
+            vec![random_predicate.clone(), predicate(">", 1)],
+        ));
+        let reversed = filtered_range(function("and", vec![predicate(">", 1), random_predicate]));
+        let Result::SameSemantics(same) = analyze(
+            &server,
+            Analyze::SameSemantics(SameSemantics {
+                target_plan: Some(ordered),
+                other_plan: Some(reversed),
+            }),
+        )
+        .await
+        else {
+            panic!("sameSemantics response expected");
+        };
+        assert!(
+            !same.result,
+            "unknown/non-deterministic calls keep input order"
+        );
     }
 
     #[tokio::test]

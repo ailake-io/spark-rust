@@ -27,10 +27,10 @@ use axum::{Json, Router};
 use datafusion::arrow::array::{Array, RecordBatch};
 use datafusion::arrow::util::display::array_value_to_string;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::pipelines::SessionFactory;
-use crate::store::{now_ms, JsonFile};
+use crate::store::{JsonFile, now_ms};
 use crate::uc::{ColumnInfo, TableInfo};
 use crate::uc_catalog::UcBackend;
 
@@ -120,12 +120,20 @@ pub struct IngestError(pub StatusCode, pub String);
 
 impl IntoResponse for IngestError {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({"error_code": "INVALID_PARAMETER_VALUE", "message": self.1}))).into_response()
+        (
+            self.0,
+            Json(json!({"error_code": "INVALID_PARAMETER_VALUE", "message": self.1})),
+        )
+            .into_response()
     }
 }
 
 impl Ingestions {
-    pub fn open(dir: impl Into<PathBuf>, sessions: SessionFactory, uc: Option<UcBackend>) -> std::io::Result<Self> {
+    pub fn open(
+        dir: impl Into<PathBuf>,
+        sessions: SessionFactory,
+        uc: Option<UcBackend>,
+    ) -> std::io::Result<Self> {
         let dir = dir.into();
         Ok(Self {
             state: Arc::new(Mutex::new(JsonFile::open(dir.join("ingestions.json"))?)),
@@ -145,7 +153,14 @@ impl Ingestions {
     }
 
     pub fn list(&self) -> Vec<Ingestion> {
-        self.state.lock().expect("ingest lock").get().ingestions.values().cloned().collect()
+        self.state
+            .lock()
+            .expect("ingest lock")
+            .get()
+            .ingestions
+            .values()
+            .cloned()
+            .collect()
     }
 
     pub fn get(&self, id: &str) -> Result<Ingestion, IngestError> {
@@ -156,7 +171,12 @@ impl Ingestions {
             .ingestions
             .get(id)
             .cloned()
-            .ok_or_else(|| IngestError(StatusCode::NOT_FOUND, format!("Ingestion {id} does not exist.")))
+            .ok_or_else(|| {
+                IngestError(
+                    StatusCode::NOT_FOUND,
+                    format!("Ingestion {id} does not exist."),
+                )
+            })
     }
 
     pub fn create(&self, spec: IngestionSpec) -> Result<String, IngestError> {
@@ -193,7 +213,12 @@ impl Ingestions {
     pub fn delete(&self, id: &str) -> Result<(), IngestError> {
         self.edit(|s| s.ingestions.remove(id))
             .map(drop)
-            .ok_or_else(|| IngestError(StatusCode::NOT_FOUND, format!("Ingestion {id} does not exist.")))
+            .ok_or_else(|| {
+                IngestError(
+                    StatusCode::NOT_FOUND,
+                    format!("Ingestion {id} does not exist."),
+                )
+            })
     }
 
     pub fn set_paused(&self, id: &str, paused: bool) -> Result<(), IngestError> {
@@ -221,7 +246,9 @@ impl Ingestions {
         let result = self.ingest(&ingestion).await;
         self.running.lock().expect("running").remove(id);
         self.edit(|s| {
-            let Some(i) = s.ingestions.get_mut(id) else { return };
+            let Some(i) = s.ingestions.get_mut(id) else {
+                return;
+            };
             i.status.runs += 1;
             i.status.last_run_time = now_ms();
             match &result {
@@ -245,13 +272,19 @@ impl Ingestions {
     }
 
     /// Rows, new files and new watermark of one run.
-    async fn ingest(&self, ingestion: &Ingestion) -> Result<(u64, Vec<String>, Option<String>), String> {
+    async fn ingest(
+        &self,
+        ingestion: &Ingestion,
+    ) -> Result<(u64, Vec<String>, Option<String>), String> {
         let session = (self.sessions)();
         let source = &ingestion.spec.source;
         let (batches, files, watermark) = match source.kind.as_str() {
             "files" => {
                 let path = source.path.as_deref().unwrap_or_default();
-                let all = session.list_files(path).await.map_err(|e| format!("{path}: {e}"))?;
+                let all = session
+                    .list_files(path)
+                    .await
+                    .map_err(|e| format!("{path}: {e}"))?;
                 let new: Vec<String> = all
                     .into_iter()
                     .filter(|f| !ingestion.ingested_files.contains(f))
@@ -265,7 +298,10 @@ impl Ingestions {
                 });
                 let mut batches = Vec::new();
                 for file in &new {
-                    batches.extend(crate::pipelines::read_file(&session, file, &format.to_ascii_lowercase()).await?);
+                    batches.extend(
+                        crate::pipelines::read_file(&session, file, &format.to_ascii_lowercase())
+                            .await?,
+                    );
                 }
                 (batches, new, None)
             }
@@ -307,8 +343,16 @@ impl Ingestions {
                 .await
                 .map_err(|e| e.to_string())?;
             if let (Some(uc), Some(full)) = (&self.uc, full_name(&ingestion.spec.destination)) {
-                let from = source.path.clone().or_else(|| source.query.clone()).unwrap_or_default();
-                uc.record_lineage(vec![from], full, format!("ingestion:{}", ingestion.spec.name));
+                let from = source
+                    .path
+                    .clone()
+                    .or_else(|| source.query.clone())
+                    .unwrap_or_default();
+                uc.record_lineage(
+                    vec![from],
+                    full,
+                    format!("ingestion:{}", ingestion.spec.name),
+                );
             }
         }
         Ok((rows, files, watermark))
@@ -326,13 +370,18 @@ impl Ingestions {
             }));
         };
         if let Some(info) = uc.get_table(&full).map_err(|e| e.to_string())? {
-            return info.storage_location.ok_or_else(|| format!("{full} has no location"));
+            return info
+                .storage_location
+                .ok_or_else(|| format!("{full} has no location"));
         }
         let info = uc
             .create_table(TableInfo {
                 name: destination.table.clone(),
                 catalog_name: destination.catalog.clone().unwrap_or_default(),
-                schema_name: destination.schema.clone().unwrap_or_else(|| "default".into()),
+                schema_name: destination
+                    .schema
+                    .clone()
+                    .unwrap_or_else(|| "default".into()),
                 columns: sample
                     .schema()
                     .fields()
@@ -346,12 +395,18 @@ impl Ingestions {
                     })
                     .collect(),
                 storage_location: destination.location.clone(),
-                table_type: if destination.location.is_some() { "EXTERNAL" } else { "MANAGED" }.into(),
+                table_type: if destination.location.is_some() {
+                    "EXTERNAL"
+                } else {
+                    "MANAGED"
+                }
+                .into(),
                 properties: BTreeMap::from([("ingestion.name".into(), spec.name.clone())]),
                 ..Default::default()
             })
             .map_err(|e| e.to_string())?;
-        info.storage_location.ok_or_else(|| format!("{full} has no location"))
+        info.storage_location
+            .ok_or_else(|| format!("{full} has no location"))
     }
 
     /// Run due, unpaused ingestions until `stop`.
@@ -360,7 +415,10 @@ impl Ingestions {
             let now = now_ms();
             for ingestion in self.list() {
                 let interval = ingestion.spec.trigger_interval_seconds as i64 * 1000;
-                if ingestion.paused || interval == 0 || now - ingestion.status.last_run_time < interval {
+                if ingestion.paused
+                    || interval == 0
+                    || now - ingestion.status.last_run_time < interval
+                {
                     continue;
                 }
                 let this = self.clone();
@@ -393,7 +451,9 @@ fn max_value(batches: &[RecordBatch], column: &str) -> Result<Option<String>, St
         let array = batch.column(index);
         for row in (0..array.len()).rev() {
             if array.is_valid(row) {
-                return array_value_to_string(array, row).map(Some).map_err(|e| e.to_string());
+                return array_value_to_string(array, row)
+                    .map(Some)
+                    .map_err(|e| e.to_string());
             }
         }
     }
@@ -416,25 +476,46 @@ pub fn router(ingestions: Ingestions) -> Router {
 async fn list_ingestions(State(i): State<Ingestions>) -> Json<Value> {
     Json(json!({"ingestions": i.list()}))
 }
-async fn create_ingestion(State(i): State<Ingestions>, Json(spec): Json<IngestionSpec>) -> Result<Json<Value>, IngestError> {
+async fn create_ingestion(
+    State(i): State<Ingestions>,
+    Json(spec): Json<IngestionSpec>,
+) -> Result<Json<Value>, IngestError> {
     Ok(Json(json!({"ingestion_id": i.create(spec)?})))
 }
-async fn get_ingestion(State(i): State<Ingestions>, UrlPath(id): UrlPath<String>) -> Result<Json<Ingestion>, IngestError> {
+async fn get_ingestion(
+    State(i): State<Ingestions>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<Ingestion>, IngestError> {
     i.get(&id).map(Json)
 }
-async fn delete_ingestion(State(i): State<Ingestions>, UrlPath(id): UrlPath<String>) -> Result<Json<Value>, IngestError> {
+async fn delete_ingestion(
+    State(i): State<Ingestions>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<Value>, IngestError> {
     i.delete(&id)?;
     Ok(Json(json!({})))
 }
-async fn run_ingestion(State(i): State<Ingestions>, UrlPath(id): UrlPath<String>) -> Result<Json<Value>, IngestError> {
-    let rows = i.run(&id).await.map_err(|e| IngestError(StatusCode::BAD_REQUEST, e))?;
+async fn run_ingestion(
+    State(i): State<Ingestions>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<Value>, IngestError> {
+    let rows = i
+        .run(&id)
+        .await
+        .map_err(|e| IngestError(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(json!({"rows_ingested": rows})))
 }
-async fn pause_ingestion(State(i): State<Ingestions>, UrlPath(id): UrlPath<String>) -> Result<Json<Value>, IngestError> {
+async fn pause_ingestion(
+    State(i): State<Ingestions>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<Value>, IngestError> {
     i.set_paused(&id, true)?;
     Ok(Json(json!({})))
 }
-async fn resume_ingestion(State(i): State<Ingestions>, UrlPath(id): UrlPath<String>) -> Result<Json<Value>, IngestError> {
+async fn resume_ingestion(
+    State(i): State<Ingestions>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<Value>, IngestError> {
     i.set_paused(&id, false)?;
     Ok(Json(json!({})))
 }

@@ -182,30 +182,6 @@ impl CountVectorizer {
         &self,
         documents: &[Vec<String>],
     ) -> Result<CountVectorizerModel, CountVectorizerError> {
-        if (self.min_df >= 1.0 && self.max_df >= 1.0) || (self.min_df < 1.0 && self.max_df < 1.0) {
-            if self.max_df < self.min_df {
-                return Err(CountVectorizerError::MaxDfLessThanMinDf {
-                    min_df: self.min_df,
-                    max_df: self.max_df,
-                });
-            }
-        }
-
-        let document_count = documents.len() as f64;
-        let min_df = if self.min_df < 1.0 {
-            self.min_df * document_count
-        } else {
-            self.min_df
-        };
-        let max_df = if self.max_df < 1.0 {
-            self.max_df * document_count
-        } else {
-            self.max_df
-        };
-        if max_df < min_df {
-            return Err(CountVectorizerError::MaxDfLessThanMinDf { min_df, max_df });
-        }
-
         let mut counts = HashMap::<String, (u64, u64)>::new();
         for document in documents {
             let mut seen = HashSet::<&str>::with_capacity(document.len());
@@ -222,6 +198,61 @@ impl CountVectorizer {
                         .ok_or(CountVectorizerError::CountOverflow)?;
                 }
             }
+        }
+        let document_count =
+            u64::try_from(documents.len()).map_err(|_| CountVectorizerError::CountOverflow)?;
+        let counts = counts
+            .into_iter()
+            .map(|(term, (term_frequency, document_frequency))| {
+                (term, term_frequency, document_frequency)
+            })
+            .collect::<Vec<_>>();
+        self.fit_from_counts(document_count, &counts)
+    }
+
+    /// Fits from mergeable per-term statistics, such as distributed partial
+    /// aggregations. Repeated terms are combined before Spark's `minDF`,
+    /// `maxDF`, and vocabulary ordering rules are applied.
+    pub fn fit_from_counts(
+        &self,
+        document_count: u64,
+        term_counts: &[(String, u64, u64)],
+    ) -> Result<CountVectorizerModel, CountVectorizerError> {
+        if (self.min_df >= 1.0 && self.max_df >= 1.0) || (self.min_df < 1.0 && self.max_df < 1.0) {
+            if self.max_df < self.min_df {
+                return Err(CountVectorizerError::MaxDfLessThanMinDf {
+                    min_df: self.min_df,
+                    max_df: self.max_df,
+                });
+            }
+        }
+
+        let document_count_f64 = document_count as f64;
+        let min_df = if self.min_df < 1.0 {
+            self.min_df * document_count_f64
+        } else {
+            self.min_df
+        };
+        let max_df = if self.max_df < 1.0 {
+            self.max_df * document_count_f64
+        } else {
+            self.max_df
+        };
+        if max_df < min_df {
+            return Err(CountVectorizerError::MaxDfLessThanMinDf { min_df, max_df });
+        }
+
+        let mut counts = HashMap::<String, (u64, u64)>::new();
+        for (term, term_frequency, document_frequency) in term_counts {
+            let counts = counts.entry(term.clone()).or_default();
+            counts.0 = counts
+                .0
+                .checked_add(*term_frequency)
+                .ok_or(CountVectorizerError::CountOverflow)?;
+            counts.1 = counts
+                .1
+                .checked_add(*document_frequency)
+                .ok_or(CountVectorizerError::CountOverflow)?;
         }
 
         let mut terms = counts
@@ -524,23 +555,29 @@ impl CountVectorizerModel {
     /// vector representation. `minTF` is measured against all document tokens,
     /// including tokens outside the fitted vocabulary, when less than one.
     pub fn transform(&self, document: &[String]) -> Result<MlVector, CountVectorizerError> {
+        let index = self.vocabulary.iter().enumerate().map(|(i, word)| (word.as_str(), i)).collect();
+        self.transform_indexed(document.iter().map(|token| Some(token.as_str())), document.len(), &index)
+    }
+
+    /// Transform nullable-token documents, building the vocabulary index once per batch.
+    /// Null tokens are unknown terms and still count toward relative minTF.
+    pub fn transform_nullable_batch(&self, documents: &[Vec<Option<String>>]) -> Result<Vec<MlVector>, CountVectorizerError> {
+        let index = self.vocabulary.iter().enumerate().map(|(i, word)| (word.as_str(), i)).collect();
+        documents.iter().map(|document| self.transform_indexed(document.iter().map(|token| token.as_deref()), document.len(), &index)).collect()
+    }
+
+    fn transform_indexed<'a>(&self, tokens: impl Iterator<Item = Option<&'a str>>, token_count: usize, word_to_index: &HashMap<&str, usize>) -> Result<MlVector, CountVectorizerError> {
         let vocabulary_size = self.vocabulary.len();
-        let word_to_index = self
-            .vocabulary
-            .iter()
-            .enumerate()
-            .map(|(index, word)| (word.as_str(), index))
-            .collect::<HashMap<_, _>>();
         let mut counts = HashMap::<usize, u64>::new();
-        for token in document {
-            if let Some(&index) = word_to_index.get(token.as_str()) {
+        for token in tokens.flatten() {
+            if let Some(&index) = word_to_index.get(token) {
                 let count = counts.entry(index).or_default();
                 *count = count
                     .checked_add(1)
                     .ok_or(CountVectorizerError::CountOverflow)?;
             }
         }
-        let token_count = document.len() as f64;
+        let token_count = token_count as f64;
         let effective_min_tf = if self.min_tf >= 1.0 {
             self.min_tf
         } else {

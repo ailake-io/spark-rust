@@ -308,9 +308,7 @@ pub(super) async fn execute(
     session: &ConnectSession,
     plan: &proto::GroupMap,
 ) -> Result<NativeQuery, ConnectError> {
-    if plan.is_map_groups_with_state.unwrap_or(false)
-        || plan.transform_with_state_info.is_some()
-    {
+    if plan.is_map_groups_with_state.unwrap_or(false) || plan.transform_with_state_info.is_some() {
         return execute_tws(session, plan).await;
     }
     if plan.initial_input.is_some() || plan.state_schema.is_some() {
@@ -630,9 +628,9 @@ async fn collect_group_rows(
             source_batches.push(batch.clone());
         }
         if key_index != partition_keys.len() {
-            return Err(ConnectError::UnsupportedPlan(
-                format!("{label} key projection did not align with input partition {partition_index}")
-            ));
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "{label} key projection did not align with input partition {partition_index}"
+            )));
         }
     }
 
@@ -648,14 +646,12 @@ pub(super) async fn execute_with_state(
             "applyInPandasWithState requires at least one grouping expression".into(),
         ));
     }
-    let input_relation = plan
-        .input
-        .as_deref()
-        .ok_or_else(|| ConnectError::UnsupportedPlan("ApplyInPandasWithState has no input relation".into()))?;
-    let function = plan
-        .func
-        .as_ref()
-        .ok_or_else(|| ConnectError::UnsupportedPlan("ApplyInPandasWithState has no inline function".into()))?;
+    let input_relation = plan.input.as_deref().ok_or_else(|| {
+        ConnectError::UnsupportedPlan("ApplyInPandasWithState has no input relation".into())
+    })?;
+    let function = plan.func.as_ref().ok_or_else(|| {
+        ConnectError::UnsupportedPlan("ApplyInPandasWithState has no inline function".into())
+    })?;
     let Some(proto::common_inline_user_defined_function::Function::PythonUdf(python)) =
         function.function.as_ref()
     else {
@@ -671,7 +667,8 @@ pub(super) async fn execute_with_state(
     }
     if !python.additional_includes.is_empty() {
         return Err(ConnectError::UnsupportedPlan(
-            "applyInPandasWithState additional_includes are not supported by the local worker".into(),
+            "applyInPandasWithState additional_includes are not supported by the local worker"
+                .into(),
         ));
     }
     if python.command.len() > MAX_COMMAND_BYTES {
@@ -1282,7 +1279,8 @@ async fn execute_tws(
     }
     if !plan.sorting_expressions.is_empty() {
         return Err(ConnectError::UnsupportedPlan(
-            "transformWithState sorting expressions are not supported by the local worker yet".into(),
+            "transformWithState sorting expressions are not supported by the local worker yet"
+                .into(),
         ));
     }
     if plan.grouping_expressions.is_empty() {
@@ -1403,11 +1401,8 @@ async fn execute_tws(
             )
             .await?;
             for group in initial_groups {
-                let batches = group_record_batches(
-                    &_initial_schema,
-                    &initial_batches,
-                    &group.rows,
-                )?;
+                let batches =
+                    group_record_batches(&_initial_schema, &initial_batches, &group.rows)?;
                 initial_by_key.insert(format!("{:?}", group.key.0), batches);
             }
         }
@@ -1428,9 +1423,9 @@ async fn execute_tws(
                                 .grouping_expressions
                                 .get(index)
                                 .and_then(|expr| match &expr.expr_type {
-                                    Some(proto::expression::ExprType::UnresolvedAttribute(attr)) => {
-                                        Some(attr.unparsed_identifier.clone())
-                                    }
+                                    Some(proto::expression::ExprType::UnresolvedAttribute(
+                                        attr,
+                                    )) => Some(attr.unparsed_identifier.clone()),
                                     _ => None,
                                 })
                                 .unwrap_or_default(),
@@ -1460,16 +1455,12 @@ async fn execute_tws(
             })?;
             snapshots
                 .get(&(query_context.clone(), fingerprint.clone()))
-                .map(|bytes| {
-                    bytes
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<String>()
-                })
+                .map(|bytes| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
         };
         let initial_ipc_b64 = match initial_by_key.get(&fingerprint) {
             Some(initial_batches) => {
-                let (ipc, _, _) = encode_group(&_initial_schema_for(&initial_batches), initial_batches)?;
+                let (ipc, _, _) =
+                    encode_group(&_initial_schema_for(&initial_batches), initial_batches)?;
                 Some(base64_encode(&ipc))
             }
             None => None,
@@ -1570,12 +1561,24 @@ fn base64_encode(data: &[u8]) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in data.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
         out.push(ALPHABET[(n >> 18) as usize & 63] as char);
         out.push(ALPHABET[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 { ALPHABET[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if chunk.len() > 2 { ALPHABET[n as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
     }
     out
 }

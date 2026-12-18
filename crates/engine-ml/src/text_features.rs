@@ -163,7 +163,8 @@ impl Tokenizer {
 /// Local sliding-window N-gram transformer over a sequence of strings.
 ///
 /// Spark's default is a bigram. Windows shorter than `n` produce no output;
-/// each output joins exactly `n` adjacent non-null tokens with one ASCII space.
+/// each output joins exactly `n` adjacent tokens with one ASCII space. Null
+/// string entries become the literal `null`, matching Scala's `mkString`.
 /// The DataFrame transformer and output metadata remain outside this core.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NGram {
@@ -282,12 +283,15 @@ impl NGram {
             .collect()
     }
 
-    /// Transform a nullable array, propagating a null array and ignoring null
-    /// tokens as Spark's NGram does.
+    /// Transform a nullable array, propagating a null array and stringifying
+    /// null entries as Spark's NGram does.
     pub fn transform_nullable(&self, input: Option<&[Option<String>]>) -> Option<Vec<String>> {
         input.map(|input| {
-            let non_null = input.iter().flatten().cloned().collect::<Vec<_>>();
-            self.transform(&non_null)
+            let tokens = input
+                .iter()
+                .map(|token| token.clone().unwrap_or_else(|| "null".to_owned()))
+                .collect::<Vec<_>>();
+            self.transform(&tokens)
         })
     }
 

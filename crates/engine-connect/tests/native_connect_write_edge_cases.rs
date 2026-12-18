@@ -14,7 +14,11 @@ async fn insert_returns_no_columns() {
         .await
         .expect("insert");
     // Spark returns an empty result, not DataFusion's `count: UInt64` row.
-    assert!(batches.iter().all(|b| b.num_columns() == 0 && b.num_rows() == 0));
+    assert!(
+        batches
+            .iter()
+            .all(|b| b.num_columns() == 0 && b.num_rows() == 0)
+    );
     let rows: usize = session
         .execute_sql("SELECT * FROM t_insert")
         .await

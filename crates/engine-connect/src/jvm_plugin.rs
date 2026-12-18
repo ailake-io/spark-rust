@@ -9,13 +9,13 @@
 use crate::plugin_proto::external_plugin_client::ExternalPluginClient;
 use crate::plugin_proto::{DescribeRequest, InvokeRequest};
 use datafusion::arrow::array::ArrayRef;
+use datafusion::arrow::array::{Array, BinaryArray, new_empty_array};
+use datafusion::arrow::compute::concat;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
-use datafusion::arrow::array::{Array, BinaryArray, new_empty_array};
-use datafusion::arrow::compute::concat;
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{
     Accumulator, AggregateUDFImpl, ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs,
@@ -54,7 +54,9 @@ fn start_bridge(endpoint: &str) -> Result<bool, String> {
     let Some(home) = std::env::var_os("SPARK_RUST_PLUGIN_HOME") else {
         return Ok(false);
     };
-    let mut started = STARTED_BRIDGE.lock().map_err(|_| "JVM bridge lock poisoned")?;
+    let mut started = STARTED_BRIDGE
+        .lock()
+        .map_err(|_| "JVM bridge lock poisoned")?;
     if let Some(child) = started.as_mut() {
         if child.try_wait().map_err(|e| e.to_string())?.is_none() {
             return Ok(true);
@@ -62,12 +64,23 @@ fn start_bridge(endpoint: &str) -> Result<bool, String> {
     }
     let script = std::path::Path::new(&home)
         .join("bin")
-        .join(if cfg!(windows) { "jvm-bridge.bat" } else { "jvm-bridge" });
-    let port = endpoint.rsplit(':').next().unwrap_or("15053").trim_end_matches('/');
+        .join(if cfg!(windows) {
+            "jvm-bridge.bat"
+        } else {
+            "jvm-bridge"
+        });
+    let port = endpoint
+        .rsplit(':')
+        .next()
+        .unwrap_or("15053")
+        .trim_end_matches('/');
     let child = std::process::Command::new(&script)
         .env("SPARK_RUST_PLUGIN_PORT", port)
         // JARs uploaded with spark.addArtifacts / ADD JAR.
-        .env("SPARK_RUST_PLUGIN_JAR_DIR", crate::server::artifact_dir().join("jars"))
+        .env(
+            "SPARK_RUST_PLUGIN_JAR_DIR",
+            crate::server::artifact_dir().join("jars"),
+        )
         .stdin(std::process::Stdio::null())
         .spawn()
         .map_err(|e| format!("cannot start JVM bridge {}: {e}", script.display()))?;
@@ -229,7 +242,13 @@ impl ScalarUDFImpl for JvmScalarUdfFunction {
         let schema = Arc::new(Schema::new(fields));
         let batch = RecordBatch::try_new(Arc::clone(&schema), arrays)?;
         let operation = format!("scalar_udf:{}", self.class_name);
-        let column = run_bridge_batch(&self.endpoint, &operation, &batch, Vec::new(), &self.output_type)?;
+        let column = run_bridge_batch(
+            &self.endpoint,
+            &operation,
+            &batch,
+            Vec::new(),
+            &self.output_type,
+        )?;
         Ok(ColumnarValue::Array(column))
     }
 }
@@ -240,7 +259,12 @@ fn plain_string_types(batch: &RecordBatch) -> Result<RecordBatch> {
         DataType::BinaryView | DataType::LargeBinary => Some(DataType::Binary),
         _ => None,
     };
-    if !batch.schema().fields().iter().any(|f| plain(f.data_type()).is_some()) {
+    if !batch
+        .schema()
+        .fields()
+        .iter()
+        .any(|f| plain(f.data_type()).is_some())
+    {
         return Ok(batch.clone());
     }
     let mut fields = Vec::new();
@@ -257,7 +281,10 @@ fn plain_string_types(batch: &RecordBatch) -> Result<RecordBatch> {
             }
         }
     }
-    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
+    Ok(RecordBatch::try_new(
+        Arc::new(Schema::new(fields)),
+        columns,
+    )?)
 }
 
 fn run_bridge_batch(
@@ -626,8 +653,15 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
         block[..key.len()].copy_from_slice(key);
     }
     let pad = |byte: u8| block.map(|b| b ^ byte);
-    let inner = Sha256::new().chain_update(pad(0x36)).chain_update(message).finalize();
-    Sha256::new().chain_update(pad(0x5c)).chain_update(inner).finalize().into()
+    let inner = Sha256::new()
+        .chain_update(pad(0x36))
+        .chain_update(message)
+        .finalize();
+    Sha256::new()
+        .chain_update(pad(0x5c))
+        .chain_update(inner)
+        .finalize()
+        .into()
 }
 
 /// `mac(32) | tag | len(a) u32 | a | b`; `None` without a cluster secret.
@@ -673,15 +707,27 @@ impl engine_cluster::UdfCodec for JvmUdfCodec {
     fn encode(&self, udf: &datafusion::logical_expr::ScalarUDF) -> Option<Vec<u8>> {
         let any: &dyn std::any::Any = udf.inner().as_ref();
         if let Some(java) = any.downcast_ref::<JvmScalarUdfFunction>() {
-            return pack(JAVA_TAG, java.class_name.as_bytes(), &type_bytes(&java.output_type).ok()?);
+            return pack(
+                JAVA_TAG,
+                java.class_name.as_bytes(),
+                &type_bytes(&java.output_type).ok()?,
+            );
         }
         if let Some(scala) = any.downcast_ref::<JvmScalaUdfFunction>() {
-            return pack(SCALA_TAG, &type_bytes(&scala.output_type).ok()?, &scala.payload);
+            return pack(
+                SCALA_TAG,
+                &type_bytes(&scala.output_type).ok()?,
+                &scala.payload,
+            );
         }
         None
     }
 
-    fn decode(&self, name: &str, payload: &[u8]) -> Option<Result<Arc<datafusion::logical_expr::ScalarUDF>>> {
+    fn decode(
+        &self,
+        name: &str,
+        payload: &[u8],
+    ) -> Option<Result<Arc<datafusion::logical_expr::ScalarUDF>>> {
         let ours = payload
             .get(32..)
             .is_some_and(|body| body.starts_with(JAVA_TAG) || body.starts_with(SCALA_TAG));
@@ -705,12 +751,14 @@ impl engine_cluster::UdfCodec for JvmUdfCodec {
             let udf = std::str::from_utf8(class)
                 .map_err(|e| DataFusionError::Internal(e.to_string()))
                 .and_then(|class| {
-                    Ok(datafusion::logical_expr::ScalarUDF::new_from_impl(JvmScalarUdfFunction::new(
-                        name.to_string(),
-                        class.to_string(),
-                        type_from_bytes(ty)?,
-                        endpoint.clone(),
-                    )))
+                    Ok(datafusion::logical_expr::ScalarUDF::new_from_impl(
+                        JvmScalarUdfFunction::new(
+                            name.to_string(),
+                            class.to_string(),
+                            type_from_bytes(ty)?,
+                            endpoint.clone(),
+                        ),
+                    ))
                 });
             return Some(build(udf));
         }
@@ -743,6 +791,9 @@ mod cluster_codec_tests {
     fn hmac_matches_rfc4231_case_2() {
         let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
         let hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(hex, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+        assert_eq!(
+            hex,
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
     }
 }

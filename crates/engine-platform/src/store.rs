@@ -3,8 +3,8 @@
 use std::io::Write;
 use std::path::PathBuf;
 
-use serde::de::DeserializeOwned;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 pub struct JsonFile<T> {
     path: PathBuf,

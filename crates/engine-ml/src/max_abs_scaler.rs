@@ -19,6 +19,7 @@ pub enum MaxAbsScalerError {
         actual: usize,
     },
     InvalidColumnName(&'static str),
+    InvalidStatistics,
     Vector(VectorError),
     Persistence(String),
 }
@@ -41,6 +42,7 @@ impl fmt::Display for MaxAbsScalerError {
             Self::InvalidColumnName(param) => {
                 write!(f, "MaxAbsScaler {param} must be a non-empty column name")
             }
+            Self::InvalidStatistics => write!(f, "MaxAbsScaler statistics are invalid"),
             Self::Vector(error) => write!(f, "MaxAbsScaler vector operation failed: {error}"),
             Self::Persistence(detail) => write!(f, "MaxAbsScaler persistence failed: {detail}"),
         }
@@ -135,6 +137,9 @@ impl MaxAbsScaler {
                 });
             }
             let mut observe = |index: usize, value: f64| {
+                if value.is_nan() {
+                    return;
+                }
                 if value != 0.0 {
                     nonzero_counts[index] += 1;
                     if maxima[index] < value {
@@ -170,6 +175,27 @@ impl MaxAbsScaler {
             })
             .collect();
 
+        Ok(MaxAbsScalerModel {
+            uid: crate::string_indexer::generate_ml_uid("MaxAbsScaler"),
+            max_abs,
+            input_col: self.input_col.clone(),
+            output_col: self.output_col.clone(),
+        })
+    }
+
+    /// Build a model from per-coordinate maxima reduced by a distributed query.
+    /// Missing coordinates are treated as all-zero dimensions, matching sparse
+    /// vector semantics in Spark's online summarizer.
+    pub fn fit_from_max_abs(
+        &self,
+        max_abs: Vec<f64>,
+    ) -> Result<MaxAbsScalerModel, MaxAbsScalerError> {
+        if max_abs.is_empty() {
+            return Err(MaxAbsScalerError::NoFeatures);
+        }
+        if max_abs.iter().any(|value| value.is_nan() || *value < 0.0) {
+            return Err(MaxAbsScalerError::InvalidStatistics);
+        }
         Ok(MaxAbsScalerModel {
             uid: crate::string_indexer::generate_ml_uid("MaxAbsScaler"),
             max_abs,

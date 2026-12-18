@@ -11,14 +11,19 @@
 //! diffing by row count; `foreachBatch`/`foreach` sinks are rejected.
 
 use super::{ConnectError, ConnectSession, encode_batches, proto};
-use datafusion::arrow::array::{ArrayRef, Float64Array, Int64Array, TimestampMicrosecondArray};
-use datafusion::arrow::compute::filter_record_batch;
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
+use datafusion::arrow::array::{ArrayRef, Int64Array, TimestampMicrosecondArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::ScalarValue;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use prost::Message;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::io::Cursor;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::Notify;
 
@@ -63,7 +68,9 @@ impl StreamingQueryHandle {
         }
     }
 
-    pub(crate) fn manager_instance(&self) -> proto::streaming_query_manager_command_result::StreamingQueryInstance {
+    pub(crate) fn manager_instance(
+        &self,
+    ) -> proto::streaming_query_manager_command_result::StreamingQueryInstance {
         proto::streaming_query_manager_command_result::StreamingQueryInstance {
             id: Some(self.instance_id()),
             name: self.name.clone(),
@@ -77,7 +84,10 @@ impl StreamingQueryHandle {
     }
 
     fn status_string(&self) -> String {
-        self.status.read().map(|g| g.clone()).unwrap_or_else(|_| "UNKNOWN".into())
+        self.status
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "UNKNOWN".into())
     }
 
     fn is_terminated(&self) -> bool {
@@ -117,6 +127,486 @@ enum SourceKind {
         root: Option<std::path::PathBuf>,
         last_version: Option<u64>,
     },
+}
+
+const STREAMING_CHECKPOINT_VERSION: u64 = 1;
+const MAX_STREAMING_CHECKPOINT_BYTES: u64 = 512 * 1024 * 1024;
+
+struct RestoredCheckpoint {
+    batch_id: u64,
+    dedup_state: HashMap<String, i64>,
+    accumulated_rows: Vec<RecordBatch>,
+    watermark_ms: Option<i64>,
+}
+
+struct StreamingCheckpoint {
+    // Keep the advisory OS lock alive for the entire query. Never unlink the
+    // lock file: replacing its inode would permit another writer to lock it.
+    _lock: std::fs::File,
+    directory: std::path::PathBuf,
+    state_path: std::path::PathBuf,
+    fingerprint: String,
+}
+
+impl StreamingCheckpoint {
+    fn new(location: &str, fingerprint: String) -> Result<Self, ConnectError> {
+        let path = local_checkpoint_path(location)?;
+        std::fs::create_dir_all(&path).map_err(|error| {
+            ConnectError::UnsupportedPlan(format!(
+                "cannot create local streaming checkpoint directory {}: {error}",
+                path.display()
+            ))
+        })?;
+        let directory = std::fs::canonicalize(&path).map_err(|error| {
+            ConnectError::UnsupportedPlan(format!(
+                "cannot resolve local streaming checkpoint directory {}: {error}",
+                path.display()
+            ))
+        })?;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(directory.join("_spark_rust_streaming_checkpoint.lock"))
+            .map_err(|error| checkpoint_error(format!("cannot open checkpoint lock: {error}")))?;
+        lock.try_lock().map_err(|error| {
+            checkpoint_error(format!(
+                "checkpointLocation {} is already in use or cannot be locked: {error}",
+                directory.display()
+            ))
+        })?;
+        Ok(Self {
+            _lock: lock,
+            state_path: directory.join("_spark_rust_streaming_checkpoint.json"),
+            directory,
+            fingerprint,
+        })
+    }
+
+    fn restore(&self, source: &mut SourceKind) -> Result<RestoredCheckpoint, ConnectError> {
+        if !self.state_path.exists() {
+            return Ok(RestoredCheckpoint {
+                batch_id: 0,
+                dedup_state: HashMap::new(),
+                accumulated_rows: Vec::new(),
+                watermark_ms: None,
+            });
+        }
+        let metadata = std::fs::metadata(&self.state_path).map_err(|error| {
+            ConnectError::UnsupportedPlan(format!(
+                "cannot inspect streaming checkpoint {}: {error}",
+                self.state_path.display()
+            ))
+        })?;
+        if metadata.len() > MAX_STREAMING_CHECKPOINT_BYTES {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "streaming checkpoint {} exceeds the {} byte limit",
+                self.state_path.display(),
+                MAX_STREAMING_CHECKPOINT_BYTES
+            )));
+        }
+        let bytes = std::fs::read(&self.state_path).map_err(|error| {
+            ConnectError::UnsupportedPlan(format!(
+                "cannot read streaming checkpoint {}: {error}",
+                self.state_path.display()
+            ))
+        })?;
+        let state: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+            ConnectError::UnsupportedPlan(format!(
+                "streaming checkpoint {} is invalid JSON: {error}",
+                self.state_path.display()
+            ))
+        })?;
+        let version = state.get("version").and_then(serde_json::Value::as_u64);
+        if version != Some(STREAMING_CHECKPOINT_VERSION) {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "unsupported streaming checkpoint version {version:?} in {}",
+                self.state_path.display()
+            )));
+        }
+        let fingerprint = state
+            .get("fingerprint")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if fingerprint != self.fingerprint {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "streaming checkpoint {} belongs to a different source, plan, or sink; use a new checkpointLocation",
+                self.state_path.display()
+            )));
+        }
+        restore_source_offset(
+            source,
+            state
+                .get("source")
+                .ok_or_else(|| checkpoint_error("checkpoint has no source offset"))?,
+        )?;
+        let dedup_state = state
+            .get("dedup_state")
+            .and_then(serde_json::Value::as_object)
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(key, value)| value.as_i64().map(|value| (key.clone(), value)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let accumulated_rows = match state
+            .get("accumulated_rows_ipc")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some(encoded) if !encoded.is_empty() => {
+                let ipc = BASE64.decode(encoded).map_err(|error| {
+                    checkpoint_error(format!("invalid accumulated-row encoding: {error}"))
+                })?;
+                let reader = StreamReader::try_new(Cursor::new(ipc), None)?;
+                reader.collect::<Result<Vec<_>, _>>()?
+            }
+            _ => Vec::new(),
+        };
+        Ok(RestoredCheckpoint {
+            batch_id: state
+                .get("batch_id")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| checkpoint_error("checkpoint has no valid batch_id"))?,
+            dedup_state,
+            accumulated_rows,
+            watermark_ms: state
+                .get("watermark_ms")
+                .and_then(serde_json::Value::as_i64),
+        })
+    }
+
+    fn save(
+        &self,
+        source: &SourceKind,
+        batch_id: u64,
+        dedup_state: &HashMap<String, i64>,
+        accumulated_rows: &[RecordBatch],
+        watermark_ms: Option<i64>,
+    ) -> Result<(), ConnectError> {
+        let accumulated_rows_ipc = if accumulated_rows.is_empty() {
+            String::new()
+        } else {
+            let ipc = encode_batches(&accumulated_rows[0].schema(), accumulated_rows)?;
+            BASE64.encode(ipc)
+        };
+        let state = serde_json::json!({
+            "version": STREAMING_CHECKPOINT_VERSION,
+            "fingerprint": self.fingerprint,
+            "batch_id": batch_id,
+            "source": source_offset(source),
+            "dedup_state": dedup_state,
+            "accumulated_rows_ipc": accumulated_rows_ipc,
+            "watermark_ms": watermark_ms,
+        });
+        let bytes = serde_json::to_vec(&state).map_err(|error| {
+            checkpoint_error(format!("cannot serialize streaming checkpoint: {error}"))
+        })?;
+        if bytes.len() as u64 > MAX_STREAMING_CHECKPOINT_BYTES {
+            return Err(checkpoint_error(format!(
+                "streaming checkpoint exceeds the {MAX_STREAMING_CHECKPOINT_BYTES} byte limit"
+            )));
+        }
+        let temporary = self.directory.join(format!(
+            "._spark_rust_streaming_checkpoint.{}.tmp",
+            uuid::Uuid::new_v4()
+        ));
+        let write_result = (|| -> std::io::Result<()> {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            std::fs::rename(&temporary, &self.state_path)?;
+            std::fs::File::open(&self.directory)?.sync_all()?;
+            Ok(())
+        })();
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "cannot atomically save streaming checkpoint {}: {error}",
+                self.state_path.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn checkpoint_error(message: impl std::fmt::Display) -> ConnectError {
+    ConnectError::UnsupportedPlan(format!("streaming checkpoint error: {message}"))
+}
+
+pub(crate) fn local_checkpoint_path(location: &str) -> Result<std::path::PathBuf, ConnectError> {
+    let location = location.trim();
+    if location.is_empty() {
+        return Err(checkpoint_error("checkpointLocation cannot be empty"));
+    }
+    let path = if let Some(uri_path) = location.strip_prefix("file://") {
+        let uri_path = uri_path.strip_prefix("localhost/").unwrap_or(uri_path);
+        if !uri_path.starts_with('/') {
+            return Err(checkpoint_error(
+                "file checkpointLocation must use an absolute local path",
+            ));
+        }
+        std::path::PathBuf::from(uri_path)
+    } else {
+        if location.contains("://") {
+            return Err(checkpoint_error(format!(
+                "checkpointLocation scheme is unsupported without Hadoop; use a local path or file:// URI, got {location:?}"
+            )));
+        }
+        std::path::PathBuf::from(location)
+    };
+    Ok(path)
+}
+
+fn source_offset(source: &SourceKind) -> serde_json::Value {
+    match source {
+        SourceKind::Rate { generated, .. } => {
+            serde_json::json!({"kind": "rate", "generated": generated})
+        }
+        SourceKind::Files { seen, .. } => {
+            let mut seen: Vec<_> = seen
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect();
+            seen.sort();
+            serde_json::json!({"kind": "files", "seen": seen})
+        }
+        SourceKind::TableSnapshot { emitted, .. } => {
+            serde_json::json!({"kind": "table", "emitted": emitted})
+        }
+        SourceKind::Cdc { last_version, .. } => {
+            serde_json::json!({"kind": "cdc", "last_version": last_version})
+        }
+    }
+}
+
+fn restore_source_offset(
+    source: &mut SourceKind,
+    value: &serde_json::Value,
+) -> Result<(), ConnectError> {
+    let kind = value
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    match (source, kind) {
+        (SourceKind::Rate { generated, .. }, "rate") => {
+            *generated = value
+                .get("generated")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| checkpoint_error("invalid rate source offset"))?;
+        }
+        (SourceKind::Files { seen, .. }, "files") => {
+            let paths = value
+                .get("seen")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| checkpoint_error("invalid file source offset"))?;
+            for path in paths {
+                let path = path
+                    .as_str()
+                    .ok_or_else(|| checkpoint_error("invalid path in file source offset"))?;
+                seen.insert(std::path::PathBuf::from(path));
+            }
+        }
+        (SourceKind::TableSnapshot { emitted, .. }, "table") => {
+            *emitted = value
+                .get("emitted")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|value| usize::try_from(value).ok())
+                .ok_or_else(|| checkpoint_error("invalid table source offset"))?;
+        }
+        (SourceKind::Cdc { last_version, .. }, "cdc") => {
+            *last_version = value
+                .get("last_version")
+                .and_then(serde_json::Value::as_u64);
+        }
+        _ => {
+            return Err(checkpoint_error(format!(
+                "checkpoint source kind {kind:?} does not match the current source"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn checkpoint_fingerprint(
+    source: &SourceKind,
+    input_relation: &proto::Relation,
+    sink_format: &str,
+    output_mode: &str,
+    query_name: &str,
+    sink_path: &str,
+    table_name: &Option<String>,
+    options: &HashMap<String, String>,
+    partitioning: &[String],
+    clustering: &[String],
+    foreach_batch: &Option<(Vec<u8>, String)>,
+    foreach_writer: &Option<(Vec<u8>, String)>,
+) -> String {
+    let sorted_options = |options: &HashMap<String, String>| {
+        let mut entries: Vec<_> = options
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        entries.sort_by(|left, right| left.0.cmp(&right.0));
+        entries
+    };
+    let source_identity = match source {
+        SourceKind::Rate {
+            rows_per_second, ..
+        } => serde_json::json!({"kind": "rate", "rows_per_second": rows_per_second}),
+        SourceKind::Files {
+            format,
+            options,
+            paths,
+            schema,
+            ..
+        } => {
+            let mut paths = paths.clone();
+            paths.sort();
+            serde_json::json!({
+                "kind": "files",
+                "format": format,
+                "options": sorted_options(options),
+                "paths": paths,
+                "schema": schema,
+            })
+        }
+        SourceKind::TableSnapshot { relation, .. } => {
+            let table_options = match &relation.rel_type {
+                Some(proto::relation::RelType::Read(read)) => match &read.read_type {
+                    Some(proto::read::ReadType::NamedTable(table)) => {
+                        sorted_options(&table.options)
+                    }
+                    _ => Vec::new(),
+                },
+                _ => Vec::new(),
+            };
+            let mut normalized = relation.clone();
+            normalize_relation_for_checkpoint(&mut normalized);
+            serde_json::json!({
+                "kind": "table",
+                "relation": BASE64.encode(normalized.encode_to_vec()),
+                "options": table_options,
+            })
+        }
+        SourceKind::Cdc {
+            identifier,
+            options,
+            ..
+        } => serde_json::json!({
+            "kind": "cdc",
+            "identifier": identifier,
+            "options": sorted_options(options),
+        }),
+    };
+    let mut normalized_relation = input_relation.clone();
+    normalize_relation_for_checkpoint(&mut normalized_relation);
+    let batch_signature = foreach_batch
+        .as_ref()
+        .map(|(command, python_ver)| (BASE64.encode(Sha256::digest(command)), python_ver));
+    let writer_signature = foreach_writer
+        .as_ref()
+        .map(|(command, python_ver)| (BASE64.encode(Sha256::digest(command)), python_ver));
+    let sink_options = sorted_options(options);
+    let identity = serde_json::json!({
+        "source": source_identity,
+        "plan": BASE64.encode(normalized_relation.encode_to_vec()),
+        "sink_format": sink_format,
+        "output_mode": output_mode,
+        "query_name": query_name,
+        "sink_path": sink_path,
+        "table_name": table_name,
+        "sink_options": sink_options,
+        "partitioning": partitioning,
+        "clustering": clustering,
+        "foreach_batch": batch_signature,
+        "foreach_writer": writer_signature,
+    });
+    let mut hasher = Sha256::new();
+    hasher.update(identity.to_string().as_bytes());
+    BASE64.encode(hasher.finalize())
+}
+
+fn normalize_relation_for_checkpoint(relation: &mut proto::Relation) {
+    relation.common = None;
+    match &mut relation.rel_type {
+        Some(proto::relation::RelType::Read(read)) => match &mut read.read_type {
+            Some(proto::read::ReadType::DataSource(source)) if read.is_streaming => {
+                // The source options are included in the sorted source identity above.
+                source.options.clear();
+            }
+            Some(proto::read::ReadType::NamedTable(table)) if read.is_streaming => {
+                table.options.clear();
+            }
+            _ => {}
+        },
+        Some(proto::relation::RelType::RelationChanges(changes)) if changes.is_streaming => {
+            changes.options.clear();
+        }
+        Some(proto::relation::RelType::Project(plan)) => {
+            if let Some(input) = &mut plan.input {
+                normalize_relation_for_checkpoint(input);
+            }
+        }
+        Some(proto::relation::RelType::Filter(plan)) => {
+            if let Some(input) = &mut plan.input {
+                normalize_relation_for_checkpoint(input);
+            }
+        }
+        Some(proto::relation::RelType::Aggregate(plan)) => {
+            if let Some(input) = &mut plan.input {
+                normalize_relation_for_checkpoint(input);
+            }
+        }
+        Some(proto::relation::RelType::Join(plan)) => {
+            if let Some(input) = &mut plan.left {
+                normalize_relation_for_checkpoint(input);
+            }
+            if let Some(input) = &mut plan.right {
+                normalize_relation_for_checkpoint(input);
+            }
+        }
+        Some(proto::relation::RelType::Sort(plan)) => {
+            if let Some(input) = &mut plan.input {
+                normalize_relation_for_checkpoint(input);
+            }
+        }
+        Some(proto::relation::RelType::Limit(plan)) => {
+            if let Some(input) = &mut plan.input {
+                normalize_relation_for_checkpoint(input);
+            }
+        }
+        Some(proto::relation::RelType::WithWatermark(plan)) => {
+            if let Some(input) = &mut plan.input {
+                normalize_relation_for_checkpoint(input);
+            }
+        }
+        Some(proto::relation::RelType::Deduplicate(plan)) => {
+            if let Some(input) = &mut plan.input {
+                normalize_relation_for_checkpoint(input);
+            }
+        }
+        Some(proto::relation::RelType::Hint(plan)) => {
+            if let Some(input) = &mut plan.input {
+                normalize_relation_for_checkpoint(input);
+            }
+        }
+        Some(proto::relation::RelType::GroupMap(plan)) => {
+            if let Some(input) = &mut plan.input {
+                normalize_relation_for_checkpoint(input);
+            }
+        }
+        Some(proto::relation::RelType::SubqueryAlias(plan)) => {
+            if let Some(input) = &mut plan.input {
+                normalize_relation_for_checkpoint(input);
+            }
+        }
+        _ => {}
+    }
 }
 
 struct WatermarkSpec {
@@ -175,7 +665,10 @@ pub(crate) fn contains_streaming(rel: &proto::Relation) -> bool {
 fn parse_spark_duration(text: &str) -> Result<Duration, ConnectError> {
     let trimmed = text.trim();
     // ISO-8601 subset produced by Java Duration.toString: PT#H#M#S(.f)
-    if let Some(rest) = trimmed.strip_prefix("PT").or_else(|| trimmed.strip_prefix("P")) {
+    if let Some(rest) = trimmed
+        .strip_prefix("PT")
+        .or_else(|| trimmed.strip_prefix("P"))
+    {
         let mut total = Duration::ZERO;
         let mut current = String::new();
         let mut in_time = trimmed.starts_with("PT");
@@ -226,7 +719,7 @@ fn parse_spark_duration(text: &str) -> Result<Duration, ConnectError> {
         other => {
             return Err(ConnectError::UnsupportedPlan(format!(
                 "unsupported duration unit {other:?} in {text:?}"
-            )))
+            )));
         }
     };
     Ok(factor.mul_f64(value.max(0.0)))
@@ -234,45 +727,43 @@ fn parse_spark_duration(text: &str) -> Result<Duration, ConnectError> {
 
 fn detect_source(rel: &proto::Relation) -> Option<SourceKind> {
     match &rel.rel_type {
-        Some(proto::relation::RelType::Read(read)) if read.is_streaming => {
-            match &read.read_type {
-                Some(proto::read::ReadType::DataSource(source)) => {
-                    let format = source
-                        .format
-                        .as_deref()
-                        .unwrap_or("parquet")
-                        .to_ascii_lowercase();
-                    if format == "rate" {
-                        let rows_per_second = source
-                            .options
-                            .iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case("rowsPerSecond"))
-                            .and_then(|(_, v)| v.parse::<f64>().ok())
-                            .unwrap_or(1.0);
-                        Some(SourceKind::Rate {
-                            rows_per_second,
-                            start: std::time::Instant::now(),
-                            generated: 0,
-                        })
-                    } else if format == "memory" {
-                        None
-                    } else {
-                        Some(SourceKind::Files {
-                            format,
-                            options: source.options.clone(),
-                            paths: source.paths.clone(),
-                            schema: source.schema.clone(),
-                            seen: HashSet::new(),
-                        })
-                    }
+        Some(proto::relation::RelType::Read(read)) if read.is_streaming => match &read.read_type {
+            Some(proto::read::ReadType::DataSource(source)) => {
+                let format = source
+                    .format
+                    .as_deref()
+                    .unwrap_or("parquet")
+                    .to_ascii_lowercase();
+                if format == "rate" {
+                    let rows_per_second = source
+                        .options
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("rowsPerSecond"))
+                        .and_then(|(_, v)| v.parse::<f64>().ok())
+                        .unwrap_or(1.0);
+                    Some(SourceKind::Rate {
+                        rows_per_second,
+                        start: std::time::Instant::now(),
+                        generated: 0,
+                    })
+                } else if format == "memory" {
+                    None
+                } else {
+                    Some(SourceKind::Files {
+                        format,
+                        options: source.options.clone(),
+                        paths: source.paths.clone(),
+                        schema: source.schema.clone(),
+                        seen: HashSet::new(),
+                    })
                 }
-                Some(proto::read::ReadType::NamedTable(_)) => Some(SourceKind::TableSnapshot {
-                    relation: rel.clone(),
-                    emitted: 0,
-                }),
-                _ => None,
             }
-        }
+            Some(proto::read::ReadType::NamedTable(_)) => Some(SourceKind::TableSnapshot {
+                relation: rel.clone(),
+                emitted: 0,
+            }),
+            _ => None,
+        },
         Some(proto::relation::RelType::RelationChanges(changes)) if changes.is_streaming => {
             Some(SourceKind::Cdc {
                 identifier: changes.unparsed_identifier.clone(),
@@ -330,39 +821,74 @@ fn rewrite_source(
         }
         Some(proto::relation::RelType::Project(p)) => {
             if let Some(input) = &p.input {
-                p.input = Some(Box::new(rewrite_source(input, replacement, watermark, dedup)));
+                p.input = Some(Box::new(rewrite_source(
+                    input,
+                    replacement,
+                    watermark,
+                    dedup,
+                )));
             }
         }
         Some(proto::relation::RelType::Filter(f)) => {
             if let Some(input) = &f.input {
-                f.input = Some(Box::new(rewrite_source(input, replacement, watermark, dedup)));
+                f.input = Some(Box::new(rewrite_source(
+                    input,
+                    replacement,
+                    watermark,
+                    dedup,
+                )));
             }
         }
         Some(proto::relation::RelType::Aggregate(a)) => {
             if let Some(input) = &a.input {
-                a.input = Some(Box::new(rewrite_source(input, replacement, watermark, dedup)));
+                a.input = Some(Box::new(rewrite_source(
+                    input,
+                    replacement,
+                    watermark,
+                    dedup,
+                )));
             }
         }
         Some(proto::relation::RelType::Join(j)) => {
             if let Some(left) = &j.left {
                 let left = left.clone();
-                j.left = Some(Box::new(rewrite_source(&left, replacement, watermark, dedup)));
+                j.left = Some(Box::new(rewrite_source(
+                    &left,
+                    replacement,
+                    watermark,
+                    dedup,
+                )));
             }
             if let Some(right) = &j.right {
                 let right = right.clone();
-                j.right = Some(Box::new(rewrite_source(&right, replacement, watermark, dedup)));
+                j.right = Some(Box::new(rewrite_source(
+                    &right,
+                    replacement,
+                    watermark,
+                    dedup,
+                )));
             }
         }
         Some(proto::relation::RelType::Sort(s)) => {
             if let Some(input) = &s.input {
                 let input = input.clone();
-                s.input = Some(Box::new(rewrite_source(&input, replacement, watermark, dedup)));
+                s.input = Some(Box::new(rewrite_source(
+                    &input,
+                    replacement,
+                    watermark,
+                    dedup,
+                )));
             }
         }
         Some(proto::relation::RelType::Limit(l)) => {
             if let Some(input) = &l.input {
                 let input = input.clone();
-                l.input = Some(Box::new(rewrite_source(&input, replacement, watermark, dedup)));
+                l.input = Some(Box::new(rewrite_source(
+                    &input,
+                    replacement,
+                    watermark,
+                    dedup,
+                )));
             }
         }
         Some(proto::relation::RelType::WithWatermark(w)) => {
@@ -396,19 +922,34 @@ fn rewrite_source(
         Some(proto::relation::RelType::Hint(h)) => {
             if let Some(input) = &h.input {
                 let input = input.clone();
-                h.input = Some(Box::new(rewrite_source(&input, replacement, watermark, dedup)));
+                h.input = Some(Box::new(rewrite_source(
+                    &input,
+                    replacement,
+                    watermark,
+                    dedup,
+                )));
             }
         }
         Some(proto::relation::RelType::GroupMap(g)) => {
             if let Some(input) = &g.input {
                 let input = input.clone();
-                g.input = Some(Box::new(rewrite_source(&input, replacement, watermark, dedup)));
+                g.input = Some(Box::new(rewrite_source(
+                    &input,
+                    replacement,
+                    watermark,
+                    dedup,
+                )));
             }
         }
         Some(proto::relation::RelType::SubqueryAlias(a)) => {
             if let Some(input) = &a.input {
                 let input = input.clone();
-                a.input = Some(Box::new(rewrite_source(&input, replacement, watermark, dedup)));
+                a.input = Some(Box::new(rewrite_source(
+                    &input,
+                    replacement,
+                    watermark,
+                    dedup,
+                )));
             }
         }
         _ => {}
@@ -434,7 +975,9 @@ fn collect_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            if path.file_name().is_some_and(|n| n == "_delta_log" || n == ".spark" || n.to_string_lossy().starts_with('.')) {
+            if path.file_name().is_some_and(|n| {
+                n == "_delta_log" || n == ".spark" || n.to_string_lossy().starts_with('.')
+            }) {
                 continue;
             }
             collect_files(&path, out);
@@ -464,18 +1007,24 @@ impl ConnectSession {
         &self,
         start: &proto::WriteStreamOperationStart,
     ) -> Result<proto::WriteStreamOperationStartResult, ConnectError> {
-        let foreach_batch = start.foreach_batch.as_ref().and_then(|f| match &f.function {
-            Some(proto::streaming_foreach_function::Function::PythonFunction(py)) => {
-                Some((py.command.clone(), py.python_ver.clone()))
-            }
-            _ => None,
-        });
-        let foreach_writer = start.foreach_writer.as_ref().and_then(|f| match &f.function {
-            Some(proto::streaming_foreach_function::Function::PythonFunction(py)) => {
-                Some((py.command.clone(), py.python_ver.clone()))
-            }
-            _ => None,
-        });
+        let foreach_batch = start
+            .foreach_batch
+            .as_ref()
+            .and_then(|f| match &f.function {
+                Some(proto::streaming_foreach_function::Function::PythonFunction(py)) => {
+                    Some((py.command.clone(), py.python_ver.clone()))
+                }
+                _ => None,
+            });
+        let foreach_writer = start
+            .foreach_writer
+            .as_ref()
+            .and_then(|f| match &f.function {
+                Some(proto::streaming_foreach_function::Function::PythonFunction(py)) => {
+                    Some((py.command.clone(), py.python_ver.clone()))
+                }
+                _ => None,
+            });
         if (start.foreach_batch.is_some() && foreach_batch.is_none())
             || (start.foreach_writer.is_some() && foreach_writer.is_none())
         {
@@ -487,7 +1036,7 @@ impl ConnectSession {
         let input = start.input.as_ref().ok_or_else(|| {
             ConnectError::UnsupportedPlan("streaming query has no input relation".into())
         })?;
-        let source = detect_source(input).ok_or_else(|| {
+        let mut source = detect_source(input).ok_or_else(|| {
             ConnectError::UnsupportedPlan(
                 "streaming input has no supported streaming source (rate, file, or table snapshot; streaming reads must set is_streaming)"
                     .into(),
@@ -527,9 +1076,7 @@ impl ConnectSession {
             }
             Some(proto::write_stream_operation_start::Trigger::AvailableNow(_))
             | Some(proto::write_stream_operation_start::Trigger::Once(_)) => None,
-            Some(
-                proto::write_stream_operation_start::Trigger::ContinuousCheckpointInterval(_),
-            )
+            Some(proto::write_stream_operation_start::Trigger::ContinuousCheckpointInterval(_))
             | Some(proto::write_stream_operation_start::Trigger::RealTimeBatchDuration(_))
             | None => None,
         };
@@ -540,6 +1087,47 @@ impl ConnectSession {
                     | proto::write_stream_operation_start::Trigger::Once(_)
             )
         );
+        let query_name = start.query_name.clone();
+        let output_mode = if start.output_mode.is_empty() {
+            "append".to_string()
+        } else {
+            start.output_mode.clone()
+        };
+        let mut options = start.options.clone();
+        let checkpoint_keys: Vec<_> = options
+            .keys()
+            .filter(|key| key.eq_ignore_ascii_case("checkpointLocation"))
+            .cloned()
+            .collect();
+        let checkpoint_location = checkpoint_keys
+            .into_iter()
+            .find_map(|key| options.remove(&key));
+        let partitioning = start.partitioning_column_names.clone();
+        let clustering = start.clustering_column_names.clone();
+        let checkpoint = if let Some(location) = checkpoint_location {
+            let fingerprint = checkpoint_fingerprint(
+                &source,
+                input,
+                &sink_format,
+                &output_mode,
+                &query_name,
+                &sink_path_text,
+                &sink_table_name,
+                &options,
+                &partitioning,
+                &clustering,
+                &foreach_batch,
+                &foreach_writer,
+            );
+            Some(StreamingCheckpoint::new(&location, fingerprint)?)
+        } else {
+            None
+        };
+        let restored = if let Some(checkpoint) = &checkpoint {
+            Some(checkpoint.restore(&mut source)?)
+        } else {
+            None
+        };
         let id = uuid::Uuid::new_v4().to_string();
         let run_id = uuid::Uuid::new_v4().to_string();
         let name = if start.query_name.is_empty() {
@@ -547,23 +1135,20 @@ impl ConnectSession {
         } else {
             Some(start.query_name.clone())
         };
-        let handle = Arc::new(StreamingQueryHandle::new(id.clone(), run_id.clone(), name.clone()));
+        let handle = Arc::new(StreamingQueryHandle::new(
+            id.clone(),
+            run_id.clone(),
+            name.clone(),
+        ));
         self.streaming_queries
             .write()
-            .map_err(|_| ConnectError::UnsupportedPlan("streaming registry lock is poisoned".into()))?
+            .map_err(|_| {
+                ConnectError::UnsupportedPlan("streaming registry lock is poisoned".into())
+            })?
             .insert(id.clone(), handle.clone());
         let session = self.clone();
-        let query_name = start.query_name.clone();
-        let output_mode = if start.output_mode.is_empty() {
-            "append".to_string()
-        } else {
-            start.output_mode.clone()
-        };
         let sink_path = sink_path_text;
         let table_name = sink_table_name;
-        let partitioning = start.partitioning_column_names.clone();
-        let clustering = start.clustering_column_names.clone();
-        let options = start.options.clone();
         let input_relation = input.clone();
         let loop_handle = handle.clone();
         let result_instance_id = handle.instance_id();
@@ -583,6 +1168,8 @@ impl ConnectSession {
                 options,
                 trigger_interval,
                 available_now,
+                checkpoint,
+                restored,
                 foreach_batch,
                 foreach_writer,
             )
@@ -606,7 +1193,9 @@ impl ConnectSession {
         let handle = self
             .streaming_queries
             .read()
-            .map_err(|_| ConnectError::UnsupportedPlan("streaming registry lock is poisoned".into()))?
+            .map_err(|_| {
+                ConnectError::UnsupportedPlan("streaming registry lock is poisoned".into())
+            })?
             .get(&query_id.id)
             .cloned()
             .ok_or_else(|| {
@@ -634,11 +1223,17 @@ impl ConnectSession {
                     .ok()
                     .flatten()
                     .unwrap_or_default();
-                Some(proto::streaming_query_command_result::ResultType::RecentProgress(
-                    proto::streaming_query_command_result::RecentProgressResult {
-                        recent_progress_json: if last.is_empty() { Vec::new() } else { vec![last] },
-                    },
-                ))
+                Some(
+                    proto::streaming_query_command_result::ResultType::RecentProgress(
+                        proto::streaming_query_command_result::RecentProgressResult {
+                            recent_progress_json: if last.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![last]
+                            },
+                        },
+                    ),
+                )
             }
             Some(proto::streaming_query_command::Command::RecentProgress(_)) => {
                 let recent = handle
@@ -646,11 +1241,13 @@ impl ConnectSession {
                     .read()
                     .map(|p| p.clone())
                     .unwrap_or_default();
-                Some(proto::streaming_query_command_result::ResultType::RecentProgress(
-                    proto::streaming_query_command_result::RecentProgressResult {
-                        recent_progress_json: recent,
-                    },
-                ))
+                Some(
+                    proto::streaming_query_command_result::ResultType::RecentProgress(
+                        proto::streaming_query_command_result::RecentProgressResult {
+                            recent_progress_json: recent,
+                        },
+                    ),
+                )
             }
             Some(proto::streaming_query_command::Command::Stop(_)) => {
                 handle.stopped.store(true, Ordering::SeqCst);
@@ -675,30 +1272,43 @@ impl ConnectSession {
                 let _ = explain;
                 Some(proto::streaming_query_command_result::ResultType::Explain(
                     proto::streaming_query_command_result::ExplainResult {
-                        result: format!("StreamingQuery(id={}, runId={})", handle.id, handle.run_id),
+                        result: format!(
+                            "StreamingQuery(id={}, runId={})",
+                            handle.id, handle.run_id
+                        ),
                     },
                 ))
             }
             Some(proto::streaming_query_command::Command::Exception(_)) => {
                 let (exception_message, error_class, stack_trace) =
                     match handle.exception.read().ok().and_then(|g| g.clone()) {
-                        Some(message) => (Some(message.clone()), Some("org.apache.spark.sql.ConnectException".to_string()), Some(message)),
+                        Some(message) => (
+                            Some(message.clone()),
+                            Some("org.apache.spark.sql.ConnectException".to_string()),
+                            Some(message),
+                        ),
                         None => (None, None, None),
                     };
-                Some(proto::streaming_query_command_result::ResultType::Exception(
-                    proto::streaming_query_command_result::ExceptionResult {
-                        exception_message,
-                        error_class,
-                        stack_trace,
-                    },
-                ))
+                Some(
+                    proto::streaming_query_command_result::ResultType::Exception(
+                        proto::streaming_query_command_result::ExceptionResult {
+                            exception_message,
+                            error_class,
+                            stack_trace,
+                        },
+                    ),
+                )
             }
             Some(proto::streaming_query_command::Command::AwaitTermination(await_termination)) => {
                 let timeout_ms = await_termination.timeout_ms;
                 let terminated = wait_terminated(&handle, timeout_ms).await;
-                Some(proto::streaming_query_command_result::ResultType::AwaitTermination(
-                    proto::streaming_query_command_result::AwaitTerminationResult { terminated },
-                ))
+                Some(
+                    proto::streaming_query_command_result::ResultType::AwaitTermination(
+                        proto::streaming_query_command_result::AwaitTerminationResult {
+                            terminated,
+                        },
+                    ),
+                )
             }
             _ => None,
         };
@@ -830,16 +1440,28 @@ async fn run_streaming_loop(
     options: HashMap<String, String>,
     trigger_interval: Option<Duration>,
     available_now: bool,
+    checkpoint: Option<StreamingCheckpoint>,
+    restored: Option<RestoredCheckpoint>,
     foreach_batch: Option<(Vec<u8>, String)>,
     foreach_writer: Option<(Vec<u8>, String)>,
 ) {
     if let Ok(mut guard) = session.current_tws_query_id.lock() {
         *guard = Some(handle.id.clone());
     }
-    let mut batch_id: u64 = 0;
-    let mut accumulated_rows: Vec<RecordBatch> = Vec::new();
-    let mut accumulated_output: Vec<RecordBatch> = Vec::new();
-    let mut dedup_state: HashMap<String, i64> = HashMap::new();
+    let restored = restored.unwrap_or(RestoredCheckpoint {
+        batch_id: 0,
+        dedup_state: HashMap::new(),
+        accumulated_rows: Vec::new(),
+        watermark_ms: None,
+    });
+    let mut batch_id = restored.batch_id;
+    let mut accumulated_rows = restored.accumulated_rows;
+    let mut dedup_state = restored.dedup_state;
+    let mut checkpoint_watermark_ms = restored.watermark_ms;
+    if let Ok(mut guard) = session.current_tws_watermark_ms.lock() {
+        *guard = checkpoint_watermark_ms;
+    }
+    handle.cycles_completed.store(batch_id, Ordering::SeqCst);
     let complete_mode = output_mode.eq_ignore_ascii_case("complete");
     let interval = trigger_interval.unwrap_or(Duration::from_millis(500));
     let result: Result<(), ConnectError> = async {
@@ -863,21 +1485,28 @@ async fn run_streaming_loop(
                                     ScalarValue::try_from_array(batch.column(idx), row)
                                 {
                                     let ms = match scalar {
-                                        ScalarValue::TimestampMicrosecond(Some(v), _) => Some(v / 1000),
+                                        ScalarValue::TimestampMicrosecond(Some(v), _) => {
+                                            Some(v / 1000)
+                                        }
                                         ScalarValue::TimestampMillisecond(Some(v), _) => Some(v),
                                         ScalarValue::TimestampSecond(Some(v), _) => Some(v * 1000),
-                                        ScalarValue::TimestampNanosecond(Some(v), _) => Some(v / 1_000_000),
+                                        ScalarValue::TimestampNanosecond(Some(v), _) => {
+                                            Some(v / 1_000_000)
+                                        }
                                         _ => None,
                                     };
                                     if let Some(ms) = ms {
-                                        max_event_ms = Some(max_event_ms.map_or(ms, |cur| cur.max(ms)));
+                                        max_event_ms =
+                                            Some(max_event_ms.map_or(ms, |cur| cur.max(ms)));
                                     }
                                 }
                             }
                         }
                     }
+                    checkpoint_watermark_ms =
+                        max_event_ms.map(|max_ms| max_ms - spec.delay.as_millis() as i64);
                     if let Ok(mut guard) = session.current_tws_watermark_ms.lock() {
-                        *guard = max_event_ms.map(|max_ms| max_ms - spec.delay.as_millis() as i64);
+                        *guard = checkpoint_watermark_ms;
                     }
                 }
                 let filtered = apply_watermark_dedup(
@@ -886,6 +1515,39 @@ async fn run_streaming_loop(
                     dedup.as_ref(),
                     &mut dedup_state,
                 )?;
+                let append_batch_committed = checkpoint.as_ref().is_some_and(|checkpoint| {
+                    if let Some(output_root) = local_partitioned_file_batch_output_root(
+                        Some(&checkpoint.fingerprint),
+                        &output_mode,
+                        &sink_format,
+                        &sink_path,
+                        &table_name,
+                        &partitioning,
+                        &clustering,
+                        &options,
+                    ) {
+                        local_partitioned_file_batch_is_committed(
+                            &checkpoint.fingerprint,
+                            &output_root,
+                            batch_id,
+                        )
+                    } else {
+                        local_file_batch_output_path(
+                            Some(&checkpoint.fingerprint),
+                            &output_mode,
+                            &sink_format,
+                            &sink_path,
+                            &table_name,
+                            &partitioning,
+                            &clustering,
+                            &options,
+                            batch_id,
+                        )
+                        .is_some_and(|path| {
+                            local_file_batch_is_committed(&checkpoint.fingerprint, &path, batch_id)
+                        })
+                    }
+                });
                 if complete_mode {
                     if let Ok(mut guard) = session.current_tws_replay.lock() {
                         *guard = true;
@@ -908,6 +1570,9 @@ async fn run_streaming_loop(
                         &foreach_batch,
                         &foreach_writer,
                         batch_id,
+                        checkpoint
+                            .as_ref()
+                            .map(|checkpoint| checkpoint.fingerprint.as_str()),
                     )
                     .await?;
                     if let Ok(mut guard) = session.current_tws_replay.lock() {
@@ -917,28 +1582,42 @@ async fn run_streaming_loop(
                     if let Ok(mut guard) = session.current_tws_replay.lock() {
                         *guard = false;
                     }
-                    let output = execute_remainder(&session, &input_relation, filtered).await?;
-                    write_sink(
-                        &session,
-                        &sink_format,
-                        &output_mode,
-                        &query_name,
-                        &sink_path,
-                        &table_name,
-                        &partitioning,
-                        &clustering,
-                        &options,
-                        output,
-                        false,
-                        &foreach_batch,
-                        &foreach_writer,
-                        batch_id,
-                    )
-                    .await?;
+                    if !append_batch_committed {
+                        let output = execute_remainder(&session, &input_relation, filtered).await?;
+                        write_sink(
+                            &session,
+                            &sink_format,
+                            &output_mode,
+                            &query_name,
+                            &sink_path,
+                            &table_name,
+                            &partitioning,
+                            &clustering,
+                            &options,
+                            output,
+                            false,
+                            &foreach_batch,
+                            &foreach_writer,
+                            batch_id,
+                            checkpoint
+                                .as_ref()
+                                .map(|checkpoint| checkpoint.fingerprint.as_str()),
+                        )
+                        .await?;
+                    }
                 }
                 batch_id += 1;
                 handle.cycles_completed.store(batch_id, Ordering::SeqCst);
                 handle.push_progress(progress_json(&handle, batch_id, input_rows_total));
+            }
+            if let Some(checkpoint) = &checkpoint {
+                checkpoint.save(
+                    &source,
+                    batch_id,
+                    &dedup_state,
+                    &accumulated_rows,
+                    checkpoint_watermark_ms,
+                )?;
             }
             if handle.stopped.load(Ordering::SeqCst) {
                 break;
@@ -972,6 +1651,8 @@ async fn run_streaming_loop(
     if let Ok(mut guard) = session.current_tws_query_id.lock() {
         *guard = None;
     }
+    // A caller observing termination must be able to reopen the checkpoint.
+    drop(checkpoint);
     handle.set_status("TERMINATED");
     handle.terminated.notify_waiters();
 }
@@ -1075,21 +1756,21 @@ fn apply_watermark_dedup(
         let event_index = watermark.and_then(|w| schema.index_of(&w.event_time_col).ok());
         let event_times: Vec<Option<i64>> = match event_index {
             Some(idx) => (0..batch.num_rows())
-                .map(|row| match ScalarValue::try_from_array(batch.column(idx), row) {
-                    Ok(ScalarValue::TimestampMicrosecond(Some(v), _)) => Some(v),
-                    Ok(ScalarValue::TimestampMillisecond(Some(v), _)) => Some(v * 1000),
-                    Ok(ScalarValue::TimestampSecond(Some(v), _)) => Some(v * 1_000_000),
-                    Ok(ScalarValue::TimestampNanosecond(Some(v), _)) => Some(v / 1000),
-                    _ => None,
-                })
+                .map(
+                    |row| match ScalarValue::try_from_array(batch.column(idx), row) {
+                        Ok(ScalarValue::TimestampMicrosecond(Some(v), _)) => Some(v),
+                        Ok(ScalarValue::TimestampMillisecond(Some(v), _)) => Some(v * 1000),
+                        Ok(ScalarValue::TimestampSecond(Some(v), _)) => Some(v * 1_000_000),
+                        Ok(ScalarValue::TimestampNanosecond(Some(v), _)) => Some(v / 1000),
+                        _ => None,
+                    },
+                )
                 .collect(),
             None => vec![None; batch.num_rows()],
         };
         let max_event = event_times.iter().flatten().copied().max();
         let watermark_micros = match (watermark, max_event) {
-            (Some(spec), Some(max_event)) => {
-                Some(max_event - spec.delay.as_micros() as i64)
-            }
+            (Some(spec), Some(max_event)) => Some(max_event - spec.delay.as_micros() as i64),
             _ => None,
         };
         let key_indices: Vec<usize> = match dedup {
@@ -1139,8 +1820,7 @@ fn apply_watermark_dedup(
         if keep.len() == batch.num_rows() {
             out.push(batch);
         } else if !keep.is_empty() {
-            let index_array =
-                datafusion::arrow::array::UInt32Array::from(keep);
+            let index_array = datafusion::arrow::array::UInt32Array::from(keep);
             let columns: Vec<ArrayRef> = batch
                 .columns()
                 .iter()
@@ -1149,7 +1829,10 @@ fn apply_watermark_dedup(
                         .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            out.push(RecordBatch::try_new(schema, columns).map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?);
+            out.push(
+                RecordBatch::try_new(schema, columns)
+                    .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?,
+            );
         }
     }
     Ok(out)
@@ -1176,13 +1859,11 @@ async fn collect_trigger(
             let schema = rate_schema();
             let timestamps: Vec<i64> = (0..count)
                 .map(|i| {
-                    let offset_micros =
-                        ((base + i) as f64 / *rows_per_second * 1_000_000.0) as i64;
-                    let start_micros =
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_micros() as i64)
-                            .unwrap_or(0);
+                    let offset_micros = ((base + i) as f64 / *rows_per_second * 1_000_000.0) as i64;
+                    let start_micros = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_micros() as i64)
+                        .unwrap_or(0);
                     start_micros + offset_micros
                 })
                 .collect();
@@ -1214,10 +1895,7 @@ async fn collect_trigger(
                 }
             }
             files.sort();
-            let fresh: Vec<_> = files
-                .into_iter()
-                .filter(|f| !seen.contains(f))
-                .collect();
+            let fresh: Vec<_> = files.into_iter().filter(|f| !seen.contains(f)).collect();
             if fresh.is_empty() {
                 return Ok((Vec::new(), true));
             }
@@ -1229,9 +1907,7 @@ async fn collect_trigger(
                         format,
                         &file.to_string_lossy(),
                         options,
-                        schema
-                            .as_deref()
-                            .filter(|text| !text.trim().is_empty()),
+                        schema.as_deref().filter(|text| !text.trim().is_empty()),
                     )
                     .await?;
                 batches.extend(query.collect().await.map_err(ConnectError::Sql)?);
@@ -1241,7 +1917,10 @@ async fn collect_trigger(
         SourceKind::TableSnapshot { relation, emitted } => {
             let query = session.plan_relation(relation).await?;
             let schema = query.arrow_schema();
-            let all_batches = query.collect().await.map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?;
+            let all_batches = query
+                .collect()
+                .await
+                .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?;
             let batch = datafusion::arrow::compute::concat_batches(&schema, &all_batches)
                 .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?;
             let total = batch.num_rows();
@@ -1290,10 +1969,12 @@ async fn execute_remainder(
     let schema = batches[0].schema();
     let local = proto::Relation {
         common: None,
-        rel_type: Some(proto::relation::RelType::LocalRelation(proto::LocalRelation {
-            data: Some(encode_batches(&schema, &batches)?),
-            schema: None,
-        })),
+        rel_type: Some(proto::relation::RelType::LocalRelation(
+            proto::LocalRelation {
+                data: Some(encode_batches(&schema, &batches)?),
+                schema: None,
+            },
+        )),
     };
     let mut watermark = None;
     let mut dedup = None;
@@ -1323,6 +2004,7 @@ async fn write_sink(
     foreach_batch: &Option<(Vec<u8>, String)>,
     foreach_writer: &Option<(Vec<u8>, String)>,
     batch_id: u64,
+    checkpoint_fingerprint: Option<&str>,
 ) -> Result<(), ConnectError> {
     if batches.is_empty() {
         return Ok(());
@@ -1332,6 +2014,50 @@ async fn write_sink(
     }
     if let Some((command, python_ver)) = foreach_writer {
         return run_foreach_worker(command, python_ver, false, batch_id, &batches).await;
+    }
+    if let Some(output_root) = local_partitioned_file_batch_output_root(
+        checkpoint_fingerprint,
+        _output_mode,
+        sink_format,
+        sink_path,
+        table_name,
+        partitioning,
+        clustering,
+        options,
+    ) {
+        return write_checkpointed_local_partitioned_file_batch(
+            session,
+            sink_format,
+            &output_root,
+            partitioning,
+            options,
+            batches,
+            batch_id,
+            checkpoint_fingerprint.expect("partitioned path requires a checkpoint fingerprint"),
+        )
+        .await;
+    }
+    if let Some(output_path) = local_file_batch_output_path(
+        checkpoint_fingerprint,
+        _output_mode,
+        sink_format,
+        sink_path,
+        table_name,
+        partitioning,
+        clustering,
+        options,
+        batch_id,
+    ) {
+        return write_checkpointed_local_file_batch(
+            session,
+            sink_format,
+            &output_path,
+            options,
+            batches,
+            batch_id,
+            checkpoint_fingerprint.expect("path requires a checkpoint fingerprint"),
+        )
+        .await;
     }
     match sink_format {
         "memory" => {
@@ -1343,10 +2069,7 @@ async fn write_sink(
             // Accumulate across triggers by re-registering the union:
             // read existing temp table batches if present.
             let existing: Vec<RecordBatch> = match session.sql.table(query_name).await {
-                Ok(existing_query) => existing_query
-                    .collect()
-                    .await
-                    .unwrap_or_default(),
+                Ok(existing_query) => existing_query.collect().await.unwrap_or_default(),
                 Err(_) => Vec::new(),
             };
             let mut all = if replace { Vec::new() } else { existing };
@@ -1374,10 +2097,12 @@ async fn write_sink(
             let schema = batches[0].schema();
             let local = proto::Relation {
                 common: None,
-                rel_type: Some(proto::relation::RelType::LocalRelation(proto::LocalRelation {
-                    data: Some(encode_batches(&schema, &batches)?),
-                    schema: None,
-                })),
+                rel_type: Some(proto::relation::RelType::LocalRelation(
+                    proto::LocalRelation {
+                        data: Some(encode_batches(&schema, &batches)?),
+                        schema: None,
+                    },
+                )),
             };
             let write = proto::WriteOperation {
                 input: Some(local),
@@ -1385,7 +2110,8 @@ async fn write_sink(
                 save_type: Some(proto::write_operation::SaveType::Table(
                     proto::write_operation::SaveTable {
                         table_name: table.to_string(),
-                        save_method: proto::write_operation::save_table::TableSaveMethod::SaveAsTable as i32,
+                        save_method:
+                            proto::write_operation::save_table::TableSaveMethod::SaveAsTable as i32,
                     },
                 )),
                 mode: if replace {
@@ -1418,10 +2144,12 @@ async fn write_sink(
             let schema = batches[0].schema();
             let local = proto::Relation {
                 common: None,
-                rel_type: Some(proto::relation::RelType::LocalRelation(proto::LocalRelation {
-                    data: Some(encode_batches(&schema, &batches)?),
-                    schema: None,
-                })),
+                rel_type: Some(proto::relation::RelType::LocalRelation(
+                    proto::LocalRelation {
+                        data: Some(encode_batches(&schema, &batches)?),
+                        schema: None,
+                    },
+                )),
             };
             let write = proto::WriteOperation {
                 input: Some(local),
@@ -1440,6 +2168,730 @@ async fn write_sink(
             session.execute_write_operation(&write).await
         }
     }
+}
+
+fn local_file_batch_output_path(
+    checkpoint_fingerprint: Option<&str>,
+    output_mode: &str,
+    sink_format: &str,
+    sink_path: &str,
+    table_name: &Option<String>,
+    partitioning: &[String],
+    clustering: &[String],
+    options: &HashMap<String, String>,
+    batch_id: u64,
+) -> Option<std::path::PathBuf> {
+    let fingerprint = checkpoint_fingerprint?;
+    if !output_mode.eq_ignore_ascii_case("append")
+        || table_name.is_some()
+        || !partitioning.is_empty()
+        || !clustering.is_empty()
+    {
+        return None;
+    }
+    let format = sink_format.to_ascii_lowercase();
+    let extension = match format.as_str() {
+        "parquet" if options.is_empty() => "parquet",
+        "csv" => "csv",
+        "json" if options.is_empty() => "json",
+        "orc" if options.is_empty() => "orc",
+        "text" => {
+            if options.keys().any(|key| {
+                !key.eq_ignore_ascii_case("compression") && !key.eq_ignore_ascii_case("lineSep")
+            }) {
+                return None;
+            }
+            let compressed = options.iter().any(|(key, value)| {
+                key.eq_ignore_ascii_case("compression")
+                    && (value.eq_ignore_ascii_case("gzip")
+                        || value.eq_ignore_ascii_case("gzipcodec"))
+            });
+            if compressed { "txt.gz" } else { "txt" }
+        }
+        _ => return None,
+    };
+    let sink_path = if sink_path.is_empty() {
+        options
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("path"))
+            .map(|(_, value)| value.as_str())?
+    } else {
+        sink_path
+    };
+    let local_path = sink_path.strip_prefix("file://").unwrap_or(sink_path);
+    if local_path.is_empty() || local_path.contains("://") {
+        return None;
+    }
+    let stream_key = URL_SAFE_NO_PAD.encode(Sha256::digest(fingerprint.as_bytes()));
+    Some(std::path::Path::new(local_path).join(format!(
+        "part-spark-rust-{stream_key}-{batch_id:020}.{extension}"
+    )))
+}
+
+fn local_partitioned_file_batch_output_root(
+    checkpoint_fingerprint: Option<&str>,
+    output_mode: &str,
+    sink_format: &str,
+    sink_path: &str,
+    table_name: &Option<String>,
+    partitioning: &[String],
+    clustering: &[String],
+    options: &HashMap<String, String>,
+) -> Option<std::path::PathBuf> {
+    if checkpoint_fingerprint.is_none() {
+        return None;
+    }
+    if !output_mode.eq_ignore_ascii_case("append")
+        || table_name.is_some()
+        || partitioning.is_empty()
+        || !clustering.is_empty()
+    {
+        return None;
+    }
+    match sink_format.to_ascii_lowercase().as_str() {
+        "parquet" | "json" if options.is_empty() => {}
+        "csv" => {
+            super::csv_writer_options(options).ok()?;
+        }
+        // The native ORC and text writers currently reject partition columns.
+        _ => return None,
+    }
+    let sink_path = if sink_path.is_empty() {
+        options
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("path"))
+            .map(|(_, value)| value.as_str())?
+    } else {
+        sink_path
+    };
+    let local_path = sink_path.strip_prefix("file://").unwrap_or(sink_path);
+    if local_path.is_empty() || local_path.contains("://") {
+        return None;
+    }
+    Some(std::path::PathBuf::from(local_path))
+}
+
+fn partitioned_file_batch_commit_marker(
+    checkpoint_fingerprint: &str,
+    output_root: &std::path::Path,
+    batch_id: u64,
+) -> std::path::PathBuf {
+    let stream_key = URL_SAFE_NO_PAD.encode(Sha256::digest(checkpoint_fingerprint.as_bytes()));
+    output_root
+        .join("_spark_rust_stream_commits")
+        .join(stream_key)
+        .join(format!("{batch_id:020}.json"))
+}
+
+fn local_partitioned_file_batch_is_committed(
+    checkpoint_fingerprint: &str,
+    output_root: &std::path::Path,
+    batch_id: u64,
+) -> bool {
+    let marker =
+        partitioned_file_batch_commit_marker(checkpoint_fingerprint, output_root, batch_id);
+    let Ok(bytes) = std::fs::read(marker) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    if value.get("version").and_then(serde_json::Value::as_u64) != Some(1)
+        || value.get("fingerprint").and_then(serde_json::Value::as_str)
+            != Some(checkpoint_fingerprint)
+        || value.get("batch_id").and_then(serde_json::Value::as_u64) != Some(batch_id)
+    {
+        return false;
+    }
+    value
+        .get("outputs")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|outputs| {
+            outputs.iter().all(|output| {
+                let Some(relative) = output.as_str() else {
+                    return false;
+                };
+                let relative = std::path::Path::new(relative);
+                if relative.is_absolute()
+                    || relative
+                        .components()
+                        .any(|component| matches!(component, std::path::Component::ParentDir))
+                {
+                    return false;
+                }
+                output_root.join(relative).is_file()
+            })
+        })
+}
+
+async fn write_checkpointed_local_partitioned_file_batch(
+    session: &ConnectSession,
+    sink_format: &str,
+    output_root: &std::path::Path,
+    partitioning: &[String],
+    options: &HashMap<String, String>,
+    batches: Vec<RecordBatch>,
+    batch_id: u64,
+    checkpoint_fingerprint: &str,
+) -> Result<(), ConnectError> {
+    if local_partitioned_file_batch_is_committed(checkpoint_fingerprint, output_root, batch_id) {
+        return Ok(());
+    }
+    let parent = output_root
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|error| {
+        ConnectError::UnsupportedPlan(format!(
+            "cannot create parent of streaming output {}: {error}",
+            output_root.display()
+        ))
+    })?;
+    std::fs::create_dir_all(output_root).map_err(|error| {
+        ConnectError::UnsupportedPlan(format!(
+            "cannot create partitioned streaming output {}: {error}",
+            output_root.display()
+        ))
+    })?;
+    let stream_key = URL_SAFE_NO_PAD.encode(Sha256::digest(checkpoint_fingerprint.as_bytes()));
+    let staging_root = parent.join(format!(
+        ".spark-rust-stream-{stream_key}-{batch_id:020}.partitioned.staging"
+    ));
+    if staging_root.exists() {
+        std::fs::remove_dir_all(&staging_root).map_err(|error| {
+            ConnectError::UnsupportedPlan(format!(
+                "cannot remove incomplete partitioned streaming batch {}: {error}",
+                staging_root.display()
+            ))
+        })?;
+    }
+    let schema = batches[0].schema();
+    let local = proto::Relation {
+        common: None,
+        rel_type: Some(proto::relation::RelType::LocalRelation(
+            proto::LocalRelation {
+                data: Some(encode_batches(&schema, &batches)?),
+                schema: None,
+            },
+        )),
+    };
+    let write = proto::WriteOperation {
+        input: Some(local),
+        source: Some(sink_format.to_string()),
+        save_type: Some(proto::write_operation::SaveType::Path(
+            staging_root.to_string_lossy().into_owned(),
+        )),
+        mode: proto::write_operation::SaveMode::Append as i32,
+        partitioning_columns: partitioning.to_vec(),
+        options: options.clone(),
+        ..Default::default()
+    };
+    if let Err(error) = session.execute_write_operation(&write).await {
+        let _ = std::fs::remove_dir_all(&staging_root);
+        return Err(error);
+    }
+    let mut staged_files = Vec::new();
+    collect_partitioned_stream_files(&staging_root, &staging_root, &mut staged_files)?;
+    staged_files.sort();
+    let mut published_relatives = Vec::with_capacity(staged_files.len());
+    for (index, staged_file) in staged_files.iter().enumerate() {
+        let relative = staged_file.strip_prefix(&staging_root).map_err(|error| {
+            ConnectError::UnsupportedPlan(format!(
+                "partitioned streaming staging path escaped its root: {error}"
+            ))
+        })?;
+        if relative.is_absolute()
+            || relative
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return Err(ConnectError::UnsupportedPlan(
+                "partitioned streaming writer produced a path outside its staging directory".into(),
+            ));
+        }
+        let relative_parent = relative
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new(""));
+        let extension = staged_file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.rsplit_once('.').map(|(_, extension)| extension))
+            .unwrap_or("data");
+        let filename =
+            format!("part-spark-rust-{stream_key}-{batch_id:020}-{index:05}.{extension}");
+        let output_relative = relative_parent.join(filename);
+        let destination = output_root.join(&output_relative);
+        if let Some(directory) = destination.parent() {
+            std::fs::create_dir_all(directory).map_err(|error| {
+                ConnectError::UnsupportedPlan(format!(
+                    "cannot create partition directory {}: {error}",
+                    directory.display()
+                ))
+            })?;
+        }
+        std::fs::File::open(staged_file)
+            .and_then(|file| file.sync_all())
+            .map_err(|error| {
+                ConnectError::UnsupportedPlan(format!(
+                    "cannot sync staged partitioned streaming file {}: {error}",
+                    staged_file.display()
+                ))
+            })?;
+        std::fs::rename(staged_file, &destination).map_err(|error| {
+            ConnectError::UnsupportedPlan(format!(
+                "cannot atomically publish partitioned streaming file {}: {error}",
+                destination.display()
+            ))
+        })?;
+        if let Some(directory) = destination.parent() {
+            std::fs::File::open(directory)
+                .and_then(|directory| directory.sync_all())
+                .map_err(|error| {
+                    ConnectError::UnsupportedPlan(format!(
+                        "cannot sync partition directory {}: {error}",
+                        directory.display()
+                    ))
+                })?;
+        }
+        published_relatives.push(output_relative.to_string_lossy().into_owned());
+    }
+    remove_stale_partitioned_batch_files(
+        output_root,
+        &format!("part-spark-rust-{stream_key}-{batch_id:020}-"),
+        &published_relatives,
+    )?;
+    let success_marker = output_root.join("_SUCCESS");
+    if !success_marker.exists() {
+        std::fs::File::create(&success_marker)
+            .and_then(|file| file.sync_all())
+            .map_err(|error| {
+                ConnectError::UnsupportedPlan(format!(
+                    "cannot create partitioned streaming success marker: {error}"
+                ))
+            })?;
+    }
+    std::fs::File::open(output_root)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| {
+            ConnectError::UnsupportedPlan(format!(
+                "cannot sync partitioned streaming output {}: {error}",
+                output_root.display()
+            ))
+        })?;
+    write_partitioned_file_batch_commit_marker(
+        checkpoint_fingerprint,
+        output_root,
+        batch_id,
+        &published_relatives,
+    )?;
+    let _ = std::fs::remove_dir_all(&staging_root);
+    Ok(())
+}
+
+fn collect_partitioned_stream_files(
+    root: &std::path::Path,
+    directory: &std::path::Path,
+    files: &mut Vec<std::path::PathBuf>,
+) -> Result<(), ConnectError> {
+    let entries = std::fs::read_dir(directory).map_err(|error| {
+        ConnectError::UnsupportedPlan(format!(
+            "cannot list partitioned streaming directory {}: {error}",
+            directory.display()
+        ))
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            ConnectError::UnsupportedPlan(format!(
+                "cannot read partitioned streaming directory {}: {error}",
+                directory.display()
+            ))
+        })?;
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|error| {
+            ConnectError::UnsupportedPlan(format!(
+                "cannot inspect staged streaming path {}: {error}",
+                path.display()
+            ))
+        })?;
+        if file_type.is_dir() {
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with('_') || name.starts_with('.'))
+            {
+                continue;
+            }
+            collect_partitioned_stream_files(root, &path, files)?;
+        } else if file_type.is_file()
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| !name.starts_with('_') && !name.starts_with('.'))
+        {
+            if !path.starts_with(root) {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "staged streaming path escaped {}",
+                    root.display()
+                )));
+            }
+            files.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn remove_stale_partitioned_batch_files(
+    output_root: &std::path::Path,
+    prefix: &str,
+    keep: &[String],
+) -> Result<(), ConnectError> {
+    let mut files = Vec::new();
+    collect_partitioned_stream_files(output_root, output_root, &mut files)?;
+    for file in files {
+        let Some(name) = file.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name.starts_with(prefix) {
+            let relative = file.strip_prefix(output_root).map_err(|error| {
+                ConnectError::UnsupportedPlan(format!(
+                    "cannot resolve partition output path: {error}"
+                ))
+            })?;
+            if !keep
+                .iter()
+                .any(|path| std::path::Path::new(path) == relative)
+            {
+                std::fs::remove_file(&file).map_err(|error| {
+                    ConnectError::UnsupportedPlan(format!(
+                        "cannot remove stale streaming batch file {}: {error}",
+                        file.display()
+                    ))
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_partitioned_file_batch_commit_marker(
+    checkpoint_fingerprint: &str,
+    output_root: &std::path::Path,
+    batch_id: u64,
+    outputs: &[String],
+) -> Result<(), ConnectError> {
+    let marker =
+        partitioned_file_batch_commit_marker(checkpoint_fingerprint, output_root, batch_id);
+    let marker_dir = marker.parent().expect("marker path includes parent");
+    std::fs::create_dir_all(marker_dir).map_err(|error| {
+        ConnectError::UnsupportedPlan(format!(
+            "cannot create partitioned streaming commit directory {}: {error}",
+            marker_dir.display()
+        ))
+    })?;
+    let bytes = serde_json::to_vec(&serde_json::json!({
+        "version": 1,
+        "fingerprint": checkpoint_fingerprint,
+        "batch_id": batch_id,
+        "outputs": outputs,
+    }))
+    .map_err(|error| {
+        ConnectError::UnsupportedPlan(format!(
+            "cannot encode partitioned streaming commit marker: {error}"
+        ))
+    })?;
+    let temporary = marker_dir.join(format!(".batch-{}.{}.tmp", batch_id, uuid::Uuid::new_v4()));
+    let result = (|| -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&temporary, &marker)?;
+        std::fs::File::open(marker_dir)?.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "cannot persist partitioned streaming commit marker {}: {error}",
+            marker.display()
+        )));
+    }
+    Ok(())
+}
+
+async fn write_checkpointed_local_file_batch(
+    session: &ConnectSession,
+    sink_format: &str,
+    output_path: &std::path::Path,
+    options: &HashMap<String, String>,
+    batches: Vec<RecordBatch>,
+    batch_id: u64,
+    checkpoint_fingerprint: &str,
+) -> Result<(), ConnectError> {
+    if local_file_batch_is_committed(checkpoint_fingerprint, output_path, batch_id) {
+        return Ok(());
+    }
+    let output_dir = output_path.parent().ok_or_else(|| {
+        ConnectError::UnsupportedPlan("streaming sink path must have a parent directory".into())
+    })?;
+    std::fs::create_dir_all(output_dir).map_err(|error| {
+        ConnectError::UnsupportedPlan(format!(
+            "cannot create streaming sink directory {}: {error}",
+            output_dir.display()
+        ))
+    })?;
+    let stream_key = URL_SAFE_NO_PAD.encode(Sha256::digest(checkpoint_fingerprint.as_bytes()));
+    let stem = format!(".spark-rust-stream-{stream_key}-{batch_id:020}.staging");
+    let local_relation = proto::Relation {
+        common: None,
+        rel_type: Some(proto::relation::RelType::LocalRelation(
+            proto::LocalRelation {
+                data: Some(encode_batches(&batches[0].schema(), &batches)?),
+                schema: None,
+            },
+        )),
+    };
+    let result: Result<std::path::PathBuf, ConnectError> = async {
+        let query = session.plan_relation(&local_relation).await?;
+        let format = sink_format.to_ascii_lowercase();
+        if format == "text" {
+            let staging_dir = output_dir.join(&stem);
+            if staging_dir.exists() {
+                std::fs::remove_dir_all(&staging_dir).map_err(|error| {
+                    ConnectError::UnsupportedPlan(format!(
+                        "cannot remove incomplete streaming text batch {}: {error}",
+                        staging_dir.display()
+                    ))
+                })?;
+            }
+            let line_sep = options
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("lineSep"))
+                .map(|(_, value)| value.as_str())
+                .unwrap_or("\n");
+            let compression = options
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("compression"))
+                .map(|(_, value)| value.as_str());
+            query
+                .write_text_with_options(&staging_dir.to_string_lossy(), line_sep, compression)
+                .await?;
+            let file_name = output_path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("part.txt");
+            let extension = if file_name.ends_with(".txt.gz") {
+                "txt.gz"
+            } else {
+                "txt"
+            };
+            let staged_file = staging_dir.join(format!("part-00000.{extension}"));
+            if !staged_file.is_file() {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "streaming text writer did not create {}",
+                    staged_file.display()
+                )));
+            }
+            Ok(staged_file)
+        } else {
+            let extension = output_path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .and_then(|value| value.rsplit_once('.').map(|(_, extension)| extension))
+                .unwrap_or("data");
+            let staging_file = output_dir.join(format!("{stem}.{extension}"));
+            if staging_file.exists() {
+                std::fs::remove_file(&staging_file).map_err(|error| {
+                    ConnectError::UnsupportedPlan(format!(
+                        "cannot remove incomplete streaming batch {}: {error}",
+                        staging_file.display()
+                    ))
+                })?;
+            }
+            match format.as_str() {
+                "parquet" | "csv" | "json" => {
+                    let csv_options = if format == "csv" {
+                        Some(super::csv_writer_options(options)?)
+                    } else {
+                        None
+                    };
+                    query
+                        .write_single_file_to_path_with_options(
+                            &format,
+                            &staging_file.to_string_lossy(),
+                            csv_options,
+                        )
+                        .await?;
+                }
+                "orc" => {
+                    query.write_orc(&staging_file.to_string_lossy()).await?;
+                }
+                _ => unreachable!("format checked before selecting transactional sink"),
+            }
+            if !staging_file.is_file() {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "streaming {format} writer did not create {}",
+                    staging_file.display()
+                )));
+            }
+            Ok(staging_file)
+        }
+    }
+    .await;
+    let staged_file = match result {
+        Ok(path) => path,
+        Err(error) => {
+            let _ = std::fs::remove_file(output_dir.join(format!("{stem}.parquet")));
+            let _ = std::fs::remove_file(output_dir.join(format!("{stem}.csv")));
+            let _ = std::fs::remove_file(output_dir.join(format!("{stem}.json")));
+            let _ = std::fs::remove_file(output_dir.join(format!("{stem}.orc")));
+            let _ = std::fs::remove_dir_all(output_dir.join(&stem));
+            return Err(error);
+        }
+    };
+    if local_file_batch_is_committed(checkpoint_fingerprint, output_path, batch_id) {
+        let _ = std::fs::remove_file(&staged_file);
+        let _ = std::fs::remove_dir_all(output_dir.join(&stem));
+        return Ok(());
+    }
+    let sync_result = std::fs::File::open(&staged_file).and_then(|file| file.sync_all());
+    if let Err(error) = sync_result {
+        let _ = std::fs::remove_file(&staged_file);
+        let _ = std::fs::remove_dir_all(output_dir.join(&stem));
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "cannot sync staged streaming batch {}: {error}",
+            staged_file.display()
+        )));
+    }
+    if output_path.exists() {
+        std::fs::remove_file(output_path).map_err(|error| {
+            ConnectError::UnsupportedPlan(format!(
+                "cannot replace uncommitted streaming batch {}: {error}",
+                output_path.display()
+            ))
+        })?;
+    }
+    std::fs::rename(&staged_file, output_path).map_err(|error| {
+        ConnectError::UnsupportedPlan(format!(
+            "cannot atomically publish streaming batch {}: {error}",
+            output_path.display()
+        ))
+    })?;
+    let success_marker = output_dir.join("_SUCCESS");
+    if !success_marker.exists() {
+        std::fs::File::create(&success_marker)
+            .and_then(|file| file.sync_all())
+            .map_err(|error| {
+                ConnectError::UnsupportedPlan(format!(
+                    "cannot create streaming success marker in {}: {error}",
+                    output_dir.display()
+                ))
+            })?;
+    }
+    std::fs::File::open(output_dir)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| {
+            ConnectError::UnsupportedPlan(format!(
+                "cannot sync streaming sink directory {}: {error}",
+                output_dir.display()
+            ))
+        })?;
+    write_local_file_batch_commit_marker(checkpoint_fingerprint, output_path, batch_id)?;
+    let _ = std::fs::remove_dir_all(output_dir.join(&stem));
+    Ok(())
+}
+
+fn local_file_batch_commit_marker(
+    checkpoint_fingerprint: &str,
+    output_path: &std::path::Path,
+    batch_id: u64,
+) -> Option<std::path::PathBuf> {
+    let output_dir = output_path.parent()?;
+    let stream_key = URL_SAFE_NO_PAD.encode(Sha256::digest(checkpoint_fingerprint.as_bytes()));
+    Some(
+        output_dir
+            .join("_spark_rust_stream_commits")
+            .join(stream_key)
+            .join(format!("{batch_id:020}.json")),
+    )
+}
+
+fn local_file_batch_is_committed(
+    checkpoint_fingerprint: &str,
+    output_path: &std::path::Path,
+    batch_id: u64,
+) -> bool {
+    if !output_path.is_file() {
+        return false;
+    }
+    let Some(marker) =
+        local_file_batch_commit_marker(checkpoint_fingerprint, output_path, batch_id)
+    else {
+        return false;
+    };
+    let Ok(bytes) = std::fs::read(marker) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    value.get("version").and_then(serde_json::Value::as_u64) == Some(1)
+        && value.get("fingerprint").and_then(serde_json::Value::as_str)
+            == Some(checkpoint_fingerprint)
+        && value.get("batch_id").and_then(serde_json::Value::as_u64) == Some(batch_id)
+        && value.get("output").and_then(serde_json::Value::as_str)
+            == output_path.file_name().and_then(|value| value.to_str())
+}
+
+fn write_local_file_batch_commit_marker(
+    checkpoint_fingerprint: &str,
+    output_path: &std::path::Path,
+    batch_id: u64,
+) -> Result<(), ConnectError> {
+    let marker = local_file_batch_commit_marker(checkpoint_fingerprint, output_path, batch_id)
+        .ok_or_else(|| ConnectError::UnsupportedPlan("streaming sink path has no parent".into()))?;
+    let marker_dir = marker.parent().expect("marker path includes parent");
+    std::fs::create_dir_all(marker_dir).map_err(|error| {
+        ConnectError::UnsupportedPlan(format!(
+            "cannot create streaming commit directory {}: {error}",
+            marker_dir.display()
+        ))
+    })?;
+    let bytes = serde_json::to_vec(&serde_json::json!({
+        "version": 1,
+        "fingerprint": checkpoint_fingerprint,
+        "batch_id": batch_id,
+        "output": output_path.file_name().and_then(|value| value.to_str()),
+    }))
+    .map_err(|error| {
+        ConnectError::UnsupportedPlan(format!("cannot encode commit marker: {error}"))
+    })?;
+    let temporary = marker_dir.join(format!(".{batch_id:020}.{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&temporary, &marker)?;
+        if let Err(error) = std::fs::File::open(marker_dir).and_then(|dir| dir.sync_all()) {
+            let _ = std::fs::remove_file(&marker);
+            let _ = std::fs::File::open(marker_dir).and_then(|dir| dir.sync_all());
+            return Err(error);
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "cannot durably record streaming batch {batch_id}: {error}"
+        )));
+    }
+    Ok(())
 }
 
 fn progress_json(handle: &StreamingQueryHandle, batch_id: u64, num_rows: usize) -> String {
@@ -1493,9 +2945,7 @@ fn format_iso8601_z(epoch_millis: i64) -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if month <= 2 { y + 1 } else { y };
-    format!(
-        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z"
-    )
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
 const FOREACH_WORKER_SCRIPT: &str = r#"
@@ -1562,12 +3012,24 @@ async fn run_foreach_worker(
     {
         const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         for chunk in ipc.chunks(3) {
-            let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
             let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
             ipc_b64.push(ALPHABET[(n >> 18) as usize & 63] as char);
             ipc_b64.push(ALPHABET[(n >> 12) as usize & 63] as char);
-            ipc_b64.push(if chunk.len() > 1 { ALPHABET[(n >> 6) as usize & 63] as char } else { '=' });
-            ipc_b64.push(if chunk.len() > 2 { ALPHABET[n as usize & 63] as char } else { '=' });
+            ipc_b64.push(if chunk.len() > 1 {
+                ALPHABET[(n >> 6) as usize & 63] as char
+            } else {
+                '='
+            });
+            ipc_b64.push(if chunk.len() > 2 {
+                ALPHABET[n as usize & 63] as char
+            } else {
+                '='
+            });
         }
     }
     let meta = serde_json::json!({
@@ -1630,7 +3092,14 @@ fn run_foreach_worker_blocking(
     })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let tail: String = stderr.chars().rev().take(4000).collect::<String>().chars().rev().collect();
+        let tail: String = stderr
+            .chars()
+            .rev()
+            .take(4000)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
         return Err(ConnectError::UnsupportedPlan(format!(
             "foreach worker failed (exit {}): {tail}",
             output.status
@@ -1639,3 +3108,498 @@ fn run_foreach_worker_blocking(
     Ok(())
 }
 
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_lock_excludes_processes_and_releases_on_exit() {
+        const CHILD_LOCATION: &str = "SPARK_RUST_CHECKPOINT_LOCK_TEST_PATH";
+        if let Some(location) = std::env::var_os(CHILD_LOCATION) {
+            let location = location.to_str().expect("test path");
+            if std::env::var_os("SPARK_RUST_CHECKPOINT_LOCK_TEST_HOLD").is_some() {
+                let _held = StreamingCheckpoint::new(location, "test".into()).unwrap();
+                std::fs::write(std::path::Path::new(location).join("ready"), b"ready").unwrap();
+                loop {
+                    std::thread::park();
+                }
+            }
+            assert!(StreamingCheckpoint::new(location, "test".into()).is_err());
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("spark-stream-lock-{}", uuid::Uuid::new_v4()));
+        let location = root.to_str().unwrap();
+        let first = StreamingCheckpoint::new(location, "test".into()).unwrap();
+        assert!(StreamingCheckpoint::new(location, "test".into()).is_err());
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "streaming::checkpoint_tests::checkpoint_lock_excludes_processes_and_releases_on_exit"])
+            .env(CHILD_LOCATION, location)
+            .status()
+            .unwrap();
+        assert!(child.success());
+        drop(first);
+        let reopened = StreamingCheckpoint::new(location, "test".into()).unwrap();
+        drop(reopened);
+        let mut holder = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "streaming::checkpoint_tests::checkpoint_lock_excludes_processes_and_releases_on_exit"])
+            .env(CHILD_LOCATION, location)
+            .env("SPARK_RUST_CHECKPOINT_LOCK_TEST_HOLD", "1")
+            .spawn().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !root.join("ready").exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let ready = root.join("ready").exists();
+        let blocked = ready && StreamingCheckpoint::new(location, "test".into()).is_err();
+        holder.kill().unwrap();
+        holder.wait().unwrap();
+        assert!(ready, "child must acquire checkpoint lock before deadline");
+        assert!(blocked, "a separate process must exclude this process");
+        drop(
+            StreamingCheckpoint::new(location, "test".into())
+                .expect("OS releases lock after killed child"),
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn streaming_text_input(path: &std::path::Path) -> proto::Relation {
+        proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Read(proto::Read {
+                is_streaming: true,
+                read_type: Some(proto::read::ReadType::DataSource(proto::read::DataSource {
+                    format: Some("text".into()),
+                    paths: vec![path.to_string_lossy().into_owned()],
+                    ..Default::default()
+                })),
+            })),
+        }
+    }
+
+    async fn run_available_now(
+        session: &ConnectSession,
+        input: proto::Relation,
+        sink: &std::path::Path,
+        checkpoint: &std::path::Path,
+    ) {
+        run_available_now_format(session, input, sink, checkpoint, "text").await;
+    }
+
+    async fn run_available_now_format(
+        session: &ConnectSession,
+        input: proto::Relation,
+        sink: &std::path::Path,
+        checkpoint: &std::path::Path,
+        format: &str,
+    ) {
+        let started = session
+            .start_streaming_query(&proto::WriteStreamOperationStart {
+                input: Some(input),
+                format: format.into(),
+                options: HashMap::from([(
+                    "checkpointLocation".into(),
+                    checkpoint.to_string_lossy().into_owned(),
+                )]),
+                trigger: Some(proto::write_stream_operation_start::Trigger::AvailableNow(
+                    true,
+                )),
+                sink_destination: Some(proto::write_stream_operation_start::SinkDestination::Path(
+                    sink.to_string_lossy().into_owned(),
+                )),
+                ..Default::default()
+            })
+            .await
+            .expect("start available-now query");
+        let id = started.query_id.expect("streaming query ID").id;
+        let handle = session
+            .streaming_registry()
+            .read()
+            .expect("streaming registry")
+            .get(&id)
+            .cloned()
+            .expect("registered streaming query");
+        assert!(
+            wait_terminated(&handle, Some(20_000)).await,
+            "available-now query should terminate"
+        );
+        let exception = handle
+            .exception
+            .read()
+            .expect("query exception lock")
+            .clone();
+        assert!(exception.is_none(), "streaming query failed: {exception:?}");
+    }
+
+    fn written_lines(path: &std::path::Path) -> Vec<String> {
+        let mut lines = Vec::new();
+        for entry in std::fs::read_dir(path).expect("streaming text output") {
+            let path = entry.expect("output entry").path();
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("part-"))
+            {
+                lines.extend(
+                    std::fs::read_to_string(path)
+                        .expect("read output part")
+                        .lines()
+                        .map(str::to_owned),
+                );
+            }
+        }
+        lines.sort();
+        lines
+    }
+
+    #[tokio::test]
+    async fn file_streaming_checkpoint_resumes_seen_files_across_sessions() {
+        let root = std::env::temp_dir().join(format!(
+            "spark-rust-streaming-checkpoint-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let input = root.join("input");
+        let output = root.join("output");
+        let checkpoint = root.join("checkpoint");
+        std::fs::create_dir_all(&input).expect("input directory");
+        std::fs::write(input.join("one.txt"), "one\n").expect("first input file");
+
+        let first_session = ConnectSession::new();
+        run_available_now(
+            &first_session,
+            streaming_text_input(&input),
+            &output,
+            &checkpoint,
+        )
+        .await;
+        assert!(
+            checkpoint
+                .join("_spark_rust_streaming_checkpoint.json")
+                .is_file(),
+            "query should persist offsets and batch state"
+        );
+        assert_eq!(written_lines(&output), ["one"]);
+
+        let changed_sink = output.with_extension("other-sink");
+        let mismatched = proto::WriteStreamOperationStart {
+            input: Some(streaming_text_input(&input)),
+            format: "text".into(),
+            options: HashMap::from([(
+                "checkpointLocation".into(),
+                checkpoint.to_string_lossy().into_owned(),
+            )]),
+            trigger: Some(proto::write_stream_operation_start::Trigger::AvailableNow(
+                true,
+            )),
+            sink_destination: Some(proto::write_stream_operation_start::SinkDestination::Path(
+                changed_sink.to_string_lossy().into_owned(),
+            )),
+            ..Default::default()
+        };
+        let error = first_session
+            .start_streaming_query(&mismatched)
+            .await
+            .expect_err("checkpoint must not be reused for a different sink");
+        assert!(
+            error
+                .to_string()
+                .contains("different source, plan, or sink"),
+            "unexpected checkpoint mismatch error: {error}"
+        );
+
+        // Rewind the checkpoint to its initial offset to model a process crash
+        // after publishing batch 0 but before atomically saving its new offset.
+        let checkpoint_state_path = checkpoint.join("_spark_rust_streaming_checkpoint.json");
+        let mut checkpoint_state: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&checkpoint_state_path).expect("read first checkpoint state"),
+        )
+        .expect("parse first checkpoint state");
+        checkpoint_state["batch_id"] = serde_json::json!(0);
+        checkpoint_state["source"] = serde_json::json!({"kind": "files", "seen": []});
+        std::fs::write(
+            &checkpoint_state_path,
+            serde_json::to_vec(&checkpoint_state).expect("encode rewound checkpoint"),
+        )
+        .expect("rewind checkpoint offset");
+        let replayed_session = ConnectSession::new();
+        run_available_now(
+            &replayed_session,
+            streaming_text_input(&input),
+            &output,
+            &checkpoint,
+        )
+        .await;
+        assert_eq!(
+            written_lines(&output),
+            ["one"],
+            "replaying a committed batch must not append duplicate rows"
+        );
+        checkpoint_state = serde_json::from_slice(
+            &std::fs::read(&checkpoint_state_path).expect("read replay checkpoint state"),
+        )
+        .expect("parse replay checkpoint state");
+        assert_eq!(checkpoint_state["batch_id"], 1);
+
+        std::fs::write(input.join("two.txt"), "two\n").expect("second input file");
+        let restarted_session = ConnectSession::new();
+        run_available_now(
+            &restarted_session,
+            streaming_text_input(&input),
+            &output,
+            &checkpoint,
+        )
+        .await;
+
+        assert_eq!(
+            written_lines(&output),
+            ["one", "two"],
+            "restart should skip the checkpointed source file and process only new input"
+        );
+        let checkpoint_state: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(checkpoint.join("_spark_rust_streaming_checkpoint.json"))
+                .expect("read checkpoint state"),
+        )
+        .expect("parse checkpoint state");
+        assert_eq!(checkpoint_state["batch_id"], 2);
+        std::fs::remove_dir_all(root).expect("remove checkpoint test files");
+    }
+
+    #[tokio::test]
+    async fn checkpointed_append_file_sinks_commit_each_batch_once() {
+        for format in ["parquet", "csv", "json", "orc"] {
+            let root = std::env::temp_dir().join(format!(
+                "spark-rust-streaming-file-commit-{format}-{}",
+                uuid::Uuid::new_v4()
+            ));
+            let input = root.join("input");
+            let output = root.join("output");
+            let checkpoint = root.join("checkpoint");
+            std::fs::create_dir_all(&input).expect("input directory");
+            std::fs::write(input.join("one.txt"), "one\n").expect("first input file");
+
+            run_available_now_format(
+                &ConnectSession::new(),
+                streaming_text_input(&input),
+                &output,
+                &checkpoint,
+                format,
+            )
+            .await;
+            let batch_files = || {
+                std::fs::read_dir(&output)
+                    .expect("streaming sink directory")
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| name.starts_with("part-spark-rust-"))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let first_output = batch_files();
+            assert_eq!(
+                first_output.len(),
+                1,
+                "{format} should write one batch file"
+            );
+            let contents = std::fs::read(&first_output[0]).expect("read streaming output file");
+            match format {
+                "parquet" => {
+                    assert!(contents.starts_with(b"PAR1"), "invalid parquet batch file");
+                    assert!(contents.ends_with(b"PAR1"), "invalid parquet footer");
+                }
+                "orc" => assert!(contents.starts_with(b"ORC"), "invalid ORC batch file"),
+                "csv" | "json" => assert!(
+                    String::from_utf8_lossy(&contents).contains("one"),
+                    "{format} batch file should contain its source row"
+                ),
+                _ => unreachable!(),
+            }
+
+            let checkpoint_state_path = checkpoint.join("_spark_rust_streaming_checkpoint.json");
+            let mut state: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(&checkpoint_state_path).expect("read checkpoint"),
+            )
+            .expect("parse checkpoint");
+            state["batch_id"] = serde_json::json!(0);
+            state["source"] = serde_json::json!({"kind": "files", "seen": []});
+            std::fs::write(
+                &checkpoint_state_path,
+                serde_json::to_vec(&state).expect("encode checkpoint"),
+            )
+            .expect("rewind checkpoint to simulate a crash before checkpoint save");
+
+            run_available_now_format(
+                &ConnectSession::new(),
+                streaming_text_input(&input),
+                &output,
+                &checkpoint,
+                format,
+            )
+            .await;
+            assert_eq!(
+                batch_files().len(),
+                1,
+                "replaying committed {format} batch must not add another file"
+            );
+            let marker = first_output[0]
+                .parent()
+                .unwrap()
+                .join("_spark_rust_stream_commits");
+            assert!(
+                marker.is_dir(),
+                "{format} batch needs a durable commit marker"
+            );
+            std::fs::remove_dir_all(root).expect("remove streaming commit test files");
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpointed_partitioned_append_commits_batch_files_once() {
+        use datafusion::arrow::array::StringArray;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("region", DataType::Utf8, false),
+            Field::new("value", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["east", "west", "east", "east"])),
+                Arc::new(StringArray::from(vec!["a", "b", "c", "d"])),
+            ],
+        )
+        .expect("partition test batch");
+        let partitions = vec!["region".to_owned()];
+        for format in ["parquet", "json", "csv"] {
+            let root = std::env::temp_dir().join(format!(
+                "spark-rust-streaming-partitioned-commit-{format}-{}",
+                uuid::Uuid::new_v4()
+            ));
+            let output = root.join("output");
+            let fingerprint = format!("partitioned-stream-test-{format}");
+            let session = ConnectSession::new();
+
+            write_checkpointed_local_partitioned_file_batch(
+                &session,
+                format,
+                &output,
+                &partitions,
+                &HashMap::new(),
+                vec![batch.clone()],
+                3,
+                &fingerprint,
+            )
+            .await
+            .expect("first partitioned batch commit");
+
+            assert!(local_partitioned_file_batch_is_committed(
+                &fingerprint,
+                &output,
+                3
+            ));
+            let mut files = Vec::new();
+            collect_partitioned_stream_files(&output, &output, &mut files)
+                .expect("list partitioned output files");
+            assert_eq!(files.len(), 2, "one output file for each region partition");
+            assert!(files.iter().all(|file| {
+                file.extension().and_then(|extension| extension.to_str()) == Some(format)
+            }));
+            let partition_dirs = files
+                .iter()
+                .filter_map(|file| file.parent()?.file_name()?.to_str())
+                .collect::<HashSet<_>>();
+            assert_eq!(
+                partition_dirs,
+                HashSet::from(["region=east", "region=west"])
+            );
+            for file in &files {
+                let bytes = std::fs::read(file).expect("read published partition file");
+                match format {
+                    "parquet" => {
+                        assert!(bytes.starts_with(b"PAR1"));
+                        assert!(bytes.ends_with(b"PAR1"));
+                    }
+                    "csv" | "json" => {
+                        let text = String::from_utf8_lossy(&bytes);
+                        assert!(!text.is_empty());
+                        assert!(
+                            !text.contains("region"),
+                            "partition columns should be represented by directory names"
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+            }
+
+            // A replay after a durable commit is a no-op.
+            write_checkpointed_local_partitioned_file_batch(
+                &session,
+                format,
+                &output,
+                &partitions,
+                &HashMap::new(),
+                vec![batch.clone()],
+                3,
+                &fingerprint,
+            )
+            .await
+            .expect("repeat committed partitioned batch");
+
+            // Simulate a crash after publishing partition files but before
+            // writing the commit marker. Replay replaces deterministic names
+            // and removes stale partial files from the same batch.
+            let stream_key = URL_SAFE_NO_PAD.encode(Sha256::digest(fingerprint.as_bytes()));
+            let stale = output.join("region=east").join(format!(
+                "part-spark-rust-{stream_key}-{:020}-99999.{format}",
+                3
+            ));
+            std::fs::write(&stale, b"partial stale file").expect("create simulated partial file");
+            std::fs::remove_file(partitioned_file_batch_commit_marker(
+                &fingerprint,
+                &output,
+                3,
+            ))
+            .expect("remove commit marker to simulate crash window");
+            write_checkpointed_local_partitioned_file_batch(
+                &session,
+                format,
+                &output,
+                &partitions,
+                &HashMap::new(),
+                vec![batch.clone()],
+                3,
+                &fingerprint,
+            )
+            .await
+            .expect("replayed partitioned batch commit");
+            assert!(local_partitioned_file_batch_is_committed(
+                &fingerprint,
+                &output,
+                3
+            ));
+            assert!(!stale.exists(), "stale partial file must be removed");
+            let mut replayed_files = Vec::new();
+            collect_partitioned_stream_files(&output, &output, &mut replayed_files)
+                .expect("list replayed partitioned output files");
+            assert_eq!(replayed_files.len(), 2, "replay must not duplicate files");
+            if std::env::var_os("SPARK_RUST_KEEP_PARTITIONED_STREAMING_TEST_OUTPUT").is_some() {
+                eprintln!("PARTITIONED_STREAM_OUTPUT={}", output.display());
+            } else {
+                std::fs::remove_dir_all(root).expect("remove partitioned commit test files");
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_checkpoint_rejects_remote_schemes_without_hadoop() {
+        for location in ["hdfs://namenode/checkpoint", "s3a://bucket/checkpoint"] {
+            let error = local_checkpoint_path(location).expect_err("remote scheme rejected");
+            assert!(
+                error.to_string().contains("without Hadoop"),
+                "unexpected error: {error}"
+            );
+        }
+        assert!(local_checkpoint_path("file:///tmp/spark-rust-checkpoint").is_ok());
+    }
+}

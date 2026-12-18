@@ -103,12 +103,18 @@ pub(crate) async fn read_orc_object(
     DataFusionError,
 > {
     use futures::StreamExt;
-    let reader = ObjectChunkReader { store, key, size: None };
-    let builder = ArrowReaderBuilder::try_new_async(reader).await.map_err(|error| {
-        DataFusionError::Execution(format!(
-            "failed to read ORC metadata from {path:?}: {error}"
-        ))
-    })?;
+    let reader = ObjectChunkReader {
+        store,
+        key,
+        size: None,
+    };
+    let builder = ArrowReaderBuilder::try_new_async(reader)
+        .await
+        .map_err(|error| {
+            DataFusionError::Execution(format!(
+                "failed to read ORC metadata from {path:?}: {error}"
+            ))
+        })?;
     let mut stream = project(builder, path, columns)?.build_async();
     let schema59 = stream.schema();
     let mut batches = Vec::new();
@@ -229,18 +235,25 @@ mod tests {
             schema.clone(),
             vec![
                 Arc::new(Int64Array::from_iter_values(0..1000)),
-                Arc::new(StringArray::from_iter_values((0..1000).map(|i| format!("v{i}")))),
+                Arc::new(StringArray::from_iter_values(
+                    (0..1000).map(|i| format!("v{i}")),
+                )),
             ],
         )
         .unwrap();
         let file = std::env::temp_dir().join(format!("sr-orc-{}.orc", std::process::id()));
         let local = file.to_string_lossy().into_owned();
         crate::orc_writer::write_orc_file(&local, schema, &[batch]).unwrap();
-        let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
         let key = object_store::path::Path::from("t/part.orc");
-        object_store::ObjectStoreExt::put(store.as_ref(), &key, std::fs::read(&file).unwrap().into())
-            .await
-            .unwrap();
+        object_store::ObjectStoreExt::put(
+            store.as_ref(),
+            &key,
+            std::fs::read(&file).unwrap().into(),
+        )
+        .await
+        .unwrap();
         let _ = std::fs::remove_file(&file);
         let columns = vec!["s".to_string()];
         let (schema, batches) = read_orc_object(store, key, "mem://t/part.orc", Some(&columns))

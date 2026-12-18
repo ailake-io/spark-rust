@@ -4,12 +4,12 @@
 //! without a local implementation return a clear unsupported error.
 
 use super::{
-    ConnectError, ConnectSession, NativeQuery, connect_literal_scalar, proto,
-    scalar_to_connect_literal,
+    ConnectError, ConnectSession, Expr, NativeQuery, NativeSession, aggregate_functions, col,
+    connect_literal_scalar, lit, proto, scalar_to_connect_literal,
 };
 use datafusion::arrow::array::{
-    Array, ArrayRef, Float64Array, Int8Array, Int32Array, Int64Array, ListArray, StringArray,
-    StructArray, new_empty_array,
+    Array, ArrayRef, Float64Array, Int8Array, Int32Array, ListArray, StringArray, StructArray,
+    new_empty_array,
 };
 use datafusion::arrow::compute::concat;
 use datafusion::arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
@@ -17,25 +17,24 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::ScalarValue;
 use engine_ml::{
     ALS, ALSModel, Binarizer, BisectingDistanceMeasure, BisectingKMeans, BisectingKMeansConfig,
-    CountVectorizer, CountVectorizerModel,
-    BisectingKMeansModel, DecisionTreeClassificationModel, DecisionTreeClassifier, DecisionTreeImpurity,
-    DecisionTreeRegressionModel, DecisionTreeRegressor, FMClassificationModel, FMClassifier,
-    FMRegressionModel, FMRegressor, FittedStandardScaler, GBTClassificationModel, GBTClassifier,
-    DCT, ElementwiseProduct, GaussianCovariance, GaussianMixture, GaussianMixtureConfig,
-    GaussianMixtureModel,
-    GBTRegressionModel, GBTRegressor, KMeans, KMeansConfig, KMeansModel, LinearRegression,
-    LinearRegressionModel, LinearSVC, LinearSVCModel, LocalLDAModel, LogisticRegression,
-    LogisticRegressionConfig, LogisticRegressionModel, MaxAbsScaler, MaxAbsScalerModel, MlVector,
+    BisectingKMeansModel, Bucketizer, BucketizerHandleInvalid, CountVectorizer,
+    CountVectorizerModel, DCT, DecisionTreeClassificationModel, DecisionTreeClassifier,
+    DecisionTreeImpurity, DecisionTreeRegressionModel, DecisionTreeRegressor, ElementwiseProduct,
+    FMClassificationModel, FMClassifier, FMRegressionModel, FMRegressor, FittedMinMaxScaler,
+    FittedStandardScaler, GBTClassificationModel, GBTClassifier, GBTRegressionModel, GBTRegressor,
+    GaussianCovariance, GaussianMixture, GaussianMixtureConfig, GaussianMixtureModel, HashingTF,
+    IDF, IDFModel, KMeans, KMeansConfig, KMeansModel, LinearRegression, LinearRegressionModel,
+    LinearSVC, LinearSVCModel, LocalLDAModel, LogisticRegression, LogisticRegressionConfig,
+    LogisticRegressionModel, MaxAbsScaler, MaxAbsScalerModel, MinMaxScaler, MlVector,
     MulticlassLogisticRegressionModel, MultilayerPerceptronClassificationModel,
-    FittedMinMaxScaler, HashingTF, IDF, IDFModel, MinMaxScaler, MultilayerPerceptronClassifier,
-    NGram, NaiveBayes, NaiveBayesConfig, NaiveBayesModel,
-    Normalizer, OneVsRest, PCA, PCAModel, QuantileDiscretizer, QuantileDiscretizerHandleInvalid,
-    QuantileDiscretizerModel,
-    OneVsRestModel, PicInitMode, PowerIterationClustering,
-    RandomForestClassificationModel, RandomForestClassifier,
-    PolynomialExpansion, RandomForestRegressionModel, RandomForestRegressor, Rating, RegexTokenizer,
-    SparseVector, StandardScaler, StopWordsRemover, StringIndexer, StringIndexerHandleInvalid,
-    StringIndexerModel, StringIndexerOrder, Tokenizer, VectorSlicer, Word2Vec, Word2VecModel,
+    MultilayerPerceptronClassifier, NGram, NaiveBayes, NaiveBayesConfig, NaiveBayesModel,
+    Normalizer, OneHotEncoderHandleInvalid, OneHotEncoderModel, OneVsRest, OneVsRestModel, PCA,
+    PCAModel, PicInitMode, PolynomialExpansion, PowerIterationClustering, QuantileDiscretizer,
+    QuantileDiscretizerHandleInvalid, QuantileDiscretizerModel, RandomForestClassificationModel,
+    RandomForestClassifier, RandomForestRegressionModel, RandomForestRegressor, Rating,
+    RegexTokenizer, SparseVector, StandardScaler, StopWordsRemover, StringIndexer,
+    StringIndexerHandleInvalid, StringIndexerModel, StringIndexerOrder, Tokenizer, VectorSlicer,
+    Word2Vec, Word2VecModel,
 };
 use std::sync::Arc;
 
@@ -60,6 +59,7 @@ pub(crate) enum FittedMlModel {
     LDA(LocalLDAModel),
     OneVsRest(OneVsRestModel),
     StringIndexer(StringIndexerModel),
+    OneHotEncoder(OneHotEncoderModel),
     StandardScaler(FittedStandardScaler),
     MaxAbsScaler(MaxAbsScalerModel),
     GaussianMixture(GaussianMixtureModel),
@@ -148,15 +148,26 @@ fn param_i64(params: Option<&proto::MlParams>, key: &str) -> Option<i64> {
 fn param_int_list(params: Option<&proto::MlParams>, key: &str) -> Option<Vec<i64>> {
     let literal = params?.params.get(key)?;
     match literal.literal_type.as_ref()? {
-        proto::expression::literal::LiteralType::SpecializedArray(arr) => match arr.value_type.as_ref()? {
-            proto::expression::literal::specialized_array::ValueType::Ints(v) => {
-                Some(v.values.iter().map(|x| i64::from(*x)).collect())
+        proto::expression::literal::LiteralType::Array(array) => array.elements.iter().map(|item| {
+            match item.literal_type.as_ref()? {
+                proto::expression::literal::LiteralType::Byte(value)
+                | proto::expression::literal::LiteralType::Short(value)
+                | proto::expression::literal::LiteralType::Integer(value) => Some(i64::from(*value)),
+                proto::expression::literal::LiteralType::Long(value) => Some(*value),
+                _ => None,
             }
-            proto::expression::literal::specialized_array::ValueType::Longs(v) => {
-                Some(v.values.clone())
+        }).collect(),
+        proto::expression::literal::LiteralType::SpecializedArray(arr) => {
+            match arr.value_type.as_ref()? {
+                proto::expression::literal::specialized_array::ValueType::Ints(v) => {
+                    Some(v.values.iter().map(|x| i64::from(*x)).collect())
+                }
+                proto::expression::literal::specialized_array::ValueType::Longs(v) => {
+                    Some(v.values.clone())
+                }
+                _ => None,
             }
-            _ => None,
-        },
+        }
         _ => None,
     }
 }
@@ -164,30 +175,113 @@ fn param_int_list(params: Option<&proto::MlParams>, key: &str) -> Option<Vec<i64
 fn param_double_list(params: Option<&proto::MlParams>, key: &str) -> Option<Vec<f64>> {
     let literal = params?.params.get(key)?;
     match literal.literal_type.as_ref()? {
-        proto::expression::literal::LiteralType::SpecializedArray(arr) => match arr.value_type.as_ref()? {
-            proto::expression::literal::specialized_array::ValueType::Doubles(v) => {
-                Some(v.values.clone())
+        proto::expression::literal::LiteralType::Array(array) => array
+            .elements
+            .iter()
+            .map(|element| match element.literal_type.as_ref()? {
+                proto::expression::literal::LiteralType::Byte(value)
+                | proto::expression::literal::LiteralType::Short(value)
+                | proto::expression::literal::LiteralType::Integer(value) => {
+                    Some(f64::from(*value))
+                }
+                proto::expression::literal::LiteralType::Long(value) => Some(*value as f64),
+                proto::expression::literal::LiteralType::Float(value) => Some(f64::from(*value)),
+                proto::expression::literal::LiteralType::Double(value) => Some(*value),
+                _ => None,
+            })
+            .collect(),
+        proto::expression::literal::LiteralType::SpecializedArray(arr) => {
+            match arr.value_type.as_ref()? {
+                proto::expression::literal::specialized_array::ValueType::Doubles(v) => {
+                    Some(v.values.clone())
+                }
+                proto::expression::literal::specialized_array::ValueType::Floats(v) => {
+                    Some(v.values.iter().map(|x| f64::from(*x)).collect())
+                }
+                _ => None,
             }
-            proto::expression::literal::specialized_array::ValueType::Floats(v) => {
-                Some(v.values.iter().map(|x| f64::from(*x)).collect())
-            }
-            _ => None,
-        },
+        }
         _ => None,
+    }
+}
+
+/// Decode PySpark ML's VectorUDT parameter, retaining its storage and IEEE values.
+fn param_ml_vector(params: Option<&proto::MlParams>, key: &str) -> Result<MlVector, ConnectError> {
+    use proto::expression::literal::LiteralType as L;
+    let literal = params.and_then(|params| params.params.get(key))
+        .ok_or_else(|| sql_exec_err(format!("missing vector parameter {key}")))?;
+    let L::Struct(value) = literal.literal_type.as_ref().ok_or_else(|| sql_exec_err(format!("unset vector parameter {key}")))? else {
+        return param_double_list(params, key).map(MlVector::Dense)
+            .ok_or_else(|| sql_exec_err(format!("parameter {key} must be VectorUDT or numeric array")));
+    };
+    if value.elements.len() != 4 { return Err(sql_exec_err(format!("parameter {key} VectorUDT requires four fields"))); }
+    let fields = &value.elements;
+    let synthetic = proto::MlParams { params: [("values".into(),fields[3].clone()),("indices".into(),fields[2].clone())].into_iter().collect() };
+    let values = param_double_list(Some(&synthetic), "values").ok_or_else(|| sql_exec_err(format!("invalid {key} values")))?;
+    match fields[0].literal_type.as_ref() {
+        Some(L::Byte(1) | L::Integer(1)) => Ok(MlVector::Dense(values)),
+        Some(L::Byte(0) | L::Integer(0)) => {
+            let size = match fields[1].literal_type.as_ref() {
+                Some(L::Integer(size)) if *size >= 0 => *size as usize,
+                _ => return Err(sql_exec_err(format!("invalid {key} sparse size"))),
+            };
+            let indices = if let Some(L::Array(array)) = fields[2].literal_type.as_ref() {
+                array.elements.iter().map(|item| match item.literal_type.as_ref() {
+                    Some(L::Integer(value)) => Ok(i64::from(*value)),
+                    Some(L::Long(value)) => Ok(*value),
+                    _ => Err(sql_exec_err(format!("invalid {key} sparse index"))),
+                }).collect::<Result<Vec<_>,_>>()?
+            } else { param_int_list(Some(&synthetic), "indices").ok_or_else(|| sql_exec_err(format!("invalid {key} sparse indices")))? };
+            let indices = indices.into_iter().map(|index| usize::try_from(index).map_err(|_| sql_exec_err(format!("negative {key} sparse index")))).collect::<Result<Vec<_>,_>>()?;
+            SparseVector::new(size,indices,values).map(MlVector::Sparse).map_err(|error| sql_exec_err(error.to_string()))
+        }
+        _ => Err(sql_exec_err(format!("invalid {key} vector kind"))),
     }
 }
 
 fn param_string_list(params: Option<&proto::MlParams>, key: &str) -> Option<Vec<String>> {
     let literal = params?.params.get(key)?;
     match literal.literal_type.as_ref()? {
-        proto::expression::literal::LiteralType::SpecializedArray(arr) => match arr.value_type.as_ref()? {
-            proto::expression::literal::specialized_array::ValueType::Strings(v) => {
-                Some(v.values.clone())
+        proto::expression::literal::LiteralType::SpecializedArray(arr) => {
+            match arr.value_type.as_ref()? {
+                proto::expression::literal::specialized_array::ValueType::Strings(v) => {
+                    Some(v.values.clone())
+                }
+                _ => None,
             }
-            _ => None,
-        },
+        }
+        proto::expression::literal::LiteralType::Array(array) => array
+            .elements
+            .iter()
+            .map(|element| match element.literal_type.as_ref()? {
+                proto::expression::literal::LiteralType::String(value) => Some(value.clone()),
+                _ => None,
+            })
+            .collect(),
         _ => None,
     }
+}
+
+fn one_hot_columns(
+    params: Option<&proto::MlParams>,
+    plural_key: &str,
+    singular_key: &str,
+    fallback: &[String],
+) -> Result<Vec<String>, ConnectError> {
+    if let Some(columns) =
+        param_string_list(params, plural_key).filter(|columns| !columns.is_empty())
+    {
+        return Ok(columns);
+    }
+    if let Some(column) = param_string(params, singular_key) {
+        return Ok(vec![column]);
+    }
+    if !fallback.is_empty() {
+        return Ok(fallback.to_vec());
+    }
+    Err(ConnectError::UnsupportedPlan(format!(
+        "OneHotEncoder requires non-empty {plural_key} or {singular_key}"
+    )))
 }
 
 fn parse_impurity(value: &str) -> Result<DecisionTreeImpurity, ConnectError> {
@@ -205,16 +299,24 @@ fn apply_dt_classifier_params(
     params: Option<&proto::MlParams>,
 ) -> Result<DecisionTreeClassifier, ConnectError> {
     if let Some(v) = param_usize(params, "maxDepth") {
-        est = est.with_max_depth(v).map_err(|e| sql_exec_err(e.to_string()))?;
+        est = est
+            .with_max_depth(v)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
     }
     if let Some(v) = param_usize(params, "maxBins") {
-        est = est.with_max_bins(v).map_err(|e| sql_exec_err(e.to_string()))?;
+        est = est
+            .with_max_bins(v)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
     }
     if let Some(v) = param_usize(params, "minInstancesPerNode") {
-        est = est.with_min_instances_per_node(v).map_err(|e| sql_exec_err(e.to_string()))?;
+        est = est
+            .with_min_instances_per_node(v)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
     }
     if let Some(v) = param_f64(params, "minInfoGain") {
-        est = est.with_min_info_gain(v).map_err(|e| sql_exec_err(e.to_string()))?;
+        est = est
+            .with_min_info_gain(v)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
     }
     Ok(est)
 }
@@ -224,16 +326,24 @@ fn apply_dt_regressor_params(
     params: Option<&proto::MlParams>,
 ) -> Result<DecisionTreeRegressor, ConnectError> {
     if let Some(v) = param_usize(params, "maxDepth") {
-        est = est.with_max_depth(v).map_err(|e| sql_exec_err(e.to_string()))?;
+        est = est
+            .with_max_depth(v)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
     }
     if let Some(v) = param_usize(params, "maxBins") {
-        est = est.with_max_bins(v).map_err(|e| sql_exec_err(e.to_string()))?;
+        est = est
+            .with_max_bins(v)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
     }
     if let Some(v) = param_usize(params, "minInstancesPerNode") {
-        est = est.with_min_instances_per_node(v).map_err(|e| sql_exec_err(e.to_string()))?;
+        est = est
+            .with_min_instances_per_node(v)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
     }
     if let Some(v) = param_f64(params, "minInfoGain") {
-        est = est.with_min_info_gain(v).map_err(|e| sql_exec_err(e.to_string()))?;
+        est = est
+            .with_min_info_gain(v)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
     }
     Ok(est)
 }
@@ -243,31 +353,45 @@ fn apply_forest_classifier_params(
     params: Option<&proto::MlParams>,
 ) -> Result<RandomForestClassifier, ConnectError> {
     if let Some(v) = param_usize(params, "numTrees") {
-        est = est.with_num_trees(v).map_err(|e| sql_exec_err(e.to_string()))?;
+        est = est
+            .with_num_trees(v)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
     }
     if let Some(v) = param_usize(params, "maxDepth") {
-        est = est.with_max_depth(v).map_err(|e| sql_exec_err(e.to_string()))?;
+        est = est
+            .with_max_depth(v)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
     }
     if let Some(v) = param_usize(params, "maxBins") {
-        est = est.with_max_bins(v).map_err(|e| sql_exec_err(e.to_string()))?;
+        est = est
+            .with_max_bins(v)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
     }
     if let Some(v) = param_usize(params, "minInstancesPerNode") {
-        est = est.with_min_instances_per_node(v).map_err(|e| sql_exec_err(e.to_string()))?;
+        est = est
+            .with_min_instances_per_node(v)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
     }
     if let Some(v) = param_f64(params, "minInfoGain") {
-        est = est.with_min_info_gain(v).map_err(|e| sql_exec_err(e.to_string()))?;
+        est = est
+            .with_min_info_gain(v)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
     }
     if let Some(v) = param_string(params, "impurity") {
         est = est.with_impurity(parse_impurity(&v)?);
     }
     if let Some(v) = param_string(params, "featureSubsetStrategy") {
-        est = est.with_feature_subset_strategy(v).map_err(|e| sql_exec_err(e.to_string()))?;
+        est = est
+            .with_feature_subset_strategy(v)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
     }
     if let Some(v) = param_bool(params, "bootstrap") {
         est = est.with_bootstrap(v);
     }
     if let Some(v) = param_f64(params, "subsamplingRate") {
-        est = est.with_subsampling_rate(v).map_err(|e| sql_exec_err(e.to_string()))?;
+        est = est
+            .with_subsampling_rate(v)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
     }
     if let Some(v) = param_i64(params, "seed") {
         est = est.with_seed(v);
@@ -280,28 +404,42 @@ fn apply_forest_regressor_params(
     params: Option<&proto::MlParams>,
 ) -> Result<RandomForestRegressor, ConnectError> {
     if let Some(v) = param_usize(params, "numTrees") {
-        est = est.with_num_trees(v).map_err(|e| sql_exec_err(e.to_string()))?;
+        est = est
+            .with_num_trees(v)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
     }
     if let Some(v) = param_usize(params, "maxDepth") {
-        est = est.with_max_depth(v).map_err(|e| sql_exec_err(e.to_string()))?;
+        est = est
+            .with_max_depth(v)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
     }
     if let Some(v) = param_usize(params, "maxBins") {
-        est = est.with_max_bins(v).map_err(|e| sql_exec_err(e.to_string()))?;
+        est = est
+            .with_max_bins(v)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
     }
     if let Some(v) = param_usize(params, "minInstancesPerNode") {
-        est = est.with_min_instances_per_node(v).map_err(|e| sql_exec_err(e.to_string()))?;
+        est = est
+            .with_min_instances_per_node(v)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
     }
     if let Some(v) = param_f64(params, "minInfoGain") {
-        est = est.with_min_info_gain(v).map_err(|e| sql_exec_err(e.to_string()))?;
+        est = est
+            .with_min_info_gain(v)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
     }
     if let Some(v) = param_string(params, "featureSubsetStrategy") {
-        est = est.with_feature_subset_strategy(v).map_err(|e| sql_exec_err(e.to_string()))?;
+        est = est
+            .with_feature_subset_strategy(v)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
     }
     if let Some(v) = param_bool(params, "bootstrap") {
         est = est.with_bootstrap(v);
     }
     if let Some(v) = param_f64(params, "subsamplingRate") {
-        est = est.with_subsampling_rate(v).map_err(|e| sql_exec_err(e.to_string()))?;
+        est = est
+            .with_subsampling_rate(v)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
     }
     if let Some(v) = param_i64(params, "seed") {
         est = est.with_seed(v);
@@ -314,7 +452,9 @@ fn apply_gbt_classifier_params(
     params: Option<&proto::MlParams>,
 ) -> Result<GBTClassifier, ConnectError> {
     if let Some(v) = param_usize(params, "maxIter") {
-        est = est.with_max_iter(v).map_err(|e| sql_exec_err(e.to_string()))?;
+        est = est
+            .with_max_iter(v)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
     }
     if let Some(v) = param_usize(params, "maxDepth") {
         est = est.with_max_depth(v);
@@ -323,10 +463,14 @@ fn apply_gbt_classifier_params(
         est = est.with_max_bins(v);
     }
     if let Some(v) = param_f64(params, "learningRate") {
-        est = est.with_learning_rate(v).map_err(|e| sql_exec_err(e.to_string()))?;
+        est = est
+            .with_learning_rate(v)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
     }
     if let Some(v) = param_f64(params, "subsamplingRate") {
-        est = est.with_subsampling_rate(v).map_err(|e| sql_exec_err(e.to_string()))?;
+        est = est
+            .with_subsampling_rate(v)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
     }
     if let Some(v) = param_usize(params, "minInstancesPerNode") {
         est = est.with_min_instances_per_node(v);
@@ -345,7 +489,9 @@ fn apply_gbt_regressor_params(
     params: Option<&proto::MlParams>,
 ) -> Result<GBTRegressor, ConnectError> {
     if let Some(v) = param_usize(params, "maxIter") {
-        est = est.with_max_iter(v).map_err(|e| sql_exec_err(e.to_string()))?;
+        est = est
+            .with_max_iter(v)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
     }
     if let Some(v) = param_usize(params, "maxDepth") {
         est = est.with_max_depth(v);
@@ -354,10 +500,14 @@ fn apply_gbt_regressor_params(
         est = est.with_max_bins(v);
     }
     if let Some(v) = param_f64(params, "learningRate") {
-        est = est.with_learning_rate(v).map_err(|e| sql_exec_err(e.to_string()))?;
+        est = est
+            .with_learning_rate(v)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
     }
     if let Some(v) = param_f64(params, "subsamplingRate") {
-        est = est.with_subsampling_rate(v).map_err(|e| sql_exec_err(e.to_string()))?;
+        est = est
+            .with_subsampling_rate(v)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
     }
     if let Some(v) = param_usize(params, "minInstancesPerNode") {
         est = est.with_min_instances_per_node(v);
@@ -408,26 +558,28 @@ fn arrow_row_to_ml_vector(array: &ArrayRef, row: usize) -> Result<MlVector, Conn
                 .downcast_ref::<Int8Array>()
                 .ok_or_else(|| unsupported("VectorUDT.type is not Int8"))?
                 .value(row);
-            let size = st
-                .column(1)
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .ok_or_else(|| unsupported("VectorUDT.size is not Int32"))?
-                .value(row);
             let values = extract_f64_list(st.column(3), row)?;
-            if kind == 0 {
-                Ok(MlVector::Dense(values))
-            } else {
-                let indices = extract_i32_list(st.column(2), row)?;
-                let sparse = SparseVector::new(
-                    size.max(0) as usize,
-                    indices.iter().map(|v| *v as usize).collect(),
-                    values,
-                )
-                .map_err(|e| {
-                    ConnectError::UnsupportedPlan(format!("invalid sparse vector: {e}"))
-                })?;
-                Ok(MlVector::Sparse(sparse))
+            match kind {
+                1 => Ok(MlVector::Dense(values)),
+                0 => {
+                    let size = st
+                        .column(1)
+                        .as_any()
+                        .downcast_ref::<Int32Array>()
+                        .ok_or_else(|| unsupported("VectorUDT.size is not Int32"))?
+                        .value(row);
+                    let indices = extract_i32_list(st.column(2), row)?;
+                    let sparse = SparseVector::new(
+                        size.max(0) as usize,
+                        indices.iter().map(|v| *v as usize).collect(),
+                        values,
+                    )
+                    .map_err(|e| {
+                        ConnectError::UnsupportedPlan(format!("invalid sparse vector: {e}"))
+                    })?;
+                    Ok(MlVector::Sparse(sparse))
+                }
+                other => Err(unsupported(&format!("unknown VectorUDT type code {other}"))),
             }
         }
         ArrowDataType::List(_) | ArrowDataType::FixedSizeList(_, _) => {
@@ -546,14 +698,11 @@ fn extract_string_list_col(
     let mut out = Vec::new();
     for batch in batches {
         let array = batch.column(index);
-        let list = array
-            .as_any()
-            .downcast_ref::<ListArray>()
-            .ok_or_else(|| {
-                ConnectError::UnsupportedPlan(format!(
-                    "ML input column {column:?} must be an array<string> list"
-                ))
-            })?;
+        let list = array.as_any().downcast_ref::<ListArray>().ok_or_else(|| {
+            ConnectError::UnsupportedPlan(format!(
+                "ML input column {column:?} must be an array<string> list"
+            ))
+        })?;
         for row in 0..batch.num_rows() {
             if list.is_null(row) {
                 out.push(None);
@@ -568,20 +717,37 @@ fn extract_string_list_col(
                         "ML input column {column:?} must be an array<string> list"
                     ))
                 })?;
-            out.push(Some(
-                (0..strings.len())
-                    .map(|i| {
-                        if strings.is_null(i) {
-                            String::new()
-                        } else {
-                            strings.value(i).to_string()
-                        }
-                    })
-                    .collect(),
-            ));
+            let mut tokens = Vec::with_capacity(strings.len());
+            for i in 0..strings.len() {
+                if strings.is_null(i) {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "ML input column {column:?} contains a null token"
+                    )));
+                }
+                tokens.push(strings.value(i).to_string());
+            }
+            out.push(Some(tokens));
         }
     }
     Ok(out)
+}
+
+fn extract_count_vectorizer_documents(
+    schema: &Arc<Schema>,
+    batches: &[RecordBatch],
+    column: &str,
+) -> Result<Vec<Vec<String>>, ConnectError> {
+    extract_string_list_col(schema, batches, column)?
+        .into_iter()
+        .enumerate()
+        .map(|(row, document)| {
+            document.ok_or_else(|| {
+                ConnectError::UnsupportedPlan(format!(
+                    "ML input column {column:?} contains a null document array at row {row}"
+                ))
+            })
+        })
+        .collect()
 }
 
 fn string_list_array(rows: &[Option<Vec<String>>]) -> ArrayRef {
@@ -604,25 +770,19 @@ fn string_list_array(rows: &[Option<Vec<String>>]) -> ArrayRef {
         }
         offsets.push(flat.len() as i32);
     }
-    let values_array = StringArray::from(
-        flat.iter()
-            .map(|v| v.as_deref())
-            .collect::<Vec<_>>(),
-    );
+    let values_array = StringArray::from(flat.iter().map(|v| v.as_deref()).collect::<Vec<_>>());
     let validity_buffer = datafusion::arrow::buffer::BooleanBuffer::from(validity);
     let null_buffer = if validity_buffer.iter().all(|v| v) {
         None
     } else {
         Some(datafusion::arrow::buffer::NullBuffer::new(validity_buffer))
     };
-    Arc::new(
-        ListArray::new(
-            Arc::new(Field::new("element", ArrowDataType::Utf8, true)),
-            OffsetBuffer::new(ScalarBuffer::from(offsets)),
-            Arc::new(values_array) as ArrayRef,
-            null_buffer,
-        ),
-    )
+    Arc::new(ListArray::new(
+        Arc::new(Field::new("element", ArrowDataType::Utf8, true)),
+        OffsetBuffer::new(ScalarBuffer::from(offsets)),
+        Arc::new(values_array) as ArrayRef,
+        null_buffer,
+    ))
 }
 
 fn extract_optional_doubles(
@@ -638,14 +798,18 @@ fn extract_optional_doubles(
                 ScalarValue::try_from_array(batch.column(index), row).map_err(ConnectError::Sql)?;
             out.push(match scalar {
                 ScalarValue::Float64(Some(v)) => Some(v),
+                ScalarValue::Float64(None) => None,
                 ScalarValue::Float32(Some(v)) => Some(f64::from(v)),
+                ScalarValue::Float32(None) => None,
                 ScalarValue::Int64(Some(v)) => Some(v as f64),
+                ScalarValue::Int64(None) => None,
                 ScalarValue::Int32(Some(v)) => Some(f64::from(v)),
+                ScalarValue::Int32(None) => None,
                 ScalarValue::Null => None,
                 _ => {
                     return Err(ConnectError::UnsupportedPlan(format!(
                         "ML input column {column:?} must be numeric"
-                    )))
+                    )));
                 }
             });
         }
@@ -702,6 +866,1169 @@ fn extract_string_col(
     Ok(out)
 }
 
+fn extract_string_frequencies(
+    schema: &Arc<Schema>,
+    batches: &[RecordBatch],
+    label_column: &str,
+    frequency_column: &str,
+) -> Result<Vec<(String, u64)>, ConnectError> {
+    let labels_index = schema.index_of(label_column)?;
+    let frequency_index = schema.index_of(frequency_column)?;
+    let mut out = Vec::new();
+    for batch in batches {
+        let labels = batch
+            .column(labels_index)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| {
+                ConnectError::UnsupportedPlan("StringIndexer grouped input must remain Utf8".into())
+            })?;
+        for row in 0..batch.num_rows() {
+            if labels.is_null(row) {
+                continue;
+            }
+            let frequency = ScalarValue::try_from_array(batch.column(frequency_index), row)
+                .map_err(ConnectError::Sql)?;
+            let frequency = match frequency {
+                ScalarValue::UInt64(Some(value)) => value,
+                ScalarValue::Int64(Some(value)) => u64::try_from(value).map_err(|_| {
+                    ConnectError::UnsupportedPlan(
+                        "StringIndexer frequency count cannot be negative".into(),
+                    )
+                })?,
+                other => {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "StringIndexer grouped frequency must be an integer count, received {other:?}"
+                    )));
+                }
+            };
+            out.push((labels.value(row).to_string(), frequency));
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug)]
+struct CountVectorizerStatistics {
+    document_count: u64,
+    term_counts: Vec<(String, u64, u64)>,
+}
+
+fn extract_count_result(
+    schema: &Arc<Schema>,
+    batches: &[RecordBatch],
+    count_column: &str,
+) -> Result<u64, ConnectError> {
+    let index = schema.index_of(count_column)?;
+    let batch = batches
+        .iter()
+        .find(|batch| batch.num_rows() > 0)
+        .ok_or_else(|| {
+            ConnectError::UnsupportedPlan(
+                "CountVectorizer document count aggregate returned no row".into(),
+            )
+        })?;
+    let count = ScalarValue::try_from_array(batch.column(index), 0).map_err(ConnectError::Sql)?;
+    match count {
+        ScalarValue::UInt64(Some(value)) => Ok(value),
+        ScalarValue::Int64(Some(value)) => u64::try_from(value).map_err(|_| {
+            ConnectError::UnsupportedPlan("CountVectorizer document count is negative".into())
+        }),
+        other => Err(ConnectError::UnsupportedPlan(format!(
+            "CountVectorizer document count must be an integer, received {other:?}"
+        ))),
+    }
+}
+
+fn reject_null_string_frequency_keys(
+    schema: &Arc<Schema>,
+    batches: &[RecordBatch],
+    label_column: &str,
+    input_column: &str,
+) -> Result<(), ConnectError> {
+    let index = schema.index_of(label_column)?;
+    for batch in batches {
+        let labels = batch
+            .column(index)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| {
+                ConnectError::UnsupportedPlan(
+                    "CountVectorizer grouped input must remain Utf8".into(),
+                )
+            })?;
+        if (0..labels.len()).any(|row| labels.is_null(row)) {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "ML input column {input_column:?} contains a null token"
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn distributed_count_vectorizer_statistics(
+    session: &NativeSession,
+    query: &NativeQuery,
+    input_column: &str,
+) -> Result<Option<CountVectorizerStatistics>, ConnectError> {
+    let schema = query.arrow_schema();
+    let input_index = schema.index_of(input_column)?;
+    let element_type = match schema.field(input_index).data_type() {
+        ArrowDataType::List(element) if element.data_type() == &ArrowDataType::Utf8 => {
+            element.data_type()
+        }
+        _ => return Ok(None),
+    };
+    debug_assert_eq!(element_type, &ArrowDataType::Utf8);
+
+    const TOKEN_COLUMN: &str = "__spark_rust_count_vectorizer_token";
+    const COUNT_COLUMN: &str = "__spark_rust_count_vectorizer_count";
+    const UNIQUE_DOCUMENT_TOKENS: &str = "__spark_rust_count_vectorizer_unique_tokens";
+    const DOCUMENT_COUNT: &str = "__spark_rust_count_vectorizer_document_count";
+    const NULL_DOCUMENT_COUNT: &str = "__spark_rust_count_vectorizer_null_document_count";
+    let unnest_options = || {
+        datafusion::common::UnnestOptions::new()
+            .with_null_handling(datafusion::common::NullHandling::Drop)
+    };
+
+    let null_documents = query
+        .filter(col(input_column).is_null())
+        .map_err(ConnectError::Sql)?
+        .aggregate(
+            Vec::new(),
+            vec![aggregate_functions::count(lit(1_i32)).alias(NULL_DOCUMENT_COUNT)],
+        )
+        .map_err(ConnectError::Sql)?;
+    let null_document_schema = null_documents.arrow_schema();
+    let null_document_batches = null_documents.collect().await.map_err(ConnectError::Sql)?;
+    if extract_count_result(
+        &null_document_schema,
+        &null_document_batches,
+        NULL_DOCUMENT_COUNT,
+    )? > 0
+    {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "ML input column {input_column:?} contains a null document array"
+        )));
+    }
+
+    let term_rows = query
+        .unnest_column_with_options(input_column, unnest_options())
+        .map_err(ConnectError::Sql)?;
+    let term_counts = term_rows
+        .aggregate(
+            vec![col(input_column).alias(TOKEN_COLUMN)],
+            vec![aggregate_functions::count(lit(1_i32)).alias(COUNT_COLUMN)],
+        )
+        .map_err(ConnectError::Sql)?;
+    let term_schema = term_counts.arrow_schema();
+    let term_batches = term_counts.collect().await.map_err(ConnectError::Sql)?;
+    reject_null_string_frequency_keys(&term_schema, &term_batches, TOKEN_COLUMN, input_column)?;
+    let term_frequencies =
+        extract_string_frequencies(&term_schema, &term_batches, TOKEN_COLUMN, COUNT_COLUMN)?;
+
+    let distinct_tokens = session
+        .call_native_function("array_distinct", vec![col(input_column)])
+        .map_err(ConnectError::Sql)?;
+    let unique_rows = query
+        .with_column(UNIQUE_DOCUMENT_TOKENS, distinct_tokens)
+        .map_err(ConnectError::Sql)?
+        .unnest_column_with_options(UNIQUE_DOCUMENT_TOKENS, unnest_options())
+        .map_err(ConnectError::Sql)?;
+    let document_frequencies = unique_rows
+        .aggregate(
+            vec![col(UNIQUE_DOCUMENT_TOKENS).alias(TOKEN_COLUMN)],
+            vec![aggregate_functions::count(lit(1_i32)).alias(COUNT_COLUMN)],
+        )
+        .map_err(ConnectError::Sql)?;
+    let document_frequency_schema = document_frequencies.arrow_schema();
+    let document_frequency_batches = document_frequencies
+        .collect()
+        .await
+        .map_err(ConnectError::Sql)?;
+    let document_frequencies = extract_string_frequencies(
+        &document_frequency_schema,
+        &document_frequency_batches,
+        TOKEN_COLUMN,
+        COUNT_COLUMN,
+    )?
+    .into_iter()
+    .collect::<std::collections::HashMap<_, _>>();
+
+    let document_counts = query
+        .aggregate(
+            Vec::new(),
+            vec![aggregate_functions::count(lit(1_i32)).alias(DOCUMENT_COUNT)],
+        )
+        .map_err(ConnectError::Sql)?;
+    let document_count_schema = document_counts.arrow_schema();
+    let document_count_batches = document_counts.collect().await.map_err(ConnectError::Sql)?;
+    let document_count = extract_count_result(
+        &document_count_schema,
+        &document_count_batches,
+        DOCUMENT_COUNT,
+    )?;
+
+    let mut term_counts = Vec::with_capacity(term_frequencies.len());
+    for (token, term_frequency) in term_frequencies {
+        let document_frequency = document_frequencies.get(&token).copied().ok_or_else(|| {
+            ConnectError::UnsupportedPlan(format!(
+                "CountVectorizer token {token:?} has no document-frequency aggregate"
+            ))
+        })?;
+        term_counts.push((token, term_frequency, document_frequency));
+    }
+    Ok(Some(CountVectorizerStatistics {
+        document_count,
+        term_counts,
+    }))
+}
+
+#[derive(Debug)]
+struct IdfStatistics {
+    vector_size: usize,
+    document_count: u64,
+    document_frequencies: Vec<(usize, u64)>,
+}
+
+#[derive(Debug)]
+struct MaxAbsStatistics {
+    max_abs: Vec<f64>,
+}
+
+#[derive(Debug)]
+struct MinMaxStatistics {
+    minima: Vec<f64>,
+    maxima: Vec<f64>,
+}
+
+#[derive(Debug)]
+struct VectorSummaryStatistics {
+    minima: Vec<f64>,
+    maxima: Vec<f64>,
+    nan_dimensions: Vec<usize>,
+    means: Vec<f64>,
+    standard_deviations: Vec<f64>,
+}
+
+#[derive(Debug)]
+struct StandardScalerStatistics {
+    means: Vec<f64>,
+    standard_deviations: Vec<f64>,
+}
+
+async fn distributed_idf_statistics(
+    session: &NativeSession,
+    query: &NativeQuery,
+    input_column: &str,
+) -> Result<Option<IdfStatistics>, ConnectError> {
+    const SIZE_COLUMN: &str = "__spark_rust_idf_vector_size";
+    const INDEX_COLUMN: &str = "__spark_rust_idf_dimension";
+    const VALUE_COLUMN: &str = "__spark_rust_idf_value";
+    const MIN_SIZE_COLUMN: &str = "__spark_rust_idf_min_size";
+    const MAX_SIZE_COLUMN: &str = "__spark_rust_idf_max_size";
+    const DIMENSION_COLUMN: &str = "__spark_rust_idf_dimension_result";
+    const COUNT_COLUMN: &str = "__spark_rust_idf_document_frequency";
+
+    let schema = query.arrow_schema();
+    let input_index = schema.index_of(input_column)?;
+    let input_type = schema.field(input_index).data_type();
+    let (size_expr, index_expr, values_expr, sparse_indices_missing) = match input_type {
+        ArrowDataType::List(element) if element.data_type() == &ArrowDataType::Float64 => {
+            let size = session
+                .call_native_function("size", vec![col(input_column)])
+                .map_err(ConnectError::Sql)?;
+            let indices = session
+                .call_native_function("range", vec![lit(0_i64), size.clone()])
+                .map_err(ConnectError::Sql)?;
+            (size, indices, col(input_column), None)
+        }
+        ArrowDataType::Struct(fields) => {
+            let Some(size_field) = fields.iter().find(|field| field.name() == "size") else {
+                return Ok(None);
+            };
+            let Some(kind_field) = fields.iter().find(|field| field.name() == "type") else {
+                return Ok(None);
+            };
+            let Some(indices_field) = fields.iter().find(|field| field.name() == "indices") else {
+                return Ok(None);
+            };
+            let Some(values_field) = fields.iter().find(|field| field.name() == "values") else {
+                return Ok(None);
+            };
+            if size_field.data_type() != &ArrowDataType::Int32
+                || kind_field.data_type() != &ArrowDataType::Int8
+                || !matches!(indices_field.data_type(), ArrowDataType::List(element) if element.data_type() == &ArrowDataType::Int32)
+                || !matches!(values_field.data_type(), ArrowDataType::List(element) if element.data_type() == &ArrowDataType::Float64)
+            {
+                return Ok(None);
+            }
+            let get = |name: &str| {
+                session
+                    .call_native_function("get_field", vec![col(input_column), lit(name)])
+                    .map_err(ConnectError::Sql)
+            };
+            let stored_size = get("size")?;
+            let kind = get("type")?;
+            let sparse_indices = get("indices")?;
+            let values = get("values")?;
+            let dense_size = session
+                .call_native_function("size", vec![values.clone()])
+                .map_err(ConnectError::Sql)?;
+            let size =
+                datafusion::logical_expr::expr_fn::when(kind.clone().eq(lit(1_i8)), dense_size)
+                    .otherwise(stored_size)
+                    .map_err(ConnectError::Sql)?;
+            let dense_indices = session
+                .call_native_function("range", vec![lit(0_i64), size.clone()])
+                .map_err(ConnectError::Sql)?;
+            let indices_i64_type =
+                ArrowDataType::List(Arc::new(Field::new_list_field(ArrowDataType::Int64, true)));
+            let sparse_indices_i64 =
+                datafusion::logical_expr::Expr::Cast(datafusion::logical_expr::Cast::new(
+                    Box::new(sparse_indices.clone()),
+                    indices_i64_type,
+                ));
+            let indices =
+                datafusion::logical_expr::expr_fn::when(kind.clone().eq(lit(1_i8)), dense_indices)
+                    .otherwise(sparse_indices_i64)
+                    .map_err(ConnectError::Sql)?;
+            let sparse_indices_missing = kind.eq(lit(0_i8)).and(sparse_indices.is_null());
+            (size, indices, values, Some(sparse_indices_missing))
+        }
+        _ => return Ok(None),
+    };
+
+    let null_documents = query
+        .filter(col(input_column).is_null())
+        .map_err(ConnectError::Sql)?
+        .aggregate(
+            Vec::new(),
+            vec![aggregate_functions::count(lit(1_i32)).alias(COUNT_COLUMN)],
+        )
+        .map_err(ConnectError::Sql)?;
+    if extract_count_result(
+        &null_documents.arrow_schema(),
+        &null_documents.collect().await.map_err(ConnectError::Sql)?,
+        COUNT_COLUMN,
+    )? > 0
+    {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "IDF input column {input_column:?} contains a null vector"
+        )));
+    }
+
+    let mut invalid_arrays = values_expr.clone().is_null();
+    if let Some(missing_sparse_indices) = sparse_indices_missing {
+        invalid_arrays = invalid_arrays.or(missing_sparse_indices);
+    }
+    let null_arrays = query
+        .filter(invalid_arrays)
+        .map_err(ConnectError::Sql)?
+        .aggregate(
+            Vec::new(),
+            vec![aggregate_functions::count(lit(1_i32)).alias(COUNT_COLUMN)],
+        )
+        .map_err(ConnectError::Sql)?;
+    if extract_count_result(
+        &null_arrays.arrow_schema(),
+        &null_arrays.collect().await.map_err(ConnectError::Sql)?,
+        COUNT_COLUMN,
+    )? > 0
+    {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "IDF input column {input_column:?} contains a null vector component"
+        )));
+    }
+
+    let sized = query
+        .with_column(SIZE_COLUMN, size_expr)
+        .map_err(ConnectError::Sql)?
+        .with_column(INDEX_COLUMN, index_expr)
+        .map_err(ConnectError::Sql)?
+        .with_column(VALUE_COLUMN, values_expr)
+        .map_err(ConnectError::Sql)?;
+    let size_summary = sized
+        .clone()
+        .aggregate(
+            Vec::new(),
+            vec![
+                aggregate_functions::min(col(SIZE_COLUMN)).alias(MIN_SIZE_COLUMN),
+                aggregate_functions::max(col(SIZE_COLUMN)).alias(MAX_SIZE_COLUMN),
+                aggregate_functions::count(lit(1_i32)).alias(COUNT_COLUMN),
+            ],
+        )
+        .map_err(ConnectError::Sql)?;
+    let size_schema = size_summary.arrow_schema();
+    let size_batches = size_summary.collect().await.map_err(ConnectError::Sql)?;
+    let document_count = extract_count_result(&size_schema, &size_batches, COUNT_COLUMN)?;
+    if document_count == 0 {
+        return Err(ConnectError::UnsupportedPlan(
+            "IDF requires at least one document".into(),
+        ));
+    }
+    let min_size = extract_integer_result(&size_schema, &size_batches, MIN_SIZE_COLUMN)?;
+    let max_size = extract_integer_result(&size_schema, &size_batches, MAX_SIZE_COLUMN)?;
+    if min_size != max_size || min_size < 0 {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "IDF input vectors must have one non-negative size; observed {min_size}..{max_size}"
+        )));
+    }
+    let vector_size = usize::try_from(min_size).map_err(|_| {
+        ConnectError::UnsupportedPlan("IDF vector size exceeds this platform".into())
+    })?;
+
+    let unnest_options = || {
+        datafusion::common::UnnestOptions::new()
+            .with_null_handling(datafusion::common::NullHandling::Drop)
+    };
+    let expanded = sized
+        .unnest_columns_with_options(&[INDEX_COLUMN, VALUE_COLUMN], unnest_options())
+        .map_err(ConnectError::Sql)?;
+    let null_elements = expanded
+        .filter(col(INDEX_COLUMN).is_null().or(col(VALUE_COLUMN).is_null()))
+        .map_err(ConnectError::Sql)?
+        .aggregate(
+            Vec::new(),
+            vec![aggregate_functions::count(lit(1_i32)).alias(COUNT_COLUMN)],
+        )
+        .map_err(ConnectError::Sql)?;
+    if extract_count_result(
+        &null_elements.arrow_schema(),
+        &null_elements.collect().await.map_err(ConnectError::Sql)?,
+        COUNT_COLUMN,
+    )? > 0
+    {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "IDF input column {input_column:?} contains null vector elements"
+        )));
+    }
+
+    let positive_values = expanded
+        .filter(col(VALUE_COLUMN).gt(lit(0.0_f64)))
+        .map_err(ConnectError::Sql)?;
+    let frequencies = positive_values
+        .aggregate(
+            vec![col(INDEX_COLUMN).alias(DIMENSION_COLUMN)],
+            vec![aggregate_functions::count(lit(1_i32)).alias(COUNT_COLUMN)],
+        )
+        .map_err(ConnectError::Sql)?;
+    let frequency_schema = frequencies.arrow_schema();
+    let frequency_batches = frequencies.collect().await.map_err(ConnectError::Sql)?;
+    let dimension_index = frequency_schema.index_of(DIMENSION_COLUMN)?;
+    let frequency_index = frequency_schema.index_of(COUNT_COLUMN)?;
+    let mut document_frequencies = Vec::new();
+    for batch in &frequency_batches {
+        for row in 0..batch.num_rows() {
+            let dimension = ScalarValue::try_from_array(batch.column(dimension_index), row)
+                .map_err(ConnectError::Sql)?;
+            let dimension = match dimension {
+                ScalarValue::Int64(Some(value)) => usize::try_from(value),
+                ScalarValue::Int32(Some(value)) => usize::try_from(value),
+                other => {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "IDF dimension aggregate returned {other:?}"
+                    )));
+                }
+            }
+            .map_err(|_| ConnectError::UnsupportedPlan("negative IDF dimension".into()))?;
+            let frequency = ScalarValue::try_from_array(batch.column(frequency_index), row)
+                .map_err(ConnectError::Sql)?;
+            let frequency = match frequency {
+                ScalarValue::UInt64(Some(value)) => value,
+                ScalarValue::Int64(Some(value)) => u64::try_from(value)
+                    .map_err(|_| ConnectError::UnsupportedPlan("negative IDF frequency".into()))?,
+                other => {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "IDF frequency aggregate returned {other:?}"
+                    )));
+                }
+            };
+            document_frequencies.push((dimension, frequency));
+        }
+    }
+    document_frequencies.sort_unstable_by_key(|(dimension, _)| *dimension);
+    Ok(Some(IdfStatistics {
+        vector_size,
+        document_count,
+        document_frequencies,
+    }))
+}
+
+async fn distributed_vector_summary(
+    session: &NativeSession,
+    query: &NativeQuery,
+    input_column: &str,
+) -> Result<Option<VectorSummaryStatistics>, ConnectError> {
+    const SIZE_COLUMN: &str = "__spark_rust_vector_summary_size";
+    const INDEX_COLUMN: &str = "__spark_rust_vector_summary_index";
+    const VALUE_COLUMN: &str = "__spark_rust_vector_summary_value";
+    const MIN_SIZE_COLUMN: &str = "__spark_rust_vector_summary_min_size";
+    const MAX_SIZE_COLUMN: &str = "__spark_rust_vector_summary_max_size";
+    const COUNT_COLUMN: &str = "__spark_rust_vector_summary_count";
+    const DIMENSION_COLUMN: &str = "__spark_rust_vector_dimension";
+    const MIN_COLUMN: &str = "__spark_rust_vector_minimum";
+    const MAX_COLUMN: &str = "__spark_rust_vector_maximum";
+    const OBSERVED_COLUMN: &str = "__spark_rust_vector_observed";
+    const MEAN_COLUMN: &str = "__spark_rust_vector_mean";
+    const STDDEV_COLUMN: &str = "__spark_rust_vector_stddev";
+
+    let schema = query.arrow_schema();
+    let input_index = schema.index_of(input_column)?;
+    let input_type = schema.field(input_index).data_type();
+    let (size_expr, index_expr, values_expr, invalid_components, invalid_kind) = match input_type {
+        ArrowDataType::List(element) if element.data_type() == &ArrowDataType::Float64 => {
+            let size = session
+                .call_native_function("size", vec![col(input_column)])
+                .map_err(ConnectError::Sql)?;
+            let indices = session
+                .call_native_function("range", vec![lit(0_i64), size.clone()])
+                .map_err(ConnectError::Sql)?;
+            (size, indices, col(input_column), None, None)
+        }
+        ArrowDataType::Struct(fields) => {
+            let Some(size_field) = fields.iter().find(|field| field.name() == "size") else {
+                return Ok(None);
+            };
+            let Some(kind_field) = fields.iter().find(|field| field.name() == "type") else {
+                return Ok(None);
+            };
+            let Some(indices_field) = fields.iter().find(|field| field.name() == "indices") else {
+                return Ok(None);
+            };
+            let Some(values_field) = fields.iter().find(|field| field.name() == "values") else {
+                return Ok(None);
+            };
+            if size_field.data_type() != &ArrowDataType::Int32
+                || kind_field.data_type() != &ArrowDataType::Int8
+                || !matches!(indices_field.data_type(), ArrowDataType::List(element) if element.data_type() == &ArrowDataType::Int32)
+                || !matches!(values_field.data_type(), ArrowDataType::List(element) if element.data_type() == &ArrowDataType::Float64)
+            {
+                return Ok(None);
+            }
+            let get = |name: &str| {
+                session
+                    .call_native_function("get_field", vec![col(input_column), lit(name)])
+                    .map_err(ConnectError::Sql)
+            };
+            let stored_size = get("size")?;
+            let kind = get("type")?;
+            let sparse_indices = get("indices")?;
+            let values = get("values")?;
+            let dense_size = session
+                .call_native_function("size", vec![values.clone()])
+                .map_err(ConnectError::Sql)?;
+            let size =
+                datafusion::logical_expr::expr_fn::when(kind.clone().eq(lit(1_i8)), dense_size)
+                    .otherwise(stored_size)
+                    .map_err(ConnectError::Sql)?;
+            let dense_indices = session
+                .call_native_function("range", vec![lit(0_i64), size.clone()])
+                .map_err(ConnectError::Sql)?;
+            let indices_i64_type =
+                ArrowDataType::List(Arc::new(Field::new_list_field(ArrowDataType::Int64, true)));
+            let sparse_indices_i64 =
+                datafusion::logical_expr::Expr::Cast(datafusion::logical_expr::Cast::new(
+                    Box::new(sparse_indices.clone()),
+                    indices_i64_type,
+                ));
+            let indices =
+                datafusion::logical_expr::expr_fn::when(kind.clone().eq(lit(1_i8)), dense_indices)
+                    .otherwise(sparse_indices_i64)
+                    .map_err(ConnectError::Sql)?;
+            let indices_size = session
+                .call_native_function("size", vec![sparse_indices.clone()])
+                .map_err(ConnectError::Sql)?;
+            let values_size = session
+                .call_native_function("size", vec![values.clone()])
+                .map_err(ConnectError::Sql)?;
+            let invalid_sparse_components = kind.clone().eq(lit(0_i8)).and(
+                sparse_indices
+                    .is_null()
+                    .or(indices_size.not_eq(values_size)),
+            );
+            let invalid_kind = kind
+                .clone()
+                .is_null()
+                .or(kind.clone().not_eq(lit(0_i8)).and(kind.not_eq(lit(1_i8))));
+            (
+                size,
+                indices,
+                values.clone(),
+                Some(values.is_null().or(invalid_sparse_components)),
+                Some(invalid_kind),
+            )
+        }
+        _ => return Ok(None),
+    };
+
+    let null_documents = query
+        .filter(col(input_column).is_null())
+        .map_err(ConnectError::Sql)?
+        .aggregate(
+            Vec::new(),
+            vec![aggregate_functions::count(lit(1_i32)).alias(COUNT_COLUMN)],
+        )
+        .map_err(ConnectError::Sql)?;
+    if extract_count_result(
+        &null_documents.arrow_schema(),
+        &null_documents.collect().await.map_err(ConnectError::Sql)?,
+        COUNT_COLUMN,
+    )? > 0
+    {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "vector scaler input column {input_column:?} contains a null vector"
+        )));
+    }
+    let invalid_sizes = query
+        .filter(size_expr.clone().is_null())
+        .map_err(ConnectError::Sql)?
+        .aggregate(
+            Vec::new(),
+            vec![aggregate_functions::count(lit(1_i32)).alias(COUNT_COLUMN)],
+        )
+        .map_err(ConnectError::Sql)?;
+    if extract_count_result(
+        &invalid_sizes.arrow_schema(),
+        &invalid_sizes.collect().await.map_err(ConnectError::Sql)?,
+        COUNT_COLUMN,
+    )? > 0
+    {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "vector scaler input column {input_column:?} contains a missing vector size"
+        )));
+    }
+    if let Some(invalid_kind) = invalid_kind {
+        let invalid = query
+            .filter(invalid_kind)
+            .map_err(ConnectError::Sql)?
+            .aggregate(
+                Vec::new(),
+                vec![aggregate_functions::count(lit(1_i32)).alias(COUNT_COLUMN)],
+            )
+            .map_err(ConnectError::Sql)?;
+        if extract_count_result(
+            &invalid.arrow_schema(),
+            &invalid.collect().await.map_err(ConnectError::Sql)?,
+            COUNT_COLUMN,
+        )? > 0
+        {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "vector scaler input column {input_column:?} contains an unknown vector type"
+            )));
+        }
+    }
+    if let Some(invalid_components) = invalid_components {
+        let invalid = query
+            .filter(invalid_components)
+            .map_err(ConnectError::Sql)?
+            .aggregate(
+                Vec::new(),
+                vec![aggregate_functions::count(lit(1_i32)).alias(COUNT_COLUMN)],
+            )
+            .map_err(ConnectError::Sql)?;
+        if extract_count_result(
+            &invalid.arrow_schema(),
+            &invalid.collect().await.map_err(ConnectError::Sql)?,
+            COUNT_COLUMN,
+        )? > 0
+        {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "vector scaler input column {input_column:?} contains invalid vector components"
+            )));
+        }
+    }
+
+    let sized = query
+        .with_column(SIZE_COLUMN, size_expr)
+        .map_err(ConnectError::Sql)?
+        .with_column(INDEX_COLUMN, index_expr)
+        .map_err(ConnectError::Sql)?
+        .with_column(VALUE_COLUMN, values_expr)
+        .map_err(ConnectError::Sql)?;
+    let size_summary = sized
+        .clone()
+        .aggregate(
+            Vec::new(),
+            vec![
+                aggregate_functions::min(col(SIZE_COLUMN)).alias(MIN_SIZE_COLUMN),
+                aggregate_functions::max(col(SIZE_COLUMN)).alias(MAX_SIZE_COLUMN),
+                aggregate_functions::count(lit(1_i32)).alias(COUNT_COLUMN),
+            ],
+        )
+        .map_err(ConnectError::Sql)?;
+    let size_schema = size_summary.arrow_schema();
+    let size_batches = size_summary.collect().await.map_err(ConnectError::Sql)?;
+    if extract_count_result(&size_schema, &size_batches, COUNT_COLUMN)? == 0 {
+        return Err(ConnectError::UnsupportedPlan(
+            "vector scaler requires at least one vector".into(),
+        ));
+    }
+    let min_size = extract_integer_result(&size_schema, &size_batches, MIN_SIZE_COLUMN)?;
+    let max_size = extract_integer_result(&size_schema, &size_batches, MAX_SIZE_COLUMN)?;
+    if min_size != max_size || min_size <= 0 {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "vector scaler input vectors must have one positive size; observed {min_size}..{max_size}"
+        )));
+    }
+    let vector_size = usize::try_from(min_size).map_err(|_| {
+        ConnectError::UnsupportedPlan("vector scaler size exceeds this platform".into())
+    })?;
+
+    let unnest_options = || {
+        datafusion::common::UnnestOptions::new()
+            .with_null_handling(datafusion::common::NullHandling::Drop)
+    };
+    let expanded = sized
+        .unnest_columns_with_options(&[INDEX_COLUMN, VALUE_COLUMN], unnest_options())
+        .map_err(ConnectError::Sql)?;
+    let null_elements = expanded
+        .clone()
+        .filter(col(INDEX_COLUMN).is_null().or(col(VALUE_COLUMN).is_null()))
+        .map_err(ConnectError::Sql)?
+        .aggregate(
+            Vec::new(),
+            vec![aggregate_functions::count(lit(1_i32)).alias(COUNT_COLUMN)],
+        )
+        .map_err(ConnectError::Sql)?;
+    if extract_count_result(
+        &null_elements.arrow_schema(),
+        &null_elements.collect().await.map_err(ConnectError::Sql)?,
+        COUNT_COLUMN,
+    )? > 0
+    {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "vector scaler input column {input_column:?} contains null vector elements"
+        )));
+    }
+    let size_i64 = datafusion::logical_expr::Expr::Cast(datafusion::logical_expr::Cast::new(
+        Box::new(col(SIZE_COLUMN)),
+        ArrowDataType::Int64,
+    ));
+    let invalid_indices = expanded
+        .clone()
+        .filter(
+            col(INDEX_COLUMN)
+                .lt(lit(0_i64))
+                .or(col(INDEX_COLUMN).gt_eq(size_i64)),
+        )
+        .map_err(ConnectError::Sql)?
+        .aggregate(
+            Vec::new(),
+            vec![aggregate_functions::count(lit(1_i32)).alias(COUNT_COLUMN)],
+        )
+        .map_err(ConnectError::Sql)?;
+    if extract_count_result(
+        &invalid_indices.arrow_schema(),
+        &invalid_indices.collect().await.map_err(ConnectError::Sql)?,
+        COUNT_COLUMN,
+    )? > 0
+    {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "vector scaler input column {input_column:?} contains an out-of-range sparse index"
+        )));
+    }
+
+    let is_nan = session
+        .call_native_function("isnan", vec![col(VALUE_COLUMN)])
+        .map_err(ConnectError::Sql)?;
+    let nan_dimensions_query = expanded
+        .clone()
+        .filter(is_nan.clone())
+        .map_err(ConnectError::Sql)?
+        .aggregate(
+            vec![col(INDEX_COLUMN).alias(DIMENSION_COLUMN)],
+            vec![aggregate_functions::count(lit(1_i32)).alias(COUNT_COLUMN)],
+        )
+        .map_err(ConnectError::Sql)?;
+    let nan_schema = nan_dimensions_query.arrow_schema();
+    let nan_batches = nan_dimensions_query
+        .collect()
+        .await
+        .map_err(ConnectError::Sql)?;
+    let nan_dimension_index = nan_schema.index_of(DIMENSION_COLUMN)?;
+    let mut nan_dimensions = Vec::new();
+    for batch in &nan_batches {
+        for row in 0..batch.num_rows() {
+            let dimension = ScalarValue::try_from_array(batch.column(nan_dimension_index), row)
+                .map_err(ConnectError::Sql)?;
+            let dimension = match dimension {
+                ScalarValue::Int64(Some(value)) => usize::try_from(value),
+                ScalarValue::Int32(Some(value)) => usize::try_from(value),
+                other => {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "vector dimension aggregate returned {other:?}"
+                    )));
+                }
+            }
+            .map_err(|_| ConnectError::UnsupportedPlan("negative vector dimension".into()))?;
+            nan_dimensions.push(dimension);
+        }
+    }
+    nan_dimensions.sort_unstable();
+
+    let non_nan_values = expanded
+        .filter(is_nan.not_eq(lit(true)))
+        .map_err(ConnectError::Sql)?;
+    let extrema = non_nan_values
+        .aggregate(
+            vec![col(INDEX_COLUMN).alias(DIMENSION_COLUMN)],
+            vec![
+                aggregate_functions::min(col(VALUE_COLUMN)).alias(MIN_COLUMN),
+                aggregate_functions::max(col(VALUE_COLUMN)).alias(MAX_COLUMN),
+                aggregate_functions::count(lit(1_i32)).alias(OBSERVED_COLUMN),
+                aggregate_functions::avg(col(VALUE_COLUMN)).alias(MEAN_COLUMN),
+                aggregate_functions::stddev(col(VALUE_COLUMN)).alias(STDDEV_COLUMN),
+            ],
+        )
+        .map_err(ConnectError::Sql)?;
+    let result_schema = extrema.arrow_schema();
+    let result_batches = extrema.collect().await.map_err(ConnectError::Sql)?;
+    let dimension_index = result_schema.index_of(DIMENSION_COLUMN)?;
+    let minimum_index = result_schema.index_of(MIN_COLUMN)?;
+    let maximum_index = result_schema.index_of(MAX_COLUMN)?;
+    let observed_index = result_schema.index_of(OBSERVED_COLUMN)?;
+    let mean_index = result_schema.index_of(MEAN_COLUMN)?;
+    let stddev_index = result_schema.index_of(STDDEV_COLUMN)?;
+    let document_count = extract_count_result(&size_schema, &size_batches, COUNT_COLUMN)?;
+    let mut minima = vec![f64::INFINITY; vector_size];
+    let mut maxima = vec![f64::NEG_INFINITY; vector_size];
+    let mut means = vec![0.0; vector_size];
+    let mut standard_deviations = vec![0.0; vector_size];
+    let mut observed = vec![0_u64; vector_size];
+    for batch in &result_batches {
+        for row in 0..batch.num_rows() {
+            let dimension = ScalarValue::try_from_array(batch.column(dimension_index), row)
+                .map_err(ConnectError::Sql)?;
+            let dimension = match dimension {
+                ScalarValue::Int64(Some(value)) => usize::try_from(value),
+                ScalarValue::Int32(Some(value)) => usize::try_from(value),
+                other => {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "vector dimension aggregate returned {other:?}"
+                    )));
+                }
+            }
+            .map_err(|_| ConnectError::UnsupportedPlan("negative vector dimension".into()))?;
+            if dimension >= vector_size {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "vector dimension {dimension} is outside vector size {vector_size}"
+                )));
+            }
+            let minimum = ScalarValue::try_from_array(batch.column(minimum_index), row)
+                .map_err(ConnectError::Sql)?;
+            let minimum = match minimum {
+                ScalarValue::Float64(Some(value)) if !value.is_nan() => value,
+                other => {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "vector minimum aggregate returned {other:?}"
+                    )));
+                }
+            };
+            let maximum = ScalarValue::try_from_array(batch.column(maximum_index), row)
+                .map_err(ConnectError::Sql)?;
+            let maximum = match maximum {
+                ScalarValue::Float64(Some(value)) if !value.is_nan() => value,
+                other => {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "vector maximum aggregate returned {other:?}"
+                    )));
+                }
+            };
+            let count = ScalarValue::try_from_array(batch.column(observed_index), row)
+                .map_err(ConnectError::Sql)?;
+            let count = match count {
+                ScalarValue::UInt64(Some(value)) => value,
+                ScalarValue::Int64(Some(value)) => u64::try_from(value)
+                    .map_err(|_| ConnectError::UnsupportedPlan("negative vector count".into()))?,
+                other => {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "vector count aggregate returned {other:?}"
+                    )));
+                }
+            };
+            let mean = ScalarValue::try_from_array(batch.column(mean_index), row)
+                .map_err(ConnectError::Sql)?;
+            let mean = match mean {
+                ScalarValue::Float64(Some(value)) => value,
+                other => {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "vector mean aggregate returned {other:?}"
+                    )));
+                }
+            };
+            let stddev = ScalarValue::try_from_array(batch.column(stddev_index), row)
+                .map_err(ConnectError::Sql)?;
+            let stddev = match stddev {
+                ScalarValue::Float64(Some(value)) => value,
+                ScalarValue::Float64(None) => 0.0,
+                other => {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "vector standard deviation aggregate returned {other:?}"
+                    )));
+                }
+            };
+            minima[dimension] = minimum;
+            maxima[dimension] = maximum;
+            observed[dimension] = count;
+            means[dimension] = mean;
+            standard_deviations[dimension] = stddev;
+        }
+    }
+    for dimension in 0..vector_size {
+        if observed[dimension] > document_count {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "vector dimension {dimension} has {observed} values for {document_count} vectors",
+                observed = observed[dimension]
+            )));
+        }
+        if observed[dimension] < document_count {
+            minima[dimension] = minima[dimension].min(0.0);
+            maxima[dimension] = maxima[dimension].max(0.0);
+        }
+        let n = document_count as f64;
+        let stored = observed[dimension] as f64;
+        let implicit_zeros = (document_count - observed[dimension]) as f64;
+        let stored_mean = means[dimension];
+        let merged_mean = stored_mean * stored / n;
+        let stored_m2 = if observed[dimension] > 1 {
+            standard_deviations[dimension].powi(2) * (stored - 1.0)
+        } else {
+            0.0
+        };
+        let merged_m2 = stored_m2 + stored_mean.powi(2) * stored * implicit_zeros / n;
+        means[dimension] = merged_mean;
+        standard_deviations[dimension] = if document_count > 1 {
+            (merged_m2 / (n - 1.0)).max(0.0).sqrt()
+        } else {
+            0.0
+        };
+    }
+    Ok(Some(VectorSummaryStatistics {
+        minima,
+        maxima,
+        nan_dimensions,
+        means,
+        standard_deviations,
+    }))
+}
+
+async fn distributed_max_abs_statistics(
+    session: &NativeSession,
+    query: &NativeQuery,
+    input_column: &str,
+) -> Result<Option<MaxAbsStatistics>, ConnectError> {
+    let Some(summary) = distributed_vector_summary(session, query, input_column).await? else {
+        return Ok(None);
+    };
+    let max_abs = summary
+        .minima
+        .iter()
+        .zip(&summary.maxima)
+        .map(|(&minimum, &maximum)| minimum.abs().max(maximum.abs()))
+        .collect();
+    Ok(Some(MaxAbsStatistics { max_abs }))
+}
+
+async fn distributed_minmax_statistics(
+    session: &NativeSession,
+    query: &NativeQuery,
+    input_column: &str,
+) -> Result<Option<MinMaxStatistics>, ConnectError> {
+    let Some(summary) = distributed_vector_summary(session, query, input_column).await? else {
+        return Ok(None);
+    };
+    if let Some(index) = summary.nan_dimensions.first() {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "MinMaxScaler input contains a non-finite value at dimension {index}"
+        )));
+    }
+    Ok(Some(MinMaxStatistics {
+        minima: summary.minima,
+        maxima: summary.maxima,
+    }))
+}
+
+async fn distributed_standard_scaler_statistics(
+    session: &NativeSession,
+    query: &NativeQuery,
+    input_column: &str,
+) -> Result<Option<StandardScalerStatistics>, ConnectError> {
+    let Some(summary) = distributed_vector_summary(session, query, input_column).await? else {
+        return Ok(None);
+    };
+    if let Some(index) = summary.nan_dimensions.first() {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "StandardScaler input contains a non-finite value at dimension {index}"
+        )));
+    }
+    for index in 0..summary.means.len() {
+        if !summary.minima[index].is_finite()
+            || !summary.maxima[index].is_finite()
+            || !summary.means[index].is_finite()
+            || !summary.standard_deviations[index].is_finite()
+        {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "StandardScaler statistics are non-finite at dimension {index}"
+            )));
+        }
+    }
+    Ok(Some(StandardScalerStatistics {
+        means: summary.means,
+        standard_deviations: summary.standard_deviations,
+    }))
+}
+
+async fn distributed_quantile_splits(
+    session: &NativeSession,
+    query: &NativeQuery,
+    input_column: &str,
+    num_buckets: usize,
+    relative_error: f64,
+) -> Result<Option<Vec<f64>>, ConnectError> {
+    const COUNT_COLUMN: &str = "__spark_rust_quantile_valid_count";
+    const SPLITS_COLUMN: &str = "__spark_rust_quantile_splits";
+    const MAX_DISTRIBUTED_VALUES: u64 = 1_000_000;
+    const MAX_DISTRIBUTED_BUCKETS: usize = 100_000;
+
+    let schema = query.arrow_schema();
+    let input_index = schema.index_of(input_column)?;
+    let input_type = schema.field(input_index).data_type();
+    if !matches!(
+        input_type,
+        ArrowDataType::Int8
+            | ArrowDataType::Int16
+            | ArrowDataType::Int32
+            | ArrowDataType::Int64
+            | ArrowDataType::UInt8
+            | ArrowDataType::UInt16
+            | ArrowDataType::UInt32
+            | ArrowDataType::UInt64
+            | ArrowDataType::Float16
+            | ArrowDataType::Float32
+            | ArrowDataType::Float64
+            | ArrowDataType::Decimal128(_, _)
+            | ArrowDataType::Decimal256(_, _)
+    ) {
+        return Ok(None);
+    }
+
+    // QuantileDiscretizer omits null and NaN values while fitting. Cast first
+    // so integral/decimal inputs use the same Double quantiles as Spark ML.
+    let value = Expr::Cast(datafusion::logical_expr::Cast::new(
+        Box::new(col(input_column)),
+        ArrowDataType::Float64,
+    ));
+    let not_nan = Expr::Not(Box::new(
+        datafusion::functions::math::isnan().call(vec![value.clone()]),
+    ));
+    let valid = query.filter(not_nan).map_err(ConnectError::Sql)?;
+    let count_query = valid
+        .aggregate(
+            Vec::new(),
+            vec![aggregate_functions::count(lit(1_i32)).alias(COUNT_COLUMN)],
+        )
+        .map_err(ConnectError::Sql)?;
+    let valid_count = extract_count_result(
+        &count_query.arrow_schema(),
+        &count_query.collect().await.map_err(ConnectError::Sql)?,
+        COUNT_COLUMN,
+    )?;
+
+    // The registered Spark GK UDAF stores up to one million values per
+    // aggregate state. Preserve current behavior for larger inputs or huge
+    // bucket requests by falling back to the established local fitter.
+    if valid_count > MAX_DISTRIBUTED_VALUES || num_buckets > MAX_DISTRIBUTED_BUCKETS {
+        return Ok(None);
+    }
+
+    let state = session.session_state();
+    let Some(udaf) = state
+        .aggregate_functions()
+        .get("approx_percentile")
+        .cloned()
+    else {
+        return Err(ConnectError::UnsupportedPlan(
+            "Spark approx_percentile UDAF is not registered for distributed QuantileDiscretizer"
+                .into(),
+        ));
+    };
+    let probabilities = (1..num_buckets)
+        .map(|bucket| ScalarValue::Float64(Some(bucket as f64 / num_buckets as f64)))
+        .collect::<Vec<_>>();
+    let probability_list = ScalarValue::List(ScalarValue::new_list(
+        &probabilities,
+        &ArrowDataType::Float64,
+        false,
+    ));
+    let accuracy = if relative_error == 0.0 {
+        1_000_000_000_u64
+    } else {
+        (1.0 / relative_error).ceil().clamp(1.0, 1_000_000_000.0) as u64
+    };
+    let expression = udaf
+        .call(vec![
+            value,
+            lit(probability_list),
+            lit(ScalarValue::UInt64(Some(accuracy))),
+        ])
+        .alias(SPLITS_COLUMN);
+    let quantile_query = valid
+        .aggregate(Vec::new(), vec![expression])
+        .map_err(ConnectError::Sql)?;
+    let result_batches = quantile_query.collect().await.map_err(ConnectError::Sql)?;
+    let result_index = quantile_query.arrow_schema().index_of(SPLITS_COLUMN)?;
+    let Some(batch) = result_batches.iter().find(|batch| batch.num_rows() > 0) else {
+        return Ok(Some(Vec::new()));
+    };
+    let result =
+        ScalarValue::try_from_array(batch.column(result_index), 0).map_err(ConnectError::Sql)?;
+    let ScalarValue::List(list) = result else {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "distributed QuantileDiscretizer aggregate returned {result:?}, expected a quantile list"
+        )));
+    };
+    if list.is_null(0) {
+        return Ok(Some(Vec::new()));
+    }
+    let values = list.value(0);
+    let values = values
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .ok_or_else(|| {
+            ConnectError::UnsupportedPlan(
+                "distributed QuantileDiscretizer aggregate did not return Float64 quantiles".into(),
+            )
+        })?;
+    Ok(Some(values.iter().flatten().collect()))
+}
+
+fn extract_integer_result(
+    schema: &Arc<Schema>,
+    batches: &[RecordBatch],
+    column: &str,
+) -> Result<i64, ConnectError> {
+    let index = schema.index_of(column)?;
+    let batch = batches
+        .iter()
+        .find(|batch| batch.num_rows() > 0)
+        .ok_or_else(|| {
+            ConnectError::UnsupportedPlan("IDF size aggregate returned no row".into())
+        })?;
+    let value = ScalarValue::try_from_array(batch.column(index), 0).map_err(ConnectError::Sql)?;
+    match value {
+        ScalarValue::Int8(Some(value)) => Ok(i64::from(value)),
+        ScalarValue::Int16(Some(value)) => Ok(i64::from(value)),
+        ScalarValue::Int32(Some(value)) => Ok(i64::from(value)),
+        ScalarValue::Int64(Some(value)) => Ok(value),
+        ScalarValue::UInt64(Some(value)) => i64::try_from(value)
+            .map_err(|_| ConnectError::UnsupportedPlan("IDF size exceeds i64".into())),
+        other => Err(ConnectError::UnsupportedPlan(format!(
+            "IDF size aggregate returned {other:?}"
+        ))),
+    }
+}
+
 fn extract_ratings(
     schema: &Arc<Schema>,
     batches: &[RecordBatch],
@@ -730,6 +2057,103 @@ fn extract_ratings_cols(
     Ok(out)
 }
 
+async fn distributed_one_hot_category_size(
+    session: &NativeSession,
+    query: &NativeQuery,
+    input_column: &str,
+) -> Result<usize, ConnectError> {
+    const INVALID_COUNT_COLUMN: &str = "__spark_rust_one_hot_invalid_fit_count";
+    const MAX_INDEX_COLUMN: &str = "__spark_rust_one_hot_max_index";
+
+    let schema = query.arrow_schema();
+    let input_index = schema.index_of(input_column)?;
+    if !matches!(
+        schema.field(input_index).data_type(),
+        ArrowDataType::Int8
+            | ArrowDataType::Int16
+            | ArrowDataType::Int32
+            | ArrowDataType::Int64
+            | ArrowDataType::UInt8
+            | ArrowDataType::UInt16
+            | ArrowDataType::UInt32
+            | ArrowDataType::UInt64
+            | ArrowDataType::Float16
+            | ArrowDataType::Float32
+            | ArrowDataType::Float64
+            | ArrowDataType::Decimal32(_, _)
+            | ArrowDataType::Decimal64(_, _)
+            | ArrowDataType::Decimal128(_, _)
+            | ArrowDataType::Decimal256(_, _)
+    ) {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "OneHotEncoder input column {input_column:?} must be numeric"
+        )));
+    }
+
+    let value = datafusion::logical_expr::expr_fn::cast(col(input_column), ArrowDataType::Float64);
+    let is_nan = datafusion::functions::math::isnan().call(vec![value.clone()]);
+    let is_fractional = value
+        .clone()
+        .not_eq(datafusion::functions::math::expr_fn::floor(value.clone()));
+    let invalid = value
+        .clone()
+        .is_null()
+        .or(is_nan)
+        .or(value.clone().lt(lit(0.0_f64)))
+        .or(is_fractional)
+        .or(value.clone().gt(lit(i32::MAX as f64)));
+    let invalid_query = query
+        .filter(invalid)
+        .map_err(ConnectError::Sql)?
+        .aggregate(
+            Vec::new(),
+            vec![aggregate_functions::count(lit(1_i32)).alias(INVALID_COUNT_COLUMN)],
+        )
+        .map_err(ConnectError::Sql)?;
+    let invalid_count = extract_count_result(
+        &invalid_query.arrow_schema(),
+        &invalid_query.collect().await.map_err(ConnectError::Sql)?,
+        INVALID_COUNT_COLUMN,
+    )?;
+    if invalid_count > 0 {
+        return Err(sql_exec_err(format!(
+            "OneHotEncoder fit input {input_column:?} contains null, NaN, a negative value, a fractional category, or an index overflow"
+        )));
+    }
+
+    let max_query = query
+        .aggregate(
+            Vec::new(),
+            vec![aggregate_functions::max(value).alias(MAX_INDEX_COLUMN)],
+        )
+        .map_err(ConnectError::Sql)?;
+    let max_schema = max_query.arrow_schema();
+    let max_batches = max_query.collect().await.map_err(ConnectError::Sql)?;
+    let Some(batch) = max_batches.iter().find(|batch| batch.num_rows() > 0) else {
+        return Ok(1);
+    };
+    let max_value =
+        ScalarValue::try_from_array(batch.column(max_schema.index_of(MAX_INDEX_COLUMN)?), 0)
+            .map_err(ConnectError::Sql)?;
+    let Some(max_index) = (match max_value {
+        ScalarValue::Float64(value) => value,
+        other => {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "OneHotEncoder max aggregate must be Float64, received {other:?}"
+            )));
+        }
+    }) else {
+        // Spark starts its empty category maximum at zero, yielding one size.
+        return Ok(1);
+    };
+    let category_size = (max_index as i64)
+        .checked_add(1)
+        .and_then(|size| usize::try_from(size).ok())
+        .filter(|size| *size > 0 && *size <= i32::MAX as usize)
+        .ok_or_else(|| sql_exec_err("OneHotEncoder category size exceeds INT32".into()))?;
+    Ok(category_size)
+}
+
 impl ConnectSession {
     pub(crate) async fn execute_ml_fit(
         &self,
@@ -746,13 +2170,151 @@ impl ConnectSession {
         let params = fit.params.as_ref();
         let features_col = param_string(params, "featuresCol").unwrap_or_else(|| "features".into());
         let label_col = param_string(params, "labelCol").unwrap_or_else(|| "label".into());
+        let is_string_indexer = estimator.name == "org.apache.spark.ml.feature.StringIndexer";
+        let is_count_vectorizer = estimator.name == "org.apache.spark.ml.feature.CountVectorizer";
+        let is_idf = estimator.name == "org.apache.spark.ml.feature.IDF";
+        let is_max_abs_scaler = estimator.name == "org.apache.spark.ml.feature.MaxAbsScaler";
+        let is_minmax_scaler = estimator.name == "org.apache.spark.ml.feature.MinMaxScaler";
+        let is_standard_scaler = estimator.name == "org.apache.spark.ml.feature.StandardScaler";
+        let is_quantile_discretizer =
+            estimator.name == "org.apache.spark.ml.feature.QuantileDiscretizer";
+        let is_one_hot_encoder = estimator.name == "org.apache.spark.ml.feature.OneHotEncoder";
         let query = self.plan_relation(dataset).await?;
         let schema = query.arrow_schema();
-        let batches = query.collect().await.map_err(ConnectError::Sql)?;
+        let mut count_vectorizer_statistics = None;
+        let mut idf_statistics = None;
+        let mut max_abs_statistics = None;
+        let mut minmax_statistics = None;
+        let mut standard_scaler_statistics = None;
+        let mut quantile_splits = None;
+        let mut one_hot_category_sizes = None;
+        let (batches, string_indexer_frequencies) = if is_string_indexer {
+            const LABEL_COLUMN: &str = "__spark_rust_string_indexer_label";
+            const FREQUENCY_COLUMN: &str = "__spark_rust_string_indexer_frequency";
+            let input_col = param_string(params, "inputCol").unwrap_or_else(|| "input".into());
+            let input_index = schema.index_of(&input_col)?;
+            if schema.field(input_index).data_type() != &ArrowDataType::Utf8 {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "ML StringIndexer input column {input_col:?} must be Utf8"
+                )));
+            }
+            let grouped = query
+                .aggregate(
+                    vec![col(&input_col).alias(LABEL_COLUMN)],
+                    vec![aggregate_functions::count(lit(1_i32)).alias(FREQUENCY_COLUMN)],
+                )
+                .map_err(ConnectError::Sql)?;
+            let grouped_schema = grouped.arrow_schema();
+            let grouped_batches = grouped.collect().await.map_err(ConnectError::Sql)?;
+            let frequencies = extract_string_frequencies(
+                &grouped_schema,
+                &grouped_batches,
+                LABEL_COLUMN,
+                FREQUENCY_COLUMN,
+            )?;
+            (Vec::new(), frequencies)
+        } else if is_count_vectorizer {
+            let input_col = param_string(params, "inputCol").unwrap_or_else(|| "words".into());
+            count_vectorizer_statistics =
+                distributed_count_vectorizer_statistics(&self.sql, &query, &input_col).await?;
+            if count_vectorizer_statistics.is_some() {
+                (Vec::new(), Vec::new())
+            } else {
+                (
+                    query.collect().await.map_err(ConnectError::Sql)?,
+                    Vec::new(),
+                )
+            }
+        } else if is_idf {
+            let input_col = param_string(params, "inputCol").unwrap_or_else(|| "featuresTF".into());
+            idf_statistics = distributed_idf_statistics(&self.sql, &query, &input_col).await?;
+            if idf_statistics.is_some() {
+                (Vec::new(), Vec::new())
+            } else {
+                (
+                    query.collect().await.map_err(ConnectError::Sql)?,
+                    Vec::new(),
+                )
+            }
+        } else if is_max_abs_scaler {
+            let input_col = param_string(params, "inputCol").unwrap_or_else(|| "input".into());
+            max_abs_statistics =
+                distributed_max_abs_statistics(&self.sql, &query, &input_col).await?;
+            if max_abs_statistics.is_some() {
+                (Vec::new(), Vec::new())
+            } else {
+                (
+                    query.collect().await.map_err(ConnectError::Sql)?,
+                    Vec::new(),
+                )
+            }
+        } else if is_minmax_scaler {
+            let input_col = param_string(params, "inputCol").unwrap_or_else(|| "features".into());
+            minmax_statistics =
+                distributed_minmax_statistics(&self.sql, &query, &input_col).await?;
+            if minmax_statistics.is_some() {
+                (Vec::new(), Vec::new())
+            } else {
+                (
+                    query.collect().await.map_err(ConnectError::Sql)?,
+                    Vec::new(),
+                )
+            }
+        } else if is_standard_scaler {
+            let input_col = param_string(params, "inputCol").unwrap_or_else(|| "features".into());
+            standard_scaler_statistics =
+                distributed_standard_scaler_statistics(&self.sql, &query, &input_col).await?;
+            if standard_scaler_statistics.is_some() {
+                (Vec::new(), Vec::new())
+            } else {
+                (
+                    query.collect().await.map_err(ConnectError::Sql)?,
+                    Vec::new(),
+                )
+            }
+        } else if is_quantile_discretizer {
+            let input_col = param_string(params, "inputCol").unwrap_or_else(|| "input".into());
+            quantile_splits = distributed_quantile_splits(
+                &self.sql,
+                &query,
+                &input_col,
+                param_usize(params, "numBuckets").unwrap_or(2),
+                param_f64(params, "relativeError").unwrap_or(0.001),
+            )
+            .await?;
+            if quantile_splits.is_some() {
+                (Vec::new(), Vec::new())
+            } else {
+                (
+                    query.collect().await.map_err(ConnectError::Sql)?,
+                    Vec::new(),
+                )
+            }
+        } else if is_one_hot_encoder {
+            let input_cols = one_hot_columns(params, "inputCols", "inputCol", &[])?;
+            let output_cols = one_hot_columns(params, "outputCols", "outputCol", &[])?;
+            if input_cols.len() != output_cols.len() || input_cols.is_empty() {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "OneHotEncoder requires equally sized non-empty inputCols/outputCols, received {}/{}",
+                    input_cols.len(),
+                    output_cols.len()
+                )));
+            }
+            let mut category_sizes = Vec::with_capacity(input_cols.len());
+            for input_col in &input_cols {
+                category_sizes
+                    .push(distributed_one_hot_category_size(&self.sql, &query, input_col).await?);
+            }
+            one_hot_category_sizes = Some(category_sizes);
+            (Vec::new(), Vec::new())
+        } else {
+            (
+                query.collect().await.map_err(ConnectError::Sql)?,
+                Vec::new(),
+            )
+        };
         let is_als = estimator.name == "org.apache.spark.ml.recommendation.ALS";
-        let is_pic =
-            estimator.name == "org.apache.spark.ml.clustering.PowerIterationClustering";
-        let is_string_indexer = estimator.name == "org.apache.spark.ml.feature.StringIndexer";
+        let is_pic = estimator.name == "org.apache.spark.ml.clustering.PowerIterationClustering";
         let als_ratings: Vec<Rating> = if is_als {
             extract_ratings(&schema, &batches, params)?
         } else {
@@ -763,20 +2325,33 @@ impl ConnectSession {
         } else {
             Vec::new()
         };
-        let string_values: Vec<Option<String>> = if is_string_indexer {
-            let input_col = param_string(params, "inputCol").unwrap_or_else(|| "input".into());
-            extract_string_col(&schema, &batches, &input_col)?
-        } else {
-            Vec::new()
-        };
         let features = if is_als
             || is_string_indexer
+            || is_one_hot_encoder
             || is_pic
             || estimator.name == "org.apache.spark.ml.feature.CountVectorizer"
             || estimator.name == "org.apache.spark.ml.feature.Word2Vec"
             || estimator.name == "org.apache.spark.ml.feature.QuantileDiscretizer"
+            || (is_idf && idf_statistics.is_some())
+            || (is_max_abs_scaler && max_abs_statistics.is_some())
+            || (is_minmax_scaler && minmax_statistics.is_some())
+            || (is_standard_scaler && standard_scaler_statistics.is_some())
+            || (is_quantile_discretizer && quantile_splits.is_some())
         {
             Vec::new()
+        } else if is_idf || is_max_abs_scaler || is_minmax_scaler || is_standard_scaler {
+            let input_col = param_string(params, "inputCol").unwrap_or_else(|| "featuresTF".into());
+            let input_col = if is_max_abs_scaler || is_minmax_scaler || is_standard_scaler {
+                let default = if is_max_abs_scaler {
+                    "input"
+                } else {
+                    "features"
+                };
+                param_string(params, "inputCol").unwrap_or_else(|| default.into())
+            } else {
+                input_col
+            };
+            extract_features(&schema, &batches, &input_col)?
         } else if estimator.name == "org.apache.spark.ml.classification.FMClassifier"
             || estimator.name == "org.apache.spark.ml.regression.FMRegressor"
         {
@@ -788,11 +2363,13 @@ impl ConnectSession {
             extract_features(&schema, &batches, &features_col)?
         };
         let documents: Vec<Vec<String>> =
-            if estimator.name == "org.apache.spark.ml.feature.CountVectorizer"
-                || estimator.name == "org.apache.spark.ml.feature.Word2Vec"
-            {
-                let input_col =
-                    param_string(params, "inputCol").unwrap_or_else(|| "words".into());
+            if is_count_vectorizer && count_vectorizer_statistics.is_some() {
+                Vec::new()
+            } else if is_count_vectorizer {
+                let input_col = param_string(params, "inputCol").unwrap_or_else(|| "words".into());
+                extract_count_vectorizer_documents(&schema, &batches, &input_col)?
+            } else if estimator.name == "org.apache.spark.ml.feature.Word2Vec" {
+                let input_col = param_string(params, "inputCol").unwrap_or_else(|| "words".into());
                 extract_string_list_col(&schema, &batches, &input_col)?
                     .into_iter()
                     .map(|list| list.unwrap_or_default())
@@ -801,9 +2378,8 @@ impl ConnectSession {
                 Vec::new()
             };
         let quantile_values: Vec<Option<f64>> =
-            if estimator.name == "org.apache.spark.ml.feature.QuantileDiscretizer" {
-                let input_col =
-                    param_string(params, "inputCol").unwrap_or_else(|| "input".into());
+            if is_quantile_discretizer && quantile_splits.is_none() {
+                let input_col = param_string(params, "inputCol").unwrap_or_else(|| "input".into());
                 extract_optional_doubles(&schema, &batches, &input_col)?
             } else {
                 Vec::new()
@@ -823,6 +2399,7 @@ impl ConnectSession {
             || estimator.name == "org.apache.spark.ml.feature.MaxAbsScaler"
             || is_als
             || is_string_indexer
+            || is_one_hot_encoder
         {
             Vec::new()
         } else {
@@ -883,7 +2460,8 @@ impl ConnectSession {
                     })?;
                 }
                 let mut distinct_labels: Vec<f64> = labels.clone();
-                distinct_labels.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                distinct_labels
+                    .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
                 distinct_labels.dedup();
                 if distinct_labels.len() > 2 {
                     FittedMlModel::MulticlassLogisticRegression(
@@ -911,28 +2489,32 @@ impl ConnectSession {
                     est = est.with_impurity(parse_impurity(&impurity)?);
                 }
                 FittedMlModel::DecisionTreeClassifier(
-                    est.fit(&features, &labels).map_err(|e| sql_exec_err(e.to_string()))?,
+                    est.fit(&features, &labels)
+                        .map_err(|e| sql_exec_err(e.to_string()))?,
                 )
             }
             "org.apache.spark.ml.regression.DecisionTreeRegressor" => {
                 let mut est = DecisionTreeRegressor::new();
                 est = apply_dt_regressor_params(est, params)?;
                 FittedMlModel::DecisionTreeRegressor(
-                    est.fit(&features, &labels).map_err(|e| sql_exec_err(e.to_string()))?,
+                    est.fit(&features, &labels)
+                        .map_err(|e| sql_exec_err(e.to_string()))?,
                 )
             }
             "org.apache.spark.ml.classification.RandomForestClassifier" => {
                 let mut est = RandomForestClassifier::new();
                 est = apply_forest_classifier_params(est, params)?;
                 FittedMlModel::RandomForestClassifier(
-                    est.fit(&features, &labels).map_err(|e| sql_exec_err(e.to_string()))?,
+                    est.fit(&features, &labels)
+                        .map_err(|e| sql_exec_err(e.to_string()))?,
                 )
             }
             "org.apache.spark.ml.regression.RandomForestRegressor" => {
                 let mut est = RandomForestRegressor::new();
                 est = apply_forest_regressor_params(est, params)?;
                 FittedMlModel::RandomForestRegressor(
-                    est.fit(&features, &labels).map_err(|e| sql_exec_err(e.to_string()))?,
+                    est.fit(&features, &labels)
+                        .map_err(|e| sql_exec_err(e.to_string()))?,
                 )
             }
             "org.apache.spark.ml.classification.GBTClassifier" => {
@@ -946,14 +2528,16 @@ impl ConnectSession {
                 let mut est = GBTClassifier::new();
                 est = apply_gbt_classifier_params(est, params)?;
                 FittedMlModel::GBTClassifier(
-                    est.fit(&features, &labels).map_err(|e| sql_exec_err(e.to_string()))?,
+                    est.fit(&features, &labels)
+                        .map_err(|e| sql_exec_err(e.to_string()))?,
                 )
             }
             "org.apache.spark.ml.regression.GBTRegressor" => {
                 let mut est = GBTRegressor::new();
                 est = apply_gbt_regressor_params(est, params)?;
                 FittedMlModel::GBTRegressor(
-                    est.fit(&features, &labels).map_err(|e| sql_exec_err(e.to_string()))?,
+                    est.fit(&features, &labels)
+                        .map_err(|e| sql_exec_err(e.to_string()))?,
                 )
             }
             "org.apache.spark.ml.classification.LinearSVC" => {
@@ -964,16 +2548,21 @@ impl ConnectSession {
                 }
                 let mut est = LinearSVC::new();
                 if let Some(max_iter) = param_usize(params, "maxIter") {
-                    est = est.with_max_iter(max_iter).map_err(|e| sql_exec_err(e.to_string()))?;
+                    est = est
+                        .with_max_iter(max_iter)
+                        .map_err(|e| sql_exec_err(e.to_string()))?;
                 }
                 if let Some(reg) = param_f64(params, "regParam") {
-                    est = est.with_reg_param(reg).map_err(|e| sql_exec_err(e.to_string()))?;
+                    est = est
+                        .with_reg_param(reg)
+                        .map_err(|e| sql_exec_err(e.to_string()))?;
                 }
                 if let Some(threshold) = param_f64(params, "threshold") {
                     est = est.with_threshold(threshold);
                 }
                 FittedMlModel::LinearSVC(
-                    est.fit(&features, &labels).map_err(|e| sql_exec_err(e.to_string()))?,
+                    est.fit(&features, &labels)
+                        .map_err(|e| sql_exec_err(e.to_string()))?,
                 )
             }
             "org.apache.spark.ml.classification.NaiveBayes" => {
@@ -1011,7 +2600,9 @@ impl ConnectSession {
                         .map_err(|e| sql_exec_err(e.to_string()))?;
                 }
                 if let Some(tol) = param_f64(params, "tol") {
-                    config = config.with_tolerance(tol).map_err(|e| sql_exec_err(e.to_string()))?;
+                    config = config
+                        .with_tolerance(tol)
+                        .map_err(|e| sql_exec_err(e.to_string()))?;
                 }
                 if let Some(seed) = param_i64(params, "seed") {
                     config = config.with_seed(seed as u64);
@@ -1038,7 +2629,9 @@ impl ConnectSession {
                     .filter_map(|v| usize::try_from(v).ok())
                     .collect();
                 let mut est = MultilayerPerceptronClassifier::new();
-                est = est.with_layers(layers).map_err(|e| sql_exec_err(e.to_string()))?;
+                est = est
+                    .with_layers(layers)
+                    .map_err(|e| sql_exec_err(e.to_string()))?;
                 if let Some(max_iter) = param_usize(params, "maxIter") {
                     est = est.with_max_iter(max_iter);
                 }
@@ -1046,13 +2639,16 @@ impl ConnectSession {
                     est = est.with_seed(seed);
                 }
                 FittedMlModel::MultilayerPerceptronClassifier(
-                    est.fit(&features, &labels).map_err(|e| sql_exec_err(e.to_string()))?,
+                    est.fit(&features, &labels)
+                        .map_err(|e| sql_exec_err(e.to_string()))?,
                 )
             }
             "org.apache.spark.ml.classification.FMClassifier" => {
                 let mut est = FMClassifier::new();
                 if let Some(factor_size) = param_usize(params, "factorSize") {
-                    est = est.with_factor_size(factor_size).map_err(|e| sql_exec_err(e.to_string()))?;
+                    est = est
+                        .with_factor_size(factor_size)
+                        .map_err(|e| sql_exec_err(e.to_string()))?;
                 }
                 if let Some(max_iter) = param_usize(params, "maxIter") {
                     est = est.with_max_iter(max_iter);
@@ -1064,13 +2660,16 @@ impl ConnectSession {
                     est = est.with_seed(seed);
                 }
                 FittedMlModel::FMClassifier(
-                    est.fit(&features, &labels).map_err(|e| sql_exec_err(e.to_string()))?,
+                    est.fit(&features, &labels)
+                        .map_err(|e| sql_exec_err(e.to_string()))?,
                 )
             }
             "org.apache.spark.ml.regression.FMRegressor" => {
                 let mut est = FMRegressor::new();
                 if let Some(factor_size) = param_usize(params, "factorSize") {
-                    est = est.with_factor_size(factor_size).map_err(|e| sql_exec_err(e.to_string()))?;
+                    est = est
+                        .with_factor_size(factor_size)
+                        .map_err(|e| sql_exec_err(e.to_string()))?;
                 }
                 if let Some(max_iter) = param_usize(params, "maxIter") {
                     est = est.with_max_iter(max_iter);
@@ -1082,22 +2681,29 @@ impl ConnectSession {
                     est = est.with_seed(seed);
                 }
                 FittedMlModel::FMRegressor(
-                    est.fit(&features, &labels).map_err(|e| sql_exec_err(e.to_string()))?,
+                    est.fit(&features, &labels)
+                        .map_err(|e| sql_exec_err(e.to_string()))?,
                 )
             }
             "org.apache.spark.ml.recommendation.ALS" => {
                 let mut est = ALS::new();
                 if let Some(rank) = param_usize(params, "rank") {
-                    est = est.with_rank(rank).map_err(|e| sql_exec_err(e.to_string()))?;
+                    est = est
+                        .with_rank(rank)
+                        .map_err(|e| sql_exec_err(e.to_string()))?;
                 }
                 if let Some(max_iter) = param_usize(params, "maxIter") {
                     est = est.with_max_iter(max_iter);
                 }
                 if let Some(reg) = param_f64(params, "regParam") {
-                    est = est.with_reg_param(reg).map_err(|e| sql_exec_err(e.to_string()))?;
+                    est = est
+                        .with_reg_param(reg)
+                        .map_err(|e| sql_exec_err(e.to_string()))?;
                 }
                 if let Some(alpha) = param_f64(params, "alpha") {
-                    est = est.with_alpha(alpha).map_err(|e| sql_exec_err(e.to_string()))?;
+                    est = est
+                        .with_alpha(alpha)
+                        .map_err(|e| sql_exec_err(e.to_string()))?;
                 }
                 if let Some(seed) = param_i64(params, "seed") {
                     est = est.with_seed(seed as u64);
@@ -1109,7 +2715,8 @@ impl ConnectSession {
                     est = est.with_nonnegative(nonnegative);
                 }
                 FittedMlModel::ALS(
-                    est.fit(&als_ratings).map_err(|e| sql_exec_err(e.to_string()))?,
+                    est.fit(&als_ratings)
+                        .map_err(|e| sql_exec_err(e.to_string()))?,
                 )
             }
             "org.apache.spark.ml.clustering.LDA" => {
@@ -1118,7 +2725,9 @@ impl ConnectSession {
                     est = est.with_k(k).map_err(|e| sql_exec_err(e.to_string()))?;
                 }
                 if let Some(max_iter) = param_usize(params, "maxIter") {
-                    est = est.with_max_iter(max_iter).map_err(|e| sql_exec_err(e.to_string()))?;
+                    est = est
+                        .with_max_iter(max_iter)
+                        .map_err(|e| sql_exec_err(e.to_string()))?;
                 }
                 if let Some(seed) = param_i64(params, "seed") {
                     est = est.with_seed(seed);
@@ -1142,7 +2751,8 @@ impl ConnectSession {
                     est = est.with_topic_concentration(topic_conc);
                 }
                 FittedMlModel::LDA(
-                    est.fit(&features).map_err(|e| sql_exec_err(e.to_string()))?,
+                    est.fit(&features)
+                        .map_err(|e| sql_exec_err(e.to_string()))?,
                 )
             }
             "org.apache.spark.ml.classification.OneVsRest" => {
@@ -1155,15 +2765,21 @@ impl ConnectSession {
                 }
                 let mut config = LogisticRegressionConfig::default();
                 if let Some(reg) = param_f64(params, "regParam") {
-                    config = config.with_reg_param(reg).map_err(|e| sql_exec_err(e.to_string()))?;
+                    config = config
+                        .with_reg_param(reg)
+                        .map_err(|e| sql_exec_err(e.to_string()))?;
                 }
                 if let Some(max_iter) = param_usize(params, "maxIter") {
                     if max_iter > 0 {
-                        config = config.with_max_iter(max_iter).map_err(|e| sql_exec_err(e.to_string()))?;
+                        config = config
+                            .with_max_iter(max_iter)
+                            .map_err(|e| sql_exec_err(e.to_string()))?;
                     }
                 }
                 if let Some(tol) = param_f64(params, "tol") {
-                    config = config.with_tolerance(tol).map_err(|e| sql_exec_err(e.to_string()))?;
+                    config = config
+                        .with_tolerance(tol)
+                        .map_err(|e| sql_exec_err(e.to_string()))?;
                 }
                 if let Some(fit_intercept) = param_bool(params, "fitIntercept") {
                     config = config.with_fit_intercept(fit_intercept);
@@ -1173,12 +2789,14 @@ impl ConnectSession {
                     est = est.with_raw_prediction_col(raw);
                 }
                 FittedMlModel::OneVsRest(
-                    est.fit(&features, &labels).map_err(|e| sql_exec_err(e.to_string()))?,
+                    est.fit(&features, &labels)
+                        .map_err(|e| sql_exec_err(e.to_string()))?,
                 )
             }
             "org.apache.spark.ml.feature.StringIndexer" => {
                 let input_col = param_string(params, "inputCol").unwrap_or_else(|| "input".into());
-                let output_col = param_string(params, "outputCol").unwrap_or_else(|| "index".into());
+                let output_col =
+                    param_string(params, "outputCol").unwrap_or_else(|| "index".into());
                 let mut est = StringIndexer::new(input_col, output_col)
                     .map_err(|e| sql_exec_err(e.to_string()))?;
                 if let Some(handle_invalid) = param_string(params, "handleInvalid") {
@@ -1208,10 +2826,40 @@ impl ConnectSession {
                     };
                     est = est.with_order(parsed);
                 }
-                FittedMlModel::StringIndexer(est.fit(&string_values))
+                FittedMlModel::StringIndexer(est.fit_from_frequencies(&string_indexer_frequencies))
+            }
+            "org.apache.spark.ml.feature.OneHotEncoder" => {
+                let input_cols = one_hot_columns(params, "inputCols", "inputCol", &[])?;
+                let output_cols = one_hot_columns(params, "outputCols", "outputCol", &[])?;
+                let handle_invalid = match param_string(params, "handleInvalid").as_deref() {
+                    None | Some("error") => OneHotEncoderHandleInvalid::Error,
+                    Some("keep") => OneHotEncoderHandleInvalid::Keep,
+                    Some(other) => {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "OneHotEncoder handleInvalid {other:?} is not supported (error/keep only)"
+                        )));
+                    }
+                };
+                let model = OneHotEncoderModel::from_category_sizes(
+                    one_hot_category_sizes.ok_or_else(|| {
+                        sql_exec_err("OneHotEncoder category sizes were not computed".into())
+                    })?,
+                    param_bool(params, "dropLast").unwrap_or(true),
+                    handle_invalid,
+                )
+                .map_err(|error| sql_exec_err(error.to_string()))?
+                .with_column_lists(input_cols, output_cols)
+                .map_err(|error| sql_exec_err(error.to_string()))?;
+                FittedMlModel::OneHotEncoder(model)
             }
             "org.apache.spark.ml.feature.StandardScaler" => {
                 let mut est = StandardScaler::new();
+                if let Some(input_col) = param_string(params, "inputCol") {
+                    est = est.with_input_col(input_col);
+                }
+                if let Some(output_col) = param_string(params, "outputCol") {
+                    est = est.with_output_col(output_col);
+                }
                 if let Some(with_mean) = param_bool(params, "withMean") {
                     est = est.with_mean(with_mean);
                 }
@@ -1219,14 +2867,30 @@ impl ConnectSession {
                     est = est.with_std(with_std);
                 }
                 FittedMlModel::StandardScaler(
-                    est.fit(&features).map_err(|e| sql_exec_err(e.to_string()))?,
+                    if let Some(statistics) = standard_scaler_statistics {
+                        est.fit_from_mean_std(statistics.means, statistics.standard_deviations)
+                            .map_err(|e| sql_exec_err(e.to_string()))?
+                    } else {
+                        est.fit(&features)
+                            .map_err(|e| sql_exec_err(e.to_string()))?
+                    },
                 )
             }
             "org.apache.spark.ml.feature.MaxAbsScaler" => {
-                let est = MaxAbsScaler::new();
-                FittedMlModel::MaxAbsScaler(
-                    est.fit(&features).map_err(|e| sql_exec_err(e.to_string()))?,
-                )
+                let mut est = MaxAbsScaler::new();
+                if let Some(input_col) = param_string(params, "inputCol") {
+                    est = est.with_input_col(input_col);
+                }
+                if let Some(output_col) = param_string(params, "outputCol") {
+                    est = est.with_output_col(output_col);
+                }
+                FittedMlModel::MaxAbsScaler(if let Some(statistics) = max_abs_statistics {
+                    est.fit_from_max_abs(statistics.max_abs)
+                        .map_err(|e| sql_exec_err(e.to_string()))?
+                } else {
+                    est.fit(&features)
+                        .map_err(|e| sql_exec_err(e.to_string()))?
+                })
             }
             "org.apache.spark.ml.clustering.GaussianMixture" => {
                 let covariance = match param_string(params, "covarianceType").as_deref() {
@@ -1253,7 +2917,8 @@ impl ConnectSession {
                     config.seed = seed as u64;
                 }
                 FittedMlModel::GaussianMixture(
-                    GaussianMixture::fit(&features, config).map_err(|e| sql_exec_err(e.to_string()))?,
+                    GaussianMixture::fit(&features, config)
+                        .map_err(|e| sql_exec_err(e.to_string()))?,
                 )
             }
             "org.apache.spark.ml.clustering.BisectingKMeans" => {
@@ -1275,7 +2940,8 @@ impl ConnectSession {
                     distance_measure,
                 };
                 FittedMlModel::BisectingKMeans(
-                    BisectingKMeans::fit(&features, config).map_err(|e| sql_exec_err(e.to_string()))?,
+                    BisectingKMeans::fit(&features, config)
+                        .map_err(|e| sql_exec_err(e.to_string()))?,
                 )
             }
             "org.apache.spark.ml.clustering.PowerIterationClustering" => {
@@ -1314,7 +2980,8 @@ impl ConnectSession {
                     assignment,
                     src_col: param_string(params, "srcCol").unwrap_or_else(|| "src".into()),
                     dst_col: param_string(params, "dstCol").unwrap_or_else(|| "dst".into()),
-                    weight_col: param_string(params, "weightCol").unwrap_or_else(|| "weight".into()),
+                    weight_col: param_string(params, "weightCol")
+                        .unwrap_or_else(|| "weight".into()),
                 })
             }
             "org.apache.spark.ml.feature.CountVectorizer" => {
@@ -1324,16 +2991,24 @@ impl ConnectSession {
                 )
                 .map_err(|e| sql_exec_err(e.to_string()))?;
                 if let Some(vocab_size) = param_usize(params, "vocabularySize") {
-                    est = est.with_vocab_size(vocab_size).map_err(|e| sql_exec_err(e.to_string()))?;
+                    est = est
+                        .with_vocab_size(vocab_size)
+                        .map_err(|e| sql_exec_err(e.to_string()))?;
                 }
                 if let Some(min_df) = param_f64(params, "minDF") {
-                    est = est.with_min_df(min_df).map_err(|e| sql_exec_err(e.to_string()))?;
+                    est = est
+                        .with_min_df(min_df)
+                        .map_err(|e| sql_exec_err(e.to_string()))?;
                 }
                 if let Some(max_df) = param_f64(params, "maxDF") {
-                    est = est.with_max_df(max_df).map_err(|e| sql_exec_err(e.to_string()))?;
+                    est = est
+                        .with_max_df(max_df)
+                        .map_err(|e| sql_exec_err(e.to_string()))?;
                 }
                 if let Some(min_tf) = param_f64(params, "minTF") {
-                    est = est.with_min_tf(min_tf).map_err(|e| sql_exec_err(e.to_string()))?;
+                    est = est
+                        .with_min_tf(min_tf)
+                        .map_err(|e| sql_exec_err(e.to_string()))?;
                 }
                 if let Some(binary) = param_bool(params, "binary") {
                     est = est.with_binary(binary);
@@ -1343,37 +3018,57 @@ impl ConnectSession {
                         CountVectorizerModel::new(vocabulary)
                             .map_err(|e| sql_exec_err(e.to_string()))?
                             .with_columns(
-                                param_string(params, "inputCol")
-                                    .unwrap_or_else(|| "words".into()),
+                                param_string(params, "inputCol").unwrap_or_else(|| "words".into()),
                                 param_string(params, "outputCol")
                                     .unwrap_or_else(|| "features".into()),
                             )
                             .map_err(|e| sql_exec_err(e.to_string()))?
                     }
-                    _ => est
-                        .fit(&documents)
-                        .map_err(|e| sql_exec_err(e.to_string()))?,
+                    _ => match count_vectorizer_statistics.as_ref() {
+                        Some(statistics) => est
+                            .fit_from_counts(statistics.document_count, &statistics.term_counts)
+                            .map_err(|e| sql_exec_err(e.to_string()))?,
+                        None => est
+                            .fit(&documents)
+                            .map_err(|e| sql_exec_err(e.to_string()))?,
+                    },
                 };
                 FittedMlModel::CountVectorizer(model)
             }
             "org.apache.spark.ml.feature.IDF" => {
                 let mut est = IDF::new();
+                let input_col =
+                    param_string(params, "inputCol").unwrap_or_else(|| "featuresTF".into());
+                let output_col =
+                    param_string(params, "outputCol").unwrap_or_else(|| "featuresIDF".into());
+                est = est.with_input_col(input_col).with_output_col(output_col);
                 if let Some(min_doc_freq) = param_usize(params, "minDocFreq") {
                     est = est
                         .with_min_doc_freq(min_doc_freq as i32)
                         .map_err(|e| sql_exec_err(e.to_string()))?;
                 }
-                FittedMlModel::IDF(
-                    est.fit(&features).map_err(|e| sql_exec_err(e.to_string()))?,
-                )
+                let model = match idf_statistics.as_ref() {
+                    Some(statistics) => est.fit_from_document_frequencies(
+                        statistics.vector_size,
+                        statistics.document_count,
+                        &statistics.document_frequencies,
+                    ),
+                    None => est.fit(&features),
+                }
+                .map_err(|e| sql_exec_err(e.to_string()))?;
+                FittedMlModel::IDF(model)
             }
             "org.apache.spark.ml.feature.Word2Vec" => {
                 let mut est = Word2Vec::new();
                 if let Some(vector_size) = param_usize(params, "vectorSize") {
-                    est = est.with_vector_size(vector_size).map_err(|e| sql_exec_err(e.to_string()))?;
+                    est = est
+                        .with_vector_size(vector_size)
+                        .map_err(|e| sql_exec_err(e.to_string()))?;
                 }
                 if let Some(window_size) = param_usize(params, "windowSize") {
-                    est = est.with_window_size(window_size).map_err(|e| sql_exec_err(e.to_string()))?;
+                    est = est
+                        .with_window_size(window_size)
+                        .map_err(|e| sql_exec_err(e.to_string()))?;
                 }
                 if let Some(min_count) = param_usize(params, "minCount") {
                     est = est.with_min_count(min_count);
@@ -1382,29 +3077,40 @@ impl ConnectSession {
                     est = est.with_num_iterations(max_iter);
                 }
                 if let Some(step_size) = param_f64(params, "stepSize") {
-                    est = est.with_step_size(step_size).map_err(|e| sql_exec_err(e.to_string()))?;
+                    est = est
+                        .with_step_size(step_size)
+                        .map_err(|e| sql_exec_err(e.to_string()))?;
                 }
                 if let Some(seed) = param_i64(params, "seed") {
                     est = est.with_seed(seed as u64);
                 }
                 FittedMlModel::Word2Vec(
-                    est.fit(&documents).map_err(|e| sql_exec_err(e.to_string()))?,
+                    est.fit(&documents)
+                        .map_err(|e| sql_exec_err(e.to_string()))?,
                 )
             }
             "org.apache.spark.ml.feature.MinMaxScaler" => {
                 let feature_min = param_f64(params, "featureMin").unwrap_or(0.0);
                 let feature_max = param_f64(params, "featureMax").unwrap_or(1.0);
-                let est = MinMaxScaler::new(feature_min, feature_max)
+                let mut est = MinMaxScaler::new(feature_min, feature_max)
                     .map_err(|e| sql_exec_err(e.to_string()))?;
-                FittedMlModel::MinMaxScaler(
-                    est.fit(&features).map_err(|e| sql_exec_err(e.to_string()))?,
-                )
+                if let Some(input_col) = param_string(params, "inputCol") {
+                    est = est.with_input_col(input_col);
+                }
+                if let Some(output_col) = param_string(params, "outputCol") {
+                    est = est.with_output_col(output_col);
+                }
+                FittedMlModel::MinMaxScaler(if let Some(statistics) = minmax_statistics {
+                    est.fit_from_min_max(statistics.minima, statistics.maxima)
+                        .map_err(|e| sql_exec_err(e.to_string()))?
+                } else {
+                    est.fit(&features)
+                        .map_err(|e| sql_exec_err(e.to_string()))?
+                })
             }
             "org.apache.spark.ml.feature.PCA" => {
                 let k = param_usize(params, "k").ok_or_else(|| {
-                    ConnectError::UnsupportedPlan(
-                        "PCA requires the k param".into(),
-                    )
+                    ConnectError::UnsupportedPlan("PCA requires the k param".into())
                 })?;
                 let mut est = PCA::new(k).map_err(|e| sql_exec_err(e.to_string()))?;
                 if let Some(input_col) = param_string(params, "inputCol") {
@@ -1414,16 +3120,21 @@ impl ConnectSession {
                     est = est.with_output_col(output_col);
                 }
                 FittedMlModel::PCA(
-                    est.fit(&features).map_err(|e| sql_exec_err(e.to_string()))?,
+                    est.fit(&features)
+                        .map_err(|e| sql_exec_err(e.to_string()))?,
                 )
             }
             "org.apache.spark.ml.feature.QuantileDiscretizer" => {
                 let mut est = QuantileDiscretizer::new();
                 if let Some(num_buckets) = param_usize(params, "numBuckets") {
-                    est = est.with_num_buckets(num_buckets).map_err(|e| sql_exec_err(e.to_string()))?;
+                    est = est
+                        .with_num_buckets(num_buckets)
+                        .map_err(|e| sql_exec_err(e.to_string()))?;
                 }
                 if let Some(relative_error) = param_f64(params, "relativeError") {
-                    est = est.with_relative_error(relative_error).map_err(|e| sql_exec_err(e.to_string()))?;
+                    est = est
+                        .with_relative_error(relative_error)
+                        .map_err(|e| sql_exec_err(e.to_string()))?;
                 }
                 if let Some(handle_invalid) = param_string(params, "handleInvalid") {
                     let parsed = match handle_invalid.as_str() {
@@ -1438,9 +3149,13 @@ impl ConnectSession {
                     };
                     est = est.with_handle_invalid(parsed);
                 }
-                FittedMlModel::QuantileDiscretizer(
-                    est.fit(&quantile_values).map_err(|e| sql_exec_err(e.to_string()))?,
-                )
+                FittedMlModel::QuantileDiscretizer(if let Some(splits) = quantile_splits.as_ref() {
+                    est.fit_from_quantiles(splits)
+                        .map_err(|e| sql_exec_err(e.to_string()))?
+                } else {
+                    est.fit(&quantile_values)
+                        .map_err(|e| sql_exec_err(e.to_string()))?
+                })
             }
             other => {
                 return Err(ConnectError::UnsupportedPlan(format!(
@@ -1514,16 +3229,158 @@ impl ConnectSession {
             ConnectError::UnsupportedPlan("ML Transform has no input relation".into())
         })?;
         let query = self.plan_relation(input).await?;
-        let schema = query.arrow_schema();
-        let batches = query.collect().await.map_err(ConnectError::Sql)?;
         let params = transform.params.as_ref();
-        let features_col = param_string(params, "featuresCol").unwrap_or_else(|| "features".into());
-        let prediction_col =
-            param_string(params, "predictionCol").unwrap_or_else(|| "prediction".into());
         let operator = transform
             .operator
             .as_ref()
             .ok_or_else(|| ConnectError::UnsupportedPlan("ML Transform has no operator".into()))?;
+        if matches!(operator, proto::ml_relation::transform::Operator::Transformer(operator)
+            if operator.name == "org.apache.spark.ml.feature.VectorSlicer") {
+            return self.ml_transform_vector_slicer(&query, params);
+        }
+        if matches!(operator, proto::ml_relation::transform::Operator::Transformer(operator)
+            if operator.name == "org.apache.spark.ml.feature.PolynomialExpansion") {
+            return self.ml_transform_polynomial_expansion(&query, params);
+        }
+        if matches!(operator, proto::ml_relation::transform::Operator::Transformer(operator)
+            if operator.name == "org.apache.spark.ml.feature.DCT") {
+            return self.ml_transform_dct(&query, params);
+        }
+        if matches!(operator, proto::ml_relation::transform::Operator::Transformer(operator)
+            if operator.name == "org.apache.spark.ml.feature.ElementwiseProduct") {
+            return self.ml_transform_elementwise_product(&query, params);
+        }
+        if matches!(operator, proto::ml_relation::transform::Operator::Transformer(operator)
+            if operator.name == "org.apache.spark.ml.feature.Normalizer") {
+            return self.ml_transform_normalizer(&query, params);
+        }
+        if matches!(operator, proto::ml_relation::transform::Operator::Transformer(operator)
+            if operator.name == "org.apache.spark.ml.feature.HashingTF") {
+            return self.ml_transform_hashing_tf(&query, params);
+        }
+        if matches!(
+            operator,
+            proto::ml_relation::transform::Operator::Transformer(operator)
+                if operator.name == "org.apache.spark.ml.feature.Bucketizer"
+        ) {
+            return self.ml_transform_bucketizer(&query, params).await;
+        }
+        if matches!(
+            operator,
+            proto::ml_relation::transform::Operator::Transformer(operator)
+                if operator.name == "org.apache.spark.ml.feature.IndexToString"
+        ) {
+            return self.ml_transform_index_to_string(&query, params).await;
+        }
+        if matches!(
+            operator,
+            proto::ml_relation::transform::Operator::Transformer(operator)
+                if operator.name == "org.apache.spark.ml.feature.Binarizer"
+        ) {
+            if params.is_some_and(|params| params.params.contains_key("inputCols") || params.params.contains_key("outputCols")) {
+                return self.ml_transform_binarizer_multi(&query, params);
+            }
+            if params.is_some_and(|params| params.params.contains_key("thresholds")) {
+                return Err(sql_exec_err("thresholds cannot be set for single-column Binarizer".into()));
+            }
+            let schema = query.arrow_schema();
+            let input_col = param_string(params, "inputCol").unwrap_or_else(|| "input".into());
+            if schema.field_with_name(&input_col).is_ok_and(|field| {
+                matches!(
+                    field.data_type(),
+                    ArrowDataType::Float64
+                        | ArrowDataType::Float32
+                        | ArrowDataType::Int64
+                        | ArrowDataType::Int32
+                )
+            }) {
+                return self.ml_transform_binarizer(&query, params);
+            }
+            if schema.field_with_name(&input_col).is_ok_and(|field| matches!(field.data_type(), ArrowDataType::Struct(_))) {
+                return self.ml_transform_binarizer_vector(&query, params);
+            }
+        }
+        if matches!(
+            operator,
+            proto::ml_relation::transform::Operator::Transformer(operator)
+                if operator.name == "org.apache.spark.ml.feature.Tokenizer"
+        ) {
+            return self.ml_transform_tokenizer(&query, params).await;
+        }
+        if matches!(
+            operator,
+            proto::ml_relation::transform::Operator::Transformer(operator)
+                if operator.name == "org.apache.spark.ml.feature.RegexTokenizer"
+        ) {
+            return self.ml_transform_regex_tokenizer(&query, params).await;
+        }
+        if matches!(
+            operator,
+            proto::ml_relation::transform::Operator::Transformer(operator)
+                if operator.name == "org.apache.spark.ml.feature.StopWordsRemover"
+        ) {
+            return self.ml_transform_stop_words_remover(&query, params).await;
+        }
+        if matches!(
+            operator,
+            proto::ml_relation::transform::Operator::Transformer(operator)
+                if operator.name == "org.apache.spark.ml.feature.NGram"
+        ) {
+            return self.ml_transform_ngram(&query, params).await;
+        }
+        if let proto::ml_relation::transform::Operator::ObjRef(reference) = operator {
+            let model = self
+                .ml_models
+                .read()
+                .map_err(|_| {
+                    ConnectError::UnsupportedPlan("ML model registry lock is poisoned".into())
+                })?
+                .get(&reference.id)
+                .cloned()
+                .ok_or_else(|| {
+                    ConnectError::UnsupportedPlan(format!(
+                        "unknown ML model object id {:?}",
+                        reference.id
+                    ))
+                })?;
+            match model {
+                FittedMlModel::StringIndexer(model) => {
+                    return self
+                        .ml_transform_string_indexer(&query, &model, params)
+                        .await;
+                }
+                FittedMlModel::OneHotEncoder(model) => {
+                    return self
+                        .ml_transform_one_hot_encoder(&query, &model, params)
+                        .await;
+                }
+                FittedMlModel::MaxAbsScaler(model) => {
+                    return self
+                        .ml_transform_max_abs_scaler(&query, &model, params)
+                        .await;
+                }
+                FittedMlModel::MinMaxScaler(model) => {
+                    return self
+                        .ml_transform_min_max_scaler(&query, &model, params)
+                        .await;
+                }
+                FittedMlModel::StandardScaler(model) => {
+                    return self.ml_transform_standard_scaler(&query, &model, params).await;
+                }
+                FittedMlModel::IDF(model) => {
+                    return self.ml_transform_idf(&query, &model, params).await;
+                }
+                FittedMlModel::CountVectorizer(model) => {
+                    return self.ml_transform_count_vectorizer(&query, &model, params).await;
+                }
+                _ => {}
+            }
+        }
+        let schema = query.arrow_schema();
+        let batches = query.collect().await.map_err(ConnectError::Sql)?;
+        let features_col = param_string(params, "featuresCol").unwrap_or_else(|| "features".into());
+        let prediction_col =
+            param_string(params, "predictionCol").unwrap_or_else(|| "prediction".into());
         let model = match operator {
             proto::ml_relation::transform::Operator::ObjRef(reference) => {
                 let registry = self.ml_models.read().map_err(|_| {
@@ -1555,12 +3412,17 @@ impl ConnectSession {
                     | "org.apache.spark.ml.feature.DCT"
                     | "org.apache.spark.ml.feature.PolynomialExpansion"
                     | "org.apache.spark.ml.feature.VectorSlicer" => {
-                        return self.ml_transform_stateless_feature(&operator.name, &schema, &batches, params);
+                        return self.ml_transform_stateless_feature(
+                            &operator.name,
+                            &schema,
+                            &batches,
+                            params,
+                        );
                     }
                     _ => {}
                 }
                 return Err(ConnectError::UnsupportedPlan(format!(
-                    "ML transformer operator {:?} is not supported by the native engine yet (fitted models via MLCommand Fit, VectorAssembler and PowerIterationClustering only)",
+                    "ML transformer operator {:?} is not supported by the native engine yet (fitted models via MLCommand Fit, Bucketizer, VectorAssembler and PowerIterationClustering only)",
                     operator.name
                 )));
             }
@@ -1568,7 +3430,12 @@ impl ConnectSession {
         let features_index = if param_string_list(params, "featuresCols").is_some()
             || matches!(
                 model,
-                FittedMlModel::ALS(_) | FittedMlModel::StringIndexer(_) | FittedMlModel::PowerIterationClustering(_) | FittedMlModel::CountVectorizer(_) | FittedMlModel::Word2Vec(_) | FittedMlModel::QuantileDiscretizer(_)
+                FittedMlModel::ALS(_)
+                    | FittedMlModel::StringIndexer(_)
+                    | FittedMlModel::PowerIterationClustering(_)
+                    | FittedMlModel::CountVectorizer(_)
+                    | FittedMlModel::Word2Vec(_)
+                    | FittedMlModel::QuantileDiscretizer(_)
             ) {
             schema.index_of(&features_col).unwrap_or(0)
         } else {
@@ -1716,23 +3583,46 @@ impl ConnectSession {
                 let raw_col = param_string(params, "rawPredictionCol")
                     .unwrap_or_else(|| "rawPrediction".into());
                 out_fields.push(Field::new(raw_col.clone(), vector_udt_field_type(), true));
-                out_fields.push(Field::new(probability_col.clone(), vector_udt_field_type(), true));
-                out_fields.push(Field::new(prediction_col.clone(), ArrowDataType::Float64, true));
+                out_fields.push(Field::new(
+                    probability_col.clone(),
+                    vector_udt_field_type(),
+                    true,
+                ));
+                out_fields.push(Field::new(
+                    prediction_col.clone(),
+                    ArrowDataType::Float64,
+                    true,
+                ));
                 for batch in &batches {
                     let mut preds = Vec::with_capacity(batch.num_rows());
                     let mut raw_rows = Vec::with_capacity(batch.num_rows());
                     let mut prob_rows = Vec::with_capacity(batch.num_rows());
                     for row in 0..batch.num_rows() {
                         let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
-                        preds.push(model.predict(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
-                        raw_rows.push(model.predict_raw(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
-                        prob_rows.push(model.predict_probabilities(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
+                        preds.push(
+                            model
+                                .predict(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?,
+                        );
+                        raw_rows.push(
+                            model
+                                .predict_raw(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?,
+                        );
+                        prob_rows.push(
+                            model
+                                .predict_probabilities(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?,
+                        );
                     }
                     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
                     columns.push(dense_vector_udt_array(&raw_rows));
                     columns.push(dense_vector_udt_array(&prob_rows));
                     columns.push(Arc::new(Float64Array::from(preds)));
-                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
                 }
             }
             FittedMlModel::RandomForestClassifier(model) => {
@@ -1741,23 +3631,46 @@ impl ConnectSession {
                 let raw_col = param_string(params, "rawPredictionCol")
                     .unwrap_or_else(|| "rawPrediction".into());
                 out_fields.push(Field::new(raw_col.clone(), vector_udt_field_type(), true));
-                out_fields.push(Field::new(probability_col.clone(), vector_udt_field_type(), true));
-                out_fields.push(Field::new(prediction_col.clone(), ArrowDataType::Float64, true));
+                out_fields.push(Field::new(
+                    probability_col.clone(),
+                    vector_udt_field_type(),
+                    true,
+                ));
+                out_fields.push(Field::new(
+                    prediction_col.clone(),
+                    ArrowDataType::Float64,
+                    true,
+                ));
                 for batch in &batches {
                     let mut preds = Vec::with_capacity(batch.num_rows());
                     let mut raw_rows = Vec::with_capacity(batch.num_rows());
                     let mut prob_rows = Vec::with_capacity(batch.num_rows());
                     for row in 0..batch.num_rows() {
                         let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
-                        preds.push(model.predict(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
-                        raw_rows.push(model.predict_raw(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
-                        prob_rows.push(model.predict_probabilities(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
+                        preds.push(
+                            model
+                                .predict(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?,
+                        );
+                        raw_rows.push(
+                            model
+                                .predict_raw(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?,
+                        );
+                        prob_rows.push(
+                            model
+                                .predict_probabilities(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?,
+                        );
                     }
                     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
                     columns.push(dense_vector_udt_array(&raw_rows));
                     columns.push(dense_vector_udt_array(&prob_rows));
                     columns.push(Arc::new(Float64Array::from(preds)));
-                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
                 }
             }
             FittedMlModel::GBTClassifier(model) => {
@@ -1766,24 +3679,45 @@ impl ConnectSession {
                 let raw_col = param_string(params, "rawPredictionCol")
                     .unwrap_or_else(|| "rawPrediction".into());
                 out_fields.push(Field::new(raw_col.clone(), vector_udt_field_type(), true));
-                out_fields.push(Field::new(probability_col.clone(), vector_udt_field_type(), true));
-                out_fields.push(Field::new(prediction_col.clone(), ArrowDataType::Float64, true));
+                out_fields.push(Field::new(
+                    probability_col.clone(),
+                    vector_udt_field_type(),
+                    true,
+                ));
+                out_fields.push(Field::new(
+                    prediction_col.clone(),
+                    ArrowDataType::Float64,
+                    true,
+                ));
                 for batch in &batches {
                     let mut preds = Vec::with_capacity(batch.num_rows());
                     let mut raw_rows = Vec::with_capacity(batch.num_rows());
                     let mut prob_rows = Vec::with_capacity(batch.num_rows());
                     for row in 0..batch.num_rows() {
                         let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
-                        preds.push(model.predict(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
-                        raw_rows.push(model.predict_raw(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
-                        let p = model.predict_probability(&vector).map_err(|e| sql_exec_err(e.to_string()))?;
+                        preds.push(
+                            model
+                                .predict(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?,
+                        );
+                        raw_rows.push(
+                            model
+                                .predict_raw(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?,
+                        );
+                        let p = model
+                            .predict_probability(&vector)
+                            .map_err(|e| sql_exec_err(e.to_string()))?;
                         prob_rows.push(vec![1.0 - p, p]);
                     }
                     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
                     columns.push(dense_vector_udt_array(&raw_rows));
                     columns.push(dense_vector_udt_array(&prob_rows));
                     columns.push(Arc::new(Float64Array::from(preds)));
-                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
                 }
             }
             FittedMlModel::NaiveBayes(model) => {
@@ -1792,36 +3726,67 @@ impl ConnectSession {
                 let raw_col = param_string(params, "rawPredictionCol")
                     .unwrap_or_else(|| "rawPrediction".into());
                 out_fields.push(Field::new(raw_col.clone(), vector_udt_field_type(), true));
-                out_fields.push(Field::new(probability_col.clone(), vector_udt_field_type(), true));
-                out_fields.push(Field::new(prediction_col.clone(), ArrowDataType::Float64, true));
+                out_fields.push(Field::new(
+                    probability_col.clone(),
+                    vector_udt_field_type(),
+                    true,
+                ));
+                out_fields.push(Field::new(
+                    prediction_col.clone(),
+                    ArrowDataType::Float64,
+                    true,
+                ));
                 for batch in &batches {
                     let mut preds = Vec::with_capacity(batch.num_rows());
                     let mut raw_rows = Vec::with_capacity(batch.num_rows());
                     let mut prob_rows = Vec::with_capacity(batch.num_rows());
                     for row in 0..batch.num_rows() {
                         let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
-                        preds.push(model.predict(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
-                        raw_rows.push(model.predict_log_scores(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
-                        prob_rows.push(model.predict_proba(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
+                        preds.push(
+                            model
+                                .predict(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?,
+                        );
+                        raw_rows.push(
+                            model
+                                .predict_log_scores(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?,
+                        );
+                        prob_rows.push(
+                            model
+                                .predict_proba(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?,
+                        );
                     }
                     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
                     columns.push(dense_vector_udt_array(&raw_rows));
                     columns.push(dense_vector_udt_array(&prob_rows));
                     columns.push(Arc::new(Float64Array::from(preds)));
-                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
                 }
             }
             FittedMlModel::LinearSVC(model) => {
                 let raw_col = param_string(params, "rawPredictionCol")
                     .unwrap_or_else(|| "rawPrediction".into());
                 out_fields.push(Field::new(raw_col.clone(), vector_udt_field_type(), true));
-                out_fields.push(Field::new(prediction_col.clone(), ArrowDataType::Float64, true));
+                out_fields.push(Field::new(
+                    prediction_col.clone(),
+                    ArrowDataType::Float64,
+                    true,
+                ));
                 for batch in &batches {
                     let mut preds = Vec::with_capacity(batch.num_rows());
                     let mut raw_rows = Vec::with_capacity(batch.num_rows());
                     for row in 0..batch.num_rows() {
                         let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
-                        preds.push(model.predict(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
+                        preds.push(
+                            model
+                                .predict(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?,
+                        );
                         let dense = vector.to_dense();
                         let margin: f64 = model
                             .coefficients()
@@ -1835,59 +3800,107 @@ impl ConnectSession {
                     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
                     columns.push(dense_vector_udt_array(&raw_rows));
                     columns.push(Arc::new(Float64Array::from(preds)));
-                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
                 }
             }
             FittedMlModel::DecisionTreeRegressor(model) => {
-                out_fields.push(Field::new(prediction_col.clone(), ArrowDataType::Float64, true));
+                out_fields.push(Field::new(
+                    prediction_col.clone(),
+                    ArrowDataType::Float64,
+                    true,
+                ));
                 for batch in &batches {
                     let mut preds = Vec::with_capacity(batch.num_rows());
                     for row in 0..batch.num_rows() {
                         let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
-                        preds.push(model.predict(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
+                        preds.push(
+                            model
+                                .predict(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?,
+                        );
                     }
                     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
                     columns.push(Arc::new(Float64Array::from(preds)));
-                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
                 }
             }
             FittedMlModel::RandomForestRegressor(model) => {
-                out_fields.push(Field::new(prediction_col.clone(), ArrowDataType::Float64, true));
+                out_fields.push(Field::new(
+                    prediction_col.clone(),
+                    ArrowDataType::Float64,
+                    true,
+                ));
                 for batch in &batches {
                     let mut preds = Vec::with_capacity(batch.num_rows());
                     for row in 0..batch.num_rows() {
                         let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
-                        preds.push(model.predict(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
+                        preds.push(
+                            model
+                                .predict(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?,
+                        );
                     }
                     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
                     columns.push(Arc::new(Float64Array::from(preds)));
-                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
                 }
             }
             FittedMlModel::GBTRegressor(model) => {
-                out_fields.push(Field::new(prediction_col.clone(), ArrowDataType::Float64, true));
+                out_fields.push(Field::new(
+                    prediction_col.clone(),
+                    ArrowDataType::Float64,
+                    true,
+                ));
                 for batch in &batches {
                     let mut preds = Vec::with_capacity(batch.num_rows());
                     for row in 0..batch.num_rows() {
                         let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
-                        preds.push(model.predict(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
+                        preds.push(
+                            model
+                                .predict(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?,
+                        );
                     }
                     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
                     columns.push(Arc::new(Float64Array::from(preds)));
-                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
                 }
             }
             FittedMlModel::KMeans(model) => {
-                out_fields.push(Field::new(prediction_col.clone(), ArrowDataType::Float64, true));
+                out_fields.push(Field::new(
+                    prediction_col.clone(),
+                    ArrowDataType::Float64,
+                    true,
+                ));
                 for batch in &batches {
                     let mut preds = Vec::with_capacity(batch.num_rows());
                     for row in 0..batch.num_rows() {
                         let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
-                        preds.push(model.predict(&vector).map_err(|e| sql_exec_err(e.to_string()))? as f64);
+                        preds.push(
+                            model
+                                .predict(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?
+                                as f64,
+                        );
                     }
                     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
                     columns.push(Arc::new(Float64Array::from(preds)));
-                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
                 }
             }
             FittedMlModel::MultilayerPerceptronClassifier(model) => {
@@ -1896,72 +3909,136 @@ impl ConnectSession {
                 let raw_col = param_string(params, "rawPredictionCol")
                     .unwrap_or_else(|| "rawPrediction".into());
                 out_fields.push(Field::new(raw_col.clone(), vector_udt_field_type(), true));
-                out_fields.push(Field::new(probability_col.clone(), vector_udt_field_type(), true));
-                out_fields.push(Field::new(prediction_col.clone(), ArrowDataType::Float64, true));
+                out_fields.push(Field::new(
+                    probability_col.clone(),
+                    vector_udt_field_type(),
+                    true,
+                ));
+                out_fields.push(Field::new(
+                    prediction_col.clone(),
+                    ArrowDataType::Float64,
+                    true,
+                ));
                 for batch in &batches {
                     let mut preds = Vec::with_capacity(batch.num_rows());
                     let mut prob_rows = Vec::with_capacity(batch.num_rows());
                     for row in 0..batch.num_rows() {
                         let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
-                        preds.push(model.predict(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
-                        prob_rows.push(model.predict_proba(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
+                        preds.push(
+                            model
+                                .predict(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?,
+                        );
+                        prob_rows.push(
+                            model
+                                .predict_proba(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?,
+                        );
                     }
                     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
                     columns.push(dense_vector_udt_array(&prob_rows));
                     columns.push(dense_vector_udt_array(&prob_rows));
                     columns.push(Arc::new(Float64Array::from(preds)));
-                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
                 }
             }
             FittedMlModel::FMClassifier(model) => {
                 let probability_col =
                     param_string(params, "probabilityCol").unwrap_or_else(|| "probability".into());
-                out_fields.push(Field::new(probability_col.clone(), vector_udt_field_type(), true));
-                out_fields.push(Field::new(prediction_col.clone(), ArrowDataType::Float64, true));
+                out_fields.push(Field::new(
+                    probability_col.clone(),
+                    vector_udt_field_type(),
+                    true,
+                ));
+                out_fields.push(Field::new(
+                    prediction_col.clone(),
+                    ArrowDataType::Float64,
+                    true,
+                ));
                 for batch in &batches {
                     let mut preds = Vec::with_capacity(batch.num_rows());
                     let mut prob_rows = Vec::with_capacity(batch.num_rows());
                     for row in 0..batch.num_rows() {
                         let vector = fm_input_vector(&schema, batch, row, params, features_index)?;
-                        preds.push(model.predict(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
-                        prob_rows.push(model.predict_proba(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
+                        preds.push(
+                            model
+                                .predict(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?,
+                        );
+                        prob_rows.push(
+                            model
+                                .predict_proba(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?,
+                        );
                     }
                     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
                     columns.push(dense_vector_udt_array(&prob_rows));
                     columns.push(Arc::new(Float64Array::from(preds)));
-                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
                 }
             }
             FittedMlModel::FMRegressor(model) => {
-                out_fields.push(Field::new(prediction_col.clone(), ArrowDataType::Float64, true));
+                out_fields.push(Field::new(
+                    prediction_col.clone(),
+                    ArrowDataType::Float64,
+                    true,
+                ));
                 for batch in &batches {
                     let mut preds = Vec::with_capacity(batch.num_rows());
                     for row in 0..batch.num_rows() {
                         let vector = fm_input_vector(&schema, batch, row, params, features_index)?;
-                        preds.push(model.predict(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
+                        preds.push(
+                            model
+                                .predict(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?,
+                        );
                     }
                     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
                     columns.push(Arc::new(Float64Array::from(preds)));
-                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
                 }
             }
             FittedMlModel::OneVsRest(model) => {
                 let raw_col = param_string(params, "rawPredictionCol")
                     .unwrap_or_else(|| "rawPrediction".into());
                 out_fields.push(Field::new(raw_col.clone(), vector_udt_field_type(), true));
-                out_fields.push(Field::new(prediction_col.clone(), ArrowDataType::Float64, true));
+                out_fields.push(Field::new(
+                    prediction_col.clone(),
+                    ArrowDataType::Float64,
+                    true,
+                ));
                 for batch in &batches {
                     let mut preds = Vec::with_capacity(batch.num_rows());
                     let mut raw_rows = Vec::with_capacity(batch.num_rows());
                     for row in 0..batch.num_rows() {
                         let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
-                        preds.push(model.predict(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
-                        raw_rows.push(model.raw_predictions(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
+                        preds.push(
+                            model
+                                .predict(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?,
+                        );
+                        raw_rows.push(
+                            model
+                                .raw_predictions(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?,
+                        );
                     }
                     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
                     columns.push(dense_vector_udt_array(&raw_rows));
                     columns.push(Arc::new(Float64Array::from(preds)));
-                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
                 }
             }
             FittedMlModel::ALS(model) => {
@@ -1969,7 +4046,11 @@ impl ConnectSession {
                 let item_col = param_string(params, "itemCol").unwrap_or_else(|| "item".into());
                 let cold_start_drop =
                     param_string(params, "coldStartStrategy").as_deref() == Some("drop");
-                out_fields.push(Field::new(prediction_col.clone(), ArrowDataType::Float64, true));
+                out_fields.push(Field::new(
+                    prediction_col.clone(),
+                    ArrowDataType::Float64,
+                    true,
+                ));
                 let users = extract_labels(&schema, &batches, &user_col)?;
                 let items = extract_labels(&schema, &batches, &item_col)?;
                 let mut row_cursor = 0_usize;
@@ -1990,7 +4071,10 @@ impl ConnectSession {
                     }
                     let mut columns = take_rows(batch, &kept_rows)?;
                     columns.push(Arc::new(Float64Array::from(preds)));
-                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
                 }
             }
             FittedMlModel::LDA(model) => {
@@ -2001,11 +4085,19 @@ impl ConnectSession {
                     let mut rows = Vec::with_capacity(batch.num_rows());
                     for row in 0..batch.num_rows() {
                         let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
-                        rows.push(model.transform(&vector).map_err(|e| sql_exec_err(e.to_string()))?.to_dense());
+                        rows.push(
+                            model
+                                .transform(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?
+                                .to_dense(),
+                        );
                     }
                     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
                     columns.push(dense_vector_udt_array(&rows));
-                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
                 }
             }
             FittedMlModel::StringIndexer(model) => {
@@ -2025,7 +4117,7 @@ impl ConnectSession {
                             _ => {
                                 return Err(ConnectError::UnsupportedPlan(format!(
                                     "StringIndexer input column {input_col:?} must be Utf8"
-                                )))
+                                )));
                             }
                         };
                         let mapped = model
@@ -2039,73 +4131,136 @@ impl ConnectSession {
                     }
                     let mut columns = take_rows(batch, &kept_rows)?;
                     columns.push(Arc::new(Float64Array::from(preds)));
-                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
                 }
             }
             FittedMlModel::StandardScaler(model) => {
                 let output_col = param_string(params, "outputCol")
                     .unwrap_or_else(|| model.output_col().to_string());
-                out_fields.push(Field::new(output_col.clone(), vector_udt_field_type(), true));
+                out_fields.push(Field::new(
+                    output_col.clone(),
+                    vector_udt_field_type(),
+                    true,
+                ));
                 for batch in &batches {
                     let mut rows = Vec::with_capacity(batch.num_rows());
                     for row in 0..batch.num_rows() {
                         let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
-                        rows.push(model.transform(&vector).map_err(|e| sql_exec_err(e.to_string()))?.to_dense());
+                        rows.push(
+                            model
+                                .transform(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?
+                                .to_dense(),
+                        );
                     }
                     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
                     columns.push(dense_vector_udt_array(&rows));
-                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
                 }
             }
             FittedMlModel::MaxAbsScaler(model) => {
                 let output_col = param_string(params, "outputCol")
                     .unwrap_or_else(|| model.output_col().to_string());
-                out_fields.push(Field::new(output_col.clone(), vector_udt_field_type(), true));
+                out_fields.push(Field::new(
+                    output_col.clone(),
+                    vector_udt_field_type(),
+                    true,
+                ));
                 for batch in &batches {
                     let mut rows = Vec::with_capacity(batch.num_rows());
                     for row in 0..batch.num_rows() {
                         let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
-                        rows.push(model.transform(&vector).map_err(|e| sql_exec_err(e.to_string()))?.to_dense());
+                        rows.push(
+                            model
+                                .transform(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?
+                                .to_dense(),
+                        );
                     }
                     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
                     columns.push(dense_vector_udt_array(&rows));
-                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
                 }
             }
             FittedMlModel::GaussianMixture(model) => {
                 let probability_col =
                     param_string(params, "probabilityCol").unwrap_or_else(|| "probability".into());
-                out_fields.push(Field::new(probability_col.clone(), vector_udt_field_type(), true));
-                out_fields.push(Field::new(prediction_col.clone(), ArrowDataType::Float64, true));
+                out_fields.push(Field::new(
+                    probability_col.clone(),
+                    vector_udt_field_type(),
+                    true,
+                ));
+                out_fields.push(Field::new(
+                    prediction_col.clone(),
+                    ArrowDataType::Float64,
+                    true,
+                ));
                 for batch in &batches {
                     let mut preds = Vec::with_capacity(batch.num_rows());
                     let mut prob_rows = Vec::with_capacity(batch.num_rows());
                     for row in 0..batch.num_rows() {
                         let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
-                        preds.push(model.predict(&vector).map_err(|e| sql_exec_err(e.to_string()))? as f64);
-                        prob_rows.push(model.predict_probability(&vector).map_err(|e| sql_exec_err(e.to_string()))?);
+                        preds.push(
+                            model
+                                .predict(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?
+                                as f64,
+                        );
+                        prob_rows.push(
+                            model
+                                .predict_probability(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?,
+                        );
                     }
                     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
                     columns.push(dense_vector_udt_array(&prob_rows));
                     columns.push(Arc::new(Float64Array::from(preds)));
-                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
                 }
             }
             FittedMlModel::BisectingKMeans(model) => {
-                out_fields.push(Field::new(prediction_col.clone(), ArrowDataType::Float64, true));
+                out_fields.push(Field::new(
+                    prediction_col.clone(),
+                    ArrowDataType::Float64,
+                    true,
+                ));
                 for batch in &batches {
                     let mut preds = Vec::with_capacity(batch.num_rows());
                     for row in 0..batch.num_rows() {
                         let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
-                        preds.push(model.predict(&vector).map_err(|e| sql_exec_err(e.to_string()))? as f64);
+                        preds.push(
+                            model
+                                .predict(&vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?
+                                as f64,
+                        );
                     }
                     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
                     columns.push(Arc::new(Float64Array::from(preds)));
-                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
                 }
             }
             FittedMlModel::PowerIterationClustering(model) => {
-                out_fields.push(Field::new(prediction_col.clone(), ArrowDataType::Float64, true));
+                out_fields.push(Field::new(
+                    prediction_col.clone(),
+                    ArrowDataType::Float64,
+                    true,
+                ));
                 let srcs = extract_labels(&schema, &batches, &model.src_col)?;
                 let mut cursor = 0_usize;
                 for batch in &batches {
@@ -2113,17 +4268,27 @@ impl ConnectSession {
                     for _ in 0..batch.num_rows() {
                         let src = srcs[cursor].round() as i64;
                         cursor += 1;
-                        preds.push(model.assignment.get(&src).copied().map(|c| c as f64).unwrap_or(-1.0));
+                        preds.push(
+                            model
+                                .assignment
+                                .get(&src)
+                                .copied()
+                                .map(|c| c as f64)
+                                .unwrap_or(-1.0),
+                        );
                     }
                     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
                     columns.push(Arc::new(Float64Array::from(preds)));
-                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
                 }
             }
             FittedMlModel::CountVectorizer(model) => {
                 let input_col = model.input_col().to_string();
-                let output_col_name =
-                    param_string(params, "outputCol").unwrap_or_else(|| model.output_col().to_string());
+                let output_col_name = param_string(params, "outputCol")
+                    .unwrap_or_else(|| model.output_col().to_string());
                 out_fields.push(Field::new(output_col_name, vector_udt_field_type(), true));
                 let lists = extract_string_list_col(&schema, &batches, &input_col)?;
                 let mut offset = 0_usize;
@@ -2140,12 +4305,15 @@ impl ConnectSession {
                     offset += batch.num_rows();
                     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
                     columns.push(dense_vector_udt_array(&rows));
-                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
                 }
             }
             FittedMlModel::IDF(model) => {
-                let output_col_name =
-                    param_string(params, "outputCol").unwrap_or_else(|| model.output_col().to_string());
+                let output_col_name = param_string(params, "outputCol")
+                    .unwrap_or_else(|| model.output_col().to_string());
                 out_fields.push(Field::new(output_col_name, vector_udt_field_type(), true));
                 for batch in &batches {
                     let mut rows = Vec::with_capacity(batch.num_rows());
@@ -2160,11 +4328,15 @@ impl ConnectSession {
                     }
                     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
                     columns.push(dense_vector_udt_array(&rows));
-                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
                 }
             }
             FittedMlModel::Word2Vec(model) => {
-                let input_col = param_string(params, "inputCol").unwrap_or_else(|| "sentence".into());
+                let input_col =
+                    param_string(params, "inputCol").unwrap_or_else(|| "sentence".into());
                 let output_col_name =
                     param_string(params, "outputCol").unwrap_or_else(|| "vector".into());
                 out_fields.push(Field::new(output_col_name, vector_udt_field_type(), true));
@@ -2178,12 +4350,15 @@ impl ConnectSession {
                     offset += batch.num_rows();
                     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
                     columns.push(dense_vector_udt_array(&rows));
-                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
                 }
             }
             FittedMlModel::MinMaxScaler(model) => {
-                let output_col_name =
-                    param_string(params, "outputCol").unwrap_or_else(|| model.output_col().to_string());
+                let output_col_name = param_string(params, "outputCol")
+                    .unwrap_or_else(|| model.output_col().to_string());
                 out_fields.push(Field::new(output_col_name, vector_udt_field_type(), true));
                 for batch in &batches {
                     let mut rows = Vec::with_capacity(batch.num_rows());
@@ -2198,12 +4373,15 @@ impl ConnectSession {
                     }
                     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
                     columns.push(dense_vector_udt_array(&rows));
-                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
                 }
             }
             FittedMlModel::PCA(model) => {
-                let output_col_name =
-                    param_string(params, "outputCol").unwrap_or_else(|| model.output_col().to_string());
+                let output_col_name = param_string(params, "outputCol")
+                    .unwrap_or_else(|| model.output_col().to_string());
                 out_fields.push(Field::new(output_col_name, vector_udt_field_type(), true));
                 for batch in &batches {
                     let mut rows = Vec::with_capacity(batch.num_rows());
@@ -2218,12 +4396,15 @@ impl ConnectSession {
                     }
                     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
                     columns.push(dense_vector_udt_array(&rows));
-                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
                 }
             }
             FittedMlModel::QuantileDiscretizer(model) => {
-                let output_col_name =
-                    param_string(params, "outputCol").unwrap_or_else(|| model.output_col().to_string());
+                let output_col_name = param_string(params, "outputCol")
+                    .unwrap_or_else(|| model.output_col().to_string());
                 out_fields.push(Field::new(output_col_name, ArrowDataType::Float64, true));
                 let input_col = param_string(params, "inputCol").unwrap_or_else(|| "input".into());
                 let values = extract_optional_doubles(&schema, &batches, &input_col)?;
@@ -2231,8 +4412,16 @@ impl ConnectSession {
                 for batch in &batches {
                     let mut preds: Vec<Option<f64>> = Vec::new();
                     let mut kept_rows: Vec<usize> = Vec::new();
-                    for (row, value) in values.iter().skip(offset).take(batch.num_rows()).enumerate() {
-                        match model.transform(*value).map_err(|e| sql_exec_err(e.to_string()))? {
+                    for (row, value) in values
+                        .iter()
+                        .skip(offset)
+                        .take(batch.num_rows())
+                        .enumerate()
+                    {
+                        match model
+                            .transform(*value)
+                            .map_err(|e| sql_exec_err(e.to_string()))?
+                        {
                             Some(bucket) => {
                                 preds.push(Some(bucket));
                                 kept_rows.push(row);
@@ -2249,13 +4438,1464 @@ impl ConnectSession {
                     offset += batch.num_rows();
                     let mut columns = take_rows(batch, &kept_rows)?;
                     columns.push(Arc::new(Float64Array::from(preds)));
-                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                    new_batches.push(RecordBatch::try_new(
+                        Arc::new(Schema::new(out_fields.clone())),
+                        columns,
+                    )?);
                 }
+            }
+            FittedMlModel::OneHotEncoder(_) => {
+                return Err(ConnectError::UnsupportedPlan(
+                    "OneHotEncoder model must use its distributed transformer path".into(),
+                ));
             }
         }
         let out_schema = Arc::new(Schema::new(out_fields));
         self.sql
             .read_batches(out_schema, vec![new_batches])
+            .map_err(ConnectError::Sql)
+    }
+
+    async fn ml_transform_string_indexer(
+        &self,
+        query: &NativeQuery,
+        model: &StringIndexerModel,
+        params: Option<&proto::MlParams>,
+    ) -> Result<NativeQuery, ConnectError> {
+        const INVALID_COUNT_COLUMN: &str = "__spark_rust_string_indexer_invalid_count";
+
+        let input_col =
+            param_string(params, "inputCol").unwrap_or_else(|| model.input_col().to_string());
+        let output_col =
+            param_string(params, "outputCol").unwrap_or_else(|| model.output_col().to_string());
+        let handle_invalid = match param_string(params, "handleInvalid").as_deref() {
+            None => model.handle_invalid(),
+            Some("error") => StringIndexerHandleInvalid::Error,
+            Some("skip") => StringIndexerHandleInvalid::Skip,
+            Some("keep") => StringIndexerHandleInvalid::Keep,
+            Some(other) => {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "StringIndexer handleInvalid {other:?} is not supported (error/skip/keep only)"
+                )));
+            }
+        };
+        let schema = query.arrow_schema();
+        let input_index = schema.index_of(&input_col)?;
+        if schema.field(input_index).data_type() != &ArrowDataType::Utf8 {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "StringIndexer input column {input_col:?} must be STRING"
+            )));
+        }
+        if schema.field_with_name(&output_col).is_ok() {
+            return Err(sql_exec_err(format!(
+                "StringIndexer output column {output_col:?} already exists"
+            )));
+        }
+
+        let labels = serde_json::to_string(model.labels())
+            .map_err(|error| sql_exec_err(error.to_string()))?;
+        let handle_invalid = match handle_invalid {
+            StringIndexerHandleInvalid::Error => "error",
+            StringIndexerHandleInvalid::Skip => "skip",
+            StringIndexerHandleInvalid::Keep => "keep",
+        };
+        let indexed = self
+            .sql
+            .call_native_function(
+                "spark_ml_string_indexer",
+                vec![col(&input_col), lit(labels), lit(handle_invalid)],
+            )
+            .map_err(ConnectError::Sql)?;
+
+        if handle_invalid == "error" {
+            let invalid_query = query
+                .filter(indexed.clone().is_null())
+                .map_err(ConnectError::Sql)?
+                .aggregate(
+                    Vec::new(),
+                    vec![aggregate_functions::count(lit(1_i32)).alias(INVALID_COUNT_COLUMN)],
+                )
+                .map_err(ConnectError::Sql)?;
+            let invalid_count = extract_count_result(
+                &invalid_query.arrow_schema(),
+                &invalid_query.collect().await.map_err(ConnectError::Sql)?,
+                INVALID_COUNT_COLUMN,
+            )?;
+            if invalid_count > 0 {
+                return Err(sql_exec_err(format!(
+                    "StringIndexer input column {input_col:?} contains null or unseen labels"
+                )));
+            }
+        }
+
+        let transformed = query
+            .with_column(&output_col, indexed)
+            .map_err(ConnectError::Sql)?;
+        if handle_invalid == "skip" {
+            transformed
+                .filter(col(&output_col).is_not_null())
+                .map_err(ConnectError::Sql)
+        } else {
+            Ok(transformed)
+        }
+    }
+
+    async fn ml_transform_one_hot_encoder(
+        &self,
+        query: &NativeQuery,
+        model: &OneHotEncoderModel,
+        params: Option<&proto::MlParams>,
+    ) -> Result<NativeQuery, ConnectError> {
+        const INVALID_COUNT_COLUMN: &str = "__spark_rust_one_hot_invalid_transform_count";
+
+        let input_cols = one_hot_columns(params, "inputCols", "inputCol", model.input_cols())?;
+        let output_cols = one_hot_columns(params, "outputCols", "outputCol", model.output_cols())?;
+        if input_cols.is_empty()
+            || input_cols.len() != output_cols.len()
+            || input_cols.len() != model.category_sizes().len()
+        {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "OneHotEncoder requires matching inputCols/outputCols/categorySizes, received {}/{}/{}",
+                input_cols.len(),
+                output_cols.len(),
+                model.category_sizes().len()
+            )));
+        }
+        let handle_invalid = match param_string(params, "handleInvalid").as_deref() {
+            None => model.handle_invalid(),
+            Some("error") => OneHotEncoderHandleInvalid::Error,
+            Some("keep") => OneHotEncoderHandleInvalid::Keep,
+            Some(other) => {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "OneHotEncoder handleInvalid {other:?} is not supported (error/keep only)"
+                )));
+            }
+        };
+        let drop_last = param_bool(params, "dropLast").unwrap_or(model.drop_last());
+        let schema = query.arrow_schema();
+        let mut encoded_columns = Vec::with_capacity(input_cols.len());
+        let mut invalid_values = Vec::with_capacity(input_cols.len());
+        for (index, (input_col, output_col)) in input_cols.iter().zip(&output_cols).enumerate() {
+            let input_index = schema.index_of(input_col)?;
+            if !matches!(
+                schema.field(input_index).data_type(),
+                ArrowDataType::Int8
+                    | ArrowDataType::Int16
+                    | ArrowDataType::Int32
+                    | ArrowDataType::Int64
+                    | ArrowDataType::UInt8
+                    | ArrowDataType::UInt16
+                    | ArrowDataType::UInt32
+                    | ArrowDataType::UInt64
+                    | ArrowDataType::Float16
+                    | ArrowDataType::Float32
+                    | ArrowDataType::Float64
+                    | ArrowDataType::Decimal32(_, _)
+                    | ArrowDataType::Decimal64(_, _)
+                    | ArrowDataType::Decimal128(_, _)
+                    | ArrowDataType::Decimal256(_, _)
+            ) {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "OneHotEncoder input column {input_col:?} must be numeric"
+                )));
+            }
+            if schema.field_with_name(output_col).is_ok() {
+                return Err(sql_exec_err(format!(
+                    "OneHotEncoder output column {output_col:?} already exists"
+                )));
+            }
+
+            let handle_invalid_name = match handle_invalid {
+                OneHotEncoderHandleInvalid::Error => "error",
+                OneHotEncoderHandleInvalid::Keep => "keep",
+            };
+            encoded_columns.push((
+                output_col.clone(),
+                self.sql
+                    .call_native_function(
+                        "spark_ml_one_hot_encoder",
+                        vec![
+                            col(input_col),
+                            lit(model.category_sizes()[index] as i64),
+                            lit(drop_last),
+                            lit(handle_invalid_name),
+                        ],
+                    )
+                    .map_err(ConnectError::Sql)?,
+            ));
+
+            if handle_invalid == OneHotEncoderHandleInvalid::Error {
+                // Truncate Double to Int before checking category bounds, as
+                // Spark does; e.g. 1.5 maps to category 1.
+                let value =
+                    datafusion::logical_expr::expr_fn::cast(col(input_col), ArrowDataType::Float64);
+                let is_nan = datafusion::functions::math::isnan().call(vec![value.clone()]);
+                invalid_values.push(
+                    col(input_col).is_not_null().and(
+                        is_nan
+                            .or(value.clone().lt_eq(lit(-1.0_f64)))
+                            .or(value.gt_eq(lit(model.category_sizes()[index] as f64))),
+                    ),
+                );
+            }
+        }
+
+        if handle_invalid == OneHotEncoderHandleInvalid::Error {
+            let invalid_condition = invalid_values
+                .into_iter()
+                .reduce(Expr::or)
+                .ok_or_else(|| sql_exec_err("OneHotEncoder has no input columns".into()))?;
+            let invalid_query = query
+                .filter(invalid_condition)
+                .map_err(ConnectError::Sql)?
+                .aggregate(
+                    Vec::new(),
+                    vec![aggregate_functions::count(lit(1_i32)).alias(INVALID_COUNT_COLUMN)],
+                )
+                .map_err(ConnectError::Sql)?;
+            let invalid_count = extract_count_result(
+                &invalid_query.arrow_schema(),
+                &invalid_query.collect().await.map_err(ConnectError::Sql)?,
+                INVALID_COUNT_COLUMN,
+            )?;
+            if invalid_count > 0 {
+                return Err(sql_exec_err(
+                    "OneHotEncoder input contains a negative, unseen, non-finite, or out-of-range category".into(),
+                ));
+            }
+        }
+
+        let mut transformed = query.clone();
+        for (output_col, encoded) in encoded_columns {
+            transformed = transformed
+                .with_column(&output_col, encoded)
+                .map_err(ConnectError::Sql)?;
+        }
+        Ok(transformed)
+    }
+
+    async fn ml_transform_max_abs_scaler(
+        &self,
+        query: &NativeQuery,
+        model: &MaxAbsScalerModel,
+        params: Option<&proto::MlParams>,
+    ) -> Result<NativeQuery, ConnectError> {
+        let input_col =
+            param_string(params, "inputCol").unwrap_or_else(|| model.input_col().to_string());
+        let output_col =
+            param_string(params, "outputCol").unwrap_or_else(|| model.output_col().to_string());
+        let schema = query.arrow_schema();
+        let input_index = schema.index_of(&input_col)?;
+        let ArrowDataType::Struct(fields) = schema.field(input_index).data_type() else {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "MaxAbsScaler input column {input_col:?} must use Spark VectorUDT"
+            )));
+        };
+        let field_names = fields
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>();
+        if field_names != ["type", "size", "indices", "values"] {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "MaxAbsScaler input column {input_col:?} must use Spark VectorUDT"
+            )));
+        }
+        if schema.field_with_name(&output_col).is_ok() {
+            return Err(sql_exec_err(format!(
+                "MaxAbsScaler output column {output_col:?} already exists"
+            )));
+        }
+        let maxima_json = serde_json::to_string(model.max_abs())
+            .map_err(|error| sql_exec_err(format!("serialize MaxAbsScaler maxAbs: {error}")))?;
+        let expression = self
+            .sql
+            .call_native_function(
+                "spark_ml_max_abs_scaler",
+                vec![col(&input_col), lit(maxima_json)],
+            )
+            .map_err(ConnectError::Sql)?;
+        query
+            .with_column(&output_col, expression)
+            .map_err(ConnectError::Sql)
+    }
+
+    async fn ml_transform_min_max_scaler(
+        &self,
+        query: &NativeQuery,
+        model: &FittedMinMaxScaler,
+        params: Option<&proto::MlParams>,
+    ) -> Result<NativeQuery, ConnectError> {
+        let input_col =
+            param_string(params, "inputCol").unwrap_or_else(|| model.input_col().to_string());
+        let output_col =
+            param_string(params, "outputCol").unwrap_or_else(|| model.output_col().to_string());
+        let schema = query.arrow_schema();
+        let input_index = schema.index_of(&input_col)?;
+        let ArrowDataType::Struct(fields) = schema.field(input_index).data_type() else {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "MinMaxScaler input column {input_col:?} must use Spark VectorUDT"
+            )));
+        };
+        let field_names = fields
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>();
+        if field_names != ["type", "size", "indices", "values"] {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "MinMaxScaler input column {input_col:?} must use Spark VectorUDT"
+            )));
+        }
+        if schema.field_with_name(&output_col).is_ok() {
+            return Err(sql_exec_err(format!(
+                "MinMaxScaler output column {output_col:?} already exists"
+            )));
+        }
+        let params_json = serde_json::json!({
+            "minima": model.minima(),
+            "maxima": model.maxima(),
+            "output_min": model.output_min(),
+            "output_max": model.output_max(),
+        })
+        .to_string();
+        let expression = self
+            .sql
+            .call_native_function(
+                "spark_ml_min_max_scaler",
+                vec![col(&input_col), lit(params_json)],
+            )
+            .map_err(ConnectError::Sql)?;
+        query
+            .with_column(&output_col, expression)
+            .map_err(ConnectError::Sql)
+    }
+
+    async fn ml_transform_standard_scaler(
+        &self,
+        query: &NativeQuery,
+        model: &FittedStandardScaler,
+        params: Option<&proto::MlParams>,
+    ) -> Result<NativeQuery, ConnectError> {
+        let input_col =
+            param_string(params, "inputCol").unwrap_or_else(|| model.input_col().to_string());
+        let output_col =
+            param_string(params, "outputCol").unwrap_or_else(|| model.output_col().to_string());
+        let schema = query.arrow_schema();
+        let input_index = schema.index_of(&input_col)?;
+        let ArrowDataType::Struct(fields) = schema.field(input_index).data_type() else {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "StandardScaler input column {input_col:?} must use Spark VectorUDT"
+            )));
+        };
+        let field_names = fields
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>();
+        if field_names != ["type", "size", "indices", "values"] {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "StandardScaler input column {input_col:?} must use Spark VectorUDT"
+            )));
+        }
+        if schema.field_with_name(&output_col).is_ok() {
+            return Err(sql_exec_err(format!(
+                "StandardScaler output column {output_col:?} already exists"
+            )));
+        }
+        let params_json = serde_json::json!({
+            "means": model.means(),
+            "standard_deviations": model.standard_deviations(),
+            "with_mean": param_bool(params, "withMean").unwrap_or(model.with_mean()),
+            "with_std": param_bool(params, "withStd").unwrap_or(model.with_std()),
+        })
+        .to_string();
+        let expression = self
+            .sql
+            .call_native_function(
+                "spark_ml_standard_scaler",
+                vec![col(&input_col), lit(params_json)],
+            )
+            .map_err(ConnectError::Sql)?;
+        query
+            .with_column(&output_col, expression)
+            .map_err(ConnectError::Sql)
+    }
+
+    async fn ml_transform_idf(
+        &self,
+        query: &NativeQuery,
+        model: &IDFModel,
+        params: Option<&proto::MlParams>,
+    ) -> Result<NativeQuery, ConnectError> {
+        let input_col =
+            param_string(params, "inputCol").unwrap_or_else(|| model.input_col().to_string());
+        let output_col =
+            param_string(params, "outputCol").unwrap_or_else(|| model.output_col().to_string());
+        let schema = query.arrow_schema();
+        let input_index = schema.index_of(&input_col)?;
+        let ArrowDataType::Struct(fields) = schema.field(input_index).data_type() else {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "IDF input column {input_col:?} must use Spark VectorUDT"
+            )));
+        };
+        let field_names = fields
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>();
+        if field_names != ["type", "size", "indices", "values"] {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "IDF input column {input_col:?} must use Spark VectorUDT"
+            )));
+        }
+        if schema.field_with_name(&output_col).is_ok() {
+            return Err(sql_exec_err(format!(
+                "IDF output column {output_col:?} already exists"
+            )));
+        }
+        let params_json = serde_json::json!({
+            "weights": model.idf(),
+        })
+        .to_string();
+        let expression = self
+            .sql
+            .call_native_function(
+                "spark_ml_idf",
+                vec![col(&input_col), lit(params_json)],
+            )
+            .map_err(ConnectError::Sql)?;
+        query
+            .with_column(&output_col, expression)
+            .map_err(ConnectError::Sql)
+    }
+
+    fn ml_transform_normalizer(
+        &self,
+        query: &NativeQuery,
+        params: Option<&proto::MlParams>,
+    ) -> Result<NativeQuery, ConnectError> {
+        let input_col =
+            param_string(params, "inputCol").unwrap_or_else(|| "input".into());
+        let output_col =
+            param_string(params, "outputCol").unwrap_or_else(|| "output".into());
+        let schema = query.arrow_schema();
+        let input_index = schema.index_of(&input_col)?;
+        let ArrowDataType::Struct(fields) = schema.field(input_index).data_type() else {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "Normalizer input column {input_col:?} must use Spark VectorUDT"
+            )));
+        };
+        let field_names = fields
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>();
+        if field_names != ["type", "size", "indices", "values"] {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "Normalizer input column {input_col:?} must use Spark VectorUDT"
+            )));
+        }
+        if schema.field_with_name(&output_col).is_ok() {
+            return Err(sql_exec_err(format!(
+                "Normalizer output column {output_col:?} already exists"
+            )));
+        }
+        let normalizer = Normalizer::new().with_p(param_f64(params, "p").unwrap_or(2.0))
+            .map_err(|error| sql_exec_err(error.to_string()))?;
+        let params_json = serde_json::json!({
+            "p": normalizer.p().to_string(),
+        })
+        .to_string();
+        let expression = self
+            .sql
+            .call_native_function(
+                "spark_ml_normalizer",
+                vec![col(&input_col), lit(params_json)],
+            )
+            .map_err(ConnectError::Sql)?;
+        query
+            .with_column(&output_col, expression)
+            .map_err(ConnectError::Sql)
+    }
+
+    fn ml_transform_dct(
+        &self,
+        query: &NativeQuery,
+        params: Option<&proto::MlParams>,
+    ) -> Result<NativeQuery, ConnectError> {
+        let input_col =
+            param_string(params, "inputCol").unwrap_or_else(|| "input".into());
+        let output_col =
+            param_string(params, "outputCol").unwrap_or_else(|| "output".into());
+        let schema = query.arrow_schema();
+        let input_index = schema.index_of(&input_col)?;
+        let ArrowDataType::Struct(fields) = schema.field(input_index).data_type() else {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "DCT input column {input_col:?} must use Spark VectorUDT"
+            )));
+        };
+        let field_names = fields
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>();
+        if field_names != ["type", "size", "indices", "values"] {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "DCT input column {input_col:?} must use Spark VectorUDT"
+            )));
+        }
+        if schema.field_with_name(&output_col).is_ok() {
+            return Err(sql_exec_err(format!(
+                "DCT output column {output_col:?} already exists"
+            )));
+        }
+        let params_json = serde_json::json!({
+            "inverse": param_bool(params, "inverse").unwrap_or(false),
+        }).to_string();
+        let expression = self
+            .sql
+            .call_native_function(
+                "spark_ml_dct",
+                vec![col(&input_col), lit(params_json)],
+            )
+            .map_err(ConnectError::Sql)?;
+        query
+            .with_column(&output_col, expression)
+            .map_err(ConnectError::Sql)
+    }
+
+    fn ml_transform_binarizer_vector(
+        &self,
+        query: &NativeQuery,
+        params: Option<&proto::MlParams>,
+    ) -> Result<NativeQuery, ConnectError> {
+        let input_col =
+            param_string(params, "inputCol").unwrap_or_else(|| "input".into());
+        let output_col =
+            param_string(params, "outputCol").unwrap_or_else(|| "output".into());
+        let schema = query.arrow_schema();
+        let input_index = schema.index_of(&input_col)?;
+        let ArrowDataType::Struct(fields) = schema.field(input_index).data_type() else {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "Binarizer input column {input_col:?} must use Spark VectorUDT"
+            )));
+        };
+        let field_names = fields
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>();
+        if field_names != ["type", "size", "indices", "values"] {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "Binarizer input column {input_col:?} must use Spark VectorUDT"
+            )));
+        }
+        if schema.field_with_name(&output_col).is_ok() {
+            return Err(sql_exec_err(format!(
+                "Binarizer output column {output_col:?} already exists"
+            )));
+        }
+        let threshold = param_f64(params, "threshold").unwrap_or(0.0);
+        if threshold.is_nan() { return Err(sql_exec_err("Binarizer vector threshold cannot be NaN".into())); }
+        let input_metadata = super::arrow_metadata_to_connect(schema.field(input_index).metadata())
+            .map(|value| serde_json::from_str::<serde_json::Value>(&value).map_err(|error| sql_exec_err(error.to_string())))
+            .transpose()?.unwrap_or_else(|| serde_json::json!({}));
+        let group = match input_metadata.get("ml_attr") {
+            Some(serde_json::Value::String(value)) => serde_json::from_str::<serde_json::Value>(value).map_err(|error| sql_exec_err(error.to_string()))?,
+            Some(value) => value.clone(),
+            None => serde_json::json!({}),
+        };
+        let output_metadata = group.get("num_attrs").and_then(serde_json::Value::as_i64).filter(|size| *size >= 0)
+            .map(|size| serde_json::json!({"ml_attr":{"num_attrs":size}}).to_string());
+        let field_metadata = super::connect_metadata_to_field(output_metadata.as_deref())?;
+        let params_json = serde_json::json!({"threshold_bits":threshold.to_bits()}).to_string();
+        let expression = self
+            .sql
+            .call_native_function(
+                "spark_ml_binarizer_vector",
+                vec![col(&input_col), lit(params_json)],
+            )
+            .map_err(ConnectError::Sql)?;
+        query.with_columns_with_metadata(vec![(output_col,expression,field_metadata)]).map_err(ConnectError::Sql)
+    }
+
+    fn ml_transform_polynomial_expansion(
+        &self,
+        query: &NativeQuery,
+        params: Option<&proto::MlParams>,
+    ) -> Result<NativeQuery, ConnectError> {
+        let input_col =
+            param_string(params, "inputCol").unwrap_or_else(|| "input".into());
+        let output_col =
+            param_string(params, "outputCol").unwrap_or_else(|| "output".into());
+        let schema = query.arrow_schema();
+        let input_index = schema.index_of(&input_col)?;
+        let ArrowDataType::Struct(fields) = schema.field(input_index).data_type() else {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "PolynomialExpansion input column {input_col:?} must use Spark VectorUDT"
+            )));
+        };
+        let field_names = fields
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>();
+        if field_names != ["type", "size", "indices", "values"] {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "PolynomialExpansion input column {input_col:?} must use Spark VectorUDT"
+            )));
+        }
+        if schema.field_with_name(&output_col).is_ok() {
+            return Err(sql_exec_err(format!(
+                "PolynomialExpansion output column {output_col:?} already exists"
+            )));
+        }
+        let degree = if params.is_some_and(|params| params.params.contains_key("degree")) {
+            param_i64(params, "degree").filter(|degree| *degree >= 1 && *degree <= i64::from(i32::MAX))
+                .ok_or_else(|| sql_exec_err("PolynomialExpansion degree must be a positive INT".into()))? as usize
+        } else { 2 };
+        let expansion = PolynomialExpansion::new().with_degree(degree).map_err(|error| sql_exec_err(error.to_string()))?;
+        let params_json = serde_json::json!({"degree": expansion.degree()}).to_string();
+        let expression = self
+            .sql
+            .call_native_function(
+                "spark_ml_polynomial_expansion",
+                vec![col(&input_col), lit(params_json)],
+            )
+            .map_err(ConnectError::Sql)?;
+        query
+            .with_column(&output_col, expression)
+            .map_err(ConnectError::Sql)
+    }
+
+    fn ml_transform_vector_slicer(
+        &self,
+        query: &NativeQuery,
+        params: Option<&proto::MlParams>,
+    ) -> Result<NativeQuery, ConnectError> {
+        let input_col =
+            param_string(params, "inputCol").unwrap_or_else(|| "feature".into());
+        let output_col =
+            param_string(params, "outputCol").unwrap_or_else(|| "slicedFeatures".into());
+        let schema = query.arrow_schema();
+        let input_index = schema.index_of(&input_col)?;
+        let ArrowDataType::Struct(fields) = schema.field(input_index).data_type() else {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "VectorSlicer input column {input_col:?} must use Spark VectorUDT"
+            )));
+        };
+        let field_names = fields
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>();
+        if field_names != ["type", "size", "indices", "values"] {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "VectorSlicer input column {input_col:?} must use Spark VectorUDT"
+            )));
+        }
+        if schema.field_with_name(&output_col).is_ok() {
+            return Err(sql_exec_err(format!(
+                "VectorSlicer output column {output_col:?} already exists"
+            )));
+        }
+        let indices = if params.is_some_and(|params| params.params.contains_key("indices")) {
+            param_int_list(params, "indices").ok_or_else(|| sql_exec_err("VectorSlicer indices must be an integer array".into()))?
+                .into_iter().map(|value| i32::try_from(value).map_err(|_| sql_exec_err("VectorSlicer index exceeds INT range".into())))
+                .collect::<Result<Vec<_>,_>>()?
+        } else { Vec::new() };
+        let names = if params.is_some_and(|params| params.params.contains_key("names")) {
+            param_string_list(params, "names").ok_or_else(|| sql_exec_err("VectorSlicer names must be a string array".into()))?
+        } else { Vec::new() };
+        VectorSlicer::new(indices.clone(), names.clone()).map_err(|error| sql_exec_err(error.to_string()))?;
+        let metadata = super::arrow_metadata_to_connect(schema.field(input_index).metadata())
+            .map(|value| serde_json::from_str::<serde_json::Value>(&value).map_err(|error| sql_exec_err(error.to_string())))
+            .transpose()?.unwrap_or_else(|| serde_json::json!({}));
+        let group = match metadata.get("ml_attr") {
+            Some(serde_json::Value::String(value)) => serde_json::from_str::<serde_json::Value>(value).map_err(|error| sql_exec_err(error.to_string()))?,
+            Some(value) => value.clone(),
+            None => serde_json::json!({}),
+        };
+        let mut attributes = std::collections::BTreeMap::<i32,(String,serde_json::Value)>::new();
+        if let Some(groups) = group.get("attrs").and_then(serde_json::Value::as_object) {
+            for (kind,entries) in groups {
+                if !matches!(kind.as_str(), "numeric" | "binary" | "nominal") {return Err(sql_exec_err(format!("unsupported vector attribute type {kind}")));}
+                for attribute in entries.as_array().ok_or_else(|| sql_exec_err("vector attributes must be arrays".into()))? {
+                    let index = attribute.get("idx").and_then(serde_json::Value::as_i64)
+                        .and_then(|value| i32::try_from(value).ok()).filter(|value| *value >= 0)
+                        .ok_or_else(|| sql_exec_err("invalid vector attribute index".into()))?;
+                    if attributes.insert(index,(kind.clone(),attribute.clone())).is_some() {return Err(sql_exec_err("duplicate vector attribute index".into()));}
+                }
+            }
+        }
+        let mut selected = indices;
+        for name in names {
+            let mut matches = attributes.iter().filter(|(_,(_,attribute))| attribute.get("name").and_then(serde_json::Value::as_str)==Some(name.as_str()));
+            let index = *matches.next().ok_or_else(|| sql_exec_err(format!("unknown vector feature name {name:?}")))?.0;
+            if matches.next().is_some() {return Err(sql_exec_err(format!("ambiguous vector feature name {name:?}")));}
+            selected.push(index);
+        }
+        VectorSlicer::by_indices(selected.clone()).map_err(|error| sql_exec_err(error.to_string()))?;
+        if let Some(size) = group.get("num_attrs").and_then(serde_json::Value::as_i64) {
+            if size < 0 || selected.iter().any(|index| i64::from(*index)>=size) {return Err(sql_exec_err("VectorSlicer index exceeds metadata feature count".into()));}
+        }
+        let mut output_attrs = serde_json::Map::new();
+        for (output_index,input_index) in selected.iter().enumerate() {
+            if let Some((kind,mut attribute)) = attributes.get(input_index).cloned() {
+                attribute.as_object_mut().ok_or_else(|| sql_exec_err("vector attribute must be an object".into()))?
+                    .insert("idx".into(),serde_json::json!(output_index));
+                output_attrs.entry(kind).or_insert_with(|| serde_json::json!([])).as_array_mut().unwrap().push(attribute);
+            }
+        }
+        let mut output_group = serde_json::json!({"num_attrs":selected.len()});
+        if !output_attrs.is_empty() { output_group["attrs"] = serde_json::Value::Object(output_attrs); }
+        let output_metadata = serde_json::json!({"ml_attr":output_group}).to_string();
+        let field_metadata = super::connect_metadata_to_field(Some(&output_metadata))?;
+        let params_json = serde_json::json!({"indices":selected}).to_string();
+        let expression = self
+            .sql
+            .call_native_function(
+                "spark_ml_vector_slicer",
+                vec![col(&input_col), lit(params_json)],
+            )
+            .map_err(ConnectError::Sql)?;
+        query.with_columns_with_metadata(vec![(output_col, expression, field_metadata)]).map_err(ConnectError::Sql)
+    }
+
+    fn ml_transform_elementwise_product(
+        &self,
+        query: &NativeQuery,
+        params: Option<&proto::MlParams>,
+    ) -> Result<NativeQuery, ConnectError> {
+        let input_col =
+            param_string(params, "inputCol").unwrap_or_default();
+        let output_col =
+            param_string(params, "outputCol").unwrap_or_default();
+        if input_col.is_empty() || output_col.is_empty() { return Err(sql_exec_err("ElementwiseProduct requires non-empty inputCol/outputCol".into())); }
+        let schema = query.arrow_schema();
+        let input_index = schema.index_of(&input_col)?;
+        let ArrowDataType::Struct(fields) = schema.field(input_index).data_type() else {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "ElementwiseProduct input column {input_col:?} must use Spark VectorUDT"
+            )));
+        };
+        let field_names = fields
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>();
+        if field_names != ["type", "size", "indices", "values"] {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "ElementwiseProduct input column {input_col:?} must use Spark VectorUDT"
+            )));
+        }
+        if schema.field_with_name(&output_col).is_ok() {
+            return Err(sql_exec_err(format!(
+                "ElementwiseProduct output column {output_col:?} already exists"
+            )));
+        }
+        let weights = param_ml_vector(params, "scalingVec")?;
+        let (indices, values) = match &weights {
+            MlVector::Dense(values) => (None, values.as_slice()),
+            MlVector::Sparse(vector) => (Some(vector.indices()), vector.values()),
+        };
+        let params_json = serde_json::json!({
+            "size": weights.size(),
+            "indices": indices,
+            "values_bits": values.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
+        }).to_string();
+        let expression = self
+            .sql
+            .call_native_function(
+                "spark_ml_elementwise_product",
+                vec![col(&input_col), lit(params_json)],
+            )
+            .map_err(ConnectError::Sql)?;
+        query
+            .with_column(&output_col, expression)
+            .map_err(ConnectError::Sql)
+    }
+
+    async fn ml_transform_count_vectorizer(
+        &self,
+        query: &NativeQuery,
+        model: &CountVectorizerModel,
+        params: Option<&proto::MlParams>,
+    ) -> Result<NativeQuery, ConnectError> {
+        let input_col =
+            param_string(params, "inputCol").unwrap_or_else(|| model.input_col().to_string());
+        let output_col =
+            param_string(params, "outputCol").unwrap_or_else(|| model.output_col().to_string());
+        let schema = query.arrow_schema();
+        let input_index = schema.index_of(&input_col)?;
+        match schema.field(input_index).data_type() {
+            ArrowDataType::List(field) | ArrowDataType::LargeList(field)
+                if matches!(field.data_type(), ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View) => {},
+            _ => return Err(ConnectError::UnsupportedPlan("CountVectorizer input must be array<string>".into())),
+        }
+        if schema.field_with_name(&output_col).is_ok() {
+            return Err(sql_exec_err(format!(
+                "CountVectorizer output column {output_col:?} already exists"
+            )));
+        }
+        let params_json = serde_json::json!({
+            "vocabulary": model.vocabulary(),
+            "min_tf": param_f64(params, "minTF").unwrap_or(model.min_tf()).to_string(),
+            "binary": param_bool(params, "binary").unwrap_or(model.binary()),
+        })
+        .to_string();
+        let expression = self
+            .sql
+            .call_native_function(
+                "spark_ml_count_vectorizer",
+                vec![col(&input_col), lit(params_json)],
+            )
+            .map_err(ConnectError::Sql)?;
+        query
+            .with_column(&output_col, expression)
+            .map_err(ConnectError::Sql)
+    }
+
+    fn ml_transform_hashing_tf(&self, query: &NativeQuery, params: Option<&proto::MlParams>) -> Result<NativeQuery, ConnectError> {
+        let input_col = param_string(params, "inputCol").unwrap_or_else(|| "words".into());
+        let output_col = param_string(params, "outputCol").unwrap_or_else(|| "featuresTF".into());
+        let num_features = param_usize(params, "numFeatures").unwrap_or(1 << 18);
+        let hasher = HashingTF::new().with_num_features(num_features).map_err(|error| sql_exec_err(error.to_string()))?
+            .with_binary(param_bool(params, "binary").unwrap_or(false));
+        let schema = query.arrow_schema();
+        let input_index = schema.index_of(&input_col)?;
+        let field = match schema.field(input_index).data_type() {
+            ArrowDataType::List(field) | ArrowDataType::LargeList(field) => field,
+            _ => return Err(ConnectError::UnsupportedPlan("HashingTF input must be an array".into())),
+        };
+        if !matches!(field.data_type(), ArrowDataType::Null | ArrowDataType::Boolean | ArrowDataType::Int8 | ArrowDataType::Int16 | ArrowDataType::Int32 | ArrowDataType::Int64 | ArrowDataType::Float32 | ArrowDataType::Float64 | ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View) {
+            return Err(ConnectError::UnsupportedPlan(format!("HashingTF term type {} is not supported", field.data_type())));
+        }
+        if schema.field_with_name(&output_col).is_ok() {
+            return Err(sql_exec_err(format!("HashingTF output column {output_col:?} already exists")));
+        }
+        let config = serde_json::json!({"num_features": hasher.num_features(), "binary": hasher.binary()}).to_string();
+        let expression = self.sql.call_native_function("spark_ml_hashing_tf", vec![col(&input_col), lit(config)]).map_err(ConnectError::Sql)?;
+        query.with_column(&output_col, expression).map_err(ConnectError::Sql)
+    }
+
+    async fn ml_transform_bucketizer(
+        &self,
+        query: &NativeQuery,
+        params: Option<&proto::MlParams>,
+    ) -> Result<NativeQuery, ConnectError> {
+        const INVALID_COUNT_COLUMN: &str = "__spark_rust_bucketizer_invalid_count";
+
+        let splits = param_double_list(params, "splits").ok_or_else(|| {
+            ConnectError::UnsupportedPlan("Bucketizer requires a numeric splits array".into())
+        })?;
+        let input_col = param_string(params, "inputCol").unwrap_or_else(|| "input".into());
+        let output_col = param_string(params, "outputCol").unwrap_or_else(|| "bucket".into());
+        let handle_invalid = match param_string(params, "handleInvalid").as_deref() {
+            None | Some("error") => BucketizerHandleInvalid::Error,
+            Some("skip") => BucketizerHandleInvalid::Skip,
+            Some("keep") => BucketizerHandleInvalid::Keep,
+            Some(other) => {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "Bucketizer handleInvalid {other:?} is not supported (error/skip/keep only)"
+                )));
+            }
+        };
+        let bucketizer = Bucketizer::new(splits)
+            .map_err(|error| sql_exec_err(error.to_string()))?
+            .with_input_col(input_col.clone())
+            .with_output_col(output_col.clone())
+            .with_handle_invalid(handle_invalid);
+        bucketizer
+            .validate_columns()
+            .map_err(|error| sql_exec_err(error.to_string()))?;
+
+        let schema = query.arrow_schema();
+        let input_index = schema.index_of(&input_col)?;
+        if !matches!(
+            schema.field(input_index).data_type(),
+            ArrowDataType::Int8
+                | ArrowDataType::Int16
+                | ArrowDataType::Int32
+                | ArrowDataType::Int64
+                | ArrowDataType::UInt8
+                | ArrowDataType::UInt16
+                | ArrowDataType::UInt32
+                | ArrowDataType::UInt64
+                | ArrowDataType::Float16
+                | ArrowDataType::Float32
+                | ArrowDataType::Float64
+                | ArrowDataType::Decimal32(_, _)
+                | ArrowDataType::Decimal64(_, _)
+                | ArrowDataType::Decimal128(_, _)
+                | ArrowDataType::Decimal256(_, _)
+        ) {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "ML input column {input_col:?} must be numeric"
+            )));
+        }
+
+        let value =
+            datafusion::logical_expr::expr_fn::cast(col(&input_col), ArrowDataType::Float64);
+        let is_nan = datafusion::functions::math::isnan().call(vec![value.clone()]);
+        let mut invalid_checks = Vec::new();
+        if handle_invalid == BucketizerHandleInvalid::Error {
+            invalid_checks.push(is_nan.clone());
+        }
+        let splits = bucketizer.splits();
+        if splits[0].is_finite() {
+            invalid_checks.push(value.clone().lt(lit(splits[0])));
+        }
+        if splits[splits.len() - 1].is_finite() {
+            invalid_checks.push(value.clone().gt(lit(splits[splits.len() - 1])));
+        }
+        if let Some(invalid_condition) = invalid_checks.into_iter().reduce(Expr::or) {
+            let invalid_query = query
+                .filter(invalid_condition)
+                .map_err(ConnectError::Sql)?
+                .aggregate(
+                    Vec::new(),
+                    vec![aggregate_functions::count(lit(1_i32)).alias(INVALID_COUNT_COLUMN)],
+                )
+                .map_err(ConnectError::Sql)?;
+            let invalid_count = extract_count_result(
+                &invalid_query.arrow_schema(),
+                &invalid_query.collect().await.map_err(ConnectError::Sql)?,
+                INVALID_COUNT_COLUMN,
+            )?;
+            if invalid_count > 0 {
+                return Err(sql_exec_err(
+                    "Bucketizer input contains NaN or values outside configured split bounds"
+                        .into(),
+                ));
+            }
+        }
+
+        let query = if handle_invalid == BucketizerHandleInvalid::Skip {
+            let not_nan = Expr::Not(Box::new(is_nan.clone()));
+            query
+                .filter(value.clone().is_not_null().and(not_nan))
+                .map_err(ConnectError::Sql)?
+        } else {
+            query.clone()
+        };
+
+        let mut bucket_expression = datafusion::logical_expr::expr_fn::when(
+            value.clone().is_null(),
+            lit(ScalarValue::Float64(None)),
+        );
+        if handle_invalid == BucketizerHandleInvalid::Keep {
+            bucket_expression = bucket_expression.when(is_nan, lit((splits.len() - 1) as f64));
+        }
+        for (index, boundary) in splits.iter().enumerate().take(splits.len() - 1).skip(1) {
+            bucket_expression =
+                bucket_expression.when(value.clone().lt(lit(*boundary)), lit((index - 1) as f64));
+        }
+        let bucket_expression = bucket_expression
+            .otherwise(lit((splits.len() - 2) as f64))
+            .map_err(ConnectError::Sql)?;
+        query
+            .with_column(&output_col, bucket_expression)
+            .map_err(ConnectError::Sql)
+    }
+
+    async fn ml_transform_index_to_string(
+        &self,
+        query: &NativeQuery,
+        params: Option<&proto::MlParams>,
+    ) -> Result<NativeQuery, ConnectError> {
+        const INVALID_COUNT_COLUMN: &str = "__spark_rust_index_to_string_invalid_count";
+
+        let input_col = param_string(params, "inputCol").unwrap_or_else(|| "predictionIdx".into());
+        let output_col =
+            param_string(params, "outputCol").unwrap_or_else(|| "predictedLabel".into());
+        let labels = param_string_list(params, "labels").ok_or_else(|| {
+            ConnectError::UnsupportedPlan(
+                "IndexToString requires explicit labels when nominal column metadata is unavailable"
+                    .into(),
+            )
+        })?;
+        if labels.is_empty() {
+            return Err(ConnectError::UnsupportedPlan(
+                "IndexToString requires non-empty explicit labels when nominal column metadata is unavailable"
+                    .into(),
+            ));
+        }
+
+        let schema = query.arrow_schema();
+        let input_index = schema.index_of(&input_col)?;
+        if !matches!(
+            schema.field(input_index).data_type(),
+            ArrowDataType::Int8
+                | ArrowDataType::Int16
+                | ArrowDataType::Int32
+                | ArrowDataType::Int64
+                | ArrowDataType::UInt8
+                | ArrowDataType::UInt16
+                | ArrowDataType::UInt32
+                | ArrowDataType::UInt64
+                | ArrowDataType::Float16
+                | ArrowDataType::Float32
+                | ArrowDataType::Float64
+                | ArrowDataType::Decimal32(_, _)
+                | ArrowDataType::Decimal64(_, _)
+                | ArrowDataType::Decimal128(_, _)
+                | ArrowDataType::Decimal256(_, _)
+        ) {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "IndexToString input column {input_col:?} must be numeric"
+            )));
+        }
+        if schema.field_with_name(&output_col).is_ok() {
+            return Err(sql_exec_err(format!(
+                "Output column {output_col} already exists."
+            )));
+        }
+
+        let labels =
+            serde_json::to_string(&labels).map_err(|error| sql_exec_err(error.to_string()))?;
+        let output = self
+            .sql
+            .call_native_function(
+                "spark_ml_index_to_string",
+                vec![col(&input_col), lit(labels)],
+            )
+            .map_err(ConnectError::Sql)?;
+        let invalid_query = query
+            .filter(output.clone().is_null())
+            .map_err(ConnectError::Sql)?
+            .aggregate(
+                Vec::new(),
+                vec![aggregate_functions::count(lit(1_i32)).alias(INVALID_COUNT_COLUMN)],
+            )
+            .map_err(ConnectError::Sql)?;
+        let invalid_count = extract_count_result(
+            &invalid_query.arrow_schema(),
+            &invalid_query.collect().await.map_err(ConnectError::Sql)?,
+            INVALID_COUNT_COLUMN,
+        )?;
+        if invalid_count > 0 {
+            return Err(sql_exec_err(format!(
+                "IndexToString input column {input_col:?} contains null, a cast overflow, or an index outside the labels"
+            )));
+        }
+
+        query
+            .with_column(&output_col, output)
+            .map_err(ConnectError::Sql)
+    }
+
+    async fn ml_transform_tokenizer(
+        &self,
+        query: &NativeQuery,
+        params: Option<&proto::MlParams>,
+    ) -> Result<NativeQuery, ConnectError> {
+        const NULL_COUNT_COLUMN: &str = "__spark_rust_tokenizer_null_count";
+
+        let input_col = param_string(params, "inputCol").unwrap_or_else(|| "input".into());
+        let output_col = param_string(params, "outputCol").unwrap_or_else(|| "words".into());
+        let schema = query.arrow_schema();
+        let input_index = schema.index_of(&input_col)?;
+        if schema.field(input_index).data_type() != &ArrowDataType::Utf8 {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "Tokenizer input column {input_col:?} must be STRING"
+            )));
+        }
+
+        let null_query = query
+            .filter(col(&input_col).is_null())
+            .map_err(ConnectError::Sql)?
+            .aggregate(
+                Vec::new(),
+                vec![aggregate_functions::count(lit(1_i32)).alias(NULL_COUNT_COLUMN)],
+            )
+            .map_err(ConnectError::Sql)?;
+        let null_count = extract_count_result(
+            &null_query.arrow_schema(),
+            &null_query.collect().await.map_err(ConnectError::Sql)?,
+            NULL_COUNT_COLUMN,
+        )?;
+        if null_count > 0 {
+            return Err(sql_exec_err(
+                "Tokenizer input column contains null values".into(),
+            ));
+        }
+
+        let lowered = super::scalar_functions::lower(col(&input_col));
+        let words = self
+            .sql
+            .call_native_function(
+                "split",
+                vec![lowered, lit("[\\x20\\t\\n\\x0B\\x0C\\r]"), lit(0_i32)],
+            )
+            .map_err(ConnectError::Sql)?;
+        query
+            .with_column(&output_col, words)
+            .map_err(ConnectError::Sql)
+    }
+
+    async fn ml_transform_regex_tokenizer(
+        &self,
+        query: &NativeQuery,
+        params: Option<&proto::MlParams>,
+    ) -> Result<NativeQuery, ConnectError> {
+        const NULL_COUNT_COLUMN: &str = "__spark_rust_regex_tokenizer_null_count";
+
+        let input_col = param_string(params, "inputCol").unwrap_or_else(|| "sentence".into());
+        let output_col = param_string(params, "outputCol").unwrap_or_else(|| "words".into());
+        let pattern = param_string(params, "pattern").unwrap_or_else(|| r"\s+".into());
+        let gaps = param_bool(params, "gaps").unwrap_or(true);
+        let min_token_length = param_i64(params, "minTokenLength").unwrap_or(1);
+        let min_token_length = i32::try_from(min_token_length).map_err(|_| {
+            sql_exec_err(format!(
+                "RegexTokenizer minTokenLength {min_token_length} exceeds INT32"
+            ))
+        })?;
+        let to_lowercase = param_bool(params, "toLowercase").unwrap_or(true);
+        let schema = query.arrow_schema();
+        let input_index = schema.index_of(&input_col)?;
+        if schema.field(input_index).data_type() != &ArrowDataType::Utf8 {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "RegexTokenizer input column {input_col:?} must be STRING"
+            )));
+        }
+
+        let null_query = query
+            .filter(col(&input_col).is_null())
+            .map_err(ConnectError::Sql)?
+            .aggregate(
+                Vec::new(),
+                vec![aggregate_functions::count(lit(1_i32)).alias(NULL_COUNT_COLUMN)],
+            )
+            .map_err(ConnectError::Sql)?;
+        let null_count = extract_count_result(
+            &null_query.arrow_schema(),
+            &null_query.collect().await.map_err(ConnectError::Sql)?,
+            NULL_COUNT_COLUMN,
+        )?;
+        if null_count > 0 {
+            return Err(sql_exec_err(
+                "RegexTokenizer input column contains null values".into(),
+            ));
+        }
+
+        let tokens = self
+            .sql
+            .call_native_function(
+                "spark_ml_regex_tokenizer",
+                vec![
+                    col(&input_col),
+                    lit(pattern),
+                    lit(gaps),
+                    lit(min_token_length),
+                    lit(to_lowercase),
+                ],
+            )
+            .map_err(ConnectError::Sql)?;
+        query
+            .with_column(&output_col, tokens)
+            .map_err(ConnectError::Sql)
+    }
+
+    async fn ml_transform_stop_words_remover(
+        &self,
+        query: &NativeQuery,
+        params: Option<&proto::MlParams>,
+    ) -> Result<NativeQuery, ConnectError> {
+        const NULL_COUNT_COLUMN: &str = "__spark_rust_stop_words_null_count";
+
+        let input_columns = param_string_list(params, "inputCols").filter(|cols| !cols.is_empty());
+        let output_columns =
+            param_string_list(params, "outputCols").filter(|cols| !cols.is_empty());
+        let column_pairs = if let Some(input_columns) = input_columns {
+            let output_columns = output_columns.ok_or_else(|| {
+                sql_exec_err("StopWordsRemover inputCols requires matching outputCols".into())
+            })?;
+            if input_columns.len() != output_columns.len() {
+                return Err(sql_exec_err(format!(
+                    "StopWordsRemover inputCols has {} entries but outputCols has {}",
+                    input_columns.len(),
+                    output_columns.len()
+                )));
+            }
+            input_columns
+                .into_iter()
+                .zip(output_columns)
+                .collect::<Vec<_>>()
+        } else {
+            vec![(
+                param_string(params, "inputCol").unwrap_or_else(|| "input".into()),
+                param_string(params, "outputCol").unwrap_or_else(|| "filtered".into()),
+            )]
+        };
+        if column_pairs.is_empty() {
+            return Err(sql_exec_err(
+                "StopWordsRemover requires at least one input/output column pair".into(),
+            ));
+        }
+
+        let schema = query.arrow_schema();
+        let mut null_conditions = Vec::with_capacity(column_pairs.len());
+        for (input_col, _) in &column_pairs {
+            let input_index = schema.index_of(input_col)?;
+            let item_type = match schema.field(input_index).data_type() {
+                ArrowDataType::List(field) | ArrowDataType::LargeList(field) => field.data_type(),
+                _ => &ArrowDataType::Null,
+            };
+            if item_type != &ArrowDataType::Utf8 {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "StopWordsRemover input column {input_col:?} must be ARRAY<STRING>"
+                )));
+            }
+            null_conditions.push(col(input_col).is_null());
+        }
+        let null_condition = null_conditions
+            .into_iter()
+            .reduce(|left, right| left.or(right))
+            .ok_or_else(|| sql_exec_err("StopWordsRemover requires an input column".into()))?;
+        let null_query = query
+            .filter(null_condition)
+            .map_err(ConnectError::Sql)?
+            .aggregate(
+                Vec::new(),
+                vec![aggregate_functions::count(lit(1_i32)).alias(NULL_COUNT_COLUMN)],
+            )
+            .map_err(ConnectError::Sql)?;
+        let null_count = extract_count_result(
+            &null_query.arrow_schema(),
+            &null_query.collect().await.map_err(ConnectError::Sql)?,
+            NULL_COUNT_COLUMN,
+        )?;
+        if null_count > 0 {
+            return Err(sql_exec_err(
+                "StopWordsRemover input column contains null arrays".into(),
+            ));
+        }
+
+        let stop_words = param_string_list(params, "stopWords")
+            .unwrap_or_else(|| StopWordsRemover::new().stop_words().to_vec());
+        let stop_words_json =
+            serde_json::to_string(&stop_words).map_err(|error| sql_exec_err(error.to_string()))?;
+        let case_sensitive = param_bool(params, "caseSensitive").unwrap_or(false);
+        let locale = param_string(params, "locale").unwrap_or_default();
+        let mut transformed: Option<NativeQuery> = None;
+        for (input_col, output_col) in column_pairs {
+            let words = self
+                .sql
+                .call_native_function(
+                    "spark_ml_stop_words_remover",
+                    vec![
+                        col(&input_col),
+                        lit(stop_words_json.clone()),
+                        lit(case_sensitive),
+                        lit(locale.clone()),
+                    ],
+                )
+                .map_err(ConnectError::Sql)?;
+            let base = transformed.as_ref().unwrap_or(query);
+            transformed = Some(
+                base.with_column(&output_col, words)
+                    .map_err(ConnectError::Sql)?,
+            );
+        }
+        transformed
+            .ok_or_else(|| sql_exec_err("StopWordsRemover produced no output columns".into()))
+    }
+
+    async fn ml_transform_ngram(
+        &self,
+        query: &NativeQuery,
+        params: Option<&proto::MlParams>,
+    ) -> Result<NativeQuery, ConnectError> {
+        const NULL_COUNT_COLUMN: &str = "__spark_rust_ngram_null_count";
+
+        let input_col = param_string(params, "inputCol").unwrap_or_else(|| "input".into());
+        let output_col = param_string(params, "outputCol").unwrap_or_else(|| "ngrams".into());
+        let n = param_i64(params, "n").unwrap_or(2);
+        let n = i32::try_from(n).map_err(|_| sql_exec_err(format!("NGram n {n} exceeds INT32")))?;
+        let schema = query.arrow_schema();
+        let input_index = schema.index_of(&input_col)?;
+        let item_type = match schema.field(input_index).data_type() {
+            ArrowDataType::List(field) | ArrowDataType::LargeList(field) => field.data_type(),
+            _ => &ArrowDataType::Null,
+        };
+        if item_type != &ArrowDataType::Utf8 {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "NGram input column {input_col:?} must be ARRAY<STRING>"
+            )));
+        }
+
+        let null_query = query
+            .filter(col(&input_col).is_null())
+            .map_err(ConnectError::Sql)?
+            .aggregate(
+                Vec::new(),
+                vec![aggregate_functions::count(lit(1_i32)).alias(NULL_COUNT_COLUMN)],
+            )
+            .map_err(ConnectError::Sql)?;
+        let null_count = extract_count_result(
+            &null_query.arrow_schema(),
+            &null_query.collect().await.map_err(ConnectError::Sql)?,
+            NULL_COUNT_COLUMN,
+        )?;
+        if null_count > 0 {
+            return Err(sql_exec_err(
+                "NGram input column contains null arrays".into(),
+            ));
+        }
+
+        let ngrams = self
+            .sql
+            .call_native_function("spark_ml_ngram", vec![col(&input_col), lit(n)])
+            .map_err(ConnectError::Sql)?;
+        query
+            .with_column(&output_col, ngrams)
+            .map_err(ConnectError::Sql)
+    }
+
+    fn ml_transform_binarizer_multi(
+        &self,
+        query: &NativeQuery,
+        params: Option<&proto::MlParams>,
+    ) -> Result<NativeQuery, ConnectError> {
+        let params = params
+            .ok_or_else(|| sql_exec_err("Binarizer requires multi-column parameters".into()))?;
+        if params.params.contains_key("inputCol") || params.params.contains_key("outputCol") {
+            return Err(sql_exec_err(
+                "Binarizer single-column and multi-column parameters are mutually exclusive".into(),
+            ));
+        }
+        let inputs = param_string_list(Some(params), "inputCols")
+            .ok_or_else(|| sql_exec_err("Binarizer requires inputCols string array".into()))?;
+        let outputs = param_string_list(Some(params), "outputCols")
+            .ok_or_else(|| sql_exec_err("Binarizer requires outputCols string array".into()))?;
+        if inputs.len() != outputs.len() {
+            return Err(sql_exec_err(
+                "Binarizer inputCols/outputCols lengths differ".into(),
+            ));
+        }
+        let thresholds = if params.params.contains_key("thresholds") {
+            if params.params.contains_key("threshold") {
+                return Err(sql_exec_err(
+                    "exactly one of threshold and thresholds may be explicitly set".into(),
+                ));
+            }
+            let values = param_double_list(Some(params), "thresholds")
+                .ok_or_else(|| sql_exec_err("Binarizer thresholds must be numeric array".into()))?;
+            if values.len() != inputs.len() {
+                return Err(sql_exec_err(
+                    "Binarizer thresholds/inputCols lengths differ".into(),
+                ));
+            }
+            values
+        } else {
+            let value = if params.params.contains_key("threshold") {
+                param_f64(Some(params), "threshold")
+                    .ok_or_else(|| sql_exec_err("Binarizer threshold must be numeric".into()))?
+            } else {
+                0.0
+            };
+            vec![value; inputs.len()]
+        };
+        let schema = query.arrow_schema();
+        let mut seen = std::collections::HashSet::new();
+        let mut vector_inputs = Vec::with_capacity(inputs.len());
+        for ((input, output), threshold) in inputs.iter().zip(&outputs).zip(&thresholds) {
+            if output.is_empty() || !seen.insert(output) || schema.field_with_name(output).is_ok() {
+                return Err(sql_exec_err(format!(
+                    "Binarizer output column {output:?} is empty, duplicated or already exists"
+                )));
+            }
+            let field = schema.field_with_name(input)?;
+            match field.data_type() {
+                ArrowDataType::Float64 => vector_inputs.push(false),
+                ArrowDataType::Struct(fields)
+                    if fields
+                        .iter()
+                        .map(|field| field.name().as_str())
+                        .collect::<Vec<_>>()
+                        == ["type", "size", "indices", "values"] =>
+                {
+                    if threshold.is_nan() {
+                        return Err(sql_exec_err(
+                            "Binarizer vector threshold cannot be NaN".into(),
+                        ));
+                    }
+                    vector_inputs.push(true);
+                }
+                _ => {
+                    return Err(sql_exec_err(format!(
+                        "Binarizer input column {input:?} must be Double or VectorUDT"
+                    )));
+                }
+            }
+        }
+        let mut transformed = query.clone();
+        for (((input, output), threshold), vector) in inputs
+            .into_iter()
+            .zip(outputs)
+            .zip(thresholds)
+            .zip(vector_inputs)
+        {
+            let params = proto::MlParams {
+                params: [
+                    (
+                        "inputCol".into(),
+                        scalar_to_connect_literal(ScalarValue::Utf8(Some(input)))?,
+                    ),
+                    (
+                        "outputCol".into(),
+                        scalar_to_connect_literal(ScalarValue::Utf8(Some(output)))?,
+                    ),
+                    (
+                        "threshold".into(),
+                        scalar_to_connect_literal(ScalarValue::Float64(Some(threshold)))?,
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            };
+            transformed = if vector {
+                self.ml_transform_binarizer_vector(&transformed, Some(&params))?
+            } else {
+                self.ml_transform_binarizer(&transformed, Some(&params))?
+            };
+        }
+        Ok(transformed)
+    }
+
+    fn ml_transform_binarizer(
+        &self,
+        query: &NativeQuery,
+        params: Option<&proto::MlParams>,
+    ) -> Result<NativeQuery, ConnectError> {
+        let input_col = param_string(params, "inputCol").unwrap_or_else(|| "input".into());
+        let output_col = param_string(params, "outputCol").unwrap_or_else(|| "output".into());
+        let threshold = param_f64(params, "threshold").unwrap_or(0.0);
+        let schema = query.arrow_schema();
+        let input_index = schema.index_of(&input_col)?;
+        if output_col.is_empty() || schema.field_with_name(&output_col).is_ok() {
+            return Err(sql_exec_err(format!("Binarizer output column {output_col:?} is empty or already exists")));
+        }
+        if !matches!(
+            schema.field(input_index).data_type(),
+            ArrowDataType::Float64
+                | ArrowDataType::Float32
+                | ArrowDataType::Int64
+                | ArrowDataType::Int32
+        ) {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "Binarizer scalar input column {input_col:?} must be Float64, Float32, Int64, or Int32"
+            )));
+        }
+
+        let value =
+            datafusion::logical_expr::expr_fn::cast(col(&input_col), ArrowDataType::Float64);
+        let not_nan = Expr::Not(Box::new(
+            datafusion::functions::math::isnan().call(vec![value.clone()]),
+        ));
+        let is_one = value
+            .clone()
+            .is_not_null()
+            .and(not_nan)
+            .and(value.gt(lit(threshold)));
+        let expression = datafusion::logical_expr::expr_fn::when(is_one, lit(1.0_f64))
+            .otherwise(lit(0.0_f64))
+            .map_err(ConnectError::Sql)?;
+        let metadata = super::connect_metadata_to_field(Some(r#"{"ml_attr":{"type":"binary"}}"#))?;
+        query
+            .with_columns_with_metadata(vec![(output_col, expression, metadata)])
             .map_err(ConnectError::Sql)
     }
 
@@ -2313,7 +5953,13 @@ impl ConnectSession {
             for _ in 0..batch.num_rows() {
                 let src = srcs[cursor].round() as i64;
                 cursor += 1;
-                preds.push(assignment.get(&src).copied().map(|c| c as f64).unwrap_or(-1.0));
+                preds.push(
+                    assignment
+                        .get(&src)
+                        .copied()
+                        .map(|c| c as f64)
+                        .unwrap_or(-1.0),
+                );
             }
             let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
             columns.push(Arc::new(Float64Array::from(preds)));
@@ -2418,17 +6064,17 @@ impl ConnectSession {
         if is_list_output {
             out_fields.push(Field::new(
                 output_col.clone(),
-                ArrowDataType::List(Arc::new(Field::new(
-                    "element",
-                    ArrowDataType::Utf8,
-                    true,
-                ))),
+                ArrowDataType::List(Arc::new(Field::new("element", ArrowDataType::Utf8, true))),
                 true,
             ));
         } else if is_scalar_output {
             out_fields.push(Field::new(output_col.clone(), ArrowDataType::Float64, true));
         } else {
-            out_fields.push(Field::new(output_col.clone(), vector_udt_field_type(), true));
+            out_fields.push(Field::new(
+                output_col.clone(),
+                vector_udt_field_type(),
+                true,
+            ));
         }
         let mut new_batches = Vec::with_capacity(batches.len());
         match kind {
@@ -2498,7 +6144,11 @@ impl ConnectSession {
                             Some(terms) => {
                                 let as_options: Vec<Option<String>> =
                                     terms.iter().map(|t| Some(t.clone())).collect();
-                                rows.push(remover.transform(Some(&as_options)).map(|v| v.into_iter().filter_map(|o| o).collect()));
+                                rows.push(
+                                    remover
+                                        .transform(Some(&as_options))
+                                        .map(|v| v.into_iter().filter_map(|o| o).collect()),
+                                );
                             }
                         }
                     }
@@ -2508,10 +6158,9 @@ impl ConnectSession {
                         ngram = ngram.with_n(n).map_err(|e| sql_exec_err(e.to_string()))?;
                     }
                     for list in &lists {
-                        let as_options: Option<Vec<Option<String>>> =
-                            list.as_ref().map(|values| {
-                                values.iter().map(|v| Some(v.clone())).collect()
-                            });
+                        let as_options: Option<Vec<Option<String>>> = list
+                            .as_ref()
+                            .map(|values| values.iter().map(|v| Some(v.clone())).collect());
                         rows.push(ngram.transform_nullable(as_options.as_deref()));
                     }
                 }
@@ -2572,7 +6221,10 @@ impl ConnectSession {
                 for batch in batches {
                     let slice = &values[offset..offset + batch.num_rows()];
                     offset += batch.num_rows();
-                    let preds: Vec<f64> = slice.iter().map(|v| binarizer.transform_scalar(*v)).collect();
+                    let preds: Vec<f64> = slice
+                        .iter()
+                        .map(|v| binarizer.transform_scalar(*v))
+                        .collect();
                     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
                     columns.push(Arc::new(Float64Array::from(preds)));
                     new_batches.push(RecordBatch::try_new(
@@ -2606,11 +6258,12 @@ impl ConnectSession {
                                 .map_err(|e| sql_exec_err(e.to_string()))?
                         }
                         "elementwise_product" => {
-                            let scaling = param_double_list(params, "scalingVec").ok_or_else(|| {
-                                ConnectError::UnsupportedPlan(
-                                    "ElementwiseProduct requires the scalingVec param".into(),
-                                )
-                            })?;
+                            let scaling =
+                                param_double_list(params, "scalingVec").ok_or_else(|| {
+                                    ConnectError::UnsupportedPlan(
+                                        "ElementwiseProduct requires the scalingVec param".into(),
+                                    )
+                                })?;
                             ElementwiseProduct::new()
                                 .with_scaling_vec(MlVector::Dense(scaling))
                                 .transform(vector)
@@ -2621,7 +6274,8 @@ impl ConnectSession {
                             if let Some(inverse) = param_bool(params, "inverse") {
                                 dct = dct.with_inverse(inverse);
                             }
-                            dct.transform(vector).map_err(|e| sql_exec_err(e.to_string()))?
+                            dct.transform(vector)
+                                .map_err(|e| sql_exec_err(e.to_string()))?
                         }
                         "polynomial_expansion" => {
                             let mut expansion = PolynomialExpansion::new();
@@ -2641,10 +6295,7 @@ impl ConnectSession {
                                         .into(),
                                 )
                             })?;
-                            let indices: Vec<i32> = indices
-                                .into_iter()
-                                .map(|v| v as i32)
-                                .collect();
+                            let indices: Vec<i32> = indices.into_iter().map(|v| v as i32).collect();
                             VectorSlicer::new(indices, Vec::new())
                                 .map_err(|e| sql_exec_err(e.to_string()))?
                                 .transform(vector)
@@ -2679,9 +6330,7 @@ impl ConnectSession {
         params: Option<&proto::MlParams>,
     ) -> Result<NativeQuery, ConnectError> {
         let input_cols = param_string_list(params, "inputCols").ok_or_else(|| {
-            ConnectError::UnsupportedPlan(
-                "VectorAssembler requires the inputCols param".into(),
-            )
+            ConnectError::UnsupportedPlan("VectorAssembler requires the inputCols param".into())
         })?;
         let output_col =
             param_string(params, "outputCol").unwrap_or_else(|| "assembledFeatures".into());
@@ -2703,8 +6352,8 @@ impl ConnectSession {
                         | ArrowDataType::Int64
                         | ArrowDataType::Int16
                         | ArrowDataType::Int8 => {
-                            let scalar =
-                                ScalarValue::try_from_array(array, row).map_err(ConnectError::Sql)?;
+                            let scalar = ScalarValue::try_from_array(array, row)
+                                .map_err(ConnectError::Sql)?;
                             let value = match scalar {
                                 ScalarValue::Float64(Some(v)) => v,
                                 ScalarValue::Float32(Some(v)) => f64::from(v),
@@ -2760,8 +6409,16 @@ impl ConnectSession {
                 self.ml_create_summary(create).await
             }
             Some(proto::ml_command::Command::GetModelSize(get_size)) => {
-                let model = self.ml_get_model(&get_size.model_ref.as_ref().map(|r| r.id.clone()).unwrap_or_default())?;
-                Ok(param_result(ScalarValue::Int64(Some(ml_model_size_bytes(&model) as i64)))?)
+                let model = self.ml_get_model(
+                    &get_size
+                        .model_ref
+                        .as_ref()
+                        .map(|r| r.id.clone())
+                        .unwrap_or_default(),
+                )?;
+                Ok(param_result(ScalarValue::Int64(Some(
+                    ml_model_size_bytes(&model) as i64,
+                )))?)
             }
             Some(proto::ml_command::Command::GetCacheInfo(_)) => {
                 let models = self.ml_models.read().map_err(|_| {
@@ -2791,13 +6448,19 @@ impl ConnectSession {
         }
     }
 
-    fn ml_write(&self, write: &proto::ml_command::Write) -> Result<proto::MlCommandResult, ConnectError> {
+    fn ml_write(
+        &self,
+        write: &proto::ml_command::Write,
+    ) -> Result<proto::MlCommandResult, ConnectError> {
         let path = std::path::Path::new(&write.path);
         let overwrite = write.should_overwrite.unwrap_or(false);
         if path.exists() && !overwrite {
-            return Err(ConnectError::Sql(datafusion::common::DataFusionError::Execution(
-                format!("path {} already exists and should_overwrite is false", write.path),
-            )));
+            return Err(ConnectError::Sql(
+                datafusion::common::DataFusionError::Execution(format!(
+                    "path {} already exists and should_overwrite is false",
+                    write.path
+                )),
+            ));
         }
         if overwrite && path.exists() {
             std::fs::remove_dir_all(path).map_err(|e| {
@@ -2807,9 +6470,8 @@ impl ConnectSession {
                 )))
             })?;
         }
-        let exec_err = |e: String| {
-            ConnectError::Sql(datafusion::common::DataFusionError::Execution(e))
-        };
+        let exec_err =
+            |e: String| ConnectError::Sql(datafusion::common::DataFusionError::Execution(e));
         match write.r#type.as_ref() {
             Some(proto::ml_command::write::Type::ObjRef(reference)) => {
                 let model = self.ml_get_model(&reference.id)?;
@@ -2871,6 +6533,9 @@ impl ConnectSession {
                     FittedMlModel::StringIndexer(model) => {
                         model.save(path).map_err(|e| exec_err(e.to_string()))?
                     }
+                    FittedMlModel::OneHotEncoder(model) => {
+                        model.save(path).map_err(|e| exec_err(e.to_string()))?
+                    }
                     FittedMlModel::StandardScaler(model) => {
                         model.save(path).map_err(|e| exec_err(e.to_string()))?
                     }
@@ -2907,12 +6572,26 @@ impl ConnectSession {
                         // simple metadata+JSON layout for engine roundtrip.
                         let uid = format!(
                             "PowerIterationClustering_{}",
-                            uuid::Uuid::new_v4().simple().to_string().chars().take(12).collect::<String>()
+                            uuid::Uuid::new_v4()
+                                .simple()
+                                .to_string()
+                                .chars()
+                                .take(12)
+                                .collect::<String>()
                         );
                         let mut param_map = serde_json::Map::new();
-                        param_map.insert("srcCol".to_string(), serde_json::Value::String(model.src_col.clone()));
-                        param_map.insert("dstCol".to_string(), serde_json::Value::String(model.dst_col.clone()));
-                        param_map.insert("weightCol".to_string(), serde_json::Value::String(model.weight_col.clone()));
+                        param_map.insert(
+                            "srcCol".to_string(),
+                            serde_json::Value::String(model.src_col.clone()),
+                        );
+                        param_map.insert(
+                            "dstCol".to_string(),
+                            serde_json::Value::String(model.dst_col.clone()),
+                        );
+                        param_map.insert(
+                            "weightCol".to_string(),
+                            serde_json::Value::String(model.weight_col.clone()),
+                        );
                         engine_ml::spark_write_estimator_metadata(
                             path,
                             "org.apache.spark.ml.clustering.PowerIterationClusteringModel",
@@ -2922,14 +6601,16 @@ impl ConnectSession {
                         )
                         .map_err(|e| exec_err(e))?;
                         let data_dir = path.join("data");
-                        std::fs::create_dir_all(&data_dir).map_err(|e| {
-                            exec_err(format!("create PIC data dir: {e}"))
-                        })?;
+                        std::fs::create_dir_all(&data_dir)
+                            .map_err(|e| exec_err(format!("create PIC data dir: {e}")))?;
                         let assignment: serde_json::Map<String, serde_json::Value> = model
                             .assignment
                             .iter()
                             .map(|(vertex, cluster)| {
-                                (vertex.to_string(), serde_json::Value::Number((*cluster as u64).into()))
+                                (
+                                    vertex.to_string(),
+                                    serde_json::Value::Number((*cluster as u64).into()),
+                                )
                             })
                             .collect();
                         std::fs::write(
@@ -2942,14 +6623,21 @@ impl ConnectSession {
                 Ok(proto::MlCommandResult { result_type: None })
             }
             Some(proto::ml_command::write::Type::Operator(operator)) => {
-                let (param_map, default_map) = ml_operator_write_maps(operator, write.params.as_ref());
+                let (param_map, default_map) =
+                    ml_operator_write_maps(operator, write.params.as_ref());
                 let uid = if operator.uid.is_empty() {
                     uuid::Uuid::new_v4().to_string()
                 } else {
                     operator.uid.clone()
                 };
-                engine_ml::spark_write_estimator_metadata(path, &operator.name, &uid, param_map, default_map)
-                    .map_err(exec_err)?;
+                engine_ml::spark_write_estimator_metadata(
+                    path,
+                    &operator.name,
+                    &uid,
+                    param_map,
+                    default_map,
+                )
+                .map_err(exec_err)?;
                 Ok(proto::MlCommandResult { result_type: None })
             }
             None => Err(ConnectError::UnsupportedPlan(
@@ -2958,11 +6646,15 @@ impl ConnectSession {
         }
     }
 
-    fn ml_read(&self, read: &proto::ml_command::Read) -> Result<proto::MlCommandResult, ConnectError> {
+    fn ml_read(
+        &self,
+        read: &proto::ml_command::Read,
+    ) -> Result<proto::MlCommandResult, ConnectError> {
         let path = std::path::Path::new(&read.path);
-        let operator = read.operator.as_ref().ok_or_else(|| {
-            ConnectError::UnsupportedPlan("ML Read has no operator".into())
-        })?;
+        let operator = read
+            .operator
+            .as_ref()
+            .ok_or_else(|| ConnectError::UnsupportedPlan("ML Read has no operator".into()))?;
         let (model, uid, params) = match operator.name.as_str() {
             "org.apache.spark.ml.regression.LinearRegressionModel" => {
                 let model = LinearRegressionModel::load(path).map_err(|e| {
@@ -2971,7 +6663,12 @@ impl ConnectSession {
                     ))
                 })?;
                 let uid = model.uid().to_string();
-                let params = model_params_proto(model.features_col(), model.label_col(), model.prediction_col(), None);
+                let params = model_params_proto(
+                    model.features_col(),
+                    model.label_col(),
+                    model.prediction_col(),
+                    None,
+                );
                 (FittedMlModel::LinearRegression(model), uid, params)
             }
             "org.apache.spark.ml.classification.LogisticRegressionModel" => {
@@ -2993,8 +6690,17 @@ impl ConnectSession {
                     Err(binary_err) => match MulticlassLogisticRegressionModel::load(path) {
                         Ok(model) => {
                             let uid = model.uid().to_string();
-                            let params = model_params_proto(model.features_col(), model.label_col(), model.prediction_col(), None);
-                            (FittedMlModel::MulticlassLogisticRegression(model), uid, params)
+                            let params = model_params_proto(
+                                model.features_col(),
+                                model.label_col(),
+                                model.prediction_col(),
+                                None,
+                            );
+                            (
+                                FittedMlModel::MulticlassLogisticRegression(model),
+                                uid,
+                                params,
+                            )
                         }
                         Err(_) => {
                             return Err(ConnectError::Sql(
@@ -3007,79 +6713,150 @@ impl ConnectSession {
                 }
             }
             "org.apache.spark.ml.classification.DecisionTreeClassificationModel" => {
-                let model = DecisionTreeClassificationModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let model = DecisionTreeClassificationModel::load(path)
+                    .map_err(|e| sql_exec_err(e.to_string()))?;
                 let uid = model.uid().to_string();
-                let params = model_params_proto(model.features_col(), model.label_col(), model.prediction_col(), None);
+                let params = model_params_proto(
+                    model.features_col(),
+                    model.label_col(),
+                    model.prediction_col(),
+                    None,
+                );
                 (FittedMlModel::DecisionTreeClassifier(model), uid, params)
             }
             "org.apache.spark.ml.regression.DecisionTreeRegressionModel" => {
-                let model = DecisionTreeRegressionModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let model = DecisionTreeRegressionModel::load(path)
+                    .map_err(|e| sql_exec_err(e.to_string()))?;
                 let uid = model.uid().to_string();
-                let params = model_params_proto(model.features_col(), model.label_col(), model.prediction_col(), None);
+                let params = model_params_proto(
+                    model.features_col(),
+                    model.label_col(),
+                    model.prediction_col(),
+                    None,
+                );
                 (FittedMlModel::DecisionTreeRegressor(model), uid, params)
             }
             "org.apache.spark.ml.classification.RandomForestClassificationModel" => {
-                let model = RandomForestClassificationModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let model = RandomForestClassificationModel::load(path)
+                    .map_err(|e| sql_exec_err(e.to_string()))?;
                 let uid = model.uid().to_string();
-                let params = model_params_proto(model.features_col(), model.label_col(), model.prediction_col(), None);
+                let params = model_params_proto(
+                    model.features_col(),
+                    model.label_col(),
+                    model.prediction_col(),
+                    None,
+                );
                 (FittedMlModel::RandomForestClassifier(model), uid, params)
             }
             "org.apache.spark.ml.regression.RandomForestRegressionModel" => {
-                let model = RandomForestRegressionModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let model = RandomForestRegressionModel::load(path)
+                    .map_err(|e| sql_exec_err(e.to_string()))?;
                 let uid = model.uid().to_string();
-                let params = model_params_proto(model.features_col(), model.label_col(), model.prediction_col(), None);
+                let params = model_params_proto(
+                    model.features_col(),
+                    model.label_col(),
+                    model.prediction_col(),
+                    None,
+                );
                 (FittedMlModel::RandomForestRegressor(model), uid, params)
             }
             "org.apache.spark.ml.classification.GBTClassificationModel" => {
-                let model = GBTClassificationModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let model =
+                    GBTClassificationModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
                 let uid = model.uid().to_string();
-                let params = model_params_proto(model.features_col(), model.label_col(), model.prediction_col(), None);
+                let params = model_params_proto(
+                    model.features_col(),
+                    model.label_col(),
+                    model.prediction_col(),
+                    None,
+                );
                 (FittedMlModel::GBTClassifier(model), uid, params)
             }
             "org.apache.spark.ml.regression.GBTRegressionModel" => {
-                let model = GBTRegressionModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let model =
+                    GBTRegressionModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
                 let uid = model.uid().to_string();
-                let params = model_params_proto(model.features_col(), model.label_col(), model.prediction_col(), None);
+                let params = model_params_proto(
+                    model.features_col(),
+                    model.label_col(),
+                    model.prediction_col(),
+                    None,
+                );
                 (FittedMlModel::GBTRegressor(model), uid, params)
             }
             "org.apache.spark.ml.classification.LinearSVCModel" => {
                 let model = LinearSVCModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
                 let uid = model.uid().to_string();
-                let params = model_params_proto(model.features_col(), model.label_col(), model.prediction_col(), None);
+                let params = model_params_proto(
+                    model.features_col(),
+                    model.label_col(),
+                    model.prediction_col(),
+                    None,
+                );
                 (FittedMlModel::LinearSVC(model), uid, params)
             }
             "org.apache.spark.ml.classification.NaiveBayesModel" => {
                 let model = NaiveBayesModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
                 let uid = model.uid().to_string();
-                let params = model_params_proto(model.features_col(), model.label_col(), model.prediction_col(), None);
+                let params = model_params_proto(
+                    model.features_col(),
+                    model.label_col(),
+                    model.prediction_col(),
+                    None,
+                );
                 (FittedMlModel::NaiveBayes(model), uid, params)
             }
             "org.apache.spark.ml.clustering.KMeansModel" => {
                 let model = KMeansModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
                 let uid = model.uid().to_string();
                 let mut params_map = std::collections::HashMap::new();
-                if let Ok(lit) = scalar_to_connect_literal(ScalarValue::Utf8(Some(model.features_col().to_string()))) {
+                if let Ok(lit) = scalar_to_connect_literal(ScalarValue::Utf8(Some(
+                    model.features_col().to_string(),
+                ))) {
                     params_map.insert("featuresCol".to_string(), lit);
                 }
-                if let Ok(lit) = scalar_to_connect_literal(ScalarValue::Utf8(Some(model.prediction_col().to_string()))) {
+                if let Ok(lit) = scalar_to_connect_literal(ScalarValue::Utf8(Some(
+                    model.prediction_col().to_string(),
+                ))) {
                     params_map.insert("predictionCol".to_string(), lit);
                 }
-                (FittedMlModel::KMeans(model), uid, proto::MlParams { params: params_map })
+                (
+                    FittedMlModel::KMeans(model),
+                    uid,
+                    proto::MlParams { params: params_map },
+                )
             }
             "org.apache.spark.ml.classification.MultilayerPerceptronClassificationModel" => {
-                let model = MultilayerPerceptronClassificationModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let model = MultilayerPerceptronClassificationModel::load(path)
+                    .map_err(|e| sql_exec_err(e.to_string()))?;
                 let uid = model.uid().to_string();
-                let params = model_params_proto(model.features_col(), model.label_col(), model.prediction_col(), None);
-                (FittedMlModel::MultilayerPerceptronClassifier(model), uid, params)
+                let params = model_params_proto(
+                    model.features_col(),
+                    model.label_col(),
+                    model.prediction_col(),
+                    None,
+                );
+                (
+                    FittedMlModel::MultilayerPerceptronClassifier(model),
+                    uid,
+                    params,
+                )
             }
             "org.apache.spark.ml.classification.FMClassificationModel" => {
-                let model = FMClassificationModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let model =
+                    FMClassificationModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
                 let uid = model.uid().to_string();
-                let params = model_params_proto(model.features_col(), model.label_col(), model.prediction_col(), None);
+                let params = model_params_proto(
+                    model.features_col(),
+                    model.label_col(),
+                    model.prediction_col(),
+                    None,
+                );
                 (FittedMlModel::FMClassifier(model), uid, params)
             }
             "org.apache.spark.ml.regression.FMRegressionModel" => {
-                let model = FMRegressionModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let model =
+                    FMRegressionModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
                 let uid = model.uid().to_string();
                 let params = model_params_proto("features", "label", "prediction", None);
                 (FittedMlModel::FMRegressor(model), uid, params)
@@ -3097,7 +6874,11 @@ impl ConnectSession {
                         params_map.insert(key.to_string(), lit);
                     }
                 }
-                (FittedMlModel::ALS(model), uid, proto::MlParams { params: params_map })
+                (
+                    FittedMlModel::ALS(model),
+                    uid,
+                    proto::MlParams { params: params_map },
+                )
             }
             "org.apache.spark.ml.clustering.LDAModel" => {
                 let model = LocalLDAModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
@@ -3105,22 +6886,35 @@ impl ConnectSession {
                 let mut params_map = std::collections::HashMap::new();
                 for (key, value) in [
                     ("featuresCol", model.features_col().to_string()),
-                    ("topicDistributionCol", model.topic_distribution_col().to_string()),
+                    (
+                        "topicDistributionCol",
+                        model.topic_distribution_col().to_string(),
+                    ),
                 ] {
                     if let Ok(lit) = scalar_to_connect_literal(ScalarValue::Utf8(Some(value))) {
                         params_map.insert(key.to_string(), lit);
                     }
                 }
-                (FittedMlModel::LDA(model), uid, proto::MlParams { params: params_map })
+                (
+                    FittedMlModel::LDA(model),
+                    uid,
+                    proto::MlParams { params: params_map },
+                )
             }
             "org.apache.spark.ml.classification.OneVsRestModel" => {
                 let model = OneVsRestModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
                 let uid = model.uid().to_string();
-                let params = model_params_proto(model.features_col(), model.label_col(), model.prediction_col(), None);
+                let params = model_params_proto(
+                    model.features_col(),
+                    model.label_col(),
+                    model.prediction_col(),
+                    None,
+                );
                 (FittedMlModel::OneVsRest(model), uid, params)
             }
             "org.apache.spark.ml.feature.StringIndexerModel" => {
-                let model = StringIndexerModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let model =
+                    StringIndexerModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
                 let uid = model.uid().to_string();
                 let mut params_map = std::collections::HashMap::new();
                 for (key, value) in [
@@ -3131,10 +6925,34 @@ impl ConnectSession {
                         params_map.insert(key.to_string(), lit);
                     }
                 }
-                (FittedMlModel::StringIndexer(model), uid, proto::MlParams { params: params_map })
+                (
+                    FittedMlModel::StringIndexer(model),
+                    uid,
+                    proto::MlParams { params: params_map },
+                )
+            }
+            "org.apache.spark.ml.feature.OneHotEncoderModel" => {
+                let model =
+                    OneHotEncoderModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let uid = model.uid().to_string();
+                let mut params_map = std::collections::HashMap::new();
+                params_map.insert(
+                    "inputCols".to_string(),
+                    connect_string_array_literal(model.input_cols()),
+                );
+                params_map.insert(
+                    "outputCols".to_string(),
+                    connect_string_array_literal(model.output_cols()),
+                );
+                (
+                    FittedMlModel::OneHotEncoder(model),
+                    uid,
+                    proto::MlParams { params: params_map },
+                )
             }
             "org.apache.spark.ml.feature.StandardScalerModel" => {
-                let model = FittedStandardScaler::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let model =
+                    FittedStandardScaler::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
                 let uid = model.uid().to_string();
                 let mut params_map = std::collections::HashMap::new();
                 for (key, value) in [
@@ -3145,10 +6963,15 @@ impl ConnectSession {
                         params_map.insert(key.to_string(), lit);
                     }
                 }
-                (FittedMlModel::StandardScaler(model), uid, proto::MlParams { params: params_map })
+                (
+                    FittedMlModel::StandardScaler(model),
+                    uid,
+                    proto::MlParams { params: params_map },
+                )
             }
             "org.apache.spark.ml.feature.MaxAbsScalerModel" => {
-                let model = MaxAbsScalerModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let model =
+                    MaxAbsScalerModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
                 let uid = model.uid().to_string();
                 let mut params_map = std::collections::HashMap::new();
                 for (key, value) in [
@@ -3159,18 +6982,26 @@ impl ConnectSession {
                         params_map.insert(key.to_string(), lit);
                     }
                 }
-                (FittedMlModel::MaxAbsScaler(model), uid, proto::MlParams { params: params_map })
+                (
+                    FittedMlModel::MaxAbsScaler(model),
+                    uid,
+                    proto::MlParams { params: params_map },
+                )
             }
             "org.apache.spark.ml.clustering.GaussianMixtureModel" => {
-                let model = GaussianMixtureModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let model =
+                    GaussianMixtureModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
                 let uid = model.uid().to_string();
-                let params = model_params_proto(model.features_col(), "label", model.prediction_col(), None);
+                let params =
+                    model_params_proto(model.features_col(), "label", model.prediction_col(), None);
                 (FittedMlModel::GaussianMixture(model), uid, params)
             }
             "org.apache.spark.ml.clustering.BisectingKMeansModel" => {
-                let model = BisectingKMeansModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let model =
+                    BisectingKMeansModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
                 let uid = model.uid().to_string();
-                let params = model_params_proto(model.features_col(), "label", model.prediction_col(), None);
+                let params =
+                    model_params_proto(model.features_col(), "label", model.prediction_col(), None);
                 (FittedMlModel::BisectingKMeans(model), uid, params)
             }
             "org.apache.spark.ml.clustering.PowerIterationClusteringModel" => {
@@ -3184,11 +7015,10 @@ impl ConnectSession {
                 let dst_col = text("dstCol").unwrap_or_else(|| "dst".into());
                 let weight_col = text("weightCol").unwrap_or_else(|| "weight".into());
                 let assignment_text =
-                    std::fs::read_to_string(path.join("data").join("assignment.json")).map_err(|e| {
-                        sql_exec_err(format!("read PIC assignment: {e}"))
-                    })?;
-                let assignment_json: serde_json::Value =
-                    serde_json::from_str(&assignment_text).map_err(|e| sql_exec_err(e.to_string()))?;
+                    std::fs::read_to_string(path.join("data").join("assignment.json"))
+                        .map_err(|e| sql_exec_err(format!("read PIC assignment: {e}")))?;
+                let assignment_json: serde_json::Value = serde_json::from_str(&assignment_text)
+                    .map_err(|e| sql_exec_err(e.to_string()))?;
                 let mut assignment = std::collections::BTreeMap::new();
                 if let Some(object) = assignment_json.as_object() {
                     for (vertex, cluster) in object {
@@ -3254,7 +7084,9 @@ impl ConnectSession {
                     result_type: Some(proto::ml_command_result::ResultType::OperatorInfo(
                         proto::ml_command_result::MlOperatorInfo {
                             uid: Some(uid),
-                            params: Some(proto::MlParams { params: ml_params_map }),
+                            params: Some(proto::MlParams {
+                                params: ml_params_map,
+                            }),
                             warning_message: None,
                             r#type: Some(proto::ml_command_result::ml_operator_info::Type::Name(
                                 operator.name.clone(),
@@ -3264,39 +7096,48 @@ impl ConnectSession {
                 });
             }
             "org.apache.spark.ml.feature.CountVectorizerModel" => {
-                let model = CountVectorizerModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let model =
+                    CountVectorizerModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
                 let uid = model.uid().to_string();
-                let params = model_params_proto(model.input_col(), "label", model.output_col(), None);
+                let params =
+                    model_params_proto(model.input_col(), "label", model.output_col(), None);
                 (FittedMlModel::CountVectorizer(model), uid, params)
             }
             "org.apache.spark.ml.feature.IDFModel" => {
                 let model = IDFModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
                 let uid = model.uid().to_string();
-                let params = model_params_proto(model.input_col(), "label", model.output_col(), None);
+                let params =
+                    model_params_proto(model.input_col(), "label", model.output_col(), None);
                 (FittedMlModel::IDF(model), uid, params)
             }
             "org.apache.spark.ml.feature.Word2VecModel" => {
                 let model = Word2VecModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
                 let uid = model.uid().to_string();
-                let params = model_params_proto(model.input_col(), "label", model.output_col(), None);
+                let params =
+                    model_params_proto(model.input_col(), "label", model.output_col(), None);
                 (FittedMlModel::Word2Vec(model), uid, params)
             }
             "org.apache.spark.ml.feature.MinMaxScalerModel" => {
-                let model = FittedMinMaxScaler::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let model =
+                    FittedMinMaxScaler::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
                 let uid = model.uid().to_string();
-                let params = model_params_proto(model.input_col(), "label", model.output_col(), None);
+                let params =
+                    model_params_proto(model.input_col(), "label", model.output_col(), None);
                 (FittedMlModel::MinMaxScaler(model), uid, params)
             }
             "org.apache.spark.ml.feature.PCAModel" => {
                 let model = PCAModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
                 let uid = model.uid().to_string();
-                let params = model_params_proto(model.input_col(), "label", model.output_col(), None);
+                let params =
+                    model_params_proto(model.input_col(), "label", model.output_col(), None);
                 (FittedMlModel::PCA(model), uid, params)
             }
             "org.apache.spark.ml.feature.QuantileDiscretizerModel" => {
-                let model = QuantileDiscretizerModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let model = QuantileDiscretizerModel::load(path)
+                    .map_err(|e| sql_exec_err(e.to_string()))?;
                 let uid = model.uid().to_string();
-                let params = model_params_proto(model.input_col(), "label", model.output_col(), None);
+                let params =
+                    model_params_proto(model.input_col(), "label", model.output_col(), None);
                 (FittedMlModel::QuantileDiscretizer(model), uid, params)
             }
             other => {
@@ -3308,7 +7149,9 @@ impl ConnectSession {
         let object_id = uuid::Uuid::new_v4().to_string();
         self.ml_models
             .write()
-            .map_err(|_| ConnectError::UnsupportedPlan("ML model registry lock is poisoned".into()))?
+            .map_err(|_| {
+                ConnectError::UnsupportedPlan("ML model registry lock is poisoned".into())
+            })?
             .insert(object_id.clone(), model);
         Ok(proto::MlCommandResult {
             result_type: Some(proto::ml_command_result::ResultType::OperatorInfo(
@@ -3328,12 +7171,14 @@ impl ConnectSession {
         &self,
         evaluate: &proto::ml_command::Evaluate,
     ) -> Result<proto::MlCommandResult, ConnectError> {
-        let evaluator = evaluate.evaluator.as_ref().ok_or_else(|| {
-            ConnectError::UnsupportedPlan("ML Evaluate has no evaluator".into())
-        })?;
-        let dataset = evaluate.dataset.as_ref().ok_or_else(|| {
-            ConnectError::UnsupportedPlan("ML Evaluate has no dataset".into())
-        })?;
+        let evaluator = evaluate
+            .evaluator
+            .as_ref()
+            .ok_or_else(|| ConnectError::UnsupportedPlan("ML Evaluate has no evaluator".into()))?;
+        let dataset = evaluate
+            .dataset
+            .as_ref()
+            .ok_or_else(|| ConnectError::UnsupportedPlan("ML Evaluate has no dataset".into()))?;
         let params = evaluate.params.as_ref();
         let query = self.plan_relation(dataset).await?;
         let schema = query.arrow_schema();
@@ -3368,21 +7213,33 @@ impl ConnectSession {
                     param_string(params, "predictionCol").unwrap_or_else(|| "prediction".into());
                 let labels = extract_labels(&schema, &batches, &label_col)?;
                 let predictions = extract_labels(&schema, &batches, &prediction_col)?;
-                multiclass_metric(&labels, &predictions, metric_name.as_deref().unwrap_or("accuracy"))?
+                multiclass_metric(
+                    &labels,
+                    &predictions,
+                    metric_name.as_deref().unwrap_or("accuracy"),
+                )?
             }
             "org.apache.spark.ml.evaluation.RegressionEvaluator" => {
                 let prediction_col =
                     param_string(params, "predictionCol").unwrap_or_else(|| "prediction".into());
                 let labels = extract_labels(&schema, &batches, &label_col)?;
                 let predictions = extract_labels(&schema, &batches, &prediction_col)?;
-                regression_metric(&labels, &predictions, metric_name.as_deref().unwrap_or("rmse"))?
+                regression_metric(
+                    &labels,
+                    &predictions,
+                    metric_name.as_deref().unwrap_or("rmse"),
+                )?
             }
             "org.apache.spark.ml.evaluation.MultilabelClassificationEvaluator" => {
                 let prediction_col =
                     param_string(params, "predictionCol").unwrap_or_else(|| "prediction".into());
                 let labels = extract_features(&schema, &batches, &label_col)?;
                 let predictions = extract_features(&schema, &batches, &prediction_col)?;
-                multilabel_metric(&labels, &predictions, metric_name.as_deref().unwrap_or("f1"))?
+                multilabel_metric(
+                    &labels,
+                    &predictions,
+                    metric_name.as_deref().unwrap_or("f1"),
+                )?
             }
             "org.apache.spark.ml.evaluation.RankingEvaluator" => {
                 let prediction_col =
@@ -3390,7 +7247,12 @@ impl ConnectSession {
                 let k = param_usize(params, "k").unwrap_or(20);
                 let labels = extract_features(&schema, &batches, &label_col)?;
                 let predictions = extract_features(&schema, &batches, &prediction_col)?;
-                ranking_metric(&labels, &predictions, metric_name.as_deref().unwrap_or("ndcg"), k)?
+                ranking_metric(
+                    &labels,
+                    &predictions,
+                    metric_name.as_deref().unwrap_or("ndcg"),
+                    k,
+                )?
             }
             "org.apache.spark.ml.evaluation.ClusteringEvaluator" => {
                 let features_col =
@@ -3456,22 +7318,52 @@ impl ConnectSession {
         let schema = query.arrow_schema();
         let batches = query.collect().await.map_err(ConnectError::Sql)?;
         let (features_col, label_col) = match &model {
-            FittedMlModel::LinearRegression(m) => (m.features_col().to_string(), m.label_col().to_string()),
-            FittedMlModel::LogisticRegression(m) => (m.features_col().to_string(), m.label_col().to_string()),
-            FittedMlModel::MulticlassLogisticRegression(m) => (m.features_col().to_string(), m.label_col().to_string()),
-            FittedMlModel::DecisionTreeClassifier(m) => (m.features_col().to_string(), m.label_col().to_string()),
-            FittedMlModel::DecisionTreeRegressor(m) => (m.features_col().to_string(), m.label_col().to_string()),
-            FittedMlModel::RandomForestClassifier(m) => (m.features_col().to_string(), m.label_col().to_string()),
-            FittedMlModel::RandomForestRegressor(m) => (m.features_col().to_string(), m.label_col().to_string()),
-            FittedMlModel::GBTClassifier(m) => (m.features_col().to_string(), m.label_col().to_string()),
-            FittedMlModel::GBTRegressor(m) => (m.features_col().to_string(), m.label_col().to_string()),
-            FittedMlModel::LinearSVC(m) => (m.features_col().to_string(), m.label_col().to_string()),
-            FittedMlModel::NaiveBayes(m) => (m.features_col().to_string(), m.label_col().to_string()),
-            FittedMlModel::KMeans(m) => (m.features_col().to_string(), m.prediction_col().to_string()),
-            FittedMlModel::MultilayerPerceptronClassifier(m) => (m.features_col().to_string(), m.label_col().to_string()),
-            FittedMlModel::FMClassifier(m) => (m.features_col().to_string(), m.label_col().to_string()),
+            FittedMlModel::LinearRegression(m) => {
+                (m.features_col().to_string(), m.label_col().to_string())
+            }
+            FittedMlModel::LogisticRegression(m) => {
+                (m.features_col().to_string(), m.label_col().to_string())
+            }
+            FittedMlModel::MulticlassLogisticRegression(m) => {
+                (m.features_col().to_string(), m.label_col().to_string())
+            }
+            FittedMlModel::DecisionTreeClassifier(m) => {
+                (m.features_col().to_string(), m.label_col().to_string())
+            }
+            FittedMlModel::DecisionTreeRegressor(m) => {
+                (m.features_col().to_string(), m.label_col().to_string())
+            }
+            FittedMlModel::RandomForestClassifier(m) => {
+                (m.features_col().to_string(), m.label_col().to_string())
+            }
+            FittedMlModel::RandomForestRegressor(m) => {
+                (m.features_col().to_string(), m.label_col().to_string())
+            }
+            FittedMlModel::GBTClassifier(m) => {
+                (m.features_col().to_string(), m.label_col().to_string())
+            }
+            FittedMlModel::GBTRegressor(m) => {
+                (m.features_col().to_string(), m.label_col().to_string())
+            }
+            FittedMlModel::LinearSVC(m) => {
+                (m.features_col().to_string(), m.label_col().to_string())
+            }
+            FittedMlModel::NaiveBayes(m) => {
+                (m.features_col().to_string(), m.label_col().to_string())
+            }
+            FittedMlModel::KMeans(m) => {
+                (m.features_col().to_string(), m.prediction_col().to_string())
+            }
+            FittedMlModel::MultilayerPerceptronClassifier(m) => {
+                (m.features_col().to_string(), m.label_col().to_string())
+            }
+            FittedMlModel::FMClassifier(m) => {
+                (m.features_col().to_string(), m.label_col().to_string())
+            }
             FittedMlModel::FMRegressor(_) => ("features".to_string(), "label".to_string()),
-            FittedMlModel::OneVsRest(m) => (m.features_col().to_string(), m.label_col().to_string()),
+            FittedMlModel::OneVsRest(m) => {
+                (m.features_col().to_string(), m.label_col().to_string())
+            }
             FittedMlModel::ALS(_)
             | FittedMlModel::LDA(_)
             | FittedMlModel::StringIndexer(_)
@@ -3485,7 +7377,8 @@ impl ConnectSession {
             | FittedMlModel::Word2Vec(_)
             | FittedMlModel::MinMaxScaler(_)
             | FittedMlModel::PCA(_)
-            | FittedMlModel::QuantileDiscretizer(_) => unreachable!(),
+            | FittedMlModel::QuantileDiscretizer(_)
+            | FittedMlModel::OneHotEncoder(_) => unreachable!(),
         };
         let features = extract_features(&schema, &batches, &features_col)?;
         let labels = extract_labels(&schema, &batches, &label_col)?;
@@ -3493,9 +7386,8 @@ impl ConnectSession {
         let mut log_loss_sum = 0.0_f64;
         let mut has_log_loss = true;
         for (vector, label) in features.iter().zip(&labels) {
-            let exec_err = |e: String| {
-                ConnectError::Sql(datafusion::common::DataFusionError::Execution(e))
-            };
+            let exec_err =
+                |e: String| ConnectError::Sql(datafusion::common::DataFusionError::Execution(e));
             match &model {
                 FittedMlModel::LinearRegression(m) => {
                     predictions.push(m.predict(vector).map_err(|e| exec_err(e.to_string()))?);
@@ -3503,43 +7395,78 @@ impl ConnectSession {
                 }
                 FittedMlModel::LogisticRegression(m) => {
                     predictions.push(m.predict(vector).map_err(|e| exec_err(e.to_string()))?);
-                    let p1 = m.predict_probability(vector).map_err(|e| exec_err(e.to_string()))?;
+                    let p1 = m
+                        .predict_probability(vector)
+                        .map_err(|e| exec_err(e.to_string()))?;
                     let p_true = if *label == 1.0 { p1 } else { 1.0 - p1 };
                     log_loss_sum += -p_true.clamp(1e-15, 1.0).ln();
                 }
                 FittedMlModel::MulticlassLogisticRegression(m) => {
                     predictions.push(m.predict(vector).map_err(|e| exec_err(e.to_string()))?);
-                    let probs = m.probabilities(vector).map_err(|e| exec_err(e.to_string()))?;
-                    let class_index = m
-                        .classes()
-                        .iter()
-                        .position(|c| c == label)
-                        .unwrap_or(0);
+                    let probs = m
+                        .probabilities(vector)
+                        .map_err(|e| exec_err(e.to_string()))?;
+                    let class_index = m.classes().iter().position(|c| c == label).unwrap_or(0);
                     log_loss_sum += -probs[class_index].clamp(1e-15, 1.0).ln();
                 }
                 FittedMlModel::DecisionTreeClassifier(m) => {
                     predictions.push(m.predict(vector).map_err(|e| exec_err(e.to_string()))?);
-                    let probs = m.predict_probabilities(vector).map_err(|e| exec_err(e.to_string()))?;
-                    let class_index = m.class_labels().iter().position(|c| c == label).unwrap_or(0);
-                    log_loss_sum += -probs.get(class_index).copied().unwrap_or(0.0).clamp(1e-15, 1.0).ln();
+                    let probs = m
+                        .predict_probabilities(vector)
+                        .map_err(|e| exec_err(e.to_string()))?;
+                    let class_index = m
+                        .class_labels()
+                        .iter()
+                        .position(|c| c == label)
+                        .unwrap_or(0);
+                    log_loss_sum += -probs
+                        .get(class_index)
+                        .copied()
+                        .unwrap_or(0.0)
+                        .clamp(1e-15, 1.0)
+                        .ln();
                 }
                 FittedMlModel::RandomForestClassifier(m) => {
                     predictions.push(m.predict(vector).map_err(|e| exec_err(e.to_string()))?);
-                    let probs = m.predict_probabilities(vector).map_err(|e| exec_err(e.to_string()))?;
-                    let class_index = m.class_labels().iter().position(|c| c == label).unwrap_or(0);
-                    log_loss_sum += -probs.get(class_index).copied().unwrap_or(0.0).clamp(1e-15, 1.0).ln();
+                    let probs = m
+                        .predict_probabilities(vector)
+                        .map_err(|e| exec_err(e.to_string()))?;
+                    let class_index = m
+                        .class_labels()
+                        .iter()
+                        .position(|c| c == label)
+                        .unwrap_or(0);
+                    log_loss_sum += -probs
+                        .get(class_index)
+                        .copied()
+                        .unwrap_or(0.0)
+                        .clamp(1e-15, 1.0)
+                        .ln();
                 }
                 FittedMlModel::GBTClassifier(m) => {
                     predictions.push(m.predict(vector).map_err(|e| exec_err(e.to_string()))?);
-                    let p1 = m.predict_probability(vector).map_err(|e| exec_err(e.to_string()))?;
+                    let p1 = m
+                        .predict_probability(vector)
+                        .map_err(|e| exec_err(e.to_string()))?;
                     let p_true = if *label == 1.0 { p1 } else { 1.0 - p1 };
                     log_loss_sum += -p_true.clamp(1e-15, 1.0).ln();
                 }
                 FittedMlModel::NaiveBayes(m) => {
                     predictions.push(m.predict(vector).map_err(|e| exec_err(e.to_string()))?);
-                    let probs = m.predict_proba(vector).map_err(|e| exec_err(e.to_string()))?;
-                    let class_index = m.class_labels().iter().position(|c| c == label).unwrap_or(0);
-                    log_loss_sum += -probs.get(class_index).copied().unwrap_or(0.0).clamp(1e-15, 1.0).ln();
+                    let probs = m
+                        .predict_proba(vector)
+                        .map_err(|e| exec_err(e.to_string()))?;
+                    let class_index = m
+                        .class_labels()
+                        .iter()
+                        .position(|c| c == label)
+                        .unwrap_or(0);
+                    log_loss_sum += -probs
+                        .get(class_index)
+                        .copied()
+                        .unwrap_or(0.0)
+                        .clamp(1e-15, 1.0)
+                        .ln();
                 }
                 FittedMlModel::DecisionTreeRegressor(m) => {
                     predictions.push(m.predict(vector).map_err(|e| exec_err(e.to_string()))?);
@@ -3558,20 +7485,35 @@ impl ConnectSession {
                     has_log_loss = false;
                 }
                 FittedMlModel::KMeans(m) => {
-                    predictions.push(m.predict(vector).map_err(|e| exec_err(e.to_string()))? as f64);
+                    predictions
+                        .push(m.predict(vector).map_err(|e| exec_err(e.to_string()))? as f64);
                     has_log_loss = false;
                 }
                 FittedMlModel::MultilayerPerceptronClassifier(m) => {
                     predictions.push(m.predict(vector).map_err(|e| exec_err(e.to_string()))?);
-                    let probs = m.predict_proba(vector).map_err(|e| exec_err(e.to_string()))?;
+                    let probs = m
+                        .predict_proba(vector)
+                        .map_err(|e| exec_err(e.to_string()))?;
                     let class_index = (*label).round().max(0.0) as usize;
-                    log_loss_sum += -probs.get(class_index).copied().unwrap_or(0.0).clamp(1e-15, 1.0).ln();
+                    log_loss_sum += -probs
+                        .get(class_index)
+                        .copied()
+                        .unwrap_or(0.0)
+                        .clamp(1e-15, 1.0)
+                        .ln();
                 }
                 FittedMlModel::FMClassifier(m) => {
                     predictions.push(m.predict(vector).map_err(|e| exec_err(e.to_string()))?);
-                    let probs = m.predict_proba(vector).map_err(|e| exec_err(e.to_string()))?;
+                    let probs = m
+                        .predict_proba(vector)
+                        .map_err(|e| exec_err(e.to_string()))?;
                     let class_index = (*label).round().max(0.0) as usize;
-                    log_loss_sum += -probs.get(class_index).copied().unwrap_or(0.0).clamp(1e-15, 1.0).ln();
+                    log_loss_sum += -probs
+                        .get(class_index)
+                        .copied()
+                        .unwrap_or(0.0)
+                        .clamp(1e-15, 1.0)
+                        .ln();
                 }
                 FittedMlModel::FMRegressor(m) => {
                     predictions.push(m.predict(vector).map_err(|e| exec_err(e.to_string()))?);
@@ -3594,7 +7536,8 @@ impl ConnectSession {
                 | FittedMlModel::Word2Vec(_)
                 | FittedMlModel::MinMaxScaler(_)
                 | FittedMlModel::PCA(_)
-                | FittedMlModel::QuantileDiscretizer(_) => unreachable!(),
+                | FittedMlModel::QuantileDiscretizer(_)
+                | FittedMlModel::OneHotEncoder(_) => unreachable!(),
             }
         }
         let n = labels.len().max(1) as f64;
@@ -3610,12 +7553,30 @@ impl ConnectSession {
             | FittedMlModel::RandomForestRegressor(_)
             | FittedMlModel::FMRegressor(_)
             | FittedMlModel::GBTRegressor(_) => {
-                let mse_v = labels.iter().zip(&predictions).map(|(l, p)| (l - p) * (l - p)).sum::<f64>() / n;
-                let mae_v = labels.iter().zip(&predictions).map(|(l, p)| (l - p).abs()).sum::<f64>() / n;
+                let mse_v = labels
+                    .iter()
+                    .zip(&predictions)
+                    .map(|(l, p)| (l - p) * (l - p))
+                    .sum::<f64>()
+                    / n;
+                let mae_v = labels
+                    .iter()
+                    .zip(&predictions)
+                    .map(|(l, p)| (l - p).abs())
+                    .sum::<f64>()
+                    / n;
                 let mean = labels.iter().sum::<f64>() / n;
                 let ss_tot: f64 = labels.iter().map(|l| (l - mean) * (l - mean)).sum();
-                let ss_res: f64 = labels.iter().zip(&predictions).map(|(l, p)| (l - p) * (l - p)).sum();
-                let r2_v = if ss_tot > 0.0 { 1.0 - ss_res / ss_tot } else { 0.0 };
+                let ss_res: f64 = labels
+                    .iter()
+                    .zip(&predictions)
+                    .map(|(l, p)| (l - p) * (l - p))
+                    .sum();
+                let r2_v = if ss_tot > 0.0 {
+                    1.0 - ss_res / ss_tot
+                } else {
+                    0.0
+                };
                 (Some(mse_v.sqrt()), Some(mse_v), Some(mae_v), Some(r2_v))
             }
             _ => (None, None, None, None),
@@ -3696,7 +7657,11 @@ impl ConnectSession {
                 | FittedMlModel::KMeans(_) => None,
                 _ => Some(accuracy_value),
             },
-            log_loss: if has_log_loss { Some(log_loss_sum / n) } else { None },
+            log_loss: if has_log_loss {
+                Some(log_loss_sum / n)
+            } else {
+                None
+            },
             rmse,
             mse,
             mae,
@@ -3705,7 +7670,9 @@ impl ConnectSession {
         let summary_id = uuid::Uuid::new_v4().to_string();
         self.ml_summaries
             .write()
-            .map_err(|_| ConnectError::UnsupportedPlan("ML summary registry lock is poisoned".into()))?
+            .map_err(|_| {
+                ConnectError::UnsupportedPlan("ML summary registry lock is poisoned".into())
+            })?
             .insert(summary_id.clone(), summary);
         Ok(proto::MlCommandResult {
             result_type: Some(proto::ml_command_result::ResultType::Summary(summary_id)),
@@ -3755,7 +7722,11 @@ impl ConnectSession {
             .zip(&predictions)
             .map(|(l, p)| (l - p) * (l - p))
             .sum();
-        let r2 = if ss_tot > 0.0 { 1.0 - ss_res / ss_tot } else { 0.0 };
+        let r2 = if ss_tot > 0.0 {
+            1.0 - ss_res / ss_tot
+        } else {
+            0.0
+        };
         let distribution = |values: &[f64]| -> Vec<(f64, f64)> {
             let mut sorted = values.to_vec();
             sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -3790,7 +7761,9 @@ impl ConnectSession {
         let summary_id = uuid::Uuid::new_v4().to_string();
         self.ml_summaries
             .write()
-            .map_err(|_| ConnectError::UnsupportedPlan("ML summary registry lock is poisoned".into()))?
+            .map_err(|_| {
+                ConnectError::UnsupportedPlan("ML summary registry lock is poisoned".into())
+            })?
             .insert(summary_id.clone(), summary);
         Ok(proto::MlCommandResult {
             result_type: Some(proto::ml_command_result::ResultType::Summary(summary_id)),
@@ -3832,26 +7805,49 @@ impl ConnectSession {
                 }
                 let json_value = match method.as_str() {
                     "classes" => serde_json::to_string(&summary.classes).map_err(|e| {
-                        ConnectError::Sql(datafusion::common::DataFusionError::Execution(e.to_string()))
+                        ConnectError::Sql(datafusion::common::DataFusionError::Execution(
+                            e.to_string(),
+                        ))
                     })?,
-                    "precisionByLabel" => serde_json::to_string(&summary.precision_by_label).map_err(|e| {
-                        ConnectError::Sql(datafusion::common::DataFusionError::Execution(e.to_string()))
-                    })?,
-                    "recallByLabel" => serde_json::to_string(&summary.recall_by_label).map_err(|e| {
-                        ConnectError::Sql(datafusion::common::DataFusionError::Execution(e.to_string()))
-                    })?,
-                    "fMeasureByLabel" => serde_json::to_string(&summary.f_measure_by_label).map_err(|e| {
-                        ConnectError::Sql(datafusion::common::DataFusionError::Execution(e.to_string()))
-                    })?,
-                    "labelDistribution" => serde_json::to_string(&summary.label_distribution).map_err(|e| {
-                        ConnectError::Sql(datafusion::common::DataFusionError::Execution(e.to_string()))
-                    })?,
-                    "predictedLabelDistribution" => serde_json::to_string(&summary.prediction_distribution).map_err(|e| {
-                        ConnectError::Sql(datafusion::common::DataFusionError::Execution(e.to_string()))
-                    })?,
-                    "confusionMatrix" => serde_json::to_string(&summary.confusion_matrix).map_err(|e| {
-                        ConnectError::Sql(datafusion::common::DataFusionError::Execution(e.to_string()))
-                    })?,
+                    "precisionByLabel" => serde_json::to_string(&summary.precision_by_label)
+                        .map_err(|e| {
+                            ConnectError::Sql(datafusion::common::DataFusionError::Execution(
+                                e.to_string(),
+                            ))
+                        })?,
+                    "recallByLabel" => {
+                        serde_json::to_string(&summary.recall_by_label).map_err(|e| {
+                            ConnectError::Sql(datafusion::common::DataFusionError::Execution(
+                                e.to_string(),
+                            ))
+                        })?
+                    }
+                    "fMeasureByLabel" => serde_json::to_string(&summary.f_measure_by_label)
+                        .map_err(|e| {
+                            ConnectError::Sql(datafusion::common::DataFusionError::Execution(
+                                e.to_string(),
+                            ))
+                        })?,
+                    "labelDistribution" => serde_json::to_string(&summary.label_distribution)
+                        .map_err(|e| {
+                            ConnectError::Sql(datafusion::common::DataFusionError::Execution(
+                                e.to_string(),
+                            ))
+                        })?,
+                    "predictedLabelDistribution" => {
+                        serde_json::to_string(&summary.prediction_distribution).map_err(|e| {
+                            ConnectError::Sql(datafusion::common::DataFusionError::Execution(
+                                e.to_string(),
+                            ))
+                        })?
+                    }
+                    "confusionMatrix" => {
+                        serde_json::to_string(&summary.confusion_matrix).map_err(|e| {
+                            ConnectError::Sql(datafusion::common::DataFusionError::Execution(
+                                e.to_string(),
+                            ))
+                        })?
+                    }
                     _ => {
                         return Err(ConnectError::UnsupportedPlan(format!(
                             "ML summary fetch method {method:?} is not supported (accuracy/logLoss/weightedLogLoss/weightedPrecision/weightedRecall/weightedFMeasure/precision/recall/fMeasure/rmse/mse/mae/r2/classes/labelDistribution/predictedLabelDistribution/confusionMatrix/precisionByLabel/recallByLabel/fMeasureByLabel)"
@@ -3866,12 +7862,18 @@ impl ConnectSession {
         match method.as_str() {
             "coefficients" => {
                 let json_value = match &model {
-                    FittedMlModel::LinearRegression(m) => serde_json::to_string(m.coefficients()).unwrap(),
-                    FittedMlModel::LogisticRegression(m) => serde_json::to_string(m.coefficients()).unwrap(),
+                    FittedMlModel::LinearRegression(m) => {
+                        serde_json::to_string(m.coefficients()).unwrap()
+                    }
+                    FittedMlModel::LogisticRegression(m) => {
+                        serde_json::to_string(m.coefficients()).unwrap()
+                    }
                     FittedMlModel::MulticlassLogisticRegression(m) => {
                         let num_features = m.coefficients().len() / m.num_classes().max(1);
                         let rows: Vec<Vec<f64>> = (0..m.num_classes())
-                            .map(|k| m.coefficients()[k * num_features..(k + 1) * num_features].to_vec())
+                            .map(|k| {
+                                m.coefficients()[k * num_features..(k + 1) * num_features].to_vec()
+                            })
                             .collect();
                         serde_json::to_string(&rows).unwrap()
                     }
@@ -3905,30 +7907,26 @@ impl ConnectSession {
                 FittedMlModel::LogisticRegression(_) => {
                     Ok(param_result(ScalarValue::Int64(Some(2)))?)
                 }
-                FittedMlModel::MulticlassLogisticRegression(m) => {
-                    Ok(param_result(ScalarValue::Int64(Some(m.num_classes() as i64)))?)
-                }
-                FittedMlModel::DecisionTreeClassifier(m) => {
-                    Ok(param_result(ScalarValue::Int64(Some(m.num_classes() as i64)))?)
-                }
-                FittedMlModel::RandomForestClassifier(m) => {
-                    Ok(param_result(ScalarValue::Int64(Some(m.num_classes() as i64)))?)
-                }
-                FittedMlModel::GBTClassifier(_) => {
-                    Ok(param_result(ScalarValue::Int64(Some(2)))?)
-                }
-                FittedMlModel::NaiveBayes(m) => {
-                    Ok(param_result(ScalarValue::Int64(Some(m.class_labels().len() as i64)))?)
-                }
-                FittedMlModel::MultilayerPerceptronClassifier(m) => {
-                    Ok(param_result(ScalarValue::Int64(Some(m.layers().last().copied().unwrap_or(0) as i64)))?)
-                }
-                FittedMlModel::FMClassifier(_) => {
-                    Ok(param_result(ScalarValue::Int64(Some(2)))?)
-                }
-                FittedMlModel::OneVsRest(m) => {
-                    Ok(param_result(ScalarValue::Int64(Some(m.num_classes() as i64)))?)
-                }
+                FittedMlModel::MulticlassLogisticRegression(m) => Ok(param_result(
+                    ScalarValue::Int64(Some(m.num_classes() as i64)),
+                )?),
+                FittedMlModel::DecisionTreeClassifier(m) => Ok(param_result(ScalarValue::Int64(
+                    Some(m.num_classes() as i64),
+                ))?),
+                FittedMlModel::RandomForestClassifier(m) => Ok(param_result(ScalarValue::Int64(
+                    Some(m.num_classes() as i64),
+                ))?),
+                FittedMlModel::GBTClassifier(_) => Ok(param_result(ScalarValue::Int64(Some(2)))?),
+                FittedMlModel::NaiveBayes(m) => Ok(param_result(ScalarValue::Int64(Some(
+                    m.class_labels().len() as i64,
+                )))?),
+                FittedMlModel::MultilayerPerceptronClassifier(m) => Ok(param_result(
+                    ScalarValue::Int64(Some(m.layers().last().copied().unwrap_or(0) as i64)),
+                )?),
+                FittedMlModel::FMClassifier(_) => Ok(param_result(ScalarValue::Int64(Some(2)))?),
+                FittedMlModel::OneVsRest(m) => Ok(param_result(ScalarValue::Int64(Some(
+                    m.num_classes() as i64,
+                )))?),
                 _ => Err(ConnectError::UnsupportedPlan(format!(
                     "fetch method {method:?} is not supported for this model kind"
                 ))),
@@ -3948,25 +7946,44 @@ impl ConnectSession {
                     FittedMlModel::GBTRegressor(m) => m.num_features(),
                     FittedMlModel::LinearSVC(m) => m.coefficients().len(),
                     FittedMlModel::NaiveBayes(m) => m.feature_count(),
-                    FittedMlModel::KMeans(m) => m.centroids().first().map(|c| c.size()).unwrap_or(0),
-                    FittedMlModel::MultilayerPerceptronClassifier(m) => m.layers().first().copied().unwrap_or(0),
+                    FittedMlModel::KMeans(m) => {
+                        m.centroids().first().map(|c| c.size()).unwrap_or(0)
+                    }
+                    FittedMlModel::MultilayerPerceptronClassifier(m) => {
+                        m.layers().first().copied().unwrap_or(0)
+                    }
                     FittedMlModel::FMClassifier(m) => m.linear().len(),
                     FittedMlModel::FMRegressor(m) => m.linear().len(),
-                    FittedMlModel::OneVsRest(m) => m.models().first().map(|sub| sub.coefficients().len()).unwrap_or(0),
-                    FittedMlModel::ALS(_) | FittedMlModel::PowerIterationClustering(_) => {
+                    FittedMlModel::OneVsRest(m) => m
+                        .models()
+                        .first()
+                        .map(|sub| sub.coefficients().len())
+                        .unwrap_or(0),
+                    FittedMlModel::ALS(_)
+                    | FittedMlModel::PowerIterationClustering(_)
+                    | FittedMlModel::OneHotEncoder(_) => {
                         return Err(ConnectError::UnsupportedPlan(format!(
                             "fetch method {method:?} is not supported for this model kind"
                         )));
                     }
-                    FittedMlModel::GaussianMixture(m) => m.means().first().map(|v| v.len()).unwrap_or(0),
+                    FittedMlModel::GaussianMixture(m) => {
+                        m.means().first().map(|v| v.len()).unwrap_or(0)
+                    }
                     FittedMlModel::CountVectorizer(m) => m.vocabulary().len(),
                     FittedMlModel::IDF(m) => m.idf().len(),
                     FittedMlModel::Word2Vec(m) => m.vector_size(),
                     FittedMlModel::MinMaxScaler(m) => m.minima().len(),
                     FittedMlModel::PCA(m) => m.k(),
                     FittedMlModel::QuantileDiscretizer(m) => m.num_buckets(),
-                    FittedMlModel::BisectingKMeans(m) => m.cluster_centers().iter().next().map(|c| c.size()).unwrap_or(0),
-                    FittedMlModel::LDA(m) => m.topics_matrix().first().map(|t| t.len()).unwrap_or(0),
+                    FittedMlModel::BisectingKMeans(m) => m
+                        .cluster_centers()
+                        .iter()
+                        .next()
+                        .map(|c| c.size())
+                        .unwrap_or(0),
+                    FittedMlModel::LDA(m) => {
+                        m.topics_matrix().first().map(|t| t.len()).unwrap_or(0)
+                    }
                     FittedMlModel::StringIndexer(m) => m.labels().len(),
                     FittedMlModel::StandardScaler(m) => m.means().len(),
                     FittedMlModel::MaxAbsScaler(m) => m.max_abs().len(),
@@ -3982,9 +7999,7 @@ impl ConnectSession {
                 ))),
             },
             "mean" => match &model {
-                FittedMlModel::StandardScaler(m) => {
-                    json_param_result(serde_json::json!(m.means()))
-                }
+                FittedMlModel::StandardScaler(m) => json_param_result(serde_json::json!(m.means())),
                 _ => Err(ConnectError::UnsupportedPlan(format!(
                     "fetch method {method:?} is not supported for this model kind"
                 ))),
@@ -3998,17 +8013,36 @@ impl ConnectSession {
                 ))),
             },
             "maxAbs" => match &model {
-                FittedMlModel::MaxAbsScaler(m) => {
-                    json_param_result(serde_json::json!(m.max_abs()))
-                }
+                FittedMlModel::MaxAbsScaler(m) => json_param_result(serde_json::json!(m.max_abs())),
                 _ => Err(ConnectError::UnsupportedPlan(format!(
                     "fetch method {method:?} is not supported for this model kind"
                 ))),
             },
             "labels" => match &model {
-                FittedMlModel::StringIndexer(m) => {
-                    json_param_result(serde_json::json!(m.labels()))
-                }
+                FittedMlModel::StringIndexer(m) => string_array_param_result(m.labels()),
+                _ => Err(ConnectError::UnsupportedPlan(format!(
+                    "fetch method {method:?} is not supported for this model kind"
+                ))),
+            },
+            "categorySizes" => match &model {
+                FittedMlModel::OneHotEncoder(m) => int_array_param_result(
+                    &m.category_sizes()
+                        .iter()
+                        .map(|size| *size as i32)
+                        .collect::<Vec<_>>(),
+                ),
+                _ => Err(ConnectError::UnsupportedPlan(format!(
+                    "fetch method {method:?} is not supported for this model kind"
+                ))),
+            },
+            "vocabulary" => match &model {
+                FittedMlModel::CountVectorizer(m) => string_array_param_result(m.vocabulary()),
+                _ => Err(ConnectError::UnsupportedPlan(format!(
+                    "fetch method {method:?} is not supported for this model kind"
+                ))),
+            },
+            "getSplits" => match &model {
+                FittedMlModel::QuantileDiscretizer(m) => double_array_param_result(m.splits()),
                 _ => Err(ConnectError::UnsupportedPlan(format!(
                     "fetch method {method:?} is not supported for this model kind"
                 ))),
@@ -4023,12 +8057,11 @@ impl ConnectSession {
             },
             "clusterCenters" => {
                 let centers = match &model {
-                    FittedMlModel::KMeans(m) => {
-                        m.centroids()
-                            .iter()
-                            .map(MlVector::to_dense)
-                            .collect::<Vec<_>>()
-                    }
+                    FittedMlModel::KMeans(m) => m
+                        .centroids()
+                        .iter()
+                        .map(MlVector::to_dense)
+                        .collect::<Vec<_>>(),
                     FittedMlModel::BisectingKMeans(m) => m
                         .cluster_centers()
                         .iter()
@@ -4043,15 +8076,13 @@ impl ConnectSession {
                 json_param_result(serde_json::json!(centers))
             }
             "topicsMatrix" => match &model {
-                FittedMlModel::LDA(m) => {
-                    json_param_result(serde_json::json!(m.topics_matrix()))
-                }
+                FittedMlModel::LDA(m) => json_param_result(serde_json::json!(m.topics_matrix())),
                 _ => Err(ConnectError::UnsupportedPlan(format!(
                     "fetch method {method:?} is not supported for this model kind"
                 ))),
             },
             other => Err(ConnectError::UnsupportedPlan(format!(
-                "ML fetch method {other:?} is not supported by the native engine yet (coefficients/intercept/numClasses/numFeatures/rank/mean/std/maxAbs/labels/weights/clusterCenters/topicsMatrix on models; summary metrics on summaries)"
+                "ML fetch method {other:?} is not supported by the native engine yet (coefficients/intercept/numClasses/numFeatures/rank/mean/std/maxAbs/labels/categorySizes/vocabulary/getSplits/weights/clusterCenters/topicsMatrix on models; summary metrics on summaries)"
             ))),
         }
     }
@@ -4069,6 +8100,109 @@ fn json_param_result(value: serde_json::Value) -> Result<proto::MlCommandResult,
     param_result(ScalarValue::Utf8(Some(value.to_string())))
 }
 
+#[allow(deprecated)]
+fn string_array_param_result(values: &[String]) -> Result<proto::MlCommandResult, ConnectError> {
+    let array_type =
+        ArrowDataType::List(Arc::new(Field::new("element", ArrowDataType::Utf8, false)));
+    let elements = values
+        .iter()
+        .map(|value| proto::expression::Literal {
+            data_type: None,
+            literal_type: Some(proto::expression::literal::LiteralType::String(
+                value.clone(),
+            )),
+        })
+        .collect();
+    let array = proto::expression::literal::Array {
+        element_type: Some(crate::server::arrow_type_to_connect(&ArrowDataType::Utf8)),
+        elements,
+    };
+    Ok(proto::MlCommandResult {
+        result_type: Some(proto::ml_command_result::ResultType::Param(
+            proto::expression::Literal {
+                data_type: Some(crate::server::arrow_type_to_connect(&array_type)),
+                literal_type: Some(proto::expression::literal::LiteralType::Array(array)),
+            },
+        )),
+    })
+}
+
+#[allow(deprecated)]
+fn int_array_param_result(values: &[i32]) -> Result<proto::MlCommandResult, ConnectError> {
+    let array_type =
+        ArrowDataType::List(Arc::new(Field::new("element", ArrowDataType::Int32, false)));
+    let elements = values
+        .iter()
+        .map(|value| proto::expression::Literal {
+            data_type: None,
+            literal_type: Some(proto::expression::literal::LiteralType::Integer(*value)),
+        })
+        .collect();
+    let array = proto::expression::literal::Array {
+        element_type: Some(crate::server::arrow_type_to_connect(&ArrowDataType::Int32)),
+        elements,
+    };
+    Ok(proto::MlCommandResult {
+        result_type: Some(proto::ml_command_result::ResultType::Param(
+            proto::expression::Literal {
+                data_type: Some(crate::server::arrow_type_to_connect(&array_type)),
+                literal_type: Some(proto::expression::literal::LiteralType::Array(array)),
+            },
+        )),
+    })
+}
+
+#[allow(deprecated)]
+fn connect_string_array_literal(values: &[String]) -> proto::expression::Literal {
+    proto::expression::Literal {
+        data_type: None,
+        literal_type: Some(proto::expression::literal::LiteralType::Array(
+            proto::expression::literal::Array {
+                element_type: Some(crate::server::arrow_type_to_connect(&ArrowDataType::Utf8)),
+                elements: values
+                    .iter()
+                    .map(|value| proto::expression::Literal {
+                        data_type: None,
+                        literal_type: Some(proto::expression::literal::LiteralType::String(
+                            value.clone(),
+                        )),
+                    })
+                    .collect(),
+            },
+        )),
+    }
+}
+
+#[allow(deprecated)]
+fn double_array_param_result(values: &[f64]) -> Result<proto::MlCommandResult, ConnectError> {
+    let array_type = ArrowDataType::List(Arc::new(Field::new(
+        "element",
+        ArrowDataType::Float64,
+        false,
+    )));
+    let elements = values
+        .iter()
+        .map(|value| proto::expression::Literal {
+            data_type: None,
+            literal_type: Some(proto::expression::literal::LiteralType::Double(*value)),
+        })
+        .collect();
+    let array = proto::expression::literal::Array {
+        element_type: Some(crate::server::arrow_type_to_connect(
+            &ArrowDataType::Float64,
+        )),
+        elements,
+    };
+    Ok(proto::MlCommandResult {
+        result_type: Some(proto::ml_command_result::ResultType::Param(
+            proto::expression::Literal {
+                data_type: Some(crate::server::arrow_type_to_connect(&array_type)),
+                literal_type: Some(proto::expression::literal::LiteralType::Array(array)),
+            },
+        )),
+    })
+}
+
 fn model_params_proto(
     features_col: &str,
     label_col: &str,
@@ -4081,9 +8215,15 @@ fn model_params_proto(
             params.insert(key.to_string(), literal);
         }
     };
-    insert("featuresCol", ScalarValue::Utf8(Some(features_col.to_string())));
+    insert(
+        "featuresCol",
+        ScalarValue::Utf8(Some(features_col.to_string())),
+    );
     insert("labelCol", ScalarValue::Utf8(Some(label_col.to_string())));
-    insert("predictionCol", ScalarValue::Utf8(Some(prediction_col.to_string())));
+    insert(
+        "predictionCol",
+        ScalarValue::Utf8(Some(prediction_col.to_string())),
+    );
     if let Some(threshold) = threshold {
         insert("threshold", ScalarValue::Float64(Some(threshold)));
     }
@@ -4092,37 +8232,84 @@ fn model_params_proto(
 
 fn ml_model_class_name(model: &FittedMlModel) -> String {
     match model {
-        FittedMlModel::LinearRegression(_) => "org.apache.spark.ml.regression.LinearRegressionModel".to_string(),
+        FittedMlModel::LinearRegression(_) => {
+            "org.apache.spark.ml.regression.LinearRegressionModel".to_string()
+        }
         FittedMlModel::LogisticRegression(_) | FittedMlModel::MulticlassLogisticRegression(_) => {
             "org.apache.spark.ml.classification.LogisticRegressionModel".to_string()
         }
-        FittedMlModel::DecisionTreeClassifier(_) => "org.apache.spark.ml.classification.DecisionTreeClassificationModel".to_string(),
-        FittedMlModel::DecisionTreeRegressor(_) => "org.apache.spark.ml.regression.DecisionTreeRegressionModel".to_string(),
-        FittedMlModel::RandomForestClassifier(_) => "org.apache.spark.ml.classification.RandomForestClassificationModel".to_string(),
-        FittedMlModel::RandomForestRegressor(_) => "org.apache.spark.ml.regression.RandomForestRegressionModel".to_string(),
-        FittedMlModel::GBTClassifier(_) => "org.apache.spark.ml.classification.GBTClassificationModel".to_string(),
-        FittedMlModel::GBTRegressor(_) => "org.apache.spark.ml.regression.GBTRegressionModel".to_string(),
-        FittedMlModel::LinearSVC(_) => "org.apache.spark.ml.classification.LinearSVCModel".to_string(),
-        FittedMlModel::NaiveBayes(_) => "org.apache.spark.ml.classification.NaiveBayesModel".to_string(),
+        FittedMlModel::DecisionTreeClassifier(_) => {
+            "org.apache.spark.ml.classification.DecisionTreeClassificationModel".to_string()
+        }
+        FittedMlModel::DecisionTreeRegressor(_) => {
+            "org.apache.spark.ml.regression.DecisionTreeRegressionModel".to_string()
+        }
+        FittedMlModel::RandomForestClassifier(_) => {
+            "org.apache.spark.ml.classification.RandomForestClassificationModel".to_string()
+        }
+        FittedMlModel::RandomForestRegressor(_) => {
+            "org.apache.spark.ml.regression.RandomForestRegressionModel".to_string()
+        }
+        FittedMlModel::GBTClassifier(_) => {
+            "org.apache.spark.ml.classification.GBTClassificationModel".to_string()
+        }
+        FittedMlModel::GBTRegressor(_) => {
+            "org.apache.spark.ml.regression.GBTRegressionModel".to_string()
+        }
+        FittedMlModel::LinearSVC(_) => {
+            "org.apache.spark.ml.classification.LinearSVCModel".to_string()
+        }
+        FittedMlModel::NaiveBayes(_) => {
+            "org.apache.spark.ml.classification.NaiveBayesModel".to_string()
+        }
         FittedMlModel::KMeans(_) => "org.apache.spark.ml.clustering.KMeansModel".to_string(),
-        FittedMlModel::MultilayerPerceptronClassifier(_) => "org.apache.spark.ml.classification.MultilayerPerceptronClassificationModel".to_string(),
-        FittedMlModel::FMClassifier(_) => "org.apache.spark.ml.classification.FMClassificationModel".to_string(),
-        FittedMlModel::FMRegressor(_) => "org.apache.spark.ml.regression.FMRegressionModel".to_string(),
+        FittedMlModel::MultilayerPerceptronClassifier(_) => {
+            "org.apache.spark.ml.classification.MultilayerPerceptronClassificationModel".to_string()
+        }
+        FittedMlModel::FMClassifier(_) => {
+            "org.apache.spark.ml.classification.FMClassificationModel".to_string()
+        }
+        FittedMlModel::FMRegressor(_) => {
+            "org.apache.spark.ml.regression.FMRegressionModel".to_string()
+        }
         FittedMlModel::ALS(_) => "org.apache.spark.ml.recommendation.ALSModel".to_string(),
         FittedMlModel::LDA(_) => "org.apache.spark.ml.clustering.LDAModel".to_string(),
-        FittedMlModel::OneVsRest(_) => "org.apache.spark.ml.classification.OneVsRestModel".to_string(),
-        FittedMlModel::StringIndexer(_) => "org.apache.spark.ml.feature.StringIndexerModel".to_string(),
-        FittedMlModel::StandardScaler(_) => "org.apache.spark.ml.feature.StandardScalerModel".to_string(),
-        FittedMlModel::MaxAbsScaler(_) => "org.apache.spark.ml.feature.MaxAbsScalerModel".to_string(),
-        FittedMlModel::GaussianMixture(_) => "org.apache.spark.ml.clustering.GaussianMixtureModel".to_string(),
-        FittedMlModel::BisectingKMeans(_) => "org.apache.spark.ml.clustering.BisectingKMeansModel".to_string(),
-        FittedMlModel::PowerIterationClustering(_) => "org.apache.spark.ml.clustering.PowerIterationClusteringModel".to_string(),
-        FittedMlModel::CountVectorizer(_) => "org.apache.spark.ml.feature.CountVectorizerModel".to_string(),
+        FittedMlModel::OneVsRest(_) => {
+            "org.apache.spark.ml.classification.OneVsRestModel".to_string()
+        }
+        FittedMlModel::StringIndexer(_) => {
+            "org.apache.spark.ml.feature.StringIndexerModel".to_string()
+        }
+        FittedMlModel::OneHotEncoder(_) => {
+            "org.apache.spark.ml.feature.OneHotEncoderModel".to_string()
+        }
+        FittedMlModel::StandardScaler(_) => {
+            "org.apache.spark.ml.feature.StandardScalerModel".to_string()
+        }
+        FittedMlModel::MaxAbsScaler(_) => {
+            "org.apache.spark.ml.feature.MaxAbsScalerModel".to_string()
+        }
+        FittedMlModel::GaussianMixture(_) => {
+            "org.apache.spark.ml.clustering.GaussianMixtureModel".to_string()
+        }
+        FittedMlModel::BisectingKMeans(_) => {
+            "org.apache.spark.ml.clustering.BisectingKMeansModel".to_string()
+        }
+        FittedMlModel::PowerIterationClustering(_) => {
+            "org.apache.spark.ml.clustering.PowerIterationClusteringModel".to_string()
+        }
+        FittedMlModel::CountVectorizer(_) => {
+            "org.apache.spark.ml.feature.CountVectorizerModel".to_string()
+        }
         FittedMlModel::IDF(_) => "org.apache.spark.ml.feature.IDFModel".to_string(),
         FittedMlModel::Word2Vec(_) => "org.apache.spark.ml.feature.Word2VecModel".to_string(),
-        FittedMlModel::MinMaxScaler(_) => "org.apache.spark.ml.feature.MinMaxScalerModel".to_string(),
+        FittedMlModel::MinMaxScaler(_) => {
+            "org.apache.spark.ml.feature.MinMaxScalerModel".to_string()
+        }
         FittedMlModel::PCA(_) => "org.apache.spark.ml.feature.PCAModel".to_string(),
-        FittedMlModel::QuantileDiscretizer(_) => "org.apache.spark.ml.feature.QuantileDiscretizerModel".to_string(),
+        FittedMlModel::QuantileDiscretizer(_) => {
+            "org.apache.spark.ml.feature.QuantileDiscretizerModel".to_string()
+        }
     }
 }
 
@@ -4143,11 +8330,15 @@ fn ml_model_size_bytes(model: &FittedMlModel) -> usize {
         FittedMlModel::GBTRegressor(m) => 4096 + gbt_regression_node_count(m) * 96,
         FittedMlModel::LinearSVC(m) => 8 * (m.coefficients().len() + 1) + 256,
         FittedMlModel::NaiveBayes(m) => {
-            8 * (m.log_feature_probabilities().iter().map(|v| v.len()).sum::<usize>() + m.log_priors().len()) + 256
+            8 * (m
+                .log_feature_probabilities()
+                .iter()
+                .map(|v| v.len())
+                .sum::<usize>()
+                + m.log_priors().len())
+                + 256
         }
-        FittedMlModel::KMeans(m) => {
-            8 * m.centroids().iter().map(|c| c.size()).sum::<usize>() + 256
-        }
+        FittedMlModel::KMeans(m) => 8 * m.centroids().iter().map(|c| c.size()).sum::<usize>() + 256,
         FittedMlModel::MultilayerPerceptronClassifier(m) => 8 * m.weights().len() + 4096,
         FittedMlModel::FMClassifier(m) => {
             8 * (m.linear().len() + m.factors().iter().map(|f| f.len()).sum::<usize>()) + 256
@@ -4162,8 +8353,13 @@ fn ml_model_size_bytes(model: &FittedMlModel) -> usize {
         }
         FittedMlModel::LDA(m) => 8 * m.topics_matrix().iter().map(|t| t.len()).sum::<usize>() + 256,
         FittedMlModel::OneVsRest(m) => 4096 + m.models().len() * 1024,
-        FittedMlModel::StringIndexer(m) => 8 * m.labels().iter().map(|l| l.len()).sum::<usize>() + 256,
-        FittedMlModel::StandardScaler(m) => 8 * (m.means().len() + m.standard_deviations().len()) + 256,
+        FittedMlModel::StringIndexer(m) => {
+            8 * m.labels().iter().map(|l| l.len()).sum::<usize>() + 256
+        }
+        FittedMlModel::OneHotEncoder(_) => 264,
+        FittedMlModel::StandardScaler(m) => {
+            8 * (m.means().len() + m.standard_deviations().len()) + 256
+        }
         FittedMlModel::MaxAbsScaler(m) => 8 * m.max_abs().len() + 256,
         FittedMlModel::GaussianMixture(m) => {
             8 * (m.weights().len() + m.means().iter().map(|v| v.len()).sum::<usize>()) + 256
@@ -4172,7 +8368,9 @@ fn ml_model_size_bytes(model: &FittedMlModel) -> usize {
             8 * m.cluster_centers().iter().map(|c| c.size()).sum::<usize>() + 256
         }
         FittedMlModel::PowerIterationClustering(m) => 16 * m.assignment.len() + 256,
-        FittedMlModel::CountVectorizer(m) => 8 * m.vocabulary().iter().map(|v| v.len()).sum::<usize>() + 256,
+        FittedMlModel::CountVectorizer(m) => {
+            8 * m.vocabulary().iter().map(|v| v.len()).sum::<usize>() + 256
+        }
         FittedMlModel::IDF(m) => 8 * m.idf().len() + 256,
         FittedMlModel::Word2Vec(m) => 8 * m.vocabulary_size() * m.vector_size() + 256,
         FittedMlModel::MinMaxScaler(m) => 8 * (m.minima().len() + m.maxima().len()) + 256,
@@ -4221,7 +8419,10 @@ fn params_to_json_map(
 fn ml_operator_write_maps(
     operator: &proto::MlOperator,
     params: Option<&proto::MlParams>,
-) -> (serde_json::Map<String, serde_json::Value>, serde_json::Map<String, serde_json::Value>) {
+) -> (
+    serde_json::Map<String, serde_json::Value>,
+    serde_json::Map<String, serde_json::Value>,
+) {
     let param_map = params_to_json_map(params);
     let default_map = match operator.name.as_str() {
         "org.apache.spark.ml.regression.LinearRegression" => serde_json::json!({
@@ -4295,8 +8496,12 @@ fn extract_scores(
         for row in 0..batch.num_rows() {
             let array = batch.column(index);
             let value = match array.data_type() {
-                ArrowDataType::Float64 | ArrowDataType::Float32 | ArrowDataType::Int32 | ArrowDataType::Int64 => {
-                    let scalar = ScalarValue::try_from_array(array, row).map_err(ConnectError::Sql)?;
+                ArrowDataType::Float64
+                | ArrowDataType::Float32
+                | ArrowDataType::Int32
+                | ArrowDataType::Int64 => {
+                    let scalar =
+                        ScalarValue::try_from_array(array, row).map_err(ConnectError::Sql)?;
                     match scalar {
                         ScalarValue::Float64(Some(v)) => v,
                         ScalarValue::Float32(Some(v)) => f64::from(v),
@@ -4450,7 +8655,8 @@ fn ranking_metric(
                 counted += 1;
             }
             "map" => {
-                let relevant_total: f64 = label_dense[..n].iter().filter(|v| **v > 0.0).count() as f64;
+                let relevant_total: f64 =
+                    label_dense[..n].iter().filter(|v| **v > 0.0).count() as f64;
                 if relevant_total == 0.0 {
                     continue;
                 }
@@ -4547,8 +8753,11 @@ fn clustering_metric(
     Ok(total / features.len() as f64)
 }
 
-
-fn multiclass_metric(labels: &[f64], predictions: &[f64], metric: &str) -> Result<f64, ConnectError> {
+fn multiclass_metric(
+    labels: &[f64],
+    predictions: &[f64],
+    metric: &str,
+) -> Result<f64, ConnectError> {
     if labels.len() != predictions.len() || labels.is_empty() {
         return Err(ConnectError::UnsupportedPlan(
             "ML evaluator dataset must be non-empty with matching label/prediction counts".into(),
@@ -4558,10 +8767,18 @@ fn multiclass_metric(labels: &[f64], predictions: &[f64], metric: &str) -> Resul
     all_labels.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     all_labels.dedup();
     let n = labels.len() as f64;
-    let correct = labels.iter().zip(predictions).filter(|(l, p)| l == p).count() as f64;
+    let correct = labels
+        .iter()
+        .zip(predictions)
+        .filter(|(l, p)| l == p)
+        .count() as f64;
     match metric {
         "accuracy" => Ok(correct / n),
-        "weightedPrecision" | "weightedRecall" | "weightedF1" | "f1" | "weightedTruePositiveRate" => {
+        "weightedPrecision"
+        | "weightedRecall"
+        | "weightedF1"
+        | "f1"
+        | "weightedTruePositiveRate" => {
             let mut weighted_precision = 0.0;
             let mut weighted_recall = 0.0;
             let mut weighted_f1 = 0.0;
@@ -4602,23 +8819,45 @@ fn multiclass_metric(labels: &[f64], predictions: &[f64], metric: &str) -> Resul
     }
 }
 
-fn regression_metric(labels: &[f64], predictions: &[f64], metric: &str) -> Result<f64, ConnectError> {
+fn regression_metric(
+    labels: &[f64],
+    predictions: &[f64],
+    metric: &str,
+) -> Result<f64, ConnectError> {
     if labels.len() != predictions.len() || labels.is_empty() {
         return Err(ConnectError::UnsupportedPlan(
             "ML evaluator dataset must be non-empty with matching label/prediction counts".into(),
         ));
     }
     let n = labels.len() as f64;
-    let mse = labels.iter().zip(predictions).map(|(l, p)| (l - p) * (l - p)).sum::<f64>() / n;
+    let mse = labels
+        .iter()
+        .zip(predictions)
+        .map(|(l, p)| (l - p) * (l - p))
+        .sum::<f64>()
+        / n;
     match metric {
         "mse" => Ok(mse),
         "rmse" => Ok(mse.sqrt()),
-        "mae" => Ok(labels.iter().zip(predictions).map(|(l, p)| (l - p).abs()).sum::<f64>() / n),
+        "mae" => Ok(labels
+            .iter()
+            .zip(predictions)
+            .map(|(l, p)| (l - p).abs())
+            .sum::<f64>()
+            / n),
         "r2" => {
             let mean = labels.iter().sum::<f64>() / n;
             let ss_tot: f64 = labels.iter().map(|l| (l - mean) * (l - mean)).sum();
-            let ss_res: f64 = labels.iter().zip(predictions).map(|(l, p)| (l - p) * (l - p)).sum();
-            Ok(if ss_tot > 0.0 { 1.0 - ss_res / ss_tot } else { 0.0 })
+            let ss_res: f64 = labels
+                .iter()
+                .zip(predictions)
+                .map(|(l, p)| (l - p) * (l - p))
+                .sum();
+            Ok(if ss_tot > 0.0 {
+                1.0 - ss_res / ss_tot
+            } else {
+                0.0
+            })
         }
         other => Err(ConnectError::UnsupportedPlan(format!(
             "RegressionEvaluator metric {other:?} is not supported (rmse/mse/mae/r2 only)"
@@ -4639,8 +8878,10 @@ fn take_rows(batch: &RecordBatch, rows: &[usize]) -> Result<Vec<ArrayRef>, Conne
             if scalars.is_empty() {
                 columns.push(new_empty_array(array.data_type()));
             } else {
-                let arrays: Vec<ArrayRef> =
-                    scalars.iter().map(|v| v.clone().to_array_of_size(1).unwrap()).collect();
+                let arrays: Vec<ArrayRef> = scalars
+                    .iter()
+                    .map(|v| v.clone().to_array_of_size(1).unwrap())
+                    .collect();
                 let refs: Vec<&dyn Array> = arrays.iter().map(|a| a.as_ref()).collect();
                 columns.push(concat(&refs).map_err(|e| sql_exec_err(e.to_string()))?);
             }
@@ -4674,10 +8915,10 @@ fn vector_udt_field_type() -> ArrowDataType {
     ArrowDataType::Struct(
         vec![
             Field::new("type", ArrowDataType::Int8, false),
-            Field::new("size", ArrowDataType::Int32, false),
+            Field::new("size", ArrowDataType::Int32, true),
             Field::new(
                 "indices",
-                ArrowDataType::List(Arc::new(Field::new("element", ArrowDataType::Int32, true))),
+                ArrowDataType::List(Arc::new(Field::new("element", ArrowDataType::Int32, false))),
                 true,
             ),
             Field::new(
@@ -4685,7 +8926,7 @@ fn vector_udt_field_type() -> ArrowDataType {
                 ArrowDataType::List(Arc::new(Field::new(
                     "element",
                     ArrowDataType::Float64,
-                    true,
+                    false,
                 ))),
                 true,
             ),
@@ -4695,18 +8936,19 @@ fn vector_udt_field_type() -> ArrowDataType {
 }
 
 fn dense_vector_udt_array(rows: &[Vec<f64>]) -> ArrayRef {
-    use datafusion::arrow::array::{Int8Array, Int32Array, ListArray, StringArray};
+    use datafusion::arrow::array::{Int8Array, Int32Array, ListArray};
+    use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer};
     let n = rows.len();
-    let types = Int8Array::from(vec![0_i8; n]);
-    let sizes = Int32Array::from(vec![rows.first().map(|r| r.len() as i32).unwrap_or(0); n]);
+    let types = Int8Array::from(vec![1_i8; n]);
+    let sizes = Int32Array::new_null(n);
     let indices_offsets = datafusion::arrow::buffer::OffsetBuffer::new(
         datafusion::arrow::buffer::ScalarBuffer::new(vec![0_i32; n + 1].into(), 0, n + 1),
     );
     let indices = ListArray::new(
-        Arc::new(Field::new("element", ArrowDataType::Int32, true)),
+        Arc::new(Field::new("element", ArrowDataType::Int32, false)),
         indices_offsets,
         Arc::new(Int32Array::from(Vec::<i32>::new())) as ArrayRef,
-        None,
+        Some(NullBuffer::new(BooleanBuffer::from(vec![false; n]))),
     );
     let mut values_flat = Vec::new();
     let mut values_offsets = vec![0_i32];
@@ -4716,7 +8958,7 @@ fn dense_vector_udt_array(rows: &[Vec<f64>]) -> ArrayRef {
     }
     let values =
         ListArray::new(
-            Arc::new(Field::new("element", ArrowDataType::Float64, true)),
+            Arc::new(Field::new("element", ArrowDataType::Float64, false)),
             datafusion::arrow::buffer::OffsetBuffer::new(
                 datafusion::arrow::buffer::ScalarBuffer::new(values_offsets.into(), 0, n + 1),
             ),
@@ -4729,13 +8971,13 @@ fn dense_vector_udt_array(rows: &[Vec<f64>]) -> ArrayRef {
             Arc::new(types) as ArrayRef,
         ),
         (
-            Arc::new(Field::new("size", ArrowDataType::Int32, false)),
+            Arc::new(Field::new("size", ArrowDataType::Int32, true)),
             Arc::new(sizes) as ArrayRef,
         ),
         (
             Arc::new(Field::new(
                 "indices",
-                ArrowDataType::List(Arc::new(Field::new("element", ArrowDataType::Int32, true))),
+                ArrowDataType::List(Arc::new(Field::new("element", ArrowDataType::Int32, false))),
                 true,
             )),
             Arc::new(indices) as ArrayRef,
@@ -4746,7 +8988,7 @@ fn dense_vector_udt_array(rows: &[Vec<f64>]) -> ArrayRef {
                 ArrowDataType::List(Arc::new(Field::new(
                     "element",
                     ArrowDataType::Float64,
-                    true,
+                    false,
                 ))),
                 true,
             )),
@@ -4754,4 +8996,3161 @@ fn dense_vector_udt_array(rows: &[Vec<f64>]) -> ArrayRef {
         ),
     ]);
     Arc::new(struct_array)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ConnectSession, CountVectorizerModel, FittedMlModel, OneHotEncoderHandleInvalid,
+        StringIndexer, StringIndexerHandleInvalid, distributed_idf_statistics,
+        distributed_max_abs_statistics, distributed_minmax_statistics, distributed_quantile_splits,
+        distributed_standard_scaler_statistics, proto,
+    };
+    use datafusion::arrow::array::{
+        Array, Float64Array, Int8Array, Int32Array, ListArray, StringArray, StructArray,
+    };
+    use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::common::ScalarValue;
+    use std::sync::Arc;
+
+    #[allow(deprecated)]
+    fn bucketizer_test_params(handle_invalid: &str) -> proto::MlParams {
+        let split_values = [f64::NEG_INFINITY, 19.0, 39.0, 59.0, 79.0, f64::INFINITY];
+        proto::MlParams {
+            params: std::collections::HashMap::from([
+                (
+                    "inputCol".to_string(),
+                    super::scalar_to_connect_literal(ScalarValue::Utf8(Some("value".into())))
+                        .unwrap(),
+                ),
+                (
+                    "outputCol".to_string(),
+                    super::scalar_to_connect_literal(ScalarValue::Utf8(Some("bucket".into())))
+                        .unwrap(),
+                ),
+                (
+                    "handleInvalid".to_string(),
+                    super::scalar_to_connect_literal(ScalarValue::Utf8(Some(
+                        handle_invalid.to_string(),
+                    )))
+                    .unwrap(),
+                ),
+                (
+                    "splits".to_string(),
+                    proto::expression::Literal {
+                        data_type: None,
+                        literal_type: Some(proto::expression::literal::LiteralType::Array(
+                            proto::expression::literal::Array {
+                                element_type: None,
+                                elements: split_values
+                                    .into_iter()
+                                    .map(|value| proto::expression::Literal {
+                                        data_type: None,
+                                        literal_type: Some(
+                                            proto::expression::literal::LiteralType::Double(value),
+                                        ),
+                                    })
+                                    .collect(),
+                            },
+                        )),
+                    },
+                ),
+            ]),
+        }
+    }
+
+    #[tokio::test]
+    async fn string_indexer_fit_aggregates_partition_counts_before_collecting() {
+        let session = ConnectSession::new();
+        let schema = Arc::new(Schema::new(vec![Field::new("input", DataType::Utf8, true)]));
+        let first = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(StringArray::from(vec![
+                Some("b"),
+                Some("a"),
+                None,
+            ]))],
+        )
+        .unwrap();
+        let second = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(StringArray::from(vec![
+                Some("a"),
+                Some("a"),
+                Some("b"),
+                Some("c"),
+            ]))],
+        )
+        .unwrap();
+        session
+            .register_batches("training_labels", schema, vec![vec![first], vec![second]])
+            .unwrap();
+
+        let fit = proto::ml_command::Fit {
+            estimator: Some(proto::MlOperator {
+                name: "org.apache.spark.ml.feature.StringIndexer".into(),
+                uid: "distributed_string_indexer_test".into(),
+                r#type: proto::ml_operator::OperatorType::Estimator as i32,
+            }),
+            params: None,
+            dataset: Some(proto::Relation {
+                common: None,
+                rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                    query: "SELECT input FROM training_labels".into(),
+                    ..Default::default()
+                })),
+            }),
+        };
+
+        let result = session.execute_ml_fit(&fit).await.unwrap();
+        let Some(proto::ml_command_result::ResultType::OperatorInfo(info)) = result.result_type
+        else {
+            panic!("ML Fit should return the fitted model reference");
+        };
+        let Some(proto::ml_command_result::ml_operator_info::Type::ObjRef(reference)) = info.r#type
+        else {
+            panic!("ML Fit should cache the fitted model");
+        };
+        let models = session.ml_models.read().unwrap();
+        let Some(FittedMlModel::StringIndexer(model)) = models.get(&reference.id) else {
+            panic!("cached object should be a StringIndexer model");
+        };
+        assert_eq!(
+            model.labels(),
+            &["a".to_string(), "b".to_string(), "c".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn one_hot_encoder_fit_fetch_and_transform_are_distributed() {
+        let session = ConnectSession::new();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("idx", DataType::Float64, true),
+        ]));
+        let train_first = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1])),
+                Arc::new(Float64Array::from(vec![Some(0.0), Some(1.0)])),
+            ],
+        )
+        .unwrap();
+        let train_second = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![2])),
+                Arc::new(Float64Array::from(vec![Some(2.0)])),
+            ],
+        )
+        .unwrap();
+        session
+            .register_batches(
+                "one_hot_training",
+                schema.clone(),
+                vec![vec![train_first], vec![train_second]],
+            )
+            .unwrap();
+        let training = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                query: "SELECT id, idx FROM one_hot_training".into(),
+                ..Default::default()
+            })),
+        };
+        let fit = proto::ml_command::Fit {
+            estimator: Some(proto::MlOperator {
+                name: "org.apache.spark.ml.feature.OneHotEncoder".into(),
+                uid: "distributed_one_hot_test".into(),
+                r#type: proto::ml_operator::OperatorType::Estimator as i32,
+            }),
+            params: Some(proto::MlParams {
+                params: std::collections::HashMap::from([
+                    ("inputCols".into(), string_array_connect_literal(&["idx"])),
+                    (
+                        "outputCols".into(),
+                        string_array_connect_literal(&["encoded"]),
+                    ),
+                ]),
+            }),
+            dataset: Some(training),
+        };
+        let result = session.execute_ml_fit(&fit).await.unwrap();
+        let Some(proto::ml_command_result::ResultType::OperatorInfo(info)) = result.result_type
+        else {
+            panic!("OneHotEncoder Fit should return the fitted model reference");
+        };
+        let Some(proto::ml_command_result::ml_operator_info::Type::ObjRef(reference)) = info.r#type
+        else {
+            panic!("OneHotEncoder Fit should cache the fitted model");
+        };
+        let models = session.ml_models.read().unwrap();
+        let Some(FittedMlModel::OneHotEncoder(model)) = models.get(&reference.id) else {
+            panic!("cached object should be an OneHotEncoder model");
+        };
+        assert_eq!(model.category_size(), 3);
+        assert_eq!(model.drop_last(), true);
+        assert_eq!(model.handle_invalid(), OneHotEncoderHandleInvalid::Error);
+        drop(models);
+
+        let fetched = session
+            .ml_fetch(&proto::Fetch {
+                obj_ref: Some(reference.clone()),
+                methods: vec![proto::fetch::Method {
+                    method: "categorySizes".into(),
+                    args: Vec::new(),
+                }],
+            })
+            .unwrap();
+        let Some(proto::ml_command_result::ResultType::Param(value)) = fetched.result_type else {
+            panic!("categorySizes fetch should return an array literal");
+        };
+        let Some(proto::expression::literal::LiteralType::Array(array)) = value.literal_type else {
+            panic!("categorySizes fetch should return an array literal");
+        };
+        assert_eq!(array.elements.len(), 1);
+        assert!(matches!(
+            array.elements[0].literal_type,
+            Some(proto::expression::literal::LiteralType::Integer(3))
+        ));
+
+        let transform_schema = schema.clone();
+        let transform_first = RecordBatch::try_new(
+            transform_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1])),
+                Arc::new(Float64Array::from(vec![Some(0.0), Some(1.5)])),
+            ],
+        )
+        .unwrap();
+        let transform_second = RecordBatch::try_new(
+            transform_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![2, 3])),
+                Arc::new(Float64Array::from(vec![Some(2.0), None])),
+            ],
+        )
+        .unwrap();
+        session
+            .register_batches(
+                "one_hot_transform",
+                transform_schema,
+                vec![vec![transform_first], vec![transform_second]],
+            )
+            .unwrap();
+        let input = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                query: "SELECT id, idx FROM one_hot_transform".into(),
+                ..Default::default()
+            })),
+        };
+        let transform = proto::ml_relation::Transform {
+            input: Some(Box::new(input.clone())),
+            operator: Some(proto::ml_relation::transform::Operator::ObjRef(
+                reference.clone(),
+            )),
+            params: Some(proto::MlParams::default()),
+        };
+        let transformed = session.ml_transform_query(&transform).await.unwrap();
+        let partitions = transformed.collect_partitioned().await.unwrap();
+        assert!(partitions.len() > 1, "transform should preserve partitions");
+        let mut rows = std::collections::BTreeMap::new();
+        for partition in partitions {
+            for batch in partition {
+                let id_index = batch.schema().index_of("id").unwrap();
+                let output_index = batch.schema().index_of("encoded").unwrap();
+                for row in 0..batch.num_rows() {
+                    let id = batch
+                        .column(id_index)
+                        .as_any()
+                        .downcast_ref::<Int32Array>()
+                        .unwrap()
+                        .value(row);
+                    let output = batch.column(output_index);
+                    let dense = if output.is_null(row) {
+                        None
+                    } else {
+                        Some(
+                            super::arrow_row_to_ml_vector(output, row)
+                                .unwrap()
+                                .to_dense(),
+                        )
+                    };
+                    rows.insert(id, dense);
+                }
+            }
+        }
+        assert_eq!(rows[&0], Some(vec![1.0, 0.0]));
+        assert_eq!(rows[&1], Some(vec![0.0, 1.0]));
+        assert_eq!(rows[&2], Some(vec![0.0, 0.0]));
+        assert_eq!(rows[&3], None);
+
+        let invalid_schema = Arc::new(Schema::new(vec![Field::new(
+            "idx",
+            DataType::Float64,
+            true,
+        )]));
+        let invalid_batch = RecordBatch::try_new(
+            invalid_schema.clone(),
+            vec![Arc::new(Float64Array::from(vec![Some(3.0)]))],
+        )
+        .unwrap();
+        session
+            .register_batches("one_hot_invalid", invalid_schema, vec![vec![invalid_batch]])
+            .unwrap();
+        let invalid_input = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                query: "SELECT idx FROM one_hot_invalid".into(),
+                ..Default::default()
+            })),
+        };
+        let invalid_transform = proto::ml_relation::Transform {
+            input: Some(Box::new(invalid_input.clone())),
+            operator: Some(proto::ml_relation::transform::Operator::ObjRef(
+                reference.clone(),
+            )),
+            params: Some(proto::MlParams::default()),
+        };
+        assert!(
+            session
+                .ml_transform_query(&invalid_transform)
+                .await
+                .is_err()
+        );
+
+        // Spark's `keep` policy maps unknown values to an extra category only
+        // when dropLast=false; the transform params override the fitted model.
+        let keep_params = proto::MlParams {
+            params: std::collections::HashMap::from([
+                (
+                    "handleInvalid".into(),
+                    super::scalar_to_connect_literal(ScalarValue::Utf8(Some("keep".into())))
+                        .unwrap(),
+                ),
+                (
+                    "dropLast".into(),
+                    super::scalar_to_connect_literal(ScalarValue::Boolean(Some(false))).unwrap(),
+                ),
+            ]),
+        };
+        let keep_transform = proto::ml_relation::Transform {
+            input: Some(Box::new(invalid_input)),
+            operator: Some(proto::ml_relation::transform::Operator::ObjRef(reference)),
+            params: Some(keep_params),
+        };
+        let kept = session.ml_transform_query(&keep_transform).await.unwrap();
+        let kept_batches = kept.collect_partitioned().await.unwrap();
+        let kept_vector = super::arrow_row_to_ml_vector(&kept_batches[0][0].column(1), 0)
+            .unwrap()
+            .to_dense();
+        assert_eq!(kept_vector, [0.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[tokio::test]
+    async fn one_hot_encoder_multi_column_fit_fetch_and_transform_are_distributed() {
+        let session = ConnectSession::new();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("a", DataType::Float64, true),
+            Field::new("b", DataType::Float64, true),
+        ]));
+        let train_first = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1])),
+                Arc::new(Float64Array::from(vec![Some(0.0), Some(1.0)])),
+                Arc::new(Float64Array::from(vec![Some(0.0), Some(2.0)])),
+            ],
+        )
+        .unwrap();
+        let train_second = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![2])),
+                Arc::new(Float64Array::from(vec![Some(1.0)])),
+                Arc::new(Float64Array::from(vec![Some(1.0)])),
+            ],
+        )
+        .unwrap();
+        session
+            .register_batches(
+                "one_hot_multi_training",
+                schema.clone(),
+                vec![vec![train_first], vec![train_second]],
+            )
+            .unwrap();
+        let training = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                query: "SELECT id, a, b FROM one_hot_multi_training".into(),
+                ..Default::default()
+            })),
+        };
+        let fit = proto::ml_command::Fit {
+            estimator: Some(proto::MlOperator {
+                name: "org.apache.spark.ml.feature.OneHotEncoder".into(),
+                uid: "distributed_multi_one_hot_test".into(),
+                r#type: proto::ml_operator::OperatorType::Estimator as i32,
+            }),
+            params: Some(proto::MlParams {
+                params: std::collections::HashMap::from([
+                    (
+                        "inputCols".into(),
+                        string_array_connect_literal(&["a", "b"]),
+                    ),
+                    (
+                        "outputCols".into(),
+                        string_array_connect_literal(&["encoded_a", "encoded_b"]),
+                    ),
+                    (
+                        "handleInvalid".into(),
+                        super::scalar_to_connect_literal(ScalarValue::Utf8(Some("keep".into())))
+                            .unwrap(),
+                    ),
+                    (
+                        "dropLast".into(),
+                        super::scalar_to_connect_literal(ScalarValue::Boolean(Some(false)))
+                            .unwrap(),
+                    ),
+                ]),
+            }),
+            dataset: Some(training),
+        };
+        let result = session.execute_ml_fit(&fit).await.unwrap();
+        let Some(proto::ml_command_result::ResultType::OperatorInfo(info)) = result.result_type
+        else {
+            panic!("OneHotEncoder Fit should return a fitted model reference");
+        };
+        let Some(proto::ml_command_result::ml_operator_info::Type::ObjRef(reference)) = info.r#type
+        else {
+            panic!("OneHotEncoder Fit should return an object reference");
+        };
+        {
+            let models = session.ml_models.read().unwrap();
+            let Some(FittedMlModel::OneHotEncoder(model)) = models.get(&reference.id) else {
+                panic!("cached object should be an OneHotEncoder model");
+            };
+            assert_eq!(model.category_sizes(), [2, 3]);
+            assert_eq!(model.input_cols(), ["a", "b"]);
+            assert_eq!(model.output_cols(), ["encoded_a", "encoded_b"]);
+        }
+
+        let fetched = session
+            .ml_fetch(&proto::Fetch {
+                obj_ref: Some(reference.clone()),
+                methods: vec![proto::fetch::Method {
+                    method: "categorySizes".into(),
+                    args: Vec::new(),
+                }],
+            })
+            .unwrap();
+        let Some(proto::ml_command_result::ResultType::Param(value)) = fetched.result_type else {
+            panic!("categorySizes fetch should return an array literal");
+        };
+        let Some(proto::expression::literal::LiteralType::Array(array)) = value.literal_type else {
+            panic!("categorySizes fetch should return an array literal");
+        };
+        assert_eq!(array.elements.len(), 2);
+        assert!(matches!(
+            array.elements[0].literal_type,
+            Some(proto::expression::literal::LiteralType::Integer(2))
+        ));
+        assert!(matches!(
+            array.elements[1].literal_type,
+            Some(proto::expression::literal::LiteralType::Integer(3))
+        ));
+
+        let transform_first = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1])),
+                Arc::new(Float64Array::from(vec![Some(0.0), Some(1.0)])),
+                Arc::new(Float64Array::from(vec![Some(0.0), Some(2.0)])),
+            ],
+        )
+        .unwrap();
+        let transform_second = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![2, 3])),
+                Arc::new(Float64Array::from(vec![Some(0.9), None])),
+                Arc::new(Float64Array::from(vec![Some(1.0), Some(3.0)])),
+            ],
+        )
+        .unwrap();
+        session
+            .register_batches(
+                "one_hot_multi_transform",
+                schema,
+                vec![vec![transform_first], vec![transform_second]],
+            )
+            .unwrap();
+        let input = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                query: "SELECT id, a, b FROM one_hot_multi_transform".into(),
+                ..Default::default()
+            })),
+        };
+        let transform = proto::ml_relation::Transform {
+            input: Some(Box::new(input)),
+            operator: Some(proto::ml_relation::transform::Operator::ObjRef(reference)),
+            params: Some(proto::MlParams::default()),
+        };
+        let transformed = session.ml_transform_query(&transform).await.unwrap();
+        let partitions = transformed.collect_partitioned().await.unwrap();
+        assert!(partitions.len() > 1, "transform should preserve partitions");
+        let mut rows = std::collections::BTreeMap::new();
+        for partition in partitions {
+            for batch in partition {
+                let id = batch
+                    .column(batch.schema().index_of("id").unwrap())
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap();
+                let encoded_a = batch.column(batch.schema().index_of("encoded_a").unwrap());
+                let encoded_b = batch.column(batch.schema().index_of("encoded_b").unwrap());
+                for row in 0..batch.num_rows() {
+                    rows.insert(
+                        id.value(row),
+                        (
+                            if encoded_a.is_null(row) {
+                                None
+                            } else {
+                                Some(
+                                    super::arrow_row_to_ml_vector(encoded_a, row)
+                                        .unwrap()
+                                        .to_dense(),
+                                )
+                            },
+                            if encoded_b.is_null(row) {
+                                None
+                            } else {
+                                Some(
+                                    super::arrow_row_to_ml_vector(encoded_b, row)
+                                        .unwrap()
+                                        .to_dense(),
+                                )
+                            },
+                        ),
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            rows[&0],
+            (Some(vec![1.0, 0.0, 0.0]), Some(vec![1.0, 0.0, 0.0, 0.0]))
+        );
+        assert_eq!(
+            rows[&1],
+            (Some(vec![0.0, 1.0, 0.0]), Some(vec![0.0, 0.0, 1.0, 0.0]))
+        );
+        assert_eq!(
+            rows[&2],
+            (Some(vec![1.0, 0.0, 0.0]), Some(vec![0.0, 1.0, 0.0, 0.0]))
+        );
+        assert_eq!(rows[&3], (None, Some(vec![0.0, 0.0, 0.0, 1.0])));
+    }
+
+    #[tokio::test]
+    async fn string_indexer_model_transform_is_partitioned_and_matches_spark_modes() {
+        let session = ConnectSession::new();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("value", DataType::Utf8, true),
+        ]));
+        let first = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1])),
+                Arc::new(StringArray::from(vec![Some("a"), Some("b")])),
+            ],
+        )
+        .unwrap();
+        let second = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![2, 3])),
+                Arc::new(StringArray::from(vec![Some("unknown"), None::<&str>])),
+            ],
+        )
+        .unwrap();
+        let empty = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(Vec::<i32>::new())),
+                Arc::new(StringArray::from(Vec::<Option<&str>>::new())),
+            ],
+        )
+        .unwrap();
+        session
+            .register_batches(
+                "string_indexer_transform_input",
+                schema,
+                vec![vec![first], vec![second], vec![empty]],
+            )
+            .unwrap();
+        let model = StringIndexer::new("value", "indexed")
+            .unwrap()
+            .with_handle_invalid(StringIndexerHandleInvalid::Error)
+            .fit_from_frequencies(&[("a".into(), 2), ("b".into(), 1)]);
+        session.ml_models.write().unwrap().insert(
+            "string_indexer_transform_model".into(),
+            FittedMlModel::StringIndexer(model),
+        );
+        let input = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                query: "SELECT id, value FROM string_indexer_transform_input".into(),
+                ..Default::default()
+            })),
+        };
+        let transform = |handle_invalid: &str| proto::ml_relation::Transform {
+            input: Some(Box::new(input.clone())),
+            operator: Some(proto::ml_relation::transform::Operator::ObjRef(
+                proto::ObjectRef {
+                    id: "string_indexer_transform_model".into(),
+                },
+            )),
+            params: Some(proto::MlParams {
+                params: std::collections::HashMap::from([
+                    (
+                        "handleInvalid".into(),
+                        super::scalar_to_connect_literal(ScalarValue::Utf8(Some(
+                            handle_invalid.to_string(),
+                        )))
+                        .unwrap(),
+                    ),
+                    (
+                        "inputCol".into(),
+                        super::scalar_to_connect_literal(ScalarValue::Utf8(Some("value".into())))
+                            .unwrap(),
+                    ),
+                    (
+                        "outputCol".into(),
+                        super::scalar_to_connect_literal(ScalarValue::Utf8(Some("indexed".into())))
+                            .unwrap(),
+                    ),
+                ]),
+            }),
+        };
+
+        let keep = session
+            .ml_transform_query(&transform("keep"))
+            .await
+            .unwrap();
+        let keep_partitions = keep.collect_partitioned().await.unwrap();
+        assert!(keep_partitions.len() > 1);
+        let mut keep_rows = Vec::new();
+        for partition in keep_partitions {
+            for batch in partition {
+                let ids = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap();
+                let indexes = batch
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap();
+                keep_rows
+                    .extend((0..batch.num_rows()).map(|row| (ids.value(row), indexes.value(row))));
+            }
+        }
+        keep_rows.sort_by_key(|(id, _)| *id);
+        assert_eq!(keep_rows, [(0, 0.0), (1, 1.0), (2, 2.0), (3, 2.0)]);
+
+        let skip = session
+            .ml_transform_query(&transform("skip"))
+            .await
+            .unwrap();
+        let skip_partitions = skip.collect_partitioned().await.unwrap();
+        assert!(skip_partitions.len() > 1);
+        let mut skip_ids = Vec::new();
+        for partition in skip_partitions {
+            for batch in partition {
+                let ids = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap();
+                skip_ids.extend(ids.values().iter().copied());
+            }
+        }
+        skip_ids.sort_unstable();
+        assert_eq!(skip_ids, [0, 1]);
+
+        let error = match session.ml_transform_query(&transform("error")).await {
+            Err(error) => error,
+            Ok(_) => panic!("StringIndexer should fail for null or unseen labels"),
+        };
+        assert!(error.to_string().contains("contains null or unseen labels"));
+    }
+
+    #[tokio::test]
+    async fn index_to_string_transform_is_partitioned_and_matches_spark_casts() {
+        let session = ConnectSession::new();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("idx", DataType::Float64, true),
+        ]));
+        let first = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1])),
+                Arc::new(Float64Array::from(vec![Some(-0.9), Some(0.9)])),
+            ],
+        )
+        .unwrap();
+        let second = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![2, 3])),
+                Arc::new(Float64Array::from(vec![Some(1.9), Some(2.0)])),
+            ],
+        )
+        .unwrap();
+        let empty = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(Vec::<i32>::new())),
+                Arc::new(Float64Array::from(Vec::<Option<f64>>::new())),
+            ],
+        )
+        .unwrap();
+        session
+            .register_batches(
+                "index_to_string_transform_input",
+                schema,
+                vec![vec![first], vec![second], vec![empty]],
+            )
+            .unwrap();
+        let input = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                query: "SELECT id, idx FROM index_to_string_transform_input".into(),
+                ..Default::default()
+            })),
+        };
+        let transform = proto::ml_relation::Transform {
+            input: Some(Box::new(input)),
+            operator: Some(proto::ml_relation::transform::Operator::Transformer(
+                proto::MlOperator {
+                    name: "org.apache.spark.ml.feature.IndexToString".into(),
+                    uid: "index_to_string_test".into(),
+                    r#type: proto::ml_operator::OperatorType::Transformer as i32,
+                },
+            )),
+            params: Some(proto::MlParams {
+                params: std::collections::HashMap::from([
+                    (
+                        "inputCol".into(),
+                        super::scalar_to_connect_literal(ScalarValue::Utf8(Some("idx".into())))
+                            .unwrap(),
+                    ),
+                    (
+                        "outputCol".into(),
+                        super::scalar_to_connect_literal(ScalarValue::Utf8(Some("label".into())))
+                            .unwrap(),
+                    ),
+                    (
+                        "labels".into(),
+                        string_array_connect_literal(&["zero", "one", "two"]),
+                    ),
+                ]),
+            }),
+        };
+
+        let transformed = session.ml_transform_query(&transform).await.unwrap();
+        let partitions = transformed.collect_partitioned().await.unwrap();
+        assert!(partitions.len() > 1);
+        let mut rows = Vec::new();
+        for partition in partitions {
+            for batch in partition {
+                let ids = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap();
+                let labels = batch
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                rows.extend(
+                    (0..batch.num_rows())
+                        .map(|row| (ids.value(row), labels.value(row).to_string())),
+                );
+            }
+        }
+        rows.sort_by_key(|(id, _)| *id);
+        assert_eq!(
+            rows,
+            [
+                (0, "zero".into()),
+                (1, "zero".into()),
+                (2, "one".into()),
+                (3, "two".into())
+            ]
+        );
+
+        let mut overwrite_transform = transform.clone();
+        let params = overwrite_transform.params.as_mut().unwrap();
+        params.params.insert(
+            "outputCol".into(),
+            super::scalar_to_connect_literal(ScalarValue::Utf8(Some("idx".into()))).unwrap(),
+        );
+        let overwrite_error = match session.ml_transform_query(&overwrite_transform).await {
+            Err(error) => error,
+            Ok(_) => panic!("IndexToString should reject an existing output column"),
+        };
+        assert!(overwrite_error.to_string().contains("already exists"));
+
+        let invalid_schema = Arc::new(Schema::new(vec![Field::new(
+            "idx",
+            DataType::Float64,
+            true,
+        )]));
+        let invalid_batch = RecordBatch::try_new(
+            invalid_schema.clone(),
+            vec![Arc::new(Float64Array::from(vec![
+                Some(3.0),
+                Some(f64::NAN),
+                None,
+            ]))],
+        )
+        .unwrap();
+        session
+            .register_batches(
+                "index_to_string_invalid_input",
+                invalid_schema,
+                vec![vec![invalid_batch]],
+            )
+            .unwrap();
+        let invalid_transform = proto::ml_relation::Transform {
+            input: Some(Box::new(proto::Relation {
+                common: None,
+                rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                    query: "SELECT idx FROM index_to_string_invalid_input".into(),
+                    ..Default::default()
+                })),
+            })),
+            ..transform
+        };
+        let error = match session.ml_transform_query(&invalid_transform).await {
+            Err(error) => error,
+            Ok(_) => panic!("IndexToString should fail on null, NaN, and out-of-range indices"),
+        };
+        assert!(error.to_string().contains("cast overflow"));
+    }
+
+    #[tokio::test]
+    async fn count_vectorizer_fit_aggregates_term_and_document_frequencies() {
+        use super::distributed_count_vectorizer_statistics;
+
+        let session = ConnectSession::new();
+        let element = Arc::new(Field::new("element", DataType::Utf8, true));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "words",
+            DataType::List(element.clone()),
+            true,
+        )]));
+        let first_values = Arc::new(StringArray::from(vec![
+            "rust", "spark", "rust", "rust", "sql",
+        ]));
+        let first_array = ListArray::new(
+            element.clone(),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0_i32, 3, 5])),
+            first_values,
+            None,
+        );
+        let first = RecordBatch::try_new(schema.clone(), vec![Arc::new(first_array)]).unwrap();
+        let second_values = Arc::new(StringArray::from(vec!["spark", "sql", "sql"]));
+        let second_array = ListArray::new(
+            element,
+            OffsetBuffer::new(ScalarBuffer::from(vec![0_i32, 3])),
+            second_values,
+            None,
+        );
+        let second = RecordBatch::try_new(schema.clone(), vec![Arc::new(second_array)]).unwrap();
+        session
+            .register_batches("training_words", schema, vec![vec![first], vec![second]])
+            .unwrap();
+
+        let dataset = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                query: "SELECT words FROM training_words".into(),
+                ..Default::default()
+            })),
+        };
+        let query = session.plan_relation(&dataset).await.unwrap();
+        let statistics = distributed_count_vectorizer_statistics(&session.sql, &query, "words")
+            .await
+            .unwrap()
+            .expect("non-null token arrays should use grouped statistics");
+        assert_eq!(statistics.document_count, 3);
+        let mut term_counts = statistics.term_counts.clone();
+        term_counts.sort_by(|left, right| left.0.cmp(&right.0));
+        assert_eq!(
+            term_counts,
+            vec![
+                ("rust".into(), 3, 2),
+                ("spark".into(), 2, 2),
+                ("sql".into(), 3, 2),
+            ]
+        );
+
+        let fit = proto::ml_command::Fit {
+            estimator: Some(proto::MlOperator {
+                name: "org.apache.spark.ml.feature.CountVectorizer".into(),
+                uid: "distributed_count_vectorizer_test".into(),
+                r#type: proto::ml_operator::OperatorType::Estimator as i32,
+            }),
+            params: None,
+            dataset: Some(dataset),
+        };
+        let result = session.execute_ml_fit(&fit).await.unwrap();
+        let Some(proto::ml_command_result::ResultType::OperatorInfo(info)) = result.result_type
+        else {
+            panic!("ML Fit should return the fitted model reference");
+        };
+        let Some(proto::ml_command_result::ml_operator_info::Type::ObjRef(reference)) = info.r#type
+        else {
+            panic!("ML Fit should cache the fitted model");
+        };
+        let models = session.ml_models.read().unwrap();
+        let Some(FittedMlModel::CountVectorizer(model)) = models.get(&reference.id) else {
+            panic!("cached object should be a CountVectorizer model");
+        };
+        assert_eq!(
+            model.vocabulary(),
+            &["rust".to_string(), "sql".to_string(), "spark".to_string()]
+        );
+        let expected_model = model.clone();
+        drop(models);
+        let transform = proto::ml_relation::Transform {
+            input: Some(Box::new(fit.dataset.clone().unwrap())),
+            operator: Some(proto::ml_relation::transform::Operator::ObjRef(reference)),
+            params: Some(proto::MlParams::default()),
+        };
+        let transformed = session.ml_transform_query(&transform).await.unwrap();
+        let partitions = transformed.collect_partitioned().await.unwrap();
+        assert!(partitions.len() > 1, "CountVectorizer must retain multiple partitions");
+        let mut count = 0;
+        for partition in partitions {
+            for batch in partition {
+                let input_index = batch.schema().index_of("words").unwrap();
+                let output_index = batch.schema().index_of("features").unwrap();
+                let input = batch.column(input_index).as_any().downcast_ref::<ListArray>().unwrap();
+                for row in 0..batch.num_rows() {
+                    let words = input.value(row);
+                    let words = words.as_any().downcast_ref::<StringArray>().unwrap();
+                    let words = words.iter().map(|word| word.unwrap().to_string()).collect::<Vec<_>>();
+                    let actual = super::arrow_row_to_ml_vector(batch.column(output_index), row).unwrap();
+                    assert_eq!(actual, expected_model.transform(&words).unwrap());
+                    count += 1;
+                }
+            }
+        }
+        assert_eq!(count, 3);
+
+    }
+
+    #[tokio::test]
+    async fn idf_fit_aggregates_dense_and_sparse_vector_frequencies() {
+        use datafusion::common::ScalarValue;
+
+        let session = ConnectSession::new();
+        let indices_field = Arc::new(Field::new("element", DataType::Int32, false));
+        let values_field = Arc::new(Field::new("element", DataType::Float64, false));
+        let vector_fields = vec![
+            Field::new("type", DataType::Int8, false),
+            Field::new("size", DataType::Int32, true),
+            Field::new("indices", DataType::List(indices_field.clone()), true),
+            Field::new("values", DataType::List(values_field.clone()), true),
+        ];
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "features",
+            DataType::Struct(vector_fields.clone().into()),
+            true,
+        )]));
+        let make_batch = |kinds: Vec<i8>,
+                          sizes: Vec<Option<i32>>,
+                          index_offsets: Vec<i32>,
+                          indices: Vec<i32>,
+                          index_validity: Vec<bool>,
+                          value_offsets: Vec<i32>,
+                          values: Vec<f64>| {
+            let indices = ListArray::new(
+                indices_field.clone(),
+                OffsetBuffer::new(ScalarBuffer::from(index_offsets)),
+                Arc::new(Int32Array::from(indices)),
+                Some(NullBuffer::new(BooleanBuffer::from(index_validity))),
+            );
+            let values = ListArray::new(
+                values_field.clone(),
+                OffsetBuffer::new(ScalarBuffer::from(value_offsets)),
+                Arc::new(Float64Array::from(values)),
+                None,
+            );
+            let vectors = StructArray::new(
+                vector_fields.clone().into(),
+                vec![
+                    Arc::new(Int8Array::from(kinds)),
+                    Arc::new(Int32Array::from(sizes)),
+                    Arc::new(indices),
+                    Arc::new(values),
+                ],
+                None,
+            );
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(vectors)]).unwrap()
+        };
+        let first = make_batch(
+            vec![1, 0],
+            vec![None, Some(4)],
+            vec![0, 0, 2],
+            vec![0, 2],
+            vec![false, true],
+            vec![0, 4, 6],
+            vec![1.0, 0.0, 2.0, 0.0, 0.0, 3.0],
+        );
+        let second = make_batch(
+            vec![1],
+            vec![None],
+            vec![0, 0],
+            vec![],
+            vec![false],
+            vec![0, 4],
+            vec![0.0, 4.0, 0.0, 0.0],
+        );
+        session
+            .register_batches("training_vectors", schema, vec![vec![first], vec![second]])
+            .unwrap();
+
+        let dataset = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                query: "SELECT features FROM training_vectors".into(),
+                ..Default::default()
+            })),
+        };
+        let query = session.plan_relation(&dataset).await.unwrap();
+        let statistics = distributed_idf_statistics(&session.sql, &query, "features")
+            .await
+            .unwrap()
+            .expect("VectorUDT inputs should use grouped IDF statistics");
+        assert_eq!(statistics.vector_size, 4);
+        assert_eq!(statistics.document_count, 3);
+        assert_eq!(
+            statistics.document_frequencies,
+            vec![(0, 1), (1, 1), (2, 2)]
+        );
+
+        let mut params = std::collections::HashMap::new();
+        params.insert(
+            "inputCol".to_string(),
+            super::scalar_to_connect_literal(ScalarValue::Utf8(Some("features".into()))).unwrap(),
+        );
+        params.insert(
+            "outputCol".to_string(),
+            super::scalar_to_connect_literal(ScalarValue::Utf8(Some("idf".into()))).unwrap(),
+        );
+        params.insert(
+            "minDocFreq".to_string(),
+            super::scalar_to_connect_literal(ScalarValue::Int32(Some(2))).unwrap(),
+        );
+        let fit = proto::ml_command::Fit {
+            estimator: Some(proto::MlOperator {
+                name: "org.apache.spark.ml.feature.IDF".into(),
+                uid: "distributed_idf_test".into(),
+                r#type: proto::ml_operator::OperatorType::Estimator as i32,
+            }),
+            params: Some(proto::MlParams { params }),
+            dataset: Some(dataset),
+        };
+        let result = session.execute_ml_fit(&fit).await.unwrap();
+        let Some(proto::ml_command_result::ResultType::OperatorInfo(info)) = result.result_type
+        else {
+            panic!("ML Fit should return the fitted model reference");
+        };
+        let Some(proto::ml_command_result::ml_operator_info::Type::ObjRef(reference)) = info.r#type
+        else {
+            panic!("ML Fit should cache the fitted model");
+        };
+        let models = session.ml_models.read().unwrap();
+        let Some(FittedMlModel::IDF(model)) = models.get(&reference.id) else {
+            panic!("cached object should be an IDF model");
+        };
+        assert_eq!(model.input_col(), "features");
+        assert_eq!(model.output_col(), "idf");
+        assert_eq!(model.doc_freq(), &[0, 0, 2, 0]);
+        assert_eq!(model.num_docs(), 3);
+        assert!((model.idf()[2] - ((4.0_f64 / 3.0).ln())).abs() < 1e-12);
+        let expected_model = model.clone();
+        drop(models);
+        let transform = proto::ml_relation::Transform {
+            input: Some(Box::new(fit.dataset.clone().unwrap())),
+            operator: Some(proto::ml_relation::transform::Operator::ObjRef(reference)),
+            params: Some(proto::MlParams::default()),
+        };
+        let transformed = session.ml_transform_query(&transform).await.unwrap();
+        let partitions = transformed.collect_partitioned().await.unwrap();
+        assert!(partitions.len() > 1, "IDF must retain partitioned execution");
+        let mut count = 0;
+        for partition in partitions {
+            for batch in partition {
+                let input_index = batch.schema().index_of("features").unwrap();
+                let output_index = batch.schema().index_of("idf").unwrap();
+                for row in 0..batch.num_rows() {
+                    let input = super::arrow_row_to_ml_vector(batch.column(input_index), row).unwrap();
+                    let actual = super::arrow_row_to_ml_vector(batch.column(output_index), row).unwrap();
+                    assert_eq!(actual, expected_model.transform(&input).unwrap());
+                    count += 1;
+                }
+            }
+        }
+        assert_eq!(count, 3);
+
+    }
+
+    #[tokio::test]
+    async fn max_abs_scaler_fit_aggregates_dense_and_sparse_vectors() {
+        use datafusion::common::ScalarValue;
+
+        let session = ConnectSession::new();
+        let indices_field = Arc::new(Field::new("element", DataType::Int32, false));
+        let values_field = Arc::new(Field::new("element", DataType::Float64, false));
+        let vector_fields = vec![
+            Field::new("type", DataType::Int8, false),
+            Field::new("size", DataType::Int32, true),
+            Field::new("indices", DataType::List(indices_field.clone()), true),
+            Field::new("values", DataType::List(values_field.clone()), true),
+        ];
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "features",
+            DataType::Struct(vector_fields.clone().into()),
+            true,
+        )]));
+        let dense_indices = ListArray::new(
+            indices_field.clone(),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0_i32, 0, 0])),
+            Arc::new(Int32Array::from(Vec::<i32>::new())),
+            Some(NullBuffer::new(BooleanBuffer::from(vec![false, false]))),
+        );
+        let dense_values = ListArray::new(
+            values_field.clone(),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0_i32, 4, 8])),
+            Arc::new(Float64Array::from(vec![
+                1.0, 0.0, 2.0, 0.0, 0.0, 4.0, 0.0, 0.0,
+            ])),
+            None,
+        );
+        let dense_vectors = StructArray::new(
+            vector_fields.clone().into(),
+            vec![
+                Arc::new(Int8Array::from(vec![1_i8, 1])),
+                Arc::new(Int32Array::new_null(2)),
+                Arc::new(dense_indices),
+                Arc::new(dense_values),
+            ],
+            None,
+        );
+        let dense_batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(dense_vectors)]).unwrap();
+
+        let sparse_indices = ListArray::new(
+            indices_field,
+            OffsetBuffer::new(ScalarBuffer::from(vec![0_i32, 2])),
+            Arc::new(Int32Array::from(vec![0_i32, 2])),
+            None,
+        );
+        let sparse_values = ListArray::new(
+            values_field,
+            OffsetBuffer::new(ScalarBuffer::from(vec![0_i32, 2])),
+            Arc::new(Float64Array::from(vec![-7.0, 3.0])),
+            None,
+        );
+        let sparse_vectors = StructArray::new(
+            vector_fields.into(),
+            vec![
+                Arc::new(Int8Array::from(vec![0_i8])),
+                Arc::new(Int32Array::from(vec![Some(4)])),
+                Arc::new(sparse_indices),
+                Arc::new(sparse_values),
+            ],
+            None,
+        );
+        let sparse_batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(sparse_vectors)]).unwrap();
+        session
+            .register_batches(
+                "training_max_abs_vectors",
+                schema,
+                vec![vec![dense_batch], vec![sparse_batch]],
+            )
+            .unwrap();
+
+        let dataset = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                query: "SELECT features FROM training_max_abs_vectors".into(),
+                ..Default::default()
+            })),
+        };
+        let query = session.plan_relation(&dataset).await.unwrap();
+        let statistics = distributed_max_abs_statistics(&session.sql, &query, "features")
+            .await
+            .unwrap()
+            .expect("VectorUDT inputs should use grouped MaxAbsScaler statistics");
+        assert_eq!(statistics.max_abs, [7.0, 4.0, 3.0, 0.0]);
+
+        let mut params = std::collections::HashMap::new();
+        params.insert(
+            "inputCol".to_string(),
+            super::scalar_to_connect_literal(ScalarValue::Utf8(Some("features".into()))).unwrap(),
+        );
+        params.insert(
+            "outputCol".to_string(),
+            super::scalar_to_connect_literal(ScalarValue::Utf8(Some("scaled".into()))).unwrap(),
+        );
+        let fit = proto::ml_command::Fit {
+            estimator: Some(proto::MlOperator {
+                name: "org.apache.spark.ml.feature.MaxAbsScaler".into(),
+                uid: "distributed_max_abs_test".into(),
+                r#type: proto::ml_operator::OperatorType::Estimator as i32,
+            }),
+            params: Some(proto::MlParams { params }),
+            dataset: Some(dataset),
+        };
+        let result = session.execute_ml_fit(&fit).await.unwrap();
+        let Some(proto::ml_command_result::ResultType::OperatorInfo(info)) = result.result_type
+        else {
+            panic!("ML Fit should return the fitted model reference");
+        };
+        let Some(proto::ml_command_result::ml_operator_info::Type::ObjRef(reference)) = info.r#type
+        else {
+            panic!("ML Fit should cache the fitted model");
+        };
+        let models = session.ml_models.read().unwrap();
+        let Some(FittedMlModel::MaxAbsScaler(model)) = models.get(&reference.id) else {
+            panic!("cached object should be a MaxAbsScaler model");
+        };
+        assert_eq!(model.max_abs(), [7.0, 4.0, 3.0, 0.0]);
+        assert_eq!(model.input_col(), "features");
+        assert_eq!(model.output_col(), "scaled");
+        drop(models);
+
+        let transform_input = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                query: "SELECT features FROM training_max_abs_vectors".into(),
+                ..Default::default()
+            })),
+        };
+        let transform = proto::ml_relation::Transform {
+            input: Some(Box::new(transform_input)),
+            operator: Some(proto::ml_relation::transform::Operator::ObjRef(
+                reference.clone(),
+            )),
+            params: Some(proto::MlParams::default()),
+        };
+        let transformed = session.ml_transform_query(&transform).await.unwrap();
+        let partitions = transformed.collect_partitioned().await.unwrap();
+        assert!(
+            partitions.len() > 1,
+            "MaxAbsScaler should preserve partitions"
+        );
+        let mut scaled_rows = Vec::new();
+        let mut sparse_output_count = 0;
+        for partition in partitions {
+            for batch in partition {
+                let index = batch.schema().index_of("scaled").unwrap();
+                for row in 0..batch.num_rows() {
+                    let vector = super::arrow_row_to_ml_vector(batch.column(index), row).unwrap();
+                    if matches!(vector, engine_ml::MlVector::Sparse(_)) {
+                        sparse_output_count += 1;
+                    }
+                    scaled_rows.push(vector.to_dense());
+                }
+            }
+        }
+        assert_eq!(scaled_rows.len(), 3);
+        assert_eq!(scaled_rows[0], [1.0 / 7.0, 0.0, 2.0 / 3.0, 0.0]);
+        assert_eq!(scaled_rows[1], [0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(scaled_rows[2], [-1.0, 0.0, 1.0, 0.0]);
+        assert_eq!(sparse_output_count, 1, "sparse VectorUDT must stay sparse");
+
+        let dataset = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                query: "SELECT features FROM training_max_abs_vectors".into(),
+                ..Default::default()
+            })),
+        };
+        let query = session.plan_relation(&dataset).await.unwrap();
+        let statistics = distributed_minmax_statistics(&session.sql, &query, "features")
+            .await
+            .unwrap()
+            .expect("VectorUDT inputs should use grouped MinMaxScaler statistics");
+        assert_eq!(statistics.minima, [-7.0, 0.0, 0.0, 0.0]);
+        assert_eq!(statistics.maxima, [1.0, 4.0, 3.0, 0.0]);
+
+        let fit = proto::ml_command::Fit {
+            estimator: Some(proto::MlOperator {
+                name: "org.apache.spark.ml.feature.MinMaxScaler".into(),
+                uid: "distributed_minmax_test".into(),
+                r#type: proto::ml_operator::OperatorType::Estimator as i32,
+            }),
+            params: Some(proto::MlParams {
+                params: [
+                    (
+                        "inputCol".to_string(),
+                        super::scalar_to_connect_literal(ScalarValue::Utf8(Some(
+                            "features".into(),
+                        )))
+                        .unwrap(),
+                    ),
+                    (
+                        "outputCol".to_string(),
+                        super::scalar_to_connect_literal(ScalarValue::Utf8(Some("scaled".into())))
+                            .unwrap(),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            }),
+            dataset: Some(dataset),
+        };
+        let result = session.execute_ml_fit(&fit).await.unwrap();
+        let Some(proto::ml_command_result::ResultType::OperatorInfo(info)) = result.result_type
+        else {
+            panic!("ML Fit should return the fitted MinMaxScaler model reference");
+        };
+        let Some(proto::ml_command_result::ml_operator_info::Type::ObjRef(reference)) = info.r#type
+        else {
+            panic!("ML Fit should cache the MinMaxScaler model");
+        };
+        let models = session.ml_models.read().unwrap();
+        let Some(FittedMlModel::MinMaxScaler(model)) = models.get(&reference.id) else {
+            panic!("cached object should be a MinMaxScaler model");
+        };
+        assert_eq!(model.minima(), [-7.0, 0.0, 0.0, 0.0]);
+        assert_eq!(model.maxima(), [1.0, 4.0, 3.0, 0.0]);
+        assert_eq!(model.input_col(), "features");
+        assert_eq!(model.output_col(), "scaled");
+        drop(models);
+
+        let transform_input = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                query: "SELECT features FROM training_max_abs_vectors".into(),
+                ..Default::default()
+            })),
+        };
+        let transform = proto::ml_relation::Transform {
+            input: Some(Box::new(transform_input)),
+            operator: Some(proto::ml_relation::transform::Operator::ObjRef(
+                reference.clone(),
+            )),
+            params: Some(proto::MlParams::default()),
+        };
+        let transformed = session.ml_transform_query(&transform).await.unwrap();
+        let partitions = transformed.collect_partitioned().await.unwrap();
+        assert!(
+            partitions.len() > 1,
+            "MinMaxScaler should preserve partitions"
+        );
+        let mut minmax_rows = Vec::new();
+        for partition in partitions {
+            for batch in partition {
+                let index = batch.schema().index_of("scaled").unwrap();
+                for row in 0..batch.num_rows() {
+                    minmax_rows.push(
+                        super::arrow_row_to_ml_vector(batch.column(index), row)
+                            .unwrap()
+                            .to_dense(),
+                    );
+                }
+            }
+        }
+        let expected_minmax = [
+            [1.0, 0.0, 2.0 / 3.0, 0.5],
+            [7.0 / 8.0, 1.0, 0.0, 0.5],
+            [0.0, 0.0, 1.0, 0.5],
+        ];
+        assert_eq!(minmax_rows.len(), expected_minmax.len());
+        for (actual, expected) in minmax_rows.iter().zip(expected_minmax) {
+            for (actual_value, expected_value) in actual.iter().zip(expected) {
+                assert!((actual_value - expected_value).abs() < 1e-12);
+            }
+        }
+
+        let dataset = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                query: "SELECT features FROM training_max_abs_vectors".into(),
+                ..Default::default()
+            })),
+        };
+        let query = session.plan_relation(&dataset).await.unwrap();
+        let statistics = distributed_standard_scaler_statistics(&session.sql, &query, "features")
+            .await
+            .unwrap()
+            .expect("VectorUDT inputs should use grouped StandardScaler statistics");
+        assert_eq!(statistics.means, [-2.0, 4.0 / 3.0, 5.0 / 3.0, 0.0]);
+        let expected_std = [
+            19.0_f64.sqrt(),
+            (16.0_f64 / 3.0).sqrt(),
+            (7.0_f64 / 3.0).sqrt(),
+            0.0,
+        ];
+        for (actual, expected) in statistics.standard_deviations.iter().zip(expected_std) {
+            assert!((actual - expected).abs() < 1e-12);
+        }
+
+        let standard_params = [
+            (
+                "inputCol".to_string(),
+                super::scalar_to_connect_literal(ScalarValue::Utf8(Some("features".into())))
+                    .unwrap(),
+            ),
+            (
+                "outputCol".to_string(),
+                super::scalar_to_connect_literal(ScalarValue::Utf8(Some("standard".into())))
+                    .unwrap(),
+            ),
+            (
+                "withMean".to_string(),
+                super::scalar_to_connect_literal(ScalarValue::Boolean(Some(true))).unwrap(),
+            ),
+            (
+                "withStd".to_string(),
+                super::scalar_to_connect_literal(ScalarValue::Boolean(Some(true))).unwrap(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let fit = proto::ml_command::Fit {
+            estimator: Some(proto::MlOperator {
+                name: "org.apache.spark.ml.feature.StandardScaler".into(),
+                uid: "distributed_standard_scaler_test".into(),
+                r#type: proto::ml_operator::OperatorType::Estimator as i32,
+            }),
+            params: Some(proto::MlParams {
+                params: standard_params,
+            }),
+            dataset: Some(dataset),
+        };
+        let result = session.execute_ml_fit(&fit).await.unwrap();
+        let Some(proto::ml_command_result::ResultType::OperatorInfo(info)) = result.result_type
+        else {
+            panic!("ML Fit should return the fitted StandardScaler model reference");
+        };
+        let Some(proto::ml_command_result::ml_operator_info::Type::ObjRef(reference)) = info.r#type
+        else {
+            panic!("ML Fit should cache the StandardScaler model");
+        };
+        let models = session.ml_models.read().unwrap();
+        let Some(FittedMlModel::StandardScaler(model)) = models.get(&reference.id) else {
+            panic!("cached object should be a StandardScaler model");
+        };
+        assert_eq!(model.means(), [-2.0, 4.0 / 3.0, 5.0 / 3.0, 0.0]);
+        assert_eq!(model.input_col(), "features");
+        assert_eq!(model.output_col(), "standard");
+        let expected_model = model.clone();
+        drop(models);
+        let transform = proto::ml_relation::Transform {
+            input: Some(Box::new(fit.dataset.clone().unwrap())),
+            operator: Some(proto::ml_relation::transform::Operator::ObjRef(reference)),
+            params: Some(proto::MlParams::default()),
+        };
+        let transformed = session.ml_transform_query(&transform).await.unwrap();
+        let partitions = transformed.collect_partitioned().await.unwrap();
+        assert!(partitions.len() > 1, "StandardScaler must preserve partitioned execution");
+        let mut count = 0;
+        for partition in partitions {
+            for batch in partition {
+                let input_index = batch.schema().index_of("features").unwrap();
+                let output_index = batch.schema().index_of("standard").unwrap();
+                for row in 0..batch.num_rows() {
+                    let input = super::arrow_row_to_ml_vector(batch.column(input_index), row).unwrap();
+                    let actual = super::arrow_row_to_ml_vector(batch.column(output_index), row).unwrap();
+                    assert_eq!(actual, expected_model.transform(&input).unwrap());
+                    count += 1;
+                }
+            }
+        }
+        assert_eq!(count, 3);
+
+    }
+
+    #[tokio::test]
+    async fn quantile_discretizer_fit_aggregates_numeric_values() {
+        let session = ConnectSession::new();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Float64,
+            true,
+        )]));
+        let first = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Float64Array::from(vec![
+                Some(0.0),
+                Some(1.0),
+                Some(2.0),
+                Some(f64::NAN),
+            ]))],
+        )
+        .unwrap();
+        let second = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Float64Array::from(vec![
+                Some(3.0),
+                Some(4.0),
+                Some(5.0),
+                None,
+            ]))],
+        )
+        .unwrap();
+        session
+            .register_batches("quantile_training", schema, vec![vec![first], vec![second]])
+            .unwrap();
+        let dataset = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                query: "SELECT value FROM quantile_training".into(),
+                ..Default::default()
+            })),
+        };
+        let query = session.plan_relation(&dataset).await.unwrap();
+        let quantiles = distributed_quantile_splits(&session.sql, &query, "value", 3, 0.001)
+            .await
+            .unwrap()
+            .expect("numeric input should use the Spark GK aggregate");
+        assert_eq!(quantiles, [1.0, 3.0]);
+
+        let params = [
+            (
+                "inputCol".to_string(),
+                super::scalar_to_connect_literal(ScalarValue::Utf8(Some("value".into()))).unwrap(),
+            ),
+            (
+                "outputCol".to_string(),
+                super::scalar_to_connect_literal(ScalarValue::Utf8(Some("bucket".into()))).unwrap(),
+            ),
+            (
+                "numBuckets".to_string(),
+                super::scalar_to_connect_literal(ScalarValue::Int32(Some(3))).unwrap(),
+            ),
+            (
+                "relativeError".to_string(),
+                super::scalar_to_connect_literal(ScalarValue::Float64(Some(0.001))).unwrap(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let fit = proto::ml_command::Fit {
+            estimator: Some(proto::MlOperator {
+                name: "org.apache.spark.ml.feature.QuantileDiscretizer".into(),
+                uid: "distributed_quantile_discretizer_test".into(),
+                r#type: proto::ml_operator::OperatorType::Estimator as i32,
+            }),
+            params: Some(proto::MlParams { params }),
+            dataset: Some(dataset),
+        };
+        let result = session.execute_ml_fit(&fit).await.unwrap();
+        let Some(proto::ml_command_result::ResultType::OperatorInfo(info)) = result.result_type
+        else {
+            panic!("ML Fit should return the fitted model reference");
+        };
+        let Some(proto::ml_command_result::ml_operator_info::Type::ObjRef(reference)) = info.r#type
+        else {
+            panic!("ML Fit should cache the QuantileDiscretizer model");
+        };
+        let models = session.ml_models.read().unwrap();
+        let Some(FittedMlModel::QuantileDiscretizer(model)) = models.get(&reference.id) else {
+            panic!("cached object should be a QuantileDiscretizer model");
+        };
+        assert_eq!(model.splits(), [f64::NEG_INFINITY, 1.0, 3.0, f64::INFINITY]);
+    }
+
+    #[tokio::test]
+    async fn bucketizer_transform_keeps_partitioned_execution_and_invalid_semantics() {
+        let session = ConnectSession::new();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Float64,
+            true,
+        )]));
+        let first = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Float64Array::from(vec![
+                Some(0.0),
+                Some(19.0),
+                Some(20.0),
+            ]))],
+        )
+        .unwrap();
+        let second = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Float64Array::from(vec![
+                Some(39.0),
+                Some(79.0),
+                Some(99.0),
+                None,
+                Some(f64::NAN),
+            ]))],
+        )
+        .unwrap();
+        session
+            .register_batches("bucketizer_input", schema, vec![vec![first], vec![second]])
+            .unwrap();
+        let relation = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                query: "SELECT value FROM bucketizer_input".into(),
+                ..Default::default()
+            })),
+        };
+        let query = session.plan_relation(&relation).await.unwrap();
+        let input_partition_count = query.collect_partitioned().await.unwrap().len();
+        assert!(input_partition_count > 1);
+
+        let keep = session
+            .ml_transform_bucketizer(&query, Some(&bucketizer_test_params("keep")))
+            .await
+            .unwrap();
+        let keep_partitions = keep.collect_partitioned().await.unwrap();
+        assert!(keep_partitions.len() > 1);
+        let mut keep_values = Vec::new();
+        for partition in keep_partitions {
+            for batch in partition {
+                let buckets = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap();
+                keep_values.extend(buckets.iter());
+            }
+        }
+        assert_eq!(
+            keep_values,
+            [
+                Some(0.0),
+                Some(1.0),
+                Some(1.0),
+                Some(2.0),
+                Some(4.0),
+                Some(4.0),
+                None,
+                Some(5.0),
+            ]
+        );
+
+        let skip = session
+            .ml_transform_bucketizer(&query, Some(&bucketizer_test_params("skip")))
+            .await
+            .unwrap();
+        let skip_partitions = skip.collect_partitioned().await.unwrap();
+        assert!(skip_partitions.len() > 1);
+        let mut skip_values = Vec::new();
+        for partition in skip_partitions {
+            for batch in partition {
+                let buckets = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap();
+                skip_values.extend(buckets.iter());
+            }
+        }
+        assert_eq!(
+            skip_values,
+            [
+                Some(0.0),
+                Some(1.0),
+                Some(1.0),
+                Some(2.0),
+                Some(4.0),
+                Some(4.0)
+            ]
+        );
+
+        let error = match session
+            .ml_transform_bucketizer(&query, Some(&bucketizer_test_params("error")))
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("handleInvalid=error should reject NaN input"),
+        };
+        assert!(error.to_string().contains("Bucketizer input contains NaN"));
+    }
+
+    #[tokio::test]
+    async fn scalar_binarizer_transform_stays_partitioned_and_matches_spark_values() {
+        let session = ConnectSession::new();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Float64,
+            true,
+        )]));
+        let first = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Float64Array::from(vec![
+                Some(-1.0),
+                Some(0.0),
+                Some(0.5),
+            ]))],
+        )
+        .unwrap();
+        let second = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Float64Array::from(vec![
+                Some(0.5001),
+                Some(1.0),
+                Some(f64::NAN),
+                None,
+            ]))],
+        )
+        .unwrap();
+        session
+            .register_batches("binarizer_input", schema, vec![vec![first], vec![second]])
+            .unwrap();
+        let relation = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                query: "SELECT value FROM binarizer_input".into(),
+                ..Default::default()
+            })),
+        };
+        let query = session.plan_relation(&relation).await.unwrap();
+        let input_partitions = query.collect_partitioned().await.unwrap().len();
+        assert!(input_partitions > 1);
+        let params = proto::MlParams {
+            params: std::collections::HashMap::from([
+                (
+                    "inputCol".to_string(),
+                    super::scalar_to_connect_literal(ScalarValue::Utf8(Some("value".into())))
+                        .unwrap(),
+                ),
+                (
+                    "outputCol".to_string(),
+                    super::scalar_to_connect_literal(ScalarValue::Utf8(Some("bucket".into())))
+                        .unwrap(),
+                ),
+                (
+                    "threshold".to_string(),
+                    super::scalar_to_connect_literal(ScalarValue::Float64(Some(0.5))).unwrap(),
+                ),
+            ]),
+        };
+        let transformed = session
+            .ml_transform_binarizer(&query, Some(&params))
+            .unwrap();
+        let partitions = transformed.collect_partitioned().await.unwrap();
+        assert_eq!(partitions.len(), input_partitions);
+        let mut output = Vec::new();
+        for partition in partitions {
+            for batch in partition {
+                let values = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap();
+                output.extend(values.iter());
+            }
+        }
+        assert_eq!(
+            output,
+            [
+                Some(0.0),
+                Some(0.0),
+                Some(0.0),
+                Some(1.0),
+                Some(1.0),
+                Some(0.0),
+                Some(0.0),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn tokenizer_transform_is_partitioned_and_matches_spark_whitespace() {
+        let session = ConnectSession::new();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("sentence", DataType::Utf8, true),
+        ]));
+        let first = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2])),
+                Arc::new(StringArray::from(vec![
+                    Some("Spark  Rust\tEngine "),
+                    Some(""),
+                    Some("  leading"),
+                ])),
+            ],
+        )
+        .unwrap();
+        let second = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![4])),
+                Arc::new(StringArray::from(vec![Some("A\u{00a0}B")])),
+            ],
+        )
+        .unwrap();
+        session
+            .register_batches(
+                "tokenizer_input",
+                schema.clone(),
+                vec![vec![first], vec![second]],
+            )
+            .unwrap();
+        let relation = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                query: "SELECT id, sentence FROM tokenizer_input".into(),
+                ..Default::default()
+            })),
+        };
+        let query = session.plan_relation(&relation).await.unwrap();
+        let input_partitions = query.collect_partitioned().await.unwrap().len();
+        assert!(input_partitions > 1);
+        let params = proto::MlParams {
+            params: std::collections::HashMap::from([
+                (
+                    "inputCol".to_string(),
+                    super::scalar_to_connect_literal(ScalarValue::Utf8(Some("sentence".into())))
+                        .unwrap(),
+                ),
+                (
+                    "outputCol".to_string(),
+                    super::scalar_to_connect_literal(ScalarValue::Utf8(Some("words".into())))
+                        .unwrap(),
+                ),
+            ]),
+        };
+        let transformed = session
+            .ml_transform_tokenizer(&query, Some(&params))
+            .await
+            .unwrap();
+        let partitions = transformed.collect_partitioned().await.unwrap();
+        assert!(partitions.len() > 1);
+        let mut actual = std::collections::BTreeMap::new();
+        for partition in partitions {
+            for batch in partition {
+                let ids = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap();
+                let words = batch
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<ListArray>()
+                    .unwrap();
+                for row in 0..batch.num_rows() {
+                    let values = words.value(row);
+                    let values = values.as_any().downcast_ref::<StringArray>().unwrap();
+                    actual.insert(
+                        ids.value(row),
+                        values
+                            .iter()
+                            .map(|value| value.unwrap().to_string())
+                            .collect::<Vec<_>>(),
+                    );
+                }
+            }
+        }
+        assert_eq!(actual.get(&0).unwrap(), &["spark", "", "rust", "engine"]);
+        assert_eq!(actual.get(&1).unwrap(), &[""]);
+        assert_eq!(actual.get(&2).unwrap(), &["", "", "leading"]);
+        assert_eq!(actual.get(&4).unwrap(), &["a\u{00a0}b"]);
+
+        let null_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![3])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+            ],
+        )
+        .unwrap();
+        session
+            .register_batches("tokenizer_null_input", schema, vec![vec![null_batch]])
+            .unwrap();
+        let null_relation = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                query: "SELECT id, sentence FROM tokenizer_null_input".into(),
+                ..Default::default()
+            })),
+        };
+        let null_query = session.plan_relation(&null_relation).await.unwrap();
+        let null_error = match session
+            .ml_transform_tokenizer(&null_query, Some(&params))
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("Spark Tokenizer should fail when the input is null"),
+        };
+        assert!(
+            null_error
+                .to_string()
+                .contains("Tokenizer input column contains null")
+        );
+    }
+
+    fn regex_tokenizer_test_params(
+        pattern: Option<&str>,
+        gaps: Option<bool>,
+        min_token_length: Option<i32>,
+        to_lowercase: Option<bool>,
+    ) -> proto::MlParams {
+        let mut params = std::collections::HashMap::from([
+            (
+                "inputCol".to_string(),
+                super::scalar_to_connect_literal(ScalarValue::Utf8(Some("sentence".into())))
+                    .unwrap(),
+            ),
+            (
+                "outputCol".to_string(),
+                super::scalar_to_connect_literal(ScalarValue::Utf8(Some("words".into()))).unwrap(),
+            ),
+        ]);
+        if let Some(pattern) = pattern {
+            params.insert(
+                "pattern".to_string(),
+                super::scalar_to_connect_literal(ScalarValue::Utf8(Some(pattern.into()))).unwrap(),
+            );
+        }
+        if let Some(gaps) = gaps {
+            params.insert(
+                "gaps".to_string(),
+                super::scalar_to_connect_literal(ScalarValue::Boolean(Some(gaps))).unwrap(),
+            );
+        }
+        if let Some(min_token_length) = min_token_length {
+            params.insert(
+                "minTokenLength".to_string(),
+                super::scalar_to_connect_literal(ScalarValue::Int32(Some(min_token_length)))
+                    .unwrap(),
+            );
+        }
+        if let Some(to_lowercase) = to_lowercase {
+            params.insert(
+                "toLowercase".to_string(),
+                super::scalar_to_connect_literal(ScalarValue::Boolean(Some(to_lowercase))).unwrap(),
+            );
+        }
+        proto::MlParams { params }
+    }
+
+    async fn collect_regex_tokenizer_rows(
+        query: &super::NativeQuery,
+    ) -> std::collections::BTreeMap<i32, Vec<String>> {
+        let partitions = query.collect_partitioned().await.unwrap();
+        assert!(partitions.len() > 1);
+        let mut rows = std::collections::BTreeMap::new();
+        for partition in partitions {
+            for batch in partition {
+                let ids = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap();
+                let words = batch
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<ListArray>()
+                    .unwrap();
+                for row in 0..batch.num_rows() {
+                    let values = words.value(row);
+                    let values = values.as_any().downcast_ref::<StringArray>().unwrap();
+                    rows.insert(
+                        ids.value(row),
+                        values
+                            .iter()
+                            .map(|value| value.unwrap().to_string())
+                            .collect(),
+                    );
+                }
+            }
+        }
+        rows
+    }
+
+    fn string_array_connect_literal(values: &[&str]) -> proto::expression::Literal {
+        proto::expression::Literal {
+            data_type: None,
+            literal_type: Some(proto::expression::literal::LiteralType::Array(
+                proto::expression::literal::Array {
+                    element_type: None,
+                    elements: values
+                        .iter()
+                        .map(|value| proto::expression::Literal {
+                            data_type: None,
+                            literal_type: Some(proto::expression::literal::LiteralType::String(
+                                (*value).to_string(),
+                            )),
+                        })
+                        .collect(),
+                },
+            )),
+        }
+    }
+
+    fn nullable_string_list_array(rows: &[Option<Vec<Option<&str>>>]) -> ListArray {
+        let mut offsets = vec![0_i32];
+        let mut flat: Vec<Option<String>> = Vec::new();
+        let mut validity = Vec::with_capacity(rows.len());
+        for row in rows {
+            match row {
+                None => validity.push(false),
+                Some(tokens) => {
+                    flat.extend(
+                        tokens
+                            .iter()
+                            .map(|token| token.map(|token| token.to_string())),
+                    );
+                    validity.push(true);
+                }
+            }
+            offsets.push(flat.len() as i32);
+        }
+        let values = Arc::new(StringArray::from(
+            flat.iter()
+                .map(|token| token.as_deref())
+                .collect::<Vec<_>>(),
+        ));
+        let validity = BooleanBuffer::from(validity);
+        let nulls = if validity.iter().all(|valid| valid) {
+            None
+        } else {
+            Some(NullBuffer::new(validity))
+        };
+        ListArray::new(
+            Arc::new(Field::new("item", DataType::Utf8, true)),
+            OffsetBuffer::new(ScalarBuffer::from(offsets)),
+            values,
+            nulls,
+        )
+    }
+
+    async fn collect_stop_words_rows(
+        query: &super::NativeQuery,
+        output_index: usize,
+    ) -> std::collections::BTreeMap<i32, Vec<Option<String>>> {
+        let partitions = query.collect_partitioned().await.unwrap();
+        assert!(partitions.len() > 1);
+        let mut rows = std::collections::BTreeMap::new();
+        for partition in partitions {
+            for batch in partition {
+                let ids = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap();
+                let output = batch
+                    .column(output_index)
+                    .as_any()
+                    .downcast_ref::<ListArray>()
+                    .unwrap();
+                for row in 0..batch.num_rows() {
+                    let tokens = output.value(row);
+                    let tokens = tokens.as_any().downcast_ref::<StringArray>().unwrap();
+                    rows.insert(
+                        ids.value(row),
+                        tokens
+                            .iter()
+                            .map(|token| token.map(str::to_owned))
+                            .collect(),
+                    );
+                }
+            }
+        }
+        rows
+    }
+
+    fn stop_words_scalar_test_params(
+        stop_words: Option<&[&str]>,
+        case_sensitive: Option<bool>,
+        locale: Option<&str>,
+    ) -> proto::MlParams {
+        let mut params = std::collections::HashMap::from([
+            (
+                "inputCol".to_string(),
+                super::scalar_to_connect_literal(ScalarValue::Utf8(Some("words".into()))).unwrap(),
+            ),
+            (
+                "outputCol".to_string(),
+                super::scalar_to_connect_literal(ScalarValue::Utf8(Some("filtered".into())))
+                    .unwrap(),
+            ),
+        ]);
+        if let Some(stop_words) = stop_words {
+            params.insert(
+                "stopWords".to_string(),
+                string_array_connect_literal(stop_words),
+            );
+        }
+        if let Some(case_sensitive) = case_sensitive {
+            params.insert(
+                "caseSensitive".to_string(),
+                super::scalar_to_connect_literal(ScalarValue::Boolean(Some(case_sensitive)))
+                    .unwrap(),
+            );
+        }
+        if let Some(locale) = locale {
+            params.insert(
+                "locale".to_string(),
+                super::scalar_to_connect_literal(ScalarValue::Utf8(Some(locale.into()))).unwrap(),
+            );
+        }
+        proto::MlParams { params }
+    }
+
+    #[tokio::test]
+    async fn regex_tokenizer_transform_is_partitioned_and_matches_spark_modes() {
+        let session = ConnectSession::new();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("sentence", DataType::Utf8, true),
+        ]));
+        let first = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2])),
+                Arc::new(StringArray::from(vec![
+                    Some("Spark  Rust\tEngine "),
+                    Some("aa---b-c"),
+                    Some("  leading  "),
+                ])),
+            ],
+        )
+        .unwrap();
+        let second = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![3, 4, 5])),
+                Arc::new(StringArray::from(vec![
+                    Some("A\u{00a0}B"),
+                    Some("😀a"),
+                    Some(""),
+                ])),
+            ],
+        )
+        .unwrap();
+        session
+            .register_batches(
+                "regex_tokenizer_input",
+                schema.clone(),
+                vec![vec![first], vec![second]],
+            )
+            .unwrap();
+        let relation = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                query: "SELECT id, sentence FROM regex_tokenizer_input".into(),
+                ..Default::default()
+            })),
+        };
+        let query = session.plan_relation(&relation).await.unwrap();
+        assert!(query.collect_partitioned().await.unwrap().len() > 1);
+
+        let default = session
+            .ml_transform_regex_tokenizer(
+                &query,
+                Some(&regex_tokenizer_test_params(None, None, None, None)),
+            )
+            .await
+            .unwrap();
+        let default_rows = collect_regex_tokenizer_rows(&default).await;
+        assert_eq!(default_rows[&0], ["spark", "rust", "engine"]);
+        assert_eq!(default_rows[&1], ["aa---b-c"]);
+        assert_eq!(default_rows[&2], ["leading"]);
+        assert_eq!(default_rows[&3], ["a\u{00a0}b"]);
+        assert_eq!(default_rows[&4], ["😀a"]);
+        assert!(default_rows[&5].is_empty());
+
+        let gaps = session
+            .ml_transform_regex_tokenizer(
+                &query,
+                Some(&regex_tokenizer_test_params(
+                    Some("[-]+"),
+                    Some(true),
+                    Some(2),
+                    None,
+                )),
+            )
+            .await
+            .unwrap();
+        let gaps_rows = collect_regex_tokenizer_rows(&gaps).await;
+        assert_eq!(gaps_rows[&0], ["spark  rust\tengine "]);
+        assert_eq!(gaps_rows[&1], ["aa"]);
+        assert_eq!(gaps_rows[&2], ["  leading  "]);
+        assert_eq!(gaps_rows[&3], ["a\u{00a0}b"]);
+        assert_eq!(gaps_rows[&4], ["😀a"]);
+        assert!(gaps_rows[&5].is_empty());
+
+        let matches = session
+            .ml_transform_regex_tokenizer(
+                &query,
+                Some(&regex_tokenizer_test_params(
+                    Some("[A-Za-z]+|😀"),
+                    Some(false),
+                    Some(2),
+                    Some(false),
+                )),
+            )
+            .await
+            .unwrap();
+        let matches_rows = collect_regex_tokenizer_rows(&matches).await;
+        assert_eq!(matches_rows[&0], ["Spark", "Rust", "Engine"]);
+        assert_eq!(matches_rows[&1], ["aa"]);
+        assert_eq!(matches_rows[&2], ["leading"]);
+        assert!(matches_rows[&3].is_empty());
+        assert_eq!(matches_rows[&4], ["😀"]);
+        assert!(matches_rows[&5].is_empty());
+
+        let null_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![6])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+            ],
+        )
+        .unwrap();
+        session
+            .register_batches("regex_tokenizer_null_input", schema, vec![vec![null_batch]])
+            .unwrap();
+        let null_relation = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                query: "SELECT id, sentence FROM regex_tokenizer_null_input".into(),
+                ..Default::default()
+            })),
+        };
+        let null_query = session.plan_relation(&null_relation).await.unwrap();
+        let null_error = match session
+            .ml_transform_regex_tokenizer(
+                &null_query,
+                Some(&regex_tokenizer_test_params(None, None, None, None)),
+            )
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("Spark RegexTokenizer should fail when the input is null"),
+        };
+        assert!(
+            null_error
+                .to_string()
+                .contains("RegexTokenizer input column contains null")
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_words_remover_transform_is_partitioned_and_matches_spark() {
+        let session = ConnectSession::new();
+        let item = Arc::new(Field::new("item", DataType::Utf8, true));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("words", DataType::List(item.clone()), true),
+            Field::new("other_words", DataType::List(item), true),
+        ]));
+        let first = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1])),
+                Arc::new(nullable_string_list_array(&[
+                    Some(vec![Some("The"), Some("quick"), Some("and"), None]),
+                    Some(vec![Some("I"), Some("İ"), Some("ı"), Some("i")]),
+                ])),
+                Arc::new(nullable_string_list_array(&[
+                    Some(vec![Some("the"), Some("spare")]),
+                    Some(vec![Some("on"), Some("field")]),
+                ])),
+            ],
+        )
+        .unwrap();
+        let second = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![2, 3])),
+                Arc::new(nullable_string_list_array(&[
+                    Some(vec![]),
+                    Some(vec![Some("Alpha"), Some("alpha"), Some("ALPHA")]),
+                ])),
+                Arc::new(nullable_string_list_array(&[
+                    Some(vec![Some("a")]),
+                    Some(vec![Some("and"), Some("green")]),
+                ])),
+            ],
+        )
+        .unwrap();
+        session
+            .register_batches(
+                "stop_words_input",
+                schema.clone(),
+                vec![vec![first], vec![second]],
+            )
+            .unwrap();
+        let relation = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                query: "SELECT id, words, other_words FROM stop_words_input".into(),
+                ..Default::default()
+            })),
+        };
+        let query = session.plan_relation(&relation).await.unwrap();
+        assert!(query.collect_partitioned().await.unwrap().len() > 1);
+
+        let default = session
+            .ml_transform_stop_words_remover(
+                &query,
+                Some(&stop_words_scalar_test_params(None, None, None)),
+            )
+            .await
+            .unwrap();
+        let default_rows = collect_stop_words_rows(&default, 3).await;
+        assert_eq!(default_rows[&0], [Some("quick".into()), None]);
+        assert_eq!(default_rows[&1], [Some("İ".into()), Some("ı".into())]);
+        assert!(default_rows[&2].is_empty());
+        assert_eq!(
+            default_rows[&3],
+            [
+                Some("Alpha".into()),
+                Some("alpha".into()),
+                Some("ALPHA".into())
+            ]
+        );
+
+        let case_sensitive = session
+            .ml_transform_stop_words_remover(
+                &query,
+                Some(&stop_words_scalar_test_params(
+                    Some(&["Alpha"]),
+                    Some(true),
+                    None,
+                )),
+            )
+            .await
+            .unwrap();
+        let case_rows = collect_stop_words_rows(&case_sensitive, 3).await;
+        assert_eq!(case_rows[&3], [Some("alpha".into()), Some("ALPHA".into())]);
+        assert_eq!(
+            case_rows[&0],
+            [
+                Some("The".into()),
+                Some("quick".into()),
+                Some("and".into()),
+                None,
+            ]
+        );
+
+        let turkish = session
+            .ml_transform_stop_words_remover(
+                &query,
+                Some(&stop_words_scalar_test_params(
+                    Some(&["i"]),
+                    Some(false),
+                    Some("tr"),
+                )),
+            )
+            .await
+            .unwrap();
+        let turkish_rows = collect_stop_words_rows(&turkish, 3).await;
+        assert_eq!(turkish_rows[&1], [Some("I".into()), Some("ı".into())]);
+
+        let multi_params = proto::MlParams {
+            params: std::collections::HashMap::from([
+                (
+                    "inputCols".to_string(),
+                    string_array_connect_literal(&["words", "other_words"]),
+                ),
+                (
+                    "outputCols".to_string(),
+                    string_array_connect_literal(&["filtered_words", "filtered_other"]),
+                ),
+            ]),
+        };
+        let multi = session
+            .ml_transform_stop_words_remover(&query, Some(&multi_params))
+            .await
+            .unwrap();
+        let multi_words = collect_stop_words_rows(&multi, 3).await;
+        let multi_other = collect_stop_words_rows(&multi, 4).await;
+        assert_eq!(multi_words[&0], [Some("quick".into()), None]);
+        assert_eq!(multi_other[&0], [Some("spare".into())]);
+        assert_eq!(multi_other[&1], [Some("field".into())]);
+        assert!(multi_words[&2].is_empty());
+        assert_eq!(multi_other[&3], [Some("green".into())]);
+
+        let null_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![4])),
+                Arc::new(nullable_string_list_array(&[None])),
+                Arc::new(nullable_string_list_array(&[Some(vec![Some("field")])])),
+            ],
+        )
+        .unwrap();
+        session
+            .register_batches("stop_words_null_array", schema, vec![vec![null_batch]])
+            .unwrap();
+        let null_relation = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                query: "SELECT id, words, other_words FROM stop_words_null_array".into(),
+                ..Default::default()
+            })),
+        };
+        let null_query = session.plan_relation(&null_relation).await.unwrap();
+        let null_error = match session
+            .ml_transform_stop_words_remover(
+                &null_query,
+                Some(&stop_words_scalar_test_params(None, None, None)),
+            )
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("Spark StopWordsRemover should fail for a null array"),
+        };
+        assert!(null_error.to_string().contains("contains null arrays"));
+    }
+
+    #[tokio::test]
+    async fn binarizer_multi_columns_reuse_inputs_and_validate_configuration() {
+        use proto::expression::literal::LiteralType as L;
+        let literal = |literal_type| proto::expression::Literal {
+            literal_type: Some(literal_type),
+            ..Default::default()
+        };
+        let strings = |values: Vec<&str>| {
+            literal(L::Array(proto::expression::literal::Array {
+                element_type: None,
+                elements: values
+                    .into_iter()
+                    .map(|value| literal(L::String(value.into())))
+                    .collect(),
+            }))
+        };
+        let numbers = |values: Vec<f64>| {
+            literal(L::Array(proto::expression::literal::Array {
+                element_type: None,
+                elements: values
+                    .into_iter()
+                    .map(|value| literal(L::Double(value)))
+                    .collect(),
+            }))
+        };
+        let session = ConnectSession::new();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("x", DataType::Float64, true),
+            Field::new("v", super::vector_udt_field_type(), true),
+        ]));
+        let first = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Float64Array::from(vec![Some(0.25)])),
+                super::dense_vector_udt_array(&[vec![-1., 0., 0.5, 1.]]),
+            ],
+        )
+        .unwrap();
+        let second = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Float64Array::from(vec![None])),
+                super::dense_vector_udt_array(&[vec![0.; 4]]),
+            ],
+        )
+        .unwrap();
+        session
+            .register_batches("binarizer_multi", schema, vec![vec![first], vec![second]])
+            .unwrap();
+        let query = session
+            .sql
+            .sql("SELECT * FROM binarizer_multi")
+            .await
+            .unwrap();
+        let params = proto::MlParams {
+            params: [
+                ("inputCols".into(), strings(vec!["x", "v", "x"])),
+                ("outputCols".into(), strings(vec!["a", "b", "c"])),
+                ("thresholds".into(), numbers(vec![-0.5, -0.5, 0.5])),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let output = session
+            .ml_transform_binarizer_multi(&query, Some(&params))
+            .unwrap();
+        let metadata = super::super::arrow_metadata_to_connect(
+            output
+                .arrow_schema()
+                .field_with_name("a")
+                .unwrap()
+                .metadata(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&metadata).unwrap(),
+            serde_json::json!({"ml_attr":{"type":"binary"}})
+        );
+        let partitions = output.collect_partitioned().await.unwrap();
+        assert!(partitions.len() > 1);
+        let mut scalars = Vec::new();
+        let mut vectors = Vec::new();
+        for partition in partitions {
+            for batch in partition {
+                let schema = batch.schema();
+                let a = batch
+                    .column(schema.index_of("a").unwrap())
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap();
+                let c = batch
+                    .column(schema.index_of("c").unwrap())
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap();
+                let index = schema.index_of("b").unwrap();
+                for row in 0..batch.num_rows() {
+                    scalars.push((a.value(row), c.value(row)));
+                    vectors.push(
+                        super::arrow_row_to_ml_vector(batch.column(index), row)
+                            .unwrap()
+                            .to_dense(),
+                    );
+                }
+            }
+        }
+        assert_eq!(scalars, vec![(1., 0.), (0., 0.)]);
+        assert_eq!(vectors, vec![vec![0., 1., 1., 1.], vec![1.; 4]]);
+        let mut invalid = params.clone();
+        invalid
+            .params
+            .insert("threshold".into(), literal(L::Double(0.)));
+        assert!(
+            session
+                .ml_transform_binarizer_multi(&query, Some(&invalid))
+                .is_err()
+        );
+        let mut invalid = params.clone();
+        invalid
+            .params
+            .insert("outputCols".into(), strings(vec!["a", "a", "c"]));
+        assert!(
+            session
+                .ml_transform_binarizer_multi(&query, Some(&invalid))
+                .is_err()
+        );
+        let empty = proto::MlParams {
+            params: [
+                ("inputCols".into(), strings(vec![])),
+                ("outputCols".into(), strings(vec![])),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        assert_eq!(
+            session
+                .ml_transform_binarizer_multi(&query, Some(&empty))
+                .unwrap()
+                .arrow_schema(),
+            query.arrow_schema()
+        );
+    }
+
+    #[tokio::test]
+    async fn binarizer_vector_transform_keeps_partitions_and_implicit_zeros() {
+        let session=ConnectSession::new();
+        let schema=Arc::new(Schema::new(vec![Field::new("input",super::vector_udt_field_type(),true)]));
+        let first=RecordBatch::try_new(schema.clone(),vec![super::dense_vector_udt_array(&[vec![-1.0,0.0,0.5,1.0]])]).unwrap();
+        let second=RecordBatch::try_new(schema.clone(),vec![super::dense_vector_udt_array(&[vec![0.0;4]])]).unwrap();
+        session.register_batches("binarizer_vectors",schema,vec![vec![first],vec![second]]).unwrap();
+        let query=session.sql.sql("SELECT * FROM binarizer_vectors").await.unwrap();
+        let params=proto::MlParams{params:[("threshold".into(),super::scalar_to_connect_literal(ScalarValue::Float64(Some(-0.5))).unwrap())].into_iter().collect()};
+        let output=session.ml_transform_binarizer_vector(&query,Some(&params)).unwrap();
+        let partitions=output.collect_partitioned().await.unwrap();assert!(partitions.len()>1);
+        let mut values=Vec::new();for partition in partitions {for batch in partition {
+            let index=batch.schema().index_of("output").unwrap();for row in 0..batch.num_rows(){values.push(super::arrow_row_to_ml_vector(batch.column(index),row).unwrap().to_dense());}
+        }}
+        assert_eq!(values,vec![vec![0.0,1.0,1.0,1.0],vec![1.0;4]]);
+        let nan=proto::MlParams{params:[("threshold".into(),super::scalar_to_connect_literal(ScalarValue::Float64(Some(f64::NAN))).unwrap())].into_iter().collect()};
+        assert!(session.ml_transform_binarizer_vector(&query,Some(&nan)).is_err());
+    }
+
+    #[tokio::test]
+    async fn vector_slicer_resolves_names_and_keeps_partitioned_metadata() {
+        use proto::expression::literal::LiteralType as L;
+        let literal=|literal_type|proto::expression::Literal{literal_type:Some(literal_type),..Default::default()};
+        let array=|elements|literal(L::Array(proto::expression::literal::Array{element_type:None,elements}));
+        let metadata=serde_json::json!({"ml_attr":{"num_attrs":3,"attrs":{"numeric":[{"idx":0,"name":"a"},{"idx":1,"name":"b"},{"idx":2,"name":"c"}]}}}).to_string();
+        let field=Field::new("features",super::vector_udt_field_type(),true).with_metadata(super::super::connect_metadata_to_arrow(Some(&metadata)).unwrap());
+        let schema=Arc::new(Schema::new(vec![field]));
+        let first=RecordBatch::try_new(schema.clone(),vec![super::dense_vector_udt_array(&[vec![1.,2.,3.]])]).unwrap();
+        let second=RecordBatch::try_new(schema.clone(),vec![super::dense_vector_udt_array(&[vec![0.,4.,5.]])]).unwrap();
+        let session=ConnectSession::new();
+        session.register_batches("slicer_vectors",schema,vec![vec![first],vec![second]]).unwrap();
+        let query=session.sql.sql("SELECT * FROM slicer_vectors").await.unwrap();
+        let params=proto::MlParams{params:[("inputCol".into(),literal(L::String("features".into()))),("outputCol".into(),literal(L::String("scaled".into()))),("indices".into(),array(vec![literal(L::Integer(2))])),("names".into(),array(vec![literal(L::String("a".into()))]))].into_iter().collect()};
+        let output=session.ml_transform_vector_slicer(&query,Some(&params)).unwrap();
+        let schema=output.arrow_schema();
+        let meta=super::super::arrow_metadata_to_connect(schema.field_with_name("scaled").unwrap().metadata()).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&meta).unwrap(),serde_json::json!({"ml_attr":{"num_attrs":2,"attrs":{"numeric":[{"idx":0,"name":"c"},{"idx":1,"name":"a"}]}}}));
+        let partitions=output.collect_partitioned().await.unwrap();assert!(partitions.len()>1);
+        let mut values=Vec::new();for partition in partitions {for batch in partition {
+            let index=batch.schema().index_of("scaled").unwrap();for row in 0..batch.num_rows(){values.push(super::arrow_row_to_ml_vector(batch.column(index),row).unwrap().to_dense());}
+        }}
+        assert_eq!(values,vec![vec![3.,1.],vec![5.,0.]]);
+        let mut invalid=params.clone();invalid.params.insert("names".into(),array(vec![literal(L::String("unknown".into()))]));
+        assert!(session.ml_transform_vector_slicer(&query,Some(&invalid)).is_err());
+    }
+
+    #[tokio::test]
+    async fn polynomial_transform_preserves_partitions_and_rejects_invalid_degree() {
+        let session=ConnectSession::new();
+        let schema=Arc::new(Schema::new(vec![Field::new("input",super::vector_udt_field_type(),true)]));
+        let first=RecordBatch::try_new(schema.clone(),vec![super::dense_vector_udt_array(&[vec![2.0,3.0]])]).unwrap();
+        let second=RecordBatch::try_new(schema.clone(),vec![super::dense_vector_udt_array(&[vec![0.0,0.0]])]).unwrap();
+        session.register_batches("poly_vectors",schema,vec![vec![first],vec![second]]).unwrap();
+        let query=session.sql.sql("SELECT * FROM poly_vectors").await.unwrap();
+        let output=session.ml_transform_polynomial_expansion(&query,None).unwrap();
+        let partitions=output.collect_partitioned().await.unwrap();
+        assert!(partitions.len()>1);
+        let mut values=Vec::new();
+        for partition in partitions {for batch in partition {
+            let index=batch.schema().index_of("output").unwrap();
+            for row in 0..batch.num_rows() {values.push(super::arrow_row_to_ml_vector(batch.column(index),row).unwrap().to_dense());}
+        }}
+        assert_eq!(values,vec![vec![2.0,4.0,3.0,6.0,9.0],vec![0.0;5]]);
+        for degree in [-1,0] {
+            let params=proto::MlParams {params:[("degree".into(),super::scalar_to_connect_literal(ScalarValue::Int32(Some(degree))).unwrap())].into_iter().collect()};
+            assert!(session.ml_transform_polynomial_expansion(&query,Some(&params)).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn dct_transform_is_partitioned_and_matches_constant_vector() {
+        let session=ConnectSession::new();
+        let schema=Arc::new(Schema::new(vec![Field::new("input",super::vector_udt_field_type(),true)]));
+        let first=RecordBatch::try_new(schema.clone(),vec![super::dense_vector_udt_array(&[vec![1.0;4]])]).unwrap();
+        let second=RecordBatch::try_new(schema.clone(),vec![super::dense_vector_udt_array(&[vec![0.0;4]])]).unwrap();
+        session.register_batches("dct_vectors",schema,vec![vec![first],vec![second]]).unwrap();
+        let query=session.sql.sql("SELECT * FROM dct_vectors").await.unwrap();
+        let output=session.ml_transform_dct(&query,None).unwrap();
+        let partitions=output.collect_partitioned().await.unwrap();
+        assert!(partitions.len()>1);
+        let mut values=Vec::new();
+        for partition in partitions {for batch in partition {
+            let index=batch.schema().index_of("output").unwrap();
+            for row in 0..batch.num_rows() {
+                let vector=super::arrow_row_to_ml_vector(batch.column(index),row).unwrap();
+                assert!(matches!(vector,engine_ml::MlVector::Dense(_)));
+                values.push(vector.to_dense());
+            }
+        }}
+        assert_eq!(values.len(),2);
+        assert!((values[0][0]-2.0).abs()<1e-12);
+        assert!(values[0][1..].iter().all(|value|value.abs()<1e-12));
+        assert_eq!(values[1],vec![0.0;4]);
+    }
+
+    #[tokio::test]
+    async fn elementwise_product_decodes_vector_param_and_runs_partitioned() {
+        use proto::expression::literal::LiteralType as L;
+        let literal = |literal_type| proto::expression::Literal { literal_type: Some(literal_type), ..Default::default() };
+        let weights = literal(L::Struct(proto::expression::literal::Struct {
+            struct_type: None,
+            elements: vec![literal(L::Byte(0)), literal(L::Integer(2)),
+                literal(L::Array(proto::expression::literal::Array { element_type: None,elements:vec![literal(L::Integer(1))] })),
+                literal(L::Array(proto::expression::literal::Array { element_type: None,elements:vec![literal(L::Double(-2.0))] }))],
+        }));
+        let params = proto::MlParams { params: [("inputCol".into(),literal(L::String("features".into()))),("outputCol".into(),literal(L::String("scaled".into()))),("scalingVec".into(),weights)].into_iter().collect() };
+        let model = super::param_ml_vector(Some(&params),"scalingVec").unwrap();
+        assert!(matches!(model,engine_ml::MlVector::Sparse(_)));
+        assert_eq!(model.to_dense(),vec![0.0,-2.0]);
+        let session = ConnectSession::new();
+        let schema = Arc::new(Schema::new(vec![Field::new("features",super::vector_udt_field_type(),true)]));
+        let first=RecordBatch::try_new(schema.clone(),vec![super::dense_vector_udt_array(&[vec![3.0,4.0]])]).unwrap();
+        let second=RecordBatch::try_new(schema.clone(),vec![super::dense_vector_udt_array(&[vec![-3.0,0.0]])]).unwrap();
+        session.register_batches("elementwise_vectors",schema,vec![vec![first],vec![second]]).unwrap();
+        let query=session.sql.sql("SELECT * FROM elementwise_vectors").await.unwrap();
+        let output=session.ml_transform_elementwise_product(&query,Some(&params)).unwrap();
+        let partitions=output.collect_partitioned().await.unwrap();
+        assert!(partitions.len()>1);
+        let mut values=Vec::new();
+        for partition in partitions { for batch in partition {
+            let index=batch.schema().index_of("scaled").unwrap();
+            for row in 0..batch.num_rows() {values.push(super::arrow_row_to_ml_vector(batch.column(index),row).unwrap().to_dense());}
+        }}
+        assert_eq!(values,vec![vec![0.0,-8.0],vec![-0.0,-0.0]]);
+        let mut missing=params.clone(); missing.params.remove("scalingVec");
+        assert!(session.ml_transform_elementwise_product(&query,Some(&missing)).is_err());
+    }
+
+    #[tokio::test]
+    async fn normalizer_transform_is_partitioned_and_validates_p() {
+        let session = ConnectSession::new();
+        let schema = Arc::new(Schema::new(vec![Field::new("input", super::vector_udt_field_type(), true)]));
+        let first = RecordBatch::try_new(schema.clone(), vec![super::dense_vector_udt_array(&[vec![3.0,4.0], vec![0.0,0.0]])]).unwrap();
+        let second = RecordBatch::try_new(schema.clone(), vec![super::dense_vector_udt_array(&[vec![-3.0,4.0]])]).unwrap();
+        session.register_batches("normalizer_vectors", schema, vec![vec![first],vec![second]]).unwrap();
+        let query = session.sql.sql("SELECT * FROM normalizer_vectors").await.unwrap();
+        let output = session.ml_transform_normalizer(&query, None).unwrap();
+        let partitions = output.collect_partitioned().await.unwrap();
+        assert!(partitions.len() > 1);
+        let mut values = Vec::new();
+        for partition in partitions {
+            for batch in partition {
+                let index = batch.schema().index_of("output").unwrap();
+                for row in 0..batch.num_rows() { values.push(super::arrow_row_to_ml_vector(batch.column(index),row).unwrap().to_dense()); }
+            }
+        }
+        assert_eq!(values,vec![vec![0.6,0.8],vec![0.0,0.0],vec![-0.6,0.8]]);
+        let params = proto::MlParams { params: [("p".into(),super::scalar_to_connect_literal(ScalarValue::Float64(Some(0.5))).unwrap())].into_iter().collect() };
+        assert!(session.ml_transform_normalizer(&query,Some(&params)).is_err());
+    }
+
+    #[tokio::test]
+    async fn hashing_tf_transform_keeps_partitions_and_null_terms() {
+        let session = ConnectSession::new();
+        let item = Arc::new(Field::new("item", DataType::Utf8, true));
+        let schema = Arc::new(Schema::new(vec![Field::new("words", DataType::List(item), true)]));
+        let first = RecordBatch::try_new(schema.clone(), vec![Arc::new(nullable_string_list_array(&[Some(vec![Some("a"), Some("a"), None]), Some(vec![])]))]).unwrap();
+        let second = RecordBatch::try_new(schema.clone(), vec![Arc::new(nullable_string_list_array(&[Some(vec![Some("rust"), Some("é")])]))]).unwrap();
+        session.register_batches("hashing_words", schema, vec![vec![first], vec![second]]).unwrap();
+        let query = session.sql.sql("SELECT * FROM hashing_words").await.unwrap();
+        let params = proto::MlParams { params: [
+            ("numFeatures".to_string(), super::scalar_to_connect_literal(ScalarValue::Int32(Some(1))).unwrap())
+        ].into_iter().collect() };
+        let output = session.ml_transform_hashing_tf(&query, Some(&params)).unwrap();
+        let partitions = output.collect_partitioned().await.unwrap();
+        assert!(partitions.len() > 1);
+        let mut actual = Vec::new();
+        for partition in partitions {
+            for batch in partition {
+                let output_index = batch.schema().index_of("featuresTF").unwrap();
+                for row in 0..batch.num_rows() {
+                    actual.push(super::arrow_row_to_ml_vector(batch.column(output_index), row).unwrap().to_dense());
+                }
+            }
+        }
+        assert_eq!(actual, vec![vec![3.0], vec![0.0], vec![2.0]]);
+    }
+
+    #[tokio::test]
+    async fn ngram_transform_is_partitioned_and_matches_spark_windows() {
+        let session = ConnectSession::new();
+        let item = Arc::new(Field::new("item", DataType::Utf8, true));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("words", DataType::List(item.clone()), true),
+        ]));
+        let first = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2])),
+                Arc::new(nullable_string_list_array(&[
+                    Some(vec![Some("Spark"), Some("Rust"), Some("Engine")]),
+                    Some(vec![Some("only")]),
+                    Some(vec![]),
+                ])),
+            ],
+        )
+        .unwrap();
+        let second = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![3, 4])),
+                Arc::new(nullable_string_list_array(&[
+                    Some(vec![Some("x"), None, Some("y"), Some("z")]),
+                    Some(vec![Some("😀"), Some("a"), Some("b")]),
+                ])),
+            ],
+        )
+        .unwrap();
+        session
+            .register_batches(
+                "ngram_input",
+                schema.clone(),
+                vec![vec![first], vec![second]],
+            )
+            .unwrap();
+        let relation = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                query: "SELECT id, words FROM ngram_input".into(),
+                ..Default::default()
+            })),
+        };
+        let query = session.plan_relation(&relation).await.unwrap();
+        assert!(query.collect_partitioned().await.unwrap().len() > 1);
+        let params = |n: Option<i32>| {
+            let mut values = std::collections::HashMap::from([
+                (
+                    "inputCol".to_string(),
+                    super::scalar_to_connect_literal(ScalarValue::Utf8(Some("words".into())))
+                        .unwrap(),
+                ),
+                (
+                    "outputCol".to_string(),
+                    super::scalar_to_connect_literal(ScalarValue::Utf8(Some("ngrams".into())))
+                        .unwrap(),
+                ),
+            ]);
+            if let Some(n) = n {
+                values.insert(
+                    "n".to_string(),
+                    super::scalar_to_connect_literal(ScalarValue::Int32(Some(n))).unwrap(),
+                );
+            }
+            proto::MlParams { params: values }
+        };
+
+        let default = session
+            .ml_transform_ngram(&query, Some(&params(None)))
+            .await
+            .unwrap();
+        let default_rows = collect_stop_words_rows(&default, 2).await;
+        assert_eq!(
+            default_rows[&0],
+            [Some("Spark Rust".into()), Some("Rust Engine".into())]
+        );
+        assert!(default_rows[&1].is_empty());
+        assert!(default_rows[&2].is_empty());
+        assert_eq!(
+            default_rows[&3],
+            [
+                Some("x null".into()),
+                Some("null y".into()),
+                Some("y z".into())
+            ]
+        );
+        assert_eq!(default_rows[&4], [Some("😀 a".into()), Some("a b".into())]);
+
+        let unigram = session
+            .ml_transform_ngram(&query, Some(&params(Some(1))))
+            .await
+            .unwrap();
+        let unigram_rows = collect_stop_words_rows(&unigram, 2).await;
+        assert_eq!(
+            unigram_rows[&3],
+            [
+                Some("x".into()),
+                Some("null".into()),
+                Some("y".into()),
+                Some("z".into()),
+            ]
+        );
+
+        let trigram = session
+            .ml_transform_ngram(&query, Some(&params(Some(3))))
+            .await
+            .unwrap();
+        let trigram_rows = collect_stop_words_rows(&trigram, 2).await;
+        assert_eq!(
+            trigram_rows[&3],
+            [Some("x null y".into()), Some("null y z".into())]
+        );
+
+        let zero = session
+            .ml_transform_ngram(&query, Some(&params(Some(0))))
+            .await
+            .unwrap();
+        let zero_error = match zero.collect_partitioned().await {
+            Err(error) => error,
+            Ok(_) => panic!("Spark NGram must fail when n is zero"),
+        };
+        assert!(zero_error.to_string().contains("at least 1"));
+
+        let null_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![5])),
+                Arc::new(nullable_string_list_array(&[None])),
+            ],
+        )
+        .unwrap();
+        session
+            .register_batches("ngram_null_array", schema, vec![vec![null_batch]])
+            .unwrap();
+        let null_relation = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                query: "SELECT id, words FROM ngram_null_array".into(),
+                ..Default::default()
+            })),
+        };
+        let null_query = session.plan_relation(&null_relation).await.unwrap();
+        let null_error = match session
+            .ml_transform_ngram(&null_query, Some(&params(None)))
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("Spark NGram should fail for a null input array"),
+        };
+        assert!(null_error.to_string().contains("contains null arrays"));
+    }
+
+    #[tokio::test]
+    async fn count_vectorizer_distributed_statistics_reject_null_tokens() {
+        let session = ConnectSession::new();
+        let element = Arc::new(Field::new("element", DataType::Utf8, true));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "words",
+            DataType::List(element.clone()),
+            false,
+        )]));
+        let array = ListArray::new(
+            element,
+            OffsetBuffer::new(ScalarBuffer::from(vec![0_i32, 2])),
+            Arc::new(StringArray::from(vec![Some("spark"), None])),
+            None,
+        );
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(array)]).unwrap();
+        session
+            .register_batches("training_words_with_null_token", schema, vec![vec![batch]])
+            .unwrap();
+        let dataset = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                query: "SELECT words FROM training_words_with_null_token".into(),
+                ..Default::default()
+            })),
+        };
+        let query = session.plan_relation(&dataset).await.unwrap();
+        let error = super::distributed_count_vectorizer_statistics(&session.sql, &query, "words")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("null token"));
+    }
+
+    #[test]
+    fn count_vectorizer_document_extraction_rejects_null_arrays() {
+        let element = Arc::new(Field::new("element", DataType::Utf8, true));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "words",
+            DataType::List(element.clone()),
+            true,
+        )]));
+        let array = ListArray::new(
+            element,
+            OffsetBuffer::new(ScalarBuffer::from(vec![0_i32, 1, 1])),
+            Arc::new(StringArray::from(vec![Some("spark")])),
+            Some(datafusion::arrow::buffer::NullBuffer::new(
+                datafusion::arrow::buffer::BooleanBuffer::from(vec![true, false]),
+            )),
+        );
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(array)]).unwrap();
+        let error =
+            super::extract_count_vectorizer_documents(&schema, &[batch], "words").unwrap_err();
+        assert!(error.to_string().contains("null document array"));
+    }
+
+    #[test]
+    fn count_vectorizer_model_fetch_returns_vocabulary() {
+        let session = ConnectSession::new();
+        session.ml_models.write().unwrap().insert(
+            "count_vectorizer_fetch_test".into(),
+            FittedMlModel::CountVectorizer(
+                CountVectorizerModel::new(vec![
+                    "common".into(),
+                    "dominant".into(),
+                    "second".into(),
+                ])
+                .unwrap(),
+            ),
+        );
+
+        let result = session
+            .ml_fetch(&proto::Fetch {
+                obj_ref: Some(proto::ObjectRef {
+                    id: "count_vectorizer_fetch_test".into(),
+                }),
+                methods: vec![proto::fetch::Method {
+                    method: "vocabulary".into(),
+                    args: Vec::new(),
+                }],
+            })
+            .unwrap();
+        let Some(proto::ml_command_result::ResultType::Param(value)) = result.result_type else {
+            panic!("vocabulary fetch should return a literal parameter");
+        };
+        let Some(proto::expression::literal::LiteralType::Array(array)) = value.literal_type else {
+            panic!("vocabulary fetch should return an array literal");
+        };
+        assert_eq!(
+            array
+                .elements
+                .into_iter()
+                .map(|value| match value.literal_type {
+                    Some(proto::expression::literal::LiteralType::String(value)) => value,
+                    other => panic!("vocabulary elements should be strings, got {other:?}"),
+                })
+                .collect::<Vec<_>>(),
+            ["common", "dominant", "second"]
+        );
+    }
+
+    #[test]
+    fn string_indexer_model_fetch_returns_labels_as_array() {
+        let session = ConnectSession::new();
+        let model = super::StringIndexer::new("input", "indexed")
+            .unwrap()
+            .fit(&[Some("b".into()), Some("a".into()), Some("a".into())]);
+        session.ml_models.write().unwrap().insert(
+            "string_indexer_fetch_test".into(),
+            FittedMlModel::StringIndexer(model),
+        );
+
+        let result = session
+            .ml_fetch(&proto::Fetch {
+                obj_ref: Some(proto::ObjectRef {
+                    id: "string_indexer_fetch_test".into(),
+                }),
+                methods: vec![proto::fetch::Method {
+                    method: "labels".into(),
+                    args: Vec::new(),
+                }],
+            })
+            .unwrap();
+        let Some(proto::ml_command_result::ResultType::Param(value)) = result.result_type else {
+            panic!("labels fetch should return a literal parameter");
+        };
+        let Some(proto::expression::literal::LiteralType::Array(array)) = value.literal_type else {
+            panic!("labels fetch should return an array literal");
+        };
+        let labels = array
+            .elements
+            .into_iter()
+            .map(|value| match value.literal_type {
+                Some(proto::expression::literal::LiteralType::String(value)) => value,
+                other => panic!("label elements should be strings, got {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(labels, ["a", "b"]);
+    }
+
+    #[test]
+    fn quantile_discretizer_fetch_returns_splits_as_double_array() {
+        let session = ConnectSession::new();
+        let model = super::QuantileDiscretizer::new()
+            .with_num_buckets(5)
+            .unwrap()
+            .fit_from_quantiles(&[19.0, 39.0, 59.0, 79.0])
+            .unwrap();
+        session.ml_models.write().unwrap().insert(
+            "quantile_discretizer_fetch_test".into(),
+            FittedMlModel::QuantileDiscretizer(model),
+        );
+
+        let result = session
+            .ml_fetch(&proto::Fetch {
+                obj_ref: Some(proto::ObjectRef {
+                    id: "quantile_discretizer_fetch_test".into(),
+                }),
+                methods: vec![proto::fetch::Method {
+                    method: "getSplits".into(),
+                    args: Vec::new(),
+                }],
+            })
+            .unwrap();
+        let Some(proto::ml_command_result::ResultType::Param(value)) = result.result_type else {
+            panic!("getSplits fetch should return a literal parameter");
+        };
+        let Some(proto::expression::literal::LiteralType::Array(array)) = value.literal_type else {
+            panic!("getSplits fetch should return an array literal");
+        };
+        let splits = array
+            .elements
+            .into_iter()
+            .map(|value| match value.literal_type {
+                Some(proto::expression::literal::LiteralType::Double(value)) => value,
+                other => panic!("split elements should be doubles, got {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            splits,
+            [f64::NEG_INFINITY, 19.0, 39.0, 59.0, 79.0, f64::INFINITY]
+        );
+    }
+
+    #[test]
+    fn double_list_parameter_accepts_connect_array_literals() {
+        let params = proto::MlParams {
+            params: std::collections::HashMap::from([(
+                "splits".to_string(),
+                proto::expression::Literal {
+                    data_type: None,
+                    literal_type: Some(proto::expression::literal::LiteralType::Array(
+                        proto::expression::literal::Array {
+                            element_type: None,
+                            elements: [f64::NEG_INFINITY, 1.0, f64::INFINITY]
+                                .into_iter()
+                                .map(|value| proto::expression::Literal {
+                                    data_type: None,
+                                    literal_type: Some(
+                                        proto::expression::literal::LiteralType::Double(value),
+                                    ),
+                                })
+                                .collect(),
+                        },
+                    )),
+                },
+            )]),
+        };
+        assert_eq!(
+            super::param_double_list(Some(&params), "splits"),
+            Some(vec![f64::NEG_INFINITY, 1.0, f64::INFINITY])
+        );
+    }
+
+    #[test]
+    fn optional_double_extraction_preserves_nullable_float_values() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Float64,
+            true,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Float64Array::from(vec![
+                Some(1.5),
+                None,
+                Some(f64::NAN),
+            ]))],
+        )
+        .unwrap();
+        let values = super::extract_optional_doubles(&schema, &[batch], "value").unwrap();
+        assert_eq!(values[0], Some(1.5));
+        assert_eq!(values[1], None);
+        assert!(values[2].unwrap().is_nan());
+    }
+
+    #[test]
+    fn string_list_extraction_rejects_null_tokens() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "words",
+            DataType::List(Arc::new(Field::new("element", DataType::Utf8, true))),
+            false,
+        )]));
+        let array = ListArray::new(
+            Arc::new(Field::new("element", DataType::Utf8, true)),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0_i32, 2])),
+            Arc::new(StringArray::from(vec![Some("spark"), None])),
+            None,
+        );
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(array)]).unwrap();
+        let error = super::extract_string_list_col(&schema, &[batch], "words").unwrap_err();
+        assert!(error.to_string().contains("null token"));
+    }
 }

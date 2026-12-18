@@ -68,7 +68,10 @@ async fn cast_and_case_follow_spark_ansi_rules() {
             "timestamp",
         ),
         ("SELECT typeof(if(true, 1, '2'))", "bigint"),
-        ("SELECT CAST(slice(array(1, 2, 3), '2', '1') AS STRING)", "[2]"),
+        (
+            "SELECT CAST(slice(array(1, 2, 3), '2', '1') AS STRING)",
+            "[2]",
+        ),
         ("SELECT typeof(ifnull(1, '2'))", "bigint"),
         (
             "SELECT typeof(if(true, DATE'2020-01-01', TIMESTAMP'2020-01-01 01:00:00'))",
@@ -207,7 +210,13 @@ async fn derived_table_keeps_its_order_like_spark() {
 #[tokio::test]
 async fn offset_and_rank_windows_reject_custom_frames_like_spark() {
     let over = "OVER (ORDER BY v ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)";
-    for function in ["lag(v)", "lead(v, 2)", "ntile(2)", "cume_dist()", "percent_rank()"] {
+    for function in [
+        "lag(v)",
+        "lead(v, 2)",
+        "ntile(2)",
+        "cume_dist()",
+        "percent_rank()",
+    ] {
         let sql = format!("SELECT {function} {over} FROM VALUES (1), (2) AS t(v)");
         assert!(value(&sql).await.is_err(), "{sql} must fail like Spark");
     }
@@ -226,15 +235,30 @@ async fn generators_and_inputs_match_spark() {
             r#"SELECT c1 FROM (SELECT json_tuple('{"a":1,"b":{"x":1.50,"y":1e2}}', 'a', 'b'))"#,
             r#"{"x":1.5,"y":100.0}"#,
         ),
-        ("SELECT count(*) FROM (SELECT inline_outer(CAST(NULL AS ARRAY<STRUCT<a:INT>>)))", "1"),
+        (
+            "SELECT count(*) FROM (SELECT inline_outer(CAST(NULL AS ARRAY<STRUCT<a:INT>>)))",
+            "1",
+        ),
         (
             "SELECT CAST(session_window(TIMESTAMP'2020-01-02 00:00:00', '5 minutes').end AS STRING)",
             "2020-01-02 00:05:00",
         ),
-        ("SELECT count(*) FROM (SELECT session_window(NULL, NULL))", "0"),
-        ("SELECT CAST(try_make_timestamp(DATE'2020-01-02') AS STRING)", "2020-01-02 00:00:00"),
-        ("SELECT coalesce(CAST(unix_nanos(NULL) AS STRING), 'null')", "null"),
-        ("SELECT coalesce(CAST(time_bucket(NULL, NULL) AS STRING), 'null')", "null"),
+        (
+            "SELECT count(*) FROM (SELECT session_window(NULL, NULL))",
+            "0",
+        ),
+        (
+            "SELECT CAST(try_make_timestamp(DATE'2020-01-02') AS STRING)",
+            "2020-01-02 00:00:00",
+        ),
+        (
+            "SELECT coalesce(CAST(unix_nanos(NULL) AS STRING), 'null')",
+            "null",
+        ),
+        (
+            "SELECT coalesce(CAST(time_bucket(NULL, NULL) AS STRING), 'null')",
+            "null",
+        ),
     ] {
         assert_eq!(value(sql).await.as_deref(), Ok(expected), "{sql}");
     }
@@ -271,10 +295,19 @@ async fn columns(sql: &str) -> Vec<String> {
 #[tokio::test]
 async fn generator_columns_are_named_like_spark() {
     for (sql, expected) in [
-        (r#"SELECT json_tuple('{"a":1}', 'a', 'b')"#, vec!["c0", "c1"]),
-        (r#"SELECT json_tuple('{"a":1}', 'a', 'b') AS (x, y)"#, vec!["x", "y"]),
+        (
+            r#"SELECT json_tuple('{"a":1}', 'a', 'b')"#,
+            vec!["c0", "c1"],
+        ),
+        (
+            r#"SELECT json_tuple('{"a":1}', 'a', 'b') AS (x, y)"#,
+            vec!["x", "y"],
+        ),
         ("SELECT stack(2, 1, 'a', 2, 'b')", vec!["col0", "col1"]),
-        ("SELECT inline(array(named_struct('a', 1, 'b', 'x')))", vec!["a", "b"]),
+        (
+            "SELECT inline(array(named_struct('a', 1, 'b', 'x')))",
+            vec!["a", "b"],
+        ),
         ("SELECT * FROM explode(array(1, 2))", vec!["col"]),
         ("SELECT * FROM range(3)", vec!["id"]),
         (

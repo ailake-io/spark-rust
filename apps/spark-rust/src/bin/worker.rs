@@ -5,7 +5,7 @@
 //! SPARK_RUST_MASTER (a comma-separated list for standby masters). Set the
 //! SPARK_RUST_CLUSTER_TLS_* variables before binding beyond loopback.
 
-use engine_cluster::{run_worker, WorkerOptions};
+use engine_cluster::{WorkerOptions, run_worker};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Deeply nested Spark plans recurse past tokio's default 2 MiB stacks.
@@ -29,7 +29,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
          \x20             [--work-dir DIR] [--log-port PORT+2]\n\
          MASTER is host:port or sr://host:port (several, comma-separated, for standby masters);\n\
          it also comes from SPARK_RUST_MASTER. SPARK_RUST_TOKEN and SPARK_RUST_CLUSTER_TLS_* as on the master.",
-        &["--port", "--cores", "--host", "--bind", "--work-dir", "--log-port"],
+        &[
+            "--port",
+            "--cores",
+            "--host",
+            "--bind",
+            "--work-dir",
+            "--log-port",
+        ],
         1,
     ) {
         return Ok(());
@@ -65,7 +72,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         None => options.port.saturating_add(2),
     };
     let log_addr: std::net::SocketAddr = format!("{}:{log_port}", options.bind_host).parse()?;
-    let token = std::env::var("SPARK_RUST_TOKEN").ok().filter(|t| !t.is_empty());
+    let token = std::env::var("SPARK_RUST_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty());
     tokio::spawn(async move {
         let served = match engine_platform::worker_logs::ClusterTls::from_env() {
             Ok(tls) => engine_platform::worker_logs::serve(log_addr, token, tls).await,
@@ -75,7 +84,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("worker logs not served on {log_addr}: {error}");
         }
     });
-    println!("spark-rust worker for {} on port {}", options.master, options.port);
+    println!(
+        "spark-rust worker for {} on port {}",
+        options.master, options.port
+    );
     run_worker(options).await?;
     Ok(())
 }
@@ -93,7 +105,9 @@ fn check_args(args: &[String], usage: &str, flags: &[&str], positionals: usize) 
         let arg = &args[i];
         let error = if flags.contains(&arg.as_str()) {
             i += 1;
-            args.get(i).is_none().then(|| format!("{arg} needs a value"))
+            args.get(i)
+                .is_none()
+                .then(|| format!("{arg} needs a value"))
         } else if arg.starts_with('-') {
             Some(format!("unknown option {arg}"))
         } else {

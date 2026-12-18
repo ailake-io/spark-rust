@@ -36,12 +36,26 @@ spark-rust-worker 10.0.0.1:7077 --bind 10.0.0.2 --host 10.0.0.2 --cores 8 --work
 # Connect (any machine)
 SPARK_RUST_MASTER=sr://10.0.0.1:7077 SPARK_RUST_TOKEN="$TOKEN" \
 SPARK_RUST_UC_URL=http://10.0.0.1:8080 SPARK_RUST_UC_TOKEN="$TOKEN" \
+SPARK_RUST_TLS_CERT=/etc/spark-rust/connect.pem SPARK_RUST_TLS_KEY=/etc/spark-rust/connect.key \
 SPARK_RUST_CONNECT_ADDR=10.0.0.3:15002 spark-rust-connect
 ```
 
-```python
-spark = SparkSession.builder.remote("sc://10.0.0.3:15002/;token=" + TOKEN).getOrCreate()
+```bash
+# On the client, before starting the Python process
+export GRPC_DEFAULT_SSL_ROOTS_FILE_PATH=/etc/spark-rust/ca.pem
 ```
+
+```python
+spark = SparkSession.builder.remote(
+    "sc://10.0.0.3:15002/;use_ssl=true;token=" + TOKEN
+).getOrCreate()
+```
+
+The Connect certificate must be signed by the CA trusted by the client and
+include IP `10.0.0.3` in its Subject Alternative Name (or use a DNS name covered
+by the certificate in the URL). With PySpark 4.3, a token with a remote host
+selects TLS; `use_ssl=false` does not disable this. For a local connection
+without TLS and with a token, use `localhost`, as in the Docker example.
 
 With `--host 0.0.0.0`, set `SPARK_RUST_MASTER_ADVERTISE_HOST` to the name
 workers use to reach the master (default: the machine's hostname).
@@ -62,6 +76,15 @@ network). UI on http://localhost:8080 (asks for the token), Connect on
 `sc://localhost:15002/;token=...`. Each container is capped at
 `NODE_MEMORY` (default `3g`).
 
+If Docker reports `all predefined address pools have been fully subnetted`,
+choose an unused subnet that does not overlap host routes or Docker networks
+and use the optional override (the CIDR below is only an example):
+
+```bash
+SPARK_RUST_TOKEN="$TOKEN" SPARK_RUST_SUBNET=10.250.16.0/24 \
+  docker compose -f deploy/docker/compose.yaml -f deploy/docker/compose-subnet.yaml up
+```
+
 ## Kubernetes
 
 `deploy/k8s/spark-rust.yaml`: master Deployment, worker StatefulSet, Connect
@@ -69,6 +92,20 @@ Deployment, token from a Secret, a `spark-rust-data` ReadWriteMany claim and
 a NetworkPolicy that keeps the cluster ports private. Workers drain on
 SIGTERM (running tasks finish) before exiting; scale with
 `kubectl scale statefulset spark-rust-worker --replicas N`.
+
+The manifest disables automatic Service environment variables to avoid a
+collision with `SPARK_RUST_MASTER_PORT`. Workers advertise their pod IP to the
+scheduler, avoiding the DNS publication race during registration. The headless
+Service also publishes names before `Ready`. An initContainer waits for the
+scheduler port before starting the worker. Provision the Secret and PVC before
+applying the manifest.
+For local access to Connect:
+
+```bash
+kubectl port-forward deployment/spark-rust-connect 15002:15002
+```
+
+Use `sc://localhost:15002/;token=...` through this tunnel.
 
 ## Object storage
 

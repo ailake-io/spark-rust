@@ -166,6 +166,12 @@ impl Default for DCT {
 
 /// Orthonormal DCT-II (JTransforms `forward(..., true)`).
 fn forward_dct_ii(input: &[f64]) -> Vec<f64> {
+    // Preserve the four-point power-of-two factorization's arithmetic order.
+    // A direct cosine sum is algebraically equivalent for finite values but
+    // differs for infinity because the rotated difference can be inf - inf.
+    if input.len() == 4 {
+        return forward_dct_four(input);
+    }
     let n = input.len();
     let scale = (2.0 / n as f64).sqrt();
     (0..n)
@@ -198,4 +204,60 @@ fn inverse_dct_ii(input: &[f64]) -> Vec<f64> {
                     .sum::<f64>()
         })
         .collect()
+}
+
+/// Four-point orthonormal DCT-II with the power-of-two butterfly grouping.
+fn forward_dct_four(input: &[f64]) -> Vec<f64> {
+    let mut values = input.to_vec();
+    let last = values[3];
+    values[3] = values[2] - values[1];
+    values[2] += values[1];
+    values[1] = values[0] - last;
+    values[0] += last;
+
+    let difference_real = values[0] - values[2];
+    let difference_imaginary = values[1] - values[3];
+    values[0] += values[2];
+    values[1] += values[3];
+    values[2] = difference_real;
+    values[3] = difference_imaginary;
+
+    let cosine = 0.5 * (PI / 8.0).cos();
+    let sine = 0.5 * (PI / 8.0).sin();
+    let difference = cosine - sine;
+    let sum = cosine + sine;
+    let rotated = sum * values[1] - difference * values[3];
+    values[1] = difference * values[1] + sum * values[3];
+    values[3] = rotated;
+    values[2] *= (PI / 4.0).cos();
+
+    let scale = (2.0_f64 / 4.0).sqrt();
+    for value in &mut values {
+        *value *= scale;
+    }
+    values[0] /= 2.0_f64.sqrt();
+    values
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn four_point_forward_preserves_spark_infinity_arithmetic() {
+        let output = DCT::new()
+            .transform(&MlVector::Dense(vec![f64::INFINITY, 1.0, 0.0, 2.0]))
+            .unwrap()
+            .to_dense();
+        assert_eq!(&output[..3], &[f64::INFINITY; 3]);
+        assert!(output[3].is_nan());
+        let output = DCT::new()
+            .transform(&MlVector::Dense(vec![1.0, 2.0, 3.0, 4.0]))
+            .unwrap()
+            .to_dense();
+        let expected = [5.0, -2.230442497387663, 0.0, -0.15851266778110706];
+        for (value, expected) in output.into_iter().zip(expected) {
+            assert!((value - expected).abs() < 1e-12);
+        }
+    }
 }

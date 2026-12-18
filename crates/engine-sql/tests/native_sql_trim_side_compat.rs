@@ -44,5 +44,8 @@ async fn trim_side_from_survives_sql_rewrites() {
         .collect()
         .await
         .expect("query should execute");
-    assert_eq!(array_value_to_string(batches[0].column(1), 0).unwrap(), "x ");
+    assert_eq!(
+        array_value_to_string(batches[0].column(1), 0).unwrap(),
+        "x "
+    );
 }

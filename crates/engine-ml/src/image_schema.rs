@@ -766,11 +766,7 @@ fn decode_block_seq(
 /// next two's-complement bit of the DC value (DC first scans use
 /// arithmetic-shift division, unlike AC sign-magnitude division), so
 /// a 1 bit sets bit `al` of the stored value.
-fn refine_dc_bit(
-    reader: &mut BitReader,
-    coeff: &mut i32,
-    al: u32,
-) -> Result<(), ImageSchemaError> {
+fn refine_dc_bit(reader: &mut BitReader, coeff: &mut i32, al: u32) -> Result<(), ImageSchemaError> {
     let bit = reader.bit()?;
     let p1 = 1_i32 << al;
     if bit == 1 && (*coeff & p1) == 0 {

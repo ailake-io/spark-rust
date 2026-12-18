@@ -7,7 +7,9 @@ use engine_sql::NativeSession;
 async fn unbound_expressions_resolve_in_the_plan() {
     let session = NativeSession::new();
     let query = session.sql("SELECT id FROM range(4)").await.unwrap();
-    let doubled = session.parse_sql_expr_unbound("id * 2 + length('ab')").unwrap();
+    let doubled = session
+        .parse_sql_expr_unbound("id * 2 + length('ab')")
+        .unwrap();
     let filter = session.parse_sql_expr_unbound("id > 1").unwrap();
     let batches = query
         .filter(filter)

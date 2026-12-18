@@ -1069,18 +1069,21 @@ impl<V: Clone> Graph<V, f64> {
     /// map containing only reachable landmarks. Edge attributes are
     /// the weights and are assumed non-negative, as in GraphX.
     /// Landmarks not present in the graph contribute no distances.
-    pub fn shortest_paths(
-        &self,
-        landmarks: &[VertexId],
-    ) -> Graph<BTreeMap<VertexId, f64>, f64> {
-        let mut distances: BTreeMap<VertexId, BTreeMap<VertexId, f64>> =
-            self.vertices.keys().map(|&id| (id, BTreeMap::new())).collect();
+    pub fn shortest_paths(&self, landmarks: &[VertexId]) -> Graph<BTreeMap<VertexId, f64>, f64> {
+        let mut distances: BTreeMap<VertexId, BTreeMap<VertexId, f64>> = self
+            .vertices
+            .keys()
+            .map(|&id| (id, BTreeMap::new()))
+            .collect();
         for &landmark in landmarks {
             if !self.vertices.contains_key(&landmark) {
                 continue;
             }
-            let mut dist: BTreeMap<VertexId, f64> =
-                self.vertices.keys().map(|&id| (id, f64::INFINITY)).collect();
+            let mut dist: BTreeMap<VertexId, f64> = self
+                .vertices
+                .keys()
+                .map(|&id| (id, f64::INFINITY))
+                .collect();
             dist.insert(landmark, 0.0);
             // Bellman-Ford style relaxation to fixpoint, mirroring the
             // Pregel computation GraphX runs.

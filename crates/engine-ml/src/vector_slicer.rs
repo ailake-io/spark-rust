@@ -104,8 +104,11 @@ impl VectorSlicer {
                 let mut output_values = Vec::new();
                 for (output_index, &input_index) in selected.iter().enumerate() {
                     if let Ok(stored_index) = vector.indices().binary_search(&input_index) {
-                        output_indices.push(output_index);
-                        output_values.push(vector.values()[stored_index]);
+                        let value = vector.values()[stored_index];
+                        if value != 0.0 {
+                            output_indices.push(output_index);
+                            output_values.push(value);
+                        }
                     }
                 }
                 Ok(MlVector::Sparse(SparseVector::new(
@@ -204,5 +207,22 @@ impl std::error::Error for VectorSlicerError {}
 impl From<VectorError> for VectorSlicerError {
     fn from(value: VectorError) -> Self {
         Self::Vector(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_order_sparse_zero_elision_and_name_overlap_match_spark() {
+        let vector=MlVector::Sparse(SparseVector::new(4,vec![0,2],vec![0.0,3.0]).unwrap());
+        let output=VectorSlicer::by_indices([2,0]).unwrap().transform(&vector).unwrap();
+        assert_eq!(output,MlVector::Sparse(SparseVector::new(2,vec![0],vec![3.0]).unwrap()));
+        let names=vec![Some("a".into()),Some("b".into()),Some("c".into())];
+        let input=MlVector::Dense(vec![1.0,2.0,3.0]);
+        assert_eq!(VectorSlicer::new(vec![2],vec!["a".into()]).unwrap().transform_with_feature_names(&input,Some(&names)).unwrap(),MlVector::Dense(vec![3.0,1.0]));
+        assert_eq!(VectorSlicer::new(vec![0],vec!["a".into()]).unwrap().transform_with_feature_names(&input,Some(&names)),Err(VectorSlicerError::OverlappingSelection(0)));
+        assert!(VectorSlicer::by_indices([-1]).is_err());
     }
 }

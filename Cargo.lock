@@ -2450,6 +2450,7 @@ name = "engine-connect"
 version = "0.1.0"
 dependencies = [
  "arrow-json 60.2.0",
+ "base64 0.23.1",
  "crc32fast",
  "datafusion",
  "datafusion-functions-window-common",

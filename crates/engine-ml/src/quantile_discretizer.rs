@@ -198,13 +198,60 @@ impl QuantileDiscretizer {
             let distinct = sorted.windows(2).filter(|pair| pair[0] != pair[1]).count() + 1;
             return Err(QuantileDiscretizerError::TooFewDistinctValues(distinct));
         }
-        Ok(QuantileDiscretizerModel {
+        Ok(self.model_from_splits(quantiles))
+    }
+
+    /// Builds the fitted model from Spark-compatible distributed quantiles.
+    /// Quantiles are ordered by probability and may contain duplicate values;
+    /// duplicate split points are removed exactly as in the local fit path.
+    pub fn fit_from_quantiles(
+        &self,
+        quantiles: &[f64],
+    ) -> Result<QuantileDiscretizerModel, QuantileDiscretizerError> {
+        if !(2..=i32::MAX as usize).contains(&self.num_buckets) {
+            return Err(QuantileDiscretizerError::InvalidNumBuckets(
+                self.num_buckets,
+            ));
+        }
+        if !self.relative_error.is_finite() || self.relative_error < 0.0 {
+            return Err(QuantileDiscretizerError::InvalidRelativeError(
+                self.relative_error,
+            ));
+        }
+        if quantiles.is_empty() {
+            return Err(QuantileDiscretizerError::EmptyInput);
+        }
+
+        let mut splits = Vec::with_capacity(quantiles.len() + 2);
+        splits.push(f64::NEG_INFINITY);
+        for &quantile in quantiles {
+            if quantile.is_nan() {
+                return Err(QuantileDiscretizerError::NaNInput);
+            }
+            let normalized = if quantile == 0.0 { 0.0 } else { quantile };
+            if normalized.is_finite() && normalized > *splits.last().expect("start split exists") {
+                splits.push(normalized);
+            }
+        }
+        if *splits.last().expect("start split exists") < f64::INFINITY {
+            splits.push(f64::INFINITY);
+        }
+        if splits.len() < 3 {
+            return Err(QuantileDiscretizerError::TooFewDistinctValues(
+                splits.len().saturating_sub(1),
+            ));
+        }
+        Ok(self.model_from_splits(splits))
+    }
+
+    fn model_from_splits(&self, splits: Vec<f64>) -> QuantileDiscretizerModel {
+        QuantileDiscretizerModel {
             uid: crate::string_indexer::generate_ml_uid("QuantileDiscretizer"),
             input_col: self.input_col.clone(),
             output_col: self.output_col.clone(),
-            splits: quantiles,
+            splits,
             handle_invalid: self.handle_invalid,
-        })
+        }
     }
 }
 

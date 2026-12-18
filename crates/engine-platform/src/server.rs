@@ -7,12 +7,12 @@
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::ingest::Ingestions;
 use crate::jobs::Jobs;
@@ -59,7 +59,10 @@ pub fn router(platform: Platform) -> Router {
         .route("/api/ui/queries", get(queries))
         .route("/api/ui/workers/{id}/logs", get(worker_logs))
         .route("/api/ui/queries/{id}", get(query))
-        .route("/api/ui/queries/{id}/cancel", axum::routing::post(cancel_query))
+        .route(
+            "/api/ui/queries/{id}/cancel",
+            axum::routing::post(cancel_query),
+        )
         .with_state(platform.clone());
     if let Some(uc) = platform.uc.clone() {
         api = api.nest(
@@ -153,7 +156,9 @@ fn effective_permissions(uc: UnityCatalog) -> Router {
                 let uc = uc.clone();
                 move |Query(q): Query<SchemaOf>| {
                     let uc = uc.clone();
-                    async move { Json(json!({ "allowed": uc.can_create_table(&q.principal, &q.schema) })) }
+                    async move {
+                        Json(json!({ "allowed": uc.can_create_table(&q.principal, &q.schema) }))
+                    }
                 }
             }),
         )
@@ -196,7 +201,10 @@ fn effective_permissions(uc: UnityCatalog) -> Router {
 }
 
 fn changes_state(request: &Request) -> bool {
-    !matches!(*request.method(), axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS)
+    !matches!(
+        *request.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    )
 }
 
 /// Whether a browser sent `request` from another site (CSRF). Without a
@@ -215,7 +223,11 @@ fn from_other_site(request: &Request) -> bool {
 }
 
 fn deny(status: StatusCode, code: &str, message: &str) -> Response {
-    (status, Json(json!({"error_code": code, "message": message}))).into_response()
+    (
+        status,
+        Json(json!({"error_code": code, "message": message})),
+    )
+        .into_response()
 }
 
 /// Authenticate the caller: the platform token (an administrator) or a
@@ -233,7 +245,9 @@ async fn require_token(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::to_owned);
-    let user = given.as_deref().and_then(|g| uc.as_ref()?.user_for_token(g));
+    let user = given
+        .as_deref()
+        .and_then(|g| uc.as_ref()?.user_for_token(g));
     let caller = match &token {
         None => {
             // Also require a loopback Host header so a web page cannot
@@ -244,35 +258,64 @@ async fn require_token(
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or_default();
             let name = host.rsplit_once(':').map_or(host, |(name, port)| {
-                if port.chars().all(|c| c.is_ascii_digit()) { name } else { host }
+                if port.chars().all(|c| c.is_ascii_digit()) {
+                    name
+                } else {
+                    host
+                }
             });
             if !matches!(name, "localhost" | "127.0.0.1" | "[::1]") {
-                return deny(StatusCode::FORBIDDEN, "PERMISSION_DENIED", "set a token to serve requests for other host names");
+                return deny(
+                    StatusCode::FORBIDDEN,
+                    "PERMISSION_DENIED",
+                    "set a token to serve requests for other host names",
+                );
             }
             if changes_state(&request) && from_other_site(&request) {
-                return deny(StatusCode::FORBIDDEN, "PERMISSION_DENIED", "cross-site requests cannot change state");
+                return deny(
+                    StatusCode::FORBIDDEN,
+                    "PERMISSION_DENIED",
+                    "cross-site requests cannot change state",
+                );
             }
             match (given.is_some(), user) {
                 (_, Some((name, admin))) => Caller { name, admin },
                 // A bearer that is not a user's token is refused rather than
                 // treated as the anonymous loopback administrator.
                 (true, None) => {
-                    return deny(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED", "invalid bearer token")
+                    return deny(
+                        StatusCode::UNAUTHORIZED,
+                        "UNAUTHENTICATED",
+                        "invalid bearer token",
+                    );
                 }
-                (false, None) => Caller { name: "admin".into(), admin: true },
+                (false, None) => Caller {
+                    name: "admin".into(),
+                    admin: true,
+                },
             }
         }
         Some(token) => {
             // Constant-time comparison of the shared secret.
             let platform = given.as_deref().is_some_and(|g| {
                 g.len() == token.len()
-                    && g.bytes().zip(token.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+                    && g.bytes()
+                        .zip(token.bytes())
+                        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                        == 0
             });
             match (platform, user) {
-                (true, _) => Caller { name: "admin".into(), admin: true },
+                (true, _) => Caller {
+                    name: "admin".into(),
+                    admin: true,
+                },
                 (false, Some((name, admin))) => Caller { name, admin },
                 (false, None) => {
-                    return deny(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED", "missing or invalid bearer token")
+                    return deny(
+                        StatusCode::UNAUTHORIZED,
+                        "UNAUTHENTICATED",
+                        "missing or invalid bearer token",
+                    );
                 }
             }
         }
@@ -283,16 +326,27 @@ async fn require_token(
     // administrator.
     if !caller.admin
         && !(request.method() == axum::http::Method::GET
-            && request.uri().path().ends_with("/api/2.1/unity-catalog/users/me"))
+            && request
+                .uri()
+                .path()
+                .ends_with("/api/2.1/unity-catalog/users/me"))
     {
-        return deny(StatusCode::FORBIDDEN, "PERMISSION_DENIED", "only administrators can use this");
+        return deny(
+            StatusCode::FORBIDDEN,
+            "PERMISSION_DENIED",
+            "only administrators can use this",
+        );
     }
     request.extensions_mut().insert(caller);
     next.run(request).await
 }
 
 async fn overview(State(p): State<Platform>) -> Json<Value> {
-    let cluster = p.cluster.as_ref().map(|c| c.summary()).unwrap_or(json!(null));
+    let cluster = p
+        .cluster
+        .as_ref()
+        .map(|c| c.summary())
+        .unwrap_or(json!(null));
     let workers = match &p.cluster {
         Some(c) => c.workers().await,
         None => json!([]),
@@ -347,7 +401,10 @@ async fn query(
         Some(c) => c.query(&id).await,
         None => None,
     };
-    found.map(Json).ok_or((axum::http::StatusCode::NOT_FOUND, format!("query {id} not found")))
+    found.map(Json).ok_or((
+        axum::http::StatusCode::NOT_FOUND,
+        format!("query {id} not found"),
+    ))
 }
 
 async fn worker_logs(
@@ -361,7 +418,10 @@ async fn worker_logs(
     match found {
         Some(Ok(logs)) => Ok(logs),
         Some(Err(error)) => Err((axum::http::StatusCode::BAD_GATEWAY, error)),
-        None => Err((axum::http::StatusCode::NOT_FOUND, format!("worker {id} not found"))),
+        None => Err((
+            axum::http::StatusCode::NOT_FOUND,
+            format!("worker {id} not found"),
+        )),
     }
 }
 
@@ -401,7 +461,9 @@ mod csrf_tests {
     use super::*;
 
     fn post(headers: &[(&str, &str)]) -> Request {
-        let mut builder = axum::http::Request::builder().method("POST").uri("/api/ui/queries/q/cancel");
+        let mut builder = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/ui/queries/q/cancel");
         for (k, v) in headers {
             builder = builder.header(*k, *v);
         }
@@ -413,10 +475,19 @@ mod csrf_tests {
         assert!(changes_state(&post(&[])));
         // curl / SDKs and the UI itself.
         assert!(!from_other_site(&post(&[])));
-        assert!(!from_other_site(&post(&[("sec-fetch-site", "same-origin"), ("origin", "http://127.0.0.1:8080")])));
+        assert!(!from_other_site(&post(&[
+            ("sec-fetch-site", "same-origin"),
+            ("origin", "http://127.0.0.1:8080")
+        ])));
         // Another site, or another local port (same-site), in a browser.
         assert!(from_other_site(&post(&[("sec-fetch-site", "cross-site")])));
-        assert!(from_other_site(&post(&[("sec-fetch-site", "same-site"), ("origin", "http://localhost:3000")])));
-        assert!(from_other_site(&post(&[("origin", "https://evil.example")])));
+        assert!(from_other_site(&post(&[
+            ("sec-fetch-site", "same-site"),
+            ("origin", "http://localhost:3000")
+        ])));
+        assert!(from_other_site(&post(&[(
+            "origin",
+            "https://evil.example"
+        )])));
     }
 }

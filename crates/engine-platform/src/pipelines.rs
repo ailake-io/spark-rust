@@ -31,10 +31,10 @@ use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use engine_sql::NativeSession;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use crate::store::{append_json_line, now_ms, JsonFile};
+use crate::store::{JsonFile, append_json_line, now_ms};
 use crate::uc::{ColumnInfo, TableInfo};
 use crate::uc_catalog::UcBackend;
 
@@ -50,7 +50,12 @@ pub struct PipelineSpec {
     /// Unity Catalog catalog/schema for the datasets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog: Option<String>,
-    #[serde(default, alias = "target", alias = "database", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "target",
+        alias = "database",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub schema: Option<String>,
     #[serde(default)]
     pub configuration: BTreeMap<String, String>,
@@ -190,7 +195,11 @@ pub struct PipelineError(pub StatusCode, pub String);
 
 impl IntoResponse for PipelineError {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({"error_code": "INVALID_PARAMETER_VALUE", "message": self.1}))).into_response()
+        (
+            self.0,
+            Json(json!({"error_code": "INVALID_PARAMETER_VALUE", "message": self.1})),
+        )
+            .into_response()
     }
 }
 
@@ -205,7 +214,9 @@ impl Pipelines {
         uc: Option<UcBackend>,
     ) -> std::io::Result<Self> {
         Ok(Self {
-            state: Arc::new(Mutex::new(JsonFile::open(dir.into().join("pipelines.json"))?)),
+            state: Arc::new(Mutex::new(JsonFile::open(
+                dir.into().join("pipelines.json"),
+            )?)),
             sessions,
             uc,
             running: Arc::default(),
@@ -252,19 +263,35 @@ impl Pipelines {
     }
 
     pub fn get(&self, id: &str) -> Result<Pipeline, PipelineError> {
-        self.read(|s| s.pipelines.get(id).cloned())
-            .ok_or_else(|| PipelineError(StatusCode::NOT_FOUND, format!("Pipeline {id} does not exist.")))
+        self.read(|s| s.pipelines.get(id).cloned()).ok_or_else(|| {
+            PipelineError(
+                StatusCode::NOT_FOUND,
+                format!("Pipeline {id} does not exist."),
+            )
+        })
     }
 
     pub fn delete(&self, id: &str) -> Result<(), PipelineError> {
         self.stop(id);
         self.update_state(|s| s.pipelines.remove(id))
             .map(drop)
-            .ok_or_else(|| PipelineError(StatusCode::NOT_FOUND, format!("Pipeline {id} does not exist.")))
+            .ok_or_else(|| {
+                PipelineError(
+                    StatusCode::NOT_FOUND,
+                    format!("Pipeline {id} does not exist."),
+                )
+            })
     }
 
     pub fn updates(&self, id: &str) -> Vec<Update> {
-        self.read(|s| s.updates.iter().rev().filter(|u| u.pipeline_id == id).cloned().collect())
+        self.read(|s| {
+            s.updates
+                .iter()
+                .rev()
+                .filter(|u| u.pipeline_id == id)
+                .cloned()
+                .collect()
+        })
     }
 
     pub fn events(&self, id: &str) -> Result<Vec<Value>, PipelineError> {
@@ -293,7 +320,10 @@ impl Pipelines {
         }
         let update_id = uuid::Uuid::new_v4().to_string();
         let (stop, mut stopped) = watch::channel(false);
-        self.running.lock().expect("running lock").insert(id.to_owned(), stop);
+        self.running
+            .lock()
+            .expect("running lock")
+            .insert(id.to_owned(), stop);
         let this = self.clone();
         let first = update_id.clone();
         tokio::spawn(async move {
@@ -305,14 +335,18 @@ impl Pipelines {
                 if !pipeline.spec.continuous || *stopped.borrow() {
                     break;
                 }
-                let wait = std::time::Duration::from_secs(pipeline.spec.trigger_interval_seconds.max(1));
+                let wait =
+                    std::time::Duration::from_secs(pipeline.spec.trigger_interval_seconds.max(1));
                 tokio::select! {
                     _ = tokio::time::sleep(wait) => {}
                     _ = stopped.changed() => break,
                 }
                 update_id = uuid::Uuid::new_v4().to_string();
             }
-            this.running.lock().expect("running lock").remove(&pipeline.pipeline_id);
+            this.running
+                .lock()
+                .expect("running lock")
+                .remove(&pipeline.pipeline_id);
         });
         Ok(update_id)
     }
@@ -324,7 +358,10 @@ impl Pipelines {
         let update = self.run_update(&pipeline, &update_id, full_refresh).await;
         match update.state.as_str() {
             "COMPLETED" => Ok(update),
-            _ => Err(update.error.clone().unwrap_or_else(|| "pipeline update failed".into())),
+            _ => Err(update
+                .error
+                .clone()
+                .unwrap_or_else(|| "pipeline update failed".into())),
         }
     }
 
@@ -390,7 +427,11 @@ impl Pipelines {
         );
         let finished = update.clone();
         self.update_state(|s| {
-            if let Some(entry) = s.updates.iter_mut().find(|u| u.update_id == finished.update_id) {
+            if let Some(entry) = s
+                .updates
+                .iter_mut()
+                .find(|u| u.update_id == finished.update_id)
+            {
                 *entry = finished;
             }
         });
@@ -457,7 +498,9 @@ impl Runner<'_> {
             return Ok(self.location(name));
         };
         if let Some(info) = uc.get_table(&full_name).map_err(|e| e.to_string())? {
-            return info.storage_location.ok_or_else(|| format!("{full_name} has no location"));
+            return info
+                .storage_location
+                .ok_or_else(|| format!("{full_name} has no location"));
         }
         let (catalog, rest) = full_name.split_once('.').expect("three parts");
         let (schema_name, table) = rest.split_once('.').expect("three parts");
@@ -477,11 +520,15 @@ impl Runner<'_> {
                         ..Default::default()
                     })
                     .collect(),
-                properties: BTreeMap::from([("pipelines.pipelineId".into(), self.pipeline_id.into())]),
+                properties: BTreeMap::from([(
+                    "pipelines.pipelineId".into(),
+                    self.pipeline_id.into(),
+                )]),
                 ..Default::default()
             })
             .map_err(|e| e.to_string())?;
-        info.storage_location.ok_or_else(|| format!("{full_name} has no location"))
+        info.storage_location
+            .ok_or_else(|| format!("{full_name} has no location"))
     }
 
     async fn run_dataset(
@@ -539,7 +586,12 @@ impl Runner<'_> {
                 .and_then(|t| t.storage_location)
         });
         for location in std::iter::once(self.location(name)).chain(catalog_location) {
-            if self.session.is_delta_table(&location).await.unwrap_or(false) {
+            if self
+                .session
+                .is_delta_table(&location)
+                .await
+                .unwrap_or(false)
+            {
                 return true;
             }
         }
@@ -555,7 +607,12 @@ impl Runner<'_> {
                 .unwrap_or_else(|| self.location(name)),
             _ => self.location(name),
         };
-        if !self.session.is_delta_table(&location).await.unwrap_or(false) {
+        if !self
+            .session
+            .is_delta_table(&location)
+            .await
+            .unwrap_or(false)
+        {
             return Ok(Vec::new());
         }
         self.session
@@ -567,7 +624,12 @@ impl Runner<'_> {
             .map_err(|e| e.to_string())
     }
 
-    async fn write(&self, name: &str, batches: &[RecordBatch], overwrite: bool) -> Result<(), String> {
+    async fn write(
+        &self,
+        name: &str,
+        batches: &[RecordBatch],
+        overwrite: bool,
+    ) -> Result<(), String> {
         let Some(schema) = batches.first().map(|b| b.schema()) else {
             return Ok(());
         };
@@ -624,7 +686,10 @@ impl Runner<'_> {
             let after = rest[position + 6..].trim_start();
             let (source, consumed) = if let Some(inner) = after.strip_prefix('(') {
                 let end = matching_paren(inner).ok_or("unbalanced STREAM(...)")?;
-                (inner[..end].trim().to_string(), rest.len() - after.len() + end + 2)
+                (
+                    inner[..end].trim().to_string(),
+                    rest.len() - after.len() + end + 2,
+                )
             } else {
                 let name: String = after
                     .chars()
@@ -662,10 +727,16 @@ impl Runner<'_> {
         Ok(out)
     }
 
-    async fn stream_batches(&mut self, source: &str, incremental: bool) -> Result<Vec<RecordBatch>, String> {
+    async fn stream_batches(
+        &mut self,
+        source: &str,
+        incremental: bool,
+    ) -> Result<Vec<RecordBatch>, String> {
         let source = source.trim();
         // `read_files('path', format => 'json')`: new files only.
-        if source.to_ascii_lowercase().starts_with("read_files") || source.to_ascii_lowercase().starts_with("cloud_files") {
+        if source.to_ascii_lowercase().starts_with("read_files")
+            || source.to_ascii_lowercase().starts_with("cloud_files")
+        {
             let (path, format) = read_files_args(source)?;
             let seen: HashSet<String> = self
                 .checkpoint
@@ -674,7 +745,11 @@ impl Runner<'_> {
                 .get(source)
                 .map(|f| f.iter().cloned().collect())
                 .unwrap_or_default();
-            let files = self.session.list_files(&path).await.map_err(|e| format!("{path}: {e}"))?;
+            let files = self
+                .session
+                .list_files(&path)
+                .await
+                .map_err(|e| format!("{path}: {e}"))?;
             let new: Vec<String> = files
                 .into_iter()
                 .filter(|f| !incremental || !seen.contains(f))
@@ -707,7 +782,12 @@ impl Runner<'_> {
             .map_err(|e| e.to_string())?;
         let total = rows(&all);
         let done = if incremental {
-            self.checkpoint.get().stream_rows.get(source).copied().unwrap_or(0)
+            self.checkpoint
+                .get()
+                .stream_rows
+                .get(source)
+                .copied()
+                .unwrap_or(0)
         } else {
             0
         };
@@ -768,7 +848,11 @@ impl Runner<'_> {
                 keep.push(format!("coalesce({}, false)", e.condition));
             }
         }
-        let filter = if keep.is_empty() { "true".into() } else { keep.join(" AND ") };
+        let filter = if keep.is_empty() {
+            "true".into()
+        } else {
+            keep.join(" AND ")
+        };
         let kept = self
             .session
             .sql(&format!("SELECT * FROM {view} WHERE {filter}"))
@@ -777,7 +861,11 @@ impl Runner<'_> {
             .collect()
             .await
             .map_err(|e| e.to_string())?;
-        Ok(if kept.is_empty() { vec![RecordBatch::new_empty(schema)] } else { kept })
+        Ok(if kept.is_empty() {
+            vec![RecordBatch::new_empty(schema)]
+        } else {
+            kept
+        })
     }
 
     /// AUTO CDC / APPLY CHANGES: keep every change in a state table, then
@@ -809,7 +897,11 @@ impl Runner<'_> {
         self.register("__cdc_all", all)?;
         let keys = cdc.keys.join(", ");
         let seq = &cdc.sequence_by;
-        let deleted = cdc.delete_when.as_deref().map(|c| format!("coalesce({c}, false)")).unwrap_or_else(|| "false".into());
+        let deleted = cdc
+            .delete_when
+            .as_deref()
+            .map(|c| format!("coalesce({c}, false)"))
+            .unwrap_or_else(|| "false".into());
         let mut hidden = cdc.except_columns.clone();
         hidden.push("__deleted".into());
         let except = format!("EXCEPT ({})", hidden.join(", "));
@@ -849,12 +941,23 @@ impl Runner<'_> {
 
 /// Batches of one data file; CSV files have a header row, as `read_files`
 /// and Auto Loader assume.
-pub(crate) async fn read_file(session: &NativeSession, file: &str, format: &str) -> Result<Vec<RecordBatch>, String> {
+pub(crate) async fn read_file(
+    session: &NativeSession,
+    file: &str,
+    format: &str,
+) -> Result<Vec<RecordBatch>, String> {
     let query = match format {
         "csv" => session.read_csv(file).await,
         "json" => session.read_json(file).await,
         "parquet" => session.read_parquet(file).await,
-        other => session.sql(&format!("SELECT * FROM {other}.`{}`", file.replace('`', "``"))).await,
+        other => {
+            session
+                .sql(&format!(
+                    "SELECT * FROM {other}.`{}`",
+                    file.replace('`', "``")
+                ))
+                .await
+        }
     }
     .map_err(|e| format!("{file}: {e}"))?;
     query.collect().await.map_err(|e| format!("{file}: {e}"))
@@ -1052,8 +1155,14 @@ fn topological(datasets: &[Dataset]) -> Result<Vec<usize>, String> {
                 continue;
             }
             let name = produces(other);
-            let reads = find_keyword(&source_text.to_ascii_uppercase(), &name.to_ascii_uppercase()).is_some();
-            let writes_same = produces(d) == name && matches!(other.kind, Kind::StreamingTable) && !matches!(d.kind, Kind::StreamingTable);
+            let reads = find_keyword(
+                &source_text.to_ascii_uppercase(),
+                &name.to_ascii_uppercase(),
+            )
+            .is_some();
+            let writes_same = produces(d) == name
+                && matches!(other.kind, Kind::StreamingTable)
+                && !matches!(d.kind, Kind::StreamingTable);
             if reads || writes_same {
                 set.insert(j);
             }
@@ -1075,7 +1184,10 @@ fn topological(datasets: &[Dataset]) -> Result<Vec<usize>, String> {
                 .filter(|i| !placed[*i])
                 .map(|i| datasets[i].name.as_str())
                 .collect();
-            return Err(format!("datasets form a dependency cycle: {}", cycle.join(", ")));
+            return Err(format!(
+                "datasets form a dependency cycle: {}",
+                cycle.join(", ")
+            ));
         }
     }
     Ok(order)
@@ -1104,9 +1216,11 @@ fn load_datasets(spec: &PipelineSpec) -> Result<Vec<Dataset>, String> {
     }
     let mut datasets = Vec::new();
     for file in files {
-        let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let text =
+            std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
         for statement in split_statements(&text) {
-            datasets.push(parse_statement(&statement).map_err(|e| format!("{}: {e}", file.display()))?);
+            datasets
+                .push(parse_statement(&statement).map_err(|e| format!("{}: {e}", file.display()))?);
         }
     }
     let mut names = HashSet::new();
@@ -1164,22 +1278,33 @@ fn parse_statement(sql: &str) -> Result<Dataset, String> {
         return parse_cdc(sql);
     }
     if starts(&["CREATE", "FLOW"]) {
-        let name = sql.split_whitespace().nth(2).ok_or("CREATE FLOW needs a name")?;
+        let name = sql
+            .split_whitespace()
+            .nth(2)
+            .ok_or("CREATE FLOW needs a name")?;
         let insert = find_keyword(&upper, "INSERT").ok_or("CREATE FLOW needs AS INSERT INTO")?;
-        let into = sql[insert..].split_whitespace().nth(2).ok_or("INSERT INTO needs a table")?;
+        let into = sql[insert..]
+            .split_whitespace()
+            .nth(2)
+            .ok_or("INSERT INTO needs a table")?;
         let query_start = find_keyword(&upper[insert..], "SELECT")
             .map(|i| insert + i)
             .ok_or("flow needs a SELECT")?;
         return Ok(Dataset {
             name: name.into(),
-            kind: Kind::Flow { target: plain_source(into) },
+            kind: Kind::Flow {
+                target: plain_source(into),
+            },
             query: sql[query_start..].trim().into(),
             expectations: Vec::new(),
         });
     }
     let mut i = 1;
     if !starts(&["CREATE"]) {
-        return Err(format!("unsupported pipeline statement: {}", first_line(sql)));
+        return Err(format!(
+            "unsupported pipeline statement: {}",
+            first_line(sql)
+        ));
     }
     if words.get(1) == Some(&"OR") && words.get(2) == Some(&"REFRESH") {
         i = 3;
@@ -1189,16 +1314,31 @@ fn parse_statement(sql: &str) -> Result<Dataset, String> {
         (Some("STREAMING"), Some("TABLE")) => (Kind::StreamingTable, i + 2),
         (Some("LIVE"), Some("TABLE")) => (Kind::MaterializedView, i + 2),
         (Some("STREAMING"), Some("LIVE")) => (Kind::StreamingTable, i + 3),
-        (Some("TEMPORARY"), Some("VIEW")) | (Some("TEMPORARY"), Some("LIVE")) => {
-            (Kind::TemporaryView, if words.get(i + 1) == Some(&"LIVE") { i + 3 } else { i + 2 })
-        }
+        (Some("TEMPORARY"), Some("VIEW")) | (Some("TEMPORARY"), Some("LIVE")) => (
+            Kind::TemporaryView,
+            if words.get(i + 1) == Some(&"LIVE") {
+                i + 3
+            } else {
+                i + 2
+            },
+        ),
         (Some("VIEW"), _) => (Kind::TemporaryView, i + 1),
-        _ => return Err(format!("unsupported pipeline statement: {}", first_line(sql))),
+        _ => {
+            return Err(format!(
+                "unsupported pipeline statement: {}",
+                first_line(sql)
+            ));
+        }
     };
     let (kind, name_index) = kind;
     let original: Vec<&str> = sql.split_whitespace().collect();
     let raw_name = original.get(name_index).ok_or("dataset needs a name")?;
-    let name = raw_name.split('(').next().unwrap_or(raw_name).trim_matches('`').to_string();
+    let name = raw_name
+        .split('(')
+        .next()
+        .unwrap_or(raw_name)
+        .trim_matches('`')
+        .to_string();
     let as_position = find_keyword(&upper, "AS");
     // Constraints between the name and AS: `(CONSTRAINT c EXPECT (x) ...)`.
     let header_end = as_position.unwrap_or(sql.len());
@@ -1227,8 +1367,13 @@ fn parse_expectations(header: &str) -> Result<Vec<Expectation>, String> {
     while let Some(found) = find_keyword(&upper[offset..], "CONSTRAINT") {
         let start = offset + found + "CONSTRAINT".len();
         let rest = &header[start..];
-        let name = rest.split_whitespace().next().ok_or("CONSTRAINT needs a name")?.to_string();
-        let expect = find_keyword(&rest.to_ascii_uppercase(), "EXPECT").ok_or("CONSTRAINT needs EXPECT")?;
+        let name = rest
+            .split_whitespace()
+            .next()
+            .ok_or("CONSTRAINT needs a name")?
+            .to_string();
+        let expect =
+            find_keyword(&rest.to_ascii_uppercase(), "EXPECT").ok_or("CONSTRAINT needs EXPECT")?;
         let after = rest[expect + 6..].trim_start();
         let inner = after.strip_prefix('(').ok_or("EXPECT needs (condition)")?;
         let end = matching_paren(inner).ok_or("unbalanced EXPECT (...)")?;
@@ -1264,13 +1409,24 @@ fn parse_cdc(sql: &str) -> Result<Dataset, String> {
     let source = source
         .strip_prefix("STREAM")
         .or_else(|| source.strip_prefix("stream"))
-        .map(|s| s.trim().trim_start_matches('(').trim_end_matches(')').trim())
+        .map(|s| {
+            s.trim()
+                .trim_start_matches('(')
+                .trim_end_matches(')')
+                .trim()
+        })
         .unwrap_or(source)
         .to_string();
     let keys_text = &sql[keys_at + 4..];
-    let keys_inner = keys_text.trim_start().strip_prefix('(').ok_or("KEYS needs (...)")?;
+    let keys_inner = keys_text
+        .trim_start()
+        .strip_prefix('(')
+        .ok_or("KEYS needs (...)")?;
     let keys_end = matching_paren(keys_inner).ok_or("unbalanced KEYS (...)")?;
-    let keys: Vec<String> = keys_inner[..keys_end].split(',').map(|k| k.trim().to_string()).collect();
+    let keys: Vec<String> = keys_inner[..keys_end]
+        .split(',')
+        .map(|k| k.trim().to_string())
+        .collect();
     let delete_when = find_keyword(&upper, "APPLY").and_then(|apply| {
         let rest = &upper[apply..];
         let when = find_keyword(rest, "WHEN")?;
@@ -1292,7 +1448,12 @@ fn parse_cdc(sql: &str) -> Result<Dataset, String> {
         .and_then(|e| {
             let inner = sql[e + 6..].trim_start().strip_prefix('(')?;
             let end = matching_paren(inner)?;
-            Some(inner[..end].split(',').map(|c| c.trim().to_string()).collect())
+            Some(
+                inner[..end]
+                    .split(',')
+                    .map(|c| c.trim().to_string())
+                    .collect(),
+            )
         })
         .unwrap_or_default();
     let scd_type = if upper.contains("SCD TYPE 2") { 2 } else { 1 };
@@ -1347,14 +1508,23 @@ async fn list_pipelines(State(p): State<Pipelines>) -> Json<Value> {
     let statuses: Vec<Value> = p.list().iter().map(|x| pipeline_json(&p, x)).collect();
     Json(json!({"statuses": statuses}))
 }
-async fn create_pipeline(State(p): State<Pipelines>, Json(spec): Json<PipelineSpec>) -> Result<Json<Value>, PipelineError> {
+async fn create_pipeline(
+    State(p): State<Pipelines>,
+    Json(spec): Json<PipelineSpec>,
+) -> Result<Json<Value>, PipelineError> {
     Ok(Json(json!({"pipeline_id": p.create(spec)?})))
 }
-async fn get_pipeline(State(p): State<Pipelines>, UrlPath(id): UrlPath<String>) -> Result<Json<Value>, PipelineError> {
+async fn get_pipeline(
+    State(p): State<Pipelines>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<Value>, PipelineError> {
     let pipeline = p.get(&id)?;
     Ok(Json(pipeline_json(&p, &pipeline)))
 }
-async fn delete_pipeline(State(p): State<Pipelines>, UrlPath(id): UrlPath<String>) -> Result<Json<Value>, PipelineError> {
+async fn delete_pipeline(
+    State(p): State<Pipelines>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<Value>, PipelineError> {
     p.delete(&id)?;
     Ok(Json(json!({})))
 }
@@ -1369,7 +1539,10 @@ async fn start_update(
     let full_refresh = body.map(|b| b.full_refresh).unwrap_or(false);
     Ok(Json(json!({"update_id": p.start(&id, full_refresh)?})))
 }
-async fn list_events(State(p): State<Pipelines>, UrlPath(id): UrlPath<String>) -> Result<Json<Value>, PipelineError> {
+async fn list_events(
+    State(p): State<Pipelines>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<Value>, PipelineError> {
     Ok(Json(json!({"events": p.events(&id)?})))
 }
 async fn stop_pipeline(State(p): State<Pipelines>, UrlPath(id): UrlPath<String>) -> Json<Value> {
@@ -1399,7 +1572,9 @@ mod tests {
             "AUTO CDC INTO customers FROM STREAM(changes) KEYS (id) APPLY AS DELETE WHEN op = 'D' SEQUENCE BY ts COLUMNS * EXCEPT (op) STORED AS SCD TYPE 2",
         )
         .unwrap();
-        let Kind::Cdc(cdc) = c.kind else { panic!("cdc") };
+        let Kind::Cdc(cdc) = c.kind else {
+            panic!("cdc")
+        };
         assert_eq!(cdc.target, "customers");
         assert_eq!(cdc.source, "changes");
         assert_eq!(cdc.keys, vec!["id"]);

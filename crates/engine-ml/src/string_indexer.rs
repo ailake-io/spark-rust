@@ -173,9 +173,22 @@ impl StringIndexer {
 
     /// Fit ordered labels. Nulls do not contribute to label counts, matching Spark.
     pub fn fit(&self, values: &[Option<String>]) -> StringIndexerModel {
-        let mut frequencies: HashMap<&str, usize> = HashMap::new();
+        let mut frequencies: HashMap<String, u64> = HashMap::new();
         for label in values.iter().flatten() {
-            *frequencies.entry(label.as_str()).or_default() += 1;
+            *frequencies.entry(label.clone()).or_default() += 1;
+        }
+        let frequencies = frequencies.into_iter().collect::<Vec<_>>();
+        self.fit_from_frequencies(&frequencies)
+    }
+
+    /// Fit from per-label counts, such as a distributed `GROUP BY` result.
+    /// Repeated keys are combined so callers may pass partial counts from
+    /// multiple partitions without collecting the original rows.
+    pub fn fit_from_frequencies(&self, counts: &[(String, u64)]) -> StringIndexerModel {
+        let mut frequencies: HashMap<&str, u64> = HashMap::new();
+        for (label, count) in counts {
+            let frequency = frequencies.entry(label.as_str()).or_default();
+            *frequency = frequency.saturating_add(*count);
         }
         let mut labels: Vec<String> = frequencies
             .keys()

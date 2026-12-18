@@ -17,6 +17,8 @@ spec:
   template:
     metadata: {labels: {app: spark-rust-master}}
     spec:
+      # Service environment variables collide with SPARK_RUST_MASTER_PORT.
+      enableServiceLinks: false
       containers:
         - name: master
           image: spark-rust:local
@@ -34,6 +36,8 @@ kind: Service
 metadata: {name: spark-rust-worker}
 spec:
   clusterIP: None
+  # Publish stable worker DNS names during startup as well.
+  publishNotReadyAddresses: true
   selector: {app: spark-rust-worker}
   ports: [{name: flight, port: 50051}, {name: grpc, port: 50052}]
 ---
@@ -47,15 +51,33 @@ spec:
   template:
     metadata: {labels: {app: spark-rust-worker}}
     spec:
+      enableServiceLinks: false
       # SIGTERM drains: running tasks finish before the worker exits.
       terminationGracePeriodSeconds: 120
+      # Wait for the scheduler before starting executor registration.
+      initContainers:
+        - name: wait-for-scheduler
+          image: spark-rust:local
+          command: ["python3", "-u", "-c"]
+          args:
+            - |
+              import socket, time
+              while True:
+                  try:
+                      with socket.create_connection(("spark-rust-master", 7077), timeout=2):
+                          pass
+                      break
+                  except OSError as error:
+                      print("Waiting for scheduler:", error, flush=True)
+                      time.sleep(1)
       containers:
         - name: worker
           image: spark-rust:local
           command: ["/bin/sh", "-c"]
-          args: ["exec worker spark-rust-master:7077 --bind 0.0.0.0 --host $(POD_NAME).spark-rust-worker --work-dir /data/$(POD_NAME)"]
+          args: ["exec worker spark-rust-master:7077 --bind 0.0.0.0 --host $(POD_IP) --work-dir /data/$(POD_NAME)"]
           env:
             - {name: POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}
+            - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
           volumeMounts: [{name: data, mountPath: /data}]
       volumes: [{name: data, persistentVolumeClaim: {claimName: spark-rust-data}}]
 ---
@@ -68,6 +90,8 @@ spec:
   template:
     metadata: {labels: {app: spark-rust-connect}}
     spec:
+      # Service environment variables collide with SPARK_RUST_MASTER_PORT.
+      enableServiceLinks: false
       containers:
         - name: connect
           image: spark-rust:local

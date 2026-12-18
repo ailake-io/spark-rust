@@ -37,6 +37,10 @@ pub enum IDFError {
         expected: usize,
         actual: usize,
     },
+    InvalidDocumentFrequencyIndex {
+        index: usize,
+        size: usize,
+    },
     TransformDimensionMismatch {
         expected: usize,
         actual: usize,
@@ -60,6 +64,10 @@ impl fmt::Display for IDFError {
             } => write!(
                 f,
                 "IDF document {document} has vector size {actual}, expected {expected}"
+            ),
+            Self::InvalidDocumentFrequencyIndex { index, size } => write!(
+                f,
+                "IDF document frequency index {index} is outside vector size {size}"
             ),
             Self::TransformDimensionMismatch { expected, actual } => write!(
                 f,
@@ -157,6 +165,35 @@ impl IDF {
         }
 
         let num_docs = u64::try_from(documents.len()).map_err(|_| IDFError::CountOverflow)?;
+        let counts = doc_freq
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, count)| (count > 0).then_some((index, count)))
+            .collect::<Vec<_>>();
+        self.fit_from_document_frequencies(size, num_docs, &counts)
+    }
+
+    /// Fits IDF from mergeable per-dimension document frequencies, such as a
+    /// distributed aggregation. Dimensions with no positive values are
+    /// implicit zero counts, matching [`Self::fit`].
+    pub fn fit_from_document_frequencies(
+        &self,
+        size: usize,
+        num_docs: u64,
+        document_frequencies: &[(usize, u64)],
+    ) -> Result<IDFModel, IDFError> {
+        if num_docs == 0 {
+            return Err(IDFError::EmptyInput);
+        }
+        let mut doc_freq = vec![0_u64; size];
+        for &(index, frequency) in document_frequencies {
+            let count = doc_freq
+                .get_mut(index)
+                .ok_or(IDFError::InvalidDocumentFrequencyIndex { index, size })?;
+            *count = count
+                .checked_add(frequency)
+                .ok_or(IDFError::CountOverflow)?;
+        }
         let mut idf = vec![0.0; size];
         let mut filtered_doc_freq = vec![0; size];
         for (index, &frequency) in doc_freq.iter().enumerate() {
@@ -516,10 +553,22 @@ impl IDFModel {
 
     /// Applies the fitted weights, preserving the dense/sparse input form.
     pub fn transform(&self, vector: &MlVector) -> Result<MlVector, IDFError> {
+        Self::transform_with_weights(&self.idf, vector)
+    }
+
+    /// Apply already fitted IDF weights, including minDocFreq filtering, on a worker.
+    pub fn transform_with_weights(weights: &[f64], vector: &MlVector) -> Result<MlVector, IDFError> {
         let actual = vector.size();
-        if actual != self.idf.len() {
+        // Spark indexes only the coordinates physically visited: dense values
+        // must fit the weights; sparse vectors may declare a larger dimension
+        // as long as every stored index has a corresponding weight.
+        let out_of_bounds = match vector {
+            MlVector::Dense(values) => values.len() > weights.len(),
+            MlVector::Sparse(sparse) => sparse.indices().iter().any(|&index| index >= weights.len()),
+        };
+        if out_of_bounds {
             return Err(IDFError::TransformDimensionMismatch {
-                expected: self.idf.len(),
+                expected: weights.len(),
                 actual,
             });
         }
@@ -527,12 +576,11 @@ impl IDFModel {
             MlVector::Dense(values) => Ok(MlVector::Dense(
                 values
                     .iter()
-                    .zip(&self.idf)
+                    .zip(weights)
                     .map(|(value, weight)| value * weight)
                     .collect(),
             )),
             MlVector::Sparse(vector) => {
-                let weights = &self.idf;
                 let values = vector
                     .indices()
                     .iter()

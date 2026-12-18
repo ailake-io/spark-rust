@@ -1,20 +1,23 @@
 //! End-to-end checks of the platform services on a local session.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use engine_platform::ingest::{Destination, IngestionSpec, Ingestions, Source};
-use engine_platform::jobs::{Jobs, JobSettings, SqlTask, TaskDependency, TaskExecutor, TaskSettings};
+use engine_platform::jobs::{
+    JobSettings, Jobs, SqlTask, TaskDependency, TaskExecutor, TaskSettings,
+};
 use engine_platform::pipelines::{FileRef, Library, PipelineSpec, Pipelines, SessionFactory};
 use engine_platform::uc::{PermissionsChange, UnityCatalog};
-use engine_platform::uc_catalog::{register_unity_catalog, UcBackend};
+use engine_platform::uc_catalog::{UcBackend, register_unity_catalog};
 use engine_sql::NativeSession;
 
 fn temp(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("spark-rust-platform-{name}-{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("spark-rust-platform-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -46,7 +49,11 @@ async fn unity_catalog_tables_and_grants() {
         .collect()
         .await
         .unwrap();
-    let out = rows(&admin, "SELECT count(*) AS n, sum(amount) AS s FROM main.default.sales").await;
+    let out = rows(
+        &admin,
+        "SELECT count(*) AS n, sum(amount) AS s FROM main.default.sales",
+    )
+    .await;
     assert!(out.contains("| 3 | 20.8 |"), "{out}"); // 7.25 rounds into DECIMAL(3,1), like Spark
 
     let info = uc.get_table("main.default.sales").unwrap();
@@ -58,10 +65,18 @@ async fn unity_catalog_tables_and_grants() {
     register_unity_catalog(&bob, UcBackend::Local(uc.clone()), Some("bob".into())).unwrap();
     let denied = bob.sql("SELECT * FROM main.default.sales").await;
     let message = match denied {
-        Ok(q) => q.collect().await.err().map(|e| e.to_string()).unwrap_or_default(),
+        Ok(q) => q
+            .collect()
+            .await
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default(),
         Err(e) => e.to_string(),
     };
-    assert!(message.contains("PERMISSION_DENIED") || message.contains("SELECT"), "{message}");
+    assert!(
+        message.contains("PERMISSION_DENIED") || message.contains("SELECT"),
+        "{message}"
+    );
 
     for (securable, name, privilege) in [
         ("catalog", "main", "USE_CATALOG"),
@@ -81,7 +96,9 @@ async fn unity_catalog_tables_and_grants() {
     }
     let out = rows(&bob, "SELECT name FROM main.default.sales WHERE id = 2").await;
     assert!(out.contains("| b "), "{out}");
-    let write = bob.sql("INSERT INTO main.default.sales VALUES (4, 'd', 1.0)").await;
+    let write = bob
+        .sql("INSERT INTO main.default.sales VALUES (4, 'd', 1.0)")
+        .await;
     let failed = match write {
         Ok(q) => q.collect().await.is_err(),
         Err(_) => true,
@@ -93,13 +110,26 @@ async fn unity_catalog_tables_and_grants() {
     uc.set_table_policies(
         "main.default.sales",
         Some("is_account_group_member('finance') OR id <> 2".into()),
-        Some([("name".to_string(), "CASE WHEN current_user() = 'bob' THEN '***' ELSE name END".to_string())].into()),
+        Some(
+            [(
+                "name".to_string(),
+                "CASE WHEN current_user() = 'bob' THEN '***' ELSE name END".to_string(),
+            )]
+            .into(),
+        ),
     )
     .unwrap();
     let out = rows(&bob, "SELECT id, name FROM main.default.sales ORDER BY id").await;
-    assert!(out.contains("| 1  | *** ") && out.contains("| 3  | *** ") && !out.contains("| 2 "), "{out}");
+    assert!(
+        out.contains("| 1  | *** ") && out.contains("| 3  | *** ") && !out.contains("| 2 "),
+        "{out}"
+    );
     // Predicates see masked values only: no probing the real names.
-    let out = rows(&bob, "SELECT count(*) AS n FROM main.default.sales WHERE name = 'a'").await;
+    let out = rows(
+        &bob,
+        "SELECT count(*) AS n FROM main.default.sales WHERE name = 'a'",
+    )
+    .await;
     assert!(out.contains("| 0 |"), "{out}");
     let out = rows(&bob, "SELECT sum(amount) AS s FROM main.default.sales").await;
     assert!(out.contains("17.8"), "{out}");
@@ -108,19 +138,33 @@ async fn unity_catalog_tables_and_grants() {
     uc.update_permissions(
         "table",
         "main.default.sales",
-        &[PermissionsChange { principal: "account users".into(), add: vec!["SELECT".into()], remove: vec![] }],
+        &[PermissionsChange {
+            principal: "account users".into(),
+            add: vec!["SELECT".into()],
+            remove: vec![],
+        }],
     )
     .unwrap();
-    for (securable, name, privilege) in [("catalog", "main", "USE_CATALOG"), ("schema", "main.default", "USE_SCHEMA")] {
+    for (securable, name, privilege) in [
+        ("catalog", "main", "USE_CATALOG"),
+        ("schema", "main.default", "USE_SCHEMA"),
+    ] {
         uc.update_permissions(
             securable,
             name,
-            &[PermissionsChange { principal: "finance".into(), add: vec![privilege.into()], remove: vec![] }],
+            &[PermissionsChange {
+                principal: "finance".into(),
+                add: vec![privilege.into()],
+                remove: vec![],
+            }],
         )
         .unwrap();
     }
     let out = rows(&carol, "SELECT name FROM main.default.sales ORDER BY id").await;
-    assert!(out.contains("| a ") && out.contains("| b ") && out.contains("| c "), "{out}");
+    assert!(
+        out.contains("| a ") && out.contains("| b ") && out.contains("| c "),
+        "{out}"
+    );
 
     admin
         .sql("DROP TABLE main.default.sales")
@@ -142,7 +186,11 @@ async fn declarative_pipeline_with_expectations_and_cdc() {
     let raw = dir.join("raw");
     std::fs::create_dir_all(&raw).unwrap();
     std::fs::write(raw.join("1.csv"), "id,v\n1,10\n2,-5\n3,7\n").unwrap();
-    std::fs::write(dir.join("changes.csv"), "id,name,op,ts\n1,ann,U,1\n2,bo,U,1\n1,anna,U,2\n2,bo,D,3\n").unwrap();
+    std::fs::write(
+        dir.join("changes.csv"),
+        "id,name,op,ts\n1,ann,U,1\n2,bo,U,1\n1,anna,U,2\n2,bo,D,3\n",
+    )
+    .unwrap();
     let sql = dir.join("pipeline.sql");
     std::fs::write(
         &sql,
@@ -166,7 +214,9 @@ async fn declarative_pipeline_with_expectations_and_cdc() {
         .create(PipelineSpec {
             name: "demo".into(),
             libraries: vec![Library {
-                file: Some(FileRef { path: sql.display().to_string() }),
+                file: Some(FileRef {
+                    path: sql.display().to_string(),
+                }),
                 glob: None,
             }],
             storage: dir.join("storage").display().to_string(),
@@ -177,7 +227,11 @@ async fn declarative_pipeline_with_expectations_and_cdc() {
     let silver = update.datasets.iter().find(|d| d.name == "silver").unwrap();
     assert_eq!(silver.rows_written, 2);
     assert_eq!(silver.expectations[0].failed, 1);
-    let customers = update.datasets.iter().find(|d| d.kind == "AUTO_CDC").unwrap();
+    let customers = update
+        .datasets
+        .iter()
+        .find(|d| d.kind == "AUTO_CDC")
+        .unwrap();
     assert_eq!(customers.rows_written, 1, "id 2 deleted, id 1 latest");
 
     let session = NativeSession::new();
@@ -209,7 +263,9 @@ async fn declarative_pipeline_with_expectations_and_cdc() {
         .create(PipelineSpec {
             name: "strict".into(),
             libraries: vec![Library {
-                file: Some(FileRef { path: dir.join("fail.sql").display().to_string() }),
+                file: Some(FileRef {
+                    path: dir.join("fail.sql").display().to_string(),
+                }),
                 glob: None,
             }],
             storage: dir.join("strict").display().to_string(),
@@ -272,7 +328,10 @@ async fn ingestion_is_incremental() {
         })
         .unwrap();
     assert_eq!(ingestions.run(&q).await.unwrap(), 3);
-    assert_eq!(ingestions.get(&q).unwrap().status.watermark.as_deref(), Some("3"));
+    assert_eq!(
+        ingestions.get(&q).unwrap().status.watermark.as_deref(),
+        Some("3")
+    );
     assert_eq!(ingestions.run(&q).await.unwrap(), 0);
 }
 
@@ -305,7 +364,12 @@ impl TaskExecutor for FlakyExecutor {
 fn task(key: &str, sql: &str, deps: &[&str]) -> TaskSettings {
     TaskSettings {
         task_key: key.into(),
-        depends_on: deps.iter().map(|d| TaskDependency { task_key: (*d).into() }).collect(),
+        depends_on: deps
+            .iter()
+            .map(|d| TaskDependency {
+                task_key: (*d).into(),
+            })
+            .collect(),
         sql_task: Some(SqlTask {
             query: Some(sql.into()),
             ..Default::default()
@@ -330,19 +394,42 @@ async fn finished(jobs: &Jobs, run_id: u64) -> engine_platform::jobs::Run {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn jobs_run_dags_with_retries_failures_and_cancel() {
     let dir = temp("jobs");
-    let jobs = Jobs::open(&dir, Arc::new(FlakyExecutor { calls: AtomicUsize::new(0) })).unwrap();
+    let jobs = Jobs::open(
+        &dir,
+        Arc::new(FlakyExecutor {
+            calls: AtomicUsize::new(0),
+        }),
+    )
+    .unwrap();
 
     let ok = jobs
         .create(JobSettings {
             name: "chain".into(),
-            tasks: vec![task("a", "SELECT 1", &[]), task("b", "SELECT flaky", &["a"]), task("c", "SELECT 3", &["b"])],
+            tasks: vec![
+                task("a", "SELECT 1", &[]),
+                task("b", "SELECT flaky", &["a"]),
+                task("c", "SELECT 3", &["b"]),
+            ],
             max_concurrent_runs: 1,
             ..Default::default()
         })
         .unwrap();
-    let run = finished(&jobs, jobs.run_now(ok, BTreeMap::new(), "ONE_TIME").unwrap()).await;
-    assert_eq!(run.state.result_state.as_deref(), Some("SUCCESS"), "{run:?}");
-    let b = run.tasks.iter().filter(|t| t.task_key == "b").max_by_key(|t| t.attempt_number).unwrap();
+    let run = finished(
+        &jobs,
+        jobs.run_now(ok, BTreeMap::new(), "ONE_TIME").unwrap(),
+    )
+    .await;
+    assert_eq!(
+        run.state.result_state.as_deref(),
+        Some("SUCCESS"),
+        "{run:?}"
+    );
+    let b = run
+        .tasks
+        .iter()
+        .filter(|t| t.task_key == "b")
+        .max_by_key(|t| t.attempt_number)
+        .unwrap();
     assert_eq!(b.attempt_number, 1, "retried once");
 
     let bad = jobs
@@ -353,7 +440,11 @@ async fn jobs_run_dags_with_retries_failures_and_cancel() {
             ..Default::default()
         })
         .unwrap();
-    let run = finished(&jobs, jobs.run_now(bad, BTreeMap::new(), "ONE_TIME").unwrap()).await;
+    let run = finished(
+        &jobs,
+        jobs.run_now(bad, BTreeMap::new(), "ONE_TIME").unwrap(),
+    )
+    .await;
     assert_eq!(run.state.result_state.as_deref(), Some("FAILED"));
     let b = run.tasks.iter().find(|t| t.task_key == "b").unwrap();
     assert_eq!(b.state.result_state.as_deref(), Some("UPSTREAM_FAILED"));
@@ -368,8 +459,15 @@ async fn jobs_run_dags_with_retries_failures_and_cancel() {
         .unwrap();
     let first = jobs.run_now(slow, BTreeMap::new(), "ONE_TIME").unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let second = finished(&jobs, jobs.run_now(slow, BTreeMap::new(), "ONE_TIME").unwrap()).await;
-    assert_eq!(second.state.life_cycle_state, "SKIPPED", "max_concurrent_runs");
+    let second = finished(
+        &jobs,
+        jobs.run_now(slow, BTreeMap::new(), "ONE_TIME").unwrap(),
+    )
+    .await;
+    assert_eq!(
+        second.state.life_cycle_state, "SKIPPED",
+        "max_concurrent_runs"
+    );
     jobs.cancel(first).unwrap();
     let first = finished(&jobs, first).await;
     assert_eq!(first.state.result_state.as_deref(), Some("CANCELED"));

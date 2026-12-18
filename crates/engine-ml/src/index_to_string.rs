@@ -5,9 +5,9 @@
 //! that metadata path is unavailable in this DataFrame-independent core.
 //!
 //! Spark 4.3.0 casts the input to `IntegerType` before checking bounds. This
-//! implementation mirrors JVM floating-point-to-int conversion (truncate
-//! toward zero, NaN to zero, and saturate at the `i32` limits), then requires
-//! the resulting index to be in `[0, labels.len())`.
+//! implementation truncates finite floating-point values toward zero and
+//! saturates within the JVM conversion range; NaN/infinity raise an ANSI cast
+//! overflow, while an index outside `[0, labels.len())` raises `Unseen index`.
 
 use std::fmt;
 
@@ -27,6 +27,7 @@ pub enum IndexToStringError {
     SameInputOutputColumn,
     LabelsRequired,
     UnseenIndex { row: usize, index: Option<i32> },
+    CastOverflow { row: usize, value: String },
     Persistence(String),
 }
 
@@ -47,6 +48,12 @@ impl fmt::Display for IndexToStringError {
                 index: Some(index), ..
             } => write!(f, "Unseen index: {index} ??"),
             Self::UnseenIndex { index: None, .. } => write!(f, "Unseen index: null ??"),
+            Self::CastOverflow { value, .. } => {
+                write!(
+                    f,
+                    "IndexToString cannot cast {value} to INT without overflow"
+                )
+            }
             Self::Persistence(detail) => {
                 write!(f, "IndexToString persistence failed: {detail}")
             }
@@ -99,6 +106,20 @@ impl IndexToString {
 
     pub fn labels(&self) -> &[String] {
         &self.labels
+    }
+
+    /// Return the matching label for one value, or `None` for null, cast
+    /// overflow, or an index outside the explicit labels.
+    ///
+    /// Spark classic reports cast overflow separately from an unseen index;
+    /// callers that need exact error details can distinguish non-finite
+    /// values before using this nullable mapping helper.
+    pub fn transform_value(&self, value: Option<f64>) -> Option<&str> {
+        let index = value.and_then(spark_double_to_int);
+        index
+            .and_then(|index| usize::try_from(index).ok())
+            .and_then(|index| self.labels.get(index))
+            .map(String::as_str)
     }
 
     pub fn uid(&self) -> &str {
@@ -181,36 +202,41 @@ impl IndexToString {
 
     /// Convert nullable numeric indices into labels.
     ///
-    /// Spark casts values to signed 32-bit integers before lookup. Thus a
-    /// fractional value is truncated toward zero, NaN casts to zero, and a
-    /// null or out-of-range result raises the Spark-style `Unseen index` error.
-    /// Since Spark's transformer fails on invalid indices, this method returns
-    /// an error at the first invalid row and does not return a partial result.
+    /// Spark casts values to signed 32-bit integers before lookup. Fractional
+    /// values are truncated toward zero. Null, NaN/infinity, and indices
+    /// outside the labels raise an error; no partial result is returned.
     pub fn transform(&self, values: &[Option<f64>]) -> Result<Vec<String>, IndexToStringError> {
         let mut output = Vec::with_capacity(values.len());
         for (row, value) in values.iter().enumerate() {
-            let index = value.map(spark_double_to_int);
-            let label = index
-                .and_then(|index| usize::try_from(index).ok())
-                .and_then(|index| self.labels.get(index));
-            match label {
-                Some(label) => output.push(label.clone()),
-                None => return Err(IndexToStringError::UnseenIndex { row, index }),
+            match self.transform_value(*value) {
+                Some(label) => output.push(label.to_string()),
+                None => {
+                    if let Some(value) = value {
+                        let Some(index) = spark_double_to_int(*value) else {
+                            return Err(IndexToStringError::CastOverflow {
+                                row,
+                                value: value.to_string(),
+                            });
+                        };
+                        return Err(IndexToStringError::UnseenIndex {
+                            row,
+                            index: Some(index),
+                        });
+                    }
+                    return Err(IndexToStringError::UnseenIndex { row, index: None });
+                }
             }
         }
         Ok(output)
     }
 }
 
-/// Match Java's `Double.toInt` conversion used by Spark's numeric cast.
-fn spark_double_to_int(value: f64) -> i32 {
-    if value.is_nan() {
-        0
-    } else if value >= i32::MAX as f64 {
-        i32::MAX
-    } else if value <= i32::MIN as f64 {
-        i32::MIN
+/// Match Spark 4.3.0 ANSI `DOUBLE -> INT`: finite values truncate toward zero,
+/// with the half-open overflow range checked before conversion.
+fn spark_double_to_int(value: f64) -> Option<i32> {
+    if !value.is_finite() || value >= i32::MAX as f64 + 1.0 || value <= i32::MIN as f64 - 1.0 {
+        None
     } else {
-        value.trunc() as i32
+        Some(value.trunc() as i32)
     }
 }

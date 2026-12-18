@@ -1,0 +1,7 @@
+# Optional override when Docker's default address pools are exhausted.
+# Choose a subnet that does not overlap host routes or existing Docker networks.
+networks:
+  cluster:
+    ipam:
+      config:
+        - subnet: ${SPARK_RUST_SUBNET:?set SPARK_RUST_SUBNET to an unused CIDR}

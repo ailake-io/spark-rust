@@ -185,7 +185,9 @@ async fn connect_regexp_substr_rejects_invalid_pattern() {
         .await;
     let error = result.expect_err("invalid regexp_substr pattern should fail");
     assert!(
-        error.to_string().contains("[INVALID_PARAMETER_VALUE.PATTERN]"),
+        error
+            .to_string()
+            .contains("[INVALID_PARAMETER_VALUE.PATTERN]"),
         "unexpected error: {error}"
     );
 }

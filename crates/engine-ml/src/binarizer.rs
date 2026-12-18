@@ -249,7 +249,11 @@ fn compress_binary_vector(
     size: usize,
     nonzero_values: Vec<(usize, f64)>,
 ) -> Result<MlVector, VectorError> {
-    if 1.5 * (nonzero_values.len() as f64 + 1.0) < size as f64 {
+    // Spark 4.3 compares estimated storage: 12*nnz + 28 bytes for
+    // sparse vectors versus 8*size + 12 for dense, choosing dense on ties.
+    let sparse_size = 12_u128 * nonzero_values.len() as u128 + 28;
+    let dense_size = 8_u128 * size as u128 + 12;
+    if sparse_size < dense_size {
         let (indices, values): (Vec<_>, Vec<_>) = nonzero_values.into_iter().unzip();
         Ok(MlVector::Sparse(SparseVector::new(size, indices, values)?))
     } else {
@@ -258,5 +262,71 @@ fn compress_binary_vector(
             values[index] = value;
         }
         Ok(MlVector::Dense(values))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vector_thresholds_match_spark_sparse_and_nan_rules() {
+        let sparse = MlVector::Sparse(SparseVector::new(4, vec![0], vec![-1.0]).unwrap());
+        assert_eq!(
+            Binarizer::new().transform(&sparse).unwrap(),
+            MlVector::Sparse(SparseVector::new(4, vec![], vec![]).unwrap())
+        );
+        assert_eq!(
+            Binarizer::new()
+                .with_threshold(-0.5)
+                .transform(&sparse)
+                .unwrap(),
+            MlVector::Dense(vec![0.0, 1.0, 1.0, 1.0])
+        );
+        let dense = MlVector::Dense(vec![f64::NAN, 0.0, 0.5, 1.0]);
+        assert_eq!(
+            Binarizer::new()
+                .with_threshold(0.5)
+                .transform(&dense)
+                .unwrap()
+                .to_dense(),
+            vec![0.0, 0.0, 0.0, 1.0]
+        );
+        assert_eq!(
+            Binarizer::new()
+                .with_threshold(-0.5)
+                .transform(&dense)
+                .unwrap()
+                .to_dense(),
+            vec![1.0; 4]
+        );
+        assert_eq!(
+            Binarizer::new().with_threshold(f64::NAN).transform(&dense),
+            Err(BinarizerError::InvalidThreshold)
+        );
+        assert_eq!(
+            Binarizer::new()
+                .transform(&MlVector::Dense(vec![0.0; 2]))
+                .unwrap(),
+            MlVector::Dense(vec![0.0; 2])
+        );
+        assert_eq!(
+            Binarizer::new()
+                .transform(&MlVector::Dense(vec![0.0; 3]))
+                .unwrap(),
+            MlVector::Sparse(SparseVector::new(3, vec![], vec![]).unwrap())
+        );
+        assert_eq!(
+            Binarizer::new()
+                .transform(&MlVector::Dense(vec![1.0, 1.0, 0.0, 0.0, 0.0]))
+                .unwrap(),
+            MlVector::Dense(vec![1.0, 1.0, 0.0, 0.0, 0.0])
+        );
+        assert_eq!(
+            Binarizer::new()
+                .transform(&MlVector::Dense(vec![1.0, 1.0, 0.0, 0.0, 0.0, 0.0]))
+                .unwrap(),
+            MlVector::Sparse(SparseVector::new(6, vec![0, 1], vec![1.0, 1.0]).unwrap())
+        );
     }
 }

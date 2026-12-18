@@ -31,7 +31,9 @@ fn literal(text: &str) -> String {
 fn qualified(name: &str) -> Result<String, String> {
     let parts: Vec<_> = name.split('.').map(str::trim).collect();
     if parts.is_empty() || parts.len() > 2 || parts.iter().any(|p| p.is_empty()) {
-        return Err(format!("DuckLake table must be `table` or `schema.table`, got `{name}`"));
+        return Err(format!(
+            "DuckLake table must be `table` or `schema.table`, got `{name}`"
+        ));
     }
     Ok(parts
         .iter()
@@ -58,14 +60,19 @@ pub(crate) fn script(
     // The CLI treats a line starting with `.` as a shell-level command (e.g.
     // `.shell`); the script is one line starting with SQL, so no input may
     // contain a line break. (-safe would also block ATTACH of local files.)
-    if path.into_iter().chain(options.values().map(String::as_str)).any(|v| v.contains(['\n', '\r'])) {
+    if path
+        .into_iter()
+        .chain(options.values().map(String::as_str))
+        .any(|v| v.contains(['\n', '\r']))
+    {
         return Err("DuckDB plugin inputs cannot contain line breaks".into());
     }
     let out = literal(&out.to_string_lossy());
     match format {
         "ducklake" => {
-            let catalog = option(options, "catalog")
-                .ok_or("ducklake reader needs option(\"catalog\", <metadata file or connection>)")?;
+            let catalog = option(options, "catalog").ok_or(
+                "ducklake reader needs option(\"catalog\", <metadata file or connection>)",
+            )?;
             let table = qualified(path.ok_or("ducklake reader needs load(\"<schema.table>\")")?)?;
             let mut attach = vec!["READ_ONLY".to_string()];
             if let Some(data_path) = option(options, "data_path") {
@@ -73,9 +80,9 @@ pub(crate) fn script(
             }
             let at = match option(options, "version") {
                 Some(version) => {
-                    let version: u64 = version
-                        .parse()
-                        .map_err(|_| format!("ducklake version must be a number, got `{version}`"))?;
+                    let version: u64 = version.parse().map_err(|_| {
+                        format!("ducklake version must be a number, got `{version}`")
+                    })?;
                     format!(" AT (VERSION => {version})")
                 }
                 None => String::new(),
@@ -83,7 +90,11 @@ pub(crate) fn script(
             // Load what the catalog needs, then lock DuckDB before ATTACH sees
             // client values.
             let mut load = String::from("INSTALL ducklake; LOAD ducklake; ");
-            for (prefix, extension) in [("sqlite:", "sqlite"), ("postgres:", "postgres"), ("mysql:", "mysql")] {
+            for (prefix, extension) in [
+                ("sqlite:", "sqlite"),
+                ("postgres:", "postgres"),
+                ("mysql:", "mysql"),
+            ] {
                 if catalog.starts_with(prefix) {
                     load.push_str(&format!("INSTALL {extension}; LOAD {extension}; "));
                 }
@@ -106,10 +117,14 @@ pub(crate) fn script(
             // spliced into the script.
             let query = literal(query.trim().trim_end_matches(';'));
             let attach = match option(options, "database") {
-                Some(database) => format!("ATTACH {} AS db (READ_ONLY); USE db; ", literal(database)),
+                Some(database) => {
+                    format!("ATTACH {} AS db (READ_ONLY); USE db; ", literal(database))
+                }
                 None => String::new(),
             };
-            Ok(format!("{LOCKDOWN}{attach}COPY (SELECT * FROM query({query})) TO {out} (FORMAT parquet);"))
+            Ok(format!(
+                "{LOCKDOWN}{attach}COPY (SELECT * FROM query({query})) TO {out} (FORMAT parquet);"
+            ))
         }
         other => Err(format!("not a DuckDB format: {other}")),
     }
@@ -156,14 +171,17 @@ pub(crate) async fn read(
             .arg(&script)
             .output()
             .await
-            .map_err(|e| format!("cannot run DuckDB plugin `{program}` (set SPARK_RUST_DUCKDB): {e}"))?;
+            .map_err(|e| {
+                format!("cannot run DuckDB plugin `{program}` (set SPARK_RUST_DUCKDB): {e}")
+            })?;
         if !output.status.success() {
             return Err(format!(
                 "DuckDB plugin failed: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
             ));
         }
-        let reader = std::fs::File::open(&file).map_err(|e| format!("DuckDB plugin output: {e}"))?;
+        let reader =
+            std::fs::File::open(&file).map_err(|e| format!("DuckDB plugin output: {e}"))?;
         datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(reader)
             .and_then(|builder| builder.build())
             .map_err(|e| e.to_string())?
@@ -185,8 +203,17 @@ mod tests {
             ("catalog".to_string(), "/x/it's.ducklake".to_string()),
             ("version".to_string(), "3".to_string()),
         ]);
-        let text = script("ducklake", Some("main.sa\"les"), &options, Path::new("/t/o.parquet"), false).unwrap();
-        assert!(text.contains("SET lock_configuration = true; ATTACH 'ducklake:/x/it''s.ducklake' AS lake (READ_ONLY)"));
+        let text = script(
+            "ducklake",
+            Some("main.sa\"les"),
+            &options,
+            Path::new("/t/o.parquet"),
+            false,
+        )
+        .unwrap();
+        assert!(text.contains(
+            "SET lock_configuration = true; ATTACH 'ducklake:/x/it''s.ducklake' AS lake (READ_ONLY)"
+        ));
         assert!(text.contains("lake.\"main\".\"sa\"\"les\" AT (VERSION => 3)"));
         assert!(script("ducklake", Some("a.b.c"), &options, Path::new("/o"), true).is_err());
         let bad = HashMap::from([
@@ -194,14 +221,19 @@ mod tests {
             ("version".to_string(), "1; DROP".to_string()),
         ]);
         assert!(script("ducklake", Some("t"), &bad, Path::new("/o"), true).is_err());
-        let shell = HashMap::from([("query".to_string(), "SELECT 1)\n.shell id\n(SELECT 1".to_string())]);
+        let shell = HashMap::from([(
+            "query".to_string(),
+            "SELECT 1)\n.shell id\n(SELECT 1".to_string(),
+        )]);
         assert!(script("duckdb", None, &shell, Path::new("/o"), true).is_err());
         // Off unless the server opts in; then still one statement only.
         let query = HashMap::from([("query".to_string(), "SELECT 1".to_string())]);
         assert!(script("duckdb", None, &query, Path::new("/o"), false).is_err());
-        assert!(script("duckdb", None, &query, Path::new("/o"), true)
-            .unwrap()
-            .starts_with("SET allow_community_extensions"));
+        assert!(
+            script("duckdb", None, &query, Path::new("/o"), true)
+                .unwrap()
+                .starts_with("SET allow_community_extensions")
+        );
         // Client SQL only ever appears as one quoted literal.
         let breakout = HashMap::from([(
             "query".to_string(),

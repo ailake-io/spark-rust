@@ -145,7 +145,9 @@ async fn write_durable_checkpoint(
     data_path: &Path,
     schema: &datafusion::arrow::datatypes::Schema,
     query: &NativeQuery,
-) -> Result<(), ConnectError> {
+    retain_memory: bool,
+    enforce_checkpoint_limits: bool,
+) -> Result<Vec<Vec<RecordBatch>>, ConnectError> {
     let checkpoint_directory = data_path.parent().ok_or_else(|| {
         ConnectError::UnsupportedPlan("checkpoint data path has no parent directory".into())
     })?;
@@ -160,52 +162,132 @@ async fn write_durable_checkpoint(
             checkpoint_directory
         ))
     })?;
-    std::fs::create_dir(checkpoint_directory).map_err(|error| {
-        ConnectError::UnsupportedPlan(format!(
-            "could not create checkpoint path {:?}: {error}",
-            checkpoint_directory
-        ))
-    })?;
-    let write_result: Result<(), ConnectError> = async {
-        let mut file = std::fs::File::create(data_path).map_err(|error| {
+    let mut directory_builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        directory_builder.mode(0o700);
+    }
+    directory_builder
+        .create(checkpoint_directory)
+        .map_err(|error| {
             ConnectError::UnsupportedPlan(format!(
-                "could not create checkpoint data file {:?}: {error}",
-                data_path
-            ))
-        })?;
-        {
-            let mut writer =
-                datafusion::arrow::ipc::writer::FileWriter::try_new(&mut file, schema)?;
-            let mut limits = LocalCacheMaterializationLimits::default();
-            for mut stream in query.execute_stream_partitioned().await? {
-                while let Some(batch) = stream.next().await {
-                    let batch = batch?;
-                    limits.check_and_add(&batch)?;
-                    writer.write(&batch)?;
-                }
-            }
-            writer.finish()?;
-        }
-        file.sync_all().map_err(|error| {
-            ConnectError::UnsupportedPlan(format!(
-                "could not flush checkpoint data file {:?}: {error}",
-                data_path
-            ))
-        })?;
-        std::fs::File::create(checkpoint_directory.join("_SUCCESS")).map_err(|error| {
-            ConnectError::UnsupportedPlan(format!(
-                "could not create checkpoint marker in {:?}: {error}",
+                "could not create checkpoint path {:?}: {error}",
                 checkpoint_directory
             ))
         })?;
-        Ok(())
+    let write_result: Result<Vec<Vec<RecordBatch>>, ConnectError> = async {
+        let mut files = Vec::new();
+        let mut limits = LocalCacheMaterializationLimits::default();
+        let mut memory_limits = LocalCacheMaterializationLimits::default();
+        let mut memory = retain_memory.then(Vec::new);
+        let mut disk_bytes = 0_usize;
+        let mut written_bytes = 0_u64;
+        for (index, mut stream) in query
+            .execute_stream_partitioned()
+            .await?
+            .into_iter()
+            .enumerate()
+        {
+            if index >= 10_000 {
+                return Err(ConnectError::UnsupportedPlan(
+                    "local cache/checkpoint supports at most 10000 partitions".into(),
+                ));
+            }
+            let mut memory_partition = Vec::new();
+            let name = if index == 0 {
+                "data.arrow".to_owned()
+            } else {
+                format!("part-{index:05}.arrow")
+            };
+            let mut file =
+                std::fs::File::create(checkpoint_directory.join(&name)).map_err(|error| {
+                    ConnectError::UnsupportedPlan(format!(
+                        "could not create checkpoint partition: {error}"
+                    ))
+                })?;
+            {
+                let mut writer =
+                    datafusion::arrow::ipc::writer::FileWriter::try_new(&mut file, schema)?;
+                while let Some(batch) = stream.next().await {
+                    let batch = batch?;
+                    if enforce_checkpoint_limits {
+                        limits.check_and_add(&batch)?;
+                    }
+                    disk_bytes = disk_bytes
+                        .checked_add(batch.get_array_memory_size())
+                        .ok_or_else(|| {
+                            ConnectError::UnsupportedPlan("cache byte count overflow".into())
+                        })?;
+                    if !enforce_checkpoint_limits && disk_bytes > 1024 * 1024 * 1024 {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "local disk cache exceeds 1 GiB Arrow data limit".into(),
+                        ));
+                    }
+                    if memory.is_some() {
+                        if memory_limits.check_and_add(&batch).is_ok() {
+                            memory_partition.push(batch.clone());
+                        } else {
+                            memory = None;
+                            memory_partition.clear();
+                        }
+                    }
+                    writer.write(&batch)?;
+                }
+                writer.finish()?;
+            }
+            file.sync_all().map_err(|error| {
+                ConnectError::UnsupportedPlan(format!(
+                    "could not flush checkpoint partition: {error}"
+                ))
+            })?;
+            written_bytes = written_bytes
+                .checked_add(
+                    file.metadata()
+                        .map_err(|error| ConnectError::UnsupportedPlan(error.to_string()))?
+                        .len(),
+                )
+                .ok_or_else(|| {
+                    ConnectError::UnsupportedPlan("cache file byte count overflow".into())
+                })?;
+            if !enforce_checkpoint_limits && written_bytes > 1024 * 1024 * 1024 {
+                return Err(ConnectError::UnsupportedPlan(
+                    "local disk cache exceeds 1 GiB file limit".into(),
+                ));
+            }
+            files.push(name);
+            if let Some(memory) = &mut memory {
+                memory.push(memory_partition);
+            }
+        }
+        let manifest = serde_json::json!({"version": 1, "partitions": files});
+        let manifest_path = checkpoint_directory.join("_partitions.json");
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_vec(&manifest)
+                .map_err(|error| ConnectError::UnsupportedPlan(error.to_string()))?,
+        )
+        .map_err(|error| ConnectError::UnsupportedPlan(error.to_string()))?;
+        std::fs::File::open(&manifest_path)
+            .and_then(|file| file.sync_all())
+            .map_err(|error| ConnectError::UnsupportedPlan(error.to_string()))?;
+        std::fs::File::create(checkpoint_directory.join("_SUCCESS"))
+            .and_then(|file| file.sync_all())
+            .map_err(|error| {
+                ConnectError::UnsupportedPlan(format!(
+                    "could not commit checkpoint marker: {error}"
+                ))
+            })?;
+        std::fs::File::open(checkpoint_directory)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|error| ConnectError::UnsupportedPlan(error.to_string()))?;
+        Ok(memory.unwrap_or_default())
     }
     .await;
-    if let Err(error) = write_result {
+    if write_result.is_err() {
         let _ = std::fs::remove_dir_all(checkpoint_directory);
-        return Err(error);
     }
-    Ok(())
+    write_result
 }
 
 /// Erros de adaptação entre a sessão Rust e o protocolo Connect.
@@ -271,8 +353,7 @@ pub struct ConnectSession {
     /// ML summaries by ObjectRef id (Spark Connect MLCommand cache).
     ml_summaries: Arc<RwLock<HashMap<String, ml_command::MlSummaryData>>>,
     /// Active structured-streaming queries by instance id.
-    streaming_queries:
-        Arc<RwLock<HashMap<String, Arc<streaming::StreamingQueryHandle>>>>,
+    streaming_queries: Arc<RwLock<HashMap<String, Arc<streaming::StreamingQueryHandle>>>>,
     /// TransformWithState per-query state snapshots:
     /// (query context, group fingerprint) -> pickled state dict bytes.
     tws_snapshots: Arc<RwLock<HashMap<(String, String), Vec<u8>>>>,
@@ -282,13 +363,24 @@ pub struct ConnectSession {
     current_tws_replay: Arc<std::sync::Mutex<bool>>,
 }
 
+#[derive(Debug)]
+struct CacheDirectory(PathBuf);
+
+impl Drop for CacheDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[derive(Clone)]
 struct CachedRelation {
     schema: SchemaRef,
     query: NativeQuery,
+    deferred_relation: Option<Arc<proto::Relation>>,
     materialized: Arc<tokio::sync::Mutex<Option<Vec<Vec<RecordBatch>>>>>,
     storage_level: proto::StorageLevel,
     durable_checkpoint_path: Option<PathBuf>,
+    cache_directory: Option<Arc<CacheDirectory>>,
 }
 
 /// One V2 partitioning bucket transform (`bucket(n, col)`), resolved to a
@@ -425,9 +517,8 @@ fn parse_iso8601_or_epoch_ms(text: &str) -> Option<i64> {
     if bytes.len() < 19 {
         return None;
     }
-    let num = |start: usize, len: usize| -> Option<i64> {
-        trimmed.get(start..start + len)?.parse().ok()
-    };
+    let num =
+        |start: usize, len: usize| -> Option<i64> { trimmed.get(start..start + len)?.parse().ok() };
     let year = num(0, 4)?;
     if bytes[4] != b'-' {
         return None;
@@ -516,14 +607,44 @@ fn restricted_relation_ok(relation: &proto::Relation) -> Result<(), ConnectError
             _ => Err(restricted_error("reading files")),
         },
         Some(
-            R::Sql(_) | R::Project(_) | R::Filter(_) | R::Join(_) | R::SetOp(_) | R::Sort(_)
-            | R::Limit(_) | R::Aggregate(_) | R::LocalRelation(_) | R::Sample(_) | R::Offset(_)
-            | R::Deduplicate(_) | R::Range(_) | R::SubqueryAlias(_) | R::Repartition(_) | R::ToDf(_)
-            | R::WithColumnsRenamed(_) | R::ShowString(_) | R::Drop(_) | R::Tail(_)
-            | R::WithColumns(_) | R::Hint(_) | R::Unpivot(_) | R::ToSchema(_)
-            | R::RepartitionByExpression(_) | R::Describe(_) | R::Summary(_) | R::Crosstab(_)
-            | R::Cov(_) | R::Corr(_) | R::ApproxQuantile(_) | R::FreqItems(_) | R::SampleBy(_)
-            | R::DropNa(_) | R::FillNa(_) | R::Replace(_) | R::Transpose(_) | R::WithRelations(_)
+            R::Sql(_)
+            | R::Project(_)
+            | R::Filter(_)
+            | R::Join(_)
+            | R::SetOp(_)
+            | R::Sort(_)
+            | R::Limit(_)
+            | R::Aggregate(_)
+            | R::LocalRelation(_)
+            | R::Sample(_)
+            | R::Offset(_)
+            | R::Deduplicate(_)
+            | R::Range(_)
+            | R::SubqueryAlias(_)
+            | R::Repartition(_)
+            | R::ToDf(_)
+            | R::WithColumnsRenamed(_)
+            | R::ShowString(_)
+            | R::Drop(_)
+            | R::Tail(_)
+            | R::WithColumns(_)
+            | R::Hint(_)
+            | R::Unpivot(_)
+            | R::ToSchema(_)
+            | R::RepartitionByExpression(_)
+            | R::Describe(_)
+            | R::Summary(_)
+            | R::Crosstab(_)
+            | R::Cov(_)
+            | R::Corr(_)
+            | R::ApproxQuantile(_)
+            | R::FreqItems(_)
+            | R::SampleBy(_)
+            | R::DropNa(_)
+            | R::FillNa(_)
+            | R::Replace(_)
+            | R::Transpose(_)
+            | R::WithRelations(_)
             | R::LateralJoin(_),
         ) => Ok(()),
         _ => Err(restricted_error("this operation")),
@@ -567,7 +688,11 @@ fn has_select_into(query: &datafusion::sql::sqlparser::ast::Query) -> bool {
         }
     }
     body(&query.body)
-        || query.with.as_ref().is_some_and(|with| with.cte_tables.iter().any(|cte| has_select_into(&cte.query)))
+        || query.with.as_ref().is_some_and(|with| {
+            with.cte_tables
+                .iter()
+                .any(|cte| has_select_into(&cte.query))
+        })
 }
 
 /// `SPARK_RUST_MASTER=sr://host:7077` (like `spark.master`) runs every
@@ -585,8 +710,14 @@ fn cluster_or_local_session(principal: Option<String>) -> NativeSession {
     // Unity Catalog from SPARK_RUST_UC_URL (a master) or SPARK_RUST_UC_DIR;
     // with SPARK_RUST_UC_PRINCIPAL, grants are enforced for that user.
     if let Some(backend) = engine_platform::uc_catalog::UcBackend::from_env() {
-        let principal = principal.or_else(|| std::env::var("SPARK_RUST_UC_PRINCIPAL").ok().filter(|p| !p.is_empty()));
-        if let Err(error) = engine_platform::uc_catalog::register_unity_catalog(&session, backend, principal) {
+        let principal = principal.or_else(|| {
+            std::env::var("SPARK_RUST_UC_PRINCIPAL")
+                .ok()
+                .filter(|p| !p.is_empty())
+        });
+        if let Err(error) =
+            engine_platform::uc_catalog::register_unity_catalog(&session, backend, principal)
+        {
             eprintln!("cannot attach Unity Catalog: {error}");
         }
     }
@@ -609,7 +740,8 @@ impl ConnectSession {
     pub fn for_principal(principal: Option<String>, restricted: bool) -> Self {
         let sql = cluster_or_local_session(principal);
         if restricted {
-            let rule = engine_platform::uc_catalog::RestrictedSessionRule::new(&sql.state_snapshot());
+            let rule =
+                engine_platform::uc_catalog::RestrictedSessionRule::new(&sql.state_snapshot());
             sql.add_analyzer_rule(Arc::new(rule));
         }
         Self {
@@ -694,8 +826,12 @@ impl ConnectSession {
         let Some(provider) = self.sql.state_snapshot().catalog_list().catalog(catalog) else {
             return Ok(None);
         };
-        let exists = provider.schema(schema).is_some_and(|s| s.table_exist(table));
-        let quoted = [catalog, schema, table].map(|p| quote_sql_identifier(p)).join(".");
+        let exists = provider
+            .schema(schema)
+            .is_some_and(|s| s.table_exist(table));
+        let quoted = [catalog, schema, table]
+            .map(|p| quote_sql_identifier(p))
+            .join(".");
         Ok(Some(CatalogTarget { quoted, exists }))
     }
 
@@ -715,8 +851,12 @@ impl ConnectSession {
         self.sql.register_view(&view, &query, true)?;
         let statement = match mode {
             CatalogWrite::Append => format!("INSERT INTO {} SELECT * FROM {view}", target.quoted),
-            CatalogWrite::Overwrite => format!("INSERT OVERWRITE {} SELECT * FROM {view}", target.quoted),
-            CatalogWrite::Create => format!("CREATE TABLE {} AS SELECT * FROM {view}", target.quoted),
+            CatalogWrite::Overwrite => {
+                format!("INSERT OVERWRITE {} SELECT * FROM {view}", target.quoted)
+            }
+            CatalogWrite::Create => {
+                format!("CREATE TABLE {} AS SELECT * FROM {view}", target.quoted)
+            }
         };
         let result = async { self.sql.sql(&statement).await?.collect().await }.await;
         let _ = self.sql.deregister_table(&view);
@@ -733,7 +873,12 @@ impl ConnectSession {
     pub fn restricted_command_ok(command: &proto::Command) -> Result<(), ConnectError> {
         use proto::command::CommandType;
         let no_paths = |options: &HashMap<String, String>| {
-            if options.keys().any(|k| matches!(k.to_ascii_lowercase().as_str(), "path" | "paths" | "location")) {
+            if options.keys().any(|k| {
+                matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "path" | "paths" | "location"
+                )
+            }) {
                 Err(restricted_error("path options"))
             } else {
                 Ok(())
@@ -744,7 +889,9 @@ impl ConnectSession {
             if parts.len() == 3 && !parts[0].eq_ignore_ascii_case("spark_catalog") {
                 Ok(())
             } else {
-                Err(restricted_error(&format!("writing {name} (only catalog.schema.table)")))
+                Err(restricted_error(&format!(
+                    "writing {name} (only catalog.schema.table)"
+                )))
             }
         };
         match command.command_type.as_ref() {
@@ -761,7 +908,9 @@ impl ConnectSession {
             Some(CommandType::WriteOperation(write)) => {
                 no_paths(&write.options)?;
                 match write.save_type.as_ref() {
-                    Some(proto::write_operation::SaveType::Table(table)) => catalog_table(&table.table_name),
+                    Some(proto::write_operation::SaveType::Table(table)) => {
+                        catalog_table(&table.table_name)
+                    }
                     _ => Err(restricted_error("writing to a path")),
                 }
             }
@@ -777,7 +926,7 @@ impl ConnectSession {
     /// Configures the durable directory used by reliable Spark Connect
     /// DataFrame checkpoints. The default is `SPARK_RUST_CHECKPOINT_DIR`.
     pub fn set_checkpoint_directory(&self, path: impl AsRef<Path>) -> Result<(), ConnectError> {
-        let path = path.as_ref();
+        let path = streaming::local_checkpoint_path(&path.as_ref().to_string_lossy())?;
         if path.as_os_str().is_empty() {
             return Err(ConnectError::UnsupportedPlan(
                 "checkpoint directory cannot be empty".into(),
@@ -789,7 +938,154 @@ impl ConnectSession {
         Ok(())
     }
 
-    /// Materializes a Connect relation into the local Arrow cache.
+    /// Read-only session metadata used by the Connect RDD checkpoint shim.
+    pub fn checkpoint_config_value(&self, key: &str) -> Result<Option<String>, ConnectError> {
+        if key == "spark.rust.checkpoint.dir" {
+            return self
+                .checkpoint_directory
+                .read()
+                .map(|path| {
+                    path.as_ref()
+                        .map(|path| path.to_string_lossy().into_owned())
+                })
+                .map_err(|_| {
+                    ConnectError::UnsupportedPlan("checkpoint directory lock is poisoned".into())
+                });
+        }
+        let Some(id) = key
+            .strip_prefix("spark.rust.checkpoint.")
+            .and_then(|s| s.strip_suffix(".status"))
+        else {
+            return Ok(None);
+        };
+        let cache = self.cached_remote_relations.read().map_err(|_| {
+            ConnectError::UnsupportedPlan("checkpoint relation lock is poisoned".into())
+        })?;
+        let Some(cached) = cache.get(id) else {
+            return Ok(None);
+        };
+        let materialized = cached
+            .materialized
+            .try_lock()
+            .is_ok_and(|guard| guard.is_some());
+        let path = if materialized && cached.cache_directory.is_none() {
+            cached
+                .durable_checkpoint_path
+                .as_ref()
+                .and_then(|path| path.parent())
+                .map(std::fs::canonicalize)
+                .transpose()
+                .map_err(|error| ConnectError::UnsupportedPlan(error.to_string()))?
+        } else {
+            None
+        };
+        Ok(Some(serde_json::json!({"materialized": materialized, "local": cached.durable_checkpoint_path.is_none() || cached.cache_directory.is_some(), "path": path.map(|p| p.to_string_lossy().into_owned())}).to_string()))
+    }
+
+    // Infer the RDD/DataFrame checkpoint schema without invoking map workers
+    // or reading a previously registered checkpoint. Execution uses the
+    // original relation, stored separately, on the first consuming action.
+    fn checkpoint_schema_relation(
+        &self,
+        relation: &proto::Relation,
+    ) -> Result<proto::Relation, ConnectError> {
+        if self.restricted {
+            restricted_relation_ok(relation)?;
+        }
+        let empty = |schema: SchemaRef| -> Result<proto::Relation, ConnectError> {
+            Ok(proto::Relation {
+                common: relation.common.clone(),
+                rel_type: Some(proto::relation::RelType::LocalRelation(
+                    proto::LocalRelation {
+                        data: Some(encode_batches(&schema, &[])?),
+                        schema: None,
+                    },
+                )),
+            })
+        };
+        let cached_schema = self
+            .cached_relations
+            .read()
+            .map_err(|_| ConnectError::UnsupportedPlan("cache lock is poisoned".into()))?
+            .iter()
+            .find(|(original, _)| original == relation)
+            .map(|(_, cached)| cached.schema.clone());
+        if let Some(schema) = cached_schema {
+            return empty(schema);
+        }
+        if let Some(proto::relation::RelType::CachedRemoteRelation(remote)) = &relation.rel_type {
+            let cache = self
+                .cached_remote_relations
+                .read()
+                .map_err(|_| ConnectError::UnsupportedPlan("checkpoint lock is poisoned".into()))?;
+            if let Some(cached) = cache.get(&remote.relation_id) {
+                return empty(cached.schema.clone());
+            }
+        }
+        if let Some(proto::relation::RelType::MapPartitions(map)) = &relation.rel_type {
+            if let Some(proto::common_inline_user_defined_function::Function::PythonUdf(python)) =
+                map.func.as_ref().and_then(|f| f.function.as_ref())
+            {
+                if let Some(output) = &python.output_type {
+                    if let ArrowDataType::Struct(fields) = connect_data_type(output)? {
+                        return empty(Arc::new(Schema::new(fields)));
+                    }
+                }
+            }
+        }
+        let mut result = relation.clone();
+        macro_rules! input {
+            ($node:expr) => {
+                if let Some(input) = &mut $node.input {
+                    **input = self.checkpoint_schema_relation(input)?;
+                }
+            };
+        }
+        match &mut result.rel_type {
+            Some(proto::relation::RelType::Project(node)) => {
+                input!(node);
+            }
+            Some(proto::relation::RelType::Filter(node)) => {
+                input!(node);
+            }
+            Some(proto::relation::RelType::Repartition(node)) => {
+                input!(node);
+            }
+            Some(proto::relation::RelType::RepartitionByExpression(node)) => {
+                input!(node);
+            }
+            Some(proto::relation::RelType::Sort(node)) => {
+                input!(node);
+            }
+            Some(proto::relation::RelType::Limit(node)) => {
+                input!(node);
+            }
+            Some(proto::relation::RelType::Offset(node)) => {
+                input!(node);
+            }
+            Some(proto::relation::RelType::Aggregate(node)) => {
+                input!(node);
+            }
+            Some(proto::relation::RelType::SubqueryAlias(node)) => {
+                input!(node);
+            }
+            Some(proto::relation::RelType::WithColumnsRenamed(node)) => {
+                input!(node);
+            }
+            Some(proto::relation::RelType::SetOp(node)) => {
+                if let Some(input) = &mut node.left_input {
+                    **input = self.checkpoint_schema_relation(input)?;
+                }
+                if let Some(input) = &mut node.right_input {
+                    **input = self.checkpoint_schema_relation(input)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(result)
+    }
+
+    /// Registers a Connect relation for lazy Arrow cache materialization.
     pub async fn persist_relation(
         &self,
         relation: &proto::Relation,
@@ -812,19 +1108,31 @@ impl ConnectSession {
             deserialized: true,
             replication: 1,
         });
-        if !level.use_memory || level.use_off_heap || level.replication != 1 {
+        if (!level.use_memory && !level.use_disk) || level.use_off_heap || level.replication != 1 {
             return Err(ConnectError::UnsupportedPlan(
-                "native Connect cache requires memory storage, on-heap data, and replication=1; disk-only and off-heap levels are unsupported".into(),
+                "native Connect cache requires memory or disk storage, on-heap data, and replication=1; off-heap and replicated levels are unsupported".into(),
             ));
         }
 
-        let query = self.plan_relation(relation).await?;
+        let query = self
+            .plan_relation(&self.checkpoint_schema_relation(relation)?)
+            .await?;
+        let cache_directory = level.use_disk.then(|| {
+            Arc::new(CacheDirectory(
+                std::env::temp_dir().join(format!("spark-rust-arrow-cache-{}", Uuid::new_v4())),
+            ))
+        });
+        let disk_path = cache_directory
+            .as_ref()
+            .map(|directory| directory.0.join("data.arrow"));
         let cached = CachedRelation {
             schema: query.arrow_schema(),
             query,
+            deferred_relation: Some(Arc::new(relation.clone())),
             materialized: Arc::new(tokio::sync::Mutex::new(None)),
             storage_level: level,
-            durable_checkpoint_path: None,
+            durable_checkpoint_path: disk_path,
+            cache_directory,
         };
         let mut cache = self
             .cached_relations
@@ -945,7 +1253,9 @@ impl ConnectSession {
         let relation = command.relation.as_ref().ok_or_else(|| {
             ConnectError::UnsupportedPlan("CheckpointCommand has no relation".into())
         })?;
-        let query = self.plan_relation(relation).await?;
+        let query = self
+            .plan_relation(&self.checkpoint_schema_relation(relation)?)
+            .await?;
         let schema = query.arrow_schema();
         std::fs::create_dir_all(&directory).map_err(|error| {
             ConnectError::UnsupportedPlan(format!(
@@ -958,6 +1268,7 @@ impl ConnectSession {
         let cached = CachedRelation {
             schema,
             query,
+            deferred_relation: Some(Arc::new(relation.clone())),
             materialized: Arc::new(tokio::sync::Mutex::new(None)),
             storage_level: proto::StorageLevel {
                 use_disk: true,
@@ -967,6 +1278,7 @@ impl ConnectSession {
                 replication: 1,
             },
             durable_checkpoint_path: Some(arrow_path),
+            cache_directory: None,
         };
         if command.eager {
             self.materialize_cached_relation(&cached).await?;
@@ -987,16 +1299,32 @@ impl ConnectSession {
     ) -> Result<Vec<Vec<RecordBatch>>, ConnectError> {
         let mut materialized = cached.materialized.lock().await;
         if materialized.is_none() {
+            let query = if let Some(relation) = &cached.deferred_relation {
+                // A cache entry must bypass itself; a reliable checkpoint may
+                // reuse an independently persisted source instead of rerunning it.
+                self.plan_relation_with_cache(
+                    relation,
+                    cached.durable_checkpoint_path.is_some() && cached.cache_directory.is_none(),
+                )
+                .await?
+            } else {
+                cached.query.clone()
+            };
             if let Some(path) = &cached.durable_checkpoint_path {
-                write_durable_checkpoint(path, cached.schema.as_ref(), &cached.query).await?;
-                // The durable plan reads from the Arrow file; do not retain
-                // every record batch in memory after writing the checkpoint.
-                *materialized = Some(Vec::new());
-                return Ok(Vec::new());
+                let memory = write_durable_checkpoint(
+                    path,
+                    cached.schema.as_ref(),
+                    &query,
+                    cached.cache_directory.is_some() && cached.storage_level.use_memory,
+                    cached.cache_directory.is_none(),
+                )
+                .await?;
+                *materialized = Some(memory.clone());
+                return Ok(memory);
             }
             let mut limits = LocalCacheMaterializationLimits::default();
             let mut partitions = Vec::new();
-            for mut stream in cached.query.execute_stream_partitioned().await? {
+            for mut stream in query.execute_stream_partitioned().await? {
                 let mut partition = Vec::new();
                 while let Some(batch) = stream.next().await {
                     let batch = batch?;
@@ -1015,8 +1343,60 @@ impl ConnectSession {
 
     async fn query_from_cache(&self, cached: CachedRelation) -> Result<NativeQuery, ConnectError> {
         let partitions = self.materialize_cached_relation(&cached).await?;
+        if cached.storage_level.use_memory && !partitions.is_empty() {
+            return self
+                .sql
+                .read_batches(cached.schema, partitions)
+                .map_err(ConnectError::Sql);
+        }
         if let Some(path) = &cached.durable_checkpoint_path {
-            return Ok(self.sql.read_arrow(&path.to_string_lossy()).await?);
+            let directory = path
+                .parent()
+                .ok_or_else(|| ConnectError::UnsupportedPlan("checkpoint has no parent".into()))?;
+            let bytes = std::fs::read(directory.join("_partitions.json"))
+                .map_err(|error| ConnectError::UnsupportedPlan(error.to_string()))?;
+            if bytes.len() > 16 * 1024 * 1024 {
+                return Err(ConnectError::UnsupportedPlan(
+                    "checkpoint manifest exceeds 16 MiB".into(),
+                ));
+            }
+            let manifest: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|error| ConnectError::UnsupportedPlan(error.to_string()))?;
+            let files = manifest
+                .get("partitions")
+                .and_then(serde_json::Value::as_array)
+                .filter(|_| manifest.get("version").and_then(serde_json::Value::as_u64) == Some(1))
+                .ok_or_else(|| {
+                    ConnectError::UnsupportedPlan("invalid checkpoint partition manifest".into())
+                })?;
+            let paths = files
+                .iter()
+                .map(|file| {
+                    let name = file.as_str().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("invalid checkpoint file name".into())
+                    })?;
+                    if name != "data.arrow"
+                        && !(name.starts_with("part-")
+                            && name.ends_with(".arrow")
+                            && name[5..name.len() - 6].bytes().all(|b| b.is_ascii_digit()))
+                    {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "invalid checkpoint partition path".into(),
+                        ));
+                    }
+                    Ok(directory.join(name))
+                })
+                .collect::<Result<Vec<_>, ConnectError>>()?;
+            return self
+                .sql
+                .read_arrow_partitions_with_owner(
+                    cached.schema,
+                    &paths,
+                    cached
+                        .cache_directory
+                        .map(|owner| owner as Arc<dyn std::fmt::Debug + Send + Sync>),
+                )
+                .map_err(ConnectError::Sql);
         }
         self.sql
             .read_batches(cached.schema, partitions)
@@ -1660,13 +2040,11 @@ impl ConnectSession {
                         .collect::<Vec<_>>()
                         .into(),
                 ),
-                ArrowDataType::List(item) => {
-                    ArrowDataType::List(Arc::new(Field::new(
-                        item.name().clone(),
-                        normalize_type(item.data_type()),
-                        item.is_nullable(),
-                    )))
-                }
+                ArrowDataType::List(item) => ArrowDataType::List(Arc::new(Field::new(
+                    item.name().clone(),
+                    normalize_type(item.data_type()),
+                    item.is_nullable(),
+                ))),
                 ArrowDataType::FixedSizeList(item, size) => ArrowDataType::FixedSizeList(
                     Arc::new(Field::new(
                         item.name().clone(),
@@ -1710,13 +2088,10 @@ impl ConnectSession {
                     .iter()
                     .enumerate()
                     .map(|(index, field)| {
-                        datafusion::arrow::compute::cast(
-                            batch.column(index),
-                            field.data_type(),
-                        )
-                        .map_err(|e| {
-                            ConnectError::Sql(datafusion::error::DataFusionError::from(e))
-                        })
+                        datafusion::arrow::compute::cast(batch.column(index), field.data_type())
+                            .map_err(|e| {
+                                ConnectError::Sql(datafusion::error::DataFusionError::from(e))
+                            })
                     })
                     .collect::<Result<Vec<_>, ConnectError>>()?;
                 kept.push(
@@ -1938,9 +2313,13 @@ impl ConnectSession {
             let mode = Mode::try_from(write.mode).unwrap_or(Mode::Unspecified);
             let write_mode = match (mode, target.exists) {
                 (Mode::Append, true) => CatalogWrite::Append,
-                (Mode::Overwrite | Mode::OverwritePartitions | Mode::Replace | Mode::CreateOrReplace, true) => {
-                    CatalogWrite::Overwrite
-                }
+                (
+                    Mode::Overwrite
+                    | Mode::OverwritePartitions
+                    | Mode::Replace
+                    | Mode::CreateOrReplace,
+                    true,
+                ) => CatalogWrite::Overwrite,
                 (Mode::Create | Mode::CreateOrReplace, false) => CatalogWrite::Create,
                 (Mode::Create, true) => return Err(table_exists(&write.table_name)),
                 (_, false) => return Err(table_not_found(&write.table_name)),
@@ -1948,7 +2327,7 @@ impl ConnectSession {
                     return Err(ConnectError::UnsupportedPlan(format!(
                         "writeTo mode {mode:?} is not supported for {}",
                         write.table_name
-                    )))
+                    )));
                 }
             };
             return self.write_catalog_table(input, &target, write_mode).await;
@@ -2029,9 +2408,7 @@ impl ConnectSession {
             // On a nonexistent path the condition is vacuous (create).
             let condition = write.overwrite_condition.as_ref().expect("checked above");
             let format = match write.provider.as_deref() {
-                Some(provider) if !provider.trim().is_empty() => {
-                    provider.to_ascii_lowercase()
-                }
+                Some(provider) if !provider.trim().is_empty() => provider.to_ascii_lowercase(),
                 _ => "parquet".to_owned(),
             };
             let existing_query = self
@@ -2870,10 +3247,13 @@ impl ConnectSession {
         ) -> Result<(Arc<Schema>, Vec<Vec<serde_json::Value>>), ConnectError> {
             // Nested UDTF calls inside TABLE subqueries recurse through the
             // same interception (the subquery text is strictly smaller).
-            let query = match Box::pin(session.try_run_registered_udtf_sql(sql)).await? {
-                Some(nested) => nested,
-                None => session.sql.sql(sql).await.map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?,
-            };
+            let query =
+                match Box::pin(session.try_run_registered_udtf_sql(sql)).await? {
+                    Some(nested) => nested,
+                    None => session.sql.sql(sql).await.map_err(|e| {
+                        ConnectError::Sql(datafusion::error::DataFusionError::from(e))
+                    })?,
+                };
             let schema = query.arrow_schema();
             let batches = query.collect().await.map_err(ConnectError::Sql)?;
             let mut rows = Vec::new();
@@ -3398,7 +3778,10 @@ impl ConnectSession {
             // DataFusion DML answers with a `count: UInt64` row; Spark's
             // INSERT runs eagerly and returns no columns.
             let schema = result.arrow_schema();
-            if query.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("INSERT"))
+            if query
+                .trim_start()
+                .get(..6)
+                .is_some_and(|w| w.eq_ignore_ascii_case("INSERT"))
                 && schema.fields().len() == 1
                 && schema.field(0).name() == "count"
                 && schema.field(0).data_type() == &datafusion::arrow::datatypes::DataType::UInt64
@@ -3507,7 +3890,11 @@ impl ConnectSession {
                 }
                 Ok(empty())
             }
-            CatalogStatement::ShowInCatalog { catalog, schema, pattern } => {
+            CatalogStatement::ShowInCatalog {
+                catalog,
+                schema,
+                pattern,
+            } => {
                 let state = self.sql.state_snapshot();
                 let provider = state.catalog_list().catalog(&catalog).ok_or_else(|| {
                     ConnectError::UnsupportedPlan(format!(
@@ -3529,7 +3916,11 @@ impl ConnectSession {
                 let rows = names.len();
                 match schema {
                     None => Ok(RecordBatch::try_new(
-                        Arc::new(Schema::new(vec![Field::new("namespace", DataType::Utf8, false)])),
+                        Arc::new(Schema::new(vec![Field::new(
+                            "namespace",
+                            DataType::Utf8,
+                            false,
+                        )])),
                         vec![Arc::new(StringArray::from(names))],
                     )?),
                     Some(schema) => Ok(RecordBatch::try_new(
@@ -3541,7 +3932,10 @@ impl ConnectSession {
                         vec![
                             Arc::new(StringArray::from(vec![schema; rows])),
                             Arc::new(StringArray::from(names)),
-                            Arc::new(datafusion::arrow::array::BooleanArray::from(vec![false; rows])),
+                            Arc::new(datafusion::arrow::array::BooleanArray::from(vec![
+                                false;
+                                rows
+                            ])),
                         ],
                     )?),
                 }
@@ -5428,10 +5822,7 @@ impl ConnectSession {
         result
     }
 
-    async fn execute_jdbc_write(
-        &self,
-        write: &proto::WriteOperation,
-    ) -> Result<(), ConnectError> {
+    async fn execute_jdbc_write(&self, write: &proto::WriteOperation) -> Result<(), ConnectError> {
         use proto::write_operation::SaveMode;
         let options_ci: std::collections::HashMap<String, String> = write
             .options
@@ -5461,9 +5852,7 @@ impl ConnectSession {
         });
         let endpoint = jvm_plugin::bridge_endpoint();
         jvm_plugin::check_bridge(&endpoint).await.map_err(|error| {
-            ConnectError::UnsupportedPlan(format!(
-                "JVM bridge unavailable at {endpoint}: {error}"
-            ))
+            ConnectError::UnsupportedPlan(format!("JVM bridge unavailable at {endpoint}: {error}"))
         })?;
         let input = write.input.as_ref().ok_or_else(|| {
             ConnectError::UnsupportedPlan("JDBC write has no input relation".into())
@@ -5851,7 +6240,23 @@ impl ConnectSession {
         &self,
         plan: &proto::Plan,
     ) -> Result<datafusion::arrow::datatypes::SchemaRef, ConnectError> {
-        Ok(self.query_for_plan(plan).await?.arrow_schema())
+        let mut schema_plan = plan.clone();
+        if let Some(proto::plan::OpType::Root(root)) = &mut schema_plan.op_type {
+            *root = self.checkpoint_schema_relation(root)?;
+        }
+        Ok(self.query_for_plan(&schema_plan).await?.arrow_schema())
+    }
+
+    /// Resolve a plan to physical metadata without scanning any input rows.
+    pub async fn analyze_plan_partition_count(
+        &self,
+        plan: &proto::Plan,
+    ) -> Result<usize, ConnectError> {
+        self.query_for_plan(plan)
+            .await?
+            .output_partition_count()
+            .await
+            .map_err(ConnectError::Sql)
     }
 
     /// `AnalyzePlan.TreeString` (`printSchema`): `StructType.treeString(level)` do Spark.
@@ -6377,8 +6782,7 @@ impl ConnectSession {
             let path = trimmed.strip_prefix("file://").unwrap_or(trimmed);
             return Ok(std::path::PathBuf::from(path));
         }
-        let (database, name) =
-            catalog::parse_table_identifier(trimmed, &self.current_database()?)?;
+        let (database, name) = catalog::parse_table_identifier(trimmed, &self.current_database()?)?;
         let table = self
             .catalog_table(&database, &name)?
             .ok_or_else(|| Self::catalog_object_not_found(trimmed, None))?;
@@ -6425,17 +6829,17 @@ impl ConnectSession {
         });
         let endpoint = jvm_plugin::bridge_endpoint();
         jvm_plugin::check_bridge(&endpoint).await.map_err(|error| {
-            ConnectError::UnsupportedPlan(format!(
-                "JVM bridge unavailable at {endpoint}: {error}"
-            ))
+            ConnectError::UnsupportedPlan(format!("JVM bridge unavailable at {endpoint}: {error}"))
         })?;
         let empty_schema = std::sync::Arc::new(datafusion::arrow::datatypes::Schema::empty());
         let mut ipc = Vec::new();
         {
             use datafusion::arrow::ipc::writer::StreamWriter;
-            let mut writer =
-                StreamWriter::try_new(&mut ipc, &empty_schema).map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?;
-            writer.finish().map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?;
+            let mut writer = StreamWriter::try_new(&mut ipc, &empty_schema)
+                .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?;
+            writer
+                .finish()
+                .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?;
         }
         let output_ipc = jvm_plugin::invoke_bridge_aux(
             &endpoint,
@@ -6447,13 +6851,18 @@ impl ConnectSession {
         .map_err(|error| {
             ConnectError::UnsupportedPlan(format!("JVM bridge JDBC read failed: {error}"))
         })?;
-        let reader =
-            datafusion::arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(output_ipc), None)
-                .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?;
+        let reader = datafusion::arrow::ipc::reader::StreamReader::try_new(
+            std::io::Cursor::new(output_ipc),
+            None,
+        )
+        .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?;
         let schema = reader.schema();
         let mut batches = Vec::new();
         for batch in reader {
-            batches.push(batch.map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?);
+            batches.push(
+                batch
+                    .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?,
+            );
         }
         Ok(self.sql.read_batches(schema, vec![batches])?)
     }
@@ -7400,6 +7809,14 @@ impl ConnectSession {
         &'a self,
         relation: &'a proto::Relation,
     ) -> Pin<Box<dyn Future<Output = Result<NativeQuery, ConnectError>> + Send + 'a>> {
+        self.plan_relation_with_cache(relation, true)
+    }
+
+    fn plan_relation_with_cache<'a>(
+        &'a self,
+        relation: &'a proto::Relation,
+        use_cache: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<NativeQuery, ConnectError>> + Send + 'a>> {
         Box::pin(async move {
             if self.restricted {
                 restricted_relation_ok(relation)?;
@@ -7409,7 +7826,7 @@ impl ConnectSession {
                 .read()
                 .map_err(|_| ConnectError::UnsupportedPlan("cache lock is poisoned".into()))?
                 .iter()
-                .find(|(cached_relation, _)| cached_relation == relation)
+                .find(|(cached_relation, _)| use_cache && cached_relation == relation)
                 .map(|(_, cached)| cached.clone());
             if let Some(cached) = cached {
                 return self.query_from_cache(cached).await;
@@ -7445,8 +7862,12 @@ impl ConnectSession {
                         )
                     })?;
                     let reader = StreamReader::try_new(std::io::Cursor::new(data), None)?;
-                    let schema = reader.schema();
-                    let batches = reader.collect::<Result<Vec<_>, _>>()?;
+                    let physical_schema = reader.schema();
+                    let schema = local_relation_metadata_schema(physical_schema, local.schema.as_deref())?;
+                    let batches = reader.map(|batch| {
+                        let batch = batch?;
+                        RecordBatch::try_new(schema.clone(), batch.columns().to_vec())
+                    }).collect::<Result<Vec<_>, _>>()?;
                     self.sql
                         .read_batches(schema, vec![batches])
                         .map_err(ConnectError::Sql)
@@ -8379,9 +8800,11 @@ impl ConnectSession {
                             }
                             Some(proto::expression::ExprType::ExpressionString(text)) => {
                                 expressions.push(spark_named(
-                                    input
-                                        .parse_sql_expr(&text.expression)
-                                        .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?,
+                                    input.parse_sql_expr(&text.expression).map_err(|e| {
+                                        ConnectError::Sql(datafusion::error::DataFusionError::from(
+                                            e,
+                                        ))
+                                    })?,
                                     expression,
                                 ));
                             }
@@ -8843,9 +9266,11 @@ impl ConnectSession {
                             let (condition, new_value) = if old_value.is_null() {
                                 (
                                     column().is_null(),
-                                    new_value
-                                        .cast_to(field.data_type())
-                                        .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?,
+                                    new_value.cast_to(field.data_type()).map_err(|e| {
+                                        ConnectError::Sql(datafusion::error::DataFusionError::from(
+                                            e,
+                                        ))
+                                    })?,
                                 )
                             } else if matches!(
                                 &old_value,
@@ -8898,9 +9323,11 @@ impl ConnectSession {
                             } else {
                                 (
                                     column().eq(lit(old_value)),
-                                    new_value
-                                        .cast_to(field.data_type())
-                                        .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?,
+                                    new_value.cast_to(field.data_type()).map_err(|e| {
+                                        ConnectError::Sql(datafusion::error::DataFusionError::from(
+                                            e,
+                                        ))
+                                    })?,
                                 )
                             };
                             builder = Some(match builder.take() {
@@ -8932,9 +9359,11 @@ impl ConnectSession {
                     let input = self.plan_relation(input).await?;
                     // where("a = 2") arrives as SQL text.
                     let condition = match condition.expr_type.as_ref() {
-                        Some(proto::expression::ExprType::ExpressionString(text)) => input
-                            .parse_sql_expr(&text.expression)
-                            .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?,
+                        Some(proto::expression::ExprType::ExpressionString(text)) => {
+                            input.parse_sql_expr(&text.expression).map_err(|e| {
+                                ConnectError::Sql(datafusion::error::DataFusionError::from(e))
+                            })?
+                        }
                         _ => connect_expression(condition, &self.sql)?,
                     };
                     input.filter(condition).map_err(ConnectError::Sql)
@@ -9553,17 +9982,25 @@ impl ConnectSession {
                     let right_relation = join.right.as_ref().ok_or_else(|| {
                         ConnectError::UnsupportedPlan("LateralJoin has no right input".into())
                     })?;
-                    if !lateral_right_is_independent_leaf(right_relation) {
-                        return Err(ConnectError::UnsupportedPlan(
-                            "native LateralJoin currently supports only independent right-side leaf relations; correlated right-side plans require Spark Connect plan-reference resolution"
-                                .into(),
-                        ));
-                    }
                     if !matches!(join.join_type, 1 | 3 | 7) {
                         return Err(ConnectError::UnsupportedPlan(format!(
                             "LateralJoin supports inner, left, and cross join types; got {}",
                             join.join_type
                         )));
+                    }
+                    let left_plan_id = left_relation
+                        .common
+                        .as_ref()
+                        .and_then(|common| common.plan_id);
+                    let condition_is_correlated =
+                        join.join_condition.as_ref().zip(left_plan_id).is_some_and(
+                            |(condition, plan_id)| {
+                                expression_references_plan_id(condition, plan_id)
+                            },
+                        );
+                    if !lateral_right_is_independent_leaf(right_relation) || condition_is_correlated
+                    {
+                        return execute_correlated_lateral_join(self, join).await;
                     }
                     let left = self.plan_relation(left_relation).await?;
                     let right = self.plan_relation(right_relation).await?;
@@ -10767,6 +11204,74 @@ fn relation_without_outer_projects(mut relation: &proto::Relation) -> &proto::Re
     }
 }
 
+fn expression_references_plan_id(expression: &proto::Expression, plan_id: i64) -> bool {
+    use proto::expression::ExprType;
+    match expression.expr_type.as_ref() {
+        Some(ExprType::UnresolvedAttribute(attribute)) => attribute.plan_id == Some(plan_id),
+        Some(ExprType::UnresolvedFunction(function)) => function
+            .arguments
+            .iter()
+            .any(|argument| expression_references_plan_id(argument, plan_id)),
+        Some(ExprType::Alias(alias)) => alias
+            .expr
+            .as_deref()
+            .is_some_and(|expression| expression_references_plan_id(expression, plan_id)),
+        Some(ExprType::Cast(cast)) => cast
+            .expr
+            .as_deref()
+            .is_some_and(|expression| expression_references_plan_id(expression, plan_id)),
+        Some(ExprType::SortOrder(order)) => order
+            .child
+            .as_deref()
+            .is_some_and(|expression| expression_references_plan_id(expression, plan_id)),
+        Some(ExprType::CallFunction(function)) => function
+            .arguments
+            .iter()
+            .any(|argument| expression_references_plan_id(argument, plan_id)),
+        Some(ExprType::CommonInlineUserDefinedFunction(function)) => function
+            .arguments
+            .iter()
+            .any(|argument| expression_references_plan_id(argument, plan_id)),
+        Some(ExprType::UnresolvedExtractValue(extract)) => {
+            [extract.child.as_deref(), extract.extraction.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|expression| expression_references_plan_id(expression, plan_id))
+        }
+        Some(ExprType::UpdateFields(update)) => [
+            update.struct_expression.as_deref(),
+            update.value_expression.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|expression| expression_references_plan_id(expression, plan_id)),
+        Some(ExprType::LambdaFunction(lambda)) => lambda
+            .function
+            .as_deref()
+            .is_some_and(|expression| expression_references_plan_id(expression, plan_id)),
+        Some(ExprType::NamedArgumentExpression(argument)) => argument
+            .value
+            .as_deref()
+            .is_some_and(|expression| expression_references_plan_id(expression, plan_id)),
+        Some(ExprType::Window(window)) => {
+            window
+                .window_function
+                .as_deref()
+                .is_some_and(|expression| expression_references_plan_id(expression, plan_id))
+                || window
+                    .partition_spec
+                    .iter()
+                    .any(|expression| expression_references_plan_id(expression, plan_id))
+                || window.order_spec.iter().any(|order| {
+                    order.child.as_deref().is_some_and(|expression| {
+                        expression_references_plan_id(expression, plan_id)
+                    })
+                })
+        }
+        _ => false,
+    }
+}
+
 /// Restrict the currently supported lateral-join subset to a right input that
 /// cannot carry references to the left plan. Correlated Connect plans require
 /// plan-id and `WithRelations` resolution before building DataFusion's
@@ -10782,6 +11287,488 @@ fn lateral_right_is_independent_leaf(relation: &proto::Relation) -> bool {
             .is_some_and(lateral_right_is_independent_leaf),
         _ => false,
     }
+}
+
+const MAX_CORRELATED_LATERAL_INPUT_ROWS: usize = 10_000;
+const MAX_CORRELATED_LATERAL_OUTPUT_ROWS: usize = 250_000;
+const MAX_CORRELATED_LATERAL_ARROW_BYTES: usize = 256 * 1024 * 1024;
+
+/// Execute the bounded local fallback for Spark Connect LateralJoin plans
+/// whose right side is correlated or is not an independent leaf.
+///
+/// Spark Connect carries an outer reference as an UnresolvedAttribute with
+/// the plan_id of the left relation. The local executor binds those references
+/// to each left row, plans the resulting right relation, then combines the
+/// batches. Independent non-leaf right plans are also accepted, but replanned
+/// for each left row. This fallback is intentionally capped because of that
+/// per-row planning and execution cost.
+async fn execute_correlated_lateral_join(
+    session: &ConnectSession,
+    join: &proto::LateralJoin,
+) -> Result<NativeQuery, ConnectError> {
+    let left_relation = join
+        .left
+        .as_deref()
+        .ok_or_else(|| ConnectError::UnsupportedPlan("LateralJoin has no left input".into()))?;
+    let right_relation = join
+        .right
+        .as_deref()
+        .ok_or_else(|| ConnectError::UnsupportedPlan("LateralJoin has no right input".into()))?;
+    let left_plan_id = left_relation
+        .common
+        .as_ref()
+        .and_then(|common| common.plan_id)
+        .ok_or_else(|| {
+            ConnectError::UnsupportedPlan(
+                "correlated LateralJoin requires a plan_id on the left relation".into(),
+            )
+        })?;
+    let left_query = session.plan_relation(left_relation).await?;
+    let left_schema = left_query.arrow_schema();
+    let left_batches = left_query.collect().await.map_err(ConnectError::Sql)?;
+    let left_batch = if left_batches.is_empty() {
+        RecordBatch::new_empty(Arc::clone(&left_schema))
+    } else {
+        datafusion::arrow::compute::concat_batches(&left_schema, &left_batches)
+            .map_err(|error| ConnectError::Sql(datafusion::error::DataFusionError::from(error)))?
+    };
+    if left_batch.num_rows() > MAX_CORRELATED_LATERAL_INPUT_ROWS {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "correlated LateralJoin currently supports at most {MAX_CORRELATED_LATERAL_INPUT_ROWS} left rows per query"
+        )));
+    }
+
+    let mut base_right = right_relation.clone();
+    if let Some(condition) = &join.join_condition {
+        base_right = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Filter(Box::new(proto::Filter {
+                input: Some(Box::new(base_right)),
+                condition: Some(condition.clone()),
+            }))),
+        };
+    }
+
+    let mut right_schema: Option<Arc<Schema>> = None;
+    let mut left_indices = Vec::<u32>::new();
+    let mut right_rows = Vec::<RecordBatch>::new();
+    let mut output_rows = 0_usize;
+    let mut output_bytes = 0_usize;
+    let is_left_join = join.join_type == 3;
+
+    // Planning once against typed NULLs discovers the output schema when the
+    // left side is empty, without inventing a result row.
+    if left_batch.num_rows() == 0 {
+        let null_columns = left_schema
+            .fields()
+            .iter()
+            .map(|field| datafusion::arrow::array::new_null_array(field.data_type(), 1))
+            .collect::<Vec<_>>();
+        let null_left = RecordBatch::try_new(Arc::clone(&left_schema), null_columns)?;
+        let mut right = base_right;
+        bind_lateral_outer_references(&mut right, left_plan_id, &null_left, 0)?;
+        right_schema = Some(session.plan_relation(&right).await?.arrow_schema());
+    } else {
+        for left_row in 0..left_batch.num_rows() {
+            let mut right = base_right.clone();
+            bind_lateral_outer_references(&mut right, left_plan_id, &left_batch, left_row)?;
+            let query = session.plan_relation(&right).await?;
+            let schema = query.arrow_schema();
+            if let Some(expected) = &right_schema {
+                if expected.as_ref() != schema.as_ref() {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "correlated LateralJoin right-side schema changed between left rows".into(),
+                    ));
+                }
+            } else {
+                right_schema = Some(Arc::clone(&schema));
+            }
+            let batches = query.collect().await.map_err(ConnectError::Sql)?;
+            let matched_rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+            for batch in &batches {
+                output_bytes = output_bytes
+                    .checked_add(batch.get_array_memory_size())
+                    .ok_or_else(|| {
+                        ConnectError::UnsupportedPlan(
+                            "correlated LateralJoin output byte count overflow".into(),
+                        )
+                    })?;
+                if output_bytes > MAX_CORRELATED_LATERAL_ARROW_BYTES {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "correlated LateralJoin output exceeds {MAX_CORRELATED_LATERAL_ARROW_BYTES} Arrow bytes"
+                    )));
+                }
+                for row in 0..batch.num_rows() {
+                    output_rows = output_rows.checked_add(1).ok_or_else(|| {
+                        ConnectError::UnsupportedPlan(
+                            "correlated LateralJoin output row count overflow".into(),
+                        )
+                    })?;
+                    if output_rows > MAX_CORRELATED_LATERAL_OUTPUT_ROWS {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "correlated LateralJoin currently supports at most {MAX_CORRELATED_LATERAL_OUTPUT_ROWS} output rows"
+                        )));
+                    }
+                    left_indices.push(u32::try_from(left_row).map_err(|_| {
+                        ConnectError::UnsupportedPlan(
+                            "correlated LateralJoin left row index exceeds Arrow UInt32 range"
+                                .into(),
+                        )
+                    })?);
+                    right_rows.push(batch.slice(row, 1));
+                }
+            }
+            if is_left_join && matched_rows == 0 {
+                left_indices.push(u32::try_from(left_row).map_err(|_| {
+                    ConnectError::UnsupportedPlan(
+                        "correlated LateralJoin left row index exceeds Arrow UInt32 range".into(),
+                    )
+                })?);
+                // A typed placeholder is replaced with a NULL row once the
+                // right-side schema is known below.
+                right_rows.push(RecordBatch::new_empty(Arc::new(Schema::empty())));
+            }
+        }
+    }
+
+    let mut right_schema = right_schema.ok_or_else(|| {
+        ConnectError::UnsupportedPlan(
+            "correlated LateralJoin could not resolve the right schema".into(),
+        )
+    })?;
+    if is_left_join {
+        let fields = right_schema
+            .fields()
+            .iter()
+            .map(|field| Arc::new(field.as_ref().clone().with_nullable(true)))
+            .collect::<Vec<_>>();
+        right_schema = Arc::new(Schema::new_with_metadata(
+            fields,
+            right_schema.metadata().clone(),
+        ));
+        for row in &mut right_rows {
+            if row.schema().fields().is_empty() {
+                let null_columns = right_schema
+                    .fields()
+                    .iter()
+                    .map(|field| datafusion::arrow::array::new_null_array(field.data_type(), 1))
+                    .collect::<Vec<_>>();
+                *row = RecordBatch::try_new(Arc::clone(&right_schema), null_columns)?;
+            } else {
+                *row = RecordBatch::try_new(Arc::clone(&right_schema), row.columns().to_vec())?;
+            }
+        }
+    }
+    let right_batch = if right_rows.is_empty() {
+        RecordBatch::new_empty(Arc::clone(&right_schema))
+    } else {
+        datafusion::arrow::compute::concat_batches(&right_schema, &right_rows)
+            .map_err(|error| ConnectError::Sql(datafusion::error::DataFusionError::from(error)))?
+    };
+    // Keep each side in a separate DataFrame so same-named output fields retain
+    // distinct qualifiers. Feeding a concatenated Arrow schema to read_batches
+    // loses those qualifiers and DataFusion rejects common outputs such as
+    // `left.id, right.id` as duplicate unqualified fields.
+    let mut row_id_name = "__spark_connect_lateral_row_id".to_owned();
+    while left_schema
+        .fields()
+        .iter()
+        .chain(right_schema.fields())
+        .any(|field| field.name() == &row_id_name)
+    {
+        row_id_name.push('_');
+    }
+
+    let mut left_fields = left_schema.fields().iter().cloned().collect::<Vec<_>>();
+    left_fields.push(Arc::new(Field::new(
+        &row_id_name,
+        ArrowDataType::UInt32,
+        false,
+    )));
+    let mut left_columns = left_batch.columns().to_vec();
+    left_columns.push(Arc::new(UInt32Array::from_iter_values(
+        0..u32::try_from(left_batch.num_rows()).unwrap_or(u32::MAX),
+    )));
+    let left_schema_with_id = Arc::new(Schema::new_with_metadata(
+        left_fields,
+        left_schema.metadata().clone(),
+    ));
+    let left_batch_with_id = RecordBatch::try_new(Arc::clone(&left_schema_with_id), left_columns)?;
+    let left = session
+        .sql
+        .read_batches(left_schema_with_id, vec![vec![left_batch_with_id]])
+        .map_err(ConnectError::Sql)?
+        .alias("__spark_connect_lateral_left")?;
+
+    let mut right_fields = right_schema.fields().iter().cloned().collect::<Vec<_>>();
+    right_fields.push(Arc::new(Field::new(
+        &row_id_name,
+        ArrowDataType::UInt32,
+        false,
+    )));
+    let mut right_columns = right_batch.columns().to_vec();
+    right_columns.push(Arc::new(UInt32Array::from(left_indices)));
+    let right_schema_with_id = Arc::new(Schema::new_with_metadata(
+        right_fields,
+        right_schema.metadata().clone(),
+    ));
+    let right_batch_with_id =
+        RecordBatch::try_new(Arc::clone(&right_schema_with_id), right_columns)?;
+    let right = session
+        .sql
+        .read_batches(right_schema_with_id, vec![vec![right_batch_with_id]])
+        .map_err(ConnectError::Sql)?
+        .alias("__spark_connect_lateral_right")?;
+
+    let joined = left
+        .join_using(
+            &right,
+            JoinType::Inner,
+            &[row_id_name.as_str()],
+            &[row_id_name.as_str()],
+            None,
+        )
+        .map_err(ConnectError::Sql)?;
+    // Keep the qualifiers on projected columns. The generic drop_columns
+    // helper resolves names without qualifiers, which is ambiguous when both
+    // inputs expose the same name.
+    let projection = joined
+        .logical_plan()
+        .schema()
+        .iter()
+        .filter(|(_, field)| field.name() != &row_id_name)
+        .map(|(qualifier, field)| {
+            Expr::Column(datafusion::common::Column::from((qualifier, field)))
+        })
+        .collect::<Vec<_>>();
+    joined.select(projection).map_err(ConnectError::Sql)
+}
+
+fn bind_lateral_outer_references(
+    relation: &mut proto::Relation,
+    plan_id: i64,
+    left_batch: &RecordBatch,
+    row: usize,
+) -> Result<usize, ConnectError> {
+    let mut replaced = 0;
+    match &mut relation.rel_type {
+        Some(proto::relation::RelType::Project(project)) => {
+            if let Some(input) = &mut project.input {
+                replaced += bind_lateral_outer_references(input, plan_id, left_batch, row)?;
+            }
+            for expression in &mut project.expressions {
+                replaced += bind_lateral_outer_expression(expression, plan_id, left_batch, row)?;
+            }
+        }
+        Some(proto::relation::RelType::Filter(filter)) => {
+            if let Some(input) = &mut filter.input {
+                replaced += bind_lateral_outer_references(input, plan_id, left_batch, row)?;
+            }
+            if let Some(condition) = &mut filter.condition {
+                replaced += bind_lateral_outer_expression(condition, plan_id, left_batch, row)?;
+            }
+        }
+        Some(proto::relation::RelType::Aggregate(aggregate)) => {
+            if let Some(input) = &mut aggregate.input {
+                replaced += bind_lateral_outer_references(input, plan_id, left_batch, row)?;
+            }
+            for expression in aggregate
+                .grouping_expressions
+                .iter_mut()
+                .chain(aggregate.aggregate_expressions.iter_mut())
+            {
+                replaced += bind_lateral_outer_expression(expression, plan_id, left_batch, row)?;
+            }
+        }
+        Some(proto::relation::RelType::Sort(sort)) => {
+            if let Some(input) = &mut sort.input {
+                replaced += bind_lateral_outer_references(input, plan_id, left_batch, row)?;
+            }
+            for order in &mut sort.order {
+                if let Some(expression) = &mut order.child {
+                    replaced +=
+                        bind_lateral_outer_expression(expression, plan_id, left_batch, row)?;
+                }
+            }
+        }
+        Some(proto::relation::RelType::Limit(limit)) => {
+            if let Some(input) = &mut limit.input {
+                replaced += bind_lateral_outer_references(input, plan_id, left_batch, row)?;
+            }
+        }
+        Some(proto::relation::RelType::SubqueryAlias(alias)) => {
+            if let Some(input) = &mut alias.input {
+                replaced += bind_lateral_outer_references(input, plan_id, left_batch, row)?;
+            }
+        }
+        Some(proto::relation::RelType::Hint(hint)) => {
+            if let Some(input) = &mut hint.input {
+                replaced += bind_lateral_outer_references(input, plan_id, left_batch, row)?;
+            }
+        }
+        Some(proto::relation::RelType::Read(_))
+        | Some(proto::relation::RelType::Range(_))
+        | Some(proto::relation::RelType::LocalRelation(_)) => {}
+        _ => {
+            return Err(ConnectError::UnsupportedPlan(
+                "correlated LateralJoin currently supports right-side filters, projections, aggregates, sorts, limits, aliases, hints, and local/read/range leaves"
+                    .into(),
+            ));
+        }
+    }
+    Ok(replaced)
+}
+
+fn bind_lateral_outer_expression(
+    expression: &mut proto::Expression,
+    plan_id: i64,
+    left_batch: &RecordBatch,
+    row: usize,
+) -> Result<usize, ConnectError> {
+    use proto::expression::ExprType;
+    let Some(expr_type) = expression.expr_type.as_mut() else {
+        return Err(ConnectError::UnsupportedPlan(
+            "correlated LateralJoin contains an unset expression".into(),
+        ));
+    };
+    let mut replaced = 0;
+    match expr_type {
+        ExprType::UnresolvedAttribute(attribute) if attribute.plan_id == Some(plan_id) => {
+            let name = attribute
+                .unparsed_identifier
+                .rsplit('.')
+                .next()
+                .unwrap_or(&attribute.unparsed_identifier)
+                .trim_matches('`');
+            if name.is_empty() || attribute.unparsed_identifier.contains(".") {
+                return Err(ConnectError::UnsupportedPlan(
+                    "correlated LateralJoin currently supports top-level outer columns only".into(),
+                ));
+            }
+            let index = left_batch
+                .schema()
+                .index_of(name)
+                .or_else(|_| {
+                    left_batch
+                        .schema()
+                        .fields()
+                        .iter()
+                        .position(|field| field.name().eq_ignore_ascii_case(name))
+                        .ok_or_else(|| {
+                            datafusion::arrow::error::ArrowError::SchemaError(format!(
+                                "outer column {name:?} not found"
+                            ))
+                        })
+                })
+                .map_err(|error| {
+                    ConnectError::UnsupportedPlan(format!(
+                        "cannot resolve correlated outer attribute {name:?}: {error}"
+                    ))
+                })?;
+            let value = ScalarValue::try_from_array(left_batch.column(index), row)?;
+            *expr_type = ExprType::Literal(scalar_to_connect_literal(value)?);
+            replaced = 1;
+        }
+        ExprType::UnresolvedFunction(function) => {
+            for argument in &mut function.arguments {
+                replaced += bind_lateral_outer_expression(argument, plan_id, left_batch, row)?;
+            }
+        }
+        ExprType::Alias(alias) => {
+            if let Some(child) = &mut alias.expr {
+                replaced += bind_lateral_outer_expression(child, plan_id, left_batch, row)?;
+            }
+        }
+        ExprType::Cast(cast) => {
+            if let Some(child) = &mut cast.expr {
+                replaced += bind_lateral_outer_expression(child, plan_id, left_batch, row)?;
+            }
+        }
+        ExprType::SortOrder(order) => {
+            if let Some(child) = &mut order.child {
+                replaced += bind_lateral_outer_expression(child, plan_id, left_batch, row)?;
+            }
+        }
+        ExprType::UnresolvedExtractValue(extract) => {
+            if let Some(child) = &mut extract.child {
+                replaced += bind_lateral_outer_expression(child, plan_id, left_batch, row)?;
+            }
+            if let Some(child) = &mut extract.extraction {
+                replaced += bind_lateral_outer_expression(child, plan_id, left_batch, row)?;
+            }
+        }
+        ExprType::UpdateFields(update) => {
+            if let Some(child) = &mut update.struct_expression {
+                replaced += bind_lateral_outer_expression(child, plan_id, left_batch, row)?;
+            }
+            if let Some(child) = &mut update.value_expression {
+                replaced += bind_lateral_outer_expression(child, plan_id, left_batch, row)?;
+            }
+        }
+        ExprType::LambdaFunction(lambda) => {
+            if let Some(child) = &mut lambda.function {
+                replaced += bind_lateral_outer_expression(child, plan_id, left_batch, row)?;
+            }
+        }
+        ExprType::CommonInlineUserDefinedFunction(function) => {
+            for argument in &mut function.arguments {
+                replaced += bind_lateral_outer_expression(argument, plan_id, left_batch, row)?;
+            }
+        }
+        ExprType::CallFunction(function) => {
+            for argument in &mut function.arguments {
+                replaced += bind_lateral_outer_expression(argument, plan_id, left_batch, row)?;
+            }
+        }
+        ExprType::NamedArgumentExpression(argument) => {
+            if let Some(value) = &mut argument.value {
+                replaced += bind_lateral_outer_expression(value, plan_id, left_batch, row)?;
+            }
+        }
+        ExprType::Window(window) => {
+            if let Some(function) = &mut window.window_function {
+                replaced += bind_lateral_outer_expression(function, plan_id, left_batch, row)?;
+            }
+            for expression in &mut window.partition_spec {
+                replaced += bind_lateral_outer_expression(expression, plan_id, left_batch, row)?;
+            }
+            for order in &mut window.order_spec {
+                if let Some(expression) = &mut order.child {
+                    replaced +=
+                        bind_lateral_outer_expression(expression, plan_id, left_batch, row)?;
+                }
+            }
+        }
+        ExprType::SubqueryExpression(_) => {
+            return Err(ConnectError::UnsupportedPlan(
+                "nested correlated subqueries inside LateralJoin are not supported yet".into(),
+            ));
+        }
+        ExprType::UnresolvedStar(star) if star.plan_id == Some(plan_id) => {
+            return Err(ConnectError::UnsupportedPlan(
+                "correlated LateralJoin does not support an outer star reference".into(),
+            ));
+        }
+        ExprType::UnresolvedRegex(regex) if regex.plan_id == Some(plan_id) => {
+            return Err(ConnectError::UnsupportedPlan(
+                "correlated LateralJoin does not support an outer regex reference".into(),
+            ));
+        }
+        ExprType::MergeAction(_) | ExprType::TypedAggregateExpression(_) => {
+            return Err(ConnectError::UnsupportedPlan(
+                "correlated LateralJoin does not support this expression type".into(),
+            ));
+        }
+        ExprType::UnresolvedAttribute(_)
+        | ExprType::Literal(_)
+        | ExprType::ExpressionString(_)
+        | ExprType::UnresolvedStar(_)
+        | ExprType::UnresolvedRegex(_)
+        | ExprType::UnresolvedNamedLambdaVariable(_)
+        | ExprType::DirectShufflePartitionId(_)
+        | ExprType::Extension(_) => {}
+    }
+    Ok(replaced)
 }
 
 /// Applies one pivot-value predicate to every aggregate expression below an
@@ -11182,8 +12169,8 @@ fn spark_auto_name(expression: &proto::Expression) -> Option<String> {
 
 /// `expression` as Spark SQL text, for naming only.
 fn spark_sql_text(expression: &proto::Expression) -> Option<String> {
-    use proto::expression::literal::LiteralType;
     use proto::expression::ExprType;
+    use proto::expression::literal::LiteralType;
     Some(match expression.expr_type.as_ref()? {
         ExprType::UnresolvedAttribute(attribute) => attribute.unparsed_identifier.clone(),
         ExprType::ExpressionString(text) => format!("({})", text.expression),
@@ -11197,7 +12184,9 @@ fn spark_sql_text(expression: &proto::Expression) -> Option<String> {
             LiteralType::Float(value) => java_float_text(f64::from(*value))?,
             LiteralType::Double(value) => java_float_text(*value)?,
             LiteralType::Decimal(decimal) => decimal.value.clone(),
-            LiteralType::String(text) => format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'")),
+            LiteralType::String(text) => {
+                format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
+            }
             LiteralType::Date(days) => {
                 let date = datafusion::arrow::temporal_conversions::date32_to_datetime(*days)?;
                 format!("DATE '{}'", date.date())
@@ -11211,7 +12200,10 @@ fn spark_sql_text(expression: &proto::Expression) -> Option<String> {
                 }
                 proto::expression::cast::CastToType::TypeStr(text) => text.to_ascii_uppercase(),
             };
-            format!("CAST({} AS {target})", spark_sql_text(cast.expr.as_deref()?)?)
+            format!(
+                "CAST({} AS {target})",
+                spark_sql_text(cast.expr.as_deref()?)?
+            )
         }
         ExprType::UnresolvedFunction(function) => {
             let args = function
@@ -11261,7 +12253,11 @@ fn spark_sql_text(expression: &proto::Expression) -> Option<String> {
                     if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                         return None;
                     }
-                    let distinct = if function.is_distinct { "DISTINCT " } else { "" };
+                    let distinct = if function.is_distinct {
+                        "DISTINCT "
+                    } else {
+                        ""
+                    };
                     format!("{name}({distinct}{})", args.join(", "))
                 }
             }
@@ -11506,6 +12502,25 @@ fn escape_regex(value: &str) -> String {
         escaped.push(character);
     }
     escaped
+}
+
+/// Overlay JSON StructType field metadata while retaining IPC physical types.
+/// PySpark supplies logical VectorUDT metadata in LocalRelation.schema rather
+/// than the Arrow IPC fields, whose storage type is a plain struct.
+fn local_relation_metadata_schema(physical: SchemaRef, declared: Option<&str>) -> Result<SchemaRef, ConnectError> {
+    let Some(json) = declared.filter(|value| value.trim_start().starts_with('{')) else { return Ok(physical); };
+    let value: serde_json::Value = serde_json::from_str(json).map_err(|error| ConnectError::UnsupportedPlan(format!("invalid LocalRelation schema JSON: {error}")))?;
+    let fields = value.get("fields").and_then(serde_json::Value::as_array)
+        .ok_or_else(|| ConnectError::UnsupportedPlan("LocalRelation JSON schema must have struct fields".into()))?;
+    if fields.len() != physical.fields().len() { return Err(ConnectError::UnsupportedPlan("LocalRelation JSON schema field count differs from IPC data".into())); }
+    let fields = physical.fields().iter().zip(fields).map(|(field,declared)| {
+        let mut metadata = field.metadata().clone();
+        if let Some(value) = declared.get("metadata") {
+            metadata.extend(connect_metadata_to_arrow(Some(&value.to_string()))?);
+        }
+        Ok(field.as_ref().clone().with_metadata(metadata))
+    }).collect::<Result<Vec<_>,ConnectError>>()?;
+    Ok(Arc::new(Schema::new_with_metadata(fields, physical.metadata().clone())))
 }
 
 fn parse_spark_schema(schema_text: &str) -> Result<SchemaRef, ConnectError> {
@@ -12462,7 +13477,7 @@ fn encode_batches(
                 &datafusion::arrow::record_batch::RecordBatchOptions::new()
                     .with_row_count(Some(batch.num_rows())),
             )
-                .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))
+            .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))
         })
         .collect::<Result<Vec<_>, _>>()?;
     let (schema, batches) = client_safe_batches(schema.as_ref(), &batches)?;
@@ -12499,21 +13514,13 @@ fn client_safe_batches(
                     .into(),
             ),
             ArrowDataType::List(item) => ArrowDataType::List(std::sync::Arc::new(
-                (**item)
-                    .clone()
-                    .with_data_type(normalize(item.data_type())),
+                (**item).clone().with_data_type(normalize(item.data_type())),
             )),
             ArrowDataType::LargeList(item) => ArrowDataType::LargeList(std::sync::Arc::new(
-                (**item)
-                    .clone()
-                    .with_data_type(normalize(item.data_type())),
+                (**item).clone().with_data_type(normalize(item.data_type())),
             )),
             ArrowDataType::FixedSizeList(item, size) => ArrowDataType::FixedSizeList(
-                std::sync::Arc::new(
-                    (**item)
-                        .clone()
-                        .with_data_type(normalize(item.data_type())),
-                ),
+                std::sync::Arc::new((**item).clone().with_data_type(normalize(item.data_type()))),
                 *size,
             ),
             ArrowDataType::Dictionary(index, value) => {
@@ -12538,10 +13545,7 @@ fn client_safe_batches(
             .iter()
             .all(|batch| batch.schema().as_ref() == schema)
     {
-        return Ok((
-            std::sync::Arc::new(schema.clone()),
-            batches.to_vec(),
-        ));
+        return Ok((std::sync::Arc::new(schema.clone()), batches.to_vec()));
     }
     let mut converted = Vec::with_capacity(batches.len());
     for batch in batches {
@@ -12554,16 +13558,14 @@ fn client_safe_batches(
                 if column.data_type() == field.data_type() {
                     Ok(column.clone())
                 } else {
-                    datafusion::arrow::compute::cast(column, field.data_type()).map_err(|e| {
-                        ConnectError::Sql(datafusion::error::DataFusionError::from(e))
-                    })
+                    datafusion::arrow::compute::cast(column, field.data_type())
+                        .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))
                 }
             })
             .collect::<Result<Vec<_>, ConnectError>>()?;
         converted.push(
-            RecordBatch::try_new(safe_schema.clone(), columns).map_err(|e| {
-                ConnectError::Sql(datafusion::error::DataFusionError::from(e))
-            })?,
+            RecordBatch::try_new(safe_schema.clone(), columns)
+                .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?,
         );
     }
     Ok((safe_schema, converted))
@@ -13702,9 +14704,11 @@ fn connect_window_expression(
                 .collect::<Result<Vec<_>, _>>()?;
             if name == "nth_value" {
                 let offset = match &arguments[1] {
-                    Expr::Literal(value, _) => value
-                        .cast_to(&ArrowDataType::Int64)
-                        .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?,
+                    Expr::Literal(value, _) => {
+                        value.cast_to(&ArrowDataType::Int64).map_err(|e| {
+                            ConnectError::Sql(datafusion::error::DataFusionError::from(e))
+                        })?
+                    }
                     other => {
                         return Err(ConnectError::UnsupportedPlan(format!(
                             "nth_value offset must be a positive integer literal, got {other}"
@@ -14552,5 +15556,26 @@ mod restricted_sql_tests {
         ] {
             assert!(!restricted_sql_ok(denied), "{denied}");
         }
+    }
+}
+
+#[cfg(test)]
+mod local_relation_metadata_regression {
+    use super::*;
+
+    #[tokio::test]
+    async fn local_relation_retains_json_field_metadata_in_plan_and_results() {
+        let physical = Arc::new(Schema::new(vec![Field::new("value",ArrowDataType::Int32,false)]));
+        let batch=RecordBatch::try_new(physical.clone(),vec![Arc::new(datafusion::arrow::array::Int32Array::from(vec![1,2]))]).unwrap();
+        let mut data=Vec::new();
+        { let mut writer=datafusion::arrow::ipc::writer::StreamWriter::try_new(&mut data,&physical).unwrap();writer.write(&batch).unwrap();writer.finish().unwrap(); }
+        let metadata=serde_json::json!({"ml_attr":{"num_attrs":1,"attrs":{"numeric":[{"idx":0,"name":"a"}]}},"tag":"retained"});
+        let declared=serde_json::json!({"type":"struct","fields":[{"name":"value","type":"integer","nullable":false,"metadata":metadata}]}).to_string();
+        let relation=proto::Relation{common:None,rel_type:Some(proto::relation::RelType::LocalRelation(proto::LocalRelation{data:Some(data),schema:Some(declared)}))};
+        let session=ConnectSession::new();let query=session.plan_relation(&relation).await.unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&arrow_metadata_to_connect(query.arrow_schema().field(0).metadata()).unwrap()).unwrap(),metadata);
+        let batches=query.collect().await.unwrap();
+        assert_eq!(batches.iter().map(|batch|batch.num_rows()).sum::<usize>(),2);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&arrow_metadata_to_connect(batches[0].schema().field(0).metadata()).unwrap()).unwrap(),metadata);
     }
 }

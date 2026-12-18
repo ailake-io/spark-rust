@@ -33,7 +33,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .parse::<SocketAddr>()?;
 
     println!("Spark Connect Rust server listening on {address}");
-    SparkConnectServer::new().serve(address).await.map_err(|e| e as Box<dyn std::error::Error>)?;
+    SparkConnectServer::new()
+        .serve(address)
+        .await
+        .map_err(|e| e as Box<dyn std::error::Error>)?;
     Ok(())
 }
 
@@ -50,7 +53,9 @@ fn check_args(args: &[String], usage: &str, flags: &[&str], positionals: usize) 
         let arg = &args[i];
         let error = if flags.contains(&arg.as_str()) {
             i += 1;
-            args.get(i).is_none().then(|| format!("{arg} needs a value"))
+            args.get(i)
+                .is_none()
+                .then(|| format!("{arg} needs a value"))
         } else if arg.starts_with('-') {
             Some(format!("unknown option {arg}"))
         } else {

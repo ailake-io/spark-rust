@@ -236,6 +236,24 @@ impl RegexTokenizer {
 
     /// Tokenize one string, returning a plan/execution error for invalid regexes.
     pub fn transform(&self, input: &str) -> Result<Vec<String>, RegexTokenizerError> {
+        let regex = self.compile_pattern()?;
+        self.transform_with_compiled_regex(input, &regex)
+    }
+
+    /// Compile this pattern with Java `Pattern`'s default ASCII semantics for
+    /// `\s`, which Spark uses unless Unicode character classes are enabled.
+    pub fn compile_pattern(&self) -> Result<Regex, RegexTokenizerError> {
+        Regex::new(&java_regex_compat_pattern(&self.pattern))
+            .map_err(|error| RegexTokenizerError::InvalidPattern(error.to_string()))
+    }
+
+    /// Tokenize using a precompiled pattern. Batch execution paths can compile
+    /// once per configured pattern instead of once for every input row.
+    pub fn transform_with_compiled_regex(
+        &self,
+        input: &str,
+        regex: &Regex,
+    ) -> Result<Vec<String>, RegexTokenizerError> {
         let lowered;
         let input = if self.to_lowercase {
             lowered = lowercase(input, self.locale.as_deref());
@@ -243,10 +261,8 @@ impl RegexTokenizer {
         } else {
             input
         };
-        let regex = Regex::new(&self.pattern)
-            .map_err(|error| RegexTokenizerError::InvalidPattern(error.to_string()))?;
         let tokens = if self.gaps {
-            split_on_matches(input, &regex)?
+            split_on_matches(input, regex)?
         } else {
             regex
                 .find_iter(input)
@@ -303,4 +319,45 @@ fn split_on_matches(input: &str, regex: &Regex) -> Result<Vec<String>, RegexToke
         tokens.pop();
     }
     Ok(tokens)
+}
+
+fn java_regex_compat_pattern(pattern: &str) -> String {
+    const JAVA_ASCII_SPACE_CLASS: &str = r"[\x20\t\n\x0B\x0C\r]";
+    const JAVA_ASCII_SPACE_CLASS_CONTENT: &str = r"\x20\t\n\x0B\x0C\r";
+
+    let mut converted = String::with_capacity(pattern.len());
+    let mut in_character_class = false;
+    let mut escaped = false;
+    for character in pattern.chars() {
+        if escaped {
+            if character == 's' {
+                converted.push_str(if in_character_class {
+                    JAVA_ASCII_SPACE_CLASS_CONTENT
+                } else {
+                    JAVA_ASCII_SPACE_CLASS
+                });
+            } else {
+                converted.push('\\');
+                converted.push(character);
+            }
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' => escaped = true,
+            '[' => {
+                in_character_class = true;
+                converted.push(character);
+            }
+            ']' => {
+                in_character_class = false;
+                converted.push(character);
+            }
+            _ => converted.push(character),
+        }
+    }
+    if escaped {
+        converted.push('\\');
+    }
+    converted
 }

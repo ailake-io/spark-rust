@@ -15,7 +15,7 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::execution::context::SessionContext;
 
-use crate::spark_delta::{scalar_to_partition_string, urlencode_segment, DeltaRoot};
+use crate::spark_delta::{DeltaRoot, scalar_to_partition_string, urlencode_segment};
 
 fn resolve_table_path(root: &Path, raw: &str) -> PathBuf {
     let cleaned = raw.strip_prefix("file://").unwrap_or(raw);
@@ -1723,7 +1723,11 @@ pub(crate) async fn write_iceberg_table(
             {"name": "key_metadata", "type": ["null", "bytes"], "field-id": 519, "default": null},
         ],
     });
-    root.put(&manifest_list_rel, write_avro_ocf(&manifest_list_schema, &list_entries)?).await?;
+    root.put(
+        &manifest_list_rel,
+        write_avro_ocf(&manifest_list_schema, &list_entries)?,
+    )
+    .await?;
 
     if is_new {
         let last_column_id = schema.fields().len() as i64;
@@ -1803,7 +1807,13 @@ pub(crate) async fn write_iceberg_table(
 
     let version = existing_metadata_path
         .as_deref()
-        .and_then(|path| path.trim_start_matches("metadata/").split('-').next()?.parse::<u64>().ok())
+        .and_then(|path| {
+            path.trim_start_matches("metadata/")
+                .split('-')
+                .next()?
+                .parse::<u64>()
+                .ok()
+        })
         .map(|v| v + 1)
         .unwrap_or(0);
     // Claim the version first, so two writers never both commit it. The
@@ -1825,7 +1835,11 @@ pub(crate) async fn write_iceberg_table(
         metadata_text.into_bytes(),
     )
     .await?;
-    root.put("metadata/version-hint.text", version.to_string().into_bytes()).await?;
+    root.put(
+        "metadata/version-hint.text",
+        version.to_string().into_bytes(),
+    )
+    .await?;
     Ok(())
 }
 

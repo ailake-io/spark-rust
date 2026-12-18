@@ -11,19 +11,19 @@ use std::sync::Arc;
 
 use ballista_core::extension::{SessionConfigExt, SessionStateExt};
 use ballista_core::registry::BallistaFunctionRegistry;
-use ballista_executor::executor_process::{start_executor_process, ExecutorProcessConfig};
+use ballista_executor::executor_process::{ExecutorProcessConfig, start_executor_process};
 use ballista_scheduler::cluster::BallistaCluster;
 use ballista_scheduler::config::SchedulerConfig;
 use ballista_scheduler::scheduler_process::{create_scheduler, start_grpc_service};
 use ballista_scheduler::scheduler_server::SchedulerServer;
-use datafusion_proto::protobuf::{LogicalPlanNode, PhysicalPlanNode};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::prelude::SessionConfig;
+use datafusion_proto::protobuf::{LogicalPlanNode, PhysicalPlanNode};
 use engine_sql::NativeSession;
 
 mod codec;
-pub use codec::{register_udf_codec, UdfCodec};
+pub use codec::{UdfCodec, register_udf_codec};
 
 /// Completes on Ctrl+C or SIGTERM.
 pub use ballista_core::utils::shutdown_signal;
@@ -68,7 +68,8 @@ pub fn init_cluster_tls() -> Result<bool> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let identity = Identity::from_pem(&cert_pem, &key_pem);
     let ca = Certificate::from_pem(&ca_pem);
-    let domain = var("SPARK_RUST_CLUSTER_TLS_DOMAIN").unwrap_or_else(|| DEFAULT_CLUSTER_TLS_DOMAIN.into());
+    let domain =
+        var("SPARK_RUST_CLUSTER_TLS_DOMAIN").unwrap_or_else(|| DEFAULT_CLUSTER_TLS_DOMAIN.into());
     ballista_core::utils::set_cluster_tls(ballista_core::utils::ClusterTls {
         server: ServerTlsConfig::new()
             .identity(identity.clone())
@@ -176,7 +177,9 @@ pub fn active_master(master: &str) -> Result<String> {
             return Ok(candidate.clone());
         }
     }
-    Err(DataFusionError::Execution(format!("no master in '{master}' is reachable")))
+    Err(DataFusionError::Execution(format!(
+        "no master in '{master}' is reachable"
+    )))
 }
 
 /// Master lists by the scheduler URL of each of their masters, so a query
@@ -206,7 +209,9 @@ fn register_failover(master: &str) -> Result<()> {
                 .iter()
                 .find(|(url, _)| url == failed)
                 .map(|(_, list)| list.clone())?;
-            active_master(&list).ok().and_then(|m| scheduler_url(&m).ok())
+            active_master(&list)
+                .ok()
+                .and_then(|m| scheduler_url(&m).ok())
         }));
     });
     Ok(())
@@ -256,10 +261,13 @@ pub async fn run_master_until<F: std::future::Future>(
     config.override_physical_codec = Some(Arc::new(codec::SparkPhysicalCodec::default()));
     config.validate().map_err(external)?;
     let grace = std::time::Duration::from_secs(config.graceful_shutdown_timeout_seconds);
-    let cluster = BallistaCluster::new_from_config(&config).await.map_err(external)?;
-    let scheduler = create_scheduler::<LogicalPlanNode, PhysicalPlanNode>(cluster, Arc::new(config))
+    let cluster = BallistaCluster::new_from_config(&config)
         .await
         .map_err(external)?;
+    let scheduler =
+        create_scheduler::<LogicalPlanNode, PhysicalPlanNode>(cluster, Arc::new(config))
+            .await
+            .map_err(external)?;
     on_start(ClusterView {
         scheduler: scheduler.clone(),
         started_at: std::time::SystemTime::now(),
@@ -376,13 +384,18 @@ impl ClusterView {
                     ExecutionStage::UnResolved(_) => (0, None, None),
                     ExecutionStage::Resolved(s) => (s.partitions, None, None),
                     ExecutionStage::Running(s) => (s.partitions, s.stage_metrics.as_deref(), None),
-                    ExecutionStage::Successful(s) => (s.partitions, Some(s.stage_metrics.as_slice()), None),
-                    ExecutionStage::Failed(s) => {
-                        (s.partitions, s.stage_metrics.as_deref(), Some(s.error_message.clone()))
+                    ExecutionStage::Successful(s) => {
+                        (s.partitions, Some(s.stage_metrics.as_slice()), None)
                     }
+                    ExecutionStage::Failed(s) => (
+                        s.partitions,
+                        s.stage_metrics.as_deref(),
+                        Some(s.error_message.clone()),
+                    ),
                 };
                 let tasks = stage.task_infos().unwrap_or_default();
-                let count = |f: fn(&Status) -> bool| tasks.iter().filter(|t| f(&t.task_status)).count();
+                let count =
+                    |f: fn(&Status) -> bool| tasks.iter().filter(|t| f(&t.task_status)).count();
                 StageInfo {
                     id: *id,
                     state: stage.variant_name().to_string(),
@@ -396,7 +409,9 @@ impl ClusterView {
                     },
                     tasks_running: count(|s| matches!(s, Status::Running(_))),
                     tasks_failed: count(|s| matches!(s, Status::Failed(_))),
-                    output_rows: metrics.and_then(|m| m.first()).and_then(|m| m.output_rows()),
+                    output_rows: metrics
+                        .and_then(|m| m.first())
+                        .and_then(|m| m.output_rows()),
                     plan: displayable(stage.plan()).indent(false).to_string(),
                     error,
                 }
@@ -408,7 +423,10 @@ impl ClusterView {
 
     /// Ask the scheduler to cancel query `job_id`.
     pub async fn cancel_query(&self, job_id: &str) -> Result<()> {
-        self.scheduler.cancel_job(job_id.to_string().into()).await.map_err(external)
+        self.scheduler
+            .cancel_job(job_id.to_string().into())
+            .await
+            .map_err(external)
     }
 
     pub async fn workers(&self) -> Result<Vec<WorkerInfo>> {
@@ -433,7 +451,12 @@ impl ClusterView {
                     port: meta.port,
                     cores: meta.specification.vcores,
                     last_heartbeat: last,
-                    status: if last.is_some_and(|t| now.saturating_sub(t) < 60) { "ALIVE" } else { "LOST" }.into(),
+                    status: if last.is_some_and(|t| now.saturating_sub(t) < 60) {
+                        "ALIVE"
+                    } else {
+                        "LOST"
+                    }
+                    .into(),
                 }
             })
             .collect())
@@ -441,7 +464,13 @@ impl ClusterView {
 
     pub async fn queries(&self) -> Result<Vec<QueryInfo>> {
         use ballista_core::serde::protobuf::job_status::Status;
-        let jobs = self.scheduler.state.task_manager.get_all_jobs().await.map_err(external)?;
+        let jobs = self
+            .scheduler
+            .state
+            .task_manager
+            .get_all_jobs()
+            .await
+            .map_err(external)?;
         let mut out: Vec<QueryInfo> = jobs
             .into_iter()
             .map(|job| QueryInfo {
@@ -519,7 +548,9 @@ pub async fn run_worker(options: WorkerOptions) -> Result<()> {
                 .is_ok_and(|r| r.is_ok());
                 failures = if ok { 0 } else { failures + 1 };
                 if failures >= 3 {
-                    eprintln!("master {addr} unreachable; exiting so the worker restarts against the new leader");
+                    eprintln!(
+                        "master {addr} unreachable; exiting so the worker restarts against the new leader"
+                    );
                     std::process::exit(75);
                 }
             }
@@ -552,7 +583,9 @@ pub async fn run_worker(options: WorkerOptions) -> Result<()> {
         override_physical_codec: Some(Arc::new(codec::SparkPhysicalCodec::default())),
         ..Default::default()
     };
-    start_executor_process(Arc::new(config)).await.map_err(external)
+    start_executor_process(Arc::new(config))
+        .await
+        .map_err(external)
 }
 
 fn external(error: impl std::error::Error + Send + Sync + 'static) -> DataFusionError {
@@ -569,7 +602,10 @@ mod tests {
         assert_eq!(scheduler_url("spark://h:9/").unwrap(), "http://h:9");
         assert_eq!(scheduler_url("h:1").unwrap(), "http://h:1");
         assert!(scheduler_url("sr://").is_err());
-        assert_eq!(super::master_list("sr://a:1, b:2"), ["sr://a:1", "sr://b:2"]);
+        assert_eq!(
+            super::master_list("sr://a:1, b:2"),
+            ["sr://a:1", "sr://b:2"]
+        );
         assert_eq!(super::master_list("a"), ["sr://a"]);
     }
 }
@@ -579,11 +615,22 @@ mod failover_test {
     use std::sync::Arc;
 
     use ballista_core::execution_plans::{failover_stream, set_scheduler_resolver};
-    use datafusion::arrow::datatypes::Schema;
+    use datafusion::arrow::array::Int64Array;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::error::{DataFusionError, Result};
-    use futures::stream::BoxStream;
     use futures::StreamExt;
+    use futures::stream::BoxStream;
+
+    fn large_int_batch(value: i64, rows: usize) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            false,
+        )]));
+        RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![value; rows]))])
+            .expect("large test batch")
+    }
 
     fn attempt(url: String) -> BoxStream<'static, Result<RecordBatch>> {
         if url == "new" {
@@ -597,15 +644,80 @@ mod failover_test {
     #[tokio::test]
     async fn failover_stream_resubmits_reads_on_a_new_leader() {
         set_scheduler_resolver(Box::new(|failed| {
-            Some(if failed == "old" { "new".into() } else { failed.into() })
+            Some(if failed == "old" {
+                "new".into()
+            } else {
+                failed.into()
+            })
         }));
         let out: Vec<_> = failover_stream("old".into(), true, attempt).collect().await;
         assert!(out.len() == 1 && out[0].is_ok());
         // Writes are not resubmitted.
-        let out: Vec<_> = failover_stream("old".into(), false, attempt).collect().await;
+        let out: Vec<_> = failover_stream("old".into(), false, attempt)
+            .collect()
+            .await;
         assert!(out.len() == 1 && out[0].is_err());
         // Same leader: a real error, returned as is.
-        let out: Vec<_> = failover_stream("other".into(), true, attempt).collect().await;
+        let out: Vec<_> = failover_stream("other".into(), true, attempt)
+            .collect()
+            .await;
         assert!(out.len() == 1 && out[0].is_err());
+
+        // Small batches remain private until the query attempt succeeds. If
+        // the scheduler fails, discard that prefix and return only the new
+        // leader's complete result, avoiding duplicate rows at the caller.
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed_attempts = Arc::clone(&attempts);
+        let partial_attempt = move |url: String| {
+            observed_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if url == "old" {
+                futures::stream::iter(vec![
+                    Ok(RecordBatch::new_empty(Arc::new(Schema::empty()))),
+                    Err(DataFusionError::Execution("gone after one batch".into())),
+                ])
+                .boxed()
+            } else {
+                futures::stream::once(async {
+                    Ok(RecordBatch::new_empty(Arc::new(Schema::empty())))
+                })
+                .boxed()
+            }
+        };
+        let out: Vec<_> = failover_stream("old".into(), true, partial_attempt)
+            .collect()
+            .await;
+        assert_eq!(out.len(), 1);
+        assert!(out[0].is_ok());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // A single output batch larger than the 8 MiB failover buffer is
+        // exposed immediately. A later scheduler error must not replay it.
+        let large_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed_large_attempts = Arc::clone(&large_attempts);
+        let large_rows = (8 * 1024 * 1024) / std::mem::size_of::<i64>() + 1;
+        let large_attempt = move |url: String| {
+            observed_large_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if url == "old" {
+                futures::stream::iter(vec![
+                    Ok(large_int_batch(3, large_rows)),
+                    Err(DataFusionError::Execution(
+                        "gone beyond buffer limit".into(),
+                    )),
+                ])
+                .boxed()
+            } else {
+                futures::stream::once(async {
+                    Ok(RecordBatch::new_empty(Arc::new(Schema::empty())))
+                })
+                .boxed()
+            }
+        };
+        let out: Vec<_> = failover_stream("old".into(), true, large_attempt)
+            .collect()
+            .await;
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].as_ref().unwrap().num_rows(), large_rows);
+        assert!(out[1].is_err());
+        assert_eq!(large_attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

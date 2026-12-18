@@ -219,3 +219,19 @@ fn expand_sparse(
         .checked_add(increment as isize)
         .ok_or(PolynomialExpansionError::ExpansionTooLarge)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expansion_preserves_spark_order_and_rejects_oversized_output() {
+        let model=PolynomialExpansion::new();
+        assert_eq!(model.transform(&MlVector::Dense(vec![2.0,3.0])).unwrap().to_dense(),vec![2.0,4.0,3.0,6.0,9.0]);
+        let input=MlVector::Sparse(SparseVector::new(2,vec![0],vec![2.0]).unwrap());
+        assert_eq!(model.transform(&input).unwrap(),MlVector::Sparse(SparseVector::new(5,vec![0,1],vec![2.0,4.0]).unwrap()));
+        let oversized=MlVector::Sparse(SparseVector::new(100000,vec![],vec![]).unwrap());
+        assert_eq!(model.with_degree(5).unwrap().transform(&oversized),Err(PolynomialExpansionError::ExpansionTooLarge));
+        assert!(PolynomialExpansion::new().with_degree(0).is_err());
+    }
+}

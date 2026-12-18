@@ -31,7 +31,10 @@ use crate::uc::{ColumnInfo, SchemaInfo, TableInfo, UnityCatalog};
 pub enum UcBackend {
     Local(UnityCatalog),
     /// Base URL of the server, e.g. `http://master:8080`.
-    Remote { url: String, token: Option<String> },
+    Remote {
+        url: String,
+        token: Option<String>,
+    },
 }
 
 impl fmt::Debug for UcBackend {
@@ -134,7 +137,11 @@ impl UcBackend {
             Self::Remote { .. } => {
                 let v: serde_json::Value = self.call(
                     reqwest::Method::GET,
-                    format!("/tables?catalog_name={}&schema_name={}", enc(&catalog), enc(&schema)),
+                    format!(
+                        "/tables?catalog_name={}&schema_name={}",
+                        enc(&catalog),
+                        enc(&schema)
+                    ),
                     None,
                 )?;
                 Ok(names(&v["tables"]))
@@ -146,7 +153,11 @@ impl UcBackend {
         match self {
             Self::Local(uc) => Ok(uc.get_table(full_name).ok()),
             Self::Remote { .. } => self
-                .call::<TableInfo>(reqwest::Method::GET, format!("/tables/{}", enc(&full_name)), None)
+                .call::<TableInfo>(
+                    reqwest::Method::GET,
+                    format!("/tables/{}", enc(&full_name)),
+                    None,
+                )
                 .map(Some)
                 .or_else(|e| {
                     if e.to_string().contains("does not exist") {
@@ -236,7 +247,11 @@ impl UcBackend {
             Self::Remote { .. } => {
                 let v: serde_json::Value = self.call(
                     reqwest::Method::GET,
-                    format!("/effective-permissions/create-table?principal={}&schema={}", enc(&principal), enc(&schema)),
+                    format!(
+                        "/effective-permissions/create-table?principal={}&schema={}",
+                        enc(&principal),
+                        enc(&schema)
+                    ),
                     None,
                 )?;
                 Ok(v["allowed"].as_bool() == Some(true))
@@ -251,7 +266,10 @@ impl UcBackend {
             Self::Remote { .. } => {
                 let v: serde_json::Value = self.call(
                     reqwest::Method::GET,
-                    format!("/effective-permissions/identities?principal={}", enc(&principal)),
+                    format!(
+                        "/effective-permissions/identities?principal={}",
+                        enc(&principal)
+                    ),
                     None,
                 )?;
                 serde_json::from_value(v["identities"].clone()).map_err(uc_error)
@@ -266,21 +284,38 @@ impl UcBackend {
         match self {
             Self::Local(uc) => uc.user_for_token(token),
             Self::Remote { url, .. } => {
-                let as_user = Self::Remote { url: url.clone(), token: Some(token.to_owned()) };
-                let v: serde_json::Value = as_user.call(reqwest::Method::GET, "/users/me".into(), None).ok()?;
-                Some((v["name"].as_str()?.to_owned(), v["admin"].as_bool() == Some(true)))
+                let as_user = Self::Remote {
+                    url: url.clone(),
+                    token: Some(token.to_owned()),
+                };
+                let v: serde_json::Value = as_user
+                    .call(reqwest::Method::GET, "/users/me".into(), None)
+                    .ok()?;
+                Some((
+                    v["name"].as_str()?.to_owned(),
+                    v["admin"].as_bool() == Some(true),
+                ))
             }
         }
     }
 
-    pub fn has_table_privilege(&self, principal: &str, table: &str, privilege: &str) -> Result<bool> {
+    pub fn has_table_privilege(
+        &self,
+        principal: &str,
+        table: &str,
+        privilege: &str,
+    ) -> Result<bool> {
         match self {
             Self::Local(uc) if privilege == "OWNER" => Ok(uc.owns_table(principal, table)),
             Self::Local(uc) => Ok(uc.has_table_privilege(principal, table, privilege)),
             Self::Remote { .. } => {
                 let v: serde_json::Value = self.call(
                     reqwest::Method::GET,
-                    format!("/effective-permissions/table/{}?principal={}", enc(&table), enc(&principal)),
+                    format!(
+                        "/effective-permissions/table/{}?principal={}",
+                        enc(&table),
+                        enc(&principal)
+                    ),
                     None,
                 )?;
                 Ok(v["privileges"]
@@ -291,7 +326,12 @@ impl UcBackend {
     }
 
     /// Unity Catalog's privilege check for `CREATE TABLE ... LOCATION`.
-    pub fn check_create_external_table(&self, principal: &str, schema: &str, location: &str) -> Result<()> {
+    pub fn check_create_external_table(
+        &self,
+        principal: &str,
+        schema: &str,
+        location: &str,
+    ) -> Result<()> {
         match self {
             Self::Local(uc) => uc
                 .check_create_external_table(principal, schema, location)
@@ -413,7 +453,12 @@ pub async fn try_create_external_table(session: &NativeSession, sql: &str) -> Op
     if create.query.is_some() {
         return None;
     }
-    let parts: Vec<String> = create.name.0.iter().map(|p| p.to_string().trim_matches('`').to_string()).collect();
+    let parts: Vec<String> = create
+        .name
+        .0
+        .iter()
+        .map(|p| p.to_string().trim_matches('`').to_string())
+        .collect();
     let [catalog, schema, table] = parts.as_slice() else {
         return None;
     };
@@ -423,13 +468,28 @@ pub async fn try_create_external_table(session: &NativeSession, sql: &str) -> Op
     // schema and CREATE_EXTERNAL_TABLE on an external location holding the
     // path. Overlap with other tables is refused for everyone (create_table).
     if let Some(principal) = &uc.principal {
-        if let Err(error) =
-            uc.backend.check_create_external_table(principal, &format!("{catalog}.{schema}"), &location)
-        {
+        if let Err(error) = uc.backend.check_create_external_table(
+            principal,
+            &format!("{catalog}.{schema}"),
+            &location,
+        ) {
             return Some(Err(error));
         }
     }
-    Some(create_external(session, uc, catalog, schema, table, &location, &format, &create.columns, create.if_not_exists).await)
+    Some(
+        create_external(
+            session,
+            uc,
+            catalog,
+            schema,
+            table,
+            &location,
+            &format,
+            &create.columns,
+            create.if_not_exists,
+        )
+        .await,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -444,15 +504,17 @@ async fn create_external(
     declared: &[datafusion::sql::sqlparser::ast::ColumnDef],
     if_not_exists: bool,
 ) -> Result<()> {
-    let canonical = crate::uc::canonical_location(location)
-        .map_err(|e| DataFusionError::Plan(e.message))?;
+    let canonical =
+        crate::uc::canonical_location(location).map_err(|e| DataFusionError::Plan(e.message))?;
     let location = canonical.as_str();
     let full_name = format!("{catalog}.{schema}.{table}");
     if uc.backend.get_table(&full_name)?.is_some() {
         return if if_not_exists {
             Ok(())
         } else {
-            Err(DataFusionError::Plan(format!("[TABLE_OR_VIEW_ALREADY_EXISTS] {full_name}")))
+            Err(DataFusionError::Plan(format!(
+                "[TABLE_OR_VIEW_ALREADY_EXISTS] {full_name}"
+            )))
         };
     }
     let columns = if declared.is_empty() {
@@ -461,7 +523,11 @@ async fn create_external(
             session.read_delta(location).await?
         } else {
             session
-                .sql(&format!("SELECT * FROM {}.`{}`", format.to_ascii_lowercase(), location.replace('`', "``")))
+                .sql(&format!(
+                    "SELECT * FROM {}.`{}`",
+                    format.to_ascii_lowercase(),
+                    location.replace('`', "``")
+                ))
                 .await?
         };
         columns(&query.arrow_schema())
@@ -503,7 +569,10 @@ impl CatalogProvider for UcCatalog {
     ) -> Result<Option<Arc<dyn SchemaProvider>>> {
         let mut owner = String::new();
         if let Some(principal) = &self.principal {
-            if !self.backend.schema_allowed(principal, "create", &self.catalog)? {
+            if !self
+                .backend
+                .schema_allowed(principal, "create", &self.catalog)?
+            {
                 return Err(DataFusionError::Plan(format!(
                     "[INSUFFICIENT_PERMISSIONS] User '{principal}' does not have CREATE_SCHEMA on Catalog '{}'.",
                     self.catalog
@@ -520,7 +589,11 @@ impl CatalogProvider for UcCatalog {
         Ok(None)
     }
 
-    fn deregister_schema(&self, name: &str, cascade: bool) -> Result<Option<Arc<dyn SchemaProvider>>> {
+    fn deregister_schema(
+        &self,
+        name: &str,
+        cascade: bool,
+    ) -> Result<Option<Arc<dyn SchemaProvider>>> {
         let full_name = format!("{}.{name}", self.catalog);
         if let Some(principal) = &self.principal {
             if !self.backend.schema_allowed(principal, "drop", &full_name)? {
@@ -570,7 +643,10 @@ impl UcSchema {
         let Some(principal) = &self.principal else {
             return Ok(());
         };
-        if self.backend.has_table_privilege(principal, table, privilege)? {
+        if self
+            .backend
+            .has_table_privilege(principal, table, privilege)?
+        {
             return Ok(());
         }
         Err(DataFusionError::Plan(format!(
@@ -581,7 +657,6 @@ impl UcSchema {
 
 #[async_trait]
 impl SchemaProvider for UcSchema {
-
     fn table_names(&self) -> Vec<String> {
         self.backend
             .table_names(&self.catalog, &self.schema)
@@ -699,16 +774,14 @@ fn with_schema(schema: SchemaRef, batches: Vec<RecordBatch>) -> Vec<RecordBatch>
 async fn open_table(info: &TableInfo) -> Result<Arc<dyn TableProvider>> {
     let session = NativeSession::new();
     if info.table_type == "VIEW" {
-        let sql = info
-            .view_definition
-            .as_deref()
-            .ok_or_else(|| DataFusionError::Plan(format!("view {} has no definition", info.full_name)))?;
+        let sql = info.view_definition.as_deref().ok_or_else(|| {
+            DataFusionError::Plan(format!("view {} has no definition", info.full_name))
+        })?;
         return Ok(session.sql(sql).await?.into_view());
     }
-    let location = info
-        .storage_location
-        .as_deref()
-        .ok_or_else(|| DataFusionError::Plan(format!("table {} has no location", info.full_name)))?;
+    let location = info.storage_location.as_deref().ok_or_else(|| {
+        DataFusionError::Plan(format!("table {} has no location", info.full_name))
+    })?;
     let query = match info.data_source_format.as_str() {
         "DELTA" => {
             if !session.is_delta_table(location).await? {
@@ -727,7 +800,7 @@ async fn open_table(info: &TableInfo) -> Result<Arc<dyn TableProvider>> {
         other => {
             return Err(DataFusionError::NotImplemented(format!(
                 "Unity Catalog table format {other}"
-            )))
+            )));
         }
     };
     Ok(query.into_view())
@@ -737,10 +810,19 @@ async fn empty_table(session: &NativeSession, info: &TableInfo) -> Result<Arc<dy
     let columns = info
         .columns
         .iter()
-        .map(|c| format!("CAST(NULL AS {}) AS `{}`", c.type_text, c.name.replace('`', "``")))
+        .map(|c| {
+            format!(
+                "CAST(NULL AS {}) AS `{}`",
+                c.type_text,
+                c.name.replace('`', "``")
+            )
+        })
         .collect::<Vec<_>>()
         .join(", ");
-    Ok(session.sql(&format!("SELECT {columns} WHERE false")).await?.into_view())
+    Ok(session
+        .sql(&format!("SELECT {columns} WHERE false"))
+        .await?
+        .into_view())
 }
 
 /// Replace `current_user()` with the principal and
@@ -777,7 +859,11 @@ fn bind_identity(sql: &str, principal: &str, identities: &[String]) -> String {
             out.push_str(&quoted);
         } else {
             let group = arg.trim_matches(|c| c == '\'' || c == '"');
-            out.push_str(if identities.iter().any(|g| g == group) { "TRUE" } else { "FALSE" });
+            out.push_str(if identities.iter().any(|g| g == group) {
+                "TRUE"
+            } else {
+                "FALSE"
+            });
         }
         rest = &args[close + 1..];
     }
@@ -799,7 +885,6 @@ impl fmt::Debug for UcTable {
 
 #[async_trait]
 impl TableProvider for UcTable {
-
     fn schema(&self) -> SchemaRef {
         self.inner.schema()
     }
@@ -845,7 +930,9 @@ impl TableProvider for UcTable {
         let parse = |sql: &str| {
             TRUSTED
                 .create_logical_expr(&bind_identity(sql, principal, &identities), &df_schema)
-                .map_err(|e| DataFusionError::Plan(format!("policy of {}: {e}", self.info.full_name)))
+                .map_err(|e| {
+                    DataFusionError::Plan(format!("policy of {}: {e}", self.info.full_name))
+                })
         };
         let source = datafusion::datasource::provider_as_source(self.inner.clone());
         let mut plan = LogicalPlanBuilder::scan(self.info.full_name.clone(), source, None)?;
@@ -859,11 +946,19 @@ impl TableProvider for UcTable {
         let mut columns = Vec::new();
         for i in indices {
             let field = schema.field(i);
-            let mask = self.info.column_masks.iter().find(|(c, _)| c.eq_ignore_ascii_case(field.name()));
+            let mask = self
+                .info
+                .column_masks
+                .iter()
+                .find(|(c, _)| c.eq_ignore_ascii_case(field.name()));
             columns.push(match mask {
-                Some((_, sql)) => datafusion::logical_expr::cast(parse(sql)?, field.data_type().clone())
-                    .alias(field.name()),
-                None => datafusion::logical_expr::col(datafusion::common::Column::from_name(field.name())),
+                Some((_, sql)) => {
+                    datafusion::logical_expr::cast(parse(sql)?, field.data_type().clone())
+                        .alias(field.name())
+                }
+                None => datafusion::logical_expr::col(datafusion::common::Column::from_name(
+                    field.name(),
+                )),
             });
         }
         plan = plan.project(columns)?;
@@ -920,7 +1015,6 @@ impl DisplayAs for DeltaSink {
 
 #[async_trait]
 impl DataSink for DeltaSink {
-
     fn schema(&self) -> &SchemaRef {
         &self.schema
     }
@@ -953,7 +1047,9 @@ fn enc(value: &str) -> String {
     value
         .bytes()
         .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
             _ => format!("%{b:02X}"),
         })
         .collect()
@@ -989,38 +1085,55 @@ impl RestrictedSessionRule {
         if self.builtins.contains(&(name.to_string(), kind)) {
             Ok(())
         } else {
-            Err(denied(format!("function {name} is not available to this user")))
+            Err(denied(format!(
+                "function {name} is not available to this user"
+            )))
         }
     }
 
     fn check(&self, plan: &datafusion::logical_expr::LogicalPlan) -> Result<()> {
         use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-        use datafusion::logical_expr::expr::WindowFunctionDefinition;
         use datafusion::logical_expr::LogicalPlan;
+        use datafusion::logical_expr::expr::WindowFunctionDefinition;
         plan.apply_with_subqueries(|node| {
             match node {
-                LogicalPlan::TableScan(scan) => {
-                    self.check_source(&datafusion::datasource::source_as_provider(&scan.source)?, &scan.table_name.to_string())?
-                }
+                LogicalPlan::TableScan(scan) => self.check_source(
+                    &datafusion::datasource::source_as_provider(&scan.source)?,
+                    &scan.table_name.to_string(),
+                )?,
                 LogicalPlan::Dml(dml) => {
                     let target = datafusion::datasource::source_as_provider(&dml.target)?;
                     if !(target.as_ref() as &dyn std::any::Any).is::<UcTable>() {
-                        return Err(denied(format!("{} is not a Unity Catalog table", dml.table_name)));
+                        return Err(denied(format!(
+                            "{} is not a Unity Catalog table",
+                            dml.table_name
+                        )));
                     }
                 }
                 LogicalPlan::Copy(_) | LogicalPlan::Ddl(_) | LogicalPlan::Statement(_) => {
-                    return Err(denied(format!("{} is not available to this user", node.display())));
+                    return Err(denied(format!(
+                        "{} is not available to this user",
+                        node.display()
+                    )));
                 }
                 _ => {}
             }
             node.apply_expressions(|expr| {
                 expr.apply(|e| {
                     match e {
-                        Expr::ScalarFunction(f) => self.builtin(f.name(), impl_type(f.func.inner().as_ref()))?,
-                        Expr::AggregateFunction(f) => self.builtin(f.func.name(), impl_type(f.func.inner().as_ref()))?,
+                        Expr::ScalarFunction(f) => {
+                            self.builtin(f.name(), impl_type(f.func.inner().as_ref()))?
+                        }
+                        Expr::AggregateFunction(f) => {
+                            self.builtin(f.func.name(), impl_type(f.func.inner().as_ref()))?
+                        }
                         Expr::WindowFunction(w) => match &w.fun {
-                            WindowFunctionDefinition::AggregateUDF(f) => self.builtin(f.name(), impl_type(f.inner().as_ref()))?,
-                            WindowFunctionDefinition::WindowUDF(f) => self.builtin(f.name(), impl_type(f.inner().as_ref()))?,
+                            WindowFunctionDefinition::AggregateUDF(f) => {
+                                self.builtin(f.name(), impl_type(f.inner().as_ref()))?
+                            }
+                            WindowFunctionDefinition::WindowUDF(f) => {
+                                self.builtin(f.name(), impl_type(f.inner().as_ref()))?
+                            }
                         },
                         _ => {}
                     }

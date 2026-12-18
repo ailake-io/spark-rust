@@ -136,6 +136,9 @@ async fn regexp_extract_rejects_invalid_group_indices_and_patterns() {
         "SELECT regexp_extract_all('abc', '(', 1)",
     ] {
         let error = query_error(sql).await;
-        assert!(error.contains("[INVALID_PARAMETER_VALUE.PATTERN]"), "{sql}: {error}");
+        assert!(
+            error.contains("[INVALID_PARAMETER_VALUE.PATTERN]"),
+            "{sql}: {error}"
+        );
     }
 }

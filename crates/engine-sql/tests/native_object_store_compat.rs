@@ -19,10 +19,16 @@ async fn cloud_schemes_get_a_store_and_unknown_ones_fail_clearly() {
     }
     let unknown = ObjectStoreUrl::parse("foo://bucket").unwrap();
     let error = runtime.object_store(&unknown).unwrap_err().to_string();
-    assert!(error.contains("no object store for scheme 'foo'"), "{error}");
+    assert!(
+        error.contains("no object store for scheme 'foo'"),
+        "{error}"
+    );
 
     // An unreachable endpoint is an I/O error, not "no suitable object store".
-    let error = match session.sql("SELECT * FROM parquet.`s3://bucket/missing.parquet`").await {
+    let error = match session
+        .sql("SELECT * FROM parquet.`s3://bucket/missing.parquet`")
+        .await
+    {
         Ok(q) => q.collect().await.unwrap_err().to_string(),
         Err(e) => e.to_string(),
     };

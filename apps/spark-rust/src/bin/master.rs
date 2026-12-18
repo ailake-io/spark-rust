@@ -18,9 +18,9 @@ use engine_platform::jobs::{Jobs, SessionTaskExecutor};
 use engine_platform::pipelines::{Pipelines, SessionFactory};
 use engine_platform::server::{ClusterInfo, Platform};
 use engine_platform::uc::UnityCatalog;
-use engine_platform::uc_catalog::{register_unity_catalog, UcBackend};
+use engine_platform::uc_catalog::{UcBackend, register_unity_catalog};
 use engine_sql::NativeSession;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// Scheduler view, master URL and the cluster token (for worker logs).
 struct Cluster(Arc<OnceLock<ClusterView>>, String, Option<String>);
@@ -28,7 +28,9 @@ struct Cluster(Arc<OnceLock<ClusterView>>, String, Option<String>);
 #[async_trait::async_trait]
 impl ClusterInfo for Cluster {
     async fn workers(&self) -> Value {
-        let Some(view) = self.0.get() else { return json!([]) };
+        let Some(view) = self.0.get() else {
+            return json!([]);
+        };
         let workers = view.workers().await.unwrap_or_default();
         Value::Array(
             workers
@@ -39,7 +41,9 @@ impl ClusterInfo for Cluster {
     }
 
     async fn queries(&self) -> Value {
-        let Some(view) = self.0.get() else { return json!([]) };
+        let Some(view) = self.0.get() else {
+            return json!([]);
+        };
         let queries = view.queries().await.unwrap_or_default();
         Value::Array(
             queries
@@ -53,7 +57,12 @@ impl ClusterInfo for Cluster {
     async fn query(&self, id: &str) -> Option<Value> {
         let view = self.0.get()?;
         let stages = view.query_stages(id).await.ok()??;
-        let info = view.queries().await.unwrap_or_default().into_iter().find(|q| q.id == id);
+        let info = view
+            .queries()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .find(|q| q.id == id);
         Some(json!({
             "id": id,
             "name": info.as_ref().map(|q| q.name.clone()),
@@ -70,14 +79,27 @@ impl ClusterInfo for Cluster {
 
     async fn worker_logs(&self, id: &str) -> Option<Result<String, String>> {
         let view = self.0.get()?;
-        let worker = view.workers().await.ok()?.into_iter().find(|w| w.id == id)?;
+        let worker = view
+            .workers()
+            .await
+            .ok()?
+            .into_iter()
+            .find(|w| w.id == id)?;
         // Workers serve their logs on their port + 2 (see worker --log-port).
         let port = worker.port.saturating_add(2);
         let tls = match engine_platform::worker_logs::ClusterTls::from_env() {
             Ok(tls) => tls,
             Err(error) => return Some(Err(error)),
         };
-        Some(engine_platform::worker_logs::fetch(&worker.host, port, self.2.as_deref(), tls.as_ref()).await)
+        Some(
+            engine_platform::worker_logs::fetch(
+                &worker.host,
+                port,
+                self.2.as_deref(),
+                tls.as_ref(),
+            )
+            .await,
+        )
     }
 
     async fn cancel_query(&self, id: &str) -> Result<(), String> {
@@ -86,7 +108,9 @@ impl ClusterInfo for Cluster {
     }
 
     fn summary(&self) -> Value {
-        let Some(view) = self.0.get() else { return json!({"master_url": self.1}) };
+        let Some(view) = self.0.get() else {
+            return json!({"master_url": self.1});
+        };
         let started = view
             .started_at
             .duration_since(std::time::UNIX_EPOCH)
@@ -146,7 +170,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     let token = flag("--token", "SPARK_RUST_TOKEN").filter(|t| !t.is_empty());
     let addr: std::net::SocketAddr = format!("{host}:{port}").parse()?;
-    let master_url = format!("sr://{}:{port}", if host == "0.0.0.0" { "127.0.0.1" } else { &host });
+    let master_url = format!(
+        "sr://{}:{port}",
+        if host == "0.0.0.0" {
+            "127.0.0.1"
+        } else {
+            &host
+        }
+    );
 
     // High availability: masters sharing a data dir (NFS, ReadWriteMany
     // volume) elect a leader with an exclusive lock; standbys wait here,
@@ -162,7 +193,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         match error {
             std::fs::TryLockError::WouldBlock => {
                 if !announced {
-                    println!("spark-rust master standby: another master holds {}", data_dir.join("leader.lock").display());
+                    println!(
+                        "spark-rust master standby: another master holds {}",
+                        data_dir.join("leader.lock").display()
+                    );
                     announced = true;
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -186,8 +220,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             session
         })
     };
-    let pipelines = Pipelines::open(data_dir.join("pipelines"), sessions.clone(), Some(UcBackend::Local(uc.clone())))?;
-    let ingestions = Ingestions::open(data_dir.join("ingestion"), sessions.clone(), Some(UcBackend::Local(uc.clone())))?;
+    let pipelines = Pipelines::open(
+        data_dir.join("pipelines"),
+        sessions.clone(),
+        Some(UcBackend::Local(uc.clone())),
+    )?;
+    let ingestions = Ingestions::open(
+        data_dir.join("ingestion"),
+        sessions.clone(),
+        Some(UcBackend::Local(uc.clone())),
+    )?;
     let executor = SessionTaskExecutor {
         sessions,
         pipelines: Some(pipelines.clone()),
@@ -198,7 +240,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let view = Arc::new(OnceLock::new());
     let platform = Platform {
-        cluster: Some(Arc::new(Cluster(Arc::clone(&view), master_url, token.clone()))),
+        cluster: Some(Arc::new(Cluster(
+            Arc::clone(&view),
+            master_url,
+            token.clone(),
+        ))),
         uc: Some(uc),
         jobs: Some(jobs.clone()),
         pipelines: Some(pipelines),
@@ -241,7 +287,9 @@ fn check_args(args: &[String], usage: &str, flags: &[&str], positionals: usize) 
         let arg = &args[i];
         let error = if flags.contains(&arg.as_str()) {
             i += 1;
-            args.get(i).is_none().then(|| format!("{arg} needs a value"))
+            args.get(i)
+                .is_none()
+                .then(|| format!("{arg} needs a value"))
         } else if arg.starts_with('-') {
             Some(format!("unknown option {arg}"))
         } else {
