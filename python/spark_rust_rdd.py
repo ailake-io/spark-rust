@@ -1210,10 +1210,21 @@ class RDD:
 def _cartesian_pairs(batches):
     import pandas as pd
 
+    controls = {"left": {}, "right": {}}
     for batch in batches:
-        pairs = [(a, b) for a, b in zip(batch["a"], batch["b"]) if a[:4] != _ACC and b[:4] != _ACC]
+        pairs = []
+        for left, right in zip(batch["a"], batch["b"]):
+            if left[:4] == _ACC:
+                controls["left"][left] = None
+            if right[:4] == _ACC:
+                controls["right"][right] = None
+            if left[:4] != _ACC and right[:4] != _ACC:
+                pairs.append((left, right))
         if pairs:
             yield pd.DataFrame({"v": [_dumps((_loads(a), _loads(b))) for a, b in pairs]})
+    replayed = list(controls["left"]) + list(controls["right"])
+    if replayed:
+        yield _control_frame(replayed, ["v"])
 
 
 class SparkContext:

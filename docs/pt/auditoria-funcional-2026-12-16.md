@@ -491,3 +491,8 @@ Validação final da entrega55: o script RDD geral existente terminou com `RDD O
 ### Entrega56 — accumulators em RDD.saveAsTextFile
 
 A conversão para texto agora preserva controles privados do RDD e os publica no mesmo ExecutePlan da escrita. Comparação no Docker contra Spark4.3 cobriu fonte de1,3 e2partições (última com cache); valores0..11 e accumulator=12 em todos os casos. O classic gerou1/3/2 arquivos part; o native gerou um em cada cenário, revelando limitação de particionamento já separada no CSV. O teste verifica conteúdo e contador, e não afirma paridade dos arquivos part, codecs, FS remotos ou retries. Evidência em target/project_audit/2026-12-18-rdd-save-text/. Próximo subitem: cartesian.
+
+
+### Entrega57 — accumulators em cartesian (gap parcial confirmado)
+
+Os deltas de ambos os pais agora atravessam o produto cartesiano pelo canal privado e não aparecem como pares de dados. Seis pares corretos em três cenários no Docker. O Spark clássico reexecutou pais não cacheados conforme partições opostas: contadores6/6 sem cache,3/6 com cache à esquerda,3/2 com ambos cacheados. Native local ficou3/2 nos três; iguala só o caso com ambos cacheados. Assim, o descarte dos controles foi corrigido, mas semântica de reavaliação, scheduling e retries permanece divergente. Não houve simulação por multiplicação porque a tentativa produziu valores incorretos. Evidência em target/project_audit/2026-12-18-rdd-cartesian/.
