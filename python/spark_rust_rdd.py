@@ -45,8 +45,11 @@ produce consistent partition contents across the count and indexing actions.
 
 Accumulator updates made on the workers travel with the data and are
 applied when an RDD action (collect, count, reduce, foreach, ...) finishes;
-take/first/isEmpty, toDF and saveAsTextFile do not apply them, and updates
-made before a cartesian are dropped.
+take/first/isEmpty scan partition prefixes and apply their updates. toDF
+and saveAsTextFile do not deliver all updates (toDF schema inference may
+apply a prefix), and updates made before a cartesian are dropped. New update events are deduplicated when cached data is reread;
+legacy checkpoint rows without event IDs cannot provide that guarantee.
+Task retry/speculation semantics are not fully reproduced.
 """
 
 import heapq
@@ -277,7 +280,8 @@ def _encode_batches(batches):
 
     def encode(b):
         if b[:4] == _ACC:
-            return json.dumps({"$acc": [[aid, _to_safe(d)] for aid, d in _loads(b[4:]).items()]})
+            event, deltas = _update_payload(b)
+            return json.dumps({"$acc": [[aid, _to_safe(d)] for aid, d in deltas.items()], "$acc_event": event})
         return json.dumps(_to_safe(_loads(b)))
 
     for batch in batches:
@@ -344,7 +348,15 @@ def _drain(sink):
     if registry:
         deltas = {aid: value for aid, (_, value) in registry.items()}
         registry.clear()
-        sink.append(_ACC + _dumps(deltas))
+        import uuid
+
+        sink.append(_ACC + _dumps((uuid.uuid4().hex, deltas)))
+
+
+def _update_payload(data):
+    payload = _loads(data[4:])
+    # Old cached/checkpointed rows carried only a delta dictionary.
+    return payload if isinstance(payload, tuple) else (None, payload)
 
 
 class AccumulatorParam:
@@ -374,6 +386,7 @@ class Accumulator:
         self._value = value
         self.accum_param = accum_param
         self._driver = driver
+        self._applied_events = set()
 
     def __reduce__(self):
         return (_worker_accumulator, (self.aid, self.accum_param.zero(self._value), self.accum_param))
@@ -416,14 +429,17 @@ def _worker_accumulator(aid, zero, accum_param):
 class _Updates:
     """Accumulator updates read back by an action."""
 
-    def __init__(self, deltas):
+    def __init__(self, deltas, event=None):
         self.deltas = deltas
+        self.event = event
 
     def apply(self):
         for aid, delta in self.deltas.items():
             acc = _DRIVER_ACCUMULATORS.get(aid)
-            if acc is not None:
+            if acc is not None and (self.event is None or self.event not in acc._applied_events):
                 acc._value = acc.accum_param.addInPlace(acc._value, delta)
+                if self.event is not None:
+                    acc._applied_events.add(self.event)
 
 
 class Broadcast:
@@ -449,6 +465,9 @@ class RDD:
         self._revision = 0
         self._checkpoint_relation_id = None
         self._local_checkpoint = False
+        self._partition_map = None
+        self._partition_parent = None
+        self._persisted = False
 
     def _lineage_token(self):
         return (self._revision, tuple(parent._lineage_token() for parent in self._parents))
@@ -529,7 +548,10 @@ class RDD:
 
             return _chunks(rows(), ["v"])
 
-        return self._derived(lambda: self._df.mapInPandas(run, _SCHEMA), self._partition_count)
+        result = self._derived(lambda: self._df.mapInPandas(run, _SCHEMA), self._partition_count)
+        result._partition_parent = self
+        result._partition_map = f
+        return result
 
     def mapPartitionsWithIndex(self, f, preservesPartitioning=False):
         """Apply ``f(partition_id, iterator)`` once to each Connect partition."""
@@ -615,10 +637,12 @@ class RDD:
                 "the Spark Connect RDD cache supports on-heap data with replication=1"
             )
         self._df.persist(storageLevel=storageLevel)
+        self._persisted = storageLevel.useMemory or storageLevel.useDisk
         return self
 
     def unpersist(self, blocking=False):
         self._df.unpersist(blocking=blocking)
+        self._persisted = False
         return self
 
     def getStorageLevel(self):
@@ -870,12 +894,15 @@ class RDD:
     @staticmethod
     def _client_value(data):
         if _TRUST_SERVER:
-            return _Updates(_loads(data[4:])) if data[:4] == _ACC else _loads(data)
+            if data[:4] == _ACC:
+                event, deltas = _update_payload(data)
+                return _Updates(deltas, event)
+            return _loads(data)
         import json
 
         value = json.loads(data)
         if isinstance(value, dict) and "$acc" in value:
-            return _Updates({aid: _from_safe(d) for aid, d in value["$acc"]})
+            return _Updates({aid: _from_safe(d) for aid, d in value["$acc"]}, value.get("$acc_event"))
         return _from_safe(value)
 
     def collect(self):
@@ -900,13 +927,67 @@ class RDD:
     def isEmpty(self):
         return not self.take(1)
 
+    def _take_partition_source(self):
+        """Fuse narrow Python iterator transforms, stopping at materialized boundaries."""
+        source = self
+        functions = []
+        while (source._partition_map is not None and not source._persisted
+               and source._checkpoint_relation_id is None):
+            functions.append(source._partition_map)
+            source = source._partition_parent
+        return source, tuple(reversed(functions))
+
+    def _take_partition_batch(self, start, stop, limit):
+        import os
+
+        source, functions = self._take_partition_source()
+
+        def run(batches):
+            partition = int(os.environ["SPARK_RUST_PARTITION_ID"])
+            if not start <= partition < stop:
+                return
+            sink = []
+            raw_values = _values(batches, sink)
+            values = raw_values
+            for function in functions:
+                values = iter(function(values))
+            selected = list(itertools.islice(values, limit))
+            # Release the bounded iterator before draining task updates, so
+            # generator finalizers run just as they do at the end of Spark take.
+            del values
+            # Source batches have already been materialized. Drain their control
+            # rows without evaluating the remainder of the fused user functions.
+            for _ in raw_values:
+                pass
+            _drain(sink)
+            yield from _chunks(
+                itertools.chain([(_dumps((partition, selected)),)], ((update,) for update in sink)),
+                ["v"],
+            )
+
+        return RDD(source._df.mapInPandas(run, _SCHEMA), self.context).collect()
+
     def take(self, num):
-        rows = self._for_client().take(num)
-        values = [v for v in map(self._client_value, (r.v for r in rows)) if not isinstance(v, _Updates)]
-        if len(values) < num and len(values) < len(rows):
-            # Accumulator rows took slots; read everything instead.
-            return self.collect()[:num]
-        return values
+        # Match Spark's adaptive partition scan; accumulator deltas accompany
+        # every scanned partition and are never truncated by a DataFrame limit.
+        if num <= 0:
+            return []
+        total_parts = self.getNumPartitions()
+        scanned = 0
+        items = []
+        while len(items) < num and scanned < total_parts:
+            to_try = 1
+            if scanned:
+                if not items:
+                    to_try = scanned * 4
+                else:
+                    to_try = int(1.5 * num * scanned / len(items)) - scanned
+                    to_try = min(max(to_try, 1), scanned * 4)
+            result = self._take_partition_batch(scanned, min(scanned + to_try, total_parts), num - len(items))
+            for _, values in sorted(result):
+                items.extend(values)
+            scanned += to_try
+        return items[:num]
 
     def first(self):
         rows = self.take(1)
