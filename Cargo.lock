@@ -888,6 +888,7 @@ dependencies = [
  "rand 0.10.4",
  "rustc_version",
  "serde",
+ "tempfile",
  "tokio",
  "tokio-stream",
  "tonic",

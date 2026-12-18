@@ -146,3 +146,8 @@ Os deltas de ambos os pais agora atravessam o produto cartesiano pelo canal priv
 ### Entrega58 — retries/reexecução de accumulators RDD
 
 Teste diferencial Docker clássico/native passou: action que falha após add deixa contador0; repetição de action sem cache conta4 por execução ([4,8]); duas leituras de RDD cacheado aplicam materialização uma vez ([12,12]). O servidor descarta controles de ExecutePlan com erro e event IDs deduplicam replay cacheado. Isso confirma o contrato local de commit/reexecução. Não fecha retries/speculation Spark: callbacks CPython são locais e o executor atual não agenda tentativas distribuídas. Evidência em target/project_audit/2026-12-18-rdd-retry/. Próximo P1: failover após entrega parcial de leitura.
+
+
+### Entrega59 — failover de leitura após spill
+
+O limite de8MiB antes tornava a tentativa irretentável depois de entregar batches. Agora resultados que excedem o buffer em memória são gravados em Arrow IPC temporário, permanecem ocultos até a execução acabar e são reproduzidos após sucesso. Em falha do scheduler, o buffer e spill da tentativa anterior são descartados antes da submissão ao novo líder. Teste sintético forçou spill com limite1 byte, inseriu sentinel99 na tentativa falha e confirmou que somente [1,2] da nova tentativa chegou ao cliente. `cargo check -p ballista-core --offline --locked` e teste unitário focado passaram. Limites: nenhum cluster HA real; erro de disco temporário retorna erro sem prefixo parcial; escritas continuam sem retry. Evidência target/project_audit/2026-12-18-failover-read/.

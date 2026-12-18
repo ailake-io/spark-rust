@@ -445,11 +445,10 @@ async fn new_leader(failed: &str, draining: bool) -> Option<String> {
 
 const FAILOVER_READ_BUFFER_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 
-/// Runs `attempt(url)`; small read results are buffered until the attempt
-/// completes so a failed scheduler can be retried without exposing duplicate
-/// batches to the caller. Once the buffer limit is reached, results stream
-/// immediately and later failures are returned without retry. Write plans are
-/// never resubmitted.
+/// Runs `attempt(url)`; read results stay buffered until the attempt completes
+/// so a failed scheduler can be retried without exposing duplicate batches.
+/// Results beyond the memory limit spill to a temporary Arrow IPC file. Write
+/// plans are never resubmitted.
 pub fn failover_stream(
     url: String,
     retry: bool,
@@ -472,6 +471,10 @@ fn failover_stream_with_buffer_limit(
         buffering: bool,
         buffered: VecDeque<RecordBatch>,
         buffered_bytes: usize,
+        spill_file: Option<tempfile::NamedTempFile>,
+        spill_writer: Option<datafusion::arrow::ipc::writer::FileWriter<std::fs::File>>,
+        replay:
+            Option<datafusion::arrow::ipc::reader::FileReader<std::io::BufReader<std::fs::File>>>,
         attempt: F,
     }
     let state = State {
@@ -482,10 +485,30 @@ fn failover_stream_with_buffer_limit(
         buffering: retry,
         buffered: VecDeque::new(),
         buffered_bytes: 0,
+        spill_file: None,
+        spill_writer: None,
+        replay: None,
         attempt,
     };
     futures::stream::unfold(state, move |mut state| async move {
         loop {
+            if let Some(reader) = state.replay.as_mut() {
+                match reader.next() {
+                    Some(Ok(batch)) => return Some((Ok(batch), state)),
+                    Some(Err(error)) => {
+                        state.done = true;
+                        state.replay = None;
+                        state.spill_file = None;
+                        return Some((Err(error.into()), state));
+                    }
+                    None => {
+                        state.replay = None;
+                        state.spill_file = None;
+                        state.done = true;
+                        continue;
+                    }
+                }
+            }
             if !state.buffering {
                 if let Some(batch) = state.buffered.pop_front() {
                     state.delivered = true;
@@ -500,38 +523,84 @@ fn failover_stream_with_buffer_limit(
             match stream.next().await {
                 Some(Ok(batch)) if !state.delivered => {
                     let batch_bytes = batch.get_array_memory_size();
-                    if state.buffered_bytes.saturating_add(batch_bytes) <= buffer_limit_bytes {
+                    if let Some(writer) = state.spill_writer.as_mut() {
+                        if let Err(error) = writer.write(&batch) {
+                            state.done = true;
+                            return Some((Err(error.into()), state));
+                        }
+                    } else if state.buffered_bytes.saturating_add(batch_bytes) <= buffer_limit_bytes
+                    {
                         state.buffered_bytes = state.buffered_bytes.saturating_add(batch_bytes);
                         state.buffered.push_back(batch);
                     } else {
-                        // The memory cap makes this attempt non-retryable from
-                        // this point; release the bounded prefix to the caller.
-                        state.buffered.push_back(batch);
-                        state.buffering = false;
+                        let file = match tempfile::Builder::new()
+                            .prefix("spark-rust-failover-")
+                            .tempfile()
+                        {
+                            Ok(file) => file,
+                            Err(error) => {
+                                state.done = true;
+                                return Some((Err(error.into()), state));
+                            }
+                        };
+                        let spill_writer_file = match file.reopen() {
+                            Ok(file) => file,
+                            Err(error) => {
+                                state.done = true;
+                                return Some((Err(error.into()), state));
+                            }
+                        };
+                        let mut writer = match datafusion::arrow::ipc::writer::FileWriter::try_new(
+                            spill_writer_file,
+                            batch.schema().as_ref(),
+                        ) {
+                            Ok(writer) => writer,
+                            Err(error) => {
+                                state.done = true;
+                                return Some((Err(error.into()), state));
+                            }
+                        };
+                        let buffered_batches = std::mem::take(&mut state.buffered);
+                        for buffered in buffered_batches {
+                            if let Err(error) = writer.write(&buffered) {
+                                state.done = true;
+                                return Some((Err(error.into()), state));
+                            }
+                        }
+                        if let Err(error) = writer.write(&batch) {
+                            state.done = true;
+                            return Some((Err(error.into()), state));
+                        }
+                        state.buffered_bytes = 0;
+                        state.spill_file = Some(file);
+                        state.spill_writer = Some(writer);
                     }
                 }
                 Some(Ok(batch)) => {
                     state.delivered = true;
                     return Some((Ok(batch), state));
                 }
-                Some(Err(error)) if !state.delivered => match new_leader(
-                    &state.url,
-                    error.to_string().contains("shutting down"),
-                )
-                .await
-                {
-                    Some(leader) => {
-                        warn!("scheduler {} failed ({error}); resubmitting on {leader}", state.url);
-                        state.url = leader;
-                        state.current = None;
-                        state.buffered.clear();
-                        state.buffered_bytes = 0;
+                Some(Err(error)) if !state.delivered => {
+                    match new_leader(&state.url, error.to_string().contains("shutting down")).await
+                    {
+                        Some(leader) => {
+                            warn!(
+                                "scheduler {} failed ({error}); resubmitting on {leader}",
+                                state.url
+                            );
+                            state.url = leader;
+                            state.current = None;
+                            state.buffered.clear();
+                            state.buffered_bytes = 0;
+                            state.spill_writer = None;
+                            state.spill_file = None;
+                        }
+                        None => {
+                            state.done = true;
+                            return Some((Err(error), state));
+                        }
                     }
-                    None => {
-                        state.done = true;
-                        return Some((Err(error), state));
-                    }
-                },
+                }
                 Some(Err(error)) => {
                     state.done = true;
                     return Some((Err(error), state));
@@ -539,6 +608,26 @@ fn failover_stream_with_buffer_limit(
                 None => {
                     state.done = true;
                     state.buffering = false;
+                    if let Some(mut writer) = state.spill_writer.take() {
+                        if let Err(error) = writer.finish() {
+                            return Some((Err(error.into()), state));
+                        }
+                        let file = match state.spill_file.as_ref().unwrap().reopen() {
+                            Ok(file) => file,
+                            Err(error) => return Some((Err(error.into()), state)),
+                        };
+                        match datafusion::arrow::ipc::reader::FileReader::try_new(
+                            std::io::BufReader::new(file),
+                            None,
+                        ) {
+                            Ok(reader) => {
+                                state.replay = Some(reader);
+                                state.done = false;
+                                continue;
+                            }
+                            Err(error) => return Some((Err(error.into()), state)),
+                        }
+                    }
                     if state.buffered.is_empty() {
                         return None;
                     }
@@ -1553,6 +1642,7 @@ mod test {
         DistributedQueryExec, PipelinedResults, check_scheduler_version,
         execute_physical_plan, execute_query_params, execute_query_pull,
         execute_query_push, get_client_host_port, job_submission_request,
+        failover_stream_with_buffer_limit, set_scheduler_resolver,
     };
     use crate::execution_plans::test_util::int32_batch;
     use crate::serde::protobuf::get_job_status_result::FlightProxy;
@@ -1620,6 +1710,48 @@ mod test {
     fn scheduler_without_version_header_is_incompatible() {
         // Schedulers older than 55.0.0 don't report their version.
         assert!(check_scheduler_version("55.0.0", &MetadataMap::new()).is_err());
+    }
+
+    #[tokio::test]
+    async fn failover_restarts_after_spilling_without_delivering_failed_attempt_batches() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        set_scheduler_resolver(Box::new(|url| {
+            (url == "http://failed").then(|| "http://leader".to_owned())
+        }));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let attempts = Arc::clone(&calls);
+        let stream =
+            failover_stream_with_buffer_limit("http://failed".into(), true, 1, move |url| {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                if url == "http://failed" {
+                    futures::stream::iter(vec![
+                        Ok(int32_batch(&[99])),
+                        Err(DataFusionError::Execution("leader lost".into())),
+                    ])
+                    .boxed()
+                } else {
+                    assert_eq!(url, "http://leader");
+                    assert_eq!(attempt, 1);
+                    futures::stream::iter(vec![Ok(int32_batch(&[1])), Ok(int32_batch(&[2]))])
+                        .boxed()
+                }
+            });
+        let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let values = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::Int32Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(values, vec![1, 2]);
     }
 
     /// A scheduler that accepts every job without checking the client's
