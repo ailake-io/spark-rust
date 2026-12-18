@@ -1142,7 +1142,15 @@ class RDD:
 
     def toTextDF(self):
         def run(batches):
-            return _chunks(((str(x),) for x in _values(batches, [])), ["value"])
+            upstream = []
+            values = _values(batches, upstream)
+            yield from _chunks(((str(x),) for x in values), ["value"])
+            if upstream:
+                yield _control_frame(upstream, ["value"], "start")
+            terminal = []
+            _drain(terminal)
+            if terminal:
+                yield _control_frame(terminal, ["value"])
 
         return self._df.mapInPandas(run, "value string")
 

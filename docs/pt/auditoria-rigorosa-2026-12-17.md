@@ -131,3 +131,8 @@ Classic/Docker/cluster coincidiram23 cenários, incluindo concorrência, cache/s
 RDD agora40 registros parcialmente testados/15audit_pending/43sem semântica verificada; DataFrame153parcialmente testados/36audit_pending. Essas contagens documentais não são APIs totalmente compatíveis. Restam escrita RDD/cartesian, semântica geral de tarefas/retries/streams parciais, inferência/encoders e execução distribuída dos callbacks, além dos outros P1/P2. Suíte geral/release/deploy final pendente.
 
 Validação final da entrega55: o script RDD geral existente terminou com `RDD OK`/exit0 no Docker; os5 unittest de eventos e os26 cenários de take também passaram. Os23 cenários toDF/actions coincidiram em classic/Docker/cluster. Resumo consolidado em target/project_audit/2026-12-18-rdd-todf/final-summary.json; erro inicial de argv do harness preservado e separado do resultado final. Fontes conferidas contra snapshot.json. Containers/processos desta etapa encerrados, nenhuma porta7077/15002/15019/17397 restante; target81G<150GB. Suíte geral/release/deploy permanece pendente, assim como os gaps explicitados acima.
+
+
+### Entrega56 — accumulators em RDD.saveAsTextFile
+
+A conversão para texto agora preserva controles privados do RDD e os publica no mesmo ExecutePlan da escrita. Comparação no Docker contra Spark4.3 cobriu fonte de1,3 e2partições (última com cache); valores0..11 e accumulator=12 em todos os casos. O classic gerou1/3/2 arquivos part; o native gerou um em cada cenário, revelando limitação de particionamento já separada no CSV. O teste verifica conteúdo e contador, e não afirma paridade dos arquivos part, codecs, FS remotos ou retries. Evidência em target/project_audit/2026-12-18-rdd-save-text/. Próximo subitem: cartesian.
