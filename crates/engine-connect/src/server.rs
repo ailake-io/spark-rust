@@ -99,6 +99,73 @@ fn artifact_path(name: &str) -> Result<std::path::PathBuf, Status> {
     Ok(path)
 }
 
+/// Cache payloads never use the shared JAR/file directory: they belong to one session.
+enum ArtifactSink {
+    File(std::fs::File),
+    Cache(Vec<u8>),
+}
+
+struct ArtifactUpload {
+    name: String,
+    sink: ArtifactSink,
+    crc_ok: bool,
+}
+
+impl ArtifactUpload {
+    fn new(name: String) -> Result<Self, Status> {
+        let sink = if let Some(hash) = name.strip_prefix("cache/") {
+            crate::local_relation_cache::validate_hash(hash)
+                .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            ArtifactSink::Cache(Vec::new())
+        } else {
+            ArtifactSink::File(
+                std::fs::File::create(artifact_path(&name)?)
+                    .map_err(|error| Status::internal(error.to_string()))?,
+            )
+        };
+        Ok(Self {
+            name,
+            sink,
+            crc_ok: true,
+        })
+    }
+
+    fn write(&mut self, chunk: &proto::add_artifacts_request::ArtifactChunk) -> Result<(), Status> {
+        use std::io::Write;
+        self.crc_ok &= i64::from(crc32fast::hash(&chunk.data)) == chunk.crc;
+        match &mut self.sink {
+            ArtifactSink::File(file) => file
+                .write_all(&chunk.data)
+                .map_err(|error| Status::internal(error.to_string()))?,
+            ArtifactSink::Cache(bytes) => bytes.extend_from_slice(&chunk.data),
+        }
+        Ok(())
+    }
+
+    fn finish(
+        self,
+        session: &ConnectSession,
+    ) -> Result<proto::add_artifacts_response::ArtifactSummary, Status> {
+        if let ArtifactSink::Cache(bytes) = self.sink {
+            if self.crc_ok {
+                session
+                    .local_relation_artifacts
+                    .insert(
+                        self.name
+                            .strip_prefix("cache/")
+                            .expect("cache upload prefix"),
+                        bytes,
+                    )
+                    .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            }
+        }
+        Ok(proto::add_artifacts_response::ArtifactSummary {
+            name: self.name,
+            is_crc_successful: self.crc_ok,
+        })
+    }
+}
+
 /// The Unity Catalog user a call authenticated as with a personal access
 /// token; `None` for the shared token or when no token is configured.
 #[derive(Clone, Default)]
@@ -1531,77 +1598,66 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         let mut stream = request.into_inner();
         let mut summaries = Vec::new();
         let mut session_ids = None;
-        // Chunked artifact in progress: name, file, crc ok so far.
-        let mut chunked: Option<(String, std::fs::File, bool)> = None;
-        let write_chunk =
-            |file: &mut std::fs::File, chunk: &proto::add_artifacts_request::ArtifactChunk| {
-                use std::io::Write;
-                file.write_all(&chunk.data)
-                    .map_err(|e| Status::internal(e.to_string()))?;
-                Ok::<bool, Status>(i64::from(crc32fast::hash(&chunk.data)) == chunk.crc)
-            };
+        let mut upload_session: Option<Arc<SessionState>> = None;
+        let mut chunked: Option<ArtifactUpload> = None;
         while let Some(message) = stream.message().await? {
+            let session =
+                self.session(&caller, &message.session_id, message.user_context.as_ref())?;
+            Self::validate_observed_session_id(
+                &session,
+                message.client_observed_server_side_session_id.as_deref(),
+            )?;
+            if upload_session
+                .as_ref()
+                .is_some_and(|previous| !Arc::ptr_eq(previous, &session))
+            {
+                return Err(Status::invalid_argument(
+                    "artifact upload cannot change session or user",
+                ));
+            }
             if session_ids.is_none() {
-                let session =
-                    self.session(&caller, &message.session_id, message.user_context.as_ref())?;
-                Self::validate_observed_session_id(
-                    &session,
-                    message.client_observed_server_side_session_id.as_deref(),
-                )?;
                 session_ids = Some((
                     message.session_id.clone(),
                     session.server_side_session_id.clone(),
                 ));
+                upload_session = Some(session.clone());
             }
             match message.payload {
                 Some(Payload::Batch(batch)) => {
                     for artifact in batch.artifacts {
-                        let path = artifact_path(&artifact.name)?;
-                        let mut file = std::fs::File::create(&path)
-                            .map_err(|e| Status::internal(e.to_string()))?;
-                        let ok = match &artifact.data {
-                            Some(chunk) => write_chunk(&mut file, chunk)?,
-                            None => true,
-                        };
-                        summaries.push(proto::add_artifacts_response::ArtifactSummary {
-                            name: artifact.name,
-                            is_crc_successful: ok,
-                        });
+                        let mut upload = ArtifactUpload::new(artifact.name)?;
+                        if let Some(data) = artifact.data.as_ref() {
+                            upload.write(data)?;
+                        }
+                        summaries.push(upload.finish(&session.connect)?);
                     }
                 }
                 Some(Payload::BeginChunk(begin)) => {
-                    if let Some((name, _, ok)) = chunked.take() {
-                        summaries.push(proto::add_artifacts_response::ArtifactSummary {
-                            name,
-                            is_crc_successful: ok,
-                        });
+                    if let Some(upload) = chunked.take() {
+                        summaries.push(upload.finish(&session.connect)?);
                     }
-                    let path = artifact_path(&begin.name)?;
-                    let mut file = std::fs::File::create(&path)
-                        .map_err(|e| Status::internal(e.to_string()))?;
-                    let ok = match &begin.initial_chunk {
-                        Some(chunk) => write_chunk(&mut file, chunk)?,
-                        None => true,
-                    };
-                    chunked = Some((begin.name, file, ok));
+                    let mut upload = ArtifactUpload::new(begin.name)?;
+                    if let Some(data) = begin.initial_chunk.as_ref() {
+                        upload.write(data)?;
+                    }
+                    chunked = Some(upload);
                 }
                 Some(Payload::Chunk(chunk)) => {
-                    let Some((_, file, ok)) = chunked.as_mut() else {
-                        return Err(Status::invalid_argument(
-                            "artifact chunk without a begin_chunk",
-                        ));
-                    };
-                    let good = write_chunk(file, &chunk)?;
-                    *ok &= good;
+                    chunked
+                        .as_mut()
+                        .ok_or_else(|| {
+                            Status::invalid_argument("artifact chunk without a begin_chunk")
+                        })?
+                        .write(&chunk)?;
                 }
                 None => {}
             }
         }
-        if let Some((name, _, ok)) = chunked.take() {
-            summaries.push(proto::add_artifacts_response::ArtifactSummary {
-                name,
-                is_crc_successful: ok,
-            });
+        if let Some(upload) = chunked.take() {
+            let session = upload_session
+                .as_ref()
+                .ok_or_else(|| Status::invalid_argument("artifact upload has no session"))?;
+            summaries.push(upload.finish(&session.connect)?);
         }
         let (session_id, server_side_session_id) = session_ids.unwrap_or_default();
         Ok(Response::new(proto::AddArtifactsResponse {
@@ -1630,7 +1686,11 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
             .names
             .iter()
             .map(|name| {
-                let exists = artifact_path(name).map(|p| p.exists()).unwrap_or(false);
+                let exists = if let Some(hash) = name.strip_prefix("cache/") {
+                    session.connect.local_relation_artifacts.contains(hash)
+                } else {
+                    artifact_path(name).map(|p| p.exists()).unwrap_or(false)
+                };
                 (
                     name.clone(),
                     proto::artifact_statuses_response::ArtifactStatus { exists },
@@ -2006,6 +2066,40 @@ mod tests {
     use super::{SparkConnectServer, default_spark_config_value, proto};
     use std::collections::HashMap;
     use tonic::Request;
+
+    #[test]
+    fn cached_local_upload_requires_valid_crc_hash_and_session_ownership() {
+        use sha2::{Digest, Sha256};
+        let bytes = b"session-owned payload";
+        let hash = Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let name = format!("cache/{hash}");
+        let session = crate::ConnectSession::new();
+        let chunk = |data: &[u8], valid: bool| proto::add_artifacts_request::ArtifactChunk {
+            data: data.to_vec(),
+            crc: i64::from(crc32fast::hash(data)) + if valid { 0 } else { 1 },
+        };
+        let mut bad = super::ArtifactUpload::new(name.clone()).unwrap();
+        bad.write(&chunk(bytes, false)).unwrap();
+        assert!(!bad.finish(&session).unwrap().is_crc_successful);
+        assert!(!session.local_relation_artifacts.contains(&hash));
+        let mut upload = super::ArtifactUpload::new(name.clone()).unwrap();
+        upload.write(&chunk(&bytes[..5], true)).unwrap();
+        upload.write(&chunk(&bytes[5..], true)).unwrap();
+        assert!(upload.finish(&session).unwrap().is_crc_successful);
+        assert!(session.local_relation_artifacts.contains(&hash));
+        assert!(
+            !crate::ConnectSession::new()
+                .local_relation_artifacts
+                .contains(&hash)
+        );
+        let mut bad_hash = super::ArtifactUpload::new(name).unwrap();
+        bad_hash.write(&chunk(b"different", true)).unwrap();
+        assert!(bad_hash.finish(&session).is_err());
+        assert!(super::ArtifactUpload::new("cache/../escape".into()).is_err());
+    }
 
     fn config_request(operation: proto::config_request::operation::OpType) -> proto::ConfigRequest {
         proto::ConfigRequest {

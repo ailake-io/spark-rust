@@ -18,6 +18,7 @@ mod duckdb_plugin;
 mod jvm_plugin;
 pub use jvm_plugin::register_cluster_codec as register_jvm_cluster_codec;
 mod ml_command;
+mod local_relation_cache;
 mod python_cogroup_map;
 mod python_group_map;
 mod python_map_partitions;
@@ -338,6 +339,7 @@ pub struct ConnectSession {
     restricted: bool,
     cached_relations: Arc<RwLock<Vec<(proto::Relation, CachedRelation)>>>,
     cached_remote_relations: Arc<RwLock<HashMap<String, CachedRelation>>>,
+    local_relation_artifacts: Arc<local_relation_cache::LocalRelationCache>,
     checkpoint_directory: Arc<RwLock<Option<PathBuf>>>,
     catalog: catalog::SharedCatalog,
     /// Versão do catálogo já registrada e nomes registrados por ele nesta sessão.
@@ -749,6 +751,7 @@ impl ConnectSession {
             restricted,
             cached_relations: Arc::new(RwLock::new(Vec::new())),
             cached_remote_relations: Arc::new(RwLock::new(HashMap::new())),
+            local_relation_artifacts: Arc::default(),
             checkpoint_directory: Arc::new(RwLock::new(configured_checkpoint_directory())),
             catalog: catalog::shared_catalog(),
             catalog_registered: Arc::default(),
@@ -772,6 +775,7 @@ impl ConnectSession {
             restricted: false,
             cached_relations: Arc::new(RwLock::new(Vec::new())),
             cached_remote_relations: Arc::new(RwLock::new(HashMap::new())),
+            local_relation_artifacts: Arc::default(),
             checkpoint_directory: Arc::new(RwLock::new(configured_checkpoint_directory())),
             catalog: catalog::shared_catalog(),
             catalog_registered: Arc::default(),
@@ -7854,6 +7858,12 @@ impl ConnectSession {
                         ConnectError::UnsupportedPlan("CollectMetrics has no input relation".into())
                     })?;
                     self.plan_relation(input).await
+                }
+                Some(proto::relation::RelType::CachedLocalRelation(cached)) => {
+                    self.plan_cached_local_relation(cached).await
+                }
+                Some(proto::relation::RelType::ChunkedCachedLocalRelation(cached)) => {
+                    self.plan_chunked_local_relation(cached)
                 }
                 Some(proto::relation::RelType::LocalRelation(local)) => {
                     let data = local.data.as_ref().ok_or_else(|| {
