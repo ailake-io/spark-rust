@@ -19486,6 +19486,14 @@ impl NativeSession {
         self.context.read_table(table).map(NativeQuery)
     }
 
+    /// Read an application table provider without registering a catalog name.
+    pub fn read_table_provider(
+        &self,
+        provider: Arc<dyn datafusion::catalog::TableProvider>,
+    ) -> Result<NativeQuery> {
+        self.context.read_table(provider).map(NativeQuery)
+    }
+
     /// Converte cada partição de um RDD em lotes Arrow e cria um DataFrame
     /// nativo, preservando as fronteiras entre partições. A conversão é eager
     /// no executor local e recebe schema/encoder explícitos, sem inferência
@@ -20755,6 +20763,43 @@ impl NativeQuery {
                 ],
             )
             .map(Self)
+    }
+
+    /// Use a query-specific planner while preserving Spark function registrations.
+    pub fn with_query_planner(
+        &self,
+        planner: Arc<dyn datafusion::execution::context::QueryPlanner + Send + Sync>,
+    ) -> Self {
+        use datafusion::execution::FunctionRegistry;
+        let (state, plan) = self.0.clone().into_parts();
+        let mut next = datafusion::execution::SessionStateBuilder::new_from_existing(state.clone())
+            .with_query_planner(planner)
+            .build();
+        for primary in [false, true] {
+            for (key, function) in state.scalar_functions() {
+                if (key == function.name()) == primary {
+                    let _ = next.register_udf(function.clone());
+                }
+            }
+            for (key, function) in state.aggregate_functions() {
+                if (key == function.name()) == primary {
+                    let _ = next.register_udaf(function.clone());
+                }
+            }
+            for (key, function) in state.window_functions() {
+                if (key == function.name()) == primary {
+                    let _ = next.register_udwf(function.clone());
+                }
+            }
+        }
+        Self(datafusion::dataframe::DataFrame::new(next, plan))
+    }
+
+    /// Attach request-owned state to every physical task of this query only.
+    pub fn with_execution_extension<T: Send + Sync + 'static>(&self, extension: Arc<T>) -> Self {
+        let (mut state, plan) = self.0.clone().into_parts();
+        state.config_mut().set_extension(extension);
+        Self(datafusion::dataframe::DataFrame::new(state, plan))
     }
 
     /// Executa o plano e coleta os resultados como lotes colunares Arrow.

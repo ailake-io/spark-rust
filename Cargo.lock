@@ -2459,6 +2459,7 @@ dependencies = [
  "engine-platform",
  "engine-sql",
  "fancy-regex",
+ "futures",
  "half",
  "prost 0.14.6",
  "prost-types",

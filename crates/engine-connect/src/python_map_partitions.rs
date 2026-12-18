@@ -34,6 +34,7 @@ from collections.abc import Iterator
 expected = sys.argv[1]
 eval_type = int(sys.argv[2])
 max_bytes = int(sys.argv[3])
+max_control_bytes = int(sys.argv[4])
 actual = f"{sys.version_info.major}.{sys.version_info.minor}"
 if actual != expected:
     raise RuntimeError(f"Python version mismatch: client uses {expected}, worker uses {actual}")
@@ -102,11 +103,22 @@ try:
             raise TypeError("mapInArrow/mapInPandas function must return an iterator")
         output = io.BytesIO()
         output_bytes = 0
+        accumulator_updates = []
+        control_bytes = 0
         with pa.ipc.new_stream(output, output_schema) as writer:
             for item in result:
                 if eval_type == 205:
                     if not isinstance(item, pd.DataFrame):
                         raise TypeError(f"mapInPandas iterator returned {type(item).__name__}; expected pandas.DataFrame")
+                    controls = item.attrs.get("_spark_rust_rdd_updates")
+                    if controls is not None:
+                        if len(item.index) != 0 or list(item.columns) != output_schema.names or not isinstance(controls, list) or not all(isinstance(value, str) for value in controls):
+                            raise TypeError("invalid private RDD accumulator control frame")
+                        control_bytes += sum(len(value.encode('utf-8')) for value in controls)
+                        if control_bytes > max_control_bytes:
+                            raise RuntimeError("RDD accumulator controls exceed local limit")
+                        accumulator_updates.extend(controls)
+                        continue
                     batch = pa.RecordBatch.from_pandas(item, schema=output_schema, preserve_index=False)
                     # `from_pandas` attaches a pandas metadata blob even when the
                     # declared Spark schema has no metadata. Return the schema
@@ -128,6 +140,12 @@ finally:
     os.dup2(saved_stdout_fd, 1)
     os.close(saved_stdout_fd)
 sys.stdout.buffer.write(output.getvalue())
+controls = json.dumps(accumulator_updates).encode('utf-8')
+if len(controls) > max_control_bytes:
+    raise RuntimeError("RDD accumulator control frame exceeds local limit")
+sys.stdout.buffer.write(controls)
+sys.stdout.buffer.write(len(controls).to_bytes(8, 'big'))
+sys.stdout.buffer.write(b'SRACUPD1')
 "#;
 
 pub(super) async fn execute(
@@ -193,6 +211,7 @@ pub(super) async fn execute(
     let input_schema = input.arrow_schema();
     let input_partitions = input.collect_partitioned().await?;
     let mut output_partitions = Vec::with_capacity(input_partitions.len());
+    let mut accumulator_updates = Vec::with_capacity(input_partitions.len());
     let mut total_input_rows = 0_usize;
     let mut total_input_bytes = 0_usize;
     let mut total_input_batches = 0_usize;
@@ -218,7 +237,7 @@ pub(super) async fn execute(
             )));
         }
         let schema_ipc = encode_schema(&output_schema)?;
-        let output_ipc = run_worker(
+        let (output_ipc, controls) = run_worker(
             &function.function_name,
             &python.command,
             &python.python_ver,
@@ -244,11 +263,16 @@ pub(super) async fn execute(
             )));
         }
         output_partitions.push(output_partition);
+        accumulator_updates.push(controls);
     }
+    if accumulator_updates.iter().any(|updates| !updates.is_empty()) {
+        crate::rdd_accumulator_updates::query(session,output_schema,output_partitions,accumulator_updates)
+    } else {
     session
         .sql
         .read_batches(output_schema, output_partitions)
         .map_err(ConnectError::Sql)
+    }
 }
 
 fn encode_partition(
@@ -352,7 +376,7 @@ fn run_worker(
     input_ipc: &[u8],
     schema_ipc: &[u8],
     scalar_args: &[serde_json::Value],
-) -> Result<Vec<u8>, ConnectError> {
+) -> Result<(Vec<u8>, Vec<String>), ConnectError> {
     let executable =
         std::env::var_os("SPARK_RUST_PYTHON_EXECUTABLE").unwrap_or_else(|| "python3".into());
     let mut child = crate::python_udf::worker_command(&executable)
@@ -361,6 +385,7 @@ fn run_worker(
         .arg(python_version)
         .arg(eval_type.to_string())
         .arg(MAX_PARTITION_ARROW_BYTES.to_string())
+        .arg(crate::rdd_accumulator_updates::MAX_CONTROL_BYTES.to_string())
         .env("SPARK_RUST_PARTITION_ID", partition_id.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -432,12 +457,19 @@ fn run_worker(
             "could not send input to Python mapInBatch worker {name}: {error}"
         ))
     })?;
-    if output.stdout.len() > MAX_PARTITION_ARROW_BYTES {
-        return Err(ConnectError::UnsupportedPlan(format!(
-            "Python mapInBatch worker {name} output exceeds local IPC limit of {MAX_PARTITION_ARROW_BYTES} bytes"
-        )));
-    }
-    Ok(output.stdout)
+    decode_worker_output(&output.stdout)
+}
+
+fn decode_worker_output(bytes:&[u8]) -> Result<(Vec<u8>,Vec<String>),ConnectError> {
+    let invalid=||ConnectError::UnsupportedPlan("invalid Python mapInBatch control trailer".into());
+    if bytes.len()<16 || &bytes[bytes.len()-8..]!=b"SRACUPD1" {return Err(invalid());}
+    let length=u64::from_be_bytes(bytes[bytes.len()-16..bytes.len()-8].try_into().map_err(|_|invalid())?);
+    let length=usize::try_from(length).map_err(|_|invalid())?;
+    if length>crate::rdd_accumulator_updates::MAX_CONTROL_BYTES {return Err(invalid());}
+    let boundary=bytes.len().checked_sub(16).and_then(|len|len.checked_sub(length)).ok_or_else(invalid)?;
+    if boundary>MAX_PARTITION_ARROW_BYTES {return Err(ConnectError::UnsupportedPlan("Python mapInBatch output exceeds local IPC limit".into()));}
+    let updates=serde_json::from_slice::<Vec<String>>(&bytes[boundary..bytes.len()-16]).map_err(|error|ConnectError::UnsupportedPlan(format!("invalid Python mapInBatch controls: {error}")))?;
+    Ok((bytes[..boundary].to_vec(),updates))
 }
 
 fn write_frame(output: &mut impl Write, bytes: &[u8], name: &str) -> Result<(), ConnectError> {
@@ -462,6 +494,17 @@ fn write_frame(output: &mut impl Write, bytes: &[u8], name: &str) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::run_worker;
+
+    #[test]
+    fn rdd_accumulator_trailer_preserves_ipc_and_rejects_corruption() {
+        let controls=br#"["control"]"#;
+        let mut bytes=b"ipc".to_vec();bytes.extend_from_slice(controls);bytes.extend_from_slice(&(controls.len() as u64).to_be_bytes());bytes.extend_from_slice(b"SRACUPD1");
+        let (ipc,updates)=super::decode_worker_output(&bytes).unwrap();
+        assert_eq!(ipc,b"ipc");assert_eq!(updates,vec!["control"]);
+        assert!(super::decode_worker_output(b"truncated").is_err());
+        let len=bytes.len();bytes[len-16..len-8].copy_from_slice(&u64::MAX.to_be_bytes());
+        assert!(super::decode_worker_output(&bytes).is_err());
+    }
 
     #[test]
     fn reports_python_worker_startup_error_instead_of_broken_pipe() {

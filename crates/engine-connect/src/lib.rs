@@ -23,6 +23,7 @@ mod python_cogroup_map;
 mod python_group_map;
 mod python_map_partitions;
 mod python_udf;
+mod rdd_accumulator_updates;
 mod spark_builtin_functions;
 mod spark_first_last;
 mod spark_quantile;
@@ -1549,7 +1550,7 @@ impl ConnectSession {
         let observed = proto::execute_plan_response::ObservedMetrics {
             name: metrics.name.clone(),
             values,
-            keys: Vec::new(),
+            keys: names,
             plan_id,
             root_error_idx: None,
             errors: Vec::new(),
@@ -7817,6 +7818,19 @@ impl ConnectSession {
     }
 
     fn plan_relation_with_cache<'a>(
+        &'a self,
+        relation: &'a proto::Relation,
+        use_cache: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<NativeQuery, ConnectError>> + Send + 'a>> {
+        Box::pin(async move {
+            let query = self
+                .plan_relation_with_cache_inner(relation, use_cache)
+                .await?;
+            rdd_accumulator_updates::bind(query)
+        })
+    }
+
+    fn plan_relation_with_cache_inner<'a>(
         &'a self,
         relation: &'a proto::Relation,
         use_cache: bool,

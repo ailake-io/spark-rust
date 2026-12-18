@@ -749,16 +749,14 @@ pub(crate) fn arrow_type_to_connect(data_type: &ArrowDataType) -> proto::DataTyp
     proto::DataType { kind: Some(kind) }
 }
 
-#[tonic::async_trait]
-impl proto::spark_connect_service_server::SparkConnectService for SparkConnectServer {
-    type ExecutePlanStream = Iter<std::vec::IntoIter<Result<proto::ExecutePlanResponse, Status>>>;
-    type ReattachExecuteStream =
-        Iter<std::vec::IntoIter<Result<proto::ExecutePlanResponse, Status>>>;
-
-    async fn execute_plan(
+impl SparkConnectServer {
+    async fn execute_plan_inner(
         &self,
         request: Request<proto::ExecutePlanRequest>,
-    ) -> Result<Response<Self::ExecutePlanStream>, Status> {
+    ) -> Result<
+        Response<Iter<std::vec::IntoIter<Result<proto::ExecutePlanResponse, Status>>>>,
+        Status,
+    > {
         let caller = request
             .extensions()
             .get::<Caller>()
@@ -1110,6 +1108,54 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
             Ok(response),
             Ok(complete),
         ])))
+    }
+}
+
+#[tonic::async_trait]
+impl proto::spark_connect_service_server::SparkConnectService for SparkConnectServer {
+    type ExecutePlanStream = Iter<std::vec::IntoIter<Result<proto::ExecutePlanResponse, Status>>>;
+    type ReattachExecuteStream =
+        Iter<std::vec::IntoIter<Result<proto::ExecutePlanResponse, Status>>>;
+
+    async fn execute_plan(
+        &self,
+        request: Request<proto::ExecutePlanRequest>,
+    ) -> Result<Response<Self::ExecutePlanStream>, Status> {
+        use tokio_stream::StreamExt;
+        let (response, updates) =
+            crate::rdd_accumulator_updates::capture(self.execute_plan_inner(request)).await?;
+        if updates.is_empty() {
+            return Ok(response);
+        }
+        let mut responses = response.into_inner().collect::<Vec<_>>().await;
+        if responses.iter().any(Result::is_err) {
+            return Ok(Response::new(tokio_stream::iter(responses)));
+        }
+        if let Some(Ok(first)) = responses.first() {
+            let controls = proto::ExecutePlanResponse {
+                session_id: first.session_id.clone(),
+                server_side_session_id: first.server_side_session_id.clone(),
+                operation_id: first.operation_id.clone(),
+                response_id: Uuid::new_v4().to_string(),
+                observed_metrics: vec![proto::execute_plan_response::ObservedMetrics {
+                    name: crate::rdd_accumulator_updates::METRIC_NAME.into(),
+                    values: updates
+                        .into_iter()
+                        .map(|value| proto::expression::Literal {
+                            literal_type: Some(proto::expression::literal::LiteralType::String(
+                                value,
+                            )),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let index = responses.iter().position(|response| matches!(response,Ok(response) if matches!(response.response_type.as_ref(),Some(proto::execute_plan_response::ResponseType::ResultComplete(_))))).unwrap_or(responses.len());
+            responses.insert(index, Ok(controls));
+        }
+        Ok(Response::new(tokio_stream::iter(responses)))
     }
 
     async fn analyze_plan(

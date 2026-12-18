@@ -14,6 +14,7 @@ sha2 = "0.11"
 subtle = "2.6"
 engine-sql = { path = "../engine-sql" }
 engine-ml = { path = "../engine-ml" }
+futures = "0.3"
 datafusion.workspace = true
 datafusion-functions-window-common.workspace = true
 arrow-json.workspace = true

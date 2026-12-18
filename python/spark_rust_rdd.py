@@ -280,8 +280,7 @@ def _encode_batches(batches):
 
     def encode(b):
         if b[:4] == _ACC:
-            event, deltas = _update_payload(b)
-            return json.dumps({"$acc": [[aid, _to_safe(d)] for aid, d in deltas.items()], "$acc_event": event})
+            return _update_json(b)
         return json.dumps(_to_safe(_loads(b)))
 
     for batch in batches:
@@ -359,6 +358,28 @@ def _update_payload(data):
     return payload if isinstance(payload, tuple) else (None, payload)
 
 
+def _update_json(data):
+    import json
+    event, deltas = _update_payload(data)
+    if _TRUST_SERVER:
+        import base64
+        return json.dumps({"$acc": [], "$acc_event": event, "$acc_pickle": base64.b64encode(data).decode("ascii")})
+    return json.dumps({"$acc": [[aid, _to_safe(delta)] for aid, delta in deltas.items()], "$acc_event": event})
+
+
+def _control_frame(sink, names, when="end"):
+    import pandas as pd
+    frame = pd.DataFrame(columns=names)
+    import json
+    controls = []
+    for data in sink:
+        value = json.loads(_update_json(data))
+        value["$acc_when"] = when
+        controls.append(json.dumps(value))
+    frame.attrs["_spark_rust_rdd_updates"] = controls
+    return frame
+
+
 class AccumulatorParam:
     def zero(self, value):
         raise NotImplementedError
@@ -376,6 +397,17 @@ class _AddingParam(AccumulatorParam):
 
 
 _DRIVER_ACCUMULATORS = {}
+
+
+def _driver_accumulator_lock():
+    # Keep the lock out of cloudpickle globals shipped with Accumulator.
+    import sys
+    import threading
+    name = "_spark_rust_rdd_driver_accumulator_lock"
+    lock = sys.__dict__.get(name)
+    if lock is None:
+        lock = sys.__dict__.setdefault(name, threading.RLock())
+    return lock
 
 
 class Accumulator:
@@ -405,7 +437,8 @@ class Accumulator:
 
     def add(self, term):
         if self._driver:
-            self._value = self.accum_param.addInPlace(self._value, term)
+            with _driver_accumulator_lock():
+                self._value = self.accum_param.addInPlace(self._value, term)
             return
         registry = _acc_registry()
         current = registry[self.aid][1] if self.aid in registry else self.accum_param.zero(self._value)
@@ -434,12 +467,57 @@ class _Updates:
         self.event = event
 
     def apply(self):
-        for aid, delta in self.deltas.items():
-            acc = _DRIVER_ACCUMULATORS.get(aid)
-            if acc is not None and (self.event is None or self.event not in acc._applied_events):
-                acc._value = acc.accum_param.addInPlace(acc._value, delta)
-                if self.event is not None:
-                    acc._applied_events.add(self.event)
+        with _driver_accumulator_lock():
+            for aid, delta in self.deltas.items():
+                acc = _DRIVER_ACCUMULATORS.get(aid)
+                if acc is not None and (self.event is None or self.event not in acc._applied_events):
+                    acc._value = acc.accum_param.addInPlace(acc._value, delta)
+                    if self.event is not None:
+                        acc._applied_events.add(self.event)
+
+
+def _safe_client_value(data):
+    import json
+    value = json.loads(data)
+    if isinstance(value, dict) and "$acc_pickle" in value:
+        if not _TRUST_SERVER:
+            raise ValueError("pickled accumulator controls require install(trust_server=True)")
+        import base64
+        event, deltas = _update_payload(base64.b64decode(value["$acc_pickle"], validate=True))
+        return _Updates(deltas, event)
+    if isinstance(value, dict) and "$acc" in value:
+        return _Updates({aid: _from_safe(delta) for aid, delta in value["$acc"]}, value.get("$acc_event"))
+    return _from_safe(value)
+
+
+def _install_accumulator_metrics():
+    from functools import wraps
+    from pyspark.sql.connect.client import SparkConnectClient
+    name = "_execute_and_fetch_as_iterator"
+    original = getattr(SparkConnectClient, name)
+    if getattr(original, "_spark_rust_accumulator_metrics", False):
+        return
+
+    @wraps(original)
+    def execute(client, *args, **kwargs):
+        pending = []
+        for response in original(client, *args, **kwargs):
+            if getattr(response, "name", None) == "__spark_rust_rdd_accumulators_v1__":
+                for metric in response.metrics:
+                    if not metric.HasField("string"):
+                        raise ValueError("invalid RDD accumulator metric type")
+                    update = _safe_client_value(metric.string)
+                    if not isinstance(update, _Updates):
+                        raise ValueError("invalid RDD accumulator metric payload")
+                    pending.append(update)
+            else:
+                yield response
+        # A failed or partially consumed response stream never commits updates.
+        for update in pending:
+            update.apply()
+
+    execute._spark_rust_accumulator_metrics = True
+    setattr(SparkConnectClient, name, execute)
 
 
 class Broadcast:
@@ -898,12 +976,7 @@ class RDD:
                 event, deltas = _update_payload(data)
                 return _Updates(deltas, event)
             return _loads(data)
-        import json
-
-        value = json.loads(data)
-        if isinstance(value, dict) and "$acc" in value:
-            return _Updates({aid: _from_safe(d) for aid, d in value["$acc"]}, value.get("$acc_event"))
-        return _from_safe(value)
+        return _safe_client_value(data)
 
     def collect(self):
         out = []
@@ -1083,24 +1156,47 @@ class RDD:
                 raise ValueError("can not infer schema from empty RDD")
             inferred = spark.createDataFrame(first, schema).schema
         elif isinstance(schema, str):
-            inferred = spark.createDataFrame([], schema).schema
+            inferred = spark._parse_ddl(schema)
         else:
             inferred = schema
+        from pyspark.sql.types import StructType, StructField
+        atomic = not isinstance(inferred, StructType)
+        if atomic:
+            inferred = StructType([StructField("value", inferred, True)])
         names = inferred.fieldNames()
 
+        source, functions = self._take_partition_source()
+
         def run(batches):
+            upstream = []
+            raw_values = _values(batches, upstream)
+            values = raw_values
+            for function in functions:
+                values = iter(function(values))
+
             def rows():
-                for item in _values(batches, []):
-                    if isinstance(item, dict):
+                for item in values:
+                    if atomic:
+                        yield [item]
+                    elif isinstance(item, dict):
                         yield [item.get(n) for n in names]
                     elif isinstance(item, (tuple, list)):
                         yield list(item)
                     else:
                         yield [item]
 
-            return _chunks(rows(), names)
+            yield from _chunks(rows(), names)
+            del values
+            for _ in raw_values:
+                pass
+            if upstream:
+                yield _control_frame(upstream, names, "start")
+            terminal = []
+            _drain(terminal)
+            if terminal:
+                yield _control_frame(terminal, names)
 
-        return self._df.mapInPandas(run, inferred)
+        return source._df.mapInPandas(run, inferred)
 
 
 def _cartesian_pairs(batches):
@@ -1257,5 +1353,6 @@ def install(trust_server=False):
     def spark_context(session):
         return contexts.setdefault(id(session), SparkContext(session))
 
+    _install_accumulator_metrics()
     SparkSession.sparkContext = property(spark_context)
     DataFrame.rdd = property(_dataframe_rdd)

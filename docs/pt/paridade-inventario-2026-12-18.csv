@@ -385,7 +385,7 @@ compat/spark-4.3.0/pyspark_dataframe_api.csv,58,DataFrame,mergeInto,partial_nati
 compat/spark-4.3.0/pyspark_dataframe_api.csv,59,DataFrame,metadataColumn,coverage_audit_required,catalog status; not per-record dynamic retest,coverage incomplete; does not by itself establish missing implementation
 compat/spark-4.3.0/pyspark_dataframe_api.csv,60,DataFrame,na,client_side_api,catalog status; not per-record dynamic retest,subset or evidence declared; complete parity not certified
 compat/spark-4.3.0/pyspark_dataframe_api.csv,61,DataFrame,nearestByJoin,partial_native_audit_pending,catalog status; not per-record dynamic retest,coverage incomplete; does not by itself establish missing implementation
-compat/spark-4.3.0/pyspark_dataframe_api.csv,62,DataFrame,observe,partial_native_audit_pending,catalog status; not per-record dynamic retest,coverage incomplete; does not by itself establish missing implementation
+compat/spark-4.3.0/pyspark_dataframe_api.csv,62,DataFrame,observe,partial_native_tested_subset,catalog status; not per-record dynamic retest,subset or evidence declared; complete parity not certified
 compat/spark-4.3.0/pyspark_dataframe_api.csv,63,DataFrame,offset,partial_native_tested_subset,catalog status; not per-record dynamic retest,subset or evidence declared; complete parity not certified
 compat/spark-4.3.0/pyspark_dataframe_api.csv,64,DataFrame,orderBy,partial_native_tested_subset,catalog status; not per-record dynamic retest,subset or evidence declared; complete parity not certified
 compat/spark-4.3.0/pyspark_dataframe_api.csv,65,DataFrame,pandas_api,python_or_external_runtime_required,catalog status; not per-record dynamic retest,subset or evidence declared; complete parity not certified
@@ -628,7 +628,7 @@ compat/spark-4.3.0/pyspark_rdd_api.csv,89,generic,sumApprox,partial_local_native
 compat/spark-4.3.0/pyspark_rdd_api.csv,90,generic,take,partial_local_native_behavior_tested_subset,catalog status; not per-record dynamic retest,subset or evidence declared; complete parity not certified
 compat/spark-4.3.0/pyspark_rdd_api.csv,91,generic,takeOrdered,partial_local_native_behavior_tested_subset,catalog status; not per-record dynamic retest,subset or evidence declared; complete parity not certified
 compat/spark-4.3.0/pyspark_rdd_api.csv,92,generic,takeSample,local_rust_behavior_tested_subset,catalog status; not per-record dynamic retest,subset or evidence declared; complete parity not certified
-compat/spark-4.3.0/pyspark_rdd_api.csv,93,generic,toDF,partial_local_native_audit_pending,catalog status; not per-record dynamic retest,coverage incomplete; does not by itself establish missing implementation
+compat/spark-4.3.0/pyspark_rdd_api.csv,93,generic,toDF,partial_local_native_behavior_tested_subset,catalog status; not per-record dynamic retest,subset or evidence declared; complete parity not certified
 compat/spark-4.3.0/pyspark_rdd_api.csv,94,generic,toDebugString,partial_local_native_audit_pending,catalog status; not per-record dynamic retest,coverage incomplete; does not by itself establish missing implementation
 compat/spark-4.3.0/pyspark_rdd_api.csv,95,generic,toLocalIterator,partial_local_native_audit_pending,catalog status; not per-record dynamic retest,coverage incomplete; does not by itself establish missing implementation
 compat/spark-4.3.0/pyspark_rdd_api.csv,96,generic,top,partial_local_native_behavior_tested_subset,catalog status; not per-record dynamic retest,subset or evidence declared; complete parity not certified

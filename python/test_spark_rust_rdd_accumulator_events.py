@@ -38,6 +38,99 @@ class AccumulatorEventsTest(unittest.TestCase):
             else:
                 rdd._DRIVER_ACCUMULATORS[aid] = previous
 
+    def test_dataframe_metrics_commit_only_after_successful_stream_completion(self):
+        from types import SimpleNamespace
+        from pyspark.sql.connect.client import SparkConnectClient
+        from pyspark.sql.connect import proto
+        name = "_execute_and_fetch_as_iterator"
+        original = getattr(SparkConnectClient, name)
+        aid = "metric-protocol-test"
+        previous = rdd._DRIVER_ACCUMULATORS.get(aid)
+        accumulator = rdd.Accumulator(aid, 0, rdd._AddingParam())
+        rdd._DRIVER_ACCUMULATORS[aid] = accumulator
+        payload = rdd._update_json(rdd._ACC + rdd._dumps(("metric-event", {aid: 3})))
+        metric = SimpleNamespace(name="__spark_rust_rdd_accumulators_v1__", metrics=[proto.Expression.Literal(string=payload)])
+        ordinary = SimpleNamespace(name="ordinary_observation", metrics=[])
+        try:
+            def successful(client):
+                yield metric
+                yield ordinary
+            setattr(SparkConnectClient, name, successful)
+            rdd._install_accumulator_metrics()
+            wrapped = getattr(SparkConnectClient, name)
+            rdd._install_accumulator_metrics()
+            self.assertIs(wrapped, getattr(SparkConnectClient, name))
+            iterator = wrapped(None)
+            self.assertIs(next(iterator), ordinary)
+            self.assertEqual(accumulator.value, 0)
+            with self.assertRaises(StopIteration):
+                next(iterator)
+            self.assertEqual(accumulator.value, 3)
+
+            accumulator._value = 0
+            accumulator._applied_events.clear()
+            def failed(client):
+                yield metric
+                raise RuntimeError("failed action")
+            setattr(SparkConnectClient, name, failed)
+            rdd._install_accumulator_metrics()
+            with self.assertRaisesRegex(RuntimeError, "failed action"):
+                list(getattr(SparkConnectClient, name)(None))
+            self.assertEqual(accumulator.value, 0)
+
+            setattr(SparkConnectClient, name, successful)
+            rdd._install_accumulator_metrics()
+            iterator = getattr(SparkConnectClient, name)(None)
+            next(iterator)
+            iterator.close()
+            self.assertEqual(accumulator.value, 0)
+        finally:
+            setattr(SparkConnectClient, name, original)
+            if previous is None:
+                rdd._DRIVER_ACCUMULATORS.pop(aid, None)
+            else:
+                rdd._DRIVER_ACCUMULATORS[aid] = previous
+
+    def test_concurrent_metric_updates_serialize_custom_accumulator_parameters(self):
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+
+        class SlowParam(rdd.AccumulatorParam):
+            def zero(self, value):
+                return 0
+            def addInPlace(self, left, right):
+                time.sleep(0.001)
+                return left + right
+
+        aid = "concurrent-metric-test"
+        previous = rdd._DRIVER_ACCUMULATORS.get(aid)
+        accumulator = rdd.Accumulator(aid, 0, SlowParam())
+        rdd._DRIVER_ACCUMULATORS[aid] = accumulator
+        try:
+            def apply(index):
+                rdd._Updates({aid: 1}, "event-" + str(index)).apply()
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                list(executor.map(apply, list(range(32)) * 2))
+            self.assertEqual(accumulator.value, 32)
+        finally:
+            if previous is None:
+                rdd._DRIVER_ACCUMULATORS.pop(aid, None)
+            else:
+                rdd._DRIVER_ACCUMULATORS[aid] = previous
+
+    def test_pickled_metric_controls_require_explicit_trust(self):
+        previous = rdd._TRUST_SERVER
+        try:
+            rdd._TRUST_SERVER = True
+            payload = rdd._update_json(rdd._ACC + rdd._dumps(("trusted", {"aid": {1, 2}})))
+            parsed = rdd._safe_client_value(payload)
+            self.assertEqual(parsed.deltas, {"aid": {1, 2}})
+            rdd._TRUST_SERVER = False
+            with self.assertRaisesRegex(ValueError, "trust_server=True"):
+                rdd._safe_client_value(payload)
+        finally:
+            rdd._TRUST_SERVER = previous
+
     def test_new_worker_deltas_get_distinct_events_and_are_drained(self):
         registry = rdd._acc_registry()
         previous = dict(registry)

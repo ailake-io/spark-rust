@@ -291,12 +291,42 @@ async fn memory_and_disk_cache_spills_past_row_budget_without_reexecuting_source
         .persist_relation(&relation, Some(&level))
         .await
         .unwrap();
-    let first = collect_floats(&execute_relation(&session, relation.clone()).await);
+    // Parallel Arrow partition scans do not promise row order. Compare each
+    // random value by the stable range ID so reordering cannot masquerade as
+    // recomputation, and duplicates/missing rows are still detected.
+    let keyed = |batches: Vec<RecordBatch>| {
+        let mut values = Vec::new();
+        for batch in batches {
+            let random = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Float64Array>()
+                .unwrap();
+            let ids = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                .unwrap();
+            values.extend(
+                (0..batch.num_rows()).map(|row| (ids.value(row), random.value(row).to_bits())),
+            );
+        }
+        values.sort_unstable_by_key(|(id, _)| *id);
+        values
+    };
+    let first = keyed(execute_relation(&session, relation.clone()).await);
     assert_eq!(first.len(), 1_000_001);
-    let reused = collect_floats(&execute_relation(&session, relation.clone()).await);
-    assert_eq!(
-        reused, first,
-        "spilled reads must reuse every random value, not re-run the source"
-    );
+    for (id, (actual, _)) in first.iter().enumerate() {
+        assert_eq!(*actual, id as i64);
+    }
+    let reused = keyed(execute_relation(&session, relation.clone()).await);
+    assert_eq!(reused.len(), first.len());
+    for (expected, actual) in first.iter().zip(reused.iter()) {
+        assert_eq!(
+            actual, expected,
+            "spilled cache changed value or ID for row {}",
+            expected.0
+        );
+    }
     session.unpersist_relation(&relation).unwrap();
 }
