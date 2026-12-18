@@ -506,3 +506,8 @@ Teste diferencial Docker clássico/native passou: action que falha após add dei
 ### Entrega59 — failover de leitura após spill
 
 O limite de8MiB antes tornava a tentativa irretentável depois de entregar batches. Agora resultados que excedem o buffer em memória são gravados em Arrow IPC temporário, permanecem ocultos até a execução acabar e são reproduzidos após sucesso. Em falha do scheduler, o buffer e spill da tentativa anterior são descartados antes da submissão ao novo líder. Teste sintético forçou spill com limite1 byte, inseriu sentinel99 na tentativa falha e confirmou que somente [1,2] da nova tentativa chegou ao cliente. `cargo check -p ballista-core --offline --locked` e teste unitário focado passaram. Limites: nenhum cluster HA real; erro de disco temporário retorna erro sem prefixo parcial; escritas continuam sem retry. Evidência target/project_audit/2026-12-18-failover-read/.
+
+
+### Entrega60 — failover de escrita: pré-requisito faltante
+
+O retry de escrita continua desativado. O cliente cria operation_id novo por request e o scheduler não deduplica submissões com o mesmo id. Repetir após falha pode duplicar append. Fechamento exige ID estável e ledger transacional/durável compartilhado com o sink; sem isso, um retry automático não é seguro.
