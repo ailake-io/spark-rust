@@ -1574,6 +1574,7 @@ async fn run_streaming_loop(
             if !idle {
                 // Watermark/dedup extraction from the plan shape.
                 let (watermark, dedup) = extract_plan_specs(&input_relation);
+                let filtering_watermark_ms = checkpoint_watermark_ms;
                 if let Some(spec) = &watermark {
                     let mut max_event_ms: Option<i64> = None;
                     for batch in &new_batches {
@@ -1602,7 +1603,7 @@ async fn run_streaming_loop(
                         }
                     }
                     checkpoint_watermark_ms =
-                        max_event_ms.map(|max_ms| max_ms - spec.delay.as_millis() as i64);
+                        advance_watermark_ms(checkpoint_watermark_ms, max_event_ms, spec.delay);
                     if let Ok(mut guard) = session.current_tws_watermark_ms.lock() {
                         *guard = checkpoint_watermark_ms;
                     }
@@ -1612,6 +1613,8 @@ async fn run_streaming_loop(
                     watermark.as_ref(),
                     dedup.as_ref(),
                     &mut dedup_state,
+                    filtering_watermark_ms,
+                    checkpoint_watermark_ms,
                 )?;
                 let append_batch_committed = checkpoint.as_ref().is_some_and(|checkpoint| {
                     if let Some(output_root) = local_partitioned_file_batch_output_root(
@@ -1854,6 +1857,8 @@ fn apply_watermark_dedup(
     watermark: Option<&WatermarkSpec>,
     dedup: Option<&DedupSpec>,
     dedup_state: &mut HashMap<String, i64>,
+    filtering_watermark_ms: Option<i64>,
+    watermark_ms: Option<i64>,
 ) -> Result<Vec<RecordBatch>, ConnectError> {
     if watermark.is_none() && dedup.is_none() {
         return Ok(batches);
@@ -1876,11 +1881,9 @@ fn apply_watermark_dedup(
                 .collect(),
             None => vec![None; batch.num_rows()],
         };
-        let max_event = event_times.iter().flatten().copied().max();
-        let watermark_micros = match (watermark, max_event) {
-            (Some(spec), Some(max_event)) => Some(max_event - spec.delay.as_micros() as i64),
-            _ => None,
-        };
+        let filtering_watermark_micros =
+            filtering_watermark_ms.map(|value| value.saturating_mul(1000));
+        let watermark_micros = watermark_ms.map(|value| value.saturating_mul(1000));
         let key_indices: Vec<usize> = match dedup {
             Some(spec) if !spec.all_columns => spec
                 .columns
@@ -1893,7 +1896,7 @@ fn apply_watermark_dedup(
         let mut keep = Vec::with_capacity(batch.num_rows());
         for row in 0..batch.num_rows() {
             let event_time = event_times[row];
-            if let (Some(wm), Some(et)) = (watermark_micros, event_time) {
+            if let (Some(wm), Some(et)) = (filtering_watermark_micros, event_time) {
                 if et < wm {
                     continue;
                 }
@@ -1944,6 +1947,18 @@ fn apply_watermark_dedup(
         }
     }
     Ok(out)
+}
+
+fn advance_watermark_ms(
+    previous_watermark_ms: Option<i64>,
+    max_event_time_ms: Option<i64>,
+    delay: Duration,
+) -> Option<i64> {
+    let next = max_event_time_ms.map(|max| max - delay.as_millis() as i64);
+    match (previous_watermark_ms, next) {
+        (Some(previous), Some(next)) => Some(previous.max(next)),
+        (previous, next) => previous.or(next),
+    }
 }
 
 async fn collect_trigger(
@@ -3219,6 +3234,106 @@ fn run_foreach_worker_blocking(
 #[cfg(test)]
 mod checkpoint_tests {
     use super::*;
+
+    #[test]
+    fn watermark_advances_monotonically_and_filters_with_previous_value() {
+        let watermark = advance_watermark_ms(None, Some(10_000), Duration::from_secs(5));
+        assert_eq!(watermark, Some(5_000));
+        assert_eq!(
+            advance_watermark_ms(watermark, Some(8_000), Duration::from_secs(5)),
+            Some(5_000)
+        );
+        assert_eq!(
+            advance_watermark_ms(watermark, Some(20_000), Duration::from_secs(5)),
+            Some(15_000)
+        );
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(datafusion::arrow::array::TimestampMillisecondArray::from(
+                    vec![4_000, 5_000, 6_000],
+                )) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let filtered = apply_watermark_dedup(
+            vec![batch],
+            Some(&WatermarkSpec {
+                event_time_col: "ts".into(),
+                delay: Duration::from_secs(5),
+            }),
+            None,
+            &mut HashMap::new(),
+            Some(5_000),
+            Some(10_000),
+        )
+        .unwrap();
+        let timestamps = filtered[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::TimestampMillisecondArray>()
+            .unwrap();
+        assert_eq!(timestamps.values(), &[5_000, 6_000]);
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("key", DataType::Utf8, false),
+        ]));
+        let mut state = HashMap::new();
+        let watermark = WatermarkSpec {
+            event_time_col: "ts".into(),
+            delay: Duration::from_secs(5),
+        };
+        let dedup = DedupSpec {
+            columns: vec!["key".into()],
+            all_columns: false,
+            within_watermark: true,
+        };
+        let mut current_watermark = None;
+        for (timestamp, key) in [(0, "a"), (10_000, "b"), (4_000, "a")] {
+            let previous = current_watermark;
+            current_watermark =
+                advance_watermark_ms(current_watermark, Some(timestamp), watermark.delay);
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(datafusion::arrow::array::TimestampMillisecondArray::from(
+                        vec![timestamp],
+                    )) as ArrayRef,
+                    Arc::new(datafusion::arrow::array::StringArray::from(vec![key])) as ArrayRef,
+                ],
+            )
+            .unwrap();
+            let output = apply_watermark_dedup(
+                vec![batch],
+                Some(&watermark),
+                Some(&dedup),
+                &mut state,
+                previous,
+                current_watermark,
+            )
+            .unwrap();
+            if timestamp == 4_000 {
+                assert!(
+                    output.is_empty(),
+                    "late row must be discarded by prior watermark"
+                );
+            } else {
+                assert_eq!(output.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+            }
+        }
+        assert_eq!(current_watermark, Some(5_000));
+    }
 
     #[test]
     fn checkpoint_lock_excludes_processes_and_releases_on_exit() {
