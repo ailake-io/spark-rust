@@ -151,3 +151,8 @@ Teste diferencial Docker clássico/native passou: action que falha após add dei
 ### Entrega59 — failover de leitura após spill
 
 O limite de8MiB antes tornava a tentativa irretentável depois de entregar batches. Agora resultados que excedem o buffer em memória são gravados em Arrow IPC temporário, permanecem ocultos até a execução acabar e são reproduzidos após sucesso. Em falha do scheduler, o buffer e spill da tentativa anterior são descartados antes da submissão ao novo líder. Teste sintético forçou spill com limite1 byte, inseriu sentinel99 na tentativa falha e confirmou que somente [1,2] da nova tentativa chegou ao cliente. `cargo check -p ballista-core --offline --locked` e teste unitário focado passaram. Limites: nenhum cluster HA real; erro de disco temporário retorna erro sem prefixo parcial; escritas continuam sem retry. Evidência target/project_audit/2026-12-18-failover-read/.
+
+
+### Entrega62 — modo Streaming `update`, subconjunto corrigido
+
+`update` deixou de cair no caminho append. O subconjunto aceita planos simples de agregação (sem filtros/joins posteriores, watermark ou deduplicação) apenas no sink memory: retém entradas, recalcula a agregação e acrescenta ao sink somente linhas de resultado novas ou alteradas em cada trigger. A referência Spark 4.3.0 no Docker confirmou eventos de update acumulados `a=1`, `a=2`, `b=1` em dois triggers; os três testes nativos focais passaram e `cargo check -p engine-connect --offline --locked` passou. Limites: histórico cresce sem limite e a agregação não é incremental; watermark, outros sinks e HA completo permanecem pendentes. Evidências em `target/project_audit/2026-12-18-streaming-update/`.

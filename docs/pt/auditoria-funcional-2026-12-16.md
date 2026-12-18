@@ -511,3 +511,8 @@ O limite de8MiB antes tornava a tentativa irretentável depois de entregar batch
 ### Entrega60 — failover de escrita: pré-requisito faltante
 
 O retry de escrita continua desativado. O cliente cria operation_id novo por request e o scheduler não deduplica submissões com o mesmo id. Repetir após falha pode duplicar append. Fechamento exige ID estável e ledger transacional/durável compartilhado com o sink; sem isso, um retry automático não é seguro.
+
+
+### Entrega62 — modo Streaming `update`, subconjunto corrigido
+
+`update` deixou de cair no caminho append. O subconjunto aceita planos simples de agregação (sem filtros/joins posteriores, watermark ou deduplicação) apenas no sink memory: retém entradas, recalcula a agregação e acrescenta ao sink somente linhas de resultado novas ou alteradas em cada trigger. A referência Spark 4.3.0 no Docker confirmou eventos de update acumulados `a=1`, `a=2`, `b=1` em dois triggers; os três testes nativos focais passaram e `cargo check -p engine-connect --offline --locked` passou. Limites: histórico cresce sem limite e a agregação não é incremental; watermark, outros sinks e HA completo permanecem pendentes. Evidências em `target/project_audit/2026-12-18-streaming-update/`.

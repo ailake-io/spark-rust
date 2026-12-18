@@ -6,9 +6,11 @@
 //!
 //! Deliberate simplifications versus Spark semantics (documented):
 //! append-mode aggregations emit per-trigger partial results (Spark
-//! only emits watermark-finalized groups in append mode); update mode
-//! behaves like append; table sources use append-only snapshot
-//! diffing by row count; `foreachBatch`/`foreach` sinks are rejected.
+//! only emits watermark-finalized groups in append mode); table sources use
+//! append-only snapshot diffing by row count; `foreachBatch`/`foreach` sinks
+//! are rejected. Update mode supports only unwatermarked aggregate queries to
+//! the memory sink, which emits rows whose aggregate values changed since the
+//! previous trigger. It recomputes from retained input rows each batch.
 
 use super::{ConnectError, ConnectSession, encode_batches, proto};
 use base64::Engine as _;
@@ -662,6 +664,94 @@ pub(crate) fn contains_streaming(rel: &proto::Relation) -> bool {
     }
 }
 
+fn supports_update_aggregate(rel: &proto::Relation) -> bool {
+    match &rel.rel_type {
+        Some(proto::relation::RelType::Aggregate(_)) => true,
+        Some(proto::relation::RelType::Project(plan)) => plan
+            .input
+            .as_ref()
+            .is_some_and(|input| supports_update_aggregate(input)),
+        Some(proto::relation::RelType::Sort(plan)) => plan
+            .input
+            .as_ref()
+            .is_some_and(|input| supports_update_aggregate(input)),
+        Some(proto::relation::RelType::SubqueryAlias(plan)) => plan
+            .input
+            .as_ref()
+            .is_some_and(|input| supports_update_aggregate(input)),
+        _ => false,
+    }
+}
+
+fn validate_update_mode(
+    input: &proto::Relation,
+    sink_format: &str,
+    foreach: bool,
+) -> Result<(), ConnectError> {
+    let (watermark, dedup) = extract_plan_specs(input);
+    if sink_format.eq_ignore_ascii_case("memory")
+        && !foreach
+        && supports_update_aggregate(input)
+        && watermark.is_none()
+        && dedup.is_none()
+    {
+        Ok(())
+    } else {
+        Err(ConnectError::UnsupportedPlan(
+            "streaming update mode currently requires an unwatermarked aggregate and the memory sink".into(),
+        ))
+    }
+}
+
+fn update_rows(
+    batches: Vec<RecordBatch>,
+    previous: &[RecordBatch],
+) -> Result<Vec<RecordBatch>, ConnectError> {
+    let mut previous_rows = HashSet::new();
+    for batch in previous {
+        for row in 0..batch.num_rows() {
+            let signature = (0..batch.num_columns())
+                .map(|column| {
+                    ScalarValue::try_from_array(batch.column(column), row)
+                        .map(|value| format!("{value:?}"))
+                        .map_err(ConnectError::Sql)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            previous_rows.insert(signature);
+        }
+    }
+    let mut output = Vec::new();
+    for batch in batches {
+        let mut indices = Vec::new();
+        for row in 0..batch.num_rows() {
+            let signature = (0..batch.num_columns())
+                .map(|column| {
+                    ScalarValue::try_from_array(batch.column(column), row)
+                        .map(|value| format!("{value:?}"))
+                        .map_err(ConnectError::Sql)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if !previous_rows.contains(&signature) {
+                indices.push(row as u64);
+            }
+        }
+        if !indices.is_empty() {
+            let indices = datafusion::arrow::array::UInt64Array::from(indices);
+            let columns = batch
+                .columns()
+                .iter()
+                .map(|column| {
+                    datafusion::arrow::compute::take(column, &indices, None)
+                        .map_err(ConnectError::Arrow)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            output
+                .push(RecordBatch::try_new(batch.schema(), columns).map_err(ConnectError::Arrow)?);
+        }
+    }
+    Ok(output)
+}
+
 fn parse_spark_duration(text: &str) -> Result<Duration, ConnectError> {
     let trimmed = text.trim();
     // ISO-8601 subset produced by Java Duration.toString: PT#H#M#S(.f)
@@ -1093,6 +1183,13 @@ impl ConnectSession {
         } else {
             start.output_mode.clone()
         };
+        if output_mode.eq_ignore_ascii_case("update") {
+            validate_update_mode(
+                input,
+                &sink_format,
+                foreach_batch.is_some() || foreach_writer.is_some(),
+            )?;
+        }
         let mut options = start.options.clone();
         let checkpoint_keys: Vec<_> = options
             .keys()
@@ -1463,6 +1560,7 @@ async fn run_streaming_loop(
     }
     handle.cycles_completed.store(batch_id, Ordering::SeqCst);
     let complete_mode = output_mode.eq_ignore_ascii_case("complete");
+    let update_snapshot_mode = output_mode.eq_ignore_ascii_case("update");
     let interval = trigger_interval.unwrap_or(Duration::from_millis(500));
     let result: Result<(), ConnectError> = async {
         loop {
@@ -1548,13 +1646,23 @@ async fn run_streaming_loop(
                         })
                     }
                 });
-                if complete_mode {
+                if complete_mode || update_snapshot_mode {
                     if let Ok(mut guard) = session.current_tws_replay.lock() {
                         *guard = true;
                     }
+                    let previous_output = if update_snapshot_mode && !accumulated_rows.is_empty() {
+                        execute_remainder(&session, &input_relation, accumulated_rows.clone())
+                            .await?
+                    } else {
+                        Vec::new()
+                    };
                     accumulated_rows.extend(filtered.clone());
                     let exec_batches = accumulated_rows.clone();
-                    let output = execute_remainder(&session, &input_relation, exec_batches).await?;
+                    let mut output =
+                        execute_remainder(&session, &input_relation, exec_batches).await?;
+                    if update_snapshot_mode {
+                        output = update_rows(output, &previous_output)?;
+                    }
                     write_sink(
                         &session,
                         &sink_format,
@@ -1566,7 +1674,7 @@ async fn run_streaming_loop(
                         &clustering,
                         &options,
                         output,
-                        true,
+                        complete_mode,
                         &foreach_batch,
                         &foreach_writer,
                         batch_id,
@@ -3174,6 +3282,231 @@ mod checkpoint_tests {
                 })),
             })),
         }
+    }
+
+    #[test]
+    fn update_mode_requires_unwatermarked_aggregate_and_memory_sink() {
+        let source = streaming_text_input(std::path::Path::new("input"));
+        let aggregate = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Aggregate(Box::new(
+                proto::Aggregate {
+                    input: Some(Box::new(source.clone())),
+                    ..Default::default()
+                },
+            ))),
+        };
+        assert!(validate_update_mode(&aggregate, "memory", false).is_ok());
+        assert!(validate_update_mode(&source, "memory", false).is_err());
+        assert!(validate_update_mode(&aggregate, "parquet", false).is_err());
+        assert!(validate_update_mode(&aggregate, "memory", true).is_err());
+        let filtered_aggregate = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Filter(Box::new(proto::Filter {
+                input: Some(Box::new(aggregate)),
+                ..Default::default()
+            }))),
+        };
+        assert!(validate_update_mode(&filtered_aggregate, "memory", false).is_err());
+    }
+
+    #[tokio::test]
+    async fn update_memory_sink_appends_changed_rows() {
+        let session = ConnectSession::new();
+        let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Int64, false)]));
+        let first = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef],
+        )
+        .unwrap();
+        let updated = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int64Array::from(vec![1, 3])) as ArrayRef],
+        )
+        .unwrap();
+        write_sink(
+            &session,
+            "memory",
+            "update",
+            "update_snapshot_test",
+            "",
+            &None,
+            &[],
+            &[],
+            &HashMap::new(),
+            vec![first],
+            false,
+            &None,
+            &None,
+            0,
+            None,
+        )
+        .await
+        .unwrap();
+        write_sink(
+            &session,
+            "memory",
+            "update",
+            "update_snapshot_test",
+            "",
+            &None,
+            &[],
+            &[],
+            &HashMap::new(),
+            vec![updated],
+            false,
+            &None,
+            &None,
+            1,
+            None,
+        )
+        .await
+        .unwrap();
+        let rows = session
+            .sql
+            .table("update_snapshot_test")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let values = rows
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(values, vec![1, 2, 1, 3]);
+    }
+
+    #[tokio::test]
+    async fn update_mode_memory_aggregate_reflects_two_file_triggers() {
+        let root =
+            std::env::temp_dir().join(format!("spark-stream-update-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("first.txt"), "a\n").unwrap();
+        let source = streaming_text_input(&root);
+        let attribute = |name: &str| proto::Expression {
+            common: None,
+            expr_type: Some(proto::expression::ExprType::UnresolvedAttribute(
+                proto::expression::UnresolvedAttribute {
+                    unparsed_identifier: name.to_owned(),
+                    ..Default::default()
+                },
+            )),
+        };
+        let alias = |expression, name: &str| proto::Expression {
+            common: None,
+            expr_type: Some(proto::expression::ExprType::Alias(Box::new(
+                proto::expression::Alias {
+                    expr: Some(Box::new(expression)),
+                    name: vec![name.to_owned()],
+                    metadata: None,
+                },
+            ))),
+        };
+        let aggregate = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Aggregate(Box::new(
+                proto::Aggregate {
+                    input: Some(Box::new(source)),
+                    group_type: proto::aggregate::GroupType::Groupby as i32,
+                    grouping_expressions: vec![attribute("value")],
+                    aggregate_expressions: vec![alias(
+                        proto::Expression {
+                            common: None,
+                            expr_type: Some(proto::expression::ExprType::UnresolvedFunction(
+                                proto::expression::UnresolvedFunction {
+                                    function_name: "count".into(),
+                                    arguments: vec![attribute("value")],
+                                    is_distinct: false,
+                                    is_user_defined_function: false,
+                                    is_internal: None,
+                                },
+                            )),
+                        },
+                        "count",
+                    )],
+                    ..Default::default()
+                },
+            ))),
+        };
+        let session = ConnectSession::new();
+        let started = session
+            .start_streaming_query(&proto::WriteStreamOperationStart {
+                input: Some(aggregate),
+                format: "memory".into(),
+                query_name: "update_two_triggers".into(),
+                output_mode: "update".into(),
+                trigger: Some(
+                    proto::write_stream_operation_start::Trigger::ProcessingTimeInterval(
+                        "100 milliseconds".into(),
+                    ),
+                ),
+                ..Default::default()
+            })
+            .await
+            .expect("start update-mode aggregation");
+        let id = started.query_id.expect("query ID").id;
+        let handle = session.streaming_registry().read().unwrap()[&id].clone();
+        async fn wait_cycles(handle: &StreamingQueryHandle, target: u64) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while handle.cycles_completed.load(Ordering::SeqCst) < target
+                && std::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(handle.cycles_completed.load(Ordering::SeqCst) >= target);
+        }
+        wait_cycles(&handle, 1).await;
+        std::fs::write(root.join("second.txt"), "a\nb\n").unwrap();
+        wait_cycles(&handle, 2).await;
+        handle.stopped.store(true, Ordering::SeqCst);
+        assert!(wait_terminated(&handle, Some(10_000)).await);
+        let batches = session
+            .sql
+            .table("update_two_triggers")
+            .await
+            .expect("updated memory snapshot")
+            .collect()
+            .await
+            .unwrap();
+        let mut counts = HashMap::new();
+        let mut emitted = Vec::new();
+        for batch in batches {
+            let keys = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::StringArray>()
+                .unwrap();
+            let values = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                let key = keys.value(row).to_owned();
+                let value = values.value(row);
+                counts.insert(key.clone(), value);
+                emitted.push((key, value));
+            }
+        }
+        assert_eq!(
+            counts,
+            HashMap::from([("a".to_owned(), 2), ("b".to_owned(), 1)])
+        );
+        emitted.sort();
+        assert_eq!(
+            emitted,
+            vec![("a".into(), 1), ("a".into(), 2), ("b".into(), 1)]
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     async fn run_available_now(
