@@ -496,3 +496,8 @@ A conversão para texto agora preserva controles privados do RDD e os publica no
 ### Entrega57 — accumulators em cartesian (gap parcial confirmado)
 
 Os deltas de ambos os pais agora atravessam o produto cartesiano pelo canal privado e não aparecem como pares de dados. Seis pares corretos em três cenários no Docker. O Spark clássico reexecutou pais não cacheados conforme partições opostas: contadores6/6 sem cache,3/6 com cache à esquerda,3/2 com ambos cacheados. Native local ficou3/2 nos três; iguala só o caso com ambos cacheados. Assim, o descarte dos controles foi corrigido, mas semântica de reavaliação, scheduling e retries permanece divergente. Não houve simulação por multiplicação porque a tentativa produziu valores incorretos. Evidência em target/project_audit/2026-12-18-rdd-cartesian/.
+
+
+### Entrega58 — retries/reexecução de accumulators RDD
+
+Teste diferencial Docker clássico/native passou: action que falha após add deixa contador0; repetição de action sem cache conta4 por execução ([4,8]); duas leituras de RDD cacheado aplicam materialização uma vez ([12,12]). O servidor descarta controles de ExecutePlan com erro e event IDs deduplicam replay cacheado. Isso confirma o contrato local de commit/reexecução. Não fecha retries/speculation Spark: callbacks CPython são locais e o executor atual não agenda tentativas distribuídas. Evidência em target/project_audit/2026-12-18-rdd-retry/. Próximo P1: failover após entrega parcial de leitura.
