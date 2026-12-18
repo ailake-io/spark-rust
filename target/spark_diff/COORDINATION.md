@@ -3299,3 +3299,6 @@ nenhuma implementação nem asserção de teste foi alterada por Codex.
 
 
 - Codex (2026-12-18, entrega60 investigação): failover de escrita continua deliberadamente sem retry. `execute_query_params` gera operation_id novo a cada request; execute_query_push/execute_query apenas logam id e chamam submit_plan, sem tabela de deduplicação por operation_id. Uma repetição após troca de líder pode executar append duas vezes. Exatamente-uma-vez requer operation ID estável e ledger durável compartilhado/commit idempotente por sink; não há base no código para prometer isso. Nenhuma mudança de produção ou retry arriscado; atualizar P1 com pré-requisitos. Próximo passo: streaming state semantics.
+
+
+- Codex (2026-12-18, entrega61 análise streaming): verificado no run_streaming_loop/write_sink: só `complete` tem ramo semântico próprio; `update` cai no ramo append para todos os sinks. Implementar upsert exige chaves de agrupamento do plano e estado por chave/checkpoint, que hoje não são passados ao sink; simples replace perde grupos não tocados e append duplica versões. Não mascarar como corrigido. Próxima ação: estabelecer validação de mode/sink e teste focal, depois avaliar agregação append/watermark e fonte table diff por identidade de linha. Workspace limpo no início; target82G.
