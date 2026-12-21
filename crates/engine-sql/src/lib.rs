@@ -20085,10 +20085,77 @@ impl NativeSession {
         if let Some(comment) = comment {
             options = options.comment(comment);
         }
+        let narrow_integers = infer_schema && schema.is_none();
         if let Some(schema) = schema.as_ref() {
             options = options.schema(schema);
         }
-        self.context.read_csv(&path, options).await.map(NativeQuery)
+        let frame = self.context.read_csv(&path, options).await?;
+        if !narrow_integers {
+            return Ok(NativeQuery(frame));
+        }
+        // Spark infers INT for integral columns whose values fit, BIGINT
+        // otherwise; DataFusion always infers Int64. One extra pass over
+        // the integral columns decides.
+        let integral: Vec<String> = frame
+            .schema()
+            .fields()
+            .iter()
+            .filter(|f| f.data_type() == &DataType::Int64)
+            .map(|f| f.name().clone())
+            .collect();
+        if integral.is_empty() {
+            return Ok(NativeQuery(frame));
+        }
+        let column = |name: &str| Expr::Column(datafusion::common::Column::from_name(name));
+        let bounds = frame
+            .clone()
+            .aggregate(
+                vec![],
+                integral
+                    .iter()
+                    .flat_map(|name| {
+                        [
+                            datafusion::functions_aggregate::expr_fn::min(column(name)),
+                            datafusion::functions_aggregate::expr_fn::max(column(name)),
+                        ]
+                    })
+                    .collect(),
+            )?
+            .collect()
+            .await?;
+        let Some(row) = bounds.first().filter(|b| b.num_rows() == 1) else {
+            return Ok(NativeQuery(frame));
+        };
+        let mut narrow = std::collections::HashSet::new();
+        for (index, name) in integral.iter().enumerate() {
+            let value = |i: usize| {
+                row.column(i)
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                    .filter(|a| !datafusion::arrow::array::Array::is_null(*a, 0))
+                    .map(|a| a.value(0))
+            };
+            if let (Some(low), Some(high)) = (value(2 * index), value(2 * index + 1)) {
+                if low >= i64::from(i32::MIN) && high <= i64::from(i32::MAX) {
+                    narrow.insert(name.clone());
+                }
+            }
+        }
+        let exprs: Vec<Expr> = frame
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| {
+                let expr = column(f.name());
+                if narrow.contains(f.name()) {
+                    expr.cast_to(&DataType::Int32, frame.schema())
+                        .map(|e| e.alias(f.name()))
+                } else {
+                    Ok(expr)
+                }
+            })
+            .collect::<Result<_>>()?;
+        frame.select(exprs).map(NativeQuery)
     }
 
     pub async fn register_json(&self, table: &str, path: &str) -> Result<()> {
@@ -20114,6 +20181,8 @@ impl NativeSession {
     ) -> Result<NativeQuery> {
         let path = self.listing_path(path).await?;
         let (schema, partitions) = self.hive_partitions(&path, schema).await?;
+        let partition_names: Vec<String> = partitions.iter().map(|(n, _)| n.clone()).collect();
+        let inferred = schema.is_none();
         let mut options = JsonReadOptions::default()
             .table_partition_cols(partitions)
             .newline_delimited(!multiline)
@@ -20121,10 +20190,23 @@ impl NativeSession {
         if let Some(schema) = schema.as_ref() {
             options = options.schema(schema);
         }
-        self.context
-            .read_json(&path, options)
-            .await
-            .map(NativeQuery)
+        let frame = self.context.read_json(&path, options).await?;
+        if !inferred {
+            return Ok(NativeQuery(frame));
+        }
+        // Spark's JSON inference orders fields by name (partition columns
+        // stay last). ponytail: top level only; nested structs keep file order.
+        let mut names: Vec<String> = frame
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .filter(|n| !partition_names.contains(n))
+            .collect();
+        names.sort();
+        names.extend(partition_names);
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        frame.select_columns(&names).map(NativeQuery)
     }
 
     /// Lê arquivos UTF-8 locais como uma linha por registro, no formato
@@ -21485,6 +21567,17 @@ impl NativeQuery {
                 "native file writer does not support format {other}"
             ))),
         }?;
+        if local && matches!(format.to_ascii_lowercase().as_str(), "parquet" | "csv" | "json") {
+            // Spark marks a completed job output with an empty `_SUCCESS`.
+            let root = std::path::Path::new(path.strip_prefix("file://").unwrap_or(path));
+            if root.is_dir() {
+                std::fs::File::create(root.join("_SUCCESS")).map_err(|error| {
+                    DataFusionError::Execution(format!(
+                        "could not create _SUCCESS under {path:?}: {error}"
+                    ))
+                })?;
+            }
+        }
         if rename_nulls {
             let root = std::path::Path::new(path.strip_prefix("file://").unwrap_or(path));
             rename_null_partitions(root, NULL_STAND_IN).map_err(|error| {
