@@ -33,15 +33,18 @@ pub struct SparkRange {
     pub partitions: usize,
 }
 
+/// Upper bound on `range` partitions: each one becomes a task.
+pub const MAX_RANGE_PARTITIONS: usize = 65_536;
+
 impl SparkRange {
     pub fn new(start: i64, end: i64, step: i64, partitions: usize) -> Result<Self> {
         if step == 0 {
             return Err(DataFusionError::Plan("range step cannot be zero".into()));
         }
-        if partitions == 0 {
-            return Err(DataFusionError::Plan(
-                "range partition count must be positive".into(),
-            ));
+        if partitions == 0 || partitions > MAX_RANGE_PARTITIONS {
+            return Err(DataFusionError::Plan(format!(
+                "range partition count must be between 1 and {MAX_RANGE_PARTITIONS}, got {partitions}"
+            )));
         }
         Ok(Self {
             start,
@@ -267,6 +270,8 @@ mod tests {
             SparkRange::new(0, i64::MAX, 1, 2).unwrap().count(),
             i64::MAX as u64
         );
+        assert!(SparkRange::new(0, 10, 1, MAX_RANGE_PARTITIONS + 1).is_err());
+        assert!(SparkRange::new(0, 10, 1, 0).is_err());
     }
 }
 
