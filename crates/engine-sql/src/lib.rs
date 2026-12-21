@@ -75,6 +75,7 @@ mod spark_ailake;
 mod spark_avro;
 mod spark_extract_value;
 mod lambda_reindex;
+mod case_idents;
 mod sliding_fallback;
 mod spark_decimal_arith;
 mod spark_pivot;
@@ -20563,6 +20564,29 @@ impl NativeSession {
         let query = spark_variant_rewrite::rewrite_variant_explode_args(&query).unwrap_or(query);
         let query = spark_variant_rewrite::rewrite_variant_casts(&query).unwrap_or(query);
         let query = spark_call_args::rewrite_call_args(&query).unwrap_or(query);
+        let query = {
+            let mut names = Vec::new();
+            for table_name in sql_generator::referenced_table_names(&query) {
+                if let Ok(provider) = self.context.table_provider(table_name.as_str()).await {
+                    names.extend(provider.schema().fields().iter().map(|f| f.name().clone()));
+                }
+            }
+            let mixed = names.iter().any(|name| *name != name.to_lowercase());
+            match parse_spark_sql(&query).filter(|_| mixed) {
+                Some(mut statements) => {
+                    if case_idents::fix_identifier_case(&mut statements, &names) {
+                        statements
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    } else {
+                        query
+                    }
+                }
+                None => query,
+            }
+        };
         let query = spark_typeof::rewrite_integer_literals(&query).unwrap_or(query);
         let query = spark_file_tables::register_file_tables(self, &query)
             .await?
@@ -20625,7 +20649,12 @@ impl NativeQuery {
                 // Spark names `col("s.f")` after the field: `f`.
                 Expr::Column(column) if !self.has_column(column) => {
                     let name = column.name.clone();
-                    Ok(self.resolve_nested_columns(expression)?.alias(name))
+                    let resolved = self.resolve_nested_columns(expression.clone())?;
+                    // A case-only match keeps Spark's output name: the field's.
+                    match &resolved {
+                        Expr::Column(found) if found.name == name => Ok(resolved),
+                        _ => Ok(resolved.alias(name)),
+                    }
                 }
                 Expr::Alias(alias) => {
                     let name = self.struct_field_name(&alias.expr, &alias.name);
@@ -20714,7 +20743,28 @@ impl NativeQuery {
                 let Expr::Column(column) = &expression else {
                     return Ok(Transformed::no(expression));
                 };
-                if column.relation.is_none() || schema.has_column(column) {
+                if schema.has_column(column) {
+                    return Ok(Transformed::no(expression));
+                }
+                // Spark resolves names case-insensitively: `col("a")` finds `A`.
+                let matches: Vec<_> = schema
+                    .columns()
+                    .into_iter()
+                    .filter(|candidate| {
+                        candidate.name.eq_ignore_ascii_case(&column.name)
+                            && match (&column.relation, &candidate.relation) {
+                                (None, _) => true,
+                                (Some(wanted), Some(found)) => wanted
+                                    .to_string()
+                                    .eq_ignore_ascii_case(&found.to_string()),
+                                (Some(_), None) => false,
+                            }
+                    })
+                    .collect();
+                if let [found] = matches.as_slice() {
+                    return Ok(Transformed::yes(Expr::Column(found.clone())));
+                }
+                if column.relation.is_none() {
                     return Ok(Transformed::no(expression));
                 }
                 let mut parts: Vec<String> = column
@@ -20775,6 +20825,17 @@ impl NativeQuery {
             .strip_prefix("SELECT ")
             .map(str::to_owned)
             .unwrap_or_else(|| expression.to_owned());
+        let names = self.column_names();
+        let spark_typed_expression = parse_spark_sql(&format!("SELECT {spark_typed_expression}"))
+            .and_then(|mut statements| {
+                case_idents::fix_expression_case(&mut statements, &names).then(|| {
+                    statements[0]
+                        .to_string()
+                        .strip_prefix("SELECT ")
+                        .map(str::to_owned)
+                })?
+            })
+            .unwrap_or(spark_typed_expression);
         self.0.parse_sql_expr(&spark_typed_expression)
     }
 
@@ -20847,18 +20908,26 @@ impl NativeQuery {
             }
         }
         let mut projected = Vec::with_capacity(names.len() + replacements.len());
-        for name in &names {
-            if let Some((expression, metadata)) = replacements.remove(name) {
+        let columns = self.0.schema().columns();
+        for (name, column) in names.iter().zip(columns) {
+            // Spark matches the replaced column case-insensitively.
+            let key = replacements
+                .keys()
+                .find(|key| key.eq_ignore_ascii_case(name))
+                .cloned();
+            if let Some((expression, metadata)) = key.and_then(|key| replacements.remove(&key)) {
+                let expression = self.resolve_nested_columns(expression)?;
                 projected.push(Expr::Alias(
                     datafusion::logical_expr::expr::Alias::new(expression, None::<String>, name)
                         .with_metadata(metadata),
                 ));
             } else {
-                projected.push(col(name));
+                projected.push(Expr::Column(column));
             }
         }
         for name in output_order {
             if let Some((expression, metadata)) = replacements.remove(&name) {
+                let expression = self.resolve_nested_columns(expression)?;
                 projected.push(Expr::Alias(
                     datafusion::logical_expr::expr::Alias::new(expression, None::<String>, name)
                         .with_metadata(metadata),
@@ -20869,6 +20938,19 @@ impl NativeQuery {
     }
 
     pub fn with_column_renamed(&self, old_name: impl Into<String>, new_name: &str) -> Result<Self> {
+        let old_name = old_name.into();
+        // Spark finds the renamed column case-insensitively.
+        let old_name = self
+            .column_names()
+            .into_iter()
+            .find(|name| *name == old_name)
+            .or_else(|| {
+                self.column_names()
+                    .into_iter()
+                    .find(|name| name.eq_ignore_ascii_case(&old_name))
+            })
+            .map(|name| format!("\"{}\"", name.replace('"', "\"\"")))
+            .unwrap_or(old_name);
         self.0
             .clone()
             .with_column_renamed(old_name, new_name)
@@ -20929,7 +21011,22 @@ impl NativeQuery {
                 .map(|expression| self.resolve_nested_columns(expression))
                 .collect::<Result<Vec<_>>>()
         };
-        let (groups, aggregates) = (resolve(groups)?, resolve(aggregates)?);
+        // A grouping column found by case keeps its typed name (`groupBy("DEPTID")`).
+        let groups = groups
+            .into_iter()
+            .map(|expression| match &expression {
+                Expr::Column(column) if !self.has_column(column) => {
+                    let typed = column.name.clone();
+                    let resolved = self.resolve_nested_columns(expression.clone())?;
+                    Ok(match &resolved {
+                        Expr::Column(found) if found.name != typed => resolved.alias(typed),
+                        _ => resolved,
+                    })
+                }
+                _ => self.resolve_nested_columns(expression),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let aggregates = resolve(aggregates)?;
         self.0.clone().aggregate(groups, aggregates).map(Self)
     }
 
@@ -20942,10 +21039,21 @@ impl NativeQuery {
 
     /// Acrescenta expressões de janela à projeção do DataFrame.
     pub fn with_window_columns(&self, expressions: Vec<Expr>) -> Result<Self> {
+        let expressions = expressions
+            .into_iter()
+            .map(|expression| self.resolve_nested_columns(expression))
+            .collect::<Result<Vec<_>>>()?;
         self.0.clone().window(expressions).map(Self)
     }
 
     pub fn sort(&self, expressions: Vec<SortExpr>) -> Result<Self> {
+        let expressions = expressions
+            .into_iter()
+            .map(|mut sort| {
+                sort.expr = self.resolve_nested_columns(sort.expr)?;
+                Ok(sort)
+            })
+            .collect::<Result<Vec<_>>>()?;
         self.0.clone().sort(expressions).map(Self)
     }
 

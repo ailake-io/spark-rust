@@ -15146,7 +15146,13 @@ fn connect_expression(
 ) -> Result<Expr, ConnectError> {
     match expression.expr_type.as_ref() {
         Some(proto::expression::ExprType::UnresolvedAttribute(attribute)) => {
-            Ok(col(&attribute.unparsed_identifier))
+            // Keep the typed case: Spark resolves case-insensitively and
+            // names the output as typed.
+            Ok(Expr::Column(
+                datafusion::common::Column::from_qualified_name_ignore_case(
+                    &attribute.unparsed_identifier,
+                ),
+            ))
         }
         Some(proto::expression::ExprType::ExpressionString(text)) => session
             .parse_sql_expr_unbound(&text.expression)
