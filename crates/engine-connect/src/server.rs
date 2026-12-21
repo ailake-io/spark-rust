@@ -722,6 +722,21 @@ fn spark_status(code: tonic::Code, message: String) -> Status {
     Status::with_details(code, message, details.encode_to_vec().into())
 }
 
+/// Defaults of client-side display configs PySpark reads (`df.cache()`
+/// and `__repr__` consult the eager-evaluation settings).
+fn spark_display_config_default(key: &str) -> Option<String> {
+    Some(
+        match key {
+            "spark.sql.repl.eagerEval.enabled" => "false",
+            "spark.sql.repl.eagerEval.maxNumRows" => "20",
+            "spark.sql.repl.eagerEval.truncate" => "20",
+            "spark.sql.sources.partitionOverwriteMode" => "STATIC",
+            _ => return None,
+        }
+        .to_owned(),
+    )
+}
+
 fn default_spark_config_value(key: &str) -> Option<String> {
     // Resolve defaults through a fresh native session so UNSET stays aligned
     // with the engine's actual defaults as they evolve.
@@ -1848,6 +1863,16 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                         .sql_session()
                         .set_spark_config(&pair.key, &value)
                     {
+                        // Spark keeps any key; only SQL configs change engine behaviour,
+                        // so an unknown one still fails instead of being ignored.
+                        if !pair.key.starts_with("spark.sql.") {
+                            session
+                                .configs
+                                .write()
+                                .map_err(|_| Status::internal("config lock is poisoned"))?
+                                .insert(pair.key, value);
+                            continue;
+                        }
                         if set.silent.unwrap_or(false) {
                             warnings.push(error.to_string());
                             continue;
@@ -1881,9 +1906,16 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                             "spark.connect.session.planCompression.defaultAlgorithm" => {
                                 Some("ZSTD".to_owned())
                             }
-                            _ => None,
+                            _ => spark_display_config_default(&key),
                         })
-                        .ok_or_else(|| Status::not_found(format!("unknown config {key}")))?;
+                        .ok_or_else(|| {
+                            spark_status(
+                                tonic::Code::NotFound,
+                                format!(
+                                    "[SQL_CONF_NOT_FOUND] The SQL config \"{key}\" cannot be found. Please verify that the config exists. SQLSTATE: 42K0I"
+                                ),
+                            )
+                        })?;
                     pairs.push(proto::KeyValue {
                         key,
                         value: Some(value),
@@ -1921,7 +1953,8 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                         .checkpoint_config_value(&key)
                         .map_err(connect_status)?
                         .or_else(|| configs.get(&key).cloned())
-                        .or_else(|| session.connect.sql_session().get_spark_config(&key));
+                        .or_else(|| session.connect.sql_session().get_spark_config(&key))
+                        .or_else(|| spark_display_config_default(&key));
                     pairs.push(proto::KeyValue { value, key });
                 }
             }
@@ -1946,20 +1979,14 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
             }
             proto::config_request::operation::OpType::Unset(unset) => {
                 for key in unset.keys {
-                    let modifiable = matches!(
-                        key.as_str(),
-                        "spark.sql.ansi.enabled"
-                            | "spark.sql.caseSensitive"
-                            | "spark.sql.session.timeZone"
-                            | "spark.sql.legacy.lpadRpadAlwaysReturnString"
-                    );
-                    let Some(default_value) = modifiable
-                        .then(|| default_spark_config_value(&key))
-                        .flatten()
-                    else {
-                        return Err(Status::unimplemented(format!(
-                            "unsetting config {key} is not implemented"
-                        )));
+                    let Some(default_value) = default_spark_config_value(&key) else {
+                        // A key with no engine setting returns to unset.
+                        session
+                            .configs
+                            .write()
+                            .map_err(|_| Status::internal("config lock is poisoned"))?
+                            .remove(&key);
+                        continue;
                     };
                     session
                         .connect
