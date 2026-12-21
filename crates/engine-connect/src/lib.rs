@@ -6039,9 +6039,30 @@ impl ConnectSession {
         } else if format == "csv" {
             ("\n", None)
         } else {
-            if !write.options.is_empty() {
-                let mut names = write.options.keys().cloned().collect::<Vec<_>>();
-                names.sort();
+            // Spark ignores options a format does not use (`header` on a
+            // Parquet write). Parquet/ORC options only pick codecs and
+            // encodings (ponytail: accepted, written with the default codec);
+            // JSON options that change the text written are refused.
+            let mut names = write
+                .options
+                .keys()
+                .filter(|key| {
+                    format == "json"
+                        && [
+                            "dateformat",
+                            "timestampformat",
+                            "timestampntzformat",
+                            "ignorenullfields",
+                            "linesep",
+                            "encoding",
+                            "charset",
+                            "pretty",
+                        ]
+                        .contains(&key.to_ascii_lowercase().as_str())
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            if !names.is_empty() {
                 return Err(ConnectError::UnsupportedPlan(format!(
                     "native file writer does not yet support per-write options: {}",
                     names.join(", ")
@@ -6978,6 +6999,7 @@ impl ConnectSession {
                         )));
                     }
                 }
+                let options = without_foreign_options("csv", &options);
                 validate_csv_options(&options)?;
                 let schema = schema.map(parse_spark_schema).transpose()?;
                 let null_value = options.get("nullvalue").copied().unwrap_or("");
@@ -7004,6 +7026,7 @@ impl ConnectSession {
                     .iter()
                     .map(|(key, value)| (key.to_ascii_lowercase(), value.as_str()))
                     .collect::<HashMap<_, _>>();
+                let options = without_foreign_options("json", &options);
                 validate_json_options(&options)?;
                 let multiline = option_bool(&options, "multiline")?.unwrap_or(false);
                 let infer_schema = option_bool(&options, "inferschema")?.unwrap_or(true);
@@ -7019,7 +7042,11 @@ impl ConnectSession {
                     .await?)
             }
             "parquet" => {
-                if !options.is_empty() {
+                let lowered = options
+                    .iter()
+                    .map(|(key, value)| (key.to_ascii_lowercase(), value.as_str()))
+                    .collect::<HashMap<_, _>>();
+                if !without_foreign_options("parquet", &lowered).is_empty() {
                     return Err(ConnectError::UnsupportedPlan(
                         "native Parquet reader options are not implemented yet".into(),
                     ));
@@ -12996,6 +13023,77 @@ fn csv_writer_options(
         .with_escape(escape);
     writer_options.null_value = normalized.get("nullvalue").map(|value| (*value).to_owned());
     Ok(writer_options)
+}
+
+/// Options only CSV reads/writes use (lower case).
+const CSV_ONLY_OPTIONS: &[&str] = &[
+    "header",
+    "sep",
+    "delimiter",
+    "quote",
+    "escape",
+    "comment",
+    "nullvalue",
+    "emptyvalue",
+    "nanvalue",
+    "positiveinf",
+    "negativeinf",
+    "ignoreleadingwhitespace",
+    "ignoretrailingwhitespace",
+    "enforceschema",
+    "maxcolumns",
+    "maxcharspercolumn",
+    "unescapedquotehandling",
+    "charToEscapeQuoteEscaping",
+    "quoteall",
+    "escapequotes",
+    "inferschema",
+];
+/// Options only JSON reads/writes use (lower case).
+const JSON_ONLY_OPTIONS: &[&str] = &[
+    "primitivesasstring",
+    "prefersdecimal",
+    "allowcomments",
+    "allowunquotedfieldnames",
+    "allowsinglequotes",
+    "allownumericleadingzeros",
+    "allownonnumericnumbers",
+    "allowbackslashescapingallcharacters",
+    "allowunquotedcontrolchars",
+    "dropfieldifallnull",
+    "ignorenullfields",
+    "pretty",
+];
+/// Options only Parquet/ORC use (lower case).
+const COLUMNAR_ONLY_OPTIONS: &[&str] = &[
+    "mergeschema",
+    "datetimerebasemode",
+    "int96rebasemode",
+    "parquet.compression",
+    "orc.compress",
+];
+
+/// Spark ignores options that belong to other formats (`header` on a
+/// Parquet read); those are dropped before a format validates its own.
+fn without_foreign_options<'a>(
+    format: &str,
+    options: &HashMap<String, &'a str>,
+) -> HashMap<String, &'a str> {
+    let foreign: &[&[&str]] = match format {
+        "csv" => &[JSON_ONLY_OPTIONS, COLUMNAR_ONLY_OPTIONS],
+        "json" => &[CSV_ONLY_OPTIONS, COLUMNAR_ONLY_OPTIONS],
+        _ => &[CSV_ONLY_OPTIONS, JSON_ONLY_OPTIONS],
+    };
+    options
+        .iter()
+        .filter(|(key, _)| {
+            (format == "json" && key.as_str() == "inferschema")
+                || !foreign
+                    .iter()
+                    .any(|list| list.iter().any(|k| k.eq_ignore_ascii_case(key)))
+        })
+        .map(|(key, value)| (key.clone(), *value))
+        .collect()
 }
 
 fn validate_csv_options(options: &HashMap<String, &str>) -> Result<(), ConnectError> {

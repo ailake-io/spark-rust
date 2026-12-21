@@ -11360,6 +11360,37 @@ impl ScalarUDFImpl for OwnedAliases {
     }
 }
 
+/// Renames `col=<stand_in>` directories below `root` to Spark's
+/// `col=__HIVE_DEFAULT_PARTITION__`, merging into an existing one (append).
+fn rename_null_partitions(root: &std::path::Path, stand_in: &str) -> std::io::Result<()> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Ok(());
+    };
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let mut dir = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(column) = name.strip_suffix(&format!("={stand_in}")) {
+            let target = root.join(format!("{column}=__HIVE_DEFAULT_PARTITION__"));
+            if target.exists() {
+                for child in std::fs::read_dir(&dir)? {
+                    let child = child?;
+                    std::fs::rename(child.path(), target.join(child.file_name()))?;
+                }
+                std::fs::remove_dir(&dir)?;
+            } else {
+                std::fs::rename(&dir, &target)?;
+            }
+            dir = target;
+        }
+        rename_null_partitions(&dir, stand_in)?;
+    }
+    Ok(())
+}
+
 pub fn internal_scalar_udf(name: &str) -> Option<Arc<ScalarUDF>> {
     let udf = match name {
         "spark_double_divide" => ScalarUDF::new_from_impl(spark_division::DoubleDivide::new()),
@@ -21409,6 +21440,27 @@ impl NativeQuery {
         csv_options: Option<CsvOptions>,
     ) -> Result<Vec<RecordBatch>> {
         let text_layout_supported = partition_by.is_empty() && sort_by.is_empty();
+        // Spark writes NULL partition values to `col=__HIVE_DEFAULT_PARTITION__`;
+        // DataFusion's writer rejects NULLs and that name, so local writes
+        // use a stand-in directory renamed afterwards.
+        const NULL_STAND_IN: &str = "__spark_rust_null_partition__";
+        let local = !path.contains("://") || path.starts_with("file://");
+        let rename_nulls = local && !partition_by.is_empty();
+        let mut frame = self.0.clone();
+        for name in partition_by.iter().filter(|_| local) {
+            let nullable = frame
+                .schema()
+                .qualified_field_with_unqualified_name(name)
+                .is_ok_and(|(_, field)| field.is_nullable());
+            if nullable {
+                let column = Expr::Column(datafusion::common::Column::from_name(name))
+                    .cast_to(&DataType::Utf8, frame.schema())?;
+                frame = frame.with_column(
+                    name,
+                    datafusion::functions::expr_fn::coalesce(vec![column, lit(NULL_STAND_IN)]),
+                )?;
+            }
+        }
         let sort_by = sort_by
             .iter()
             .map(|name| col(name).sort(true, true))
@@ -21417,17 +21469,14 @@ impl NativeQuery {
             .with_single_file_output(false)
             .with_partition_by(partition_by)
             .with_sort_by(sort_by);
-        match format.to_ascii_lowercase().as_str() {
-            "parquet" => self.0.clone().write_parquet(path, options, None).await,
+        let written = match format.to_ascii_lowercase().as_str() {
+            "parquet" => frame.write_parquet(path, options, None).await,
             "csv" => {
                 let csv_options =
                     csv_options.unwrap_or_else(|| CsvOptions::default().with_has_header(false));
-                self.0
-                    .clone()
-                    .write_csv(path, options, Some(csv_options))
-                    .await
+                frame.write_csv(path, options, Some(csv_options)).await
             }
-            "json" => self.0.clone().write_json(path, options, None).await,
+            "json" => frame.write_json(path, options, None).await,
             "text" if text_layout_supported => self.write_text(path, "\n").await,
             "text" => Err(DataFusionError::Plan(
                 "native text writer does not support partitioning or sorting".into(),
@@ -21435,7 +21484,16 @@ impl NativeQuery {
             other => Err(DataFusionError::Plan(format!(
                 "native file writer does not support format {other}"
             ))),
+        }?;
+        if rename_nulls {
+            let root = std::path::Path::new(path.strip_prefix("file://").unwrap_or(path));
+            rename_null_partitions(root, NULL_STAND_IN).map_err(|error| {
+                DataFusionError::Execution(format!(
+                    "could not name NULL partitions under {path:?}: {error}"
+                ))
+            })?;
         }
+        Ok(written)
     }
 
     /// Write one native file at the exact destination. Streaming append uses
