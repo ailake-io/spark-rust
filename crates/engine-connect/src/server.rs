@@ -570,7 +570,11 @@ fn known_sql_state(class: &str) -> Option<&'static str> {
         "UNRESOLVED_COLUMN" => "42703",
         "PARSE_SYNTAX_ERROR" => "42601",
         "DIVIDE_BY_ZERO" => "22012",
-        "ARITHMETIC_OVERFLOW" | "INVALID_ARRAY_INDEX" | "INVALID_ARRAY_INDEX_IN_ELEMENT_AT" => {
+        "ARITHMETIC_OVERFLOW"
+        | "CAST_OVERFLOW"
+        | "INVALID_ARRAY_INDEX"
+        | "INVALID_ARRAY_INDEX_IN_ELEMENT_AT"
+        | "INVALID_INDEX_OF_ZERO" => {
             "22003"
         }
         "CAST_INVALID_INPUT" => "22018",

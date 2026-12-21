@@ -74,6 +74,7 @@ mod spark_aes;
 mod spark_ailake;
 mod spark_avro;
 mod spark_extract_value;
+mod spark_overflow;
 mod spark_protobuf;
 
 pub use spark_ailake::ailake_vector_search;
@@ -2315,9 +2316,11 @@ impl HigherOrderUDFImpl for SparkTransformValuesFunction {
         };
         let transformed_entries = Arc::new(Field::new(
             entries.name(),
+            // The lambda's field name differs between logical and physical
+            // planning; keep the map's own value field name.
             DataType::Struct(Fields::from(vec![
                 Arc::clone(&entry_fields[0]),
-                Arc::clone(&value),
+                Arc::new(value.as_ref().clone().with_name(entry_fields[1].name())),
             ])),
             false,
         ));
@@ -11229,11 +11232,140 @@ pub fn to_timestamp_ntz(expression: Expr, format: Option<Expr>) -> Expr {
 /// the cause (which carries the Spark error class) is what Spark reports.
 /// Scalar UDFs that rewrites put into plans but that are not in the
 /// function registry; cluster nodes resolve them by name when decoding.
+/// A builtin replaced by a Spark function can keep the replaced name as an
+/// alias (`strpos` → `position`, `map_extract` → `element_at`, ...). Every
+/// rebuild of the registry re-inserts each function under its name and
+/// aliases in HashMap order, so such an alias takes the name back at random.
+/// Re-registers those functions with only the aliases they still own.
+fn drop_shadowed_aliases(context: &SessionContext) {
+    // A replaced builtin reachable only through an alias (`datetrunc` for the
+    // DataFusion `date_trunc`) would also return under its name.
+    let orphans: Vec<String> = context
+        .state()
+        .scalar_functions()
+        .iter()
+        .filter(|(key, function)| function.name() != key.as_str())
+        .filter(|(_, function)| {
+            context
+                .state()
+                .scalar_functions()
+                .get(function.name())
+                .is_some_and(|current| !Arc::ptr_eq(current, function))
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in orphans {
+        let _ = context.deregister_udf(&key);
+    }
+    let state = context.state();
+    let functions = state.scalar_functions();
+    let mut fixed = Vec::new();
+    for (key, function) in functions {
+        if function.name() != key.as_str() {
+            continue;
+        }
+        let owned: Vec<String> = function
+            .aliases()
+            .iter()
+            .filter(|alias| {
+                functions
+                    .get(alias.as_str())
+                    .is_some_and(|current| Arc::ptr_eq(current, function))
+            })
+            .cloned()
+            .collect();
+        if owned.len() != function.aliases().len() {
+            fixed.push(ScalarUDF::new_from_impl(OwnedAliases {
+                inner: Arc::clone(function),
+                aliases: owned,
+            }));
+        }
+    }
+    drop(state);
+    for function in fixed {
+        context.register_udf(function);
+    }
+}
+
+/// `inner` with a reduced alias list; see [`drop_shadowed_aliases`].
+#[derive(Debug)]
+struct OwnedAliases {
+    inner: Arc<ScalarUDF>,
+    aliases: Vec<String>,
+}
+
+impl PartialEq for OwnedAliases {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner) && self.aliases == other.aliases
+    }
+}
+
+impl Eq for OwnedAliases {}
+
+impl std::hash::Hash for OwnedAliases {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.inner.name().hash(state);
+        self.aliases.hash(state);
+    }
+}
+
+impl ScalarUDFImpl for OwnedAliases {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn aliases(&self) -> &[String] {
+        &self.aliases
+    }
+
+    fn signature(&self) -> &Signature {
+        self.inner.signature()
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        self.inner.return_type(arg_types)
+    }
+
+    fn return_field_from_args(
+        &self,
+        args: datafusion::logical_expr::ReturnFieldArgs,
+    ) -> Result<datafusion::arrow::datatypes::FieldRef> {
+        self.inner.return_field_from_args(args)
+    }
+
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        self.inner.coerce_types(arg_types)
+    }
+
+    fn simplify(
+        &self,
+        args: Vec<Expr>,
+        info: &datafusion::logical_expr::simplify::SimplifyContext,
+    ) -> Result<datafusion::logical_expr::simplify::ExprSimplifyResult> {
+        self.inner.simplify(args, info)
+    }
+
+    fn short_circuits(&self) -> bool {
+        self.inner.short_circuits()
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        self.inner.invoke_with_args(args)
+    }
+
+    fn documentation(&self) -> Option<&datafusion::logical_expr::Documentation> {
+        self.inner.documentation()
+    }
+}
+
 pub fn internal_scalar_udf(name: &str) -> Option<Arc<ScalarUDF>> {
     let udf = match name {
         "spark_double_divide" => ScalarUDF::new_from_impl(spark_division::DoubleDivide::new()),
         "spark_extract_value" => {
             ScalarUDF::new_from_impl(spark_extract_value::SparkExtractValue::new())
+        }
+        name if spark_overflow::CheckedArithmetic::from_name(name).is_some() => {
+            ScalarUDF::new_from_impl(spark_overflow::CheckedArithmetic::from_name(name)?)
         }
         "spark_update_fields" => {
             ScalarUDF::new_from_impl(spark_extract_value::SparkUpdateFields::new())
@@ -11310,6 +11442,30 @@ pub fn user_error_message(error: &DataFusionError) -> String {
     if let Some(value) = between(&text, "Cannot cast string '", "' to value of ") {
         return format!(
             "[CAST_INVALID_INPUT] The value '{value}' of the type \"STRING\" cannot be cast because it is malformed. Correct the value as per the syntax, or change its target type. Use `try_cast` to tolerate malformed input and return NULL instead. SQLSTATE: 22018"
+        );
+    }
+    if let Some(value) = between(&text, "Can't cast value ", " to type ") {
+        let target = text
+            .split(" to type ")
+            .nth(1)
+            .map(|rest| rest.split_whitespace().next().unwrap_or(rest))
+            .unwrap_or("");
+        let spark_target = match target {
+            "Int8" => "TINYINT",
+            "Int16" => "SMALLINT",
+            "Int32" => "INT",
+            "Int64" => "BIGINT",
+            "Float32" => "FLOAT",
+            other if other.starts_with("Decimal") => "DECIMAL",
+            other => other,
+        };
+        let (literal, source) = if value.contains(['.', 'e', 'E']) {
+            (format!("{value}D"), "DOUBLE")
+        } else {
+            (format!("{value}L"), "BIGINT")
+        };
+        return format!(
+            "[CAST_OVERFLOW] The value {literal} of the type \"{source}\" cannot be cast to \"{spark_target}\" due to an overflow. Use `try_cast` to tolerate overflow and return NULL instead. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error. SQLSTATE: 22003"
         );
     }
     if let Some(rest) = text
@@ -17638,6 +17794,7 @@ impl NativeSession {
                         session_timezone.as_deref().unwrap_or("UTC"),
                     )),
                     Arc::new(spark_division::SparkDivisionRule),
+                    Arc::new(spark_overflow::SparkOverflowRule),
                     Arc::new(spark_arg_types::SparkArgTypesRule),
                     Arc::new(spark_cast_rules::SparkCastRule),
                     Arc::new(datafusion::optimizer::analyzer::type_coercion::TypeCoercion::new()),
@@ -18643,6 +18800,7 @@ impl NativeSession {
         );
         // Last: wraps the final definition of each function it covers.
         spark_implicit_casts::wrap_registered(&context);
+        drop_shadowed_aliases(&context);
         Self {
             context,
             case_sensitive,

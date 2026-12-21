@@ -12503,14 +12503,21 @@ fn spark_sql_text(expression: &proto::Expression) -> Option<String> {
             format!("{child}[{key}]")
         }
         ExprType::UpdateFields(update) => {
-            if update.field_name.contains('.') {
-                return None;
-            }
-            let operation = match update.value_expression.as_deref() {
-                Some(value) => format!("WithField({})", spark_sql_text(value)?),
+            let mut operation = match update.value_expression.as_deref() {
+                Some(value) => {
+                    let text = spark_sql_text(value)?;
+                    let text = engine_sql::spark_expression_name(&text).unwrap_or(text);
+                    format!("WithField({text})")
+                }
                 None => "dropfield()".into(),
             };
             let base = spark_sql_text(update.struct_expression.as_deref()?)?;
+            // `withField("n.r", v)` is `withField("n", n.withField("r", v))`.
+            let path: Vec<&str> = update.field_name.split('.').collect();
+            for depth in (1..path.len()).rev() {
+                let inner_base = format!("{base}.{}", path[..depth].join("."));
+                operation = format!("WithField(update_fields({inner_base}, {operation}))");
+            }
             match base
                 .strip_prefix("update_fields(")
                 .and_then(|inner| inner.strip_suffix(')'))

@@ -3377,3 +3377,14 @@ nenhuma implementação nem asserção de teste foi alterada por Codex.
   `col("st.x")` em select/filter/withColumn/agg resolve campo de struct. `map_extract` do DF tinha alias
   `element_at` que sobrescrevia o nosso em rebuild do registry (element_at(map) dava `[]`) — registrado sem
   alias. element_at/elt com classes Spark. Comparado com Spark 4.3 local e cluster: idêntico.
+
+- Claude 2026-12-21 (varredura DataFrame/funções vs Spark 4.3): corrigidos — ANSI `+ - *` INT/BIGINT agora
+  dá ARITHMETIC_OVERFLOW (antes dava wrap silencioso; regra spark_overflow); CAST_OVERFLOW com classe;
+  registro de funções não-determinístico: alias de builtin substituído (`strpos`→`position`,
+  `map_extract`→`element_at`, `datetrunc`) voltava ao nome no rebuild do registry (position('b','abc')=0,
+  date_trunc com tipo variável) — `drop_shadowed_aliases` no fim da sessão; transform_values (nome do campo
+  divergente lógico/físico); DDLParse de tipo simples (F.udf(f,'int')); lambdas tipadas no DataFrame
+  (F.aggregate); select('s.*'); withField/dropFields; agregações em janela (sum().over); bitwiseAND/OR/XOR;
+  crossJoin do mesmo plano; nomes de coluna Spark (a[1], s.f, update_fields, <lambda>(id), lambdafunction,
+  janelas). Scripts de varredura em scratchpad (sweep.py/fn.py/nm.py) — só diferem em ordem não garantida
+  e 1 ulp de corr.
