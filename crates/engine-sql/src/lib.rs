@@ -108,7 +108,7 @@ mod spark_ml_string_indexer;
 mod spark_names;
 mod spark_object_store;
 pub use spark_names::{
-    spark_duplicate_name, spark_expression_name, spark_output_name, spark_output_schema,
+    parse_spark_sql, spark_duplicate_name, spark_expression_name, spark_output_name, spark_output_schema,
 };
 pub use spark_object_store::{SparkObjectStoreRegistry, is_object_store_path, spark_runtime_env};
 mod spark_clock_rewrite;

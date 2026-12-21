@@ -161,6 +161,11 @@ impl VisitorMut for Namer {
 
 /// Spark's output name for one SQL expression (DataFrame API naming);
 /// `None` for plain columns or expressions not covered.
+/// Parses `sql` with the engine's Spark SQL dialect.
+pub fn parse_spark_sql(sql: &str) -> Option<Vec<sqlparser::ast::Statement>> {
+    sqlparser::parser::Parser::parse_sql(&crate::spark_dialect::SparkDialect, sql).ok()
+}
+
 pub fn spark_expression_name(sql: &str) -> Option<String> {
     let expr = Parser::new(&crate::spark_dialect::SparkDialect)
         .try_with_sql(sql)

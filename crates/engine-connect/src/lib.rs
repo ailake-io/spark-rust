@@ -3832,6 +3832,60 @@ impl ConnectSession {
                 vec![Vec::new()],
             )?);
         }
+        if let Some(create) = parse_managed_create_table(query) {
+            // `CREATE TABLE t (...) USING fmt [AS SELECT ...]` without LOCATION:
+            // a managed table, written like `saveAsTable`.
+            let body = match create.query {
+                Some(query) => query,
+                None => format!(
+                    "SELECT {} WHERE 1 = 0",
+                    create
+                        .columns
+                        .iter()
+                        .map(|(name, data_type)| format!(
+                            "CAST(NULL AS {data_type}) AS {}",
+                            quote_sql_identifier(name)
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            };
+            use proto::write_operation::{SaveMode, SaveTable, save_table::TableSaveMethod};
+            let mode = if create.replace {
+                SaveMode::Overwrite
+            } else if create.if_not_exists {
+                SaveMode::Ignore
+            } else {
+                SaveMode::ErrorIfExists
+            };
+            let command = proto::Command {
+                command_type: Some(proto::command::CommandType::WriteOperation(
+                    proto::WriteOperation {
+                        input: Some(proto::Relation {
+                            common: None,
+                            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                                query: body,
+                                ..Default::default()
+                            })),
+                        }),
+                        source: Some(create.format),
+                        save_type: Some(proto::write_operation::SaveType::Table(SaveTable {
+                            table_name: create.name,
+                            save_method: TableSaveMethod::SaveAsTable as i32,
+                        })),
+                        mode: mode as i32,
+                        partitioning_columns: create.partition_by,
+                        options: create.options,
+                        ..Default::default()
+                    },
+                )),
+            };
+            Box::pin(self.execute_command(&command)).await?;
+            return Ok(self.sql.read_batches(
+                Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+                vec![Vec::new()],
+            )?);
+        }
         if let Some(created) =
             engine_platform::uc_catalog::try_create_external_table(&self.sql, query).await
         {
@@ -8068,17 +8122,39 @@ impl ConnectSession {
                     self.plan_chunked_local_relation(cached)
                 }
                 Some(proto::relation::RelType::LocalRelation(local)) => {
-                    let data = local.data.as_ref().ok_or_else(|| {
-                        ConnectError::UnsupportedPlan(
-                            "LocalRelation without Arrow data is not implemented yet".into(),
-                        )
-                    })?;
+                    let Some(data) = local.data.as_ref() else {
+                        // `createDataFrame([], schema)` / `emptyDataFrame`: schema only.
+                        let schema = match local.schema.as_deref() {
+                            Some(text) if !text.trim().is_empty() => parse_spark_schema(text)
+                                .or_else(|_| {
+                                    // `emptyDataFrame` sends an empty struct.
+                                    if text.contains("\"fields\":[]") || text.trim() == "struct<>" {
+                                        Ok(Arc::new(Schema::empty()))
+                                    } else {
+                                        Err(ConnectError::UnsupportedPlan(format!(
+                                            "LocalRelation schema {text:?} could not be parsed"
+                                        )))
+                                    }
+                                })?,
+                            _ => Arc::new(Schema::empty()),
+                        };
+                        return self
+                            .sql
+                            .read_batches(schema, vec![Vec::new()])
+                            .map_err(ConnectError::Sql);
+                    };
                     let reader = StreamReader::try_new(std::io::Cursor::new(data), None)?;
                     let physical_schema = reader.schema();
                     let schema = local_relation_metadata_schema(physical_schema, local.schema.as_deref())?;
                     let batches = reader.map(|batch| {
                         let batch = batch?;
-                        RecordBatch::try_new(schema.clone(), batch.columns().to_vec())
+                        // Zero-column batches (command results) carry only a row count.
+                        RecordBatch::try_new_with_options(
+                            schema.clone(),
+                            batch.columns().to_vec(),
+                            &datafusion::arrow::array::RecordBatchOptions::new()
+                                .with_row_count(Some(batch.num_rows())),
+                        )
                     }).collect::<Result<Vec<_>, _>>()?;
                     self.sql
                         .read_batches(schema, vec![batches])
@@ -12976,6 +13052,131 @@ fn java_float_text(value: f64) -> Option<String> {
 /// `CREATE [OR REPLACE] [GLOBAL] TEMP[ORARY] VIEW [IF NOT EXISTS] name
 /// [(columns)] AS query`, which DataFusion rejects.
 #[derive(Debug, PartialEq)]
+struct ManagedCreateTable {
+    name: String,
+    columns: Vec<(String, String)>,
+    format: String,
+    query: Option<String>,
+    partition_by: Vec<String>,
+    options: std::collections::HashMap<String, String>,
+    replace: bool,
+    if_not_exists: bool,
+}
+
+/// `sql` without `keyword (...)` (case-insensitive, outside quotes not
+/// checked), and the text inside the parentheses.
+fn take_paren_clause(sql: &str, keyword: &str) -> (String, Option<String>) {
+    let upper = sql.to_ascii_uppercase();
+    let Some(start) = upper.find(keyword) else {
+        return (sql.to_owned(), None);
+    };
+    let after = start + keyword.len();
+    let Some(open) = sql[after..].find('(').map(|offset| after + offset) else {
+        return (sql.to_owned(), None);
+    };
+    if !sql[after..open].trim().is_empty() {
+        return (sql.to_owned(), None);
+    }
+    let mut depth = 0;
+    for (index, c) in sql[open..].char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    let close = open + index;
+                    let inner = sql[open + 1..close].to_owned();
+                    return (format!("{} {}", &sql[..start], &sql[close + 1..]), Some(inner));
+                }
+            }
+            _ => {}
+        }
+    }
+    (sql.to_owned(), None)
+}
+
+/// `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] t [(cols)] USING fmt
+/// [OPTIONS (...)] [PARTITIONED BY (...)] [AS query]` without LOCATION.
+fn parse_managed_create_table(sql: &str) -> Option<ManagedCreateTable> {
+    use datafusion::sql::sqlparser::ast::{
+        CreateTableOptions, HiveDistributionStyle, HiveIOFormat, Statement,
+    };
+    let head = sql.trim_start().get(..6)?;
+    if !head.eq_ignore_ascii_case("CREATE") {
+        return None;
+    }
+    // The Spark dialect does not parse these after USING; take them out.
+    let (sql, partition_clause) = take_paren_clause(sql, "PARTITIONED BY");
+    let (sql, properties_clause) = take_paren_clause(&sql, "TBLPROPERTIES");
+    let statements = engine_sql::parse_spark_sql(&sql)?;
+    let [Statement::CreateTable(create)] = statements.as_slice() else {
+        return None;
+    };
+    let formats = create.hive_formats.as_ref()?;
+    let Some(HiveIOFormat::Using { format }) = &formats.storage else {
+        return None;
+    };
+    if formats.location.is_some()
+        || create.location.is_some()
+        || create.external
+        || create.temporary
+        || (create.columns.is_empty() && create.query.is_none())
+    {
+        return None;
+    }
+    let mut columns: Vec<(String, String)> = create
+        .columns
+        .iter()
+        .map(|column| (column.name.value.clone(), column.data_type.to_string()))
+        .collect();
+    let mut partition_by = Vec::new();
+    for part in partition_clause.iter().flat_map(|clause| clause.split(',')) {
+        let mut words = part.split_whitespace();
+        let Some(name) = words.next() else { continue };
+        let name = name.trim_matches('`').to_owned();
+        let data_type = words.collect::<Vec<_>>().join(" ");
+        if !data_type.is_empty()
+            && !columns.iter().any(|(column, _)| column.eq_ignore_ascii_case(&name))
+        {
+            columns.push((name.clone(), data_type));
+        }
+        partition_by.push(name);
+    }
+    if let HiveDistributionStyle::PARTITIONED { columns: parts } = &create.hive_distribution {
+        for part in parts {
+            partition_by.push(part.name.value.clone());
+            if !columns.iter().any(|(name, _)| name.eq_ignore_ascii_case(&part.name.value)) {
+                columns.push((part.name.value.clone(), part.data_type.to_string()));
+            }
+        }
+    }
+    let mut options: std::collections::HashMap<String, String> = match &create.table_options {
+        CreateTableOptions::Options(options) | CreateTableOptions::With(options) => options
+            .iter()
+            .filter_map(|option| match option {
+                datafusion::sql::sqlparser::ast::SqlOption::KeyValue { key, value } => Some((
+                    key.value.clone(),
+                    value.to_string().trim_matches('\'').to_owned(),
+                )),
+                _ => None,
+            })
+            .collect(),
+        _ => Default::default(),
+    };
+    let _ = &mut options;
+    let _ = properties_clause; // ponytail: TBLPROPERTIES accepted, not stored yet.
+    Some(ManagedCreateTable {
+        name: create.name.to_string().replace('`', ""),
+        columns,
+        format: format.value.to_ascii_lowercase(),
+        query: create.query.as_ref().map(|query| query.to_string()),
+        partition_by,
+        options,
+        replace: create.or_replace,
+        if_not_exists: create.if_not_exists,
+    })
+}
+
 struct TempViewSql {
     name: String,
     columns: Option<String>,
@@ -16509,5 +16710,22 @@ mod local_relation_metadata_regression {
         let batches=query.collect().await.unwrap();
         assert_eq!(batches.iter().map(|batch|batch.num_rows()).sum::<usize>(),2);
         assert_eq!(serde_json::from_str::<serde_json::Value>(&arrow_metadata_to_connect(batches[0].schema().field(0).metadata()).unwrap()).unwrap(),metadata);
+    }
+}
+
+#[cfg(test)]
+mod managed_create_table_tests {
+    #[test]
+    fn parses_using_without_location() {
+        let create =
+            super::parse_managed_create_table("CREATE TABLE tx1 (name STRING, age INT) USING parquet")
+                .expect("parsed");
+        assert_eq!(create.format, "parquet");
+        assert_eq!(create.columns.len(), 2);
+        assert!(super::parse_managed_create_table("CREATE TABLE t2 USING parquet AS SELECT 1 a").is_some());
+        assert!(
+            super::parse_managed_create_table("CREATE TABLE t (id INT, p INT) USING csv PARTITIONED BY (p)")
+                .is_some_and(|c| c.partition_by == ["p"])
+        );
     }
 }
