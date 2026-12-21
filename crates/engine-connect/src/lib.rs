@@ -3810,6 +3810,9 @@ impl ConnectSession {
                 Some(columns) => format!("SELECT * FROM ({}) AS __spark_view({columns})", view.body),
                 None => view.body.clone(),
             };
+            if view.persistent {
+                return self.create_catalog_view(&view.name, &body, view.replace).await;
+            }
             let command = proto::Command {
                 command_type: Some(proto::command::CommandType::CreateDataframeView(
                     proto::CreateDataFrameViewCommand {
@@ -4541,7 +4544,13 @@ impl ConnectSession {
                         catalogs.push(Some("spark_catalog"));
                         namespaces.values().append_value(&table.database);
                         namespaces.append(true);
-                        types.push(if table.managed { "MANAGED" } else { "EXTERNAL" });
+                        types.push(if table.provider == CATALOG_VIEW_PROVIDER {
+                            "VIEW"
+                        } else if table.managed {
+                            "MANAGED"
+                        } else {
+                            "EXTERNAL"
+                        });
                         temporary.push(false);
                     }
                     CatalogObject::TempView(name, _) => {
@@ -5315,6 +5324,10 @@ impl ConnectSession {
         use datafusion::common::ScalarValue;
         use datafusion::prelude::{cast, lit};
 
+        if table.provider == CATALOG_VIEW_PROVIDER {
+            let text = table.options.get("viewText").cloned().unwrap_or_default();
+            return Box::pin(self.run_sql(&text)).await;
+        }
         let schema = parse_spark_schema(&table.schema_ddl)?;
         let data_fields = schema
             .fields()
@@ -5480,6 +5493,46 @@ impl ConnectSession {
             .cloned())
     }
 
+    /// `CREATE [OR REPLACE] VIEW`: stored in the shared catalog (listed as VIEW).
+    async fn create_catalog_view(
+        &self,
+        name: &str,
+        body: &str,
+        replace: bool,
+    ) -> Result<NativeQuery, ConnectError> {
+        let (database, bare) = catalog::parse_table_identifier(name, &self.current_database()?)?;
+        if !replace && self.catalog_table(&database, &bare)?.is_some() {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "[TABLE_OR_VIEW_ALREADY_EXISTS] Cannot create table or view `spark_catalog`.`{database}`.`{bare}` because it already exists. SQLSTATE: 42P07"
+            )));
+        }
+        let query = Box::pin(self.run_sql(body)).await?;
+        let fields = query
+            .arrow_schema()
+            .fields()
+            .iter()
+            .map(|field| field.as_ref().clone().with_nullable(true))
+            .collect::<datafusion::arrow::datatypes::Fields>();
+        let table = catalog::CatalogTable {
+            database,
+            name: bare,
+            provider: CATALOG_VIEW_PROVIDER.to_owned(),
+            location: std::path::PathBuf::new(),
+            managed: false,
+            schema_ddl: schema_fields_to_ddl(&fields)?,
+            partition_columns: Vec::new(),
+            options: [("viewText".to_owned(), body.to_owned())].into_iter().collect(),
+            properties: Default::default(),
+            bucket_spec: None,
+        };
+        self.update_catalog(|catalog| catalog.put(table))?;
+        self.sync_catalog_tables().await?;
+        Ok(self.sql.read_batches(
+            Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+            vec![Vec::new()],
+        )?)
+    }
+
     async fn update_table_properties(
         &self,
         table_name: &str,
@@ -5528,6 +5581,25 @@ impl ConnectSession {
             let batch = RecordBatch::try_new(Arc::clone(&schema), arrays)?;
             Ok(self.sql.read_batches(schema, vec![vec![batch]])?)
         };
+        if let Some(rest) = rest_after("DROP VIEW ") {
+            let (if_exists, rest) = match rest.get(..10) {
+                Some(head) if head.eq_ignore_ascii_case("IF EXISTS ") => (true, rest[10..].trim()),
+                _ => (false, rest),
+            };
+            let name = table_word(rest);
+            let (database, bare) = catalog::parse_table_identifier(&name, &self.current_database()?)?;
+            let is_view = self
+                .catalog_table(&database, &bare)?
+                .is_some_and(|table| table.provider == CATALOG_VIEW_PROVIDER);
+            if is_view {
+                self.update_catalog(|catalog| catalog.remove(&database, &bare))?;
+                self.sync_catalog_tables().await?;
+                return rows(&[], Vec::new()).map(Some);
+            }
+            if !if_exists && self.sql.table(&name).await.is_err() {
+                return Err(Self::catalog_object_not_found(&bare, Some(&database)));
+            }
+        }
         if let Some(rest) = rest_after("SHOW TBLPROPERTIES ") {
             let name = table_word(rest);
             let table = self.resolve_table_only(&name, "SHOW TBLPROPERTIES").await?;
@@ -13585,6 +13657,8 @@ struct TempViewSql {
     replace: bool,
     global: bool,
     if_not_exists: bool,
+    /// `CREATE VIEW` without TEMP: a catalog view.
+    persistent: bool,
 }
 
 enum SetSql {
@@ -13653,6 +13727,9 @@ fn explain_sql_body(sql: &str) -> Option<&str> {
     Some(rest)
 }
 
+/// Provider of catalog entries that are persistent views.
+const CATALOG_VIEW_PROVIDER: &str = "view";
+
 fn parse_temp_view_sql(sql: &str) -> Option<TempViewSql> {
     fn word<'a>(rest: &mut &'a str) -> Option<&'a str> {
         let trimmed = rest.trim_start();
@@ -13678,10 +13755,13 @@ fn parse_temp_view_sql(sql: &str) -> Option<TempViewSql> {
     if global {
         token = next()?;
     }
-    if token != "TEMP" && token != "TEMPORARY" {
-        return None;
+    let persistent = token == "VIEW" && !global;
+    if !persistent {
+        if token != "TEMP" && token != "TEMPORARY" {
+            return None;
+        }
+        (next()? == "VIEW").then_some(())?;
     }
-    (next()? == "VIEW").then_some(())?;
     let mut probe = rest;
     let mut if_not_exists = false;
     if word(&mut probe).is_some_and(|w| w.eq_ignore_ascii_case("IF")) {
@@ -13712,6 +13792,7 @@ fn parse_temp_view_sql(sql: &str) -> Option<TempViewSql> {
         replace,
         global,
         if_not_exists,
+        persistent,
     })
 }
 
