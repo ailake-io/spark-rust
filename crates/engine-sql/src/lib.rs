@@ -20326,7 +20326,11 @@ impl NativeQuery {
                     return Ok(Transformed::yes(value));
                 }
                 Ok(Transformed::no(expression))
-            })
+            })?
+            .data
+            // Lambda variables built through the expression API (Connect)
+            // carry no type until bound to their higher-order function.
+            .resolve_lambda_variables(schema)
             .map(|transformed| transformed.data)
     }
 

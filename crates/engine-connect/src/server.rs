@@ -1614,13 +1614,13 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                 )
             }
             Some(proto::analyze_plan_request::Analyze::DdlParse(query)) => {
-                let schema = session
+                let parsed = session
                     .connect
-                    .parse_schema_ddl(&query.ddl_string)
+                    .parse_type_ddl(&query.ddl_string)
                     .map_err(connect_status)?;
                 proto::analyze_plan_response::Result::DdlParse(
                     proto::analyze_plan_response::DdlParse {
-                        parsed: Some(schema_to_connect(schema.as_ref())),
+                        parsed: Some(arrow_type_to_connect(&parsed)),
                     },
                 )
             }

@@ -6305,6 +6305,15 @@ impl ConnectSession {
         parse_spark_schema(ddl)
     }
 
+    /// Spark's `DataType.fromDDL`: a bare type (`int`, `array<string>`)
+    /// first, then a field list as a struct.
+    pub fn parse_type_ddl(&self, ddl: &str) -> Result<ArrowDataType, ConnectError> {
+        parse_spark_ddl_type(ddl).or_else(|type_error| match parse_spark_schema(ddl) {
+            Ok(schema) => Ok(ArrowDataType::Struct(schema.fields().clone())),
+            Err(_) => Err(type_error),
+        })
+    }
+
     pub fn schema_json_to_ddl(&self, json: &str) -> Result<String, ConnectError> {
         let schema = parse_spark_schema_json(json)?;
         schema_fields_to_ddl(schema.fields())
