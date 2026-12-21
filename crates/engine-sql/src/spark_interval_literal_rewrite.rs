@@ -14,7 +14,7 @@ use sqlparser::parser::Parser;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-pub(crate) const SPARK_INTERVAL_TYPE_METADATA: &str = "spark.interval.type";
+pub const SPARK_INTERVAL_TYPE_METADATA: &str = "spark.interval.type";
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(crate) struct SparkIntervalTypeMarker {

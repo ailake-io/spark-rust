@@ -69,6 +69,16 @@ impl ScalarUDFImpl for SparkWindowArrayFunction {
         "spark_window_array"
     }
 
+    // String times are read in the session time zone, so follow its changes.
+    fn with_updated_config(
+        &self,
+        config: &datafusion::common::config::ConfigOptions,
+    ) -> Option<datafusion::logical_expr::ScalarUDF> {
+        Some(datafusion::logical_expr::ScalarUDF::new_from_impl(Self::new(
+            config.execution.time_zone.as_ref().map(|zone| zone.as_str().to_owned()),
+        )))
+    }
+
     fn signature(&self) -> &Signature {
         &self.signature
     }

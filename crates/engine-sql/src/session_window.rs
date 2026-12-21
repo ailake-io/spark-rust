@@ -3,9 +3,11 @@
 //! `session_window` is a placeholder function; an analyzer rule rewrites the
 //! Aggregate into lag + running sum (session id) + aggregate per session.
 
+use std::sync::Arc;
+
 use datafusion::arrow::datatypes::{DataType, Field, Fields};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::Transformed;
 use datafusion::common::{Column, Result, ScalarValue, exec_err};
 use datafusion::functions::core::expr_fn::named_struct;
 use datafusion::functions_aggregate::expr_fn::{max, min};
@@ -30,7 +32,19 @@ impl SessionWindowFunction {
     }
 }
 
+/// A string time is read as a timestamp (in the session time zone).
+fn time_output_type(time: &DataType) -> DataType {
+    match time {
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => DataType::Timestamp(
+            datafusion::arrow::datatypes::TimeUnit::Microsecond,
+            Some("UTC".into()),
+        ),
+        other => other.clone(),
+    }
+}
+
 fn window_type(time: &DataType) -> DataType {
+    let time = &time_output_type(time);
     DataType::Struct(Fields::from(vec![
         Field::new("start", time.clone(), true),
         Field::new("end", time.clone(), true),
@@ -60,9 +74,10 @@ impl AnalyzerRule for SessionWindowRule {
         "spark_session_window"
     }
 
-    fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
+    fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
+        let zone = config.execution.time_zone.as_ref().map(|zone| zone.as_str().into());
         plan.transform_up_with_subqueries(|plan| match &plan {
-            LogicalPlan::Aggregate(aggregate) => match rewrite(aggregate)? {
+            LogicalPlan::Aggregate(aggregate) => match rewrite(aggregate, zone.clone())? {
                 Some(rewritten) => Ok(Transformed::yes(rewritten)),
                 None => Ok(Transformed::no(plan)),
             },
@@ -83,7 +98,7 @@ fn session_call(expr: &Expr) -> Option<(Expr, Expr)> {
     }
 }
 
-fn rewrite(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
+fn rewrite(aggregate: &Aggregate, zone: Option<Arc<str>>) -> Result<Option<LogicalPlan>> {
     let Some(position) = aggregate
         .group_expr
         .iter()
@@ -93,7 +108,16 @@ fn rewrite(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
     };
     let (time, gap) = session_call(&aggregate.group_expr[position]).expect("found above");
     let input = aggregate.input.as_ref();
-    let time_type = time.get_type(input.schema())?;
+    let input_type = time.get_type(input.schema())?;
+    let time_type = time_output_type(&input_type);
+    let time = if input_type == time_type {
+        time
+    } else {
+        time.cast_to(
+            &DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, zone),
+            input.schema(),
+        )?
+    };
     let gap = match gap {
         Expr::Literal(ScalarValue::Utf8(Some(text)) | ScalarValue::Utf8View(Some(text)), _) => {
             lit(ScalarValue::Utf8(Some(text))).cast_to(
@@ -162,7 +186,7 @@ fn rewrite(aggregate: &Aggregate) -> Result<Option<LogicalPlan>> {
         let value = if index == position {
             named_struct(vec![
                 lit("start"),
-                col("__sw_start"),
+                col("__sw_start").cast_to(&time_type, &grouped_schema)?,
                 lit("end"),
                 (col("__sw_end") + gap.clone()).cast_to(&time_type, &grouped_schema)?,
             ])

@@ -15198,7 +15198,14 @@ fn client_safe_batches(
             months |= value.months != 0;
             rest |= value.days != 0 || value.nanoseconds != 0;
         }
-        if months && !rest {
+        // A year-month typed value (Spark YEAR/MONTH intervals) versus a
+        // calendar interval from make_interval and friends.
+        let year_month = field
+            .metadata()
+            .get(engine_sql::SPARK_INTERVAL_TYPE_METADATA)
+            .is_some_and(|kind| kind.starts_with("year") || kind == "month");
+        let _ = rest;
+        if year_month {
             return Err(ConnectError::UnsupportedPlan(
                 "[NOT_IMPLEMENTED] Collecting a year-month interval value in Spark Connect is not implemented.".into(),
             ));

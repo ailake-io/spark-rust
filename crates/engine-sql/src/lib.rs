@@ -78,6 +78,8 @@ mod lambda_reindex;
 mod case_idents;
 mod scalar_subquery_fallback;
 mod session_window;
+mod time_type_gate;
+mod escaped_literals;
 mod sliding_fallback;
 mod spark_decimal_arith;
 mod spark_pivot;
@@ -142,6 +144,7 @@ mod spark_iceberg;
 mod spark_implicit_casts;
 mod spark_interval_arithmetic;
 mod spark_interval_literal_rewrite;
+pub use spark_interval_literal_rewrite::SPARK_INTERVAL_TYPE_METADATA;
 mod spark_listagg;
 mod spark_misc;
 pub mod spark_range;
@@ -17633,6 +17636,8 @@ pub struct NativeSession {
     case_sensitive: Arc<AtomicBool>,
     timestamp_nanos_types_enabled: Arc<AtomicBool>,
     timestamp_type_ntz: Arc<AtomicBool>,
+    time_type_enabled: Arc<AtomicBool>,
+    escaped_string_literals: Arc<AtomicBool>,
     pivot_max_values: Arc<AtomicUsize>,
     transpose_max_values: Arc<AtomicUsize>,
     legacy_size_of_null_config: Arc<AtomicBool>,
@@ -17854,6 +17859,7 @@ impl NativeSession {
         let timestamp_nanos_types_enabled =
             Arc::new(AtomicBool::new(options.timestamp_nanos_types_enabled));
         let timestamp_type_ntz = Arc::new(AtomicBool::new(options.timestamp_type_ntz));
+        let time_type_enabled = Arc::new(AtomicBool::new(false));
         let legacy_size_of_null_config = Arc::new(AtomicBool::new(options.legacy_size_of_null));
         // The effective Spark behavior is enabled only when legacy mode is on
         // and ANSI mode is off. Keep this shared state available during schema
@@ -17929,6 +17935,9 @@ impl NativeSession {
                     scalar_subquery_fallback::ScalarSubqueryFallbackRule,
                 ))
                 .with_analyzer_rule(Arc::new(session_window::SessionWindowRule))
+                .with_analyzer_rule(Arc::new(time_type_gate::TimeTypeGateRule(Arc::clone(
+                    &time_type_enabled,
+                ))))
                 .with_physical_optimizer_rule(Arc::new(lambda_reindex::LambdaReindexRule)),
         )
         .build();
@@ -18935,6 +18944,8 @@ impl NativeSession {
             case_sensitive,
             timestamp_nanos_types_enabled,
             timestamp_type_ntz,
+            time_type_enabled,
+            escaped_string_literals: Default::default(),
             pivot_max_values,
             transpose_max_values,
             legacy_size_of_null_config,
@@ -19193,6 +19204,14 @@ impl NativeSession {
             } else {
                 "TIMESTAMP_LTZ".to_owned()
             }),
+            "spark.sql.parser.escapedStringLiterals" => Some(
+                self.escaped_string_literals
+                    .load(Ordering::Relaxed)
+                    .to_string(),
+            ),
+            "spark.sql.timeType.enabled" => {
+                Some(self.time_type_enabled.load(Ordering::Relaxed).to_string())
+            }
             "spark.sql.pivotMaxValues" => {
                 Some(self.pivot_max_values.load(Ordering::Relaxed).to_string())
             }
@@ -19335,6 +19354,20 @@ impl NativeSession {
             );
             return Ok(());
         }
+        if key == "spark.sql.parser.escapedStringLiterals" {
+            let enabled = value.parse::<bool>().map_err(|_| {
+                DataFusionError::Configuration(format!("Invalid boolean value for {key}: {value}"))
+            })?;
+            self.escaped_string_literals.store(enabled, Ordering::Relaxed);
+            return Ok(());
+        }
+        if key == "spark.sql.timeType.enabled" {
+            let enabled = value.parse::<bool>().map_err(|_| {
+                DataFusionError::Configuration(format!("Invalid boolean value for {key}: {value}"))
+            })?;
+            self.time_type_enabled.store(enabled, Ordering::Relaxed);
+            return Ok(());
+        }
         if key == "spark.sql.legacy.lpadRpadAlwaysReturnString" {
             let enabled = match value.to_ascii_lowercase().as_str() {
                 "true" => true,
@@ -19456,6 +19489,11 @@ impl NativeSession {
             for udf in updated {
                 state.register_udf(Arc::new(udf))?;
             }
+            state.register_udaf(Arc::new(AggregateUDF::new_from_impl(
+                spark_time_window::SparkSessionWindowArrayFunction::new(
+                    options.execution.time_zone.as_ref().map(|zone| zone.as_str().to_owned()),
+                ),
+            )))?;
         }
         if key == "spark.sql.ansi.enabled" {
             let ansi_enabled = state.config().options().execution.enable_ansi_mode;
@@ -20565,6 +20603,14 @@ impl NativeSession {
     }
 
     pub async fn sql(&self, query: &str) -> Result<NativeQuery> {
+        if self.escaped_string_literals.load(Ordering::Relaxed) {
+            let verbatim = escaped_literals::verbatim_string_literals(query);
+            return self.sql_text(&verbatim).await;
+        }
+        self.sql_text(query).await
+    }
+
+    async fn sql_text(&self, query: &str) -> Result<NativeQuery> {
         // Mantém DDL, DML e comandos de sessão habilitados como no uso normal
         // do Spark SQL. O parser/executor DataFusion ainda limita quais
         // comandos Spark específicos estão implementados nativamente.
@@ -20573,7 +20619,7 @@ impl NativeSession {
         if let Some(sources) = spark_pivot::pivot_sources(query) {
             let mut columns = Vec::with_capacity(sources.len());
             for source in sources {
-                let planned = Box::pin(self.sql(&format!("SELECT * FROM {source}"))).await?;
+                let planned = Box::pin(self.sql_text(&format!("SELECT * FROM {source}"))).await?;
                 columns.push(
                     planned
                         .schema()
@@ -20584,7 +20630,7 @@ impl NativeSession {
                 );
             }
             if let Some(rewritten) = spark_pivot::rewrite_pivots(query, &columns) {
-                return Box::pin(self.sql(&rewritten)).await;
+                return Box::pin(self.sql_text(&rewritten)).await;
             }
         }
         // Spark's output names, from the query as written.

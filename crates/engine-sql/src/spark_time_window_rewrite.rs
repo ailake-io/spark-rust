@@ -3,7 +3,7 @@
 use sqlparser::ast::{
     Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments,
     GroupByExpr, Ident, ObjectName, ObjectNamePart, OrderBy, OrderByKind, Query, Select,
-    SelectItem, SetExpr, TableAlias, TableFactor, TableWithJoins, VisitMut, VisitorMut,
+    SelectItem, SetExpr, TableFactor, TableWithJoins, VisitMut, VisitorMut,
 };
 use sqlparser::parser::Parser;
 use std::ops::ControlFlow;
@@ -110,127 +110,63 @@ impl VisitorMut for SessionWindowRewriter {
         }) else {
             return ControlFlow::Continue(());
         };
-        let keys = group_expressions.iter()
-            .filter(|expression| !matches!(expression, Expr::Function(function) if function.name.to_string().eq_ignore_ascii_case("session_window")))
-            .cloned()
-            .collect::<Vec<_>>();
-        if keys
-            .iter()
-            .any(|key| !matches!(key, Expr::Identifier(_) | Expr::CompoundIdentifier(_)))
-        {
-            return ControlFlow::Continue(());
-        }
-        let mut inner_select = (**select).clone();
-        let mut projection = keys
-            .iter()
-            .cloned()
-            .map(SelectItem::UnnamedExpr)
-            .collect::<Vec<_>>();
-        projection.push(SelectItem::ExprWithAlias {
-            expr: unnest_session_array(&session_call),
-            alias: Ident::new("__session"),
-        });
-        inner_select.projection = projection;
-        inner_select.group_by = GroupByExpr::Expressions(keys.clone(), vec![]);
-        inner_select.having = None;
-        let mut inner_query = query.clone();
-        inner_query.body = Box::new(SetExpr::Select(Box::new(inner_select)));
-        inner_query.order_by = None;
-        inner_query.limit_clause = None;
-        inner_query.fetch = None;
-
-        let SetExpr::Select(original) = query.body.as_ref() else {
-            unreachable!()
-        };
-        let Some(outer_projection) = session_projection(&original.projection, &keys) else {
+        // `session_window.start` reads a field of the grouped call; the
+        // session_window analyzer rule computes the sessions.
+        let session = Expr::Function(session_call);
+        let SetExpr::Select(select) = query.body.as_mut() else {
             return ControlFlow::Continue(());
         };
-        let relation = TableFactor::Derived {
-            lateral: false,
-            subquery: Box::new(inner_query),
-            alias: Some(TableAlias {
-                explicit: true,
-                name: Ident::new("__sessionized"),
-                columns: vec![],
-                at: None,
-            }),
-            sample: None,
-        };
-        let mut outer_select = (**original).clone();
-        outer_select.projection = outer_projection;
-        outer_select.from = vec![TableWithJoins {
-            relation,
-            joins: vec![],
-        }];
-        outer_select.selection = None;
-        outer_select.group_by = GroupByExpr::Expressions(vec![], vec![]);
-        outer_select.having = None;
-        query.body = Box::new(SetExpr::Select(Box::new(outer_select)));
-        self.changed = true;
-        ControlFlow::Continue(())
-    }
-}
-
-fn session_projection(items: &[SelectItem], keys: &[Expr]) -> Option<Vec<SelectItem>> {
-    items
-        .iter()
-        .map(|item| {
-            let (expression, alias) = match item {
-                SelectItem::UnnamedExpr(expression) => (expression, None),
-                SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.clone())),
-                _ => return None,
-            };
-            if keys.contains(expression) {
-                return Some(match alias {
-                    Some(alias) => SelectItem::ExprWithAlias {
+        for item in &mut select.projection {
+            if let SelectItem::UnnamedExpr(expression) = item {
+                let name = match expression {
+                    Expr::CompoundIdentifier(parts)
+                        if parts.len() == 2
+                            && parts[0].value.eq_ignore_ascii_case("session_window") =>
+                    {
+                        Some(parts[1].clone())
+                    }
+                    Expr::Identifier(ident) if ident.value.eq_ignore_ascii_case("session_window") => {
+                        Some(ident.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(alias) = name {
+                    *item = SelectItem::ExprWithAlias {
                         expr: expression.clone(),
                         alias,
-                    },
-                    None => SelectItem::UnnamedExpr(expression.clone()),
-                });
+                    };
+                }
             }
-            let replacement = match expression {
+        }
+        let mut replace = |expression: &mut Expr| {
+            match expression {
                 Expr::CompoundIdentifier(parts)
                     if parts.len() == 2
                         && parts[0].value.eq_ignore_ascii_case("session_window") =>
                 {
-                    let field = parts[1].value.to_ascii_lowercase();
-                    if !matches!(field.as_str(), "start" | "end") {
-                        return None;
-                    }
-                    get_field(Expr::Identifier(Ident::new("__session")), &field)
+                    *expression = get_field(session.clone(), &parts[1].value.to_ascii_lowercase());
                 }
-                Expr::Function(function)
-                    if function.name.to_string().eq_ignore_ascii_case("count") =>
-                {
-                    get_field(Expr::Identifier(Ident::new("__session")), "count")
+                Expr::Identifier(ident) if ident.value.eq_ignore_ascii_case("session_window") => {
+                    *expression = session.clone();
                 }
-                _ => return None,
-            };
-            let alias = alias.or_else(|| match expression {
-                Expr::CompoundIdentifier(parts) => Some(Ident::new(parts[1].value.clone())),
-                _ => Some(Ident::new("cnt")),
-            });
-            Some(SelectItem::ExprWithAlias {
-                expr: replacement,
-                alias: alias?,
-            })
-        })
-        .collect()
-}
-
-fn unnest_session_array(function: &Function) -> Expr {
-    function_call(
-        "unnest",
-        FunctionArguments::List(FunctionArgumentList {
-            duplicate_treatment: None,
-            args: vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(function_call(
-                "spark_session_window_array",
-                function.args.clone(),
-            )))],
-            clauses: vec![],
-        }),
-    )
+                _ => {}
+            }
+            ControlFlow::<()>::Continue(())
+        };
+        for item in &mut select.projection {
+            if let SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr) = item {
+                let _ = sqlparser::ast::visit_expressions_mut(expr, &mut replace);
+            }
+        }
+        if let Some(having) = &mut select.having {
+            let _ = sqlparser::ast::visit_expressions_mut(having, &mut replace);
+        }
+        if let Some(order_by) = &mut query.order_by {
+            let _ = sqlparser::ast::visit_expressions_mut(order_by, &mut replace);
+        }
+        self.changed = true;
+        ControlFlow::Continue(())
+    }
 }
 
 #[derive(Default)]

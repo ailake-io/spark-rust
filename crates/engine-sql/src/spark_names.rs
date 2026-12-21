@@ -192,8 +192,36 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
             };
             let type_name = typed.data_type.to_string().to_ascii_uppercase();
             // Exponent literals (`1e0`) are DOUBLE values, named by value.
+            // Spark prints time values with two-digit fields and at most
+            // microsecond fractions, trailing zeros dropped.
+            let micros = |time: &str| {
+                let (whole, fraction) = time.split_once('.').unwrap_or((time, ""));
+                let whole = whole
+                    .split(':')
+                    .map(|part| format!("{part:0>2}"))
+                    .collect::<Vec<_>>()
+                    .join(":");
+                let fraction = &fraction[..fraction.len().min(6)];
+                let fraction = fraction.trim_end_matches('0');
+                if fraction.is_empty() {
+                    whole
+                } else {
+                    format!("{whole}.{fraction}")
+                }
+            };
+            let timestamp = |text: &str| match text.split_once(' ') {
+                Some((date, time)) => format!("{date} {}", micros(time)),
+                None => text.to_owned(),
+            };
             match (type_name.as_str(), text.parse::<f64>()) {
                 ("DOUBLE", Ok(value)) => java_double(value),
+                ("TIME", _) => format!("TIME '{}'", micros(&text)),
+                (name, _) if name == "TIMESTAMP_NTZ" || name.contains("WITHOUT TIME ZONE") => {
+                    format!("TIMESTAMP_NTZ '{}'", timestamp(&text))
+                }
+                (name, _) if name == "TIMESTAMP_LTZ" || name.contains("WITH TIME ZONE") => {
+                    format!("TIMESTAMP '{}'", timestamp(&text))
+                }
                 _ => format!("{type_name} '{text}'"),
             }
         }
@@ -222,6 +250,9 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
         }
         Expr::BinaryOp { left, op, right } => {
             let (l, r) = (spark_name(left)?, spark_name(right)?);
+            if let Some(name) = datetime_interval_name(left, op, right, &l, &r) {
+                return Some(name);
+            }
             match op {
                 BinaryOperator::NotEq => format!("(NOT ({l} = {r}))"),
                 BinaryOperator::StringConcat => format!("concat({l}, {r})"),
@@ -229,13 +260,38 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
             }
         }
         Expr::UnaryOp { op, expr } => match (op, expr.as_ref()) {
-            (UnaryOperator::Minus, Expr::Value(value)) => format!("-{}", literal(&value.value)?),
+            (UnaryOperator::Minus, Expr::Value(value)) => {
+                let text = literal(&value.value)?;
+                // Integer/decimal zero has no sign; DOUBLE -0.0 keeps it.
+                let exact = matches!(&value.value, Value::Number(n, _)
+                    if !n.to_ascii_lowercase().contains(['d', 'f', 'e']));
+                if exact && text.parse::<f64>().is_ok_and(|v| v == 0.0) {
+                    text
+                } else {
+                    format!("-{text}")
+                }
+            }
             (UnaryOperator::Minus, inner) => format!("(- {})", spark_name(inner)?),
             (UnaryOperator::Plus, inner) => format!("(+ {})", spark_name(inner)?),
             (UnaryOperator::Not, inner) => format!("(NOT {})", spark_name(inner)?),
             (UnaryOperator::BitwiseNot, inner) => format!("~{}", spark_name(inner)?),
             _ => return None,
         },
+        Expr::Overlay {
+            expr,
+            overlay_what,
+            overlay_from,
+            overlay_for,
+        } => format!(
+            "overlay({}, {}, {}, {})",
+            spark_name(expr)?,
+            spark_name(overlay_what)?,
+            spark_name(overlay_from)?,
+            match overlay_for {
+                Some(length) => spark_name(length)?,
+                None => "-1".into(),
+            }
+        ),
         Expr::IsNull(inner) => format!("({} IS NULL)", spark_name(inner)?),
         Expr::IsNotNull(inner) => format!("({} IS NOT NULL)", spark_name(inner)?),
         Expr::InList {
@@ -465,6 +521,47 @@ fn interval_name(interval: &sqlparser::ast::Interval) -> Option<String> {
     }
 }
 
+/// Spark's names for DATE/TIMESTAMP literal +/- interval literal: a day
+/// interval on a date is `date_add`, other combinations drop parentheses.
+fn datetime_interval_name(
+    left: &Expr,
+    op: &BinaryOperator,
+    right: &Expr,
+    l: &str,
+    r: &str,
+) -> Option<String> {
+    let typed = |e: &Expr| match e {
+        Expr::TypedString(t) => Some(t.data_type.to_string().to_ascii_uppercase()),
+        _ => None,
+    };
+    let symbol = match op {
+        BinaryOperator::Plus => "+",
+        BinaryOperator::Minus => "-",
+        _ => return None,
+    };
+    let (datetime, interval, d, i) = match (left, right) {
+        (_, Expr::Interval(i)) if typed(left).is_some() => (typed(left)?, i, l, r),
+        (Expr::Interval(i), _) if symbol == "+" && typed(right).is_some() => {
+            (typed(right)?, i, r, l)
+        }
+        _ => return None,
+    };
+    let day_only = interval.last_field.is_none()
+        && interval
+            .leading_field
+            .as_ref()
+            .is_some_and(|f| f.to_string().to_ascii_uppercase().starts_with("DAY"));
+    if datetime == "DATE" && day_only {
+        let days = format!("extractansiintervaldays({i})");
+        return Some(if symbol == "+" {
+            format!("date_add({d}, {days})")
+        } else {
+            format!("date_add({d}, (- {days}))")
+        });
+    }
+    (std::ptr::eq(d, l)).then(|| format!("{d} {symbol} {i}"))
+}
+
 /// A function argument's name: a cast column keeps its CAST, unlike a
 /// top-level cast column (named after the column).
 fn argument_name(expr: &Expr) -> Option<String> {
@@ -568,6 +665,9 @@ fn function_call(name: &str, mut args: Vec<String>, distinct: bool) -> Option<St
         ("split", 2) => args.push("-1".into()),
         ("round" | "bround", 1) => args.push("0".into()),
         ("percentile", 2) => args.push("1".into()),
+        ("array_sort", 1) => args.push(
+            "lambdafunction((IF(((namedlambdavariable() IS NULL) AND (namedlambdavariable() IS NULL)), 0, (IF((namedlambdavariable() IS NULL), 1, (IF((namedlambdavariable() IS NULL), -1, (IF((namedlambdavariable() < namedlambdavariable()), -1, (IF((namedlambdavariable() > namedlambdavariable()), 1, 0)))))))))), namedlambdavariable(), namedlambdavariable())".into(),
+        ),
         ("aggregate" | "reduce", 3) => {
             args.push("lambdafunction(namedlambdavariable(), namedlambdavariable())".into())
         }
@@ -598,6 +698,12 @@ fn function_call(name: &str, mut args: Vec<String>, distinct: bool) -> Option<St
             return Some(format!("mode() WITHIN GROUP (ORDER BY {} DESC)", args[0]));
         }
         ("mode", 2) => args.truncate(1),
+        // Spark drops the zone of the field form from the name.
+        ("try_make_timestamp", 7) => args.truncate(6),
+        // The (date, time) form of make_timestamp_ltz is make_timestamp.
+        ("make_timestamp_ltz", 2 | 3) if args[1].starts_with("TIME '") => {
+            return Some(format!("make_timestamp({})", args.join(", ")));
+        }
         _ => {}
     }
     let display = match name {
@@ -623,8 +729,8 @@ fn function_call(name: &str, mut args: Vec<String>, distinct: bool) -> Option<St
         // Spark folds these to other expressions with names of their own.
         // uuid(seed) is named uuid() by Spark.
         "uuid" => return Some("uuid()".into()),
-        "lag" | "lead" | "nth_value" | "current_timestamp" | "now" | "rand" | "randn" | "uuid"
-        | "shuffle" => return None,
+        "rand" | "randn" if args.is_empty() => return None,
+        "lag" | "lead" | "nth_value" => return None,
         other => other,
     };
     let distinct = if distinct { "DISTINCT " } else { "" };

@@ -58,7 +58,13 @@ fn variant_array(rows: Vec<Option<(Vec<u8>, Vec<u8>)>>) -> ArrayRef {
     let nulls = NullBuffer::from(rows.iter().map(Option::is_some).collect::<Vec<_>>());
     for row in &rows {
         let (m, v) = row.as_ref().map_or((&[][..], &[][..]), |(m, v)| (m, v));
-        metadata.append_value(m);
+        // Spark never sets the sorted-dictionary flag (header bit 4).
+        match m.split_first() {
+            Some((header, rest)) => {
+                metadata.append_value([&[header & !0x10][..], rest].concat());
+            }
+            None => metadata.append_value(m),
+        }
         value.append_value(v);
     }
     Arc::new(StructArray::new(
@@ -498,17 +504,30 @@ fn arrow_node(array: &ArrayRef, row: usize, structs_as_objects: bool) -> Result<
     Ok(Some(node))
 }
 
+fn int_leaf(value: i64) -> Node {
+    if let Ok(value) = i8::try_from(value) {
+        Node::leaf(value)
+    } else if let Ok(value) = i16::try_from(value) {
+        Node::leaf(value)
+    } else if let Ok(value) = i32::try_from(value) {
+        Node::leaf(value)
+    } else {
+        Node::leaf(value)
+    }
+}
+
 fn scalar_node(value: &ScalarValue) -> Result<Node> {
     Ok(match value {
         ScalarValue::Null => Node::null(),
         ScalarValue::Boolean(Some(value)) => Node::leaf(*value),
-        ScalarValue::Int8(Some(value)) => Node::leaf(*value),
-        ScalarValue::Int16(Some(value)) => Node::leaf(*value),
-        ScalarValue::Int32(Some(value)) => Node::leaf(*value),
-        ScalarValue::Int64(Some(value)) => Node::leaf(*value),
-        ScalarValue::UInt8(Some(value)) => Node::leaf(i16::from(*value)),
-        ScalarValue::UInt16(Some(value)) => Node::leaf(i32::from(*value)),
-        ScalarValue::UInt32(Some(value)) => Node::leaf(i64::from(*value)),
+        // Spark's appendLong: the narrowest integer width that fits.
+        ScalarValue::Int8(Some(value)) => int_leaf(i64::from(*value)),
+        ScalarValue::Int16(Some(value)) => int_leaf(i64::from(*value)),
+        ScalarValue::Int32(Some(value)) => int_leaf(i64::from(*value)),
+        ScalarValue::Int64(Some(value)) => int_leaf(*value),
+        ScalarValue::UInt8(Some(value)) => int_leaf(i64::from(*value)),
+        ScalarValue::UInt16(Some(value)) => int_leaf(i64::from(*value)),
+        ScalarValue::UInt32(Some(value)) => int_leaf(i64::from(*value)),
         ScalarValue::Float32(Some(value)) => Node::leaf(*value),
         ScalarValue::Float64(Some(value)) => Node::leaf(*value),
         ScalarValue::Decimal128(Some(value), precision, scale) => {
@@ -755,7 +774,7 @@ fn strip_nulls(node: Node, recursive: bool, top: bool) -> Option<Node> {
                 })
                 .collect(),
         )),
-        node if top && node.is_null() => None,
+        // Spark keeps a top-level variant null.
         node => Some(node),
     }
 }
@@ -1656,6 +1675,9 @@ impl datafusion::catalog::TableFunctionImpl for VariantExplodeFunction {
         )?;
         let value = physical.evaluate(&input)?.into_array(1)?;
         let node = variant_input(&value)?.pop().flatten();
+        // Spark keeps the input's metadata on exploded primitive values.
+        let parent_metadata = (is_variant_type(value.data_type()) && !value.is_null(0))
+            .then(|| value.as_struct().column(0).as_binary::<i32>().value(0).to_vec());
         let entries: Vec<(Option<String>, Node)> = match node {
             Some(Node::List(items)) => items.into_iter().map(|item| (None, item)).collect(),
             Some(Node::Object(fields)) => fields
@@ -1673,7 +1695,10 @@ impl datafusion::catalog::TableFunctionImpl for VariantExplodeFunction {
             for (index, (key, value)) in entries.into_iter().enumerate() {
                 positions.push(Some(index as i32));
                 keys.push(key);
-                values.push(Some(value.encode()?));
+                values.push(Some(match (&value, &parent_metadata) {
+                    (Node::Leaf(bytes), Some(metadata)) => (metadata.clone(), bytes.clone()),
+                    _ => value.encode()?,
+                }));
             }
             (positions, keys, values)
         };
