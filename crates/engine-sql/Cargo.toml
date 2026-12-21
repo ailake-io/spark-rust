@@ -45,6 +45,8 @@ cbc = { version = "=0.1.2", features = ["alloc"] }
 ecb = { version = "=0.1.2", features = ["alloc"] }
 sxd-document = "=0.3.2"
 sxd-xpath = "=0.4.2"
+# task_local for DataFrame subquery outer scope (already pulled by DataFusion).
+tokio = { version = "1.52", features = ["rt"] }
 
 [dev-dependencies]
 ailake-file.workspace = true

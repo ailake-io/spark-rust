@@ -118,3 +118,4 @@ As pendências deste relatório são o ponto de partida documentado; nenhuma ale
 - `Column.eqNullSafe` (`<=>`).
 - Stream-stream join: recusado com `stream-stream joins are not supported yet` (antes juntava o stream com ele mesmo). Suporte real pendente.
 - ANSI/não-ANSI idêntico ao Spark no diferencial `ansi.py`: `to_date`/`to_timestamp` inválidos → CAST_INVALID_INPUT; `make_date` fora de faixa → DATETIME_FIELD_OUT_OF_BOUNDS; `'a' + 1` vira DOUBLE (NULL sem ANSI, erro com ANSI); `sum` de inteiros com ANSI → ARITHMETIC_OVERFLOW; `cast('1e3' as int)` sem ANSI → NULL.
+- Subqueries do DataFrame (`WithRelations`/`SubqueryExpression`): `scalar()`, `exists()`, `isin(df)`, correlação por `outer()`/nome externo — idênticos ao Spark. Pendente: escalar correlacionada não-equi (`u.uid <= outer(id)`), também no SQL.

@@ -17609,6 +17609,20 @@ pub enum NativeBatchWriteMode {
     Append,
 }
 
+tokio::task_local! {
+    /// Schema of the query a DataFrame subquery is being planned for.
+    static OUTER_SCHEMA: datafusion::common::DFSchemaRef;
+}
+
+/// Plans `future` (a DataFrame subquery) with `outer` visible as the outer
+/// query: names missing inside resolve to outer references.
+pub async fn with_outer_schema<F: std::future::Future>(
+    outer: datafusion::common::DFSchemaRef,
+    future: F,
+) -> F::Output {
+    OUTER_SCHEMA.scope(outer, future).await
+}
+
 #[derive(Clone)]
 pub struct NativeSession {
     context: SessionContext,
@@ -17625,6 +17639,10 @@ pub struct NativeSession {
     avro_datetime_rebase_mode_in_read: Arc<RwLock<AvroDatetimeRebaseMode>>,
     /// Connect plan id -> private alias of a join side (freed with the session).
     join_side_aliases: Arc<std::sync::Mutex<std::collections::HashMap<i64, String>>>,
+    /// Connect plan id -> planned `WithRelations` reference (DataFrame subqueries).
+    subquery_plans: Arc<
+        std::sync::Mutex<std::collections::HashMap<i64, Arc<datafusion::logical_expr::LogicalPlan>>>,
+    >,
 }
 
 fn split_spark_text_lines(contents: &str) -> Vec<&str> {
@@ -17714,6 +17732,19 @@ impl NativeSession {
     /// Alias given to the join side built from Connect plan `plan_id`.
     pub fn join_side_alias(&self, plan_id: i64) -> Option<String> {
         self.join_side_aliases.lock().ok()?.get(&plan_id).cloned()
+    }
+
+    pub fn subquery_plan(&self, plan_id: i64) -> Option<Arc<datafusion::logical_expr::LogicalPlan>> {
+        self.subquery_plans.lock().ok()?.get(&plan_id).cloned()
+    }
+
+    pub fn register_subquery_plan(&self, plan_id: i64, plan: datafusion::logical_expr::LogicalPlan) {
+        if let Ok(mut plans) = self.subquery_plans.lock() {
+            if plans.len() >= 1_000 {
+                plans.clear();
+            }
+            plans.insert(plan_id, Arc::new(plan));
+        }
     }
 
     pub fn register_join_side_alias(&self, plan_id: i64, alias: String) {
@@ -18888,6 +18919,7 @@ impl NativeSession {
         drop_shadowed_aliases(&context);
         Self {
             join_side_aliases: Default::default(),
+            subquery_plans: Default::default(),
             context,
             case_sensitive,
             timestamp_nanos_types_enabled,
@@ -20805,6 +20837,21 @@ impl NativeQuery {
                     .collect();
                 if let [found] = matches.as_slice() {
                     return Ok(Transformed::yes(Expr::Column(found.clone())));
+                }
+                // Correlated DataFrame subquery: a name only the outer query has.
+                if let Ok(Some(outer)) = OUTER_SCHEMA.try_with(|outer| {
+                    outer
+                        .qualified_field_with_unqualified_name(&column.name)
+                        .ok()
+                        .filter(|_| column.relation.is_none())
+                        .map(|(qualifier, field)| {
+                            Expr::OuterReferenceColumn(
+                                Arc::clone(field),
+                                datafusion::common::Column::new(qualifier.cloned(), field.name()),
+                            )
+                        })
+                }) {
+                    return Ok(Transformed::yes(outer));
                 }
                 // A Connect join-side qualifier outside that join's output:
                 // the plain column.

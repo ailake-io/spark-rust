@@ -10547,6 +10547,39 @@ impl ConnectSession {
                         .read_batches(output_schema, output_partitions)
                         .map_err(ConnectError::Sql)
                 }
+                Some(proto::relation::RelType::WithRelations(with)) => {
+                    let root = with.root.as_deref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("WithRelations has no root".into())
+                    })?;
+                    // The outer query's columns, visible to correlated subqueries.
+                    use proto::relation::RelType as R;
+                    let outer_input = match &root.rel_type {
+                        Some(R::Filter(x)) => x.input.as_deref(),
+                        Some(R::Project(x)) => x.input.as_deref(),
+                        Some(R::Aggregate(x)) => x.input.as_deref(),
+                        Some(R::WithColumns(x)) => x.input.as_deref(),
+                        Some(R::Sort(x)) => x.input.as_deref(),
+                        _ => None,
+                    };
+                    let outer = match outer_input {
+                        Some(input) => Arc::new(self.plan_relation(input).await?.schema().clone()),
+                        None => Arc::new(datafusion::common::DFSchema::empty()),
+                    };
+                    for reference in &with.references {
+                        let Some(plan_id) = reference.common.as_ref().and_then(|c| c.plan_id)
+                        else {
+                            continue;
+                        };
+                        let planned = engine_sql::with_outer_schema(
+                            Arc::clone(&outer),
+                            self.plan_relation(reference),
+                        )
+                        .await?;
+                        self.sql
+                            .register_subquery_plan(plan_id, planned.logical_plan().clone());
+                    }
+                    self.plan_relation(root).await
+                }
                 Some(_) => Err(ConnectError::UnsupportedPlan(
                     "this relation has not been translated to a native Rust plan yet".into(),
                 )),
@@ -15200,6 +15233,46 @@ fn connect_expression(
     session: &NativeSession,
 ) -> Result<Expr, ConnectError> {
     match expression.expr_type.as_ref() {
+        Some(proto::expression::ExprType::SubqueryExpression(subquery)) => {
+            let plan = session.subquery_plan(subquery.plan_id).ok_or_else(|| {
+                ConnectError::UnsupportedPlan(format!(
+                    "subquery plan {} was not provided by WithRelations",
+                    subquery.plan_id
+                ))
+            })?;
+            let subquery_plan = datafusion::logical_expr::Subquery {
+                outer_ref_columns: plan.all_out_ref_exprs(),
+                subquery: plan,
+                spans: Default::default(),
+            };
+            use proto::subquery_expression::SubqueryType;
+            match SubqueryType::try_from(subquery.subquery_type) {
+                Ok(SubqueryType::Scalar) => Ok(Expr::ScalarSubquery(subquery_plan)),
+                Ok(SubqueryType::Exists) => Ok(Expr::Exists(
+                    datafusion::logical_expr::expr::Exists::new(subquery_plan, false),
+                )),
+                Ok(SubqueryType::In) => {
+                    let values = subquery
+                        .in_subquery_values
+                        .iter()
+                        .map(|value| connect_expression(value, session))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let [value] = <[Expr; 1]>::try_from(values).map_err(|_| {
+                        ConnectError::UnsupportedPlan(
+                            "IN subquery with several values is not supported yet".into(),
+                        )
+                    })?;
+                    Ok(Expr::InSubquery(datafusion::logical_expr::expr::InSubquery::new(
+                        Box::new(value),
+                        subquery_plan,
+                        false,
+                    )))
+                }
+                _ => Err(ConnectError::UnsupportedPlan(
+                    "table-argument subqueries are not supported yet".into(),
+                )),
+            }
+        }
         Some(proto::expression::ExprType::UnresolvedAttribute(attribute)) => {
             // Keep the typed case: Spark resolves case-insensitively and
             // names the output as typed.
