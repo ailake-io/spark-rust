@@ -3388,3 +3388,11 @@ nenhuma implementação nem asserção de teste foi alterada por Codex.
   crossJoin do mesmo plano; nomes de coluna Spark (a[1], s.f, update_fields, <lambda>(id), lambdafunction,
   janelas). Scripts de varredura em scratchpad (sweep.py/fn.py/nm.py) — só diferem em ordem não garantida
   e 1 ulp de corr.
+
+- Claude 2026-12-21 (tarde, varredura SQL/IO vs Spark 4.3): CloneSession; configs de tuning (shuffle.partitions,
+  AQE...); CREATE TEMP VIEW SQL; MINUS; precisão DECIMAL do Spark (+-*/% com i256, HALF_UP, overflow ANSI);
+  nomes de funções matemáticas/args default; lambda capturando coluna (regra física lambda_reindex — bug
+  DataFusion na fusão de projeções); RIGHT/FULL JOIN USING (coalesce); partitionBy com NULL
+  (__HIVE_DEFAULT_PARTITION__); opções de outro formato ignoradas; INSERT SQL em tabela saveAsTable; DROP TABLE
+  sem colunas; inferência JSON (ordem) e CSV (int); _SUCCESS; PIVOT SQL. Pendentes da varredura: subquery
+  escalar correlacionada não-equi, range join using mesmo nome, formato EXPLAIN, ORC decimal.
