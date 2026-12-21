@@ -247,6 +247,7 @@ pub enum GraphError {
     InvalidResetProbability,
     InvalidIterationCount,
     InvalidTolerance,
+    EmptyPageRankSources,
     InvalidGeneratorSize,
     InvalidPartitionCount,
     InvalidPartitionAssignment { index: i32 },
@@ -265,6 +266,9 @@ impl fmt::Display for GraphError {
             }
             Self::InvalidIterationCount => write!(f, "iteration count must be greater than zero"),
             Self::InvalidTolerance => write!(f, "tolerance must be finite and non-negative"),
+            Self::EmptyPageRankSources => {
+                write!(f, "personalized PageRank sources must not be empty")
+            }
             Self::InvalidGeneratorSize => write!(f, "graph generator dimensions are invalid"),
             Self::InvalidPartitionCount => {
                 write!(f, "graph partition count must be in 1..=Int.MaxValue")
@@ -761,6 +765,99 @@ impl<V, E> Graph<V, E> {
         source_id: VertexId,
     ) -> Result<Graph<f64, f64>, GraphError> {
         self.page_rank_with_source(iterations, reset_probability, Some(source_id))
+    }
+
+    /// GraphX runParallelPersonalizedPageRank: each vertex has one rank per
+    /// requested source, in input order. Duplicate source IDs use their last
+    /// coordinate, leaving earlier columns with zero mass (normalized to NaN).
+    /// Columns normalize independently; edges carry 1/outDegree weights.
+    /// This is a fused local vector computation, not distributed execution.
+    pub fn page_rank_parallel_personalized(
+        &self,
+        iterations: usize,
+        reset_probability: f64,
+        sources: &[VertexId],
+    ) -> Result<Graph<Vec<f64>, f64>, GraphError> {
+        if iterations == 0 {
+            return Err(GraphError::InvalidIterationCount);
+        }
+        if !reset_probability.is_finite() || !(0.0..=1.0).contains(&reset_probability) {
+            return Err(GraphError::InvalidResetProbability);
+        }
+        if sources.is_empty() {
+            return Err(GraphError::EmptyPageRankSources);
+        }
+        // GraphX builds sources.zipWithIndex.toMap: the last duplicate wins.
+        let coordinates: BTreeMap<_, _> = sources
+            .iter()
+            .enumerate()
+            .map(|(index, &source)| (source, index))
+            .collect();
+        let edges = self.page_rank_edges();
+        let mut ranks: BTreeMap<_, _> = self
+            .vertices
+            .keys()
+            .map(|&id| {
+                let mut rank = BTreeMap::<usize, f64>::new();
+                if let Some(&index) = coordinates.get(&id) {
+                    rank.insert(index, 1.0);
+                }
+                (id, rank)
+            })
+            .collect();
+        // GraphX updates edge-side replicas through VertexRDD.diff. Breeze
+        // 2.1 SparseArray equality stops when either active iterator ends;
+        // an empty vector can therefore compare equal to a nonempty vector.
+        // Keep this compatibility rule local to this API, not Vec equality.
+        let mut replicated = ranks.clone();
+        for _ in 0..iterations {
+            let mut incoming: BTreeMap<_, _> = self
+                .vertices
+                .keys()
+                .map(|&id| (id, BTreeMap::<usize, f64>::new()))
+                .collect();
+            for edge in &edges {
+                let source = &replicated[&edge.src_id];
+                let destination = incoming.get_mut(&edge.dst_id).unwrap();
+                for (&index, rank) in source {
+                    *destination.entry(index).or_default() += rank * edge.attr;
+                }
+            }
+            for (&id, rank) in &mut incoming {
+                for value in rank.values_mut() {
+                    *value *= 1.0 - reset_probability;
+                }
+                if let Some(&index) = coordinates.get(&id) {
+                    *rank.entry(index).or_default() += reset_probability;
+                }
+                if !graphx_sparse_rank_equal(&ranks[&id], rank) {
+                    replicated.insert(id, rank.clone());
+                }
+            }
+            ranks = incoming;
+        }
+        let mut totals = vec![0.0; sources.len()];
+        for rank in ranks.values() {
+            for (&index, value) in rank {
+                totals[index] += value;
+            }
+        }
+        let ranks = ranks
+            .into_iter()
+            .map(|(id, rank)| {
+                let values = totals
+                    .iter()
+                    .enumerate()
+                    .map(|(index, total)| rank.get(&index).copied().unwrap_or_default() / total)
+                    .collect();
+                (id, values)
+            })
+            .collect();
+        Ok(Graph {
+            vertices: ranks,
+            edges,
+            cached: false,
+        })
     }
 
     fn page_rank_with_source(
@@ -1310,6 +1407,38 @@ impl<V: Clone> Graph<V, f64> {
 
 // GraphX normalizes ordinary PageRank to vertex count. Preserve IEEE values
 // when rank_sum is zero/NaN, as the reference does for boundary reset values.
+// Mirrors Breeze 2.1 SparseArray.equals, including its early termination
+// when either active iterator ends. Explicit stored zeros matter here.
+// Used only for GraphX parallel-personalized edge-replica updates.
+fn graphx_sparse_rank_equal(left: &BTreeMap<usize, f64>, right: &BTreeMap<usize, f64>) -> bool {
+    let mut left = left.iter().peekable();
+    let mut right = right.iter().peekable();
+    while let (Some(&(&li, &lv)), Some(&(&ri, &rv))) = (left.peek(), right.peek()) {
+        match li.cmp(&ri) {
+            std::cmp::Ordering::Less => {
+                if lv != 0.0 {
+                    return false;
+                }
+                left.next();
+            }
+            std::cmp::Ordering::Greater => {
+                if rv != 0.0 {
+                    return false;
+                }
+                right.next();
+            }
+            std::cmp::Ordering::Equal => {
+                if lv != rv {
+                    return false;
+                }
+                left.next();
+                right.next();
+            }
+        }
+    }
+    true
+}
+
 fn normalize_page_ranks(ranks: &mut BTreeMap<VertexId, f64>, personalized: bool) {
     let rank_sum: f64 = ranks.values().sum();
     if personalized {

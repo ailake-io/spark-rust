@@ -20,6 +20,6 @@ Arquivos de teste, script e fixture são permanentes em engine-graph/tests. Logs
 
 ## Gaps que continuam
 
-A variante paralelo-personalizada com múltiplas fontes, o scheduler/shuffle/mensagens entre executores e recuperação distribuída continuam pendentes. O modo convergente mantém o limite local explícito de até10mil rodadas; um limite escolhido abaixo do necessário pode retornar resultado parcial. Reduções em grafos grandes e igualdade universal bit a bit não foram certificadas.
+Atualização da entrega76: a variante paralelo-personalizada com múltiplas fontes foi implementada e comparada em 135 casos; ver [relatório de múltiplas fontes](graph-parallel-personalized-pagerank-2026-12-21.md). O scheduler/shuffle/mensagens entre executores e recuperação distribuída continuam pendentes. O modo convergente mantém o limite local explícito de até10mil rodadas; um limite escolhido abaixo do necessário pode retornar resultado parcial. Reduções em grafos grandes e igualdade universal bit a bit não foram certificadas.
 
 O trabalho usou target de compilação isolado e manteve o target total abaixo de150GB. Arquivos SQL/Connect/janelas/variant reservados ao Claude não foram alterados nem incluídos no commit desta tarefa. Dependências reais do plugin JVM permanecem para o final; a JVM foi usada aqui somente como referência de teste.
