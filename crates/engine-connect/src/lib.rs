@@ -8741,6 +8741,23 @@ impl ConnectSession {
                     })?;
                     let mut input = self.plan_relation(input).await?;
                     let input_field_names = input.column_names();
+                    // `struct('*')`, `array('*')`...: a star argument stands for
+                    // every input column.
+                    let expanded;
+                    let project = if project
+                        .expressions
+                        .iter()
+                        .any(has_star_argument)
+                    {
+                        let mut copy = project.as_ref().clone();
+                        for expression in &mut copy.expressions {
+                            expand_star_arguments(expression, &input_field_names);
+                        }
+                        expanded = copy;
+                        &expanded
+                    } else {
+                        project.as_ref()
+                    };
                     let input_schema = input.arrow_schema();
                     let mut explode_generator = None;
                     for (index, expression) in project.expressions.iter().enumerate() {
@@ -12540,6 +12557,54 @@ fn unique_output_names(expressions: Vec<Expr>) -> Vec<Expr> {
 /// Spark's output name for an unaliased DataFrame expression (`(id > 3)`,
 /// `upper(a)`, `count(1)`, ...): the expression as Spark SQL text, named by
 /// the same `toPrettySQL` rules as SQL SELECT items.
+/// Whether a function call below `expression` takes a bare `*` argument.
+fn has_star_argument(expression: &proto::Expression) -> bool {
+    use proto::expression::ExprType;
+    match expression.expr_type.as_ref() {
+        Some(ExprType::UnresolvedFunction(function)) => function.arguments.iter().any(|arg| {
+            matches!(&arg.expr_type, Some(ExprType::UnresolvedStar(star)) if star.unparsed_target.is_none())
+                || has_star_argument(arg)
+        }),
+        Some(ExprType::Alias(alias)) => alias.expr.as_deref().is_some_and(has_star_argument),
+        _ => false,
+    }
+}
+
+/// Replaces bare `*` function arguments with the input columns.
+fn expand_star_arguments(expression: &mut proto::Expression, columns: &[String]) {
+    use proto::expression::ExprType;
+    match expression.expr_type.as_mut() {
+        Some(ExprType::UnresolvedFunction(function)) => {
+            let mut arguments = Vec::with_capacity(function.arguments.len());
+            for mut arg in std::mem::take(&mut function.arguments) {
+                if matches!(&arg.expr_type, Some(ExprType::UnresolvedStar(star)) if star.unparsed_target.is_none())
+                {
+                    arguments.extend(columns.iter().map(|name| proto::Expression {
+                        common: None,
+                        expr_type: Some(ExprType::UnresolvedAttribute(
+                            proto::expression::UnresolvedAttribute {
+                                unparsed_identifier: quote_sql_identifier(name),
+                                plan_id: None,
+                                is_metadata_column: None,
+                            },
+                        )),
+                    }));
+                } else {
+                    expand_star_arguments(&mut arg, columns);
+                    arguments.push(arg);
+                }
+            }
+            function.arguments = arguments;
+        }
+        Some(ExprType::Alias(alias)) => {
+            if let Some(inner) = alias.expr.as_deref_mut() {
+                expand_star_arguments(inner, columns);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn spark_auto_name(expression: &proto::Expression) -> Option<String> {
     use proto::expression::ExprType;
     match expression.expr_type.as_ref()? {
