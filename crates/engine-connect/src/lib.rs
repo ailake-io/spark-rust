@@ -9275,7 +9275,12 @@ impl ConnectSession {
                     for expression in &drop.columns {
                         match expression.expr_type.as_ref() {
                             Some(proto::expression::ExprType::UnresolvedAttribute(attribute)) => {
-                                expression_columns.push(attribute.unparsed_identifier.clone());
+                                expression_columns.push((
+                                    attribute.unparsed_identifier.clone(),
+                                    attribute
+                                        .plan_id
+                                        .and_then(|plan_id| join_side_alias(&self.sql, plan_id)),
+                                ));
                             }
                             _ => {
                                 return Err(ConnectError::UnsupportedPlan(
@@ -9303,7 +9308,16 @@ impl ConnectSession {
                                 .map(|field| field.name().clone())
                         })
                         .collect::<std::collections::HashSet<_>>();
-                    for name in expression_columns {
+                    let mut qualified_drops = Vec::new();
+                    for (name, side) in expression_columns {
+                        // `drop(df1.x)` after a join: only that side's `x`.
+                        if let Some(side) = side {
+                            let column = datafusion::common::Column::new(Some(side), name.clone());
+                            if query.schema().has_column(&column) {
+                                qualified_drops.push(column);
+                                continue;
+                            }
+                        }
                         let matches = schema
                             .fields()
                             .iter()
@@ -9323,6 +9337,18 @@ impl ConnectSession {
                             }
                         }
                     }
+                    let query = if qualified_drops.is_empty() {
+                        query
+                    } else {
+                        let kept = query
+                            .schema()
+                            .columns()
+                            .into_iter()
+                            .filter(|column| !qualified_drops.contains(column))
+                            .map(Expr::Column)
+                            .collect::<Vec<_>>();
+                        query.select(kept).map_err(ConnectError::Sql)?
+                    };
                     if columns.is_empty() {
                         Ok(query)
                     } else {
@@ -10158,9 +10184,42 @@ impl ConnectSession {
                     let right_relation = join.right.as_ref().ok_or_else(|| {
                         ConnectError::UnsupportedPlan("Join has no right input".into())
                     })?;
-                    let left = self.plan_relation(left_relation).await?;
-                    let right = self.plan_relation(right_relation).await?;
+                    let mut left = self.plan_relation(left_relation).await?;
+                    let mut right = self.plan_relation(right_relation).await?;
                     let join_type = connect_join_type(join.join_type)?;
+                    if join.using_columns.is_empty() {
+                        // Shared names: alias each side so `df1.x == df2.x`
+                        // and later `df1.x` resolve to one side.
+                        let right_names = right.column_names();
+                        let shared = left
+                            .column_names()
+                            .iter()
+                            .any(|name| right_names.iter().any(|other| other.eq_ignore_ascii_case(name)));
+                        if shared {
+                            let sides = [
+                                (&mut left, left_relation, "l"),
+                                (&mut right, right_relation, "r"),
+                            ];
+                            for (query, relation, side) in sides {
+                                // `df.alias("a")` already names its side.
+                                if matches!(
+                                    relation.rel_type,
+                                    Some(proto::relation::RelType::SubqueryAlias(_))
+                                ) {
+                                    continue;
+                                }
+                                let plan_id = relation.common.as_ref().and_then(|c| c.plan_id);
+                                let alias = format!(
+                                    "__spark_join_{side}{}",
+                                    plan_id.map_or_else(|| "x".to_owned(), |id| id.to_string())
+                                );
+                                *query = query.alias(&alias)?;
+                                if let Some(plan_id) = plan_id {
+                                    register_join_side_alias(&self.sql, plan_id, alias);
+                                }
+                            }
+                        }
+                    }
                     let mut condition = join
                         .join_condition
                         .as_ref()
@@ -10347,18 +10406,14 @@ impl ConnectSession {
                         left_names
                             .iter()
                             .filter(|name| !left_using_names.contains(name.as_str()))
-                            .map(|name| {
-                                qualified_column(LEFT_JOIN_ALIAS, name).alias(name.clone())
-                            }),
+                            .map(|name| qualified_column(LEFT_JOIN_ALIAS, name)),
                     );
                     if !left_only_join {
                         projection.extend(
                             right_names
                                 .iter()
                                 .filter(|name| !right_using_names.contains(name.as_str()))
-                                .map(|name| {
-                                    qualified_column(RIGHT_JOIN_ALIAS, name).alias(name.clone())
-                                }),
+                                .map(|name| qualified_column(RIGHT_JOIN_ALIAS, name)),
                         );
                     }
                     joined.select(projection).map_err(ConnectError::Sql)
@@ -15140,6 +15195,25 @@ fn connect_to_json_struct_star(
         .map_err(ConnectError::Sql)
 }
 
+/// Join inputs that share column names get an alias per side; Connect
+/// attributes carrying that side's plan id resolve through it. Keyed by
+/// session so plan ids of different clients do not collide.
+static JOIN_SIDE_ALIASES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(usize, i64), String>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn join_side_alias(session: &NativeSession, plan_id: i64) -> Option<String> {
+    let key = (session as *const NativeSession as usize, plan_id);
+    JOIN_SIDE_ALIASES.lock().ok()?.get(&key).cloned()
+}
+
+fn register_join_side_alias(session: &NativeSession, plan_id: i64, alias: String) {
+    if let Ok(mut aliases) = JOIN_SIDE_ALIASES.lock() {
+        // ponytail: never evicted; one short string per joined DataFrame.
+        aliases.insert((session as *const NativeSession as usize, plan_id), alias);
+    }
+}
+
 fn connect_expression(
     expression: &proto::Expression,
     session: &NativeSession,
@@ -15148,11 +15222,22 @@ fn connect_expression(
         Some(proto::expression::ExprType::UnresolvedAttribute(attribute)) => {
             // Keep the typed case: Spark resolves case-insensitively and
             // names the output as typed.
-            Ok(Expr::Column(
-                datafusion::common::Column::from_qualified_name_ignore_case(
-                    &attribute.unparsed_identifier,
-                ),
-            ))
+            let column = datafusion::common::Column::from_qualified_name_ignore_case(
+                &attribute.unparsed_identifier,
+            );
+            // `df.name` after a join whose sides share `name`: the side's alias.
+            if column.relation.is_none() {
+                if let Some(alias) = attribute
+                    .plan_id
+                    .and_then(|plan_id| join_side_alias(session, plan_id))
+                {
+                    return Ok(Expr::Column(datafusion::common::Column::new(
+                        Some(alias),
+                        column.name,
+                    )));
+                }
+            }
+            Ok(Expr::Column(column))
         }
         Some(proto::expression::ExprType::ExpressionString(text)) => session
             .parse_sql_expr_unbound(&text.expression)

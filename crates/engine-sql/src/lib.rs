@@ -18956,6 +18956,15 @@ impl NativeSession {
             let function = ScalarUDF::new_from_impl(SubstringIndexFunction::new());
             return Ok(function.call(arguments));
         }
+        if name == "<=>" {
+            if let [left, right] = arguments.as_slice() {
+                return Ok(Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr::new(
+                    Box::new(left.clone()),
+                    datafusion::logical_expr::Operator::IsNotDistinctFrom,
+                    Box::new(right.clone()),
+                )));
+            }
+        }
         if name.eq_ignore_ascii_case("window") {
             // DataFrame `F.window(ts, duration[, slide[, start]])`: a tumbling
             // window is the single element of `spark_window_array`.
@@ -20763,6 +20772,16 @@ impl NativeQuery {
                     .collect();
                 if let [found] = matches.as_slice() {
                     return Ok(Transformed::yes(Expr::Column(found.clone())));
+                }
+                // A Connect join-side qualifier outside that join's output:
+                // the plain column.
+                if column
+                    .relation
+                    .as_ref()
+                    .is_some_and(|relation| relation.table().starts_with("__spark_join_"))
+                {
+                    let plain = datafusion::common::Column::new_unqualified(column.name.clone());
+                    return Ok(Transformed::yes(self.resolve_nested_columns(Expr::Column(plain))?));
                 }
                 if column.relation.is_none() {
                     return Ok(Transformed::no(expression));
