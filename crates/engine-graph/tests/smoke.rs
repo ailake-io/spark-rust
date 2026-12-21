@@ -408,7 +408,7 @@ fn vertex_rdd_diff_with_cross_type_and_recompute() {
 }
 
 #[test]
-fn shortest_paths_matches_hand_computed_distances() {
+fn weighted_shortest_paths_from_landmarks_preserves_local_extension() {
     use engine_graph::{Edge, Graph};
     use std::collections::BTreeMap;
     let graph = Graph::try_new(
@@ -422,7 +422,7 @@ fn shortest_paths_matches_hand_computed_distances() {
         ],
     )
     .unwrap();
-    let result = graph.shortest_paths(&[0, 3, 99]);
+    let result = graph.weighted_shortest_paths_from_landmarks(&[0, 3, 99]);
     let expected: BTreeMap<i64, BTreeMap<i64, f64>> = BTreeMap::from([
         (0, BTreeMap::from([(0, 0.0)])),
         (1, BTreeMap::from([(0, 1.0), (3, 0.5)])),

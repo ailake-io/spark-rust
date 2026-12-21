@@ -1351,13 +1351,30 @@ fn write_vertex_checkpoint<V>(
     Ok(())
 }
 
+impl<V, E: Clone> Graph<V, E> {
+    /// GraphX `ShortestPaths.run`: directed hop counts from each vertex TO
+    /// reachable landmarks. Edge attributes are ignored and preserved in
+    /// the result. Missing landmarks are ignored; duplicates are deduplicated.
+    /// This local implementation shares the reverse-BFS core with the free
+    /// `shortest_paths` function; it does not provide distributed Pregel.
+    pub fn shortest_paths(&self, landmarks: &[VertexId]) -> Graph<BTreeMap<VertexId, i32>, E> {
+        Graph {
+            vertices: shortest_paths(self, landmarks.iter().copied()),
+            edges: self.edges.clone(),
+            cached: false,
+        }
+    }
+}
+
 impl<V: Clone> Graph<V, f64> {
-    /// Spark `GraphOps.shortestPaths`: for each vertex, the minimum
-    /// distance from every landmark (following edge direction), as a
-    /// map containing only reachable landmarks. Edge attributes are
-    /// the weights and are assumed non-negative, as in GraphX.
-    /// Landmarks not present in the graph contribute no distances.
-    pub fn shortest_paths(&self, landmarks: &[VertexId]) -> Graph<BTreeMap<VertexId, f64>, f64> {
+    /// Local weighted extension: distances FROM each landmark, following edge
+    /// direction. Weights are assumed non-negative. This preserves the former
+    /// `Graph::shortest_paths` behavior under an explicit name; GraphX's API
+    /// ignores weights and computes directed distances TO landmarks instead.
+    pub fn weighted_shortest_paths_from_landmarks(
+        &self,
+        landmarks: &[VertexId],
+    ) -> Graph<BTreeMap<VertexId, f64>, f64> {
         let mut distances: BTreeMap<VertexId, BTreeMap<VertexId, f64>> = self
             .vertices
             .keys()
