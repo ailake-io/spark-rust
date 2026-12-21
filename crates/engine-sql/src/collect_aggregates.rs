@@ -12,7 +12,7 @@ use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{
     Accumulator, AggregateUDFImpl, Signature, TypeSignature, Volatility,
 };
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 const MAX_COLLECT_ITEMS: usize = 1_000_000;
@@ -117,7 +117,8 @@ impl AggregateUDFImpl for CollectAggregateFunction {
         Ok(Box::new(CollectAccumulator {
             element_type: item_field.data_type().clone(),
             values: Vec::new(),
-            seen: (self.kind == CollectKind::Set).then(HashSet::new),
+            start: 0,
+            seen: (self.kind == CollectKind::Set).then(HashMap::new),
             bytes: 0,
         }))
     }
@@ -127,7 +128,10 @@ impl AggregateUDFImpl for CollectAggregateFunction {
 struct CollectAccumulator {
     element_type: DataType,
     values: Vec<ScalarValue>,
-    seen: Option<HashSet<ScalarValue>>,
+    /// Values before `start` left a sliding window frame (collect_list).
+    start: usize,
+    /// collect_set: occurrences of each value in the frame.
+    seen: Option<HashMap<ScalarValue, usize>>,
     bytes: usize,
 }
 
@@ -137,11 +141,13 @@ impl CollectAccumulator {
             return Ok(());
         }
         if let Some(seen) = &mut self.seen {
-            if !seen.insert(value.clone()) {
+            let count = seen.entry(value.clone()).or_insert(0);
+            *count += 1;
+            if *count > 1 {
                 return Ok(());
             }
         }
-        if self.values.len() >= MAX_COLLECT_ITEMS {
+        if self.values.len() - self.start >= MAX_COLLECT_ITEMS {
             return Err(DataFusionError::Execution(format!(
                 "collect aggregate exceeds the local item limit of {MAX_COLLECT_ITEMS}"
             )));
@@ -162,7 +168,7 @@ impl CollectAccumulator {
 
     fn output(&self) -> ScalarValue {
         ScalarValue::List(ScalarValue::new_list(
-            &self.values,
+            &self.values[self.start..],
             &self.element_type,
             true,
         ))
@@ -185,6 +191,50 @@ impl Accumulator for CollectAccumulator {
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
         Ok(self.output())
+    }
+
+    fn supports_retract_batch(&self) -> bool {
+        true
+    }
+
+    /// Window frames retract their oldest rows first, so collect_list drops
+    /// values from the front.
+    fn retract_batch(&mut self, arrays: &[datafusion::arrow::array::ArrayRef]) -> Result<()> {
+        let [values] = arrays else {
+            return Err(DataFusionError::Internal(
+                "collect aggregate retract expects one input array".into(),
+            ));
+        };
+        for row in 0..values.len() {
+            if values.is_null(row) {
+                continue;
+            }
+            if let Some(seen) = &mut self.seen {
+                let value = ScalarValue::try_from_array(values, row)?;
+                let Some(count) = seen.get_mut(&value) else {
+                    continue;
+                };
+                *count -= 1;
+                if *count == 0 {
+                    seen.remove(&value);
+                    if let Some(index) = self.values.iter().position(|v| v == &value) {
+                        self.bytes = self.bytes.saturating_sub(value.size());
+                        self.values.remove(index);
+                    }
+                }
+                continue;
+            }
+            if let Some(value) = self.values.get(self.start) {
+                self.bytes = self.bytes.saturating_sub(value.size());
+                self.start += 1;
+            }
+        }
+        // Reclaim the retracted prefix once it dominates.
+        if self.start > 1024 && self.start * 2 > self.values.len() {
+            self.values.drain(..self.start);
+            self.start = 0;
+        }
+        Ok(())
     }
 
     fn size(&self) -> usize {
