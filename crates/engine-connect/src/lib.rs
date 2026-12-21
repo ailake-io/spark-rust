@@ -3797,6 +3797,41 @@ impl ConnectSession {
         if self.restricted && !restricted_sql_ok(query) {
             return Err(restricted_error("this SQL statement"));
         }
+        if let Some(view) = parse_temp_view_sql(query) {
+            if view.if_not_exists
+                && self.sql.table(&view.name.to_lowercase()).await.is_ok()
+            {
+                return Ok(self.sql.read_batches(
+                    Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+                    vec![Vec::new()],
+                )?);
+            }
+            let body = match &view.columns {
+                Some(columns) => format!("SELECT * FROM ({}) AS __spark_view({columns})", view.body),
+                None => view.body.clone(),
+            };
+            let command = proto::Command {
+                command_type: Some(proto::command::CommandType::CreateDataframeView(
+                    proto::CreateDataFrameViewCommand {
+                        input: Some(proto::Relation {
+                            common: None,
+                            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                                query: body,
+                                ..Default::default()
+                            })),
+                        }),
+                        name: view.name,
+                        is_global: view.global,
+                        replace: view.replace,
+                    },
+                )),
+            };
+            Box::pin(self.execute_command(&command)).await?;
+            return Ok(self.sql.read_batches(
+                Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+                vec![Vec::new()],
+            )?);
+        }
         if let Some(created) =
             engine_platform::uc_catalog::try_create_external_table(&self.sql, query).await
         {
@@ -12691,6 +12726,103 @@ fn java_float_text(value: f64) -> Option<String> {
     } else {
         value.to_string()
     })
+}
+
+/// `CREATE [OR REPLACE] [GLOBAL] TEMP[ORARY] VIEW [IF NOT EXISTS] name
+/// [(columns)] AS query`, which DataFusion rejects.
+#[derive(Debug, PartialEq)]
+struct TempViewSql {
+    name: String,
+    columns: Option<String>,
+    body: String,
+    replace: bool,
+    global: bool,
+    if_not_exists: bool,
+}
+
+fn parse_temp_view_sql(sql: &str) -> Option<TempViewSql> {
+    fn word<'a>(rest: &mut &'a str) -> Option<&'a str> {
+        let trimmed = rest.trim_start();
+        let end = trimmed
+            .find(|c: char| c.is_whitespace() || c == '(')
+            .unwrap_or(trimmed.len());
+        let (head, tail) = trimmed.split_at(end);
+        *rest = tail;
+        (!head.is_empty()).then_some(head)
+    }
+    let mut rest = sql.trim().trim_end_matches(';');
+    let mut next = || word(&mut rest).map(str::to_ascii_uppercase);
+    if next()? != "CREATE" {
+        return None;
+    }
+    let mut token = next()?;
+    let replace = token == "OR";
+    if replace {
+        (next()? == "REPLACE").then_some(())?;
+        token = next()?;
+    }
+    let global = token == "GLOBAL";
+    if global {
+        token = next()?;
+    }
+    if token != "TEMP" && token != "TEMPORARY" {
+        return None;
+    }
+    (next()? == "VIEW").then_some(())?;
+    let mut probe = rest;
+    let mut if_not_exists = false;
+    if word(&mut probe).is_some_and(|w| w.eq_ignore_ascii_case("IF")) {
+        let not = word(&mut probe)?;
+        let exists = word(&mut probe)?;
+        if !(not.eq_ignore_ascii_case("NOT") && exists.eq_ignore_ascii_case("EXISTS")) {
+            return None;
+        }
+        rest = probe;
+        if_not_exists = true;
+    }
+    let name = word(&mut rest)?.trim_matches('`').to_owned();
+    let mut columns = None;
+    let trimmed = rest.trim_start();
+    if let Some(inner) = trimmed.strip_prefix('(') {
+        let close = inner.find(')')?;
+        columns = Some(inner[..close].to_owned());
+        rest = &inner[close + 1..];
+    }
+    let mut after = rest;
+    if !word(&mut after)?.eq_ignore_ascii_case("AS") {
+        return None;
+    }
+    Some(TempViewSql {
+        name,
+        columns,
+        body: after.trim().to_owned(),
+        replace,
+        global,
+        if_not_exists,
+    })
+}
+
+#[cfg(test)]
+mod temp_view_sql_tests {
+    use super::parse_temp_view_sql;
+
+    #[test]
+    fn parses_temp_view_headers() {
+        let view = parse_temp_view_sql(
+            "create or replace temp view t(a, b) as select * from values (1, 2)",
+        )
+        .unwrap();
+        assert_eq!(view.name, "t");
+        assert_eq!(view.columns.as_deref(), Some("a, b"));
+        assert_eq!(view.body, "select * from values (1, 2)");
+        assert!(view.replace && !view.global && !view.if_not_exists);
+        let view =
+            parse_temp_view_sql("CREATE GLOBAL TEMPORARY VIEW IF NOT EXISTS `v` AS SELECT 1;")
+                .unwrap();
+        assert!(view.global && view.if_not_exists && !view.replace);
+        assert_eq!(view.name, "v");
+        assert!(parse_temp_view_sql("CREATE VIEW v AS SELECT 1").is_none());
+    }
 }
 
 fn connect_named_column(expression: &proto::Expression) -> Result<String, ConnectError> {
