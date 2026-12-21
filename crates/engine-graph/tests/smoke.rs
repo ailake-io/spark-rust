@@ -315,11 +315,8 @@ fn vertex_rdd_diff_reports_changed_added_removed() {
 #[test]
 fn vertex_rdd_partitioner_and_lineage() {
     let graph = sample_graph();
-    // Spark HashPartitioner: (Long.hashCode(id) & Int.MaxValue) % n.
-    let expected_id_3 = {
-        let hashed = (3_i64 ^ (3_i64 >> 32)) as i32;
-        (hashed & i32::MAX) as usize % 2
-    };
+    // Spark HashPartitioner: non-negative remainder of Long.hashCode(id).
+    let expected_id_3 = 1;
     assert_eq!(
         engine_graph::VertexRDD::<i32>::partition_id(3, 2),
         expected_id_3

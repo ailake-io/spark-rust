@@ -20,6 +20,6 @@ Comando: `cargo test -p engine-graph --offline --locked --target-dir target/grap
 
 ## Gaps restantes
 
-Isto fecha a atribuição de arestas no corpus e sua aplicação às estruturas Rust locais. Não implementa scheduler GraphX distribuído, shuffle, colocação em múltiplos workers, mensagens de Pregel distribuídas, recuperação de tarefas, replicação remota ou serialização JVM de RDDs. O posicionamento dos vértices isolados permanece uma extensão local. A semântica de VertexRDD/HashPartitioner requer validação separada.
+Isto fecha a atribuição de arestas no corpus e sua aplicação às estruturas Rust locais. Não implementa scheduler GraphX distribuído, shuffle, colocação em múltiplos workers, mensagens de Pregel distribuídas, recuperação de tarefas, replicação remota ou serialização JVM de RDDs. Atualização da entrega72: a atribuição de vértices por HashPartitioner e a colocação local de isolados foram corrigidas e verificadas em1.450 casos adicionais; ver graph-vertex-hash-partitioner-2026-12-21.md. O runtime distribuído de VertexRDD continua pendente.
 
 O motor executa integralmente essas estratégias em Rust. A JVM foi usada somente como oráculo de testes; funcionalidades cuja implementação depende do plugin JVM continuam para o final, conforme instrução do usuário. Evidências adicionais em `target/project_audit/2026-12-21-graph-partitions/`.

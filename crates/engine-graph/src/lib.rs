@@ -325,8 +325,8 @@ impl<V, E> Graph<V, E> {
 
     /// Split into edge partitions under `strategy`. Edges are assigned
     /// by the Spark GraphX strategy applied to both endpoints. Each partition
-    /// replicates endpoint vertices. Isolated vertices retain the local
-    /// source-hash placement; this is not Spark VertexRDD partitioning.
+    /// replicates endpoint vertices. Isolated vertices use Spark HashPartitioner
+    /// assignment by ID; the resulting buckets are still local data structures.
     pub fn partition_by(
         &self,
         strategy: PartitionStrategy,
@@ -359,12 +359,7 @@ impl<V, E> Graph<V, E> {
                 .iter()
                 .any(|partition| partition.vertices.contains_key(vertex_id));
             if !replicated {
-                let index = checked_edge_partition(
-                    PartitionStrategy::EdgePartition1D,
-                    *vertex_id,
-                    *vertex_id,
-                    num_partitions,
-                )?;
+                let index = VertexRDD::<V>::partition_id(*vertex_id, num_partitions);
                 partitions[index].vertices.insert(*vertex_id, attr.clone());
             }
         }
@@ -1313,12 +1308,16 @@ impl<V> VertexRDD<V> {
         )
     }
 
-    /// Spark `HashPartitioner` assignment for long vertex ids:
-    /// `(key.hashCode & Int.MaxValue) % numPartitions` with Java
-    /// `Long.hashCode` semantics `(int)(id ^ (id >>> 32))`.
+    /// Spark `HashPartitioner` assignment for long vertex ids: non-negative
+    /// remainder of Java Long.hashCode, `(int)(id ^ (id >>> 32))`.
+    /// Requires a positive partition count representable as a Spark Int.
     pub fn partition_id(vertex_id: VertexId, num_partitions: usize) -> usize {
+        assert!(
+            num_partitions > 0 && num_partitions <= i32::MAX as usize,
+            "partition count must fit a positive Spark Int"
+        );
         let hash = (vertex_id as i64 ^ (vertex_id as u64 >> 32) as i64) as i32;
-        (hash & i32::MAX) as usize % num_partitions.max(1)
+        hash.rem_euclid(num_partitions as i32) as usize
     }
 
     /// Number of partitions when a partitioner has been applied.
@@ -1451,7 +1450,11 @@ impl<V: Clone> VertexRDD<V> {
     /// Repartition vertices with Spark HashPartitioner semantics,
     /// returning the vertex groups per partition in partition order.
     pub fn repartition(&self, num_partitions: usize) -> Vec<Vec<(VertexId, V)>> {
-        let n = num_partitions.max(1);
+        assert!(
+            num_partitions > 0 && num_partitions <= i32::MAX as usize,
+            "partition count must fit a positive Spark Int"
+        );
+        let n = num_partitions;
         let mut parts: Vec<Vec<(VertexId, V)>> = vec![Vec::new(); n];
         for (id, value) in self.materialize_owned() {
             parts[Self::partition_id(id, n)].push((id, value));
@@ -1465,12 +1468,16 @@ impl<V: Clone> VertexRDD<V> {
     where
         V: 'static,
     {
+        assert!(
+            num_partitions > 0 && num_partitions <= i32::MAX as usize,
+            "partition count must fit a positive Spark Int"
+        );
         let parent = self.clone_shallow();
         let compute: std::rc::Rc<dyn Fn() -> BTreeMap<VertexId, V>> =
             std::rc::Rc::new(move || parent.materialize_owned());
         VertexRDD::from_thunk(
             compute,
-            Some(num_partitions.max(1)),
+            Some(num_partitions),
             self.child_lineage("partitionByHash"),
         )
     }
