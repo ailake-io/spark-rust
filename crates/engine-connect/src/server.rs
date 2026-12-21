@@ -610,7 +610,14 @@ fn spark_exception_classes(class: Option<&str>, state: Option<&str>) -> &'static
             "java.lang.Exception",
             "java.lang.Throwable",
         ]
-    } else if base.starts_with("INVALID_ARRAY_INDEX") || base.starts_with("INVALID_INDEX_OF_ZERO") {
+    } else if base == "INVALID_INDEX_OF_ZERO" {
+        &[
+            "org.apache.spark.SparkRuntimeException",
+            RUNTIME[0],
+            RUNTIME[1],
+            RUNTIME[2],
+        ]
+    } else if base.starts_with("INVALID_ARRAY_INDEX") {
         &[
             "org.apache.spark.SparkArrayIndexOutOfBoundsException",
             "java.lang.ArrayIndexOutOfBoundsException",

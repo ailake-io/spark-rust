@@ -3370,3 +3370,10 @@ nenhuma implementação nem asserção de teste foi alterada por Codex.
   ao ser derrubado (antes worker continuava a 200% CPU após interrupt). Decimal de literal/parâmetro com
   expoente enorme rejeitado antes de alocar. Atenção: target/debug tinha ~250 dirs de root (build Docker
   de 12-16) que bloqueavam `cargo test`; renomeados para `zz-rootold-*` no mesmo diretório (sem apagar).
+
+- Claude 2026-12-21 (acesso a array/map/struct): `array(1,2)[1]` dava 1 (índice DataFusion 1-based) — agora
+  `spark_extract_value` (0-based, INVALID_ARRAY_INDEX sob ANSI, map NULL, struct case-insensitive) em SQL
+  `x[k]` (rewrite AST) e Connect `col[k]`/getItem/getField (UnresolvedExtractValue antes não traduzido).
+  `col("st.x")` em select/filter/withColumn/agg resolve campo de struct. `map_extract` do DF tinha alias
+  `element_at` que sobrescrevia o nosso em rebuild do registry (element_at(map) dava `[]`) — registrado sem
+  alias. element_at/elt com classes Spark. Comparado com Spark 4.3 local e cluster: idêntico.

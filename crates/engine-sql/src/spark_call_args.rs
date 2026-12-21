@@ -133,6 +133,11 @@ impl VisitorMut for CallArgsRewriter {
                 }
             }
         }
+        if let Some(access) = subscript_access(expression) {
+            *expression = access;
+            self.changed = true;
+            return ControlFlow::Continue(());
+        }
         if let Some(access) = function_field_access(expression) {
             *expression = access;
             self.changed = true;
@@ -636,6 +641,44 @@ fn outer_rows(value: &Expr) -> Expr {
 /// `f(..).a.b` (a struct field of a function result, e.g.
 /// `named_struct(..).x` or `from_json(..).x`) as `get_field(get_field(f(..), 'a'), 'b')`;
 /// DataFusion only resolves dot access on column references.
+/// `x[k]` (and fields after it, `x[k].f`) with Spark semantics: 0-based
+/// arrays, map lookup, struct fields. Leading `a.b` stays as written, since it
+/// may be a table qualifier.
+fn subscript_access(expression: &Expr) -> Option<Expr> {
+    use sqlparser::ast::{AccessExpr, Subscript};
+    let Expr::CompoundFieldAccess { root, access_chain } = expression else {
+        return None;
+    };
+    let subscript = access_chain
+        .iter()
+        .position(|access| matches!(access, AccessExpr::Subscript(Subscript::Index { .. })))?;
+    // After a function result every `.f` is a struct field, not a qualifier.
+    let first = if matches!(root.as_ref(), Expr::Function(_) | Expr::Struct { .. }) {
+        0
+    } else {
+        subscript
+    };
+    let mut result = if first == 0 {
+        root.as_ref().clone()
+    } else {
+        Expr::CompoundFieldAccess {
+            root: root.clone(),
+            access_chain: access_chain[..first].to_vec(),
+        }
+    };
+    for access in &access_chain[first..] {
+        let key = match access {
+            AccessExpr::Subscript(Subscript::Index { index }) => index.clone(),
+            AccessExpr::Dot(Expr::Identifier(field)) => {
+                Expr::value(Value::SingleQuotedString(field.value.clone()))
+            }
+            _ => return None,
+        };
+        result = crate::spark_dialect::call("spark_extract_value", vec![result, key]);
+    }
+    Some(result)
+}
+
 fn function_field_access(expression: &Expr) -> Option<Expr> {
     use sqlparser::ast::AccessExpr;
     let Expr::CompoundFieldAccess { root, access_chain } = expression else {
@@ -1013,4 +1056,19 @@ fn integer_literal_to_date(expression: &Expr) -> Option<Expr> {
             ))],
         )
     })
+}
+
+#[cfg(test)]
+mod subscript_tests {
+    #[test]
+    fn subscripts_use_spark_extract_value() {
+        let sql = super::rewrite_call_args("SELECT t.a[0], s.f, named_struct('x', 1).x[1] FROM t")
+            .unwrap();
+        assert!(sql.contains("`spark_extract_value`(t.a, 0)"), "{sql}");
+        assert!(sql.contains("s.f"), "{sql}");
+        assert!(
+            sql.contains("`spark_extract_value`(`spark_extract_value`(named_struct('x', 1), 'x'), 1)"),
+            "{sql}"
+        );
+    }
 }

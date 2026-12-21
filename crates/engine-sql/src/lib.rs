@@ -73,6 +73,7 @@ mod space;
 mod spark_aes;
 mod spark_ailake;
 mod spark_avro;
+mod spark_extract_value;
 mod spark_protobuf;
 
 pub use spark_ailake::ailake_vector_search;
@@ -11231,6 +11232,9 @@ pub fn to_timestamp_ntz(expression: Expr, format: Option<Expr>) -> Expr {
 pub fn internal_scalar_udf(name: &str) -> Option<Arc<ScalarUDF>> {
     let udf = match name {
         "spark_double_divide" => ScalarUDF::new_from_impl(spark_division::DoubleDivide::new()),
+        "spark_extract_value" => {
+            ScalarUDF::new_from_impl(spark_extract_value::SparkExtractValue::new())
+        }
         "spark_normalize_maps_for_distinct" => {
             ScalarUDF::new_from_impl(NormalizeMapsForDistinct::new())
         }
@@ -11303,6 +11307,16 @@ pub fn user_error_message(error: &DataFusionError) -> String {
     if let Some(value) = between(&text, "Cannot cast string '", "' to value of ") {
         return format!(
             "[CAST_INVALID_INPUT] The value '{value}' of the type \"STRING\" cannot be cast because it is malformed. Correct the value as per the syntax, or change its target type. Use `try_cast` to tolerate malformed input and return NULL instead. SQLSTATE: 22018"
+        );
+    }
+    if let Some(rest) = text
+        .find("The index ")
+        .map(|at| &text[at..])
+        .filter(|rest| rest.contains(" is out of bounds. The array has "))
+    {
+        let sentence = rest.split_once(" elements.").map_or(rest, |(head, _)| head);
+        return format!(
+            "[INVALID_ARRAY_INDEX] {sentence} elements. Use the SQL function `get()` to tolerate accessing element at invalid index and return NULL instead. SQLSTATE: 22003"
         );
     }
     error.to_string()
@@ -14770,7 +14784,9 @@ impl ScalarUDFImpl for SparkElementAtFunction {
 fn array_index(index: i64, length: usize, try_mode: bool, ansi: bool) -> Result<Option<usize>> {
     if index == 0 {
         return Err(DataFusionError::Execution(
-            "element_at index must not be 0".into(),
+            "[INVALID_INDEX_OF_ZERO] The index 0 is invalid. An index shall be either < 0 or > 0 \
+             (the first element has index 1). SQLSTATE: 22003"
+                .into(),
         ));
     }
     let length = length as i128;
@@ -14783,7 +14799,9 @@ fn array_index(index: i64, length: usize, try_mode: bool, ansi: bool) -> Result<
     if adjusted < 0 || adjusted >= length {
         if ansi && !try_mode {
             return Err(DataFusionError::Execution(format!(
-                "element_at index {index} is out of bounds for array of length {length}"
+                "[INVALID_ARRAY_INDEX_IN_ELEMENT_AT] The index {index} is out of bounds. The array \
+                 has {length} elements. Use `try_element_at` to tolerate accessing element at \
+                 invalid index and return NULL instead. SQLSTATE: 22003"
             )));
         }
         Ok(None)
@@ -18401,6 +18419,13 @@ impl NativeSession {
             Arc::clone(&timestamp_nanos_types_enabled),
         )));
         context.register_udf(ScalarUDF::new_from_impl(SparkGetFunction::new()));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_extract_value::SparkExtractValue::new(),
+        ));
+        context.deregister_udf("map_extract");
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_extract_value::MapExtractNoAlias::new(),
+        ));
         context.deregister_udf("element_at");
         context.deregister_udf("try_element_at");
         context.register_udf(ScalarUDF::new_from_impl(SparkElementAtFunction::new(false)));
@@ -20222,12 +20247,87 @@ impl NativeQuery {
     /// Filtra linhas usando uma expressão nativa; resultados `false` e `NULL`
     /// são descartados, como em Spark SQL.
     pub fn filter(&self, predicate: Expr) -> Result<Self> {
+        let predicate = self.resolve_nested_columns(predicate)?;
         self.0.clone().filter(predicate).map(Self)
     }
 
     /// Projeta colunas ou expressões sem executar o plano.
     pub fn select(&self, expressions: impl IntoIterator<Item = Expr>) -> Result<Self> {
+        let expressions = expressions
+            .into_iter()
+            .map(|expression| match &expression {
+                // Spark names `col("s.f")` after the field: `f`.
+                Expr::Column(column) if !self.has_column(column) => {
+                    let name = column.name.clone();
+                    Ok(self.resolve_nested_columns(expression)?.alias(name))
+                }
+                _ => self.resolve_nested_columns(expression),
+            })
+            .collect::<Result<Vec<_>>>()?;
         self.0.clone().select(expressions).map(Self)
+    }
+
+    fn has_column(&self, column: &datafusion::common::Column) -> bool {
+        self.0.schema().has_column(column)
+    }
+
+    /// Spark resolves `a.b.c` as column `a` (or `a.b` qualified) followed by
+    /// struct fields; DataFusion only knows qualifiers. Rewrites column
+    /// references this schema lacks into field extraction when a prefix of
+    /// the name is a struct column.
+    fn resolve_nested_columns(&self, expression: Expr) -> Result<Expr> {
+        use datafusion::common::tree_node::{Transformed, TreeNode};
+        use datafusion::common::{Column, TableReference};
+        let schema = self.0.schema();
+        expression
+            .transform_up(|expression| {
+                let Expr::Column(column) = &expression else {
+                    return Ok(Transformed::no(expression));
+                };
+                if column.relation.is_none() || schema.has_column(column) {
+                    return Ok(Transformed::no(expression));
+                }
+                let mut parts: Vec<String> = column
+                    .relation
+                    .as_ref()
+                    .map(|relation| relation.to_vec())
+                    .unwrap_or_default();
+                parts.push(column.name.clone());
+                for split in (1..parts.len()).rev() {
+                    let head = &parts[..split];
+                    let candidate = match head {
+                        [name] => Column::new_unqualified(name),
+                        [qualifier @ .., name] => Column::new(
+                            Some(TableReference::from(qualifier.join(".").as_str())),
+                            name,
+                        ),
+                        [] => continue,
+                    };
+                    let found = schema
+                        .columns()
+                        .into_iter()
+                        .find(|existing| {
+                            existing.name.eq_ignore_ascii_case(&candidate.name)
+                                && match &candidate.relation {
+                                    None => true,
+                                    Some(relation) => existing.relation.as_ref().is_some_and(
+                                        |existing| existing.resolved_eq(relation),
+                                    ),
+                                }
+                        });
+                    let Some(found) = found else { continue };
+                    let mut value = Expr::Column(found);
+                    for field in &parts[split..] {
+                        value = ScalarUDF::new_from_impl(
+                            spark_extract_value::SparkExtractValue::new(),
+                        )
+                        .call(vec![value, lit(field.clone())]);
+                    }
+                    return Ok(Transformed::yes(value));
+                }
+                Ok(Transformed::no(expression))
+            })
+            .map(|transformed| transformed.data)
     }
 
     /// Analisa uma expressão SQL no schema desta relação, para APIs Connect
@@ -20273,6 +20373,7 @@ impl NativeQuery {
     }
 
     pub fn with_column(&self, name: &str, expression: Expr) -> Result<Self> {
+        let expression = self.resolve_nested_columns(expression)?;
         self.0.clone().with_column(name, expression).map(Self)
     }
 
@@ -20389,6 +20490,12 @@ impl NativeQuery {
 
     /// Agrega grupos a partir de expressões nativas do DataFusion.
     pub fn aggregate(&self, groups: Vec<Expr>, aggregates: Vec<Expr>) -> Result<Self> {
+        let resolve = |list: Vec<Expr>| {
+            list.into_iter()
+                .map(|expression| self.resolve_nested_columns(expression))
+                .collect::<Result<Vec<_>>>()
+        };
+        let (groups, aggregates) = (resolve(groups)?, resolve(aggregates)?);
         self.0.clone().aggregate(groups, aggregates).map(Self)
     }
 

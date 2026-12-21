@@ -14731,6 +14731,21 @@ fn connect_expression(
                 datafusion::logical_expr::expr::ScalarFunction::new_udf(udf, arguments),
             ))
         }
+        Some(proto::expression::ExprType::UnresolvedExtractValue(extract)) => {
+            let child = extract.child.as_deref().ok_or_else(|| {
+                ConnectError::UnsupportedPlan("UnresolvedExtractValue has no child".into())
+            })?;
+            let extraction = extract.extraction.as_deref().ok_or_else(|| {
+                ConnectError::UnsupportedPlan("UnresolvedExtractValue has no extraction".into())
+            })?;
+            let args = vec![
+                connect_expression(child, session)?,
+                connect_expression(extraction, session)?,
+            ];
+            session
+                .call_native_function("spark_extract_value", args)
+                .map_err(ConnectError::Sql)
+        }
         Some(proto::expression::ExprType::CallFunction(call_function)) => {
             let args = call_function
                 .arguments
