@@ -590,7 +590,10 @@ impl ScalarUDFImpl for ToJsonFunction {
                 _escape_non_ascii,
                 _pretty,
             )| {
-                let mut options = EncoderOptions::default().with_explicit_nulls(!ignore_nulls);
+                let mut options = spark_timestamp_defaults(
+                    EncoderOptions::default().with_explicit_nulls(!ignore_nulls),
+                    input_field.data_type(),
+                );
                 if let Some(format) = date_format {
                     options = options.with_date_format(format.clone());
                 }
@@ -624,7 +627,10 @@ impl ScalarUDFImpl for ToJsonFunction {
             if let Some(encoder) = fixed_encoder.as_mut() {
                 encoder.encode(row, &mut buffer);
             } else {
-                let mut options = EncoderOptions::default().with_explicit_nulls(!ignore_nulls);
+                let mut options = spark_timestamp_defaults(
+                    EncoderOptions::default().with_explicit_nulls(!ignore_nulls),
+                    input_field.data_type(),
+                );
                 if let Some(format) = date_format {
                     options = options.with_date_format(format);
                 }
@@ -767,4 +773,33 @@ fn stringify_map_keys(input: ArrayRef) -> Result<ArrayRef> {
         map.nulls().cloned(),
         *sorted,
     )?))
+}
+
+/// Spark's default JSON timestamp formats: millisecond precision always
+/// (`yyyy-MM-dd'T'HH:mm:ss.SSSXXX`, `Z` for a zero offset; NTZ without
+/// offset). The offset form follows the first zoned timestamp in `data_type`.
+fn spark_timestamp_defaults(options: EncoderOptions, data_type: &DataType) -> EncoderOptions {
+    fn zone(data_type: &DataType) -> Option<Option<String>> {
+        match data_type {
+            DataType::Timestamp(_, Some(tz)) => Some(Some(tz.to_string())),
+            DataType::Struct(fields) => fields.iter().find_map(|f| zone(f.data_type())),
+            DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => {
+                zone(f.data_type())
+            }
+            DataType::Map(f, _) => zone(f.data_type()),
+            _ => None,
+        }
+    }
+    let utc = match zone(data_type).flatten() {
+        Some(tz) => matches!(tz.as_str(), "UTC" | "Z" | "+00:00" | "Etc/UTC" | "GMT"),
+        None => true,
+    };
+    let zoned = if utc {
+        "%Y-%m-%dT%H:%M:%S%.3fZ"
+    } else {
+        "%Y-%m-%dT%H:%M:%S%.3f%:z"
+    };
+    options
+        .with_timestamp_format("%Y-%m-%dT%H:%M:%S%.3f".to_string())
+        .with_timestamp_tz_format(zoned.to_string())
 }

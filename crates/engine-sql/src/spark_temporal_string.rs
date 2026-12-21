@@ -35,8 +35,15 @@ impl AnalyzerRule for SparkTemporalStringRule {
         "spark_temporal_to_string"
     }
 
-    fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> Result<LogicalPlan> {
-        let timezone = self.timezone.clone();
+    fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
+        // The session time zone can change after the rule is built
+        // (`spark.sql.session.timeZone`), so the current config wins.
+        let timezone = config
+            .execution
+            .time_zone
+            .as_ref()
+            .map(|timezone| timezone.as_str().to_owned())
+            .unwrap_or_else(|| self.timezone.clone());
         plan.transform_up_with_subqueries(|plan| {
             let schema = merge_schema(&plan.inputs());
             let names = NamePreserver::new(&plan);
