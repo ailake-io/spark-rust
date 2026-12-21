@@ -20660,10 +20660,31 @@ impl NativeQuery {
         right_columns: &[&str],
         filter: Option<Expr>,
     ) -> Result<Self> {
+        let mut right_frame = right.0.clone();
+        // Spark joins two plans of the same relation without a condition
+        // (df.crossJoin(df.select(...))); DataFusion rejects the repeated
+        // qualified names, so the right side gets a fresh qualifier.
+        let unconditional = matches!(filter, None | Some(Expr::Literal(_, _)));
+        if unconditional && left_columns.is_empty() {
+            let left_schema = self.0.schema();
+            if right_frame
+                .schema()
+                .columns()
+                .iter()
+                .any(|column| column.relation.is_some() && left_schema.has_column(column))
+            {
+                static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                let alias = format!(
+                    "__spark_join_right_{}",
+                    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                );
+                right_frame = right_frame.alias(&alias)?;
+            }
+        }
         self.0
             .clone()
             .join(
-                right.0.clone(),
+                right_frame,
                 join_type,
                 left_columns,
                 right_columns,
