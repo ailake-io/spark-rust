@@ -7,8 +7,8 @@
 //! Deliberate simplifications versus Spark semantics (documented):
 //! append-mode aggregations support only a direct groupBy including the raw
 //! watermarked event-time key over a streaming read, to the memory sink;
-//! other aggregate plans are rejected. Table sources use
-//! append-only snapshot diffing by row count; `foreachBatch`/`foreach` sinks
+//! other aggregate plans are rejected. Table sources diff append-only snapshots
+//! by row multiplicity and reject updates/deletes; `foreachBatch`/`foreach` sinks
 //! are rejected. Update mode supports only unwatermarked aggregate queries to
 //! the memory sink, which emits rows whose aggregate values changed since the
 //! previous trigger. It recomputes from retained input rows each batch.
@@ -123,6 +123,7 @@ enum SourceKind {
     TableSnapshot {
         relation: proto::Relation,
         emitted: usize,
+        previous_snapshot: Option<RecordBatch>,
     },
     Cdc {
         identifier: String,
@@ -297,7 +298,7 @@ impl StreamingCheckpoint {
             "version": STREAMING_CHECKPOINT_VERSION,
             "fingerprint": self.fingerprint,
             "batch_id": batch_id,
-            "source": source_offset(source),
+            "source": source_offset(source)?,
             "dedup_state": dedup_state,
             "accumulated_rows_ipc": accumulated_rows_ipc,
             "watermark_ms": watermark_ms,
@@ -365,8 +366,8 @@ pub(crate) fn local_checkpoint_path(location: &str) -> Result<std::path::PathBuf
     Ok(path)
 }
 
-fn source_offset(source: &SourceKind) -> serde_json::Value {
-    match source {
+fn source_offset(source: &SourceKind) -> Result<serde_json::Value, ConnectError> {
+    Ok(match source {
         SourceKind::Rate { generated, .. } => {
             serde_json::json!({"kind": "rate", "generated": generated})
         }
@@ -378,13 +379,24 @@ fn source_offset(source: &SourceKind) -> serde_json::Value {
             seen.sort();
             serde_json::json!({"kind": "files", "seen": seen})
         }
-        SourceKind::TableSnapshot { emitted, .. } => {
-            serde_json::json!({"kind": "table", "emitted": emitted})
+        SourceKind::TableSnapshot {
+            emitted,
+            previous_snapshot,
+            ..
+        } => {
+            let snapshot_ipc = previous_snapshot
+                .as_ref()
+                .map(|batch| {
+                    encode_batches(&batch.schema(), std::slice::from_ref(batch))
+                        .map(|ipc| BASE64.encode(ipc))
+                })
+                .transpose()?;
+            serde_json::json!({"kind": "table", "emitted": emitted, "previous_snapshot_ipc": snapshot_ipc})
         }
         SourceKind::Cdc { last_version, .. } => {
             serde_json::json!({"kind": "cdc", "last_version": last_version})
         }
-    }
+    })
 }
 
 fn restore_source_offset(
@@ -414,12 +426,45 @@ fn restore_source_offset(
                 seen.insert(std::path::PathBuf::from(path));
             }
         }
-        (SourceKind::TableSnapshot { emitted, .. }, "table") => {
+        (
+            SourceKind::TableSnapshot {
+                emitted,
+                previous_snapshot,
+                ..
+            },
+            "table",
+        ) => {
             *emitted = value
                 .get("emitted")
                 .and_then(serde_json::Value::as_u64)
                 .and_then(|value| usize::try_from(value).ok())
                 .ok_or_else(|| checkpoint_error("invalid table source offset"))?;
+            *previous_snapshot = match value
+                .get("previous_snapshot_ipc")
+                .and_then(serde_json::Value::as_str)
+            {
+                Some(encoded) => {
+                    let ipc = BASE64.decode(encoded).map_err(|error| {
+                        checkpoint_error(format!("invalid table snapshot encoding: {error}"))
+                    })?;
+                    let reader = StreamReader::try_new(Cursor::new(ipc), None)?;
+                    let schema = reader.schema();
+                    let batches = reader.collect::<Result<Vec<_>, _>>()?;
+                    let batch = datafusion::arrow::compute::concat_batches(&schema, &batches)?;
+                    if batch.num_rows() != *emitted {
+                        return Err(checkpoint_error(
+                            "table snapshot row count does not match offset",
+                        ));
+                    }
+                    Some(batch)
+                }
+                None if *emitted == 0 => None,
+                None => {
+                    return Err(checkpoint_error(
+                        "legacy table checkpoint contains only a row count; cannot safely resume without the prior snapshot; use a new checkpointLocation",
+                    ));
+                }
+            };
         }
         (SourceKind::Cdc { last_version, .. }, "cdc") => {
             *last_version = value
@@ -988,6 +1033,7 @@ fn detect_source(rel: &proto::Relation) -> Option<SourceKind> {
             Some(proto::read::ReadType::NamedTable(_)) => Some(SourceKind::TableSnapshot {
                 relation: rel.clone(),
                 emitted: 0,
+                previous_snapshot: None,
             }),
             _ => None,
         },
@@ -2167,6 +2213,49 @@ fn advance_watermark_ms(
     }
 }
 
+fn append_only_snapshot_rows(
+    current: &RecordBatch,
+    previous: Option<&RecordBatch>,
+) -> Result<RecordBatch, ConnectError> {
+    let Some(previous) = previous else {
+        return Ok(current.clone());
+    };
+    if current.schema() != previous.schema() {
+        return Err(ConnectError::UnsupportedPlan(
+            "streaming table snapshot schema changed; schema evolution is not supported".into(),
+        ));
+    }
+    let mut remaining = HashMap::<Vec<ScalarValue>, usize>::new();
+    for row in 0..previous.num_rows() {
+        *remaining
+            .entry(super::set_operation_row_key(previous, row)?)
+            .or_default() += 1;
+    }
+    let mut inserted = Vec::new();
+    for row in 0..current.num_rows() {
+        let key = super::set_operation_row_key(current, row)?;
+        if let Some(count) = remaining.get_mut(&key).filter(|count| **count != 0) {
+            *count -= 1;
+        } else {
+            inserted.push(row as u64);
+        }
+    }
+    if remaining.values().any(|count| *count != 0) {
+        return Err(ConnectError::UnsupportedPlan(
+            "streaming table snapshot is not append-only: previously emitted rows were updated or deleted; use an explicit change-data source for mutations".into(),
+        ));
+    }
+    let indices = datafusion::arrow::array::UInt64Array::from(inserted);
+    let columns = current
+        .columns()
+        .iter()
+        .map(|column| {
+            datafusion::arrow::compute::take(column, &indices, None).map_err(ConnectError::Arrow)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    RecordBatch::try_new(current.schema(), columns).map_err(ConnectError::Arrow)
+}
+
 async fn collect_trigger(
     session: &ConnectSession,
     source: &mut SourceKind,
@@ -2243,7 +2332,11 @@ async fn collect_trigger(
             }
             Ok((batches, false))
         }
-        SourceKind::TableSnapshot { relation, emitted } => {
+        SourceKind::TableSnapshot {
+            relation,
+            emitted,
+            previous_snapshot,
+        } => {
             let query = session.plan_relation(relation).await?;
             let schema = query.arrow_schema();
             let all_batches = query
@@ -2252,13 +2345,13 @@ async fn collect_trigger(
                 .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?;
             let batch = datafusion::arrow::compute::concat_batches(&schema, &all_batches)
                 .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?;
-            let total = batch.num_rows();
-            if total <= *emitted {
+            let new_rows = append_only_snapshot_rows(&batch, previous_snapshot.as_ref())?;
+            *emitted = batch.num_rows();
+            *previous_snapshot = Some(batch);
+            if new_rows.num_rows() == 0 {
                 return Ok((Vec::new(), true));
             }
-            let slice = batch.slice(*emitted, total - *emitted);
-            *emitted = total;
-            Ok((vec![slice], false))
+            Ok((vec![new_rows], false))
         }
         SourceKind::Cdc {
             identifier,
@@ -3440,6 +3533,202 @@ fn run_foreach_worker_blocking(
 #[cfg(test)]
 mod checkpoint_tests {
     use super::*;
+
+    fn snapshot_batch(values: Vec<i64>) -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "value",
+                DataType::Int64,
+                false,
+            )])),
+            vec![Arc::new(Int64Array::from(values)) as ArrayRef],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn table_snapshot_diff_handles_reordering_duplicates_and_mutations() {
+        let previous = snapshot_batch(vec![1, 1, 2]);
+        let reordered = snapshot_batch(vec![2, 1, 1]);
+        assert_eq!(
+            append_only_snapshot_rows(&reordered, Some(&previous))
+                .unwrap()
+                .num_rows(),
+            0
+        );
+        let current = snapshot_batch(vec![2, 1, 3, 1, 1]);
+        let delta = append_only_snapshot_rows(&current, Some(&previous)).unwrap();
+        let values = delta
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(values.values(), &[3, 1]);
+        assert!(
+            append_only_snapshot_rows(&snapshot_batch(vec![1, 2, 99]), Some(&previous)).is_err()
+        );
+        assert!(append_only_snapshot_rows(&snapshot_batch(vec![1, 2]), Some(&previous)).is_err());
+        assert!(append_only_snapshot_rows(&snapshot_batch(vec![]), Some(&previous)).is_err());
+        let different_schema = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "renamed",
+                DataType::Int64,
+                false,
+            )])),
+            vec![Arc::new(Int64Array::from(vec![1, 1, 2])) as ArrayRef],
+        )
+        .unwrap();
+        assert!(append_only_snapshot_rows(&different_schema, Some(&previous)).is_err());
+    }
+
+    #[test]
+    fn table_snapshot_identity_uses_typed_nullable_columns() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("number", DataType::Float64, true),
+            Field::new("text", DataType::Utf8, true),
+        ]));
+        let previous = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(datafusion::arrow::array::Float64Array::from(vec![
+                    Some(f64::NAN),
+                    Some(-0.0),
+                    None,
+                ])) as ArrayRef,
+                Arc::new(datafusion::arrow::array::StringArray::from(vec![
+                    Some("a\u{1f}b"),
+                    None,
+                    Some("NULL"),
+                ])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let current = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(datafusion::arrow::array::Float64Array::from(vec![
+                    None,
+                    Some(0.0),
+                    Some(f64::from_bits(0x7ff8_0000_0000_0001)),
+                    Some(3.0),
+                ])) as ArrayRef,
+                Arc::new(datafusion::arrow::array::StringArray::from(vec![
+                    Some("NULL"),
+                    None,
+                    Some("a\u{1f}b"),
+                    Some("inserted"),
+                ])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let delta = append_only_snapshot_rows(&current, Some(&previous)).unwrap();
+        assert_eq!(delta.num_rows(), 1);
+        assert_eq!(
+            ScalarValue::try_from_array(delta.column(0), 0).unwrap(),
+            ScalarValue::Float64(Some(3.0))
+        );
+    }
+
+    #[test]
+    fn table_checkpoint_rejects_legacy_count_only_resume() {
+        let mut source = SourceKind::TableSnapshot {
+            relation: proto::Relation::default(),
+            emitted: 0,
+            previous_snapshot: None,
+        };
+        assert!(
+            restore_source_offset(
+                &mut source,
+                &serde_json::json!({"kind":"table","emitted":2})
+            )
+            .is_err()
+        );
+        assert!(
+            restore_source_offset(
+                &mut source,
+                &serde_json::json!({"kind":"table","emitted":0})
+            )
+            .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn table_snapshot_checkpoint_restores_row_identity_in_new_session() {
+        let root =
+            std::env::temp_dir().join(format!("spark-table-snapshot-{}", uuid::Uuid::new_v4()));
+        let relation = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Read(proto::Read {
+                is_streaming: true,
+                read_type: Some(proto::read::ReadType::NamedTable(proto::read::NamedTable {
+                    unparsed_identifier: "snapshot_source".into(),
+                    ..Default::default()
+                })),
+            })),
+        };
+        fn register(session: &ConnectSession, values: Vec<i64>) {
+            let batch = snapshot_batch(values);
+            let _ = session.sql.deregister_table("snapshot_source");
+            session
+                .sql
+                .register_batches("snapshot_source", batch.schema(), vec![vec![batch]])
+                .unwrap();
+        }
+        let session = ConnectSession::new();
+        let mut source = detect_source(&relation).unwrap();
+        register(&session, vec![1, 1, 2]);
+        let (first, _) = collect_trigger(&session, &mut source).await.unwrap();
+        assert_eq!(first[0].num_rows(), 3);
+        register(&session, vec![2, 1, 3, 1]);
+        let (second, _) = collect_trigger(&session, &mut source).await.unwrap();
+        assert_eq!(
+            ScalarValue::try_from_array(second[0].column(0), 0).unwrap(),
+            ScalarValue::Int64(Some(3))
+        );
+        assert_eq!(second[0].num_rows(), 1);
+        let checkpoint =
+            StreamingCheckpoint::new(root.to_str().unwrap(), "table-test".into()).unwrap();
+        checkpoint
+            .save(&source, 2, &HashMap::new(), &[], None)
+            .unwrap();
+        drop(checkpoint);
+        drop(session);
+
+        let new_session = ConnectSession::new();
+        register(&new_session, vec![3, 1, 4, 2, 1]);
+        let mut restored_source = detect_source(&relation).unwrap();
+        let checkpoint =
+            StreamingCheckpoint::new(root.to_str().unwrap(), "table-test".into()).unwrap();
+        assert_eq!(
+            checkpoint.restore(&mut restored_source).unwrap().batch_id,
+            2
+        );
+        let (third, _) = collect_trigger(&new_session, &mut restored_source)
+            .await
+            .unwrap();
+        assert_eq!(third[0].num_rows(), 1);
+        assert_eq!(
+            ScalarValue::try_from_array(third[0].column(0), 0).unwrap(),
+            ScalarValue::Int64(Some(4))
+        );
+        let (idle, exhausted) = collect_trigger(&new_session, &mut restored_source)
+            .await
+            .unwrap();
+        assert!(idle.is_empty() && exhausted);
+        let offset_before_error = source_offset(&restored_source).unwrap();
+        register(&new_session, vec![3, 1, 4, 2, 99]);
+        assert!(
+            collect_trigger(&new_session, &mut restored_source)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            source_offset(&restored_source).unwrap(),
+            offset_before_error
+        );
+        drop(checkpoint);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn event_attribute(name: &str) -> proto::Expression {
         proto::Expression {
