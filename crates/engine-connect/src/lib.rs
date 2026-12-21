@@ -8795,6 +8795,13 @@ impl ConnectSession {
                             }
                         }
                         match expression.expr_type.as_ref() {
+                            Some(proto::expression::ExprType::UnresolvedStar(star))
+                                if star.unparsed_target.is_some() =>
+                            {
+                                let target = star.unparsed_target.as_deref().unwrap_or_default();
+                                expressions
+                                    .extend(input.expand_star(target).map_err(ConnectError::Sql)?);
+                            }
                             Some(proto::expression::ExprType::UnresolvedStar(_)) => {
                                 expressions.extend(input_field_names.iter().map(|name| col(name)));
                             }
@@ -14626,6 +14633,19 @@ fn connect_expression(
                     "multiply" | "*" => return Ok(left * right),
                     "divide" | "/" => return Ok(left / right),
                     "remainder" | "mod" | "%" => return Ok(left % right),
+                    "&" | "|" | "^" => {
+                        use datafusion::logical_expr::{BinaryExpr, Operator};
+                        let op = match name.as_str() {
+                            "&" => Operator::BitwiseAnd,
+                            "|" => Operator::BitwiseOr,
+                            _ => Operator::BitwiseXor,
+                        };
+                        return Ok(Expr::BinaryExpr(BinaryExpr::new(
+                            Box::new(left),
+                            op,
+                            Box::new(right),
+                        )));
+                    }
                     "startswith" | "starts_with" => {
                         return session
                             .call_native_function("startswith", vec![left, right])
@@ -14739,6 +14759,21 @@ fn connect_expression(
             Ok(Expr::ScalarFunction(
                 datafusion::logical_expr::expr::ScalarFunction::new_udf(udf, arguments),
             ))
+        }
+        Some(proto::expression::ExprType::UpdateFields(update)) => {
+            let base = update.struct_expression.as_deref().ok_or_else(|| {
+                ConnectError::UnsupportedPlan("UpdateFields has no struct expression".into())
+            })?;
+            let mut args = vec![
+                connect_expression(base, session)?,
+                lit(update.field_name.clone()),
+            ];
+            if let Some(value) = update.value_expression.as_deref() {
+                args.push(connect_expression(value, session)?);
+            }
+            session
+                .call_native_function("spark_update_fields", args)
+                .map_err(ConnectError::Sql)
         }
         Some(proto::expression::ExprType::UnresolvedExtractValue(extract)) => {
             let child = extract.child.as_deref().ok_or_else(|| {
@@ -14989,7 +15024,12 @@ fn connect_window_expression(
         function_name.as_str(),
         "row_number" | "rank" | "dense_rank" | "ntile"
     );
-    if !matches!(
+    let is_aggregate = matches!(
+        function.fun,
+        datafusion::logical_expr::WindowFunctionDefinition::AggregateUDF(_)
+    );
+    if !is_aggregate
+        && !matches!(
         function_name.as_str(),
         "first_value"
             | "last_value"

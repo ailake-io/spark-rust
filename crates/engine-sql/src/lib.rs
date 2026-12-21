@@ -11235,6 +11235,9 @@ pub fn internal_scalar_udf(name: &str) -> Option<Arc<ScalarUDF>> {
         "spark_extract_value" => {
             ScalarUDF::new_from_impl(spark_extract_value::SparkExtractValue::new())
         }
+        "spark_update_fields" => {
+            ScalarUDF::new_from_impl(spark_extract_value::SparkUpdateFields::new())
+        }
         "spark_normalize_maps_for_distinct" => {
             ScalarUDF::new_from_impl(NormalizeMapsForDistinct::new())
         }
@@ -18422,6 +18425,9 @@ impl NativeSession {
         context.register_udf(ScalarUDF::new_from_impl(
             spark_extract_value::SparkExtractValue::new(),
         ));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_extract_value::SparkUpdateFields::new(),
+        ));
         context.deregister_udf("map_extract");
         context.register_udf(ScalarUDF::new_from_impl(
             spark_extract_value::MapExtractNoAlias::new(),
@@ -20265,6 +20271,44 @@ impl NativeQuery {
             })
             .collect::<Result<Vec<_>>>()?;
         self.0.clone().select(expressions).map(Self)
+    }
+
+    /// Spark `target.*`: the columns of relation `target`, or the fields of
+    /// struct column `target`.
+    pub fn expand_star(&self, target: &str) -> Result<Vec<Expr>> {
+        let target = target.strip_suffix(".*").unwrap_or(target).replace('`', "");
+        let schema = self.0.schema();
+        let qualified: Vec<Expr> = schema
+            .iter()
+            .filter(|(qualifier, _)| {
+                qualifier.is_some_and(|q| {
+                    q.table().eq_ignore_ascii_case(&target)
+                        || q.to_string().eq_ignore_ascii_case(&target)
+                })
+            })
+            .map(|(qualifier, field)| Expr::Column(datafusion::common::Column::from((qualifier, field))))
+            .collect();
+        if !qualified.is_empty() {
+            return Ok(qualified);
+        }
+        let column = self.resolve_nested_columns(col(datafusion::common::Column::from_qualified_name(
+            &target,
+        )))?;
+        let (data_type, _) = column.data_type_and_nullable(schema)?;
+        let DataType::Struct(fields) = data_type else {
+            return Err(DataFusionError::Plan(format!(
+                "[CANNOT_RESOLVE_STAR_EXPAND] Cannot resolve `{target}`.* given input columns. \
+                 SQLSTATE: 42704"
+            )));
+        };
+        Ok(fields
+            .iter()
+            .map(|field| {
+                ScalarUDF::new_from_impl(spark_extract_value::SparkExtractValue::new())
+                    .call(vec![column.clone(), lit(field.name().clone())])
+                    .alias(field.name())
+            })
+            .collect())
     }
 
     fn has_column(&self, column: &datafusion::common::Column) -> bool {
