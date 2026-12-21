@@ -44,6 +44,8 @@ flate2 = "1.1.11"
 [patch.crates-io]
 ballista-core = { path = "vendor/ballista-core" }
 ballista-scheduler = { path = "vendor/ballista-scheduler" }
+# DECIMAL columns in the ORC writer (search for "spark-rust patch").
+orc-rust = { path = "vendor/orc-rust" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

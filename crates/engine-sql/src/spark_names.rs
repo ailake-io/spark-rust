@@ -505,6 +505,26 @@ fn interval_name(interval: &sqlparser::ast::Interval) -> Option<String> {
         _ => return None,
     };
     match &interval.last_field {
+        Some(last) if leading != "YEAR" => {
+            // Day-time ranges print every field after the days as two digits.
+            let mut text = String::new();
+            for (index, part) in value.split([' ', ':']).enumerate() {
+                if index > 0 {
+                    text.push(if index == 1 && leading == "DAY" { ' ' } else { ':' });
+                }
+                let (whole, fraction) = part.split_once('.').unwrap_or((part, ""));
+                if index == 0 && leading == "DAY" {
+                    text.push_str(whole);
+                } else {
+                    text.push_str(&format!("{whole:0>2}"));
+                }
+                if !fraction.is_empty() {
+                    text.push('.');
+                    text.push_str(fraction);
+                }
+            }
+            Some(format!("INTERVAL '{text}' {leading} TO {}", unit(last)))
+        }
         Some(last) => Some(format!("INTERVAL '{value}' {leading} TO {}", unit(last))),
         None => {
             if matches!(leading.as_str(), "HOUR" | "MINUTE" | "SECOND") {

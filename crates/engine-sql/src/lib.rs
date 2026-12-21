@@ -20204,6 +20204,19 @@ impl NativeSession {
         }
         let schema = schema
             .ok_or_else(|| DataFusionError::Plan(format!("no ORC files in directory {path:?}")))?;
+        // Files differ in nullability (a file without nulls has no PRESENT
+        // stream): read them all as nullable, as Spark does.
+        let schema: SchemaRef = Arc::new(datafusion::arrow::datatypes::Schema::new(
+            schema
+                .fields()
+                .iter()
+                .map(|field| field.as_ref().clone().with_nullable(true))
+                .collect::<Vec<_>>(),
+        ));
+        let all = all
+            .into_iter()
+            .map(|batch| RecordBatch::try_new(Arc::clone(&schema), batch.columns().to_vec()))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         self.read_batches(schema, vec![all])
     }
 

@@ -32,6 +32,7 @@ fn ensure_supported_schema(
                 | Arrow60DataType::LargeBinary
                 | Arrow60DataType::Timestamp(_, None)
                 | Arrow60DataType::Timestamp(_, Some(_))
+                | Arrow60DataType::Decimal128(_, 0..)
         );
         if !supported {
             return Err(DataFusionError::Plan(format!(
