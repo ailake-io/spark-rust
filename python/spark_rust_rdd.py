@@ -2,8 +2,9 @@
 
 Spark Connect has no SparkContext or RDD. This module adds the common part
 of that API on top of DataFrames: every RDD is a DataFrame with one binary
-column of pickled Python objects, and transformations run as mapInPandas
-callbacks on the workers, so the work stays distributed.
+column of pickled Python objects. Transformations use mapInPandas; the native
+backend currently materializes bounded partitions and runs CPython callbacks
+locally, without the full distributed Spark Python task lifecycle.
 
     import spark_rust_rdd
     spark_rust_rdd.install()          # adds spark.sparkContext and df.rdd
@@ -46,8 +47,9 @@ produce consistent partition contents across the count and indexing actions.
 Accumulator updates made on the workers travel with the data and are
 applied when an RDD action (collect, count, reduce, foreach, ...) finishes;
 take/first/isEmpty scan partition prefixes and apply their updates. toDF
-and saveAsTextFile do not deliver all updates (toDF schema inference may
-apply a prefix), and updates made before a cartesian are dropped. New update events are deduplicated when cached data is reread;
+and saveAsTextFile deliver updates in the tested subsets (toDF schema inference
+may apply a prefix). Cartesian transports updates from both parents, while
+parent re-evaluation counts can differ from Spark. New update events are deduplicated when cached data is reread;
 legacy checkpoint rows without event IDs cannot provide that guarantee.
 Task retry/speculation semantics are not fully reproduced.
 """
@@ -521,15 +523,65 @@ def _install_accumulator_metrics():
 
 
 class Broadcast:
-    """`sc.broadcast(value)`: shipped inside the closures that use it."""
+    """A value snapshot shipped in closures, without an executor cache service.
+
+    The driver loads its own copy lazily. Mutating that copy never changes the
+    snapshot transported to subsequent workers. unpersist permits later reuse;
+    destroy prevents further transport and releases the original snapshot.
+    """
 
     def __init__(self, value):
-        self.value = value
+        try:
+            self._snapshot = pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
+        except pickle.PickleError:
+            raise
+        except Exception as error:
+            raise pickle.PicklingError(
+                f"Could not serialize broadcast: {type(error).__name__}: {error}"
+            ) from error
+        self._driver = True
+        self._destroyed = False
+
+    @property
+    def value(self):
+        if not hasattr(self, "_value"):
+            if self._destroyed:
+                # Spark deletes the backing file on destroy. A value already
+                # loaded on the driver remains cached; a cold read fails.
+                raise FileNotFoundError("broadcast data has been destroyed")
+            self._value = _loads(self._snapshot)
+        return self._value
+
+    def _require_driver(self, operation):
+        if not self._driver or self._destroyed:
+            from pyspark.errors import PySparkRuntimeError
+
+            raise PySparkRuntimeError(
+                errorClass="INVALID_BROADCAST_OPERATION",
+                messageParameters={"operation": operation},
+            )
 
     def unpersist(self, blocking=False):
-        pass
+        self._require_driver("unpersisted")
+        # Every closure carries the snapshot again, so this backend has no
+        # shared executor copies to evict or wait for. Keep the driver cache.
 
-    destroy = unpersist
+    def destroy(self, blocking=False):
+        self._require_driver("destroyed")
+        self._destroyed = True
+        self._snapshot = None
+
+    def __reduce__(self):
+        self._require_driver("serialized")
+        return _broadcast_from_snapshot, (self._snapshot,)
+
+
+def _broadcast_from_snapshot(snapshot):
+    broadcast = Broadcast.__new__(Broadcast)
+    broadcast._snapshot = snapshot
+    broadcast._driver = False
+    broadcast._destroyed = False
+    return broadcast
 
 
 class RDD:
