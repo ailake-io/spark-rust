@@ -12379,7 +12379,15 @@ fn spark_auto_name(expression: &proto::Expression) -> Option<String> {
         | ExprType::UnresolvedStar(_)
         | ExprType::UnresolvedRegex(_) => None,
         ExprType::ExpressionString(text) => engine_sql::spark_expression_name(&text.expression),
-        _ => engine_sql::spark_expression_name(&spark_sql_text(expression)?),
+        // Already Spark's spelling, and not all of it parses back as SQL
+        // (`WithField(...)`, `<lambda>(...)`, `-1 FOLLOWING`).
+        ExprType::UpdateFields(_)
+        | ExprType::CommonInlineUserDefinedFunction(_)
+        | ExprType::Window(_) => spark_sql_text(expression),
+        _ => {
+            let text = spark_sql_text(expression)?;
+            engine_sql::spark_expression_name(&text).or(Some(text))
+        }
     }
 }
 
@@ -12441,7 +12449,7 @@ fn spark_sql_text(expression: &proto::Expression) -> Option<String> {
                     format!("({left} {} {right})", binary?)
                 }
                 ("not" | "!", [value]) => format!("(NOT {value})"),
-                ("negative", [value]) => format!("(- {value})"),
+                ("negative", [value]) => format!("negative({value})"),
                 ("isnull", [value]) => format!("({value} IS NULL)"),
                 ("isnotnull", [value]) => format!("({value} IS NOT NULL)"),
                 ("in", [value, rest @ ..]) if !rest.is_empty() => {
@@ -12464,6 +12472,9 @@ fn spark_sql_text(expression: &proto::Expression) -> Option<String> {
                     text
                 }
                 ("count", [star]) if star == "*" => "count(*)".into(),
+                ("aggregate", [array, zero, merge]) => format!(
+                    "aggregate({array}, {zero}, {merge}, lambdafunction(namedlambdavariable(), namedlambdavariable()))"
+                ),
                 _ => {
                     // Operators and Connect-internal names have no SQL spelling.
                     if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
@@ -12479,8 +12490,160 @@ fn spark_sql_text(expression: &proto::Expression) -> Option<String> {
             }
         }
         ExprType::UnresolvedStar(star) if star.unparsed_target.is_none() => "*".into(),
+        // `a[1]`, `m[k]`; struct fields become `s.f` once the type is known
+        // (NativeQuery::select).
+        ExprType::UnresolvedExtractValue(extract) => {
+            let child = spark_sql_text(extract.child.as_deref()?)?;
+            let key = spark_sql_text(extract.extraction.as_deref()?)?;
+            let key = key
+                .strip_prefix('\'')
+                .and_then(|key| key.strip_suffix('\''))
+                .unwrap_or(&key)
+                .to_owned();
+            format!("{child}[{key}]")
+        }
+        ExprType::UpdateFields(update) => {
+            if update.field_name.contains('.') {
+                return None;
+            }
+            let operation = match update.value_expression.as_deref() {
+                Some(value) => format!("WithField({})", spark_sql_text(value)?),
+                None => "dropfield()".into(),
+            };
+            let base = spark_sql_text(update.struct_expression.as_deref()?)?;
+            match base
+                .strip_prefix("update_fields(")
+                .and_then(|inner| inner.strip_suffix(')'))
+            {
+                Some(inner) => format!("update_fields({inner}, {operation})"),
+                None => format!("update_fields({base}, {operation})"),
+            }
+        }
+        ExprType::CommonInlineUserDefinedFunction(function) => {
+            let args = function
+                .arguments
+                .iter()
+                .map(spark_sql_text)
+                .collect::<Option<Vec<_>>>()?;
+            format!("{}({})", function.function_name, args.join(", "))
+        }
+        ExprType::UnresolvedNamedLambdaVariable(_) => "namedlambdavariable()".into(),
+        ExprType::LambdaFunction(lambda) => {
+            let mut parts = vec![spark_sql_text(lambda.function.as_deref()?)?];
+            parts.extend(
+                lambda
+                    .arguments
+                    .iter()
+                    .map(|_| "namedlambdavariable()".to_owned()),
+            );
+            format!("lambdafunction({})", parts.join(", "))
+        }
+        ExprType::Window(window) => spark_window_text(window)?,
         _ => return None,
     })
+}
+
+/// Spark's text for `f(...) OVER (...)`, frames spelled as Spark resolves
+/// them by default.
+fn spark_window_text(window: &proto::expression::Window) -> Option<String> {
+    use proto::expression::ExprType;
+    use proto::expression::sort_order::{NullOrdering, SortDirection};
+    use proto::expression::window::window_frame::{FrameType, frame_boundary::Boundary};
+    let function = window.window_function.as_deref()?;
+    let ExprType::UnresolvedFunction(call) = function.expr_type.as_ref()? else {
+        return None;
+    };
+    let name = call.function_name.to_ascii_lowercase();
+    let args = call
+        .arguments
+        .iter()
+        .map(spark_sql_text)
+        .collect::<Option<Vec<_>>>()?;
+    let ranking = matches!(
+        name.as_str(),
+        "row_number" | "rank" | "dense_rank" | "percent_rank" | "cume_dist" | "ntile"
+    );
+    let mut offset_frame = None;
+    let function_text = match name.as_str() {
+        "rank" | "dense_rank" | "percent_rank" => format!("{}()", name.to_ascii_uppercase()),
+        "lag" | "lead" => {
+            let value = args.first()?;
+            let offset = args.get(1).cloned().unwrap_or_else(|| "1".into());
+            let default = args.get(2).cloned().unwrap_or_else(|| "NULL".into());
+            let signed = if name == "lag" {
+                format!("-{offset}")
+            } else {
+                offset.clone()
+            };
+            offset_frame = Some(format!("ROWS BETWEEN {signed} FOLLOWING AND {signed} FOLLOWING"));
+            format!("{name}({value}, {offset}, {default})")
+        }
+        _ => spark_sql_text(function)?,
+    };
+    let mut spec = Vec::new();
+    if !window.partition_spec.is_empty() {
+        let parts = window
+            .partition_spec
+            .iter()
+            .map(spark_sql_text)
+            .collect::<Option<Vec<_>>>()?;
+        spec.push(format!("PARTITION BY {}", parts.join(", ")));
+    }
+    if !window.order_spec.is_empty() {
+        let parts = window
+            .order_spec
+            .iter()
+            .map(|order| {
+                let child = spark_sql_text(order.child.as_deref()?)?;
+                let descending = order.direction == SortDirection::Descending as i32;
+                let nulls_first = match NullOrdering::try_from(order.null_ordering).ok()? {
+                    NullOrdering::SortNullsFirst => true,
+                    NullOrdering::SortNullsLast => false,
+                    NullOrdering::SortNullsUnspecified => !descending,
+                };
+                Some(format!(
+                    "{child} {} NULLS {}",
+                    if descending { "DESC" } else { "ASC" },
+                    if nulls_first { "FIRST" } else { "LAST" }
+                ))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        spec.push(format!("ORDER BY {}", parts.join(", ")));
+    }
+    let frame = match window.frame_spec.as_deref() {
+        Some(frame) => {
+            let units = match FrameType::try_from(frame.frame_type).ok()? {
+                FrameType::Row => "ROWS",
+                FrameType::Range => "RANGE",
+                _ => return None,
+            };
+            let bound = |boundary: Option<&proto::expression::window::window_frame::FrameBoundary>,
+                         lower: bool|
+             -> Option<String> {
+                Some(match boundary?.boundary.as_ref()? {
+                    Boundary::CurrentRow(_) => "CURRENT ROW".into(),
+                    Boundary::Unbounded(_) if lower => "UNBOUNDED PRECEDING".into(),
+                    Boundary::Unbounded(_) => "UNBOUNDED FOLLOWING".into(),
+                    Boundary::Value(value) => format!("{} FOLLOWING", spark_sql_text(value)?),
+                })
+            };
+            format!(
+                "{units} BETWEEN {} AND {}",
+                bound(frame.lower.as_deref(), true)?,
+                bound(frame.upper.as_deref(), false)?
+            )
+        }
+        None => match offset_frame {
+            Some(frame) => frame,
+            None if ranking => "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW".into(),
+            None if window.order_spec.is_empty() => {
+                "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING".into()
+            }
+            None => "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW".into(),
+        },
+    };
+    spec.push(frame);
+    Some(format!("{function_text} OVER ({})", spec.join(" ")))
 }
 
 /// Java's `Double.toString` spelling, which Spark uses for literal names.

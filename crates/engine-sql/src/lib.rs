@@ -20267,6 +20267,13 @@ impl NativeQuery {
                     let name = column.name.clone();
                     Ok(self.resolve_nested_columns(expression)?.alias(name))
                 }
+                Expr::Alias(alias) => {
+                    let name = self.struct_field_name(&alias.expr, &alias.name);
+                    let mut alias = alias.clone();
+                    alias.expr = Box::new(self.resolve_nested_columns(*alias.expr)?);
+                    alias.name = name;
+                    Ok(Expr::Alias(alias))
+                }
                 _ => self.resolve_nested_columns(expression),
             })
             .collect::<Result<Vec<_>>>()?;
@@ -20309,6 +20316,25 @@ impl NativeQuery {
                     .alias(field.name())
             })
             .collect())
+    }
+
+    /// Spark names a struct field access `s.f`, an array/map one `a[k]`;
+    /// Connect naming cannot tell them apart without the input schema.
+    fn struct_field_name(&self, expression: &Expr, name: &str) -> String {
+        let Expr::ScalarFunction(function) = expression else {
+            return name.to_owned();
+        };
+        let (Some(open), true) = (name.rfind('['), name.ends_with(']')) else {
+            return name.to_owned();
+        };
+        let is_struct = function.func.name() == "spark_extract_value"
+            && function.args.first().is_some_and(|base| {
+                matches!(base.get_type(self.0.schema()), Ok(DataType::Struct(_)))
+            });
+        if !is_struct {
+            return name.to_owned();
+        }
+        format!("{}.{}", &name[..open], &name[open + 1..name.len() - 1])
     }
 
     fn has_column(&self, column: &datafusion::common::Column) -> bool {
