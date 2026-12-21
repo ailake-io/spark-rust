@@ -74,6 +74,7 @@ mod spark_aes;
 mod spark_ailake;
 mod spark_avro;
 mod spark_extract_value;
+mod spark_decimal_arith;
 mod spark_overflow;
 mod spark_protobuf;
 
@@ -11364,6 +11365,11 @@ pub fn internal_scalar_udf(name: &str) -> Option<Arc<ScalarUDF>> {
         "spark_extract_value" => {
             ScalarUDF::new_from_impl(spark_extract_value::SparkExtractValue::new())
         }
+        name if spark_decimal_arith::SparkDecimalArithmetic::from_name(name).is_ok() => {
+            ScalarUDF::new_from_impl(spark_decimal_arith::SparkDecimalArithmetic::from_name(
+                name,
+            ).ok()?)
+        }
         name if spark_overflow::CheckedArithmetic::from_name(name).is_some() => {
             ScalarUDF::new_from_impl(spark_overflow::CheckedArithmetic::from_name(name)?)
         }
@@ -17795,6 +17801,7 @@ impl NativeSession {
                     )),
                     Arc::new(spark_division::SparkDivisionRule),
                     Arc::new(spark_overflow::SparkOverflowRule),
+                    Arc::new(spark_decimal_arith::SparkDecimalArithmeticRule),
                     Arc::new(spark_arg_types::SparkArgTypesRule),
                     Arc::new(spark_cast_rules::SparkCastRule),
                     Arc::new(datafusion::optimizer::analyzer::type_coercion::TypeCoercion::new()),
