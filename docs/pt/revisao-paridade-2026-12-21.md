@@ -110,3 +110,10 @@ A contagem de status é documental. O CSV de inventário marca explicitamente qu
 5. Executar a suíte geral final, release e deploy quando as correções necessárias estiverem fechadas. Os183 casos de biblioteca não substituem essa etapa.
 
 As pendências deste relatório são o ponto de partida documentado; nenhuma alegação de paridade total foi feita.
+
+## Bloqueadores fechados (2026-12-21, noite)
+
+- Resolução de colunas sem distinção de maiúsculas (`col("a")` acha `A`; nome de saída como digitado; SQL e `selectExpr`/`filter` em string).
+- Join com colunas de mesmo nome: `df1.x == df2.x`, `select(df1.x)`, `drop(df1.x)`, self-join `USING` — idênticos ao Spark.
+- `Column.eqNullSafe` (`<=>`).
+- Stream-stream join: recusado com `stream-stream joins are not supported yet` (antes juntava o stream com ele mesmo). Suporte real pendente.

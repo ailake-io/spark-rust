@@ -17612,6 +17612,8 @@ pub struct NativeSession {
     legacy_java_charsets: Arc<AtomicBool>,
     legacy_coding_error_action: Arc<AtomicBool>,
     avro_datetime_rebase_mode_in_read: Arc<RwLock<AvroDatetimeRebaseMode>>,
+    /// Connect plan id -> private alias of a join side (freed with the session).
+    join_side_aliases: Arc<std::sync::Mutex<std::collections::HashMap<i64, String>>>,
 }
 
 fn split_spark_text_lines(contents: &str) -> Vec<&str> {
@@ -17698,6 +17700,21 @@ fn sort_batches_by_clustering(
 }
 
 impl NativeSession {
+    /// Alias given to the join side built from Connect plan `plan_id`.
+    pub fn join_side_alias(&self, plan_id: i64) -> Option<String> {
+        self.join_side_aliases.lock().ok()?.get(&plan_id).cloned()
+    }
+
+    pub fn register_join_side_alias(&self, plan_id: i64, alias: String) {
+        if let Ok(mut aliases) = self.join_side_aliases.lock() {
+            // Bounded: a session reuses few plan ids; reset if a client floods it.
+            if aliases.len() >= 10_000 {
+                aliases.clear();
+            }
+            aliases.insert(plan_id, alias);
+        }
+    }
+
     /// A snapshot of the session state (functions, catalogs, config).
     pub fn state_snapshot(&self) -> datafusion::execution::SessionState {
         self.context.state()
@@ -18855,6 +18872,7 @@ impl NativeSession {
         spark_implicit_casts::wrap_registered(&context);
         drop_shadowed_aliases(&context);
         Self {
+            join_side_aliases: Default::default(),
             context,
             case_sensitive,
             timestamp_nanos_types_enabled,

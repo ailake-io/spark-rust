@@ -1159,6 +1159,44 @@ fn detect_source(rel: &proto::Relation) -> Option<SourceKind> {
     }
 }
 
+/// True when some Join has a streaming source on both sides.
+fn has_stream_stream_join(rel: &proto::Relation) -> bool {
+    if let Some(proto::relation::RelType::Join(join)) = &rel.rel_type {
+        // ponytail: Debug scan finds a streaming read under any node type.
+        let streams = |side: &Option<Box<proto::Relation>>| {
+            side.as_deref()
+                .is_some_and(|side| format!("{side:?}").contains("is_streaming: true"))
+        };
+        if streams(&join.left) && streams(&join.right) {
+            return true;
+        }
+    }
+    use proto::relation::RelType as R;
+    let input = match &rel.rel_type {
+        Some(R::Join(j)) => {
+            return [&j.left, &j.right]
+                .into_iter()
+                .any(|side| side.as_deref().is_some_and(has_stream_stream_join));
+        }
+        Some(R::Project(x)) => &x.input,
+        Some(R::Filter(x)) => &x.input,
+        Some(R::Aggregate(x)) => &x.input,
+        Some(R::Sort(x)) => &x.input,
+        Some(R::Limit(x)) => &x.input,
+        Some(R::WithWatermark(x)) => &x.input,
+        Some(R::Deduplicate(x)) => &x.input,
+        Some(R::Hint(x)) => &x.input,
+        Some(R::GroupMap(x)) => &x.input,
+        Some(R::SubqueryAlias(x)) => &x.input,
+        Some(R::WithColumns(x)) => &x.input,
+        Some(R::WithColumnsRenamed(x)) => &x.input,
+        Some(R::Drop(x)) => &x.input,
+        Some(R::ToDf(x)) => &x.input,
+        _ => return false,
+    };
+    input.as_deref().is_some_and(has_stream_stream_join)
+}
+
 fn rewrite_source(
     rel: &proto::Relation,
     replacement: &proto::Relation,
@@ -1390,6 +1428,15 @@ impl ConnectSession {
         let input = start.input.as_ref().ok_or_else(|| {
             ConnectError::UnsupportedPlan("streaming query has no input relation".into())
         })?;
+        if has_stream_stream_join(input) {
+            // ponytail: one source per query; each micro-batch replaces every
+            // streaming leaf with the same batch, so a stream-stream join would
+            // silently join a stream with itself. Refuse until sources are per side.
+            return Err(ConnectError::UnsupportedPlan(
+                "stream-stream joins are not supported yet; join a stream with a static DataFrame"
+                    .into(),
+            ));
+        }
         let mut source = detect_source(input).ok_or_else(|| {
             ConnectError::UnsupportedPlan(
                 "streaming input has no supported streaming source (rate, file, or table snapshot; streaming reads must set is_streaming)"

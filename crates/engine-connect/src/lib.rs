@@ -9279,7 +9279,7 @@ impl ConnectSession {
                                     attribute.unparsed_identifier.clone(),
                                     attribute
                                         .plan_id
-                                        .and_then(|plan_id| join_side_alias(&self.sql, plan_id)),
+                                        .and_then(|plan_id| self.sql.join_side_alias(plan_id)),
                                 ));
                             }
                             _ => {
@@ -10215,7 +10215,7 @@ impl ConnectSession {
                                 );
                                 *query = query.alias(&alias)?;
                                 if let Some(plan_id) = plan_id {
-                                    register_join_side_alias(&self.sql, plan_id, alias);
+                                    self.sql.register_join_side_alias(plan_id, alias);
                                 }
                             }
                         }
@@ -15195,25 +15195,6 @@ fn connect_to_json_struct_star(
         .map_err(ConnectError::Sql)
 }
 
-/// Join inputs that share column names get an alias per side; Connect
-/// attributes carrying that side's plan id resolve through it. Keyed by
-/// session so plan ids of different clients do not collide.
-static JOIN_SIDE_ALIASES: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<(usize, i64), String>>,
-> = std::sync::LazyLock::new(Default::default);
-
-fn join_side_alias(session: &NativeSession, plan_id: i64) -> Option<String> {
-    let key = (session as *const NativeSession as usize, plan_id);
-    JOIN_SIDE_ALIASES.lock().ok()?.get(&key).cloned()
-}
-
-fn register_join_side_alias(session: &NativeSession, plan_id: i64, alias: String) {
-    if let Ok(mut aliases) = JOIN_SIDE_ALIASES.lock() {
-        // ponytail: never evicted; one short string per joined DataFrame.
-        aliases.insert((session as *const NativeSession as usize, plan_id), alias);
-    }
-}
-
 fn connect_expression(
     expression: &proto::Expression,
     session: &NativeSession,
@@ -15229,7 +15210,7 @@ fn connect_expression(
             if column.relation.is_none() {
                 if let Some(alias) = attribute
                     .plan_id
-                    .and_then(|plan_id| join_side_alias(session, plan_id))
+                    .and_then(|plan_id| session.join_side_alias(plan_id))
                 {
                     return Ok(Expr::Column(datafusion::common::Column::new(
                         Some(alias),
