@@ -111,7 +111,57 @@ impl std::error::Error for SchemaError {}
 /// and `struct<field: T, ...>`. Map keys are restricted to strings, matching
 /// JSON object keys. Unsupported Spark types are rejected instead of silently
 /// being treated as strings.
+/// A Spark JSON schema (`StructType.json()`, sent by DataFrame clients) as
+/// DDL text; `None` when `value` is not one.
+pub fn spark_json_schema_to_ddl(value: &serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    Some(match value {
+        Value::String(name) => match name.as_str() {
+            "integer" => "int".into(),
+            "long" => "bigint".into(),
+            "short" => "smallint".into(),
+            "byte" => "tinyint".into(),
+            other => other.into(),
+        },
+        Value::Object(object) => match object.get("type")?.as_str()? {
+            "struct" => {
+                let fields = object
+                    .get("fields")?
+                    .as_array()?
+                    .iter()
+                    .map(|field| {
+                        let name = field.get("name")?.as_str()?.replace('`', "``");
+                        // from_json results are nullable regardless.
+                        let data_type = spark_json_schema_to_ddl(field.get("type")?)?;
+                        Some(format!("`{name}`: {data_type}"))
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                format!("struct<{}>", fields.join(", "))
+            }
+            "array" => format!(
+                "array<{}>",
+                spark_json_schema_to_ddl(object.get("elementType")?)?
+            ),
+            "map" => format!(
+                "map<{}, {}>",
+                spark_json_schema_to_ddl(object.get("keyType")?)?,
+                spark_json_schema_to_ddl(object.get("valueType")?)?
+            ),
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
 pub fn parse_spark_json_schema(ddl: &str) -> Result<JsonSchema, SchemaError> {
+    if ddl.trim_start().starts_with('{') {
+        if let Some(converted) = serde_json::from_str(ddl)
+            .ok()
+            .and_then(|value| spark_json_schema_to_ddl(&value))
+        {
+            return parse_spark_json_schema(&converted);
+        }
+    }
     parse_single_spark_json_schema(ddl).or_else(|error| {
         // Spark also takes a DDL field list (`a INT, b DOUBLE`) as a struct.
         parse_single_spark_json_schema(&format!("struct<{ddl}>")).map_err(|_| error)

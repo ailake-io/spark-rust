@@ -15139,6 +15139,14 @@ fn client_safe_batches(
         match dt {
             ArrowDataType::Utf8View | ArrowDataType::LargeUtf8 => ArrowDataType::Utf8,
             ArrowDataType::BinaryView | ArrowDataType::LargeBinary => ArrowDataType::Binary,
+            // Spark has no unsigned types: `regr_count` & co. are BIGINT.
+            ArrowDataType::UInt8 => ArrowDataType::Int16,
+            ArrowDataType::UInt16 => ArrowDataType::Int32,
+            ArrowDataType::UInt32 | ArrowDataType::UInt64 => ArrowDataType::Int64,
+            // Day-time intervals reach clients as Spark's DayTimeIntervalType.
+            ArrowDataType::Interval(datafusion::arrow::datatypes::IntervalUnit::MonthDayNano) => {
+                ArrowDataType::Duration(datafusion::arrow::datatypes::TimeUnit::Microsecond)
+            }
             ArrowDataType::Struct(fields) => ArrowDataType::Struct(
                 fields
                     .iter()
@@ -15166,11 +15174,48 @@ fn client_safe_batches(
             other => other.clone(),
         }
     }
+    // Intervals with months: a year-month value cannot be collected (Spark's
+    // NOT_IMPLEMENTED); a calendar interval stays MonthDayNano, which the
+    // client refuses exactly as with Spark.
+    let mut calendar = std::collections::HashSet::new();
+    for (index, field) in schema.fields().iter().enumerate() {
+        if !matches!(
+            field.data_type(),
+            ArrowDataType::Interval(datafusion::arrow::datatypes::IntervalUnit::MonthDayNano)
+        ) {
+            continue;
+        }
+        let values = batches.iter().flat_map(|batch| {
+            batch
+                .column(index)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::IntervalMonthDayNanoArray>()
+                .map(|a| a.iter().flatten().collect::<Vec<_>>())
+                .unwrap_or_default()
+        });
+        let (mut months, mut rest) = (false, false);
+        for value in values {
+            months |= value.months != 0;
+            rest |= value.days != 0 || value.nanoseconds != 0;
+        }
+        if months && !rest {
+            return Err(ConnectError::UnsupportedPlan(
+                "[NOT_IMPLEMENTED] Collecting a year-month interval value in Spark Connect is not implemented.".into(),
+            ));
+        }
+        if months {
+            calendar.insert(index);
+        }
+    }
     let safe_schema: SchemaRef = std::sync::Arc::new(Schema::new(
         schema
             .fields()
             .iter()
-            .map(|field| {
+            .enumerate()
+            .map(|(index, field)| {
+                if calendar.contains(&index) {
+                    return (**field).clone();
+                }
                 (**field)
                     .clone()
                     .with_data_type(normalize(field.data_type()))
@@ -15194,6 +15239,20 @@ fn client_safe_batches(
                 let column = batch.column(index);
                 if column.data_type() == field.data_type() {
                     Ok(column.clone())
+                } else if let Some(intervals) = column.as_any().downcast_ref::<
+                    datafusion::arrow::array::IntervalMonthDayNanoArray,
+                >() {
+                    let mut micros = Vec::with_capacity(intervals.len());
+                    for value in intervals.iter() {
+                        micros.push(match value {
+                            None => None,
+                            Some(value) => Some(
+                                i64::from(value.days) * 86_400_000_000 + value.nanoseconds / 1_000,
+                            ),
+                        });
+                    }
+                    Ok(Arc::new(datafusion::arrow::array::DurationMicrosecondArray::from(micros))
+                        as datafusion::arrow::array::ArrayRef)
                 } else {
                     datafusion::arrow::compute::cast(column, field.data_type())
                         .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))
@@ -16309,16 +16368,12 @@ fn connect_expression(
                             .call_native_function(&name, vec![left, right])
                             .map_err(ConnectError::Sql);
                     }
-                    "concat" => return Ok(scalar_functions::concat(args)),
                     "coalesce" => return Ok(scalar_functions::coalesce(args)),
                     "round" => return Ok(scalar_functions::round(args)),
                     "substring" | "substr" => return Ok(scalar_functions::substr(left, right)),
                     "pow" | "power" => return Ok(scalar_functions::power(left, right)),
                     _ => {}
                 }
-            }
-            if name == "concat" && !args.is_empty() {
-                return Ok(scalar_functions::concat(args));
             }
             if name == "coalesce" && !args.is_empty() {
                 return Ok(scalar_functions::coalesce(args));

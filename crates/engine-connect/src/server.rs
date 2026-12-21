@@ -942,7 +942,16 @@ pub(crate) fn arrow_type_to_connect(data_type: &ArrowDataType) -> proto::DataTyp
         ArrowDataType::Int32 => Kind::Integer(data_type::Integer {
             type_variation_reference: 0,
         }),
-        ArrowDataType::Int64 => Kind::Long(data_type::Long {
+        // No unsigned types in Spark: results reach clients widened.
+        ArrowDataType::Int64 | ArrowDataType::UInt32 | ArrowDataType::UInt64 => {
+            Kind::Long(data_type::Long {
+                type_variation_reference: 0,
+            })
+        }
+        ArrowDataType::UInt16 => Kind::Integer(data_type::Integer {
+            type_variation_reference: 0,
+        }),
+        ArrowDataType::UInt8 => Kind::Short(data_type::Short {
             type_variation_reference: 0,
         }),
         ArrowDataType::Float32 => Kind::Float(data_type::Float {

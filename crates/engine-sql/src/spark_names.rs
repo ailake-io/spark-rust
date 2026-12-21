@@ -204,6 +204,22 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
                 spark_name(expr)?
             )
         }
+        Expr::Interval(interval) => interval_name(interval)?,
+        Expr::Lambda(lambda) => {
+            // Spark names lambda parameters namedlambdavariable().
+            let params: Vec<Ident> = lambda.params.iter().map(|p| p.name.clone()).collect();
+            let mut body = lambda.body.as_ref().clone();
+            let _ = sqlparser::ast::visit_expressions_mut(&mut body, |e| {
+                if let Expr::Identifier(ident) = e {
+                    if params.iter().any(|p| p.value.eq_ignore_ascii_case(&ident.value)) {
+                        *ident = Ident::new("namedlambdavariable()");
+                    }
+                }
+                ControlFlow::<()>::Continue(())
+            });
+            let variables = vec!["namedlambdavariable()"; params.len()].join(", ");
+            format!("lambdafunction({}, {variables})", spark_name(&body)?)
+        }
         Expr::BinaryOp { left, op, right } => {
             let (l, r) = (spark_name(left)?, spark_name(right)?);
             match op {
@@ -417,6 +433,38 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
     })
 }
 
+/// `INTERVAL '05' MINUTE`: Spark pads single hour/minute/second values.
+fn interval_name(interval: &sqlparser::ast::Interval) -> Option<String> {
+    let unit = |field: &sqlparser::ast::DateTimeField| {
+        let text = field.to_string().to_ascii_uppercase();
+        text.strip_suffix('S').map(str::to_owned).unwrap_or(text)
+    };
+    let leading = unit(interval.leading_field.as_ref()?);
+    let mut value = match interval.value.as_ref() {
+        Expr::Value(v) => match &v.value {
+            Value::SingleQuotedString(text) | Value::DoubleQuotedString(text) => text.clone(),
+            Value::Number(number, _) => number.clone(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    match &interval.last_field {
+        Some(last) => Some(format!("INTERVAL '{value}' {leading} TO {}", unit(last))),
+        None => {
+            if matches!(leading.as_str(), "HOUR" | "MINUTE" | "SECOND") {
+                let (whole, fraction) = value.split_once('.').unwrap_or((value.as_str(), ""));
+                let whole = format!("{whole:0>2}");
+                value = if fraction.is_empty() {
+                    whole
+                } else {
+                    format!("{whole}.{fraction}")
+                };
+            }
+            Some(format!("INTERVAL '{value}' {leading}"))
+        }
+    }
+}
+
 /// A function argument's name: a cast column keeps its CAST, unlike a
 /// top-level cast column (named after the column).
 fn argument_name(expr: &Expr) -> Option<String> {
@@ -519,6 +567,11 @@ fn function_call(name: &str, mut args: Vec<String>, distinct: bool) -> Option<St
         ("regexp_replace", 3) => args.push("1".into()),
         ("split", 2) => args.push("-1".into()),
         ("round" | "bround", 1) => args.push("0".into()),
+        ("percentile", 2) => args.push("1".into()),
+        ("aggregate" | "reduce", 3) => {
+            args.push("lambdafunction(namedlambdavariable(), namedlambdavariable())".into())
+        }
+        ("time_bucket", 2) => args.push("TIMESTAMP '1970-01-01 00:00:00'".into()),
         ("months_between", 2) => args.push("true".into()),
         ("div", 2) => return Some(format!("({} div {})", args[0], args[1])),
         // Spark leaves the schema (and options) out of the name.
@@ -538,6 +591,13 @@ fn function_call(name: &str, mut args: Vec<String>, distinct: bool) -> Option<St
         }
         ("like", 2) => return Some(format!("{} LIKE {}", args[0], args[1])),
         ("positive", 1) => return Some(format!("(+ {})", args[0])),
+        // log(x) is the natural log: Spark shows it as LOG(E(), x).
+        ("log", 1) => return Some(format!("LOG(E(), {})", args[0])),
+        // mode(x, deterministic): Spark's name for the ordered-set form.
+        ("mode", 2) if args[1].eq_ignore_ascii_case("true") => {
+            return Some(format!("mode() WITHIN GROUP (ORDER BY {} DESC)", args[0]));
+        }
+        ("mode", 2) => args.truncate(1),
         _ => {}
     }
     let display = match name {
@@ -561,6 +621,8 @@ fn function_call(name: &str, mut args: Vec<String>, distinct: bool) -> Option<St
         }
         "if" | "iff" => return (args.len() == 3).then(|| format!("(IF({}))", args.join(", "))),
         // Spark folds these to other expressions with names of their own.
+        // uuid(seed) is named uuid() by Spark.
+        "uuid" => return Some("uuid()".into()),
         "lag" | "lead" | "nth_value" | "current_timestamp" | "now" | "rand" | "randn" | "uuid"
         | "shuffle" => return None,
         other => other,
@@ -624,7 +686,7 @@ fn window_spec(function: &str, spec: &sqlparser::ast::WindowSpec) -> Option<Stri
         None if spec.order_by.is_empty() => {
             "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING".into()
         }
-        None if RANKING.contains(&function) => {
+        None if RANKING.contains(&function) || function == "counter_diff" => {
             "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW".into()
         }
         None => "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW".into(),

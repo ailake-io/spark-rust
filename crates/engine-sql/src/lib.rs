@@ -1835,7 +1835,9 @@ impl HigherOrderUDFImpl for SparkMapZipWithFunction {
             entries.name(),
             DataType::Struct(Fields::from(vec![
                 Arc::clone(&fields[0]),
-                Arc::clone(&value),
+                // The lambda's display name differs between logical and
+                // physical plans; Spark names map values `value`.
+                Arc::new(value.as_ref().clone().with_name("value")),
             ])),
             false,
         ));

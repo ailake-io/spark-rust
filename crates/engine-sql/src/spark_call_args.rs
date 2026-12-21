@@ -122,6 +122,17 @@ impl VisitorMut for CallArgsRewriter {
     }
 
     fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Self::Break> {
+        // uuid(seed): the seed only fixes Spark's generator; still a random UUID.
+        if let Expr::Function(function) = expression {
+            if function.name.to_string().trim_matches('`').eq_ignore_ascii_case("uuid") {
+                if let FunctionArguments::List(list) = &mut function.args {
+                    if list.args.len() == 1 {
+                        list.args.clear();
+                        self.changed = true;
+                    }
+                }
+            }
+        }
         // Spark's round(x) is round(x, 0): a DECIMAL drops its scale.
         if let Expr::Function(function) = expression {
             if function.name.to_string().eq_ignore_ascii_case("round") && function.over.is_none() {

@@ -15,6 +15,9 @@ pub(crate) fn rewrite_time_windows(sql: &str) -> Option<String> {
     let mut rewriter = TimeWindowRewriter::default();
     let _ = statements.visit(&mut rewriter);
     rewriter.changed |= sessions.changed;
+    let mut plain = PlainWindowRewriter { changed: false };
+    let _ = statements.visit(&mut plain);
+    rewriter.changed |= plain.changed;
     rewriter.changed.then(|| {
         statements
             .iter()
@@ -22,6 +25,57 @@ pub(crate) fn rewrite_time_windows(sql: &str) -> Option<String> {
             .collect::<Vec<_>>()
             .join("; ")
     })
+}
+
+/// `SELECT window(ts, '5 minutes')` outside GROUP BY: the row's (first)
+/// window, named `window` as Spark does.
+struct PlainWindowRewriter {
+    changed: bool,
+}
+
+impl VisitorMut for PlainWindowRewriter {
+    type Break = ();
+
+    fn post_visit_select(&mut self, select: &mut Select) -> ControlFlow<Self::Break> {
+        if !matches!(&select.group_by, GroupByExpr::Expressions(e, _) if e.is_empty()) {
+            return ControlFlow::Continue(());
+        }
+        for item in &mut select.projection {
+            let (expression, alias) = match item {
+                SelectItem::UnnamedExpr(expression) => (expression.clone(), None),
+                SelectItem::ExprWithAlias { expr, alias } => (expr.clone(), Some(alias.clone())),
+                _ => continue,
+            };
+            let Expr::Function(function) = &expression else {
+                continue;
+            };
+            if !function.name.to_string().eq_ignore_ascii_case("window") || function.over.is_some() {
+                continue;
+            }
+            let first = function_call(
+                "array_element",
+                FunctionArguments::List(FunctionArgumentList {
+                    duplicate_treatment: None,
+                    args: vec![
+                        FunctionArg::Unnamed(FunctionArgExpr::Expr(function_call(
+                            "spark_window_array",
+                            function.args.clone(),
+                        ))),
+                        FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(
+                            sqlparser::ast::Value::Number("1".into(), false).with_empty_span(),
+                        ))),
+                    ],
+                    clauses: vec![],
+                }),
+            );
+            *item = SelectItem::ExprWithAlias {
+                expr: first,
+                alias: alias.unwrap_or_else(|| Ident::with_quote('`', "window")),
+            };
+            self.changed = true;
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 struct SessionWindowRewriter {
