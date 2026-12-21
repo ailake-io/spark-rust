@@ -88,8 +88,10 @@ async fn connect_json_reader_infers_schema_for_json_lines_by_default() {
         .await;
     let _ = fs::remove_file(path);
     let batches = result.expect("JSON Lines reader should infer schema by default");
-    assert_eq!(batches[0].column(0).data_type(), &DataType::Utf8);
-    assert_eq!(batches[0].column(1).data_type(), &DataType::Int64);
+    // Spark's inference orders fields by name: age, name.
+    assert_eq!(batches[0].schema().field(0).name(), "age");
+    assert_eq!(batches[0].column(0).data_type(), &DataType::Int64);
+    assert_eq!(batches[0].column(1).data_type(), &DataType::Utf8);
 }
 
 #[tokio::test]
