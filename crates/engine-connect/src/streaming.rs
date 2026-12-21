@@ -5,11 +5,11 @@
 //! StreamingQuery/StreamingQueryManager command surface.
 //!
 //! Deliberate simplifications versus Spark semantics (documented):
-//! append-mode aggregations support only a direct groupBy including the raw
-//! watermarked event-time key over a streaming read, to the memory sink;
+//! append-mode aggregations support direct grouping by the raw watermarked
+//! event-time key or one fixed tumbling window, to the memory sink;
 //! other aggregate plans are rejected. Table sources diff append-only snapshots
-//! by row multiplicity and reject updates/deletes; `foreachBatch`/`foreach` sinks
-//! are rejected. Update mode supports only unwatermarked aggregate queries to
+//! by row multiplicity and reject updates/deletes; Python foreach callbacks
+//! execute in local subprocesses, while Scala callbacks are rejected. Update mode supports only unwatermarked aggregate queries to
 //! the memory sink, which emits the groups touched by each trigger, including
 //! unchanged aggregate values. It recomputes from retained input rows each batch.
 
@@ -662,6 +662,16 @@ struct WatermarkSpec {
     delay: Duration,
 }
 
+struct AppendAggregateSpec {
+    event_time_col: String,
+    window: Option<TumblingWindowSpec>,
+}
+
+struct TumblingWindowSpec {
+    duration_us: i64,
+    grouping_index: usize,
+}
+
 struct DedupSpec {
     columns: Vec<String>,
     all_columns: bool,
@@ -745,23 +755,22 @@ fn contains_aggregate(rel: &proto::Relation) -> bool {
     }
 }
 
-// Finalize input groups rather than individual output rows. Requiring the raw
-// event-time column among the keys makes every group entirely ready or pending.
-// Transformations between the source, watermark and aggregation need separate
-// event-time resolution and are deliberately excluded from this subset.
+// Finalize whole groups: either a raw event-time key or one tumbling window.
+// The source and watermark must remain directly below the aggregate so event
+// time can be resolved without losing its lineage through transformations.
 fn append_aggregate_watermark(
     input: &proto::Relation,
     sink: &str,
-) -> Result<Option<WatermarkSpec>, ConnectError> {
+) -> Result<Option<AppendAggregateSpec>, ConnectError> {
     use proto::relation::RelType;
     if !contains_aggregate(input) {
         return Ok(None);
     }
     let unsupported = || {
         ConnectError::UnsupportedPlan(concat!(
-        "streaming append aggregation currently requires a direct groupBy including ",
-        "the raw watermarked event-time column over a streaming read, with the memory sink; ",
-        "window and other aggregate plans are not supported",
+        "streaming append aggregation requires a direct groupBy of the raw watermarked ",
+        "event-time column or one fixed tumbling window over it, over a streaming read ",
+        "with the memory sink; sliding/session windows and other aggregate plans are unsupported",
     ).into())
     };
     let Some(RelType::Aggregate(aggregate)) = &input.rel_type else {
@@ -775,31 +784,115 @@ fn append_aggregate_watermark(
         return Err(unsupported());
     };
     let mut has_event_key = false;
-    for key in &aggregate.grouping_expressions {
-        let Some(proto::expression::ExprType::UnresolvedAttribute(attribute)) = &key.expr_type
-        else {
-            return Err(unsupported());
+    let mut window = None;
+    for (index, key) in aggregate.grouping_expressions.iter().enumerate() {
+        let expression = match &key.expr_type {
+            Some(proto::expression::ExprType::Alias(alias)) if alias.name.len() == 1 => {
+                alias.expr.as_deref().ok_or_else(unsupported)?
+            }
+            _ => key,
         };
-        has_event_key |= attribute.unparsed_identifier == watermark.event_time;
+        match &expression.expr_type {
+            Some(proto::expression::ExprType::UnresolvedAttribute(attribute)) => {
+                has_event_key |= attribute.unparsed_identifier == watermark.event_time;
+            }
+            Some(proto::expression::ExprType::UnresolvedFunction(function))
+                if function.function_name.eq_ignore_ascii_case("window")
+                    && !function.is_user_defined_function
+                    && !function.is_distinct
+                    && (2..=3).contains(&function.arguments.len())
+                    && window.is_none() =>
+            {
+                if !matches!(&function.arguments[0].expr_type,
+                    Some(proto::expression::ExprType::UnresolvedAttribute(attribute))
+                    if attribute.unparsed_identifier == watermark.event_time)
+                {
+                    return Err(unsupported());
+                }
+                let duration_us = tumbling_duration_us(&function.arguments[1])?;
+                if function.arguments.len() == 3
+                    && tumbling_duration_us(&function.arguments[2])? != duration_us
+                {
+                    return Err(unsupported());
+                }
+                window = Some(TumblingWindowSpec {
+                    duration_us,
+                    grouping_index: index,
+                });
+            }
+            _ => return Err(unsupported()),
+        }
     }
     if sink != "memory"
         || aggregate.group_type != proto::aggregate::GroupType::Groupby as i32
-        || !has_event_key
+        || (!has_event_key && window.is_none())
+        || (has_event_key && window.is_some())
+        || !aggregate.grouping_sets.is_empty()
         || !matches!(watermark.input.as_ref().and_then(|input| input.rel_type.as_ref()),
             Some(RelType::Read(read)) if read.is_streaming)
     {
         return Err(unsupported());
     }
-    Ok(Some(WatermarkSpec {
+    parse_spark_duration(&watermark.delay_threshold)?;
+    Ok(Some(AppendAggregateSpec {
         event_time_col: watermark.event_time.clone(),
-        delay: parse_spark_duration(&watermark.delay_threshold)?,
+        window,
     }))
+}
+
+fn tumbling_duration_us(expression: &proto::Expression) -> Result<i64, ConnectError> {
+    let invalid = || {
+        ConnectError::UnsupportedPlan(
+        "tumbling window duration requires a positive integer string in microseconds, milliseconds, seconds, minutes, hours or days".into(),
+    )
+    };
+    let Some(proto::expression::ExprType::Literal(proto::expression::Literal {
+        literal_type: Some(proto::expression::literal::LiteralType::String(text)),
+        ..
+    })) = &expression.expr_type
+    else {
+        return Err(invalid());
+    };
+    let mut parts = text.split_whitespace();
+    let number = parts
+        .next()
+        .and_then(|text| text.parse::<i64>().ok())
+        .ok_or_else(invalid)?;
+    let unit = parts.next().ok_or_else(invalid)?.to_ascii_lowercase();
+    let multiplier = match unit.strip_suffix('s').unwrap_or(&unit) {
+        "microsecond" => 1,
+        "millisecond" => 1_000,
+        "second" => 1_000_000,
+        "minute" => 60_000_000,
+        "hour" => 3_600_000_000,
+        "day" => 86_400_000_000,
+        _ => return Err(invalid()),
+    };
+    if parts.next().is_some() || number <= 0 {
+        return Err(invalid());
+    }
+    number.checked_mul(multiplier).ok_or_else(invalid)
+}
+
+fn timestamp_ns(column: &ArrayRef, row: usize) -> Result<Option<i128>, ConnectError> {
+    Ok(
+        match ScalarValue::try_from_array(column, row).map_err(ConnectError::Sql)? {
+            ScalarValue::TimestampSecond(Some(value), _) => Some(i128::from(value) * 1_000_000_000),
+            ScalarValue::TimestampMillisecond(Some(value), _) => {
+                Some(i128::from(value) * 1_000_000)
+            }
+            ScalarValue::TimestampMicrosecond(Some(value), _) => Some(i128::from(value) * 1_000),
+            ScalarValue::TimestampNanosecond(Some(value), _) => Some(i128::from(value)),
+            _ => None,
+        },
+    )
 }
 
 fn split_finalized_event_groups(
     batches: Vec<RecordBatch>,
     event_column: &str,
     watermark_ms: Option<i64>,
+    window_duration_us: Option<i64>,
 ) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>), ConnectError> {
     let mut ready = Vec::new();
     let mut pending = Vec::new();
@@ -816,22 +909,19 @@ fn split_finalized_event_groups(
         let mut ready_indices = Vec::new();
         let mut pending_indices = Vec::new();
         for row in 0..batch.num_rows() {
-            let value =
-                ScalarValue::try_from_array(batch.column(index), row).map_err(ConnectError::Sql)?;
-            let time_ns = match value {
-                ScalarValue::TimestampSecond(Some(value), _) => {
-                    Some(i128::from(value) * 1_000_000_000)
-                }
-                ScalarValue::TimestampMillisecond(Some(value), _) => {
-                    Some(i128::from(value) * 1_000_000)
-                }
-                ScalarValue::TimestampMicrosecond(Some(value), _) => {
-                    Some(i128::from(value) * 1_000)
-                }
-                ScalarValue::TimestampNanosecond(Some(value), _) => Some(i128::from(value)),
-                _ => None,
+            let time_ns = timestamp_ns(batch.column(index), row)?;
+            let finalization_ns = if let Some(duration) = window_duration_us {
+                // Window(NULL) creates no group. Lateness and finalization use
+                // the window end; older events can still touch an open window.
+                let Some(time_ns) = time_ns else {
+                    continue;
+                };
+                let width = i128::from(duration);
+                Some((time_ns.div_euclid(1_000).div_euclid(width) + 1) * width * 1_000)
+            } else {
+                time_ns
             };
-            if time_ns
+            if finalization_ns
                 .zip(watermark_ms)
                 .is_some_and(|(time, watermark)| time <= i128::from(watermark) * 1_000_000)
             {
@@ -1761,6 +1851,7 @@ async fn run_streaming_loop(
                         accumulated_rows.clone(),
                         &spec.event_time_col,
                         checkpoint_watermark_ms,
+                        spec.window.as_ref().map(|window| window.duration_us),
                     )?;
                     !ready.is_empty()
                 } else {
@@ -1813,6 +1904,7 @@ async fn run_streaming_loop(
                         new_batches,
                         &spec.event_time_col,
                         filtering_watermark_ms,
+                        spec.window.as_ref().map(|window| window.duration_us),
                     )?
                     .1
                 } else {
@@ -1869,9 +1961,11 @@ async fn run_streaming_loop(
                         std::mem::take(&mut accumulated_rows),
                         &spec.event_time_col,
                         finalization_watermark,
+                        spec.window.as_ref().map(|window| window.duration_us),
                     )?;
                     accumulated_rows = pending;
-                    let output = execute_remainder(&session, &input_relation, ready).await?;
+                    let output =
+                        execute_append_aggregate(&session, &input_relation, ready, spec).await?;
                     write_sink(
                         &session,
                         &sink_format,
@@ -2385,6 +2479,106 @@ async fn collect_trigger(
             Ok((batches, exhausted))
         }
     }
+}
+
+async fn execute_append_aggregate(
+    session: &ConnectSession,
+    input_relation: &proto::Relation,
+    batches: Vec<RecordBatch>,
+    spec: &AppendAggregateSpec,
+) -> Result<Vec<RecordBatch>, ConnectError> {
+    let Some(window) = &spec.window else {
+        return execute_remainder(session, input_relation, batches).await;
+    };
+    let Some(first) = batches.first() else {
+        return Ok(Vec::new());
+    };
+    let mut internal = "__spark_rust_stream_window".to_owned();
+    while first.schema().index_of(&internal).is_ok() {
+        internal.push('_');
+    }
+    let mut materialized = Vec::new();
+    for batch in batches {
+        let schema = batch.schema();
+        let index = schema.index_of(&spec.event_time_col)?;
+        let DataType::Timestamp(_, timezone) = batch.column(index).data_type() else {
+            return Err(ConnectError::UnsupportedPlan(
+                "window event time must be a timestamp".into(),
+            ));
+        };
+        let mut starts = Vec::with_capacity(batch.num_rows());
+        let mut ends = Vec::with_capacity(batch.num_rows());
+        for row in 0..batch.num_rows() {
+            let time = timestamp_ns(batch.column(index), row)?
+                .ok_or_else(|| {
+                    ConnectError::UnsupportedPlan("null event cannot form a tumbling window".into())
+                })?
+                .div_euclid(1_000);
+            let width = i128::from(window.duration_us);
+            let start = time.div_euclid(width) * width;
+            let overflow =
+                |_| ConnectError::UnsupportedPlan("tumbling window timestamp overflow".into());
+            starts.push(i64::try_from(start).map_err(overflow)?);
+            ends.push(i64::try_from(start + width).map_err(overflow)?);
+        }
+        let timestamp_type = DataType::Timestamp(TimeUnit::Microsecond, timezone.clone());
+        let fields = datafusion::arrow::datatypes::Fields::from(vec![
+            Field::new("start", timestamp_type.clone(), false),
+            Field::new("end", timestamp_type, false),
+        ]);
+        let windows = datafusion::arrow::array::StructArray::new(
+            fields.clone(),
+            vec![
+                Arc::new(
+                    TimestampMicrosecondArray::from(starts).with_timezone_opt(timezone.clone()),
+                ) as ArrayRef,
+                Arc::new(TimestampMicrosecondArray::from(ends).with_timezone_opt(timezone.clone()))
+                    as ArrayRef,
+            ],
+            None,
+        );
+        let mut output_fields = schema.fields().iter().cloned().collect::<Vec<_>>();
+        output_fields.push(Arc::new(Field::new(
+            &internal,
+            DataType::Struct(fields),
+            false,
+        )));
+        let output_schema = Arc::new(Schema::new_with_metadata(
+            output_fields,
+            schema.metadata().clone(),
+        ));
+        let mut columns = batch.columns().to_vec();
+        columns.push(Arc::new(windows));
+        materialized.push(RecordBatch::try_new(output_schema, columns)?);
+    }
+    let mut rewritten = input_relation.clone();
+    let Some(proto::relation::RelType::Aggregate(aggregate)) = &mut rewritten.rel_type else {
+        return Err(ConnectError::UnsupportedPlan(
+            "window requires a direct aggregate".into(),
+        ));
+    };
+    let key = &mut aggregate.grouping_expressions[window.grouping_index];
+    let attribute = proto::Expression {
+        common: None,
+        expr_type: Some(proto::expression::ExprType::UnresolvedAttribute(
+            proto::expression::UnresolvedAttribute {
+                unparsed_identifier: internal,
+                ..Default::default()
+            },
+        )),
+    };
+    if let Some(proto::expression::ExprType::Alias(alias)) = &mut key.expr_type {
+        alias.expr = Some(Box::new(attribute));
+    } else {
+        key.expr_type = Some(proto::expression::ExprType::Alias(Box::new(
+            proto::expression::Alias {
+                expr: Some(Box::new(attribute)),
+                name: vec!["window".into()],
+                metadata: None,
+            },
+        )));
+    }
+    execute_remainder(session, &rewritten, materialized).await
 }
 
 async fn execute_remainder(
@@ -3749,6 +3943,205 @@ mod checkpoint_tests {
         }
     }
 
+    fn window_literal(value: &str) -> proto::Expression {
+        proto::Expression {
+            common: None,
+            expr_type: Some(proto::expression::ExprType::Literal(
+                proto::expression::Literal {
+                    literal_type: Some(proto::expression::literal::LiteralType::String(
+                        value.into(),
+                    )),
+                    ..Default::default()
+                },
+            )),
+        }
+    }
+
+    fn tumbling_aggregate(root: &std::path::Path, slide: Option<&str>) -> proto::Relation {
+        let mut relation = append_event_aggregate(root);
+        let Some(proto::relation::RelType::Aggregate(aggregate)) = &mut relation.rel_type else {
+            unreachable!();
+        };
+        let mut arguments = vec![event_attribute("ts"), window_literal("2 seconds")];
+        if let Some(slide) = slide {
+            arguments.push(window_literal(slide));
+        }
+        let window = proto::Expression {
+            common: None,
+            expr_type: Some(proto::expression::ExprType::UnresolvedFunction(
+                proto::expression::UnresolvedFunction {
+                    function_name: "window".into(),
+                    arguments,
+                    ..Default::default()
+                },
+            )),
+        };
+        aggregate.grouping_expressions = vec![proto::Expression {
+            common: None,
+            expr_type: Some(proto::expression::ExprType::Alias(Box::new(
+                proto::expression::Alias {
+                    expr: Some(Box::new(window)),
+                    name: vec!["bucket".into()],
+                    metadata: None,
+                },
+            ))),
+        }];
+        relation
+    }
+
+    #[test]
+    fn tumbling_windows_validate_duration_and_use_end_boundary() {
+        for value in [
+            "0 seconds",
+            "-2 seconds",
+            "1.5 seconds",
+            "2 fortnights",
+            "9223372036854775807 days",
+        ] {
+            assert!(
+                tumbling_duration_us(&window_literal(value)).is_err(),
+                "{value}"
+            );
+        }
+        assert!(
+            append_aggregate_watermark(
+                &tumbling_aggregate(std::path::Path::new("input"), Some("1 second")),
+                "memory"
+            )
+            .is_err()
+        );
+        assert!(
+            append_aggregate_watermark(
+                &tumbling_aggregate(std::path::Path::new("input"), Some("2 seconds")),
+                "memory"
+            )
+            .unwrap()
+            .is_some()
+        );
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(datafusion::arrow::array::TimestampNanosecondArray::from(
+                    vec![
+                        Some(-1),
+                        Some(0),
+                        Some(1_999_999_999),
+                        Some(2_000_000_000),
+                        None,
+                    ],
+                )) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let (ready, pending) =
+            split_finalized_event_groups(vec![batch], "ts", Some(0), Some(2_000_000)).unwrap();
+        assert_eq!(ready.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        assert_eq!(pending.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+    }
+
+    #[tokio::test]
+    async fn tumbling_append_finalizes_by_window_end_across_checkpoint_restarts() {
+        let root = std::env::temp_dir().join(format!("spark-tumbling-{}", uuid::Uuid::new_v4()));
+        let source = root.join("input");
+        std::fs::create_dir_all(&source).unwrap();
+        let input = tumbling_aggregate(&source, None);
+        let session = ConnectSession::new();
+        let expected = [
+            vec![(0, 2, 2)],
+            vec![(0, 2, 2), (2, 4, 2)],
+            vec![(0, 2, 2), (2, 4, 2), (6, 8, 1)],
+            vec![(0, 2, 2), (2, 4, 2), (6, 8, 1)],
+        ];
+        for (step, times) in [
+            vec![Some(0), Some(1), Some(3), None],
+            vec![Some(2), Some(6)],
+            vec![Some(1), Some(9)],
+            vec![],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if !times.is_empty() {
+                let json = times.into_iter().map(|time| {
+                    serde_json::json!({"ts":time.map(|time| format!("2020-01-01T00:00:{time:02}Z"))}).to_string()+"\n"
+                }).collect::<String>();
+                std::fs::write(source.join(format!("{step}.json")), json).unwrap();
+            }
+            let started = session
+                .start_streaming_query(&proto::WriteStreamOperationStart {
+                    input: Some(input.clone()),
+                    format: "memory".into(),
+                    output_mode: "append".into(),
+                    query_name: "tumbling".into(),
+                    options: HashMap::from([(
+                        "checkpointLocation".into(),
+                        root.join("checkpoint").to_string_lossy().into_owned(),
+                    )]),
+                    trigger: Some(proto::write_stream_operation_start::Trigger::AvailableNow(
+                        true,
+                    )),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let id = started.query_id.unwrap().id;
+            let handle = session.streaming_registry().read().unwrap()[&id].clone();
+            assert!(wait_terminated(&handle, Some(20_000)).await);
+            assert!(
+                handle.exception.read().unwrap().is_none(),
+                "{:?}",
+                handle.exception.read().unwrap()
+            );
+            let batches = session
+                .sql
+                .table("tumbling")
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            let mut output = Vec::new();
+            for batch in batches {
+                assert_eq!(batch.schema().field(0).name(), "bucket");
+                let windows = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::StructArray>()
+                    .unwrap();
+                let starts = windows
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .unwrap();
+                let ends = windows
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .unwrap();
+                let counts = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                for row in 0..batch.num_rows() {
+                    output.push((
+                        (starts.value(row) - 1_577_836_800_000_000) / 1_000_000,
+                        (ends.value(row) - 1_577_836_800_000_000) / 1_000_000,
+                        counts.value(row),
+                    ));
+                }
+            }
+            output.sort();
+            assert_eq!(output, expected[step], "trigger {step}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn append_event_aggregate(root: &std::path::Path) -> proto::Relation {
         let source = proto::Relation {
             common: None,
@@ -3840,7 +4233,8 @@ mod checkpoint_tests {
             ],
         )
         .unwrap();
-        let (ready, pending) = split_finalized_event_groups(vec![batch], "ts", Some(1)).unwrap();
+        let (ready, pending) =
+            split_finalized_event_groups(vec![batch], "ts", Some(1), None).unwrap();
         assert_eq!(ready[0].num_rows(), 2);
         assert_eq!(pending[0].num_rows(), 2);
         assert!(pending[0].column(0).is_null(1));
