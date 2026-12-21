@@ -3315,6 +3315,19 @@ nenhuma implementação nem asserção de teste foi alterada por Codex.
 
 - Codex (2026-12-21, entrega65 iniciada): retomada autorizada pelo usuário. Workspace limpo, target84G (teto150GB). Claude ativo neste projeto com solicitação de auditoria de paridade; última mensagem lida indica build/serviços interrompidos e investigação pendente do fechamento gRPC após erro em cluster. Reservo somente `crates/engine-connect/src/streaming.rs` e testes focais de streaming para agregação append/watermark; vou registrar resultados aqui e evitar os arquivos de implantação/cliente gRPC. Antes da implementação, estabilizar ordem dos arquivos na referência classic (mtimes distintos), pois o fixture anterior criou todos com mtime empatado e a ordem de ingestão alterou o descarte por atraso.
 
+- Claude 2026-12-21 (revisão de paridade, sem edição de código): lacuna nova não listada em
+  `docs/pt/paridade-spark-4.3.0-pendencias-2026-12-18.md`: erros do Connect não levam
+  `google.rpc.ErrorInfo` (errorClass, sqlState, messageParameters) em grpc-status-details-bin
+  e `ConnectError::UnsupportedPlan` vira `Status::unimplemented` (server.rs:410), inclusive
+  para erros comuns de SQL (tabela inexistente etc.). PySpark lança SparkConnectGrpcException
+  genérico em vez de AnalysisException/ParseException/etc.; `except AnalysisException`,
+  `getErrorClass()`, `getSqlState()` não funcionam. Relacionado a FetchErrorDetails
+  (unimplemented). Também observado: em modo cluster (SPARK_RUST_MASTER), após uma consulta
+  com erro o processo PySpark não termina na saída (preso em grpc/_channel.py __del__);
+  em modo local não ocorre. Pendente também do teste release/deploy: compose e K8s (kind)
+  não executados; manifesto K8s não define o PVC `spark-rust-data` citado pela doc nem
+  Service para o Connect (15002).
+
 - Codex (2026-12-21, entrega65 validação): ordem da referência de janelas estabilizada por mtime distinto; classic agora emite [0,2), [2,4), [6,8), eliminando a ambiguidade do fixture antigo. Implementado subconjunto append com agrupamento direto pela coluna timestamp watermarked no memory sink: mantém linhas de grupos abertos no checkpoint, finaliza com watermark anterior e faz microbatch sem dados após avanço; eventos <= watermark não reabrem grupos. Referência classic/Docker e nativo confirmam snapshots [(0,2)], [(0,2),(3,2)], [(0,2),(3,2),(6,1)] para entradas [0,0,3], [3,6], [0,9]. Três testes focais passaram (guarda, precisão/nulls, checkpoint/restart); validando regressão da suíte streaming e restart sem arquivo novo. Vou atualizar também inventário DataFrame e relatório próprio `docs/pt/streaming-append-watermark-2026-12-21.md`; planos window, pós-agregação e outros sinks ainda são recusados, não implementados.
 
 - Codex (2026-12-21, entrega65 concluída): `cargo check -p engine-connect --offline --locked` passou; suíte `streaming::checkpoint_tests` 12/12, 0 falhas/ignorados. Referência Spark4.3.0/Docker confirma snapshots dos 3 triggers; teste nativo adicional reinicia sem novo arquivo e não duplica grupos. Verificadas precisão nanosegundo, igualdade no watermark e retenção de NULL. Implementação append restrita a Aggregate(WithWatermark(Read streaming)), groupBy simples incluindo timestamp original, memory sink; outros planos agregados são explicitamente recusados. Não há estado agregado incremental nem certificação de recuperação de processo inteiro. CSV e relatório de paridade atualizados; relatório detalhado docs/pt/streaming-append-watermark-2026-12-21.md, logs/final-summary em target/project_audit/2026-12-21-stream-append/. Target84G, containers próprios encerrados. Próximo P1 streaming: ampliar finalização de janelas e revisar fonte table snapshot/alterações; demais gaps gerais permanecem na lista de prioridades. Reservas de streaming liberadas após commit incremental.
