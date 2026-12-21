@@ -1,0 +1,130 @@
+use engine_graph::{Edge, EdgeRDD, Graph, GraphError, PartitionStrategy};
+use std::collections::BTreeMap;
+
+const REFERENCE: &str = include_str!("fixtures/graphx_partitions_4_3_0.csv");
+
+fn strategy(name: &str) -> PartitionStrategy {
+    match name {
+        "EdgePartition1D" => PartitionStrategy::EdgePartition1D,
+        "EdgePartition2D" => PartitionStrategy::EdgePartition2D,
+        "RandomVertexCut" => PartitionStrategy::RandomVertexCut,
+        "CanonicalRandomVertexCut" => PartitionStrategy::CanonicalRandomVertexCut,
+        _ => panic!("unknown reference strategy {name}"),
+    }
+}
+
+fn reference_rows() -> impl Iterator<Item = (&'static str, i64, i64, usize, i32)> {
+    REFERENCE.lines().skip(1).map(|line| {
+        let columns = line.split(',').collect::<Vec<_>>();
+        assert_eq!(columns.len(), 5);
+        (
+            columns[0],
+            columns[1].parse().unwrap(),
+            columns[2].parse().unwrap(),
+            columns[3].parse().unwrap(),
+            columns[4].parse().unwrap(),
+        )
+    })
+}
+
+#[test]
+fn all_four_strategies_match_spark_4_3_reference() {
+    let mut count = 0;
+    let mut negative = 0;
+    for (name, src, dst, partitions, expected) in reference_rows() {
+        assert_eq!(
+            strategy(name).get_partition(src, dst, partitions),
+            expected,
+            "{name} src={src} dst={dst} partitions={partitions}"
+        );
+        negative += usize::from(expected < 0);
+        count += 1;
+    }
+    assert_eq!(count, 12_672);
+    assert!(
+        negative > 0,
+        "retain Java's signed-absolute-value edge cases"
+    );
+}
+
+#[test]
+fn graph_and_edge_rdd_move_each_edge_to_the_reference_partition() {
+    let vertices = [-100, 0, 1, 2, 3, 10, 100, 999].map(|id| (id, id));
+    let edges = [
+        (0, 1),
+        (1, 0),
+        (2, 3),
+        (3, 2),
+        (-100, 100),
+        (100, -100),
+        (10, 0),
+        (0, 10),
+        (1, 1),
+        (0, 1),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(id, (src, dst))| Edge::new(src, dst, id))
+    .collect::<Vec<_>>();
+    let graph = Graph::try_new(vertices, edges.clone()).unwrap();
+    let oracle = reference_rows()
+        .filter(|row| row.3 == 7)
+        .map(|(name, src, dst, _, expected)| ((name, src, dst), expected))
+        .collect::<BTreeMap<_, _>>();
+    for name in [
+        "EdgePartition1D",
+        "EdgePartition2D",
+        "RandomVertexCut",
+        "CanonicalRandomVertexCut",
+    ] {
+        let partitioned = graph.partition_by(strategy(name), 7).unwrap();
+        let edge_rdd = EdgeRDD::from_partitioned(&partitioned);
+        let mut observed = Vec::new();
+        for (partition_id, partition) in partitioned.partitions().iter().enumerate() {
+            assert_eq!(edge_rdd.partitions()[partition_id], partition.edges());
+            for edge in partition.edges() {
+                assert_eq!(
+                    partition_id as i32,
+                    oracle[&(name, edge.src_id, edge.dst_id)]
+                );
+                assert!(partition.vertices().contains_key(&edge.src_id));
+                assert!(partition.vertices().contains_key(&edge.dst_id));
+                observed.push(edge.attr);
+            }
+        }
+        observed.sort();
+        assert_eq!(
+            observed,
+            (0..edges.len()).collect::<Vec<_>>(),
+            "each occurrence preserved for {name}"
+        );
+        assert!(
+            !partitioned.vertex_replicas(999).is_empty(),
+            "isolated vertex preserved"
+        );
+    }
+}
+
+#[test]
+fn corrected_1d_formula_and_invalid_assignment_are_explicit() {
+    // The previous 48271/mod-Int.MaxValue formula returned 1 here; Spark returns 2.
+    assert_eq!(PartitionStrategy::EdgePartition1D.edge_partition(1, 5), 2);
+    let graph =
+        Graph::try_new([(i64::MIN, ()), (0, ())], vec![Edge::new(i64::MIN, 0, ())]).unwrap();
+    assert!(matches!(
+        graph.partition_by(PartitionStrategy::EdgePartition1D, 3),
+        Err(GraphError::InvalidPartitionAssignment { index: -2 })
+    ));
+    assert!(matches!(
+        EdgeRDD::from_graph(&graph, 3),
+        Err(GraphError::InvalidPartitionAssignment { index: -2 })
+    ));
+    assert!(matches!(
+        graph.partition_by(PartitionStrategy::EdgePartition1D, 0),
+        Err(GraphError::InvalidPartitionCount)
+    ));
+    assert!(matches!(
+        graph.partition_by(PartitionStrategy::EdgePartition1D, i32::MAX as usize + 1),
+        Err(GraphError::InvalidPartitionCount)
+    ));
+}

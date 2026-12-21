@@ -2,8 +2,10 @@
 //!
 //! This crate provides deterministic, single-process graph construction and
 //! common graph operators without JNI or a JVM. It does not implement GraphX's
-//! distributed RDD execution, partition strategies, checkpointing, serializers,
+//! distributed RDD execution or data placement, Spark checkpointing/serializers,
 //! GraphX message scheduling, or Spark persistence and error compatibility.
+//! The four edge-assignment strategies are implemented natively and checked
+//! against Spark 4.3.0; partition contents and replicas remain local.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -73,25 +75,118 @@ pub struct Graph<V, E> {
     cached: bool,
 }
 
-/// GraphX partition strategies. Only `EdgePartition1D` is implemented;
-/// its edge assignment matches Spark's formula exactly (verified
-/// against Spark 4.3.0): `abs(((srcId * 48271) % 2147483647) % numParts)`
-/// with Java truncating-modulo semantics.
+/// Spark 4.3.0 GraphX edge partition strategies, implemented in Rust.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PartitionStrategy {
     EdgePartition1D,
+    EdgePartition2D,
+    RandomVertexCut,
+    CanonicalRandomVertexCut,
 }
 
 impl PartitionStrategy {
-    /// Partition index of an edge under this strategy.
+    /// Source-only convenience retained for the original EdgePartition1D API.
+    /// Other strategies need both endpoints; use `get_partition` for them.
     pub fn edge_partition(&self, src_id: VertexId, num_partitions: usize) -> usize {
+        assert_eq!(
+            *self,
+            Self::EdgePartition1D,
+            "use get_partition with both endpoints"
+        );
+        usize::try_from(self.get_partition(src_id, 0, num_partitions))
+            .expect("Spark's partition strategy returned a negative index")
+    }
+
+    /// The signed result of Spark GraphX `getPartition(src, dst, numParts)`.
+    /// Java's wrapping multiplication/absolute value and Scala tuple hashing
+    /// are preserved, including negative results for Long.MIN_VALUE edges.
+    /// Graph::partition_by rejects invalid assignments rather than indexing
+    /// a vector with a negative partition id.
+    pub fn get_partition(&self, src_id: VertexId, dst_id: VertexId, num_partitions: usize) -> i32 {
+        assert!(
+            num_partitions > 0 && num_partitions <= i32::MAX as usize,
+            "partition count must fit a positive Spark Int"
+        );
+        const MIXING_PRIME: i64 = 1_125_899_906_842_597;
+        let n = num_partitions as i32;
+        let source = src_id.wrapping_mul(MIXING_PRIME).wrapping_abs();
+        let destination = dst_id.wrapping_mul(MIXING_PRIME).wrapping_abs();
         match self {
-            PartitionStrategy::EdgePartition1D => {
-                let hashed = src_id.wrapping_mul(48271) % 2147483647;
-                (hashed % num_partitions as i64).unsigned_abs() as usize
+            Self::EdgePartition1D => (source % i64::from(n)) as i32,
+            Self::EdgePartition2D => {
+                let columns = f64::from(n).sqrt().ceil() as i32;
+                if columns.wrapping_mul(columns) == n {
+                    let col = (source % i64::from(columns)) as i32;
+                    let row = (destination % i64::from(columns)) as i32;
+                    col.wrapping_mul(columns).wrapping_add(row) % n
+                } else {
+                    let rows = n.wrapping_add(columns).wrapping_sub(1) / columns;
+                    let final_column_rows = n.wrapping_sub(rows.wrapping_mul(columns - 1));
+                    let col = ((source % i64::from(n)) / i64::from(rows)) as i32;
+                    let height = if col < columns - 1 {
+                        rows
+                    } else {
+                        final_column_rows
+                    };
+                    let row = (destination % i64::from(height)) as i32;
+                    col.wrapping_mul(rows).wrapping_add(row)
+                }
+            }
+            Self::RandomVertexCut => scala_long_pair_hash(src_id, dst_id).wrapping_abs() % n,
+            Self::CanonicalRandomVertexCut => {
+                let (low, high) = if src_id < dst_id {
+                    (src_id, dst_id)
+                } else {
+                    (dst_id, src_id)
+                };
+                scala_long_pair_hash(low, high).wrapping_abs() % n
             }
         }
     }
+}
+
+// Scala 2.13 Tuple2[Long, Long].hashCode, using its universal numeric
+// hashing and product seed. This is a non-cryptographic partitioning hash.
+fn scala_long_pair_hash(left: i64, right: i64) -> i32 {
+    fn long_hash(value: i64) -> u32 {
+        if i64::from(value as i32) == value {
+            value as u32
+        } else {
+            (value as u64 ^ (value as u64 >> 32)) as u32
+        }
+    }
+    fn mix(hash: u32, value: u32) -> u32 {
+        let value = value
+            .wrapping_mul(0xcc9e2d51)
+            .rotate_left(15)
+            .wrapping_mul(0x1b873593);
+        (hash ^ value)
+            .rotate_left(13)
+            .wrapping_mul(5)
+            .wrapping_add(0xe6546b64)
+    }
+    let mut hash = mix(
+        mix((-116_390_334_i32) as u32, long_hash(left)),
+        long_hash(right),
+    ) ^ 2;
+    hash ^= hash >> 16;
+    hash = hash.wrapping_mul(0x85ebca6b);
+    hash ^= hash >> 13;
+    hash = hash.wrapping_mul(0xc2b2ae35);
+    (hash ^ (hash >> 16)) as i32
+}
+
+fn checked_edge_partition(
+    strategy: PartitionStrategy,
+    src: VertexId,
+    dst: VertexId,
+    partitions: usize,
+) -> Result<usize, GraphError> {
+    let index = strategy.get_partition(src, dst, partitions);
+    usize::try_from(index)
+        .ok()
+        .filter(|index| *index < partitions)
+        .ok_or(GraphError::InvalidPartitionAssignment { index })
 }
 
 /// One edge partition of a vertex-cut graph: edges assigned to this
@@ -154,6 +249,7 @@ pub enum GraphError {
     InvalidTolerance,
     InvalidGeneratorSize,
     InvalidPartitionCount,
+    InvalidPartitionAssignment { index: i32 },
     Persistence(String),
 }
 
@@ -171,8 +267,12 @@ impl fmt::Display for GraphError {
             Self::InvalidTolerance => write!(f, "tolerance must be finite and non-negative"),
             Self::InvalidGeneratorSize => write!(f, "graph generator dimensions are invalid"),
             Self::InvalidPartitionCount => {
-                write!(f, "graph partition count must be greater than zero")
+                write!(f, "graph partition count must be in 1..=Int.MaxValue")
             }
+            Self::InvalidPartitionAssignment { index } => write!(
+                f,
+                "Spark partition strategy produced invalid partition index {index}"
+            ),
             Self::Persistence(detail) => write!(f, "graph checkpoint failed: {detail}"),
         }
     }
@@ -224,10 +324,9 @@ impl<V, E> Graph<V, E> {
     }
 
     /// Split into edge partitions under `strategy`. Edges are assigned
-    /// by source vertex (Spark `EdgePartition1D` semantics, verified
-    /// against Spark 4.3.0); each partition replicates the endpoint
-    /// vertices of its edges, and isolated vertices are placed by the
-    /// same hash of their own id.
+    /// by the Spark GraphX strategy applied to both endpoints. Each partition
+    /// replicates endpoint vertices. Isolated vertices retain the local
+    /// source-hash placement; this is not Spark VertexRDD partitioning.
     pub fn partition_by(
         &self,
         strategy: PartitionStrategy,
@@ -237,7 +336,7 @@ impl<V, E> Graph<V, E> {
         V: Clone,
         E: Clone,
     {
-        if num_partitions == 0 {
+        if num_partitions == 0 || num_partitions > i32::MAX as usize {
             return Err(GraphError::InvalidPartitionCount);
         }
         let mut partitions: Vec<GraphPartition<V, E>> = (0..num_partitions)
@@ -247,7 +346,7 @@ impl<V, E> Graph<V, E> {
             })
             .collect();
         for edge in &self.edges {
-            let index = strategy.edge_partition(edge.src_id, num_partitions);
+            let index = checked_edge_partition(strategy, edge.src_id, edge.dst_id, num_partitions)?;
             partitions[index].edges.push(edge.clone());
             for vertex_id in [edge.src_id, edge.dst_id] {
                 partitions[index]
@@ -260,7 +359,12 @@ impl<V, E> Graph<V, E> {
                 .iter()
                 .any(|partition| partition.vertices.contains_key(vertex_id));
             if !replicated {
-                let index = strategy.edge_partition(*vertex_id, num_partitions);
+                let index = checked_edge_partition(
+                    PartitionStrategy::EdgePartition1D,
+                    *vertex_id,
+                    *vertex_id,
+                    num_partitions,
+                )?;
                 partitions[index].vertices.insert(*vertex_id, attr.clone());
             }
         }
@@ -1119,8 +1223,8 @@ impl<V: Clone> Graph<V, f64> {
 
 /// Local `VertexRDD` representation: the graph's vertex attributes as a
 /// partitioned-by-id collection (Spark GraphX `VertexRDD` analogue).
-/// Values are materialized locally; there is no RDD lineage or
-/// partition-level recomputation.
+/// Values use local lazy thunk lineage and cache memoization; there is no
+/// distributed Spark RDD scheduler or task-level recovery.
 pub struct VertexRDD<V> {
     compute: std::rc::Rc<dyn Fn() -> BTreeMap<VertexId, V>>,
     memo: std::cell::RefCell<Option<BTreeMap<VertexId, V>>>,
@@ -1422,13 +1526,13 @@ impl<E> EdgeRDD<E> {
     where
         E: Clone,
     {
-        if num_partitions == 0 {
+        if num_partitions == 0 || num_partitions > i32::MAX as usize {
             return Err(GraphError::InvalidPartitionCount);
         }
         let strategy = PartitionStrategy::EdgePartition1D;
         let mut partitions: Vec<Vec<Edge<E>>> = vec![Vec::new(); num_partitions];
         for edge in graph.edges() {
-            let index = strategy.edge_partition(edge.src_id, num_partitions);
+            let index = checked_edge_partition(strategy, edge.src_id, edge.dst_id, num_partitions)?;
             partitions[index].push(edge.clone());
         }
         Ok(Self {
