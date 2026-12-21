@@ -77,6 +77,7 @@ mod spark_extract_value;
 mod lambda_reindex;
 mod case_idents;
 mod scalar_subquery_fallback;
+mod session_window;
 mod sliding_fallback;
 mod spark_decimal_arith;
 mod spark_pivot;
@@ -17925,6 +17926,7 @@ impl NativeSession {
                 .with_analyzer_rule(Arc::new(
                     scalar_subquery_fallback::ScalarSubqueryFallbackRule,
                 ))
+                .with_analyzer_rule(Arc::new(session_window::SessionWindowRule))
                 .with_physical_optimizer_rule(Arc::new(lambda_reindex::LambdaReindexRule)),
         )
         .build();
@@ -18150,6 +18152,9 @@ impl NativeSession {
             spark_avro::FromAvroFunction::with_default_mode(
                 options.avro_datetime_rebase_mode_in_read,
             ),
+        ));
+        context.register_udf(ScalarUDF::new_from_impl(
+            session_window::SessionWindowFunction::new(),
         ));
         context
             .register_expr_planner(Arc::new(spark_overflow::StringArithmeticPlanner))

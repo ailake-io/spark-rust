@@ -13219,11 +13219,16 @@ fn spark_auto_name(expression: &proto::Expression) -> Option<String> {
                 .or_else(|| spark_sql_text(&function.arguments[1]))?;
             Some(format!("extract({field} FROM {source})"))
         }
-        // Spark names a time window column `window`.
+        // Spark names a time window column `window` / `session_window`.
         ExprType::UnresolvedFunction(function)
             if function.function_name.eq_ignore_ascii_case("window") =>
         {
             Some("window".into())
+        }
+        ExprType::UnresolvedFunction(function)
+            if function.function_name.eq_ignore_ascii_case("session_window") =>
+        {
+            Some("session_window".into())
         }
         _ => {
             let text = spark_sql_text(expression)?;
@@ -15493,8 +15498,22 @@ fn plan_struct_generator(
                     "stack requires a literal row count".into(),
                 ));
             };
-            let rows = rows.to_string().parse::<usize>().unwrap_or(0).max(1);
             let values = &args[1..];
+            let rows = match rows.to_string().parse::<i64>() {
+                Ok(rows) if rows > 0 => rows as usize,
+                _ => {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] stack requires a positive integer row count".into(),
+                    ));
+                }
+            };
+            // Rows past the values are all NULL; bound such padding.
+            if rows > values.len().max(1) && rows > 10_000 {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "stack row count {rows} exceeds its {} values",
+                    values.len()
+                )));
+            }
             let columns = values.len().div_ceil(rows);
             let structs = (0..rows)
                 .map(|row| {
