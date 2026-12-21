@@ -690,8 +690,8 @@ mod failover_test {
         assert!(out[0].is_ok());
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
 
-        // A single output batch larger than the 8 MiB failover buffer is
-        // exposed immediately. A later scheduler error must not replay it.
+        // A batch larger than 8 MiB spills and remains private. Discard the
+        // failed attempt's rows and return only the new leader's result.
         let large_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed_large_attempts = Arc::clone(&large_attempts);
         let large_rows = (8 * 1024 * 1024) / std::mem::size_of::<i64>() + 1;
@@ -706,18 +706,21 @@ mod failover_test {
                 ])
                 .boxed()
             } else {
-                futures::stream::once(async {
-                    Ok(RecordBatch::new_empty(Arc::new(Schema::empty())))
-                })
-                .boxed()
+                futures::stream::once(async { Ok(large_int_batch(7, 3)) }).boxed()
             }
         };
         let out: Vec<_> = failover_stream("old".into(), true, large_attempt)
             .collect()
             .await;
-        assert_eq!(out.len(), 2);
-        assert_eq!(out[0].as_ref().unwrap().num_rows(), large_rows);
-        assert!(out[1].is_err());
-        assert_eq!(large_attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(out.len(), 1);
+        let successful = out[0].as_ref().unwrap();
+        assert_eq!(successful.num_rows(), 3);
+        let values = successful
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(values.values(), &[7, 7, 7]);
+        assert_eq!(large_attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }
