@@ -3870,7 +3870,7 @@ impl ConnectSession {
                         }),
                         source: Some(create.format),
                         save_type: Some(proto::write_operation::SaveType::Table(SaveTable {
-                            table_name: create.name,
+                            table_name: create.name.clone(),
                             save_method: TableSaveMethod::SaveAsTable as i32,
                         })),
                         mode: mode as i32,
@@ -3881,10 +3881,20 @@ impl ConnectSession {
                 )),
             };
             Box::pin(self.execute_command(&command)).await?;
+            if !create.properties.is_empty() {
+                self.update_table_properties(&create.name, |properties| {
+                    properties.extend(create.properties.clone());
+                    Ok(())
+                })
+                .await?;
+            }
             return Ok(self.sql.read_batches(
                 Arc::new(datafusion::arrow::datatypes::Schema::empty()),
                 vec![Vec::new()],
             )?);
+        }
+        if let Some(result) = self.try_catalog_sql(query).await? {
+            return Ok(result);
         }
         if let Some(created) =
             engine_platform::uc_catalog::try_create_external_table(&self.sql, query).await
@@ -4725,6 +4735,45 @@ impl ConnectSession {
                     ],
                 )?
             }
+            // Partitions are discovered from the table directory on each read.
+            CatType::RecoverPartitions(request) => {
+                self.resolve_table_only(&request.table_name, "Catalog.recoverPartitions")
+                    .await?;
+                empty()
+            }
+            CatType::DropGlobalTempView(request) => {
+                let key = request.view_name.to_lowercase();
+                let existed = {
+                    let mut registry = global_temp_view_registry().write().map_err(|_| {
+                        ConnectError::UnsupportedPlan(
+                            "global temporary view registry lock is poisoned".into(),
+                        )
+                    })?;
+                    let before = registry.plans.len();
+                    let mut freed = 0;
+                    registry.plans.retain(|(name, _, bytes)| {
+                        let keep = name.to_lowercase() != key;
+                        if !keep {
+                            freed += *bytes;
+                        }
+                        keep
+                    });
+                    registry.encoded_bytes = registry.encoded_bytes.saturating_sub(freed);
+                    registry.plans.len() != before
+                };
+                if existed {
+                    // ponytail: other sessions keep their registered copy until restart.
+                    self.sql
+                        .sql(&format!(
+                            "DROP VIEW IF EXISTS global_temp.{}",
+                            quote_sql_identifier(&key)
+                        ))
+                        .await?
+                        .collect()
+                        .await?;
+                }
+                boolean_value(existed)?
+            }
             CatType::DropTempView(request) => {
                 let key = request.view_name.to_lowercase();
                 let existed = self
@@ -5431,6 +5480,150 @@ impl ConnectSession {
             .cloned())
     }
 
+    async fn update_table_properties(
+        &self,
+        table_name: &str,
+        update: impl FnOnce(&mut std::collections::BTreeMap<String, String>) -> Result<(), ConnectError>,
+    ) -> Result<(), ConnectError> {
+        let mut table = self
+            .resolve_table_only(table_name, "ALTER TABLE ... SET TBLPROPERTIES")
+            .await?;
+        update(&mut table.properties)?;
+        self.update_catalog(|catalog| catalog.put(table))
+    }
+
+    /// Spark SQL catalog commands DataFusion does not know: SHOW TBLPROPERTIES /
+    /// CREATE TABLE / PARTITIONS / COLUMNS and ALTER TABLE [UN]SET TBLPROPERTIES.
+    async fn try_catalog_sql(&self, query: &str) -> Result<Option<NativeQuery>, ConnectError> {
+        let text = query.trim().trim_end_matches(';').trim();
+        let upper = text.to_ascii_uppercase();
+        let rest_after = |prefix: &str| -> Option<&str> {
+            upper
+                .starts_with(prefix)
+                .then(|| text[prefix.len()..].trim())
+        };
+        let table_word = |rest: &str| -> String {
+            rest.split(|c: char| c.is_whitespace() || c == '(')
+                .next()
+                .unwrap_or("")
+                .replace('`', "")
+        };
+        let rows = |columns: &[&str], rows: Vec<Vec<String>>| -> Result<NativeQuery, ConnectError> {
+            if columns.is_empty() {
+                return Ok(self.sql.read_batches(Arc::new(Schema::empty()), vec![Vec::new()])?);
+            }
+            let schema = Arc::new(Schema::new(
+                columns
+                    .iter()
+                    .map(|name| Field::new(*name, datafusion::arrow::datatypes::DataType::Utf8, false))
+                    .collect::<Vec<_>>(),
+            ));
+            let arrays = (0..columns.len())
+                .map(|index| {
+                    Arc::new(StringArray::from(
+                        rows.iter().map(|row| row[index].clone()).collect::<Vec<_>>(),
+                    )) as datafusion::arrow::array::ArrayRef
+                })
+                .collect::<Vec<_>>();
+            let batch = RecordBatch::try_new(Arc::clone(&schema), arrays)?;
+            Ok(self.sql.read_batches(schema, vec![vec![batch]])?)
+        };
+        if let Some(rest) = rest_after("SHOW TBLPROPERTIES ") {
+            let name = table_word(rest);
+            let table = self.resolve_table_only(&name, "SHOW TBLPROPERTIES").await?;
+            let wanted = rest.find('(').map(|open| {
+                parse_sql_properties(rest[open + 1..].trim_end().trim_end_matches(')'))
+            });
+            let listed = match wanted {
+                Some(keys) => keys
+                    .into_iter()
+                    .map(|(key, _)| {
+                        let value = table.properties.get(&key).cloned().unwrap_or_else(|| {
+                            format!(
+                                "Table {} does not have property: {key}",
+                                table.quoted_name().replace('`', "")
+                            )
+                        });
+                        vec![key, value]
+                    })
+                    .collect(),
+                None => table
+                    .properties
+                    .iter()
+                    .map(|(key, value)| vec![key.clone(), value.clone()])
+                    .collect(),
+            };
+            return rows(&["key", "value"], listed).map(Some);
+        }
+        if let Some(rest) = rest_after("SHOW CREATE TABLE ") {
+            let name = table_word(rest);
+            let table = self.resolve_table_only(&name, "SHOW CREATE TABLE").await?;
+            let schema = parse_spark_schema(&table.schema_ddl)?;
+            let statement = catalog::show_create_table(&table, &schema, &spark_type_name);
+            return rows(&["createtab_stmt"], vec![vec![statement]]).map(Some);
+        }
+        if let Some(rest) = rest_after("SHOW PARTITIONS ") {
+            let name = table_word(rest);
+            let table = self.resolve_table_only(&name, "SHOW PARTITIONS").await?;
+            if table.partition_columns.is_empty() {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "[INVALID_PARTITION_OPERATION.PARTITION_SCHEMA_IS_EMPTY] The partition command is invalid. Table {} is not partitioned.",
+                    table.quoted_name()
+                )));
+            }
+            let names = catalog::partition_names(&table)?;
+            return rows(&["partition"], names.into_iter().map(|n| vec![n]).collect()).map(Some);
+        }
+        let columns_rest = rest_after("SHOW COLUMNS IN ").or_else(|| rest_after("SHOW COLUMNS FROM "));
+        if let Some(rest) = columns_rest {
+            let mut words = rest.split_whitespace();
+            let mut name = words.next().unwrap_or("").replace('`', "");
+            if let (Some(kw), Some(db)) = (words.next(), words.next()) {
+                if kw.eq_ignore_ascii_case("IN") || kw.eq_ignore_ascii_case("FROM") {
+                    name = format!("{}.{name}", db.replace('`', ""));
+                }
+            }
+            let names = self.sql.table(&name).await.map(|q| q.column_names());
+            let names = match names {
+                Ok(names) => names,
+                Err(_) => return Err(Self::catalog_object_not_found(&name, None)),
+            };
+            return rows(&["col_name"], names.into_iter().map(|n| vec![n]).collect()).map(Some);
+        }
+        if let Some(rest) = rest_after("ALTER TABLE ") {
+            let name = table_word(rest);
+            let rest_upper = rest.to_ascii_uppercase();
+            let clause = |keyword: &str| {
+                rest_upper.find(keyword).map(|at| {
+                    let tail = &rest[at + keyword.len()..];
+                    let open = tail.find('(').map_or(0, |i| i + 1);
+                    tail[open..].trim_end().trim_end_matches(')').to_owned()
+                })
+            };
+            if let Some(clause) = clause("UNSET TBLPROPERTIES") {
+                let keys = parse_sql_properties(&clause);
+                self.update_table_properties(&name, |properties| {
+                    for (key, _) in keys {
+                        properties.remove(&key);
+                    }
+                    Ok(())
+                })
+                .await?;
+                return rows(&[], Vec::new()).map(Some);
+            }
+            if let Some(clause) = clause("SET TBLPROPERTIES") {
+                let pairs = parse_sql_properties(&clause);
+                self.update_table_properties(&name, |properties| {
+                    properties.extend(pairs);
+                    Ok(())
+                })
+                .await?;
+                return rows(&[], Vec::new()).map(Some);
+            }
+        }
+        Ok(None)
+    }
+
     fn update_catalog<T>(
         &self,
         update: impl FnOnce(&mut catalog::SessionCatalog) -> Result<T, ConnectError>,
@@ -5784,9 +5977,32 @@ impl ConnectSession {
         let (TableObject::TableName(table), Some(source)) = (&insert.table, &insert.source) else {
             return Ok(false);
         };
-        if !insert.columns.is_empty() || insert.partitioned.is_some() {
+        if !insert.columns.is_empty() {
             return Ok(false);
         }
+        // `PARTITION (p = 'x')`: static values follow the data columns, as
+        // Spark's positional insert; a bare `PARTITION (p)` is dynamic.
+        let static_partitions = insert
+            .partitioned
+            .iter()
+            .flatten()
+            .filter_map(|expr| match expr {
+                datafusion::sql::sqlparser::ast::Expr::BinaryOp { left, op, right }
+                    if *op == datafusion::sql::sqlparser::ast::BinaryOperator::Eq =>
+                {
+                    Some(format!("{right} AS {left}"))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let source_sql = if static_partitions.is_empty() {
+            source.to_string()
+        } else {
+            format!(
+                "SELECT *, {} FROM ({source}) AS __spark_insert_source",
+                static_partitions.join(", ")
+            )
+        };
         let table_name = table.to_string();
         let (database, name) =
             catalog::parse_table_identifier(&table_name, &self.current_database()?)?;
@@ -5802,7 +6018,7 @@ impl ConnectSession {
             input: Some(proto::Relation {
                 common: None,
                 rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
-                    query: source.to_string(),
+                    query: source_sql,
                     ..Default::default()
                 })),
             }),
@@ -13209,6 +13425,7 @@ struct ManagedCreateTable {
     options: std::collections::HashMap<String, String>,
     replace: bool,
     if_not_exists: bool,
+    properties: Vec<(String, String)>,
 }
 
 /// `sql` without `keyword (...)` (case-insensitive, outside quotes not
@@ -13245,6 +13462,38 @@ fn take_paren_clause(sql: &str, keyword: &str) -> (String, Option<String>) {
 
 /// `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] t [(cols)] USING fmt
 /// [OPTIONS (...)] [PARTITIONED BY (...)] [AS query]` without LOCATION.
+/// `'k' = 'v', k2 = 'v2'` (or bare keys for UNSET) as ordered pairs.
+fn parse_sql_properties(clause: &str) -> Vec<(String, String)> {
+    let mut items = Vec::new();
+    let (mut current, mut quote) = (String::new(), None::<char>);
+    for c in clause.chars() {
+        match (c, quote) {
+            ('\'' | '"' | '`', None) => quote = Some(c),
+            (c, Some(q)) if c == q => quote = None,
+            (',', None) => {
+                items.push(std::mem::take(&mut current));
+                continue;
+            }
+            _ => {}
+        }
+        current.push(c);
+    }
+    items.push(current);
+    let unquote = |text: &str| {
+        text.trim()
+            .trim_matches(|c| c == '\'' || c == '"' || c == '`')
+            .to_owned()
+    };
+    items
+        .iter()
+        .filter(|item| !item.trim().is_empty())
+        .map(|item| match item.split_once('=') {
+            Some((key, value)) => (unquote(key), unquote(value)),
+            None => (unquote(item), String::new()),
+        })
+        .collect()
+}
+
 fn parse_managed_create_table(sql: &str) -> Option<ManagedCreateTable> {
     use datafusion::sql::sqlparser::ast::{
         CreateTableOptions, HiveDistributionStyle, HiveIOFormat, Statement,
@@ -13312,8 +13561,12 @@ fn parse_managed_create_table(sql: &str) -> Option<ManagedCreateTable> {
         _ => Default::default(),
     };
     let _ = &mut options;
-    let _ = properties_clause; // ponytail: TBLPROPERTIES accepted, not stored yet.
+    let properties = properties_clause
+        .as_deref()
+        .map(parse_sql_properties)
+        .unwrap_or_default();
     Some(ManagedCreateTable {
+        properties,
         name: create.name.to_string().replace('`', ""),
         columns,
         format: format.value.to_ascii_lowercase(),
