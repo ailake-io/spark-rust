@@ -869,6 +869,34 @@ impl ConnectSession {
         result.map(drop).map_err(ConnectError::Sql)
     }
 
+    /// CloneSession: copies this session's temporary views and current
+    /// database into `target` (a fresh session of the same owner).
+    pub async fn copy_session_state_to(&self, target: &ConnectSession) -> Result<(), ConnectError> {
+        let poisoned = || ConnectError::UnsupportedPlan("session state lock is poisoned".into());
+        let views: Vec<String> = self
+            .temp_views
+            .lock()
+            .map_err(|_| poisoned())?
+            .iter()
+            .cloned()
+            .collect();
+        for name in views {
+            let query = self.sql.table(&name).await.map_err(ConnectError::Sql)?;
+            target
+                .sql
+                .register_view(&name, &query, true)
+                .map_err(ConnectError::Sql)?;
+            target
+                .temp_views
+                .lock()
+                .map_err(|_| poisoned())?
+                .insert(name);
+        }
+        let database = self.current_database.lock().map_err(|_| poisoned())?.clone();
+        *target.current_database.lock().map_err(|_| poisoned())? = database;
+        Ok(())
+    }
+
     pub fn is_restricted(&self) -> bool {
         self.restricted
     }

@@ -2288,7 +2288,60 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
             &session,
             request.client_observed_server_side_session_id.as_deref(),
         )?;
-        Err(Status::unimplemented("session cloning is not implemented"))
+        let new_session_id = match request.new_session_id.filter(|id| !id.is_empty()) {
+            Some(id) => {
+                Uuid::parse_str(&id).map_err(|_| {
+                    spark_status(
+                        tonic::Code::InvalidArgument,
+                        format!(
+                            "[INVALID_HANDLE.FORMAT] The handle {id} is invalid. Handle must be \
+                             an UUID string of the format '00112233-4455-6677-8899-aabbccddeeff'. \
+                             SQLSTATE: HY000"
+                        ),
+                    )
+                })?;
+                id
+            }
+            None => Uuid::new_v4().to_string(),
+        };
+        let owner = session_owner(&caller, request.user_context.as_ref());
+        let exists = self
+            .sessions
+            .read()
+            .map_err(|_| Status::internal("session registry lock is poisoned"))?
+            .contains_key(&(owner, new_session_id.clone()));
+        if exists || new_session_id == request.session_id {
+            return Err(spark_status(
+                tonic::Code::AlreadyExists,
+                "[INVALID_HANDLE.SESSION_ALREADY_EXISTS] Session already exists. SQLSTATE: HY000"
+                    .into(),
+            ));
+        }
+        let clone = self.session(&caller, &new_session_id, request.user_context.as_ref())?;
+        let configs = session
+            .configs
+            .read()
+            .map_err(|_| Status::internal("session config lock is poisoned"))?
+            .clone();
+        for (key, value) in &configs {
+            let _ = clone.connect.sql_session().set_spark_config(key, value);
+        }
+        clone
+            .configs
+            .write()
+            .map_err(|_| Status::internal("session config lock is poisoned"))?
+            .extend(configs);
+        session
+            .connect
+            .copy_session_state_to(&clone.connect)
+            .await
+            .map_err(connect_status)?;
+        Ok(Response::new(proto::CloneSessionResponse {
+            session_id: request.session_id,
+            server_side_session_id: session.server_side_session_id.clone(),
+            new_session_id,
+            new_server_side_session_id: clone.server_side_session_id.clone(),
+        }))
     }
 
     async fn get_status(

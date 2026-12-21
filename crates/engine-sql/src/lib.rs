@@ -18954,6 +18954,12 @@ impl NativeSession {
             // SparkSession); the Connect client queries these in batch
             // when building local relations and registering UDFs.
             "spark.sql.session.localRelationCacheThreshold" => Some("1048576".to_string()),
+            "spark.sql.shuffle.partitions" => Some("200".to_string()),
+            "spark.sql.adaptive.enabled" | "spark.sql.adaptive.coalescePartitions.enabled" => {
+                Some("true".to_string())
+            }
+            "spark.sql.autoBroadcastJoinThreshold" => Some("10485760b".to_string()),
+            "spark.sql.files.maxPartitionBytes" => Some("134217728b".to_string()),
             "spark.sql.session.localRelationSizeLimit" => Some("3221225472".to_string()),
             "spark.sql.session.localRelationChunkSizeRows" => Some("10000".to_string()),
             "spark.sql.session.localRelationChunkSizeBytes" => Some("16777216".to_string()),
@@ -19070,6 +19076,32 @@ impl NativeSession {
                     "Invalid boolean value for {key}: {value}"
                 ))),
             };
+        }
+        // Spark tuning knobs: DataFusion plans its own parallelism and joins,
+        // so these are validated and retained but change no result.
+        match key {
+            "spark.sql.shuffle.partitions" | "spark.default.parallelism" => {
+                return match value.trim().parse::<u64>() {
+                    Ok(n) if n > 0 => Ok(()),
+                    _ => Err(DataFusionError::Configuration(format!(
+                        "{key} must be a positive integer, got {value}"
+                    ))),
+                };
+            }
+            "spark.sql.adaptive.enabled"
+            | "spark.sql.adaptive.coalescePartitions.enabled"
+            | "spark.sql.adaptive.skewJoin.enabled" => {
+                return match value.to_ascii_lowercase().as_str() {
+                    "true" | "false" => Ok(()),
+                    _ => Err(DataFusionError::Configuration(format!(
+                        "Invalid boolean value for {key}: {value}"
+                    ))),
+                };
+            }
+            "spark.sql.autoBroadcastJoinThreshold"
+            | "spark.sql.files.maxPartitionBytes"
+            | "spark.sql.adaptive.advisoryPartitionSizeInBytes" => return Ok(()),
+            _ => {}
         }
         // Known Spark configs with no native engine effect: accept and
         // let the Connect server retain them in its session config map
