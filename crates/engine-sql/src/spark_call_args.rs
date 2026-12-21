@@ -67,6 +67,7 @@ impl VisitorMut for CallArgsRewriter {
 
     fn pre_visit_query(&mut self, query: &mut sqlparser::ast::Query) -> ControlFlow<Self::Break> {
         self.changed |= rewrite_lateral_views(query);
+        self.changed |= minus_to_except(&mut query.body);
         ControlFlow::Continue(())
     }
 
@@ -644,6 +645,20 @@ fn outer_rows(value: &Expr) -> Expr {
 /// `x[k]` (and fields after it, `x[k].f`) with Spark semantics: 0-based
 /// arrays, map lookup, struct fields. Leading `a.b` stays as written, since it
 /// may be a table qualifier.
+/// Spark's `MINUS` is `EXCEPT`; DataFusion only plans the latter.
+fn minus_to_except(body: &mut sqlparser::ast::SetExpr) -> bool {
+    use sqlparser::ast::{SetExpr, SetOperator};
+    let SetExpr::SetOperation { op, left, right, .. } = body else {
+        return false;
+    };
+    let mut changed = minus_to_except(left) | minus_to_except(right);
+    if *op == SetOperator::Minus {
+        *op = SetOperator::Except;
+        changed = true;
+    }
+    changed
+}
+
 fn subscript_access(expression: &Expr) -> Option<Expr> {
     use sqlparser::ast::{AccessExpr, Subscript};
     let Expr::CompoundFieldAccess { root, access_chain } = expression else {
