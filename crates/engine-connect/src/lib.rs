@@ -3848,6 +3848,24 @@ impl ConnectSession {
                 vec![Vec::new()],
             )?);
         }
+        if let Some(inner) = explain_sql_body(query) {
+            // Spark answers EXPLAIN with one `plan` string column.
+            let plan = self.sql.sql(inner).await?.physical_plan_string().await?;
+            let text = format!("== Physical Plan ==\n{plan}\n");
+            let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+                datafusion::arrow::datatypes::Field::new(
+                    "plan",
+                    datafusion::arrow::datatypes::DataType::Utf8,
+                    true,
+                ),
+            ]));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(datafusion::arrow::array::StringArray::from(vec![text]))],
+            )
+            .map_err(|error| ConnectError::UnsupportedPlan(error.to_string()))?;
+            return Ok(self.sql.read_batches(schema, vec![vec![batch]])?);
+        }
         let Some(statement) = catalog::parse_catalog_statement(query) else {
             let result = self.sql.sql(query).await?;
             // DataFusion DML answers with a `count: UInt64` row; Spark's
@@ -12915,6 +12933,28 @@ struct TempViewSql {
     replace: bool,
     global: bool,
     if_not_exists: bool,
+}
+
+/// The statement after `EXPLAIN [EXTENDED|FORMATTED|CODEGEN|COST]`.
+fn explain_sql_body(sql: &str) -> Option<&str> {
+    let rest = sql.trim_start();
+    let rest = rest
+        .get(..7)
+        .filter(|word| word.eq_ignore_ascii_case("explain"))
+        .and_then(|_| rest.get(7..))?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    for mode in ["extended", "formatted", "codegen", "cost"] {
+        if rest.len() > mode.len()
+            && rest[..mode.len()].eq_ignore_ascii_case(mode)
+            && rest[mode.len()..].starts_with(char::is_whitespace)
+        {
+            return Some(rest[mode.len()..].trim_start());
+        }
+    }
+    Some(rest)
 }
 
 fn parse_temp_view_sql(sql: &str) -> Option<TempViewSql> {

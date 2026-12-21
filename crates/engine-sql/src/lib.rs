@@ -21667,6 +21667,15 @@ impl NativeQuery {
             .map_err(|error| DataFusionError::ArrowError(Box::new(error), None))
     }
 
+    /// The physical plan as indented text.
+    pub async fn physical_plan_string(&self) -> Result<String> {
+        let plan = self.0.clone().create_physical_plan().await?;
+        let text = datafusion::physical_plan::displayable(plan.as_ref())
+            .indent(false)
+            .to_string();
+        Ok(text)
+    }
+
     /// Returns the planned output partition count without executing input rows.
     pub async fn output_partition_count(&self) -> Result<usize> {
         let physical_plan = self.0.clone().create_physical_plan().await?;
