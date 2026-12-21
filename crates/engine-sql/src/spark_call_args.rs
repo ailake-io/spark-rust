@@ -72,6 +72,7 @@ impl VisitorMut for CallArgsRewriter {
     }
 
     fn post_visit_select(&mut self, select: &mut Select) -> ControlFlow<Self::Break> {
+        self.changed |= outer_join_using(select);
         self.changed |= expand_named_generators(select);
         if select.from.is_empty() {
             self.changed |= substitute_lateral_aliases(select);
@@ -645,6 +646,140 @@ fn outer_rows(value: &Expr) -> Expr {
 /// `x[k]` (and fields after it, `x[k].f`) with Spark semantics: 0-based
 /// arrays, map lookup, struct fields. Leading `a.b` stays as written, since it
 /// may be a table qualifier.
+/// `l RIGHT|FULL JOIN r USING (c)`: Spark's `c` is `coalesce(l.c, r.c)`,
+/// but DataFusion takes the left side's. Rewritten to `ON l.c = r.c` with
+/// `*` and unqualified `c` spelled out. Covers a single join of named or
+/// aliased relations.
+fn outer_join_using(select: &mut Select) -> bool {
+    use sqlparser::ast::{
+        BinaryOperator, ExceptSelectItem, JoinConstraint, JoinOperator,
+        SelectItemQualifiedWildcardKind, TableFactor,
+    };
+    fn qualifier(relation: &TableFactor) -> Option<Ident> {
+        match relation {
+            TableFactor::Table { alias: Some(alias), .. }
+            | TableFactor::Derived { alias: Some(alias), .. } => Some(alias.name.clone()),
+            TableFactor::Table { name, alias: None, .. } => {
+                name.0.last()?.as_ident().cloned()
+            }
+            _ => None,
+        }
+    }
+    let [from] = select.from.as_mut_slice() else {
+        return false;
+    };
+    let [join] = from.joins.as_mut_slice() else {
+        return false;
+    };
+    let (JoinOperator::Right(constraint)
+    | JoinOperator::RightOuter(constraint)
+    | JoinOperator::FullOuter(constraint)) = &mut join.join_operator
+    else {
+        return false;
+    };
+    let JoinConstraint::Using(columns) = constraint else {
+        return false;
+    };
+    let (Some(left), Some(right)) = (qualifier(&from.relation), qualifier(&join.relation)) else {
+        return false;
+    };
+    let Some(columns) = columns
+        .iter()
+        .map(|c| c.0.last()?.as_ident().cloned())
+        .collect::<Option<Vec<Ident>>>()
+    else {
+        return false;
+    };
+    let side = |table: &Ident, column: &Ident| {
+        Expr::CompoundIdentifier(vec![table.clone(), column.clone()])
+    };
+    let merged = |column: &Ident| {
+        Expr::Function(sqlparser::ast::Function {
+            name: ObjectName::from(vec![Ident::new("coalesce")]),
+            uses_odbc_syntax: false,
+            parameters: FunctionArguments::None,
+            args: FunctionArguments::List(sqlparser::ast::FunctionArgumentList {
+                duplicate_treatment: None,
+                args: vec![
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(side(&left, column))),
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(side(&right, column))),
+                ],
+                clauses: Vec::new(),
+            }),
+            filter: None,
+            null_treatment: None,
+            over: None,
+            within_group: Vec::new(),
+        })
+    };
+    let condition = columns
+        .iter()
+        .map(|c| Expr::BinaryOp {
+            left: Box::new(side(&left, c)),
+            op: BinaryOperator::Eq,
+            right: Box::new(side(&right, c)),
+        })
+        .reduce(|a, b| Expr::BinaryOp {
+            left: Box::new(a),
+            op: BinaryOperator::And,
+            right: Box::new(b),
+        });
+    let Some(condition) = condition else {
+        return false;
+    };
+    *constraint = JoinConstraint::On(condition);
+    let using = |ident: &Ident| columns.iter().find(|c| c.value.eq_ignore_ascii_case(&ident.value));
+    let mut projection = Vec::with_capacity(select.projection.len() + 2);
+    for item in std::mem::take(&mut select.projection) {
+        match item {
+            SelectItem::Wildcard(options) => {
+                for column in &columns {
+                    projection.push(SelectItem::ExprWithAlias {
+                        expr: merged(column),
+                        alias: column.clone(),
+                    });
+                }
+                for table in [&left, &right] {
+                    let mut options = options.clone();
+                    // The rewritten SQL is re-parsed: the Spark dialect
+                    // knows `* EXCEPT (...)`, not `EXCLUDE`.
+                    options.opt_except = Some(ExceptSelectItem {
+                        first_element: columns[0].clone(),
+                        additional_elements: columns[1..].to_vec(),
+                    });
+                    projection.push(SelectItem::QualifiedWildcard(
+                        SelectItemQualifiedWildcardKind::ObjectName(ObjectName::from(vec![
+                            table.clone(),
+                        ])),
+                        options,
+                    ));
+                }
+            }
+            SelectItem::UnnamedExpr(Expr::Identifier(ident)) if using(&ident).is_some() => {
+                projection.push(SelectItem::ExprWithAlias {
+                    expr: merged(using(&ident).unwrap()),
+                    alias: ident,
+                });
+            }
+            other => projection.push(other),
+        }
+    }
+    select.projection = projection;
+    let replace = |expr: &mut Expr| {
+        if let Expr::Identifier(ident) = expr {
+            if let Some(column) = using(ident) {
+                *expr = merged(column);
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    };
+    let _ = sqlparser::ast::visit_expressions_mut(&mut select.projection, replace);
+    let _ = sqlparser::ast::visit_expressions_mut(&mut select.selection, replace);
+    let _ = sqlparser::ast::visit_expressions_mut(&mut select.group_by, replace);
+    let _ = sqlparser::ast::visit_expressions_mut(&mut select.having, replace);
+    true
+}
+
 /// Spark's `MINUS` is `EXCEPT`; DataFusion only plans the latter.
 fn minus_to_except(body: &mut sqlparser::ast::SetExpr) -> bool {
     use sqlparser::ast::{SetExpr, SetOperator};
