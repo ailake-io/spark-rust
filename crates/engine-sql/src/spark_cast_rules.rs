@@ -423,7 +423,18 @@ fn legacy_cast(inner: &Expr, source: &DataType, target: &DataType) -> Option<Exp
     if is_string(source) {
         if target.is_integer() {
             let decimal = try_cast(inner.clone(), DataType::Decimal128(38, 10));
-            return Some(try_cast(decimal, target.clone()));
+            let value = try_cast(decimal, target.clone());
+            // Spark's integral parse has no exponent: '1e3' is NULL, not 1000.
+            let null = Expr::Cast(datafusion::logical_expr::Cast::new(
+                Box::new(datafusion::logical_expr::lit(datafusion::common::ScalarValue::Null)),
+                target.clone(),
+            ));
+            return datafusion::logical_expr::when(
+                inner.clone().ilike(datafusion::logical_expr::lit("%e%")),
+                null,
+            )
+            .otherwise(value)
+            .ok();
         }
         if target.is_numeric()
             || matches!(

@@ -117,3 +117,4 @@ As pendências deste relatório são o ponto de partida documentado; nenhuma ale
 - Join com colunas de mesmo nome: `df1.x == df2.x`, `select(df1.x)`, `drop(df1.x)`, self-join `USING` — idênticos ao Spark.
 - `Column.eqNullSafe` (`<=>`).
 - Stream-stream join: recusado com `stream-stream joins are not supported yet` (antes juntava o stream com ele mesmo). Suporte real pendente.
+- ANSI/não-ANSI idêntico ao Spark no diferencial `ansi.py`: `to_date`/`to_timestamp` inválidos → CAST_INVALID_INPUT; `make_date` fora de faixa → DATETIME_FIELD_OUT_OF_BOUNDS; `'a' + 1` vira DOUBLE (NULL sem ANSI, erro com ANSI); `sum` de inteiros com ANSI → ARITHMETIC_OVERFLOW; `cast('1e3' as int)` sem ANSI → NULL.

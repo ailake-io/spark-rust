@@ -11484,6 +11484,17 @@ pub fn user_error_message(error: &DataFusionError) -> String {
     if text.contains("Divide by zero error") {
         return "[REMAINDER_BY_ZERO] Remainder by zero. Use `try_mod` to tolerate divisor being 0 and return NULL instead. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error. SQLSTATE: 22012".to_owned();
     }
+    if let Some(value) = between(&text, "Error parsing timestamp from '", "'") {
+        return format!(
+            "[CAST_INVALID_INPUT] The value '{value}' of the type \"STRING\" cannot be cast to \"TIMESTAMP\" because it is malformed. Correct the value as per the syntax, or change its target type. Use `try_cast` to tolerate malformed input and return NULL instead. SQLSTATE: 22018"
+        );
+    }
+    if text.contains("Unable to cast to Date32") {
+        return "[CAST_INVALID_INPUT] The value of the type \"STRING\" cannot be cast to \"DATE\" because it is malformed. Correct the value as per the syntax, or change its target type. Use `try_cast` to tolerate malformed input and return NULL instead. SQLSTATE: 22018".to_owned();
+    }
+    if text.contains("invalid date fields") {
+        return "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Invalid value for date fields: the year, month or day is out of range. SQLSTATE: 22023".to_owned();
+    }
     if let Some(value) = between(&text, "Cannot cast value '", "' to value of ") {
         return format!(
             "[CAST_INVALID_INPUT] The value '{value}' of the type \"STRING\" cannot be cast because it is malformed. Correct the value as per the syntax, or change its target type. Use `try_cast` to tolerate malformed input and return NULL instead. SQLSTATE: 22018"
@@ -17860,6 +17871,7 @@ impl NativeSession {
                     Arc::new(spark_temporal_string::SparkTemporalStringRule::new(
                         session_timezone.as_deref().unwrap_or("UTC"),
                     )),
+                    Arc::new(spark_overflow::SparkStringArithmeticRule),
                     Arc::new(spark_division::SparkDivisionRule),
                     Arc::new(spark_overflow::SparkOverflowRule),
                     Arc::new(spark_decimal_arith::SparkDecimalArithmeticRule),
@@ -18104,6 +18116,9 @@ impl NativeSession {
                 options.avro_datetime_rebase_mode_in_read,
             ),
         ));
+        context
+            .register_expr_planner(Arc::new(spark_overflow::StringArithmeticPlanner))
+            .expect("register string arithmetic planner");
         context
             .register_expr_planner(Arc::new(spark_avro::AvroOptionsPlanner))
             .expect("register Avro options planner");
