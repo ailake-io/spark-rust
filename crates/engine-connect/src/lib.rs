@@ -13815,7 +13815,7 @@ mod temp_view_sql_tests {
                 .unwrap();
         assert!(view.global && view.if_not_exists && !view.replace);
         assert_eq!(view.name, "v");
-        assert!(parse_temp_view_sql("CREATE VIEW v AS SELECT 1").is_none());
+        assert!(parse_temp_view_sql("CREATE VIEW v AS SELECT 1").is_some_and(|v| v.persistent));
     }
 }
 
