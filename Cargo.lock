@@ -2579,6 +2579,7 @@ dependencies = [
  "prost 0.14.6",
  "prost-types",
  "serde_json",
+ "sha1",
  "sha2",
  "sqlparser",
  "strsim",

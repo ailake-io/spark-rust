@@ -9209,6 +9209,11 @@ impl ConnectSession {
                         project.as_ref()
                     };
                     let input_schema = input.arrow_schema();
+                    if let Some(generated) =
+                        plan_struct_generator(&input, project, &self.sql, &input_schema)?
+                    {
+                        return Ok(generated);
+                    }
                     let mut explode_generator = None;
                     for (index, expression) in project.expressions.iter().enumerate() {
                         if let Some(generator) = project_explode_generator(expression)? {
@@ -13198,6 +13203,22 @@ fn spark_auto_name(expression: &proto::Expression) -> Option<String> {
         ExprType::UpdateFields(_)
         | ExprType::CommonInlineUserDefinedFunction(_)
         | ExprType::Window(_) => spark_sql_text(expression),
+        // F.extract(lit('YEAR'), c): `extract(YEAR FROM c)`, field as given.
+        ExprType::UnresolvedFunction(function)
+            if function.function_name.eq_ignore_ascii_case("extract")
+                && function.arguments.len() == 2 =>
+        {
+            use proto::expression::literal::LiteralType;
+            let field = match function.arguments[0].expr_type.as_ref()? {
+                ExprType::Literal(proto::expression::Literal {
+                    literal_type: Some(LiteralType::String(field)), ..
+                }) => field.clone(),
+                _ => return None,
+            };
+            let source = spark_auto_name(&function.arguments[1])
+                .or_else(|| spark_sql_text(&function.arguments[1]))?;
+            Some(format!("extract({field} FROM {source})"))
+        }
         // Spark names a time window column `window`.
         ExprType::UnresolvedFunction(function)
             if function.function_name.eq_ignore_ascii_case("window") =>
@@ -15427,6 +15448,141 @@ struct ProjectExplodeGenerator {
     aliases: Vec<String>,
 }
 
+/// `inline`, `inline_outer`, `stack` and `json_tuple` in a DataFrame
+/// projection: one row per array element (inline/stack), fields as columns.
+fn plan_struct_generator(
+    input: &NativeQuery,
+    project: &proto::Project,
+    session: &NativeSession,
+    input_schema: &SchemaRef,
+) -> Result<Option<NativeQuery>, ConnectError> {
+    use datafusion::functions::core::expr_fn::{get_field, named_struct};
+    use datafusion::functions_nested::expr_fn::make_array;
+    const VALUE: &str = "__spark_generator_value";
+    let found = project.expressions.iter().enumerate().find_map(|(index, expression)| {
+        let (inner, aliases) = match expression.expr_type.as_ref() {
+            Some(proto::expression::ExprType::Alias(alias)) => {
+                (alias.expr.as_deref()?, alias.name.clone())
+            }
+            _ => (expression, Vec::new()),
+        };
+        let Some(proto::expression::ExprType::UnresolvedFunction(function)) =
+            inner.expr_type.as_ref()
+        else {
+            return None;
+        };
+        let name = function.function_name.to_ascii_lowercase();
+        matches!(name.as_str(), "inline" | "inline_outer" | "stack" | "json_tuple")
+            .then(|| (index, name, function, aliases))
+    });
+    let Some((index, name, function, aliases)) = found else {
+        return Ok(None);
+    };
+    let args = function
+        .arguments
+        .iter()
+        .map(|argument| connect_expression(argument, session))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (value, unnest, outer) = match name.as_str() {
+        "inline" | "inline_outer" if args.len() == 1 => {
+            (args[0].clone(), true, name == "inline_outer")
+        }
+        "stack" if !args.is_empty() => {
+            let Expr::Literal(rows, _) = &args[0] else {
+                return Err(ConnectError::UnsupportedPlan(
+                    "stack requires a literal row count".into(),
+                ));
+            };
+            let rows = rows.to_string().parse::<usize>().unwrap_or(0).max(1);
+            let values = &args[1..];
+            let columns = values.len().div_ceil(rows);
+            let structs = (0..rows)
+                .map(|row| {
+                    named_struct(
+                        (0..columns)
+                            .flat_map(|column| {
+                                let value = values
+                                    .get(row * columns + column)
+                                    .cloned()
+                                    .unwrap_or(lit(datafusion::common::ScalarValue::Null));
+                                [lit(format!("col{column}")), value]
+                            })
+                            .collect(),
+                    )
+                })
+                .collect();
+            (make_array(structs), true, false)
+        }
+        "json_tuple" if args.len() >= 2 => (
+            session
+                .call_native_function("json_tuple", args)
+                .map_err(ConnectError::Sql)?,
+            false,
+            false,
+        ),
+        _ => return Ok(None),
+    };
+    // Other items evaluated first, the generator value beside them.
+    let mut before = Vec::new();
+    let mut items = Vec::new();
+    for (position, expression) in project.expressions.iter().enumerate() {
+        if position == index {
+            items.push(value.clone().alias(VALUE));
+            continue;
+        }
+        let expr = connect_project_expression(
+            expression,
+            session,
+            &input.column_names(),
+            input_schema,
+        )?;
+        before.push(position);
+        items.push(expr);
+    }
+    let mut query = input.select(items)?;
+    if unnest {
+        let options = datafusion::common::UnnestOptions::new().with_preserve_nulls(outer);
+        query = query.unnest_column_with_options(VALUE, options)?;
+    }
+    let schema = query.arrow_schema();
+    let value_field = schema.field_with_name(VALUE)?.clone();
+    let datafusion::arrow::datatypes::DataType::Struct(fields) = value_field.data_type() else {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "{name} requires an array of structs, got {}",
+            value_field.data_type()
+        )));
+    };
+    if !aliases.is_empty() && aliases.len() != fields.len() {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "[UDTF_ALIAS_NUMBER_MISMATCH] The number of aliases supplied in the AS clause does not match the number of columns output by the UDTF. Expected {} aliases, but got {}.",
+            fields.len(),
+            aliases.len()
+        )));
+    }
+    let names = schema
+        .fields()
+        .iter()
+        .map(|field| field.name().clone())
+        .collect::<Vec<_>>();
+    let mut output = Vec::new();
+    let mut others = names.iter().filter(|name| *name != VALUE);
+    for position in 0..project.expressions.len() {
+        if position == index {
+            for (field_index, field) in fields.iter().enumerate() {
+                let output_name = aliases
+                    .get(field_index)
+                    .cloned()
+                    .unwrap_or_else(|| field.name().clone());
+                output.push(get_field(col(VALUE), field.name().as_str()).alias(output_name));
+            }
+        } else if let Some(name) = others.next() {
+            output.push(Expr::Column(datafusion::common::Column::new_unqualified(name)));
+        }
+    }
+    let _ = before;
+    Ok(Some(query.select(output)?))
+}
+
 fn project_explode_generator(
     expression: &proto::Expression,
 ) -> Result<Option<ProjectExplodeGenerator>, ConnectError> {
@@ -15751,14 +15907,30 @@ fn connect_expression(
         }
         Some(proto::expression::ExprType::UnresolvedFunction(function)) => {
             let name = function.function_name.to_ascii_lowercase();
+            // F.extract(field, source) is Spark's date_part.
+            if name == "extract" && function.arguments.len() == 2 {
+                let args = function
+                    .arguments
+                    .iter()
+                    .map(|argument| connect_expression(argument, session))
+                    .collect::<Result<Vec<_>, _>>()?;
+                return session
+                    .call_native_function("date_part", args)
+                    .map_err(ConnectError::Sql);
+            }
             // F.count("*") sends count(*); Spark evaluates and names it count(1).
             if name == "count"
                 && function.arguments.len() == 1
-                && matches!(
-                    function.arguments[0].expr_type.as_ref(),
-                    Some(proto::expression::ExprType::UnresolvedStar(star))
-                        if star.unparsed_target.is_none()
-                )
+                && match function.arguments[0].expr_type.as_ref() {
+                    Some(proto::expression::ExprType::UnresolvedStar(star)) => {
+                        star.unparsed_target.is_none()
+                    }
+                    // F.count(F.expr("*"))
+                    Some(proto::expression::ExprType::ExpressionString(text)) => {
+                        text.expression.trim() == "*"
+                    }
+                    _ => false,
+                }
             {
                 return session
                     .call_native_function("count", vec![lit(1i32)])

@@ -197,6 +197,13 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
                 _ => format!("{type_name} '{text}'"),
             }
         }
+        Expr::Extract { field, expr, .. } => {
+            format!(
+                "extract({} FROM {})",
+                field.to_string().to_ascii_lowercase(),
+                spark_name(expr)?
+            )
+        }
         Expr::BinaryOp { left, op, right } => {
             let (l, r) = (spark_name(left)?, spark_name(right)?);
             match op {

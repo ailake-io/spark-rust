@@ -92,6 +92,7 @@ impl ScalarUDFImpl for SparkHmac {
             };
             let (key, message) = (keys.value(row), messages.value(row));
             values.push(Some(match algorithm.as_str() {
+                "SHA-1" | "SHA1" | "SHA" => hmac::<sha1::Sha1>(64, key, message),
                 "SHA-256" | "SHA256" => hmac::<Sha256>(64, key, message),
                 "SHA-384" | "SHA384" => hmac::<Sha384>(128, key, message),
                 "SHA-512" | "SHA512" => hmac::<Sha512>(128, key, message),

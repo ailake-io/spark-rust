@@ -592,23 +592,61 @@ fn literal_struct_fields(array: &Expr) -> Option<Vec<String>> {
     let Expr::Function(function) = array else {
         return None;
     };
-    if !function.name.to_string().eq_ignore_ascii_case("array") {
+    if !function.name.to_string().trim_matches('`').eq_ignore_ascii_case("array") {
         return None;
     }
     let FunctionArguments::List(list) = &function.args else {
         return None;
     };
+    // `struct(1, c AS n)` parsed as a struct literal: names by alias,
+    // column, else col1, col2, ...
+    if let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Struct { values, .. }))) =
+        list.args.first()
+    {
+        return Some(
+            values
+                .iter()
+                .enumerate()
+                .map(|(index, value)| match value {
+                    Expr::Named { name, .. } => name.value.clone(),
+                    Expr::Identifier(ident) => ident.value.clone(),
+                    Expr::CompoundIdentifier(parts) => {
+                        parts.last().map(|p| p.value.clone()).unwrap_or_default()
+                    }
+                    _ => format!("col{}", index + 1),
+                })
+                .collect(),
+        );
+    }
     let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Function(first)))) =
         list.args.first()
     else {
         return None;
     };
-    if !first.name.to_string().eq_ignore_ascii_case("named_struct") {
-        return None;
-    }
     let FunctionArguments::List(fields) = &first.args else {
         return None;
     };
+    // `struct(1, c)`: Spark names fields by column, else col1, col2, ...
+    if first.name.to_string().trim_matches('`').eq_ignore_ascii_case("struct") {
+        return fields
+            .args
+            .iter()
+            .enumerate()
+            .map(|(index, arg)| match arg {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(ident))) => {
+                    Some(ident.value.clone())
+                }
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::CompoundIdentifier(parts))) => {
+                    parts.last().map(|part| part.value.clone())
+                }
+                FunctionArg::Unnamed(_) => Some(format!("col{}", index + 1)),
+                _ => None,
+            })
+            .collect();
+    }
+    if !first.name.to_string().trim_matches('`').eq_ignore_ascii_case("named_struct") {
+        return None;
+    }
     fields
         .args
         .iter()
@@ -1287,5 +1325,15 @@ mod table_function_alias_tests {
         let sql = super::rewrite_call_args("SELECT * FROM range(3) JOIN range(2) USING (id)")
             .unwrap();
         assert!(sql.contains("AS __table_function1"), "{sql}");
+    }
+}
+
+#[cfg(test)]
+mod inline_struct_tests {
+    #[test]
+    fn inline_struct_literal_names() {
+        let out = super::rewrite_call_args("select inline(array(struct(1,'a'),struct(2,'b')))")
+            .unwrap();
+        assert!(out.contains("AS col1") && out.contains("AS col2"), "{out}");
     }
 }
