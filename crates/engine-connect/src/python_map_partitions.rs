@@ -128,6 +128,10 @@ try:
                     if not isinstance(item, pa.RecordBatch):
                         raise TypeError(f"mapInArrow iterator returned {type(item).__name__}; expected pyarrow.RecordBatch")
                     batch = item
+                    # Spark ignores nullability and metadata differences here.
+                    if (batch.schema.names == output_schema.names
+                            and batch.schema.types == output_schema.types):
+                        batch = pa.RecordBatch.from_arrays(batch.columns, schema=output_schema)
                 if not batch.schema.equals(output_schema, check_metadata=True):
                     raise TypeError(f"mapInBatch returned schema {batch.schema}; expected {output_schema}")
                 output_bytes += batch.nbytes
