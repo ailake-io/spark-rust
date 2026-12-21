@@ -5,8 +5,9 @@
 //! StreamingQuery/StreamingQueryManager command surface.
 //!
 //! Deliberate simplifications versus Spark semantics (documented):
-//! append-mode aggregations emit per-trigger partial results (Spark
-//! only emits watermark-finalized groups in append mode); table sources use
+//! append-mode aggregations support only a direct groupBy including the raw
+//! watermarked event-time key over a streaming read, to the memory sink;
+//! other aggregate plans are rejected. Table sources use
 //! append-only snapshot diffing by row count; `foreachBatch`/`foreach` sinks
 //! are rejected. Update mode supports only unwatermarked aggregate queries to
 //! the memory sink, which emits rows whose aggregate values changed since the
@@ -683,6 +684,142 @@ fn supports_update_aggregate(rel: &proto::Relation) -> bool {
     }
 }
 
+fn contains_aggregate(rel: &proto::Relation) -> bool {
+    use proto::relation::RelType;
+    match &rel.rel_type {
+        Some(RelType::Aggregate(_)) => true,
+        Some(RelType::Project(p)) => p.input.as_deref().is_some_and(contains_aggregate),
+        Some(RelType::Filter(p)) => p.input.as_deref().is_some_and(contains_aggregate),
+        Some(RelType::Sort(p)) => p.input.as_deref().is_some_and(contains_aggregate),
+        Some(RelType::Limit(p)) => p.input.as_deref().is_some_and(contains_aggregate),
+        Some(RelType::Hint(p)) => p.input.as_deref().is_some_and(contains_aggregate),
+        Some(RelType::WithWatermark(p)) => p.input.as_deref().is_some_and(contains_aggregate),
+        Some(RelType::Deduplicate(p)) => p.input.as_deref().is_some_and(contains_aggregate),
+        Some(RelType::SubqueryAlias(p)) => p.input.as_deref().is_some_and(contains_aggregate),
+        Some(RelType::GroupMap(p)) => p.input.as_deref().is_some_and(contains_aggregate),
+        Some(RelType::Join(p)) => {
+            p.left.as_deref().is_some_and(contains_aggregate)
+                || p.right.as_deref().is_some_and(contains_aggregate)
+        }
+        _ => false,
+    }
+}
+
+// Finalize input groups rather than individual output rows. Requiring the raw
+// event-time column among the keys makes every group entirely ready or pending.
+// Transformations between the source, watermark and aggregation need separate
+// event-time resolution and are deliberately excluded from this subset.
+fn append_aggregate_watermark(
+    input: &proto::Relation,
+    sink: &str,
+) -> Result<Option<WatermarkSpec>, ConnectError> {
+    use proto::relation::RelType;
+    if !contains_aggregate(input) {
+        return Ok(None);
+    }
+    let unsupported = || {
+        ConnectError::UnsupportedPlan(concat!(
+        "streaming append aggregation currently requires a direct groupBy including ",
+        "the raw watermarked event-time column over a streaming read, with the memory sink; ",
+        "window and other aggregate plans are not supported",
+    ).into())
+    };
+    let Some(RelType::Aggregate(aggregate)) = &input.rel_type else {
+        return Err(unsupported());
+    };
+    let Some(RelType::WithWatermark(watermark)) = aggregate
+        .input
+        .as_ref()
+        .and_then(|input| input.rel_type.as_ref())
+    else {
+        return Err(unsupported());
+    };
+    let mut has_event_key = false;
+    for key in &aggregate.grouping_expressions {
+        let Some(proto::expression::ExprType::UnresolvedAttribute(attribute)) = &key.expr_type
+        else {
+            return Err(unsupported());
+        };
+        has_event_key |= attribute.unparsed_identifier == watermark.event_time;
+    }
+    if sink != "memory"
+        || aggregate.group_type != proto::aggregate::GroupType::Groupby as i32
+        || !has_event_key
+        || !matches!(watermark.input.as_ref().and_then(|input| input.rel_type.as_ref()),
+            Some(RelType::Read(read)) if read.is_streaming)
+    {
+        return Err(unsupported());
+    }
+    Ok(Some(WatermarkSpec {
+        event_time_col: watermark.event_time.clone(),
+        delay: parse_spark_duration(&watermark.delay_threshold)?,
+    }))
+}
+
+fn split_finalized_event_groups(
+    batches: Vec<RecordBatch>,
+    event_column: &str,
+    watermark_ms: Option<i64>,
+) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>), ConnectError> {
+    let mut ready = Vec::new();
+    let mut pending = Vec::new();
+    for batch in batches {
+        let index = batch
+            .schema()
+            .index_of(event_column)
+            .map_err(ConnectError::Arrow)?;
+        if !matches!(batch.column(index).data_type(), DataType::Timestamp(_, _)) {
+            return Err(ConnectError::UnsupportedPlan(
+                "append aggregate event-time column must have timestamp type".into(),
+            ));
+        }
+        let mut ready_indices = Vec::new();
+        let mut pending_indices = Vec::new();
+        for row in 0..batch.num_rows() {
+            let value =
+                ScalarValue::try_from_array(batch.column(index), row).map_err(ConnectError::Sql)?;
+            let time_ns = match value {
+                ScalarValue::TimestampSecond(Some(value), _) => {
+                    Some(i128::from(value) * 1_000_000_000)
+                }
+                ScalarValue::TimestampMillisecond(Some(value), _) => {
+                    Some(i128::from(value) * 1_000_000)
+                }
+                ScalarValue::TimestampMicrosecond(Some(value), _) => {
+                    Some(i128::from(value) * 1_000)
+                }
+                ScalarValue::TimestampNanosecond(Some(value), _) => Some(i128::from(value)),
+                _ => None,
+            };
+            if time_ns
+                .zip(watermark_ms)
+                .is_some_and(|(time, watermark)| time <= i128::from(watermark) * 1_000_000)
+            {
+                ready_indices.push(row as u64);
+            } else {
+                pending_indices.push(row as u64);
+            }
+        }
+        for (indices, output) in [(ready_indices, &mut ready), (pending_indices, &mut pending)] {
+            if indices.is_empty() {
+                continue;
+            }
+            let indices = datafusion::arrow::array::UInt64Array::from(indices);
+            let columns = batch
+                .columns()
+                .iter()
+                .map(|column| {
+                    datafusion::arrow::compute::take(column, &indices, None)
+                        .map_err(ConnectError::Arrow)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            output
+                .push(RecordBatch::try_new(batch.schema(), columns).map_err(ConnectError::Arrow)?);
+        }
+    }
+    Ok((ready, pending))
+}
+
 fn validate_update_mode(
     input: &proto::Relation,
     sink_format: &str,
@@ -1190,6 +1327,9 @@ impl ConnectSession {
                 foreach_batch.is_some() || foreach_writer.is_some(),
             )?;
         }
+        if output_mode.eq_ignore_ascii_case("append") {
+            append_aggregate_watermark(input, &sink_format)?;
+        }
         let mut options = start.options.clone();
         let checkpoint_keys: Vec<_> = options
             .keys()
@@ -1563,6 +1703,11 @@ async fn run_streaming_loop(
     let update_snapshot_mode = output_mode.eq_ignore_ascii_case("update");
     let interval = trigger_interval.unwrap_or(Duration::from_millis(500));
     let result: Result<(), ConnectError> = async {
+        let append_watermark = if output_mode.eq_ignore_ascii_case("append") {
+            append_aggregate_watermark(&input_relation, &sink_format)?
+        } else {
+            None
+        };
         loop {
             if handle.stopped.load(Ordering::SeqCst) {
                 break;
@@ -1571,7 +1716,23 @@ async fn run_streaming_loop(
             let (new_batches, exhausted) = collect_trigger(&session, &mut source).await?;
             let idle = new_batches.iter().map(|b| b.num_rows()).sum::<usize>() == 0;
             let input_rows_total: usize = new_batches.iter().map(|b| b.num_rows()).sum();
-            if !idle {
+            // Spark performs a no-data microbatch after watermark advancement
+            // to finalize remaining eligible groups, including AvailableNow.
+            let idle_ready = if idle {
+                if let Some(spec) = &append_watermark {
+                    let (ready, _) = split_finalized_event_groups(
+                        accumulated_rows.clone(),
+                        &spec.event_time_col,
+                        checkpoint_watermark_ms,
+                    )?;
+                    !ready.is_empty()
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !idle || idle_ready {
                 // Watermark/dedup extraction from the plan shape.
                 let (watermark, dedup) = extract_plan_specs(&input_relation);
                 let filtering_watermark_ms = checkpoint_watermark_ms;
@@ -1608,14 +1769,25 @@ async fn run_streaming_loop(
                         *guard = checkpoint_watermark_ms;
                     }
                 }
-                let filtered = apply_watermark_dedup(
-                    new_batches,
-                    watermark.as_ref(),
-                    dedup.as_ref(),
-                    &mut dedup_state,
-                    filtering_watermark_ms,
-                    checkpoint_watermark_ms,
-                )?;
+                let filtered = if let Some(spec) = &append_watermark {
+                    // Previously finalized event keys must never be reopened,
+                    // including events exactly equal to the watermark.
+                    split_finalized_event_groups(
+                        new_batches,
+                        &spec.event_time_col,
+                        filtering_watermark_ms,
+                    )?
+                    .1
+                } else {
+                    apply_watermark_dedup(
+                        new_batches,
+                        watermark.as_ref(),
+                        dedup.as_ref(),
+                        &mut dedup_state,
+                        filtering_watermark_ms,
+                        checkpoint_watermark_ms,
+                    )?
+                };
                 let append_batch_committed = checkpoint.as_ref().is_some_and(|checkpoint| {
                     if let Some(output_root) = local_partitioned_file_batch_output_root(
                         Some(&checkpoint.fingerprint),
@@ -1649,7 +1821,41 @@ async fn run_streaming_loop(
                         })
                     }
                 });
-                if complete_mode || update_snapshot_mode {
+                if let Some(spec) = &append_watermark {
+                    accumulated_rows.extend(filtered);
+                    let finalization_watermark = if idle {
+                        checkpoint_watermark_ms
+                    } else {
+                        filtering_watermark_ms
+                    };
+                    let (ready, pending) = split_finalized_event_groups(
+                        std::mem::take(&mut accumulated_rows),
+                        &spec.event_time_col,
+                        finalization_watermark,
+                    )?;
+                    accumulated_rows = pending;
+                    let output = execute_remainder(&session, &input_relation, ready).await?;
+                    write_sink(
+                        &session,
+                        &sink_format,
+                        &output_mode,
+                        &query_name,
+                        &sink_path,
+                        &table_name,
+                        &partitioning,
+                        &clustering,
+                        &options,
+                        output,
+                        false,
+                        &foreach_batch,
+                        &foreach_writer,
+                        batch_id,
+                        checkpoint
+                            .as_ref()
+                            .map(|checkpoint| checkpoint.fingerprint.as_str()),
+                    )
+                    .await?;
+                } else if complete_mode || update_snapshot_mode {
                     if let Ok(mut guard) = session.current_tws_replay.lock() {
                         *guard = true;
                     }
@@ -3234,6 +3440,227 @@ fn run_foreach_worker_blocking(
 #[cfg(test)]
 mod checkpoint_tests {
     use super::*;
+
+    fn event_attribute(name: &str) -> proto::Expression {
+        proto::Expression {
+            common: None,
+            expr_type: Some(proto::expression::ExprType::UnresolvedAttribute(
+                proto::expression::UnresolvedAttribute {
+                    unparsed_identifier: name.into(),
+                    ..Default::default()
+                },
+            )),
+        }
+    }
+
+    fn append_event_aggregate(root: &std::path::Path) -> proto::Relation {
+        let source = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Read(proto::Read {
+                is_streaming: true,
+                read_type: Some(proto::read::ReadType::DataSource(proto::read::DataSource {
+                    format: Some("json".into()),
+                    paths: vec![root.to_string_lossy().into_owned()],
+                    schema: Some("ts TIMESTAMP".into()),
+                    ..Default::default()
+                })),
+            })),
+        };
+        let watermark = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::WithWatermark(Box::new(
+                proto::WithWatermark {
+                    input: Some(Box::new(source)),
+                    event_time: "ts".into(),
+                    delay_threshold: "1 second".into(),
+                },
+            ))),
+        };
+        let count = proto::Expression {
+            common: None,
+            expr_type: Some(proto::expression::ExprType::UnresolvedFunction(
+                proto::expression::UnresolvedFunction {
+                    function_name: "count".into(),
+                    arguments: vec![event_attribute("ts")],
+                    ..Default::default()
+                },
+            )),
+        };
+        proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Aggregate(Box::new(
+                proto::Aggregate {
+                    input: Some(Box::new(watermark)),
+                    group_type: proto::aggregate::GroupType::Groupby as i32,
+                    grouping_expressions: vec![event_attribute("ts")],
+                    aggregate_expressions: vec![count],
+                    ..Default::default()
+                },
+            ))),
+        }
+    }
+
+    #[test]
+    fn append_aggregate_rejects_plans_without_finalizable_event_keys() {
+        let mut input = append_event_aggregate(std::path::Path::new("input"));
+        assert!(
+            append_aggregate_watermark(&input, "memory")
+                .unwrap()
+                .is_some()
+        );
+        assert!(append_aggregate_watermark(&input, "console").is_err());
+        let source = streaming_text_input(std::path::Path::new("input"));
+        assert!(
+            append_aggregate_watermark(&source, "memory")
+                .unwrap()
+                .is_none()
+        );
+        let Some(proto::relation::RelType::Aggregate(aggregate)) = &mut input.rel_type else {
+            unreachable!();
+        };
+        aggregate.grouping_expressions = vec![event_attribute("other")];
+        assert!(append_aggregate_watermark(&input, "memory").is_err());
+        let Some(proto::relation::RelType::Aggregate(aggregate)) = &mut input.rel_type else {
+            unreachable!();
+        };
+        aggregate.input = Some(Box::new(source));
+        aggregate.grouping_expressions = vec![event_attribute("ts")];
+        assert!(append_aggregate_watermark(&input, "memory").is_err());
+    }
+
+    #[test]
+    fn append_finalization_preserves_timestamp_precision_and_nulls() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(datafusion::arrow::array::TimestampNanosecondArray::from(
+                    vec![Some(999_999), Some(1_000_000), Some(1_000_001), None],
+                )) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let (ready, pending) = split_finalized_event_groups(vec![batch], "ts", Some(1)).unwrap();
+        assert_eq!(ready[0].num_rows(), 2);
+        assert_eq!(pending[0].num_rows(), 2);
+        assert!(pending[0].column(0).is_null(1));
+    }
+
+    #[tokio::test]
+    async fn append_event_groups_finalize_once_and_restore_pending_checkpoint_rows() {
+        let root =
+            std::env::temp_dir().join(format!("spark-append-events-{}", uuid::Uuid::new_v4()));
+        let source = root.join("input");
+        let checkpoint = root.join("checkpoint");
+        std::fs::create_dir_all(&source).unwrap();
+        let session = ConnectSession::new();
+        let input = append_event_aggregate(&source);
+        let expected = [
+            vec![(0, 2)],
+            vec![(0, 2), (3, 2)],
+            vec![(0, 2), (3, 2), (6, 1)],
+            vec![(0, 2), (3, 2), (6, 1)],
+        ];
+        for (step, seconds) in [vec![0, 0, 3], vec![3, 6], vec![0, 9], vec![]]
+            .into_iter()
+            .enumerate()
+        {
+            let text = seconds
+                .iter()
+                .map(|second| format!("{{\"ts\":\"2020-01-01T00:00:{second:02}Z\"}}\n"))
+                .collect::<String>();
+            if !seconds.is_empty() {
+                std::fs::write(source.join(format!("{step}.json")), text).unwrap();
+            }
+            let started = session
+                .start_streaming_query(&proto::WriteStreamOperationStart {
+                    input: Some(input.clone()),
+                    format: "memory".into(),
+                    query_name: "append_events".into(),
+                    output_mode: "append".into(),
+                    options: HashMap::from([(
+                        "checkpointLocation".into(),
+                        checkpoint.to_string_lossy().into_owned(),
+                    )]),
+                    trigger: Some(proto::write_stream_operation_start::Trigger::AvailableNow(
+                        true,
+                    )),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let id = started.query_id.unwrap().id;
+            let handle = session.streaming_registry().read().unwrap()[&id].clone();
+            assert!(wait_terminated(&handle, Some(20_000)).await);
+            assert!(
+                handle.exception.read().unwrap().is_none(),
+                "{:?}",
+                handle.exception.read().unwrap()
+            );
+            let batches = session
+                .sql
+                .table("append_events")
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            let mut rows = Vec::new();
+            for batch in batches {
+                for row in 0..batch.num_rows() {
+                    let time = ScalarValue::try_from_array(batch.column(0), row).unwrap();
+                    let time_ms = match time {
+                        ScalarValue::TimestampSecond(Some(value), _) => value * 1000,
+                        ScalarValue::TimestampMillisecond(Some(value), _) => value,
+                        ScalarValue::TimestampMicrosecond(Some(value), _) => value / 1000,
+                        ScalarValue::TimestampNanosecond(Some(value), _) => value / 1_000_000,
+                        other => panic!("expected timestamp, got {other:?}"),
+                    };
+                    let count = ScalarValue::try_from_array(batch.column(1), row).unwrap();
+                    let ScalarValue::Int64(Some(count)) = count else {
+                        panic!("expected count");
+                    };
+                    rows.push(((time_ms - 1_577_836_800_000) / 1000, count));
+                }
+            }
+            rows.sort();
+            assert_eq!(rows, expected[step], "trigger {step}");
+        }
+        // A restart with no fresh input must not emit any finalized group again.
+        let mut source_kind = detect_source(&input).unwrap();
+        let state = StreamingCheckpoint::new(checkpoint.to_str().unwrap(), {
+            checkpoint_fingerprint(
+                &source_kind,
+                &input,
+                "memory",
+                "append",
+                "append_events",
+                "",
+                &None,
+                &HashMap::new(),
+                &[],
+                &[],
+                &None,
+                &None,
+            )
+        })
+        .unwrap();
+        let restored = state.restore(&mut source_kind).unwrap();
+        assert_eq!(
+            restored
+                .accumulated_rows
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum::<usize>(),
+            1
+        );
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn watermark_advances_monotonically_and_filters_with_previous_value() {
