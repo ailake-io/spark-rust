@@ -38,13 +38,36 @@ impl AnalyzerRule for SparkDivisionRule {
         "spark_double_division"
     }
 
-    fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> Result<LogicalPlan> {
+    fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
+        let ansi = config.execution.enable_ansi_mode;
         plan.transform_up_with_subqueries(|plan| {
             let schema = merge_schema(&plan.inputs());
             let names = NamePreserver::new(&plan);
             plan.map_expressions(|expr| {
                 let name = names.save(&expr);
                 let rewritten = expr.transform_up(|expr| {
+                    // Non-ANSI `a % 0` is NULL (ANSI raises REMAINDER_BY_ZERO).
+                    if let Expr::BinaryExpr(BinaryExpr {
+                        left,
+                        op: Operator::Modulo,
+                        right,
+                    }) = &expr
+                    {
+                        let guarded = matches!(right.as_ref(), Expr::ScalarFunction(f) if f.name() == "nullif");
+                        if !ansi && !guarded {
+                            let zero = datafusion::logical_expr::lit(0_i32)
+                                .cast_to(&right.get_type(&schema)?, &schema)?;
+                            return Ok(Transformed::yes(Expr::BinaryExpr(BinaryExpr::new(
+                                left.clone(),
+                                Operator::Modulo,
+                                Box::new(datafusion::functions::expr_fn::nullif(
+                                    right.as_ref().clone(),
+                                    zero,
+                                )),
+                            ))));
+                        }
+                        return Ok(Transformed::no(expr));
+                    }
                     let Expr::BinaryExpr(BinaryExpr {
                         left,
                         op: Operator::Divide,
@@ -111,6 +134,7 @@ impl ScalarUDFImpl for DoubleDivide {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let ansi = args.config_options.execution.enable_ansi_mode;
         let arrays = ColumnarValue::values_to_arrays(&args.args)?;
         let (left, right) = (
             arrays[0].as_primitive::<Float64Type>(),
@@ -120,7 +144,9 @@ impl ScalarUDFImpl for DoubleDivide {
             .iter()
             .zip(right.iter())
             .map(|pair| match pair {
-                (Some(_), Some(divisor)) if divisor == 0.0 => Err(divide_by_zero()),
+                (Some(_), Some(divisor)) if divisor == 0.0 => {
+                    if ansi { Err(divide_by_zero()) } else { Ok(None) }
+                }
                 (Some(dividend), Some(divisor)) => Ok(Some(dividend / divisor)),
                 _ => Ok(None),
             })
@@ -196,6 +222,7 @@ impl ScalarUDFImpl for IntegralDivide {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let ansi = args.config_options.execution.enable_ansi_mode;
         let arrays = ColumnarValue::values_to_arrays(&args.args)?;
         if is_year_month_interval(arrays[0].data_type())
             && is_year_month_interval(arrays[1].data_type())
@@ -221,7 +248,11 @@ impl ScalarUDFImpl for IntegralDivide {
                     ));
                 };
                 if divisor == 0 {
-                    return Err(divide_by_zero());
+                    if ansi {
+                        return Err(divide_by_zero());
+                    }
+                    output.push(None);
+                    continue;
                 }
                 output.push(Some(i64::from(dividend / divisor)));
             }
@@ -248,7 +279,9 @@ impl ScalarUDFImpl for IntegralDivide {
         let values = pairs
             .into_iter()
             .map(|pair| match pair {
-                (Some(_), Some(0)) => Err(divide_by_zero()),
+                (Some(_), Some(0)) => {
+                    if ansi { Err(divide_by_zero()) } else { Ok(None) }
+                }
                 (Some(dividend), Some(divisor)) => {
                     i64::try_from(dividend / divisor).map(Some).map_err(|_| {
                         DataFusionError::Execution("[ARITHMETIC_OVERFLOW] div overflow".into())

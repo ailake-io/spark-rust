@@ -3902,6 +3902,66 @@ impl ConnectSession {
                 vec![Vec::new()],
             )?);
         }
+        if let Some(statement) = parse_set_sql(query) {
+            // SET / SET k / SET k=v / RESET [k]: Spark answers (key, value) rows.
+            let mut rows: Vec<(String, String)> = Vec::new();
+            match statement {
+                SetSql::List => {
+                    for key in [
+                        "spark.sql.ansi.enabled",
+                        "spark.sql.caseSensitive",
+                        "spark.sql.session.timeZone",
+                        "spark.sql.shuffle.partitions",
+                    ] {
+                        if let Some(value) = self.sql.get_spark_config(key) {
+                            rows.push((key.to_owned(), value));
+                        }
+                    }
+                }
+                SetSql::Get(key) => {
+                    let value = self
+                        .sql
+                        .get_spark_config(&key)
+                        .unwrap_or_else(|| "<undefined>".to_owned());
+                    rows.push((key, value));
+                }
+                SetSql::Set(key, value) => {
+                    if let Err(error) = self.sql.set_spark_config(&key, &value) {
+                        // Like spark.conf.set: only SQL configs must be understood.
+                        if key.starts_with("spark.sql.") {
+                            return Err(ConnectError::Sql(error));
+                        }
+                    }
+                    rows.push((key, value));
+                }
+                SetSql::Reset(keys) => {
+                    let fresh = ConnectSession::new();
+                    for key in keys {
+                        if let Some(value) = fresh.sql_session().get_spark_config(&key) {
+                            self.sql.set_spark_config(&key, &value)?;
+                        }
+                    }
+                    return Ok(self.sql.read_batches(
+                        Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+                        vec![Vec::new()],
+                    )?);
+                }
+            }
+            let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+                datafusion::arrow::datatypes::Field::new("key", datafusion::arrow::datatypes::DataType::Utf8, false),
+                datafusion::arrow::datatypes::Field::new("value", datafusion::arrow::datatypes::DataType::Utf8, false),
+            ]));
+            let (keys, values): (Vec<String>, Vec<String>) = rows.into_iter().unzip();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(datafusion::arrow::array::StringArray::from(keys)),
+                    Arc::new(datafusion::arrow::array::StringArray::from(values)),
+                ],
+            )
+            .map_err(|error| ConnectError::UnsupportedPlan(error.to_string()))?;
+            return Ok(self.sql.read_batches(schema, vec![vec![batch]])?);
+        }
         if let Some(inner) = explain_sql_body(query) {
             // Spark answers EXPLAIN with one `plan` string column.
             let plan = self.sql.sql(inner).await?.physical_plan_string().await?;
@@ -13184,6 +13244,50 @@ struct TempViewSql {
     replace: bool,
     global: bool,
     if_not_exists: bool,
+}
+
+enum SetSql {
+    List,
+    Get(String),
+    Set(String, String),
+    Reset(Vec<String>),
+}
+
+/// Spark's `SET`, `SET key`, `SET key=value` and `RESET [key]`.
+fn parse_set_sql(sql: &str) -> Option<SetSql> {
+    let text = sql.trim().trim_end_matches(';').trim();
+    let (head, rest) = text
+        .split_once(char::is_whitespace)
+        .map_or((text, ""), |(head, rest)| (head, rest.trim()));
+    let clean = |key: &str| key.trim().trim_matches('`').to_owned();
+    if head.eq_ignore_ascii_case("RESET") {
+        return Some(SetSql::Reset(if rest.is_empty() {
+            Vec::new()
+        } else {
+            vec![clean(rest)]
+        }));
+    }
+    if !head.eq_ignore_ascii_case("SET") {
+        return None;
+    }
+    // `SET TIME ZONE`, `SET VARIABLE`, `SET CATALOG` are other statements.
+    let first = rest.split_whitespace().next().unwrap_or("");
+    if ["TIME", "VAR", "VARIABLE", "CATALOG", "-v"]
+        .iter()
+        .any(|word| first.eq_ignore_ascii_case(word))
+    {
+        return None;
+    }
+    if rest.is_empty() {
+        return Some(SetSql::List);
+    }
+    Some(match rest.split_once('=') {
+        Some((key, value)) => SetSql::Set(
+            clean(key),
+            value.trim().trim_matches(|c| c == '\'' || c == '"').to_owned(),
+        ),
+        None => SetSql::Get(clean(rest)),
+    })
 }
 
 /// The statement after `EXPLAIN [EXTENDED|FORMATTED|CODEGEN|COST]`.

@@ -11479,6 +11479,15 @@ pub fn user_error_message(error: &DataFusionError) -> String {
             "[UNRESOLVED_COLUMN.WITHOUT_SUGGESTION] A column, variable, or function parameter with name `{name}` cannot be resolved. SQLSTATE: 42703"
         );
     }
+    // `/` and `div` raise DIVIDE_BY_ZERO themselves; Arrow's error is `%`/pmod.
+    if text.contains("Divide by zero error") {
+        return "[REMAINDER_BY_ZERO] Remainder by zero. Use `try_mod` to tolerate divisor being 0 and return NULL instead. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error. SQLSTATE: 22012".to_owned();
+    }
+    if let Some(value) = between(&text, "Cannot cast value '", "' to value of ") {
+        return format!(
+            "[CAST_INVALID_INPUT] The value '{value}' of the type \"STRING\" cannot be cast because it is malformed. Correct the value as per the syntax, or change its target type. Use `try_cast` to tolerate malformed input and return NULL instead. SQLSTATE: 22018"
+        );
+    }
     if let Some(value) = between(&text, "Cannot cast string '", "' to value of ") {
         return format!(
             "[CAST_INVALID_INPUT] The value '{value}' of the type \"STRING\" cannot be cast because it is malformed. Correct the value as per the syntax, or change its target type. Use `try_cast` to tolerate malformed input and return NULL instead. SQLSTATE: 22018"

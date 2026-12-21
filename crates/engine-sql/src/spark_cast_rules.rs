@@ -24,13 +24,14 @@ impl AnalyzerRule for SparkCastRule {
         "spark_cast_rules"
     }
 
-    fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> Result<LogicalPlan> {
+    fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
+        let ansi = config.execution.enable_ansi_mode;
         plan.transform_up_with_subqueries(|plan| {
             let schema = merge_schema(&plan.inputs());
             let names = NamePreserver::new(&plan);
             plan.map_expressions(|expr| {
                 let name = names.save(&expr);
-                let rewritten = expr.transform_up(|expr| rewrite(expr, &schema))?;
+                let rewritten = expr.transform_up(|expr| rewrite(expr, &schema, ansi))?;
                 Ok(rewritten.update_data(|expr| name.restore(expr)))
             })
         })
@@ -62,13 +63,13 @@ fn type_name(data_type: &DataType) -> String {
     }
 }
 
-fn rewrite(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+fn rewrite(expr: Expr, schema: &DFSchema, ansi: bool) -> Result<Transformed<Expr>> {
     match expr {
         Expr::Cast(Cast { expr: inner, field }) => {
-            rewrite_cast(*inner, field.data_type().clone(), false, schema)
+            rewrite_cast(*inner, field.data_type().clone(), false, schema, ansi)
         }
         Expr::TryCast(TryCast { expr: inner, field }) => {
-            rewrite_cast(*inner, field.data_type().clone(), true, schema)
+            rewrite_cast(*inner, field.data_type().clone(), true, schema, ansi)
         }
         Expr::Case(case) => rewrite_case(case, schema),
         Expr::ScalarFunction(function) => rewrite_branch_function(function, schema),
@@ -81,6 +82,7 @@ fn rewrite_cast(
     target: DataType,
     try_cast: bool,
     schema: &DFSchema,
+    ansi: bool,
 ) -> Result<Transformed<Expr>> {
     let rebuild = |inner: Expr, target: DataType| {
         if try_cast {
@@ -111,6 +113,11 @@ fn rewrite_cast(
     }
     if let Some(rewritten) = timestamp_seconds_cast(&inner, &source, &target, try_cast) {
         return Ok(Transformed::yes(rewritten));
+    }
+    if !ansi && !try_cast {
+        if let Some(legacy) = legacy_cast(&inner, &source, &target) {
+            return Ok(Transformed::yes(legacy));
+        }
     }
     match (&source, &target) {
         (DataType::Boolean, DataType::Decimal128(..)) => Ok(Transformed::yes(rebuild(
@@ -397,4 +404,75 @@ fn check_input_types(function: &ScalarFunction, schema: &DFSchema) -> Result<()>
         }
     }
     Ok(())
+}
+
+/// Spark's non-ANSI CAST: malformed strings become NULL (a string with a
+/// fraction truncates to an integer), narrowing integers wrap around and
+/// fractional numbers saturate at the integer bounds (NaN is 0).
+fn legacy_cast(inner: &Expr, source: &DataType, target: &DataType) -> Option<Expr> {
+    use datafusion::functions::expr_fn::{greatest, least};
+    let try_cast = |expr: Expr, to: DataType| Expr::TryCast(TryCast::new(Box::new(expr), to));
+    let cast = |expr: Expr, to: DataType| Expr::Cast(Cast::new(Box::new(expr), to));
+    let bits = |data_type: &DataType| match data_type {
+        DataType::Int8 => Some(8_u32),
+        DataType::Int16 => Some(16),
+        DataType::Int32 => Some(32),
+        DataType::Int64 => Some(64),
+        _ => None,
+    };
+    if is_string(source) {
+        if target.is_integer() {
+            let decimal = try_cast(inner.clone(), DataType::Decimal128(38, 10));
+            return Some(try_cast(decimal, target.clone()));
+        }
+        if target.is_numeric()
+            || matches!(
+                target,
+                DataType::Date32 | DataType::Timestamp(..) | DataType::Boolean
+            )
+        {
+            return Some(try_cast(inner.clone(), target.clone()));
+        }
+        return None;
+    }
+    let target_bits = bits(target)?;
+    if let Some(source_bits) = bits(source) {
+        if source_bits <= target_bits {
+            return None;
+        }
+        // Two's-complement wrap computed in BIGINT.
+        let modulus = 1_i64 << target_bits;
+        let half = modulus / 2;
+        let value = cast(inner.clone(), DataType::Int64);
+        let wrapped = ((value % lit(modulus)) + lit(modulus)) % lit(modulus);
+        let signed = Expr::Case(Case::new(
+            None,
+            vec![(
+                Box::new(wrapped.clone().gt_eq(lit(half))),
+                Box::new(wrapped.clone() - lit(modulus)),
+            )],
+            Some(Box::new(wrapped)),
+        ));
+        return Some(cast(signed, target.clone()));
+    }
+    if matches!(source, DataType::Float32 | DataType::Float64) {
+        let (min, max) = match target {
+            DataType::Int8 => (i8::MIN as f64, i8::MAX as f64),
+            DataType::Int16 => (i16::MIN as f64, i16::MAX as f64),
+            DataType::Int32 => (i32::MIN as f64, i32::MAX as f64),
+            _ => (i64::MIN as f64, i64::MAX as f64),
+        };
+        let value = cast(inner.clone(), DataType::Float64);
+        let clamped = least(vec![greatest(vec![value.clone(), lit(min)]), lit(max)]);
+        let saturated = Expr::Case(Case::new(
+            None,
+            vec![(
+                Box::new(datafusion::functions::expr_fn::isnan(value)),
+                Box::new(lit(0.0_f64)),
+            )],
+            Some(Box::new(clamped)),
+        ));
+        return Some(try_cast(saturated, target.clone()));
+    }
+    None
 }
