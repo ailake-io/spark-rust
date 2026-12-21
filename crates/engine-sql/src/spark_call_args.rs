@@ -72,6 +72,7 @@ impl VisitorMut for CallArgsRewriter {
     }
 
     fn post_visit_select(&mut self, select: &mut Select) -> ControlFlow<Self::Break> {
+        self.changed |= alias_repeated_table_functions(select);
         self.changed |= outer_join_using(select);
         self.changed |= expand_named_generators(select);
         if select.from.is_empty() {
@@ -650,6 +651,62 @@ fn outer_rows(value: &Expr) -> Expr {
 /// but DataFusion takes the left side's. Rewritten to `ON l.c = r.c` with
 /// `*` and unqualified `c` spelled out. Covers a single join of named or
 /// aliased relations.
+/// `range(3) JOIN range(2) USING (id)`: Spark keeps unaliased table
+/// functions apart, DataFusion qualifies both as `range` and rejects the
+/// duplicate. Later repeats get a private alias.
+fn relation_alias(relation: &mut sqlparser::ast::TableFactor) -> &mut Option<sqlparser::ast::TableAlias> {
+    match relation {
+        sqlparser::ast::TableFactor::Derived { alias, .. } => alias,
+        _ => unreachable!(),
+    }
+}
+
+fn alias_repeated_table_functions(select: &mut Select) -> bool {
+    use sqlparser::ast::{TableAlias, TableFactor};
+    let mut seen = std::collections::HashSet::new();
+    let mut changed = false;
+    let mut index = 0;
+    for from in &mut select.from {
+        let relations = std::iter::once(&mut from.relation)
+            .chain(from.joins.iter_mut().map(|join| &mut join.relation));
+        for relation in relations {
+            // `range(n)` is already `(SELECT id FROM spark_range(n)) AS range`.
+            let alias = match relation {
+                TableFactor::Table {
+                    name,
+                    args: Some(_),
+                    alias,
+                    ..
+                } if alias.is_none() => {
+                    if seen.insert(name.to_string().to_ascii_lowercase()) {
+                        continue;
+                    }
+                    alias
+                }
+                TableFactor::Derived {
+                    alias: Some(current),
+                    ..
+                } if current.name.value == "range" => {
+                    if seen.insert("range".into()) {
+                        continue;
+                    }
+                    &mut *relation_alias(relation)
+                }
+                _ => continue,
+            };
+            index += 1;
+            *alias = Some(TableAlias {
+                explicit: true,
+                name: Ident::new(format!("__table_function{index}")),
+                columns: vec![],
+                at: None,
+            });
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn outer_join_using(select: &mut Select) -> bool {
     use sqlparser::ast::{
         BinaryOperator, ExceptSelectItem, JoinConstraint, JoinOperator,
@@ -1220,5 +1277,15 @@ mod subscript_tests {
             sql.contains("`spark_extract_value`(`spark_extract_value`(named_struct('x', 1), 'x'), 1)"),
             "{sql}"
         );
+    }
+}
+
+#[cfg(test)]
+mod table_function_alias_tests {
+    #[test]
+    fn repeated_table_functions_get_aliases() {
+        let sql = super::rewrite_call_args("SELECT * FROM range(3) JOIN range(2) USING (id)")
+            .unwrap();
+        assert!(sql.contains("AS __table_function1"), "{sql}");
     }
 }
