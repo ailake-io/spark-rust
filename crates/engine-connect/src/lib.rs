@@ -8201,6 +8201,14 @@ impl ConnectSession {
                         .unwrap_or(0)
                         .saturating_add(1);
                     let batches = query.limit(0, Some(fetch))?.collect().await?;
+                    // Spark renders zoned timestamps in the session time zone.
+                    let batches = match self.sql.get_spark_config("spark.sql.session.timeZone") {
+                        Some(zone) => batches
+                            .iter()
+                            .map(|batch| with_display_zone(batch, &zone))
+                            .collect::<Result<Vec<_>, _>>()?,
+                        None => batches,
+                    };
                     let output = format_show_string(
                         schema.as_ref(),
                         &batches,
@@ -11061,6 +11069,48 @@ fn crosstab_string(value: &ScalarValue, remove_backticks: bool) -> Result<String
     } else {
         value
     })
+}
+
+/// `batch` with every zoned timestamp (nested too) relabelled to `zone`,
+/// so it displays as local time there.
+fn with_display_zone(batch: &RecordBatch, zone: &str) -> Result<RecordBatch, ConnectError> {
+    fn rezone(data_type: &ArrowDataType, zone: &Arc<str>) -> ArrowDataType {
+        use ArrowDataType as T;
+        match data_type {
+            T::Timestamp(unit, Some(_)) => T::Timestamp(*unit, Some(Arc::clone(zone))),
+            T::List(field) => T::List(Arc::new(
+                field.as_ref().clone().with_data_type(rezone(field.data_type(), zone)),
+            )),
+            T::Struct(fields) => T::Struct(
+                fields
+                    .iter()
+                    .map(|field| {
+                        Arc::new(field.as_ref().clone().with_data_type(rezone(field.data_type(), zone)))
+                    })
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+    let zone: Arc<str> = Arc::from(zone);
+    let mut fields = Vec::new();
+    let mut columns = Vec::new();
+    for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
+        let target = rezone(field.data_type(), &zone);
+        if &target == field.data_type() {
+            fields.push(Arc::clone(field));
+            columns.push(Arc::clone(column));
+            continue;
+        }
+        let Ok(cast) = datafusion::arrow::compute::cast(column, &target) else {
+            fields.push(Arc::clone(field));
+            columns.push(Arc::clone(column));
+            continue;
+        };
+        fields.push(Arc::new(field.as_ref().clone().with_data_type(target)));
+        columns.push(cast);
+    }
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
 }
 
 fn format_show_string(
