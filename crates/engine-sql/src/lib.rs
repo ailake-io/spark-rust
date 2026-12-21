@@ -76,6 +76,7 @@ mod spark_avro;
 mod spark_extract_value;
 mod lambda_reindex;
 mod case_idents;
+mod scalar_subquery_fallback;
 mod sliding_fallback;
 mod spark_decimal_arith;
 mod spark_pivot;
@@ -17921,6 +17922,9 @@ impl NativeSession {
                 .with_analyzer_rule(Arc::new(first_last_window::SparkFirstLastWindowNullsRule))
                 .with_analyzer_rule(Arc::new(window_rank_types::SparkWindowRankTypesRule))
                 .with_analyzer_rule(Arc::new(sliding_fallback::SlidingFallbackRule))
+                .with_analyzer_rule(Arc::new(
+                    scalar_subquery_fallback::ScalarSubqueryFallbackRule,
+                ))
                 .with_physical_optimizer_rule(Arc::new(lambda_reindex::LambdaReindexRule)),
         )
         .build();
