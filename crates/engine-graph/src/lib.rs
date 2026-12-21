@@ -742,28 +742,25 @@ impl<V, E> Graph<V, E> {
     }
 
     /// Runs local fixed-iteration PageRank. Vertices start with rank 1.0;
-    /// dangling rank is not redistributed, matching GraphX's basic model.
+    /// dangling rank is not redistributed during iteration. Final ranks are
+    /// normalized to vertex count and edges carry 1/outDegree, as in GraphX.
     pub fn page_rank(
         &self,
         iterations: usize,
         reset_probability: f64,
-    ) -> Result<Graph<f64, E>, GraphError>
-    where
-        E: Clone,
-    {
+    ) -> Result<Graph<f64, f64>, GraphError> {
         if iterations == 0 {
             return Err(GraphError::InvalidIterationCount);
         }
         if !reset_probability.is_finite() || !(0.0..=1.0).contains(&reset_probability) {
             return Err(GraphError::InvalidResetProbability);
         }
-        let out_degrees = self.out_degrees();
+        let edges = self.page_rank_edges();
         let mut ranks: BTreeMap<_, _> = self.vertices.keys().map(|&id| (id, 1.0)).collect();
         for _ in 0..iterations {
             let mut incoming = BTreeMap::<VertexId, f64>::new();
-            for edge in &self.edges {
-                let degree = out_degrees[&edge.src_id] as f64;
-                *incoming.entry(edge.dst_id).or_default() += ranks[&edge.src_id] / degree;
+            for edge in &edges {
+                *incoming.entry(edge.dst_id).or_default() += ranks[&edge.src_id] * edge.attr;
             }
             for id in self.vertices.keys() {
                 ranks.insert(
@@ -773,29 +770,26 @@ impl<V, E> Graph<V, E> {
                 );
             }
         }
+        normalize_page_ranks(&mut ranks);
         Ok(Graph {
             vertices: ranks,
-            edges: self.edges.clone(),
+            edges,
             cached: false,
         })
     }
 
-    /// Runs local PageRank until the largest per-vertex rank change is at most
-    /// `tolerance`, or `max_iterations` is reached. The result is normalized
-    /// to sum to the vertex count, matching GraphX's non-personalized
-    /// convergence API when dangling vertices are present. This synchronous
-    /// implementation is bounded and does not reproduce GraphX Pregel's
-    /// delta-only message scheduling or distributed reduction order.
+    /// Local GraphX delta-message PageRank convergence. Only sources with a
+    /// delta strictly above tolerance send messages, and only vertices that
+    /// received a message become active in the next round (EdgeDirection::Out).
+    /// Ranks normalize to vertex count; edges carry 1/outDegree weights.
+    /// max_iterations is an explicit local safety bound, not distributed HA.
     pub fn page_rank_until_convergence(
         &self,
         tolerance: f64,
         reset_probability: f64,
         max_iterations: usize,
-    ) -> Result<Graph<f64, E>, GraphError>
-    where
-        E: Clone,
-    {
-        if !tolerance.is_finite() || tolerance < 0.0 {
+    ) -> Result<Graph<f64, f64>, GraphError> {
+        if tolerance.is_nan() || tolerance < 0.0 {
             return Err(GraphError::InvalidTolerance);
         }
         if max_iterations == 0 || max_iterations > MAX_LOCAL_PAGERANK_ITERATIONS {
@@ -804,37 +798,52 @@ impl<V, E> Graph<V, E> {
         if !reset_probability.is_finite() || !(0.0..=1.0).contains(&reset_probability) {
             return Err(GraphError::InvalidResetProbability);
         }
-        let out_degrees = self.out_degrees();
-        let mut ranks: BTreeMap<_, _> = self.vertices.keys().map(|&id| (id, 0.0)).collect();
+        let edges = self.page_rank_edges();
+        // GraphX's initial vertex program receives reset/(1-reset), including
+        // its IEEE NaN behavior at reset=1. Do not replace this by reset itself.
+        let initial = (1.0 - reset_probability) * (reset_probability / (1.0 - reset_probability));
+        let mut ranks: BTreeMap<_, _> = self.vertices.keys().map(|&id| (id, initial)).collect();
+        let mut deltas = ranks.clone();
+        let mut active: BTreeSet<_> = self.vertices.keys().copied().collect();
         for _ in 0..max_iterations {
-            let mut incoming = BTreeMap::<VertexId, f64>::new();
-            for edge in &self.edges {
-                let degree = out_degrees[&edge.src_id] as f64;
-                *incoming.entry(edge.dst_id).or_default() += ranks[&edge.src_id] / degree;
+            let mut messages = BTreeMap::<VertexId, f64>::new();
+            for edge in &edges {
+                if active.contains(&edge.src_id) && deltas[&edge.src_id] > tolerance {
+                    *messages.entry(edge.dst_id).or_default() += deltas[&edge.src_id] * edge.attr;
+                }
             }
-            let mut delta = 0.0_f64;
-            for id in self.vertices.keys() {
-                let updated = reset_probability
-                    + (1.0 - reset_probability) * incoming.get(id).copied().unwrap_or_default();
-                delta = delta.max((updated - ranks[id]).abs());
-                ranks.insert(*id, updated);
-            }
-            if delta <= tolerance {
+            if messages.is_empty() {
                 break;
             }
-        }
-        let rank_sum: f64 = ranks.values().sum();
-        if rank_sum > 0.0 && rank_sum.is_finite() {
-            let scale = self.vertices.len() as f64 / rank_sum;
-            for rank in ranks.values_mut() {
-                *rank *= scale;
+            active.clear();
+            for (id, message) in messages {
+                let previous = ranks[&id];
+                let updated = previous + (1.0 - reset_probability) * message;
+                ranks.insert(id, updated);
+                deltas.insert(id, updated - previous);
+                active.insert(id);
             }
         }
+        normalize_page_ranks(&mut ranks);
         Ok(Graph {
             vertices: ranks,
-            edges: self.edges.clone(),
+            edges,
             cached: false,
         })
+    }
+
+    fn page_rank_edges(&self) -> Vec<Edge<f64>> {
+        let out_degrees = self.out_degrees();
+        self.edges
+            .iter()
+            .map(|edge| {
+                Edge::new(
+                    edge.src_id,
+                    edge.dst_id,
+                    1.0 / out_degrees[&edge.src_id] as f64,
+                )
+            })
+            .collect()
     }
 
     /// Computes weakly connected components by propagating the minimum vertex
@@ -1213,6 +1222,16 @@ impl<V: Clone> Graph<V, f64> {
             }
         }
         self.map_vertices(|id, _attr| distances.get(&id).cloned().unwrap_or_default())
+    }
+}
+
+// GraphX normalizes ordinary PageRank to vertex count. Preserve IEEE values
+// when rank_sum is zero/NaN, as the reference does for boundary reset values.
+fn normalize_page_ranks(ranks: &mut BTreeMap<VertexId, f64>) {
+    let rank_sum: f64 = ranks.values().sum();
+    let scale = ranks.len() as f64 / rank_sum;
+    for rank in ranks.values_mut() {
+        *rank *= scale;
     }
 }
 
