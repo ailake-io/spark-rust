@@ -65,6 +65,27 @@ Evidências: `target/project_audit/2026-12-21-parity-review/{workspace-libraries
 | P3 | JPEG YCCK | Testes usam tolerância e evidência anterior registra diferença de pixels; não houve nova medição pixel a pixel. | Decoder/conversão e corpus diferencial se igualdade exata for requisito. |
 | Plugin JVM | Hadoop/Scala | CSV declara quatro saveAsHadoop* sem suporte correspondente; callbacks/listeners Scala não são hospedados pelo motor. | Implementação/teste somente no plugin JVM, preservando o motor Rust sem JVM. |
 
+## Varredura código × documento (após `bfe52d5`)
+
+Conferido item a item no código do HEAD (33 commits após `bb286df`).
+
+**Já resolvido, linha da tabela acima desatualizada:**
+- Erros e serviços Connect: `interrupt` (all/tag/operationId), `CloneSession` e `FetchErrorDetails` estão implementados em `server.rs`; erros saem com `google.rpc.ErrorInfo`, `errorClass` e SQLSTATE. Falta só cancelar tarefa já em execução no scheduler de cluster.
+- SQL/DataFrame corrigidos nesta sessão contra Spark 4.3.0 (comparação por scripts): aritmética decimal, PIVOT SQL, outer JOIN USING, inserts em tabela de catálogo, partições NULL, inferência JSON/CSV, `_SUCCESS`, timezone de sessão, `to_json`, `F.window` tumbling, `struct('*')`, qualquer agregação em frame deslizante, `mapInArrow` com nulabilidade, `EXPLAIN` com coluna `plan`, `range() JOIN range() USING`.
+
+**Confirmado ainda pendente no código:**
+- Streaming: janela deslizante/sessão/offset/fracionária recusadas (`append_aggregate_watermark`); estado não incremental; sink só memory para agregação.
+- Streaming com duas fontes: `rewrite_source` troca os dois lados de um Join pelo mesmo lote, sem recusa. Bug silencioso.
+- K8s (`deploy/k8s/spark-rust.yaml`): PVC `spark-rust-data` usado e não definido; Deployment do Connect sem Service.
+- Python `mapInPandas`/`mapInArrow`/RDD: subprocesso local no servidor Connect (`python_map_partitions.rs`), não nos workers. O docstring de `python/spark_rust_rdd.py` ainda diz que o trabalho “stays distributed”: texto errado.
+- RDD: sem `saveAsHadoop*`, `getResourceProfile`, `withResources`, `collectWithJobGroup`, barrier.
+- ML: 40 `collect().await` em `ml_command.rs` (treino/transform coletam no driver).
+- GraphX: só local (cabeçalho de `engine-graph`).
+- Avro `from_avro`: só `mode` e `avroSchema` (mais rebase); demais opções recusadas.
+- Lateral correlacionado: limite de 250 mil linhas de saída.
+- SQL: subquery escalar correlacionada com predicado não-igualdade falha (DataFusion); escrita ORC de decimal e tipos aninhados não suportada (crate `orc-rust`); `LEFT JOIN USING` entre dois `range()` devolve `id` nulo.
+- Certificação final (suíte de integração, release, Docker Compose, kind) não executada sobre o HEAD.
+
 ## Leitura correta dos CSVs
 
 O [inventário por registro](paridade-inventario-2026-12-21.csv) preserva os status dos seis catálogos. São **1.927 registros sobrepostos**, não1.927 funcionalidades únicas ou testes aprovados.
