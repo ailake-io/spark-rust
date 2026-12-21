@@ -3842,6 +3842,12 @@ impl ConnectSession {
         if let Some(udtf_query) = self.try_run_registered_udtf_sql(query).await? {
             return Ok(udtf_query);
         }
+        if self.try_insert_into_catalog_table(query).await? {
+            return Ok(self.sql.read_batches(
+                Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+                vec![Vec::new()],
+            )?);
+        }
         let Some(statement) = catalog::parse_catalog_statement(query) else {
             let result = self.sql.sql(query).await?;
             // DataFusion DML answers with a `count: UInt64` row; Spark's
@@ -3863,6 +3869,10 @@ impl ConnectSession {
         };
         let batch = self.execute_catalog_statement(statement?).await?;
         self.sync_catalog_tables().await?;
+        if batch.num_columns() == 0 {
+            // Arrow IPC cannot carry a batch without columns.
+            return Ok(self.sql.read_batches(batch.schema(), vec![Vec::new()])?);
+        }
         let relation = proto::Relation {
             common: None,
             rel_type: Some(proto::relation::RelType::LocalRelation(
@@ -5615,6 +5625,64 @@ impl ConnectSession {
                 .await?;
         }
         self.update_catalog(|catalog| catalog.put(table))
+    }
+
+    /// SQL `INSERT INTO|OVERWRITE [TABLE] t <query>` into a table of the
+    /// session catalog, which is registered as a read-only view: runs the
+    /// query through `insertInto`. Column lists and PARTITION clauses are
+    /// left to the SQL engine.
+    async fn try_insert_into_catalog_table(&self, sql: &str) -> Result<bool, ConnectError> {
+        use proto::write_operation::SaveMode;
+        use datafusion::sql::sqlparser::ast::{Statement, TableObject};
+        use datafusion::sql::sqlparser::dialect::HiveDialect;
+        use datafusion::sql::sqlparser::parser::Parser;
+        if !sql
+            .trim_start()
+            .get(..6)
+            .is_some_and(|w| w.eq_ignore_ascii_case("INSERT"))
+        {
+            return Ok(false);
+        }
+        let Ok(statements) = Parser::parse_sql(&HiveDialect {}, sql) else {
+            return Ok(false);
+        };
+        let [Statement::Insert(insert)] = statements.as_slice() else {
+            return Ok(false);
+        };
+        let (TableObject::TableName(table), Some(source)) = (&insert.table, &insert.source) else {
+            return Ok(false);
+        };
+        if !insert.columns.is_empty() || insert.partitioned.is_some() {
+            return Ok(false);
+        }
+        let table_name = table.to_string();
+        let (database, name) =
+            catalog::parse_table_identifier(&table_name, &self.current_database()?)?;
+        let is_temp_view = self
+            .temp_views
+            .lock()
+            .map_err(|_| ConnectError::UnsupportedPlan("temp view lock is poisoned".into()))?
+            .contains(&name.to_lowercase());
+        if is_temp_view || self.catalog_table(&database, &name)?.is_none() {
+            return Ok(false);
+        }
+        let write = proto::WriteOperation {
+            input: Some(proto::Relation {
+                common: None,
+                rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                    query: source.to_string(),
+                    ..Default::default()
+                })),
+            }),
+            ..Default::default()
+        };
+        let mode = if insert.overwrite {
+            SaveMode::Overwrite
+        } else {
+            SaveMode::Append
+        };
+        self.insert_into(&write, mode, &table_name).await?;
+        Ok(true)
     }
 
     async fn insert_into(
