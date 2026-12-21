@@ -76,6 +76,7 @@ mod spark_avro;
 mod spark_extract_value;
 mod lambda_reindex;
 mod spark_decimal_arith;
+mod spark_pivot;
 mod spark_overflow;
 mod spark_protobuf;
 
@@ -20453,6 +20454,23 @@ impl NativeSession {
         // comandos Spark específicos estão implementados nativamente.
         let normalized = spark_string_literals::normalize_string_literals(query);
         let query = normalized.as_deref().unwrap_or(query);
+        if let Some(sources) = spark_pivot::pivot_sources(query) {
+            let mut columns = Vec::with_capacity(sources.len());
+            for source in sources {
+                let planned = Box::pin(self.sql(&format!("SELECT * FROM {source}"))).await?;
+                columns.push(
+                    planned
+                        .schema()
+                        .fields()
+                        .iter()
+                        .map(|f| f.name().clone())
+                        .collect::<Vec<_>>(),
+                );
+            }
+            if let Some(rewritten) = spark_pivot::rewrite_pivots(query, &columns) {
+                return Box::pin(self.sql(&rewritten)).await;
+            }
+        }
         // Spark's output names, from the query as written.
         let named = spark_names::name_select_items(query);
         let query = named.as_deref().unwrap_or(query);
