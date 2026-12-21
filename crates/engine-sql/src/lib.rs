@@ -18944,6 +18944,25 @@ impl NativeSession {
             let function = ScalarUDF::new_from_impl(SubstringIndexFunction::new());
             return Ok(function.call(arguments));
         }
+        if name.eq_ignore_ascii_case("window") {
+            // DataFrame `F.window(ts, duration[, slide[, start]])`: a tumbling
+            // window is the single element of `spark_window_array`.
+            let tumbling = match arguments.as_slice() {
+                [_, _] => true,
+                [_, duration, slide, ..] => duration == slide,
+                _ => false,
+            };
+            if !tumbling {
+                return Err(DataFusionError::Plan(
+                    "sliding window() is only supported in SQL GROUP BY".into(),
+                ));
+            }
+            let windows = self.context.udf("spark_window_array")?.call(arguments);
+            return Ok(self
+                .context
+                .udf("array_element")?
+                .call(vec![windows, lit(1_i64)]));
+        }
         if let Ok(function) = self.context.udf(name) {
             return Ok(function.call(arguments.clone()));
         }

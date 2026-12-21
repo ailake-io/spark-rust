@@ -9746,7 +9746,18 @@ impl ConnectSession {
                     let input = aggregate.input.as_ref().ok_or_else(|| {
                         ConnectError::UnsupportedPlan("Aggregate has no input".into())
                     })?;
-                    let query = self.plan_relation(input).await?;
+                    let mut query = self.plan_relation(input).await?;
+                    // Spark drops rows whose time window is NULL (NULL timestamp).
+                    for expression in &aggregate.grouping_expressions {
+                        if let Some(proto::expression::ExprType::UnresolvedFunction(function)) =
+                            &expression.expr_type
+                        {
+                            if function.function_name.eq_ignore_ascii_case("window") {
+                                let window = connect_expression(expression, &self.sql)?;
+                                query = query.filter(window.is_not_null())?;
+                            }
+                        }
+                    }
                     let groups = aggregate
                         .grouping_expressions
                         .iter()
@@ -12542,6 +12553,12 @@ fn spark_auto_name(expression: &proto::Expression) -> Option<String> {
         ExprType::UpdateFields(_)
         | ExprType::CommonInlineUserDefinedFunction(_)
         | ExprType::Window(_) => spark_sql_text(expression),
+        // Spark names a time window column `window`.
+        ExprType::UnresolvedFunction(function)
+            if function.function_name.eq_ignore_ascii_case("window") =>
+        {
+            Some("window".into())
+        }
         _ => {
             let text = spark_sql_text(expression)?;
             engine_sql::spark_expression_name(&text).or(Some(text))
