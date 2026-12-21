@@ -10,8 +10,8 @@
 //! other aggregate plans are rejected. Table sources diff append-only snapshots
 //! by row multiplicity and reject updates/deletes; `foreachBatch`/`foreach` sinks
 //! are rejected. Update mode supports only unwatermarked aggregate queries to
-//! the memory sink, which emits rows whose aggregate values changed since the
-//! previous trigger. It recomputes from retained input rows each batch.
+//! the memory sink, which emits the groups touched by each trigger, including
+//! unchanged aggregate values. It recomputes from retained input rows each batch.
 
 use super::{ConnectError, ConnectSession, encode_batches, proto};
 use base64::Engine as _;
@@ -712,19 +712,14 @@ pub(crate) fn contains_streaming(rel: &proto::Relation) -> bool {
 
 fn supports_update_aggregate(rel: &proto::Relation) -> bool {
     match &rel.rel_type {
-        Some(proto::relation::RelType::Aggregate(_)) => true,
-        Some(proto::relation::RelType::Project(plan)) => plan
-            .input
-            .as_ref()
-            .is_some_and(|input| supports_update_aggregate(input)),
-        Some(proto::relation::RelType::Sort(plan)) => plan
-            .input
-            .as_ref()
-            .is_some_and(|input| supports_update_aggregate(input)),
-        Some(proto::relation::RelType::SubqueryAlias(plan)) => plan
-            .input
-            .as_ref()
-            .is_some_and(|input| supports_update_aggregate(input)),
+        Some(proto::relation::RelType::Aggregate(plan)) => {
+            plan.group_type == proto::aggregate::GroupType::Groupby as i32
+                && plan.grouping_sets.is_empty()
+                && plan
+                    .input
+                    .as_deref()
+                    .is_some_and(|input| !contains_aggregate(input))
+        }
         _ => false,
     }
 }
@@ -880,40 +875,36 @@ fn validate_update_mode(
         Ok(())
     } else {
         Err(ConnectError::UnsupportedPlan(
-            "streaming update mode currently requires an unwatermarked aggregate and the memory sink".into(),
+            "streaming update mode currently requires a direct unwatermarked GROUPBY aggregate (no nested or post-aggregate plans) and the memory sink".into(),
         ))
     }
 }
 
 fn update_rows(
     batches: Vec<RecordBatch>,
-    previous: &[RecordBatch],
+    touched: &[RecordBatch],
+    group_columns: usize,
 ) -> Result<Vec<RecordBatch>, ConnectError> {
-    let mut previous_rows = HashSet::new();
-    for batch in previous {
+    let key = |batch: &RecordBatch, row| {
+        (0..group_columns)
+            .map(|column| {
+                ScalarValue::try_from_array(batch.column(column), row)
+                    .map(super::canonicalize_set_operation_value)
+                    .map_err(ConnectError::Sql)
+            })
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let mut touched_groups = HashSet::new();
+    for batch in touched {
         for row in 0..batch.num_rows() {
-            let signature = (0..batch.num_columns())
-                .map(|column| {
-                    ScalarValue::try_from_array(batch.column(column), row)
-                        .map(|value| format!("{value:?}"))
-                        .map_err(ConnectError::Sql)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            previous_rows.insert(signature);
+            touched_groups.insert(key(batch, row)?);
         }
     }
     let mut output = Vec::new();
     for batch in batches {
         let mut indices = Vec::new();
         for row in 0..batch.num_rows() {
-            let signature = (0..batch.num_columns())
-                .map(|column| {
-                    ScalarValue::try_from_array(batch.column(column), row)
-                        .map(|value| format!("{value:?}"))
-                        .map_err(ConnectError::Sql)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            if !previous_rows.contains(&signature) {
+            if touched_groups.contains(&key(&batch, row)?) {
                 indices.push(row as u64);
             }
         }
@@ -1905,9 +1896,25 @@ async fn run_streaming_loop(
                     if let Ok(mut guard) = session.current_tws_replay.lock() {
                         *guard = true;
                     }
-                    let previous_output = if update_snapshot_mode && !accumulated_rows.is_empty() {
-                        execute_remainder(&session, &input_relation, accumulated_rows.clone())
-                            .await?
+                    let mut touched_relation = input_relation.clone();
+                    let group_columns = if update_snapshot_mode {
+                        let Some(proto::relation::RelType::Aggregate(aggregate)) =
+                            &mut touched_relation.rel_type
+                        else {
+                            return Err(ConnectError::UnsupportedPlan(
+                                "update requires a direct aggregate".into(),
+                            ));
+                        };
+                        // Only discover touched keys: evaluating aggregate
+                        // expressions on one trigger could fail even when the
+                        // expression is valid over the accumulated input.
+                        aggregate.aggregate_expressions.clear();
+                        aggregate.grouping_expressions.len()
+                    } else {
+                        0
+                    };
+                    let touched_output = if update_snapshot_mode && group_columns != 0 {
+                        execute_remainder(&session, &touched_relation, filtered.clone()).await?
                     } else {
                         Vec::new()
                     };
@@ -1915,8 +1922,8 @@ async fn run_streaming_loop(
                     let exec_batches = accumulated_rows.clone();
                     let mut output =
                         execute_remainder(&session, &input_relation, exec_batches).await?;
-                    if update_snapshot_mode {
-                        output = update_rows(output, &previous_output)?;
+                    if update_snapshot_mode && group_columns != 0 {
+                        output = update_rows(output, &touched_output, group_columns)?;
                     }
                     write_sink(
                         &session,
@@ -4123,6 +4130,7 @@ mod checkpoint_tests {
             rel_type: Some(proto::relation::RelType::Aggregate(Box::new(
                 proto::Aggregate {
                     input: Some(Box::new(source.clone())),
+                    group_type: proto::aggregate::GroupType::Groupby as i32,
                     ..Default::default()
                 },
             ))),
@@ -4214,6 +4222,119 @@ mod checkpoint_tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(values, vec![1, 2, 1, 3]);
+    }
+
+    #[tokio::test]
+    async fn update_emits_touched_groups_even_when_sum_does_not_change() {
+        let root =
+            std::env::temp_dir().join(format!("spark-update-touched-{}", uuid::Uuid::new_v4()));
+        let source = root.join("input");
+        std::fs::create_dir_all(&source).unwrap();
+        let mut input = append_event_aggregate(&source);
+        let Some(proto::relation::RelType::Aggregate(aggregate)) = &mut input.rel_type else {
+            unreachable!();
+        };
+        let watermark = aggregate.input.take().unwrap();
+        let Some(proto::relation::RelType::WithWatermark(watermark)) = watermark.rel_type else {
+            unreachable!();
+        };
+        aggregate.input = watermark.input;
+        let Some(proto::relation::RelType::Read(read)) =
+            &mut aggregate.input.as_mut().unwrap().rel_type
+        else {
+            unreachable!();
+        };
+        let Some(proto::read::ReadType::DataSource(data_source)) = &mut read.read_type else {
+            unreachable!();
+        };
+        data_source.schema = Some("key STRING, value BIGINT".into());
+        aggregate.grouping_expressions = vec![event_attribute("key")];
+        aggregate.aggregate_expressions = vec![proto::Expression {
+            common: None,
+            expr_type: Some(proto::expression::ExprType::UnresolvedFunction(
+                proto::expression::UnresolvedFunction {
+                    function_name: "sum".into(),
+                    arguments: vec![event_attribute("value")],
+                    ..Default::default()
+                },
+            )),
+        }];
+        let session = ConnectSession::new();
+        let expected = [
+            vec![("a", 5), ("b", 7)],
+            vec![("a", 5), ("a", 5), ("b", 7)],
+            vec![("a", 5), ("a", 5), ("b", 7), ("b", 7)],
+        ];
+        for (step, values) in [
+            vec![("a", 5), ("b", 7)],
+            vec![("a", 0)],
+            vec![("b", -7), ("b", 7)],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let text = values
+                .iter()
+                .map(|(key, value)| serde_json::json!({"key":key,"value":value}).to_string() + "\n")
+                .collect::<String>();
+            std::fs::write(source.join(format!("{step}.json")), text).unwrap();
+            let started = session
+                .start_streaming_query(&proto::WriteStreamOperationStart {
+                    input: Some(input.clone()),
+                    format: "memory".into(),
+                    output_mode: "update".into(),
+                    query_name: "update_touched".into(),
+                    options: HashMap::from([(
+                        "checkpointLocation".into(),
+                        root.join("checkpoint").to_string_lossy().into_owned(),
+                    )]),
+                    trigger: Some(proto::write_stream_operation_start::Trigger::AvailableNow(
+                        true,
+                    )),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let id = started.query_id.unwrap().id;
+            let handle = session.streaming_registry().read().unwrap()[&id].clone();
+            assert!(wait_terminated(&handle, Some(20_000)).await);
+            assert!(
+                handle.exception.read().unwrap().is_none(),
+                "{:?}",
+                handle.exception.read().unwrap()
+            );
+            let batches = session
+                .sql
+                .table("update_touched")
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            let mut rows = Vec::new();
+            for batch in batches {
+                let keys = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::StringArray>()
+                    .unwrap();
+                let sums = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                for row in 0..batch.num_rows() {
+                    rows.push((keys.value(row).to_owned(), sums.value(row)));
+                }
+            }
+            rows.sort();
+            let wanted = expected[step]
+                .iter()
+                .map(|(key, value)| (key.to_string(), *value))
+                .collect::<Vec<_>>();
+            assert_eq!(rows, wanted, "trigger {step}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
