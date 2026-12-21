@@ -59,6 +59,9 @@ fn decode_udf(name: &str, buf: &[u8]) -> Result<Arc<ScalarUDF>> {
             return udf;
         }
     }
+    if let Some(udf) = engine_sql::internal_scalar_udf(name) {
+        return Ok(udf);
+    }
     Err(DataFusionError::NotImplemented(format!(
         "function '{name}' cannot be decoded on this node (is its plugin configured?)"
     )))

@@ -29,6 +29,10 @@ spark.read.parquet("s3://bucket/events/").where("country = 'BR'").count()
 Any Spark Connect 4.x client works: PySpark (`pyspark[connect]` or the
 `pyspark-client` package), the Scala/Java client, and others.
 
+End scripts with `spark.stop()`. With Python 3.14 and grpcio 1.86, a script
+that exits without it can hang in gRPC's cleanup; this also happens against
+Apache Spark's own Connect server.
+
 ## Cluster mode
 
 ```bash

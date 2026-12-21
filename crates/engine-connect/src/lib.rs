@@ -17,6 +17,7 @@ mod catalog;
 mod duckdb_plugin;
 mod jvm_plugin;
 pub use jvm_plugin::register_cluster_codec as register_jvm_cluster_codec;
+mod sql_params;
 mod ml_command;
 mod local_relation_cache;
 mod python_cogroup_map;
@@ -7850,7 +7851,9 @@ impl ConnectSession {
                 return self.query_from_cache(cached).await;
             }
             match relation.rel_type.as_ref() {
-                Some(proto::relation::RelType::Sql(sql)) => self.run_sql(&sql.query).await,
+                Some(proto::relation::RelType::Sql(sql)) => {
+                    self.run_sql(&sql_params::bind_sql_parameters(sql)?).await
+                }
                 Some(proto::relation::RelType::Catalog(request)) => {
                     self.sync_catalog_tables().await?;
                     self.plan_catalog(request).await
@@ -11860,16 +11863,169 @@ fn connect_literal_scalar(
         Some(proto::expression::literal::LiteralType::String(value)) => {
             Ok(ScalarValue::Utf8(Some(value.clone())))
         }
-        Some(proto::expression::literal::LiteralType::Null(_)) => {
-            let data_type = literal.data_type.as_ref().ok_or_else(|| {
-                ConnectError::UnsupportedPlan("NULL literal has no data type".into())
-            })?;
+        Some(proto::expression::literal::LiteralType::Null(data_type)) => {
+            let data_type = literal.data_type.as_ref().unwrap_or(data_type);
             ScalarValue::try_from(connect_data_type(data_type)?).map_err(ConnectError::Sql)
+        }
+        Some(proto::expression::literal::LiteralType::Binary(value)) => {
+            Ok(ScalarValue::Binary(Some(value.clone())))
+        }
+        Some(proto::expression::literal::LiteralType::Decimal(decimal)) => {
+            // Spark: precision/scale of the value, widened by the declared ones.
+            let (unscaled, digits, scale) = parse_decimal_literal(&decimal.value)?;
+            let scale_wanted = decimal
+                .scale
+                .map_or(scale, |declared| scale.max(declared as u32));
+            let unscaled = unscaled
+                .checked_mul(10i128.pow(scale_wanted - scale))
+                .ok_or_else(|| ConnectError::UnsupportedPlan("decimal literal overflow".into()))?;
+            let digits = digits + (scale_wanted - scale);
+            let precision = decimal
+                .precision
+                .map_or(digits, |declared| digits.max(declared as u32))
+                .max(scale_wanted);
+            if precision > 38 {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "[DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION] Decimal precision {precision} exceeds max precision 38. SQLSTATE: 22003"
+                )));
+            }
+            Ok(ScalarValue::Decimal128(
+                Some(unscaled),
+                precision as u8,
+                scale_wanted as i8,
+            ))
+        }
+        Some(proto::expression::literal::LiteralType::Date(days)) => {
+            Ok(ScalarValue::Date32(Some(*days)))
+        }
+        Some(proto::expression::literal::LiteralType::Timestamp(micros)) => Ok(
+            ScalarValue::TimestampMicrosecond(Some(*micros), Some("UTC".into())),
+        ),
+        Some(proto::expression::literal::LiteralType::TimestampNtz(micros)) => {
+            Ok(ScalarValue::TimestampMicrosecond(Some(*micros), None))
+        }
+        Some(proto::expression::literal::LiteralType::DayTimeInterval(micros)) => {
+            Ok(ScalarValue::DurationMicrosecond(Some(*micros)))
+        }
+        Some(proto::expression::literal::LiteralType::YearMonthInterval(months)) => {
+            Ok(ScalarValue::IntervalYearMonth(Some(*months)))
+        }
+        Some(proto::expression::literal::LiteralType::CalendarInterval(interval)) => {
+            Ok(ScalarValue::IntervalMonthDayNano(Some(
+                datafusion::arrow::datatypes::IntervalMonthDayNano::new(
+                    interval.months,
+                    interval.days,
+                    interval.microseconds.saturating_mul(1000),
+                ),
+            )))
+        }
+        Some(proto::expression::literal::LiteralType::Array(array)) => {
+            let element_type = match array.element_type.as_ref() {
+                Some(data_type) => connect_data_type(data_type)?,
+                None => array
+                    .elements
+                    .first()
+                    .map(|first| connect_literal_scalar(first).map(|value| value.data_type()))
+                    .transpose()?
+                    .unwrap_or(ArrowDataType::Null),
+            };
+            let values = array
+                .elements
+                .iter()
+                .map(|element| {
+                    let value = connect_literal_scalar(element)?;
+                    if value.data_type() == element_type {
+                        Ok(value)
+                    } else {
+                        value.cast_to(&element_type).map_err(ConnectError::Sql)
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(ScalarValue::List(ScalarValue::new_list_nullable(
+                &values,
+                &element_type,
+            )))
+        }
+        Some(proto::expression::literal::LiteralType::Struct(value)) => {
+            let names: Vec<String> = match value
+                .struct_type
+                .as_ref()
+                .and_then(|data_type| data_type.kind.as_ref())
+            {
+                Some(proto::data_type::Kind::Struct(fields)) => fields
+                    .fields
+                    .iter()
+                    .map(|field| field.name.clone())
+                    .collect(),
+                _ => (1..=value.elements.len())
+                    .map(|i| format!("col{i}"))
+                    .collect(),
+            };
+            let mut builder = datafusion::common::scalar::ScalarStructBuilder::new();
+            for (name, element) in names.iter().zip(&value.elements) {
+                let element = connect_literal_scalar(element)?;
+                builder = builder.with_scalar(
+                    datafusion::arrow::datatypes::Field::new(name, element.data_type(), true),
+                    element,
+                );
+            }
+            builder.build().map_err(ConnectError::Sql)
+        }
+        Some(proto::expression::literal::LiteralType::Time(_)) => {
+            Err(ConnectError::UnsupportedPlan(
+                "[UNSUPPORTED_TIME_TYPE] The data type TIME is not supported. SQLSTATE: 0A000"
+                    .into(),
+            ))
         }
         _ => Err(ConnectError::UnsupportedPlan(
             "this literal type is not supported yet".into(),
         )),
     }
+}
+
+/// `(unscaled, precision, scale)` of a decimal literal string such as
+/// `-12.345` or `1E+3`; negative exponents widen the scale, positive ones
+/// are folded into the digits (Spark does not keep negative scales).
+pub(crate) fn parse_decimal_literal(text: &str) -> Result<(i128, u32, u32), ConnectError> {
+    let invalid = || ConnectError::UnsupportedPlan(format!("invalid decimal literal {text}"));
+    let (mantissa, exponent) = match text.find(['e', 'E']) {
+        Some(at) => (
+            &text[..at],
+            text[at + 1..].parse::<i32>().map_err(|_| invalid())?,
+        ),
+        None => (text, 0),
+    };
+    let (negative, mantissa) = match mantissa.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, mantissa.strip_prefix('+').unwrap_or(mantissa)),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if whole.is_empty() && fraction.is_empty()
+        || !whole
+            .chars()
+            .chain(fraction.chars())
+            .all(|c| c.is_ascii_digit())
+    {
+        return Err(invalid());
+    }
+    let mut digits = format!("{whole}{fraction}");
+    let mut scale = fraction.len() as i32 - exponent;
+    if scale < 0 {
+        digits.push_str(&"0".repeat((-scale) as usize));
+        scale = 0;
+    }
+    let digits = digits.trim_start_matches('0');
+    let unscaled: i128 = if digits.is_empty() {
+        0
+    } else {
+        digits.parse().map_err(|_| invalid())?
+    };
+    let precision = (digits.len() as u32).max(scale as u32).max(1);
+    Ok((
+        if negative { -unscaled } else { unscaled },
+        precision,
+        scale as u32,
+    ))
 }
 
 fn observed_metric_name(

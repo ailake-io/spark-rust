@@ -2476,6 +2476,7 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "uuid",
+ "zstd 0.13.6",
 ]
 
 [[package]]

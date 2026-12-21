@@ -82,12 +82,12 @@ impl AnalyzerRule for SparkDivisionRule {
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
-struct DoubleDivide {
+pub(crate) struct DoubleDivide {
     signature: Signature,
 }
 
 impl DoubleDivide {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             signature: Signature::exact(
                 vec![DataType::Float64, DataType::Float64],

@@ -295,7 +295,9 @@ impl SparkConnectServer {
         // Both rustls providers are compiled in; pick one for the process
         // (an error means one is already installed, which is fine).
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let mut builder = tonic::transport::Server::builder();
+        // TCP_NODELAY like grpc-java/Netty, so small final frames are not
+        // held back by Nagle.
+        let mut builder = tonic::transport::Server::builder().tcp_nodelay(true);
         if let (Ok(cert), Ok(key)) = (
             std::env::var("SPARK_RUST_TLS_CERT"),
             std::env::var("SPARK_RUST_TLS_KEY"),
@@ -405,12 +407,244 @@ fn result_complete_response(
     }
 }
 
+/// Largest plan accepted after decompression.
+const MAX_DECOMPRESSED_PLAN_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Replaces a client-compressed (ZSTD) relation or command by the decoded one.
+fn decompress_plan(plan: &mut proto::Plan) -> Result<(), Status> {
+    use proto::plan::compressed_operation::OpType;
+    use std::io::Read;
+    let Some(proto::plan::OpType::CompressedOperation(compressed)) = plan.op_type.as_ref() else {
+        return Ok(());
+    };
+    if compressed.compression_codec != proto::CompressionCodec::Zstd as i32 {
+        return Err(spark_status(
+            tonic::Code::InvalidArgument,
+            "[CONNECT_INVALID_PLAN.CANNOT_PARSE] Unsupported plan compression codec. SQLSTATE: 56K00"
+                .to_owned(),
+        ));
+    }
+    let invalid = |detail: String| {
+        spark_status(
+            tonic::Code::InvalidArgument,
+            format!(
+                "[CONNECT_INVALID_PLAN.CANNOT_PARSE] Cannot decompress or parse the input plan ({detail}). SQLSTATE: 56K00"
+            ),
+        )
+    };
+    let mut data = Vec::new();
+    zstd::stream::read::Decoder::new(compressed.data.as_slice())
+        .map_err(|error| invalid(error.to_string()))?
+        .take(MAX_DECOMPRESSED_PLAN_BYTES + 1)
+        .read_to_end(&mut data)
+        .map_err(|error| invalid(error.to_string()))?;
+    if data.len() as u64 > MAX_DECOMPRESSED_PLAN_BYTES {
+        return Err(invalid("plan too large".to_owned()));
+    }
+    plan.op_type = Some(match OpType::try_from(compressed.op_type) {
+        Ok(OpType::Relation) => proto::plan::OpType::Root(
+            proto::Relation::decode(data.as_slice()).map_err(|error| invalid(error.to_string()))?,
+        ),
+        Ok(OpType::Command) => proto::plan::OpType::Command(
+            proto::Command::decode(data.as_slice()).map_err(|error| invalid(error.to_string()))?,
+        ),
+        _ => return Err(invalid("unknown operation type".to_owned())),
+    });
+    Ok(())
+}
+
 fn connect_status(error: ConnectError) -> Status {
     match error {
-        ConnectError::UnsupportedPlan(message) => Status::unimplemented(message),
-        ConnectError::Sql(error) => Status::invalid_argument(error.to_string()),
-        ConnectError::Arrow(error) => Status::internal(error.to_string()),
+        ConnectError::UnsupportedPlan(message) => spark_status(tonic::Code::Unimplemented, message),
+        ConnectError::Sql(error) => spark_status(
+            tonic::Code::InvalidArgument,
+            engine_sql::user_error_message(&error),
+        ),
+        ConnectError::Arrow(error) => spark_status(tonic::Code::Internal, error.to_string()),
     }
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct RpcStatus {
+    #[prost(int32, tag = "1")]
+    code: i32,
+    #[prost(string, tag = "2")]
+    message: String,
+    #[prost(message, repeated, tag = "3")]
+    details: Vec<prost_types::Any>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct RpcErrorInfo {
+    #[prost(string, tag = "1")]
+    reason: String,
+    #[prost(string, tag = "2")]
+    domain: String,
+    #[prost(map = "string, string", tag = "3")]
+    metadata: HashMap<String, String>,
+}
+
+/// Leading `[ERROR_CLASS]` and trailing `SQLSTATE: xxxxx` of a Spark-style message.
+fn spark_error_parts(message: &str) -> (Option<&str>, Option<&str>) {
+    let class = message
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']'))
+        .map(|(class, _)| class)
+        .filter(|class| {
+            !class.is_empty()
+                && class
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_' || c == '.')
+        });
+    let state = message
+        .rfind("SQLSTATE: ")
+        .map(|at| &message[at + 10..])
+        .and_then(|rest| rest.get(..5))
+        .filter(|state| state.chars().all(|c| c.is_ascii_alphanumeric()));
+    (class, state)
+}
+
+fn known_sql_state(class: &str) -> Option<&'static str> {
+    Some(match class {
+        "TABLE_OR_VIEW_NOT_FOUND" => "42P01",
+        "TABLE_OR_VIEW_ALREADY_EXISTS" => "42P07",
+        "SCHEMA_NOT_FOUND" => "42704",
+        "UNRESOLVED_ROUTINE" => "42883",
+        "UNRESOLVED_COLUMN" => "42703",
+        "PARSE_SYNTAX_ERROR" => "42601",
+        "DIVIDE_BY_ZERO" => "22012",
+        "ARITHMETIC_OVERFLOW" | "INVALID_ARRAY_INDEX" | "INVALID_ARRAY_INDEX_IN_ELEMENT_AT" => {
+            "22003"
+        }
+        "CAST_INVALID_INPUT" => "22018",
+        "USER_RAISED_EXCEPTION" => "P0001",
+        "INTERNAL_ERROR" => "XX000",
+        _ => return None,
+    })
+}
+
+/// JVM class hierarchy Spark would report, which PySpark maps to its exception types.
+fn spark_exception_classes(class: Option<&str>, state: Option<&str>) -> &'static [&'static str] {
+    const RUNTIME: [&str; 3] = [
+        "java.lang.RuntimeException",
+        "java.lang.Exception",
+        "java.lang.Throwable",
+    ];
+    let class = class.unwrap_or("");
+    let state = state.unwrap_or("");
+    let base = class.split('.').next().unwrap_or("");
+    if base.starts_with("PARSE_") || state == "42601" {
+        &[
+            "org.apache.spark.sql.catalyst.parser.ParseException",
+            "org.apache.spark.sql.AnalysisException",
+            "java.lang.Exception",
+            "java.lang.Throwable",
+        ]
+    } else if state.starts_with("42") {
+        &[
+            "org.apache.spark.sql.AnalysisException",
+            "java.lang.Exception",
+            "java.lang.Throwable",
+        ]
+    } else if base.starts_with("INVALID_ARRAY_INDEX") || base.starts_with("INVALID_INDEX_OF_ZERO") {
+        &[
+            "org.apache.spark.SparkArrayIndexOutOfBoundsException",
+            "java.lang.ArrayIndexOutOfBoundsException",
+            "java.lang.IndexOutOfBoundsException",
+            RUNTIME[0],
+            RUNTIME[1],
+            RUNTIME[2],
+        ]
+    } else if base == "CAST_INVALID_INPUT" || state == "22018" {
+        &[
+            "org.apache.spark.SparkNumberFormatException",
+            "java.lang.NumberFormatException",
+            "java.lang.IllegalArgumentException",
+            RUNTIME[0],
+            RUNTIME[1],
+            RUNTIME[2],
+        ]
+    } else if base.contains("OVERFLOW")
+        || base == "DIVIDE_BY_ZERO"
+        || state == "22012"
+        || state == "22003"
+    {
+        &[
+            "org.apache.spark.SparkArithmeticException",
+            "java.lang.ArithmeticException",
+            RUNTIME[0],
+            RUNTIME[1],
+            RUNTIME[2],
+        ]
+    } else if base.contains("DATETIME")
+        || base.contains("TIMESTAMP")
+        || state == "22007"
+        || state == "22008"
+    {
+        &[
+            "org.apache.spark.SparkDateTimeException",
+            "java.time.DateTimeException",
+            RUNTIME[0],
+            RUNTIME[1],
+            RUNTIME[2],
+        ]
+    } else if state == "22023" {
+        &[
+            "org.apache.spark.SparkIllegalArgumentException",
+            "java.lang.IllegalArgumentException",
+            RUNTIME[0],
+            RUNTIME[1],
+            RUNTIME[2],
+        ]
+    } else if state.starts_with("XX") || class.is_empty() {
+        &[
+            "org.apache.spark.SparkException",
+            "java.lang.Exception",
+            "java.lang.Throwable",
+        ]
+    } else {
+        &[
+            "org.apache.spark.SparkRuntimeException",
+            RUNTIME[0],
+            RUNTIME[1],
+            RUNTIME[2],
+        ]
+    }
+}
+
+/// gRPC status carrying a `google.rpc.ErrorInfo` like Spark Connect's, so
+/// clients raise AnalysisException/ParseException/... with errorClass and SQLSTATE.
+fn spark_status(code: tonic::Code, message: String) -> Status {
+    let (class, mut state) = spark_error_parts(&message);
+    if state.is_none() {
+        state = class.and_then(|class| known_sql_state(class.split('.').next().unwrap_or(class)));
+    }
+    let classes = spark_exception_classes(class, state);
+    let mut metadata = HashMap::new();
+    metadata.insert(
+        "classes".to_owned(),
+        serde_json::to_string(classes).unwrap_or_default(),
+    );
+    if let Some(class) = class {
+        metadata.insert("errorClass".to_owned(), class.to_owned());
+    }
+    if let Some(state) = state {
+        metadata.insert("sqlState".to_owned(), state.to_owned());
+    }
+    let info = RpcErrorInfo {
+        reason: classes[0].to_owned(),
+        domain: "org.apache.spark".to_owned(),
+        metadata,
+    };
+    let details = RpcStatus {
+        code: code as i32,
+        message: message.clone(),
+        details: vec![prost_types::Any {
+            type_url: "type.googleapis.com/google.rpc.ErrorInfo".to_owned(),
+            value: info.encode_to_vec(),
+        }],
+    };
+    Status::with_details(code, message, details.encode_to_vec().into())
 }
 
 fn default_spark_config_value(key: &str) -> Option<String> {
@@ -762,12 +996,15 @@ impl SparkConnectServer {
             .get::<Caller>()
             .cloned()
             .unwrap_or_default();
-        let request = request.into_inner();
+        let mut request = request.into_inner();
         let session = self.session(&caller, &request.session_id, request.user_context.as_ref())?;
         Self::validate_observed_session_id(
             &session,
             request.client_observed_server_side_session_id.as_deref(),
         )?;
+        if let Some(plan) = request.plan.as_mut() {
+            decompress_plan(plan)?;
+        }
         let plan = request
             .plan
             .as_ref()
@@ -1510,6 +1747,16 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                         .map_err(connect_status)?
                         .or_else(|| configs.get(&key).cloned())
                         .or_else(|| session.connect.sql_session().get_spark_config(&key))
+                        .or_else(|| match key.as_str() {
+                            // Spark Connect defaults; PySpark compresses plans above the threshold.
+                            "spark.connect.session.planCompression.threshold" => {
+                                Some("10485760".to_owned())
+                            }
+                            "spark.connect.session.planCompression.defaultAlgorithm" => {
+                                Some("ZSTD".to_owned())
+                            }
+                            _ => None,
+                        })
                         .ok_or_else(|| Status::not_found(format!("unknown config {key}")))?;
                     pairs.push(proto::KeyValue {
                         key,
@@ -1858,9 +2105,13 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
             &session,
             request.client_observed_server_side_session_id.as_deref(),
         )?;
-        Err(Status::unimplemented(
-            "error detail lookup is not implemented",
-        ))
+        // Errors carry their details inline (no errorId), so there is never
+        // a cached entry to return; Spark answers unknown ids the same way.
+        Ok(Response::new(proto::FetchErrorDetailsResponse {
+            server_side_session_id: session.server_side_session_id.clone(),
+            session_id: request.session_id,
+            ..Default::default()
+        }))
     }
 
     async fn clone_session(

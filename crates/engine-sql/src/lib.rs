@@ -11225,6 +11225,19 @@ pub fn to_timestamp_ntz(expression: Expr, format: Option<Expr>) -> Expr {
 /// Message shown to users for an engine error: DataFusion wraps errors raised
 /// inside optimizer rules as "Optimizer rule '...' failed / caused by ...";
 /// the cause (which carries the Spark error class) is what Spark reports.
+/// Scalar UDFs that rewrites put into plans but that are not in the
+/// function registry; cluster nodes resolve them by name when decoding.
+pub fn internal_scalar_udf(name: &str) -> Option<Arc<ScalarUDF>> {
+    let udf = match name {
+        "spark_double_divide" => ScalarUDF::new_from_impl(spark_division::DoubleDivide::new()),
+        "spark_normalize_maps_for_distinct" => {
+            ScalarUDF::new_from_impl(NormalizeMapsForDistinct::new())
+        }
+        _ => return None,
+    };
+    Some(Arc::new(udf))
+}
+
 pub fn user_error_message(error: &DataFusionError) -> String {
     let mut error = error;
     loop {
@@ -11246,6 +11259,49 @@ pub fn user_error_message(error: &DataFusionError) -> String {
         return format!(
             "[TABLE_OR_VIEW_NOT_FOUND] The table or view {} cannot be found. Verify the spelling and correctness of the schema and catalog.",
             quoted.join(".")
+        );
+    }
+    let text = match error {
+        DataFusionError::Execution(message) | DataFusionError::Plan(message) => message.clone(),
+        DataFusionError::External(inner) => inner.to_string(),
+        other => other.to_string(),
+    };
+    if text.starts_with('[') {
+        return text;
+    }
+    // Cluster job failures embed the task error as `...Execution("[CLASS] ...")...`.
+    if let Some(start) = text.find("(\"[") {
+        let inner = &text[start + 2..];
+        if let Some(end) = inner.find("\")") {
+            return inner[..end].replace("\\\"", "\"").replace("\\\\", "\\");
+        }
+    }
+    let between = |text: &str, start: &str, end: &str| -> Option<String> {
+        let rest = &text[text.find(start)? + start.len()..];
+        Some(rest[..rest.find(end)?].to_owned())
+    };
+    if let DataFusionError::SQL(..) = error {
+        if let Some(token) = between(&text, "found: ", " at Line") {
+            return format!(
+                "[PARSE_SYNTAX_ERROR] Syntax error at or near '{token}'. SQLSTATE: 42601"
+            );
+        }
+        return format!("[PARSE_SYNTAX_ERROR] Syntax error: {text}. SQLSTATE: 42601");
+    }
+    if let Some(name) = between(&text, "Invalid function '", "'") {
+        return format!(
+            "[UNRESOLVED_ROUTINE] Cannot resolve routine `{name}` on search path [`system`.`builtin`, `system`.`session`, `spark_catalog`.`default`]. SQLSTATE: 42883"
+        );
+    }
+    if let Some(name) = between(&text, "No field named ", ".") {
+        let name = name.trim_matches('"');
+        return format!(
+            "[UNRESOLVED_COLUMN.WITHOUT_SUGGESTION] A column, variable, or function parameter with name `{name}` cannot be resolved. SQLSTATE: 42703"
+        );
+    }
+    if let Some(value) = between(&text, "Cannot cast string '", "' to value of ") {
+        return format!(
+            "[CAST_INVALID_INPUT] The value '{value}' of the type \"STRING\" cannot be cast because it is malformed. Correct the value as per the syntax, or change its target type. Use `try_cast` to tolerate malformed input and return NULL instead. SQLSTATE: 22018"
         );
     }
     error.to_string()
