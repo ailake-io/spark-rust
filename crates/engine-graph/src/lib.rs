@@ -1222,8 +1222,8 @@ impl<V: Clone> Graph<V, f64> {
 /// distributed Spark RDD scheduler or task-level recovery.
 pub struct VertexRDD<V> {
     compute: std::rc::Rc<dyn Fn() -> BTreeMap<VertexId, V>>,
-    memo: std::cell::RefCell<Option<BTreeMap<VertexId, V>>>,
-    cached: std::cell::RefCell<bool>,
+    memo: std::rc::Rc<std::cell::RefCell<Option<BTreeMap<VertexId, V>>>>,
+    cached: std::rc::Rc<std::cell::RefCell<bool>>,
     /// Number of partitions when a HashPartitioner has been applied.
     num_partitions: Option<usize>,
     /// Lineage trail (operation names), mirroring Spark RDD dependencies:
@@ -1246,8 +1246,8 @@ impl<V> Clone for VertexRDD<V> {
     fn clone(&self) -> Self {
         Self {
             compute: self.compute.clone(),
-            memo: std::cell::RefCell::new(None),
-            cached: std::cell::RefCell::new(*self.cached.borrow()),
+            memo: self.memo.clone(),
+            cached: self.cached.clone(),
             num_partitions: self.num_partitions,
             lineage: self.lineage.clone(),
         }
@@ -1270,8 +1270,8 @@ impl<V> VertexRDD<V> {
     ) -> Self {
         Self {
             compute,
-            memo: std::cell::RefCell::new(None),
-            cached: std::cell::RefCell::new(false),
+            memo: std::rc::Rc::new(std::cell::RefCell::new(None)),
+            cached: std::rc::Rc::new(std::cell::RefCell::new(false)),
             num_partitions,
             lineage,
         }
@@ -1483,13 +1483,7 @@ impl<V: Clone> VertexRDD<V> {
     }
 
     fn clone_shallow(&self) -> VertexRDD<V> {
-        VertexRDD {
-            compute: self.compute.clone(),
-            memo: std::cell::RefCell::new(None),
-            cached: std::cell::RefCell::new(false),
-            num_partitions: self.num_partitions,
-            lineage: self.lineage.clone(),
-        }
+        self.clone()
     }
 }
 
@@ -1497,10 +1491,32 @@ impl<V> VertexRDD<V>
 where
     V: PartialEq + Clone,
 {
-    /// Spark `VertexRDD.diff`: vertices whose values differ between the
-    /// two collections (or that exist on only one side), as
-    /// `(id, (this, other))` with `None` where missing. Ordered by id.
-    pub fn diff(&self, other: &VertexRDD<V>) -> Vec<(VertexId, (Option<V>, Option<V>))> {
+    /// Spark VertexRDD.diff: lazily retain changed keys present on both sides,
+    /// carrying the OTHER RDD's values and this RDD's partitioner.
+    pub fn diff(&self, other: &VertexRDD<V>) -> VertexRDD<V>
+    where
+        V: 'static,
+    {
+        let left = self.clone_shallow();
+        let right = other.clone_shallow();
+        let compute = std::rc::Rc::new(move || {
+            let mine = left.materialize_owned();
+            let theirs = right.materialize_owned();
+            mine.iter()
+                .filter_map(|(id, old)| {
+                    theirs
+                        .get(id)
+                        .filter(|new| *new != old)
+                        .map(|new| (*id, new.clone()))
+                })
+                .collect()
+        });
+        VertexRDD::from_thunk(compute, self.num_partitions, self.child_lineage("diff"))
+    }
+
+    /// Local diagnostic full diff, including added/removed keys and both values.
+    /// This preserves the former native diff API; it is not Spark VertexRDD.diff.
+    pub fn diff_entries(&self, other: &VertexRDD<V>) -> Vec<(VertexId, (Option<V>, Option<V>))> {
         let mine = self.materialize_owned();
         let theirs = other.materialize_owned();
         let mut ids: std::collections::BTreeSet<VertexId> = std::collections::BTreeSet::new();
@@ -1676,8 +1692,9 @@ impl<E> EdgeRDD<E> {
 }
 
 impl<V: Clone> VertexRDD<V> {
-    /// Cross-type diff with a caller-supplied equality predicate
-    /// (Spark's `VertexRDD.diff` for differing value types).
+    /// Local diagnostic cross-type diff with caller-supplied equality.
+    /// This extension includes additions/removals; Spark diff uses same-type
+    /// values and only changed keys present on both sides.
     pub fn diff_with<W, F>(
         &self,
         other: &VertexRDD<W>,
