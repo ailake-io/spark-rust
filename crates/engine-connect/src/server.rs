@@ -14,6 +14,62 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub struct SparkConnectServer {
     sessions: Arc<RwLock<HashMap<(SessionOwner, String), Arc<SessionState>>>>,
+    running: Arc<std::sync::Mutex<RunningOperations>>,
+}
+
+type SessionKey = (SessionOwner, String);
+
+/// ExecutePlan calls in flight, by session and operation id, so Interrupt
+/// can cancel them (dropping the execution also cancels cluster jobs).
+#[derive(Default)]
+struct RunningOperations {
+    by_session: HashMap<SessionKey, HashMap<String, RunningOperation>>,
+}
+
+struct RunningOperation {
+    tags: Vec<String>,
+    cancel: Arc<tokio::sync::Notify>,
+}
+
+impl RunningOperations {
+    /// Cancels the session's operations `matches` selects; returns their ids.
+    fn interrupt(
+        &mut self,
+        key: &SessionKey,
+        matches: impl Fn(&str, &RunningOperation) -> bool,
+    ) -> Vec<String> {
+        let Some(operations) = self.by_session.get(key) else {
+            return Vec::new();
+        };
+        let mut ids = Vec::new();
+        for (id, operation) in operations {
+            if matches(id, operation) {
+                operation.cancel.notify_one();
+                ids.push(id.clone());
+            }
+        }
+        ids
+    }
+}
+
+/// Removes an operation from the registry when its ExecutePlan ends.
+struct RunningGuard {
+    running: Arc<std::sync::Mutex<RunningOperations>>,
+    key: SessionKey,
+    operation_id: String,
+}
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        if let Ok(mut running) = self.running.lock() {
+            if let Some(operations) = running.by_session.get_mut(&self.key) {
+                operations.remove(&self.operation_id);
+                if operations.is_empty() {
+                    running.by_session.remove(&self.key);
+                }
+            }
+        }
+    }
 }
 
 /// Where uploaded artifacts live: `$SPARK_RUST_ARTIFACT_DIR`, else
@@ -275,6 +331,7 @@ impl SparkConnectServer {
     pub fn new() -> Self {
         Self {
             sessions: Arc::new(RwLock::new(HashMap::new())),
+            running: Arc::default(),
         }
     }
 
@@ -533,14 +590,21 @@ fn spark_exception_classes(class: Option<&str>, state: Option<&str>) -> &'static
     let class = class.unwrap_or("");
     let state = state.unwrap_or("");
     let base = class.split('.').next().unwrap_or("");
-    if base.starts_with("PARSE_") || state == "42601" {
+    if base == "OPERATION_CANCELED" {
+        &[
+            "org.apache.spark.SparkSQLException",
+            "java.sql.SQLException",
+            "java.lang.Exception",
+            "java.lang.Throwable",
+        ]
+    } else if base.starts_with("PARSE_") || state == "42601" {
         &[
             "org.apache.spark.sql.catalyst.parser.ParseException",
             "org.apache.spark.sql.AnalysisException",
             "java.lang.Exception",
             "java.lang.Throwable",
         ]
-    } else if state.starts_with("42") {
+    } else if state.starts_with("42") || base == "FAILED_FUNCTION_CALL" {
         &[
             "org.apache.spark.sql.AnalysisException",
             "java.lang.Exception",
@@ -1359,8 +1423,59 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         request: Request<proto::ExecutePlanRequest>,
     ) -> Result<Response<Self::ExecutePlanStream>, Status> {
         use tokio_stream::StreamExt;
-        let (response, updates) =
-            crate::rdd_accumulator_updates::capture(self.execute_plan_inner(request)).await?;
+        let mut request = request;
+        let caller = request
+            .extensions()
+            .get::<Caller>()
+            .cloned()
+            .unwrap_or_default();
+        let key = (
+            session_owner(&caller, request.get_ref().user_context.as_ref()),
+            request.get_ref().session_id.clone(),
+        );
+        let operation_id = request
+            .get_ref()
+            .operation_id
+            .clone()
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        request.get_mut().operation_id = Some(operation_id.clone());
+        let cancel = Arc::new(tokio::sync::Notify::new());
+        {
+            let mut running = self
+                .running
+                .lock()
+                .map_err(|_| Status::internal("operation registry lock is poisoned"))?;
+            let operations = running.by_session.entry(key.clone()).or_default();
+            if operations.contains_key(&operation_id) {
+                return Err(spark_status(
+                    tonic::Code::AlreadyExists,
+                    format!(
+                        "[INVALID_HANDLE.OPERATION_ALREADY_EXISTS] The handle {operation_id} is invalid. Operation already exists. SQLSTATE: HY000"
+                    ),
+                ));
+            }
+            operations.insert(
+                operation_id.clone(),
+                RunningOperation {
+                    tags: request.get_ref().tags.clone(),
+                    cancel: Arc::clone(&cancel),
+                },
+            );
+        }
+        let _guard = RunningGuard {
+            running: Arc::clone(&self.running),
+            key,
+            operation_id,
+        };
+        let (response, updates) = tokio::select! {
+            result = crate::rdd_accumulator_updates::capture(self.execute_plan_inner(request)) => result?,
+            _ = cancel.notified() => {
+                return Err(spark_status(
+                    tonic::Code::Cancelled,
+                    "[OPERATION_CANCELED] Operation has been canceled. SQLSTATE: HY008".to_owned(),
+                ));
+            }
+        };
         if updates.is_empty() {
             return Ok(response);
         }
@@ -2012,7 +2127,37 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
             &session,
             request.client_observed_server_side_session_id.as_deref(),
         )?;
-        Err(Status::unimplemented("interrupt is not implemented"))
+        use proto::interrupt_request::{Interrupt, InterruptType};
+        let key = (
+            session_owner(&caller, request.user_context.as_ref()),
+            request.session_id.clone(),
+        );
+        let mut running = self
+            .running
+            .lock()
+            .map_err(|_| Status::internal("operation registry lock is poisoned"))?;
+        let interrupted_ids = match (
+            InterruptType::try_from(request.interrupt_type),
+            request.interrupt.as_ref(),
+        ) {
+            (Ok(InterruptType::All), _) => running.interrupt(&key, |_, _| true),
+            (Ok(InterruptType::Tag), Some(Interrupt::OperationTag(tag))) => {
+                running.interrupt(&key, |_, operation| operation.tags.contains(tag))
+            }
+            (Ok(InterruptType::OperationId), Some(Interrupt::OperationId(id))) => {
+                running.interrupt(&key, |operation_id, _| operation_id == id)
+            }
+            _ => {
+                return Err(Status::invalid_argument(
+                    "interrupt type and its tag or operation id are required",
+                ));
+            }
+        };
+        Ok(Response::new(proto::InterruptResponse {
+            session_id: request.session_id,
+            server_side_session_id: session.server_side_session_id.clone(),
+            interrupted_ids,
+        }))
     }
 
     async fn reattach_execute(
@@ -2077,6 +2222,9 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
             session_owner(&caller, request.user_context.as_ref()),
             request.session_id.clone(),
         );
+        if let Ok(mut running) = self.running.lock() {
+            running.interrupt(&key, |_, _| true);
+        }
         let state = self
             .sessions
             .write()

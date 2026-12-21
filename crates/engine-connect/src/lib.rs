@@ -11873,16 +11873,25 @@ fn connect_literal_scalar(
         Some(proto::expression::literal::LiteralType::Decimal(decimal)) => {
             // Spark: precision/scale of the value, widened by the declared ones.
             let (unscaled, digits, scale) = parse_decimal_literal(&decimal.value)?;
-            let scale_wanted = decimal
-                .scale
-                .map_or(scale, |declared| scale.max(declared as u32));
-            let unscaled = unscaled
-                .checked_mul(10i128.pow(scale_wanted - scale))
+            let declared = |value: Option<i32>| {
+                value
+                    .map(|value| {
+                        u32::try_from(value).ok().filter(|value| *value <= 38).ok_or_else(|| {
+                            ConnectError::UnsupportedPlan(format!(
+                                "invalid decimal precision or scale {value}"
+                            ))
+                        })
+                    })
+                    .transpose()
+            };
+            let scale_wanted = declared(decimal.scale)?.map_or(scale, |d| scale.max(d));
+            let unscaled = 10i128
+                .checked_pow(scale_wanted - scale)
+                .and_then(|factor| unscaled.checked_mul(factor))
                 .ok_or_else(|| ConnectError::UnsupportedPlan("decimal literal overflow".into()))?;
             let digits = digits + (scale_wanted - scale);
-            let precision = decimal
-                .precision
-                .map_or(digits, |declared| digits.max(declared as u32))
+            let precision = declared(decimal.precision)?
+                .map_or(digits, |d| digits.max(d))
                 .max(scale_wanted);
             if precision > 38 {
                 return Err(ConnectError::UnsupportedPlan(format!(
@@ -12008,8 +12017,19 @@ pub(crate) fn parse_decimal_literal(text: &str) -> Result<(i128, u32, u32), Conn
     {
         return Err(invalid());
     }
+    let too_large = || {
+        ConnectError::UnsupportedPlan(format!(
+            "[DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION] Decimal precision of {text} exceeds max precision 38. SQLSTATE: 22003"
+        ))
+    };
     let mut digits = format!("{whole}{fraction}");
-    let mut scale = fraction.len() as i32 - exponent;
+    let mut scale = (fraction.len() as i64)
+        .checked_sub(i64::from(exponent))
+        .ok_or_else(too_large)?;
+    // Bounded before padding, so a huge exponent cannot allocate.
+    if scale > 38 || digits.trim_start_matches('0').len() as i64 - scale.min(0) > 38 {
+        return Err(too_large());
+    }
     if scale < 0 {
         digits.push_str(&"0".repeat((-scale) as usize));
         scale = 0;

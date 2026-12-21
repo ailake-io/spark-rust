@@ -829,12 +829,12 @@ fn rename_range(relation: &mut sqlparser::ast::TableFactor) -> bool {
     if !name.to_string().eq_ignore_ascii_case("range") || !(1..=4).contains(&args.len()) {
         return false;
     }
-    let args = args[..args.len().min(3)]
+    let args = args
         .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(", ");
-    let sql = format!("SELECT value AS id FROM range({args})");
+    let sql = format!("SELECT id FROM spark_range({args})");
     let Ok(sqlparser::ast::Statement::Query(inner)) =
         Parser::new(&crate::spark_dialect::SparkDialect)
             .try_with_sql(&sql)

@@ -57,6 +57,7 @@ use crate::cluster::{bind_task_bias, bind_task_round_robin};
 use crate::config::TaskDistributionPolicy;
 use crate::scheduler_server::event::{QueryStageSchedulerEvent, SubmitPlan};
 use ballista_core::serde::protobuf::get_job_status_result::FlightProxy;
+use ballista_core::serde::protobuf::job_status;
 use datafusion::physical_plan::{DisplayFormatType, ExecutionPlan};
 use datafusion::prelude::SessionContext;
 use std::ops::Deref;
@@ -114,6 +115,31 @@ fn executor_registration_error(e: BallistaError) -> Status {
             Status::already_exists(msg)
         }
         _ => Status::internal(msg),
+    }
+}
+
+/// spark-rust patch: cancels a pushed job whose client stopped listening.
+struct CancelOnAbandon<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> {
+    server: Option<SchedulerServer<T, U>>,
+    job_id: ballista_core::JobId,
+}
+
+impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> Drop
+    for CancelOnAbandon<T, U>
+{
+    fn drop(&mut self) {
+        let Some(server) = self.server.take() else {
+            return;
+        };
+        let job_id = self.job_id.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                info!("Job {job_id} abandoned by its client; cancelling it");
+                if let Err(e) = server.cancel_job(job_id).await {
+                    warn!("failed to cancel abandoned job: {e:?}");
+                }
+            });
+        }
     }
 }
 
@@ -503,17 +529,30 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerGrpc
             let flight_proxy = self.flight_proxy_config();
 
             let (subscriber, rx) = tokio::sync::mpsc::channel::<JobStatus>(16);
-            let stream = ReceiverStream::new(rx).map(move |status| {
-                Ok::<_, tonic::Status>(GetJobStatusResult {
-                    status: Some(status),
-                    flight_proxy: flight_proxy.clone(),
-                })
-            });
 
             let job_id = self
                 .submit_plan(&job_name, session_ctx, &plan, Some(subscriber))
                 .await
                 .map_err(|e| self.submit_error(&job_name, e))?;
+
+            // spark-rust patch: a client that drops the status stream before
+            // the job ends (query interrupted) gets its job cancelled.
+            let mut abandon = CancelOnAbandon {
+                server: Some(self.clone()),
+                job_id: job_id.clone(),
+            };
+            let stream = ReceiverStream::new(rx).map(move |status| {
+                if matches!(
+                    status.status,
+                    Some(job_status::Status::Successful(_) | job_status::Status::Failed(_))
+                ) {
+                    abandon.server = None;
+                }
+                Ok::<_, tonic::Status>(GetJobStatusResult {
+                    status: Some(status),
+                    flight_proxy: flight_proxy.clone(),
+                })
+            });
 
             debug!(
                 "execution query (PUSH) job submitted - session_id: {session_id}, operation_id: {operation_id}, job_name: {job_name}, job_id: {job_id}"

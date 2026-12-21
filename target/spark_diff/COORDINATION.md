@@ -3360,3 +3360,13 @@ nenhuma implementação nem asserção de teste foi alterada por Codex.
   (qualquer `/` de double falhava no cluster) — codec resolve por nome. Travamento do cliente na saída:
   corrida grpcio1.86+Py3.14 reproduzida também contra Spark real; `spark.stop()` evita; documentado.
   Pendente notado: `array(1)[5]` com ANSI não dá INVALID_ARRAY_INDEX (verificar contra Spark).
+
+- Claude 2026-12-21 (Connect interrupt, range lazy, cancelamento cluster): `Interrupt` ALL/TAG/OPERATION_ID
+  cancela operações em execução (OPERATION_CANCELED/HY008, igual ao Spark); ReleaseSession interrompe as da
+  sessão; operation_id duplicado → INVALID_HANDLE.OPERATION_ALREADY_EXISTS. `range` (DataFrame e SQL
+  `range(...)`) agora é preguiçoso (SparkRangeExec, lotes de 8192) em vez de materializado — cluster com
+  range(4e8) antes tentava alocar 4.3GB no connect. Codec do cluster serializa SparkRangeExec/Table por
+  parâmetros. Vendor Ballista: scheduler cancela job push cujo cliente largou o stream; cliente pull cancela
+  ao ser derrubado (antes worker continuava a 200% CPU após interrupt). Decimal de literal/parâmetro com
+  expoente enorme rejeitado antes de alocar. Atenção: target/debug tinha ~250 dirs de root (build Docker
+  de 12-16) que bloqueavam `cargo test`; renomeados para `zz-rootold-*` no mesmo diretório (sem apagar).

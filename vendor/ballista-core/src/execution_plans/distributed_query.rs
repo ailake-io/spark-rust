@@ -772,6 +772,39 @@ pub async fn execute_physical_plan<U: 'static + AsExecutionPlan>(
     Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
 }
 
+/// spark-rust patch: cancels a submitted job when the client stops waiting
+/// for it (query interrupted or its future dropped) before the job ended.
+struct CancelJobOnDrop {
+    scheduler: Option<SchedulerClient>,
+    job_id: Option<JobId>,
+}
+
+impl CancelJobOnDrop {
+    fn new(scheduler: SchedulerClient) -> Self {
+        Self {
+            scheduler: Some(scheduler),
+            job_id: None,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.scheduler = None;
+    }
+}
+
+impl Drop for CancelJobOnDrop {
+    fn drop(&mut self) {
+        let (Some(mut scheduler), Some(job_id)) = (self.scheduler.take(), self.job_id.take())
+        else {
+            return;
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            info!("Job {job_id} abandoned by its client; cancelling it");
+            runtime.spawn(async move { cancel_job(&mut scheduler, job_id.as_str()).await });
+        }
+    }
+}
+
 type SchedulerClient =
     SchedulerGrpcClient<InterceptedService<Channel, BallistaGrpcMetadataInterceptor>>;
 
@@ -1180,7 +1213,10 @@ async fn execute_query_pull(
     *job_id_handle.lock() = Some(job_id.clone());
     let mut prev_status: Option<job_status::Status> = None;
 
-    loop {
+    // spark-rust patch: cancel the job if this future is dropped before it ends.
+    let mut cancel_guard = CancelJobOnDrop::new(scheduler.clone());
+    cancel_guard.job_id = Some(job_id.clone());
+    let result = loop {
         let GetJobStatusResult {
             status,
             flight_proxy,
@@ -1316,7 +1352,9 @@ async fn execute_query_pull(
                 break Ok(futures::stream::iter(streams).flatten().boxed());
             }
         };
-    }
+    };
+    cancel_guard.disarm();
+    result
 }
 /// After job is scheduled client waits
 /// for job updates, which are streamed back

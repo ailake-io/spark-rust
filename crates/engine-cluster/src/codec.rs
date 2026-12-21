@@ -24,6 +24,9 @@ use datafusion::prelude::SessionContext;
 use datafusion_proto::logical_plan::LogicalExtensionCodec;
 
 const MAGIC: &[u8] = b"SPARK-RUST-ROWS1";
+/// `range` travels as its parameters and is generated where it runs.
+const RANGE_MAGIC: &[u8] = b"SPARK-RUST-RANGE1";
+use engine_sql::spark_range::{SparkRange, SparkRangeExec, SparkRangeTable};
 
 /// Serializes scalar UDFs that are not in every node's function registry
 /// (Java/Scala UDFs through the JVM bridge, ...), so plans using them can
@@ -81,6 +84,15 @@ impl datafusion_proto::physical_plan::PhysicalExtensionCodec for SparkPhysicalCo
         ctx: &TaskContext,
         converter: &dyn datafusion_proto::physical_plan::PhysicalProtoConverterExtension,
     ) -> Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        if let Some(rest) = buf.strip_prefix(RANGE_MAGIC) {
+            let (with_id, range) = rest
+                .split_first()
+                .ok_or_else(|| DataFusionError::Internal("truncated range plan".into()))?;
+            return Ok(Arc::new(SparkRangeExec::new(
+                SparkRange::decode(range)?,
+                *with_id != 0,
+            )));
+        }
         self.inner.try_decode(buf, inputs, ctx, converter)
     }
 
@@ -90,6 +102,12 @@ impl datafusion_proto::physical_plan::PhysicalExtensionCodec for SparkPhysicalCo
         buf: &mut Vec<u8>,
         converter: &dyn datafusion_proto::physical_plan::PhysicalProtoConverterExtension,
     ) -> Result<()> {
+        if let Some(range) = node.downcast_ref::<SparkRangeExec>() {
+            buf.extend_from_slice(RANGE_MAGIC);
+            buf.push(u8::from(range.with_id));
+            buf.extend_from_slice(&range.range.encode());
+            return Ok(());
+        }
         self.inner.try_encode(node, buf, converter)
     }
 
@@ -128,6 +146,9 @@ impl LogicalExtensionCodec for SparkLogicalCodec {
         schema: SchemaRef,
         ctx: &TaskContext,
     ) -> Result<Arc<dyn TableProvider>> {
+        if let Some(range) = buf.strip_prefix(RANGE_MAGIC) {
+            return Ok(Arc::new(SparkRangeTable(SparkRange::decode(range)?)));
+        }
         let Some(ipc) = buf.strip_prefix(MAGIC) else {
             return self
                 .inner
@@ -144,6 +165,11 @@ impl LogicalExtensionCodec for SparkLogicalCodec {
         node: Arc<dyn TableProvider>,
         buf: &mut Vec<u8>,
     ) -> Result<()> {
+        if let Some(range) = node.downcast_ref::<SparkRangeTable>() {
+            buf.extend_from_slice(RANGE_MAGIC);
+            buf.extend_from_slice(&range.0.encode());
+            return Ok(());
+        }
         if self
             .inner
             .try_encode_table_provider(table_ref, Arc::clone(&node), buf)
@@ -207,4 +233,25 @@ fn read_all(table: Arc<dyn TableProvider>) -> Result<Vec<datafusion::arrow::arra
             .join()
             .map_err(|_| DataFusionError::Execution("table read thread panicked".into()))?
     })
+}
+
+#[cfg(test)]
+mod range_codec_tests {
+    use super::*;
+    use datafusion_proto::physical_plan::AsExecutionPlan;
+    use datafusion_proto::protobuf::PhysicalPlanNode;
+
+    #[test]
+    fn range_plan_roundtrips() {
+        let codec = SparkPhysicalCodec::default();
+        let plan: Arc<dyn datafusion::physical_plan::ExecutionPlan> = Arc::new(
+            SparkRangeExec::new(SparkRange::new(0, 10, 1, 2).unwrap(), true),
+        );
+        let proto = PhysicalPlanNode::try_from_physical_plan(plan, &codec).unwrap();
+        let ctx = SessionContext::new();
+        let decoded = proto
+            .try_into_physical_plan(&ctx.task_ctx(), &codec)
+            .unwrap();
+        assert!(decoded.downcast_ref::<SparkRangeExec>().is_some());
+    }
 }

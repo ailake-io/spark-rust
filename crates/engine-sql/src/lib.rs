@@ -135,6 +135,7 @@ mod spark_interval_arithmetic;
 mod spark_interval_literal_rewrite;
 mod spark_listagg;
 mod spark_misc;
+pub mod spark_range;
 mod spark_rand;
 mod spark_reflect;
 mod spark_round_scale;
@@ -17887,6 +17888,7 @@ impl NativeSession {
         }
         context.register_udtf("sql_keywords", Arc::new(spark_misc::SqlKeywordsFunction));
         context.register_udtf("collations", Arc::new(spark_misc::CollationsFunction));
+        context.register_udtf("spark_range", Arc::new(spark_range::SparkRangeFunction));
         context.register_udtf(
             "python_worker_logs",
             Arc::new(spark_misc::PythonWorkerLogsFunction),
@@ -19468,63 +19470,10 @@ impl NativeSession {
         Ok(())
     }
 
-    /// Cria a relação `range` do Spark em partições locais Arrow.
+    /// Spark's `range`, generated lazily per partition while scanning.
     pub fn range(&self, start: i64, end: i64, step: i64, partitions: usize) -> Result<NativeQuery> {
-        if step == 0 {
-            return Err(DataFusionError::Plan("range step cannot be zero".into()));
-        }
-        if partitions == 0 {
-            return Err(DataFusionError::Plan(
-                "range partition count must be positive".into(),
-            ));
-        }
-        let count = if (step > 0 && start < end) || (step < 0 && start > end) {
-            let distance = if step > 0 {
-                i128::from(end) - i128::from(start)
-            } else {
-                i128::from(start) - i128::from(end)
-            };
-            let stride = i128::from(step).abs();
-            usize::try_from((distance + stride - 1) / stride)
-                .map_err(|_| DataFusionError::Plan("range is too large to materialize".into()))?
-        } else {
-            0
-        };
-        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
-            datafusion::arrow::datatypes::Field::new(
-                "id",
-                datafusion::arrow::datatypes::DataType::Int64,
-                false,
-            ),
-        ]));
-        let mut partition_batches = Vec::with_capacity(partitions);
-        for partition in 0..partitions {
-            let first_index = count.saturating_mul(partition) / partitions;
-            let after_last_index = count.saturating_mul(partition + 1) / partitions;
-            let mut batches = Vec::new();
-            let mut index = first_index;
-            while index < after_last_index {
-                let end_index = (index + 8192).min(after_last_index);
-                let mut values = Vec::with_capacity(end_index - index);
-                for row_index in index..end_index {
-                    let value = i128::from(start)
-                        + i128::from(step)
-                            * i128::try_from(row_index).map_err(|_| {
-                                DataFusionError::Plan("range index overflow".into())
-                            })?;
-                    values.push(i64::try_from(value).map_err(|_| {
-                        DataFusionError::Plan("range value overflows BIGINT".into())
-                    })?);
-                }
-                batches.push(RecordBatch::try_new(
-                    Arc::clone(&schema),
-                    vec![Arc::new(Int64Array::from(values))],
-                )?);
-                index = end_index;
-            }
-            partition_batches.push(batches);
-        }
-        self.read_batches(schema, partition_batches)
+        let range = spark_range::SparkRange::new(start, end, step, partitions)?;
+        self.read_table_provider(Arc::new(spark_range::SparkRangeTable(range)))
     }
 
     /// Cria um DataFrame lazy diretamente de um lote Arrow.

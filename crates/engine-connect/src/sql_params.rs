@@ -312,5 +312,8 @@ mod tests {
         assert_eq!(crate::parse_decimal_literal("1E+3").unwrap(), (1000, 4, 0));
         assert_eq!(crate::parse_decimal_literal("1.5E-2").unwrap(), (15, 3, 3));
         assert!(crate::parse_decimal_literal("x").is_err());
+        assert!(crate::parse_decimal_literal("1E+999999999").is_err());
+        assert!(crate::parse_decimal_literal("1E-999999999").is_err());
+        assert!(crate::parse_decimal_literal("1E+37").is_ok());
     }
 }
