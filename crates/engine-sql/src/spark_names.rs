@@ -269,6 +269,16 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
                 data_type.to_string().to_ascii_uppercase()
             ),
         },
+        Expr::Cast {
+            kind: CastKind::TryCast | CastKind::SafeCast,
+            expr,
+            data_type,
+            format: None,
+        } => format!(
+            "TRY_CAST({} AS {})",
+            spark_name(expr)?,
+            data_type.to_string().to_ascii_uppercase()
+        ),
         Expr::Case {
             operand,
             conditions,
@@ -354,8 +364,10 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
             if let Some(from) = substring_from {
                 args.push(spark_name(from)?);
             }
-            if let Some(length) = substring_for {
-                args.push(spark_name(length)?);
+            match substring_for {
+                Some(length) => args.push(spark_name(length)?),
+                None if substring_from.is_some() => args.push("2147483647".into()),
+                None => {}
             }
             let name = if *shorthand { "substr" } else { "substring" };
             format!("{name}({})", args.join(", "))
@@ -498,13 +510,36 @@ fn function_call(name: &str, mut args: Vec<String>, distinct: bool) -> Option<St
         ("months_between", 2) => args.push("true".into()),
         ("div", 2) => return Some(format!("({} div {})", args[0], args[1])),
         // Spark leaves the schema (and options) out of the name.
-        ("from_json", 2 | 3) => args.truncate(1),
+        ("from_json" | "from_csv", 2 | 3) => args.truncate(1),
+        // Spark names calls with their default arguments filled in.
+        ("locate" | "position", 2) => args.push("1".into()),
+        ("substr" | "substring", 2) => args.push("2147483647".into()),
+        ("regexp_instr", 2) => args.push("0".into()),
+        ("str_to_map", 1) => args.extend([",".into(), ":".into()]),
+        ("str_to_map", 2) => args.push(":".into()),
+        ("sentences", 1) => args.extend([String::new(), String::new()]),
+        ("sentences", 2) => args.push(String::new()),
+        ("mask", 1..=4) => {
+            let defaults = ["X", "x", "n", "NULL"];
+            let given = args.len() - 1;
+            args.extend(defaults[given..].iter().map(|d| d.to_string()));
+        }
+        ("like", 2) => return Some(format!("{} LIKE {}", args[0], args[1])),
+        ("positive", 1) => return Some(format!("(+ {})", args[0])),
         _ => {}
     }
     let display = match name {
         "sqrt" => "SQRT",
         "floor" if args.len() == 1 => "FLOOR",
         "ceil" if args.len() == 1 => "CEIL",
+        // Spark's math expressions are named in upper case when called by
+        // their canonical name (aliases such as `ln`, `sign`, `pow` keep
+        // the called name).
+        "acos" | "asin" | "atan" | "cbrt" | "cos" | "cosh" | "acosh" | "exp" | "expm1"
+        | "log10" | "log1p" | "log2" | "signum" | "sin" | "sinh" | "tan" | "cot" | "tanh"
+        | "degrees" | "radians" | "asinh" | "atanh" | "sec" | "csc" | "e" | "pi" | "atan2"
+        | "hypot" | "power" => return Some(format!("{}({})", name.to_ascii_uppercase(), args.join(", "))),
+        "log" if args.len() == 2 => "LOG",
         "rank" => "RANK",
         "dense_rank" => "DENSE_RANK",
         "percent_rank" => "PERCENT_RANK",
