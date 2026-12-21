@@ -22,6 +22,6 @@ Passaram3 testes de PageRank e os27 demais da crate: **30 testes, zero falhas/ig
 
 ## Gaps restantes
 
-Continuam pendentes PageRank personalizado/paralelo-personalizado, implementação distribuída de scheduling/shuffle/mensagens e recuperação de workers. O modo convergente preserva um limite explícito local de no máximo10mil rodadas; ao atingir um limite menor escolhido pelo chamador pode retornar resultado parcial, diferente de uma execução sem esse limite. Não há certificação universal de erro/tipo JVM nem precisão bit a bit para toda ordem de redução.
+Atualização da entrega75: PageRank personalizado de uma fonte foi implementado e comparado em53 casos adicionais, com massa total1; ver graph-personalized-pagerank-2026-12-21.md. Continuam pendentes paralelo-personalizado, implementação distribuída de scheduling/shuffle/mensagens e recuperação de workers. O modo convergente preserva um limite explícito local de no máximo10mil rodadas; ao atingir um limite menor escolhido pelo chamador pode retornar resultado parcial, diferente de uma execução sem esse limite. Não há certificação universal de erro/tipo JVM nem precisão bit a bit para toda ordem de redução.
 
 Esta entrega modifica somente engine-graph, testes, CSV e docs correspondentes. SQL/Connect e os arquivos de coerção/overflow permanecem sob a frente do Claude. O target de testes é isolado e o target total continua abaixo da cota de150GB.

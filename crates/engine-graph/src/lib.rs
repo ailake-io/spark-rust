@@ -749,6 +749,26 @@ impl<V, E> Graph<V, E> {
         iterations: usize,
         reset_probability: f64,
     ) -> Result<Graph<f64, f64>, GraphError> {
+        self.page_rank_with_source(iterations, reset_probability, None)
+    }
+
+    /// GraphX PageRank.runWithOptions(..., Some(source_id)): teleport only to
+    /// the selected source and normalize total rank to one.
+    pub fn page_rank_personalized(
+        &self,
+        iterations: usize,
+        reset_probability: f64,
+        source_id: VertexId,
+    ) -> Result<Graph<f64, f64>, GraphError> {
+        self.page_rank_with_source(iterations, reset_probability, Some(source_id))
+    }
+
+    fn page_rank_with_source(
+        &self,
+        iterations: usize,
+        reset_probability: f64,
+        source_id: Option<VertexId>,
+    ) -> Result<Graph<f64, f64>, GraphError> {
         if iterations == 0 {
             return Err(GraphError::InvalidIterationCount);
         }
@@ -756,7 +776,20 @@ impl<V, E> Graph<V, E> {
             return Err(GraphError::InvalidResetProbability);
         }
         let edges = self.page_rank_edges();
-        let mut ranks: BTreeMap<_, _> = self.vertices.keys().map(|&id| (id, 1.0)).collect();
+        let mut ranks: BTreeMap<_, _> = self
+            .vertices
+            .keys()
+            .map(|&id| {
+                (
+                    id,
+                    if source_id.is_none_or(|source| source == id) {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                )
+            })
+            .collect();
         for _ in 0..iterations {
             let mut incoming = BTreeMap::<VertexId, f64>::new();
             for edge in &edges {
@@ -765,12 +798,15 @@ impl<V, E> Graph<V, E> {
             for id in self.vertices.keys() {
                 ranks.insert(
                     *id,
-                    reset_probability
-                        + (1.0 - reset_probability) * incoming.get(id).copied().unwrap_or_default(),
+                    (if source_id.is_none_or(|source| source == *id) {
+                        reset_probability
+                    } else {
+                        0.0
+                    }) + (1.0 - reset_probability) * incoming.get(id).copied().unwrap_or_default(),
                 );
             }
         }
-        normalize_page_ranks(&mut ranks);
+        normalize_page_ranks(&mut ranks, source_id.is_some());
         Ok(Graph {
             vertices: ranks,
             edges,
@@ -789,6 +825,33 @@ impl<V, E> Graph<V, E> {
         reset_probability: f64,
         max_iterations: usize,
     ) -> Result<Graph<f64, f64>, GraphError> {
+        self.page_rank_converged_with_source(tolerance, reset_probability, max_iterations, None)
+    }
+
+    /// Personalized GraphX delta-message convergence, with the same explicit
+    /// local iteration bound as ordinary convergence.
+    pub fn page_rank_personalized_until_convergence(
+        &self,
+        tolerance: f64,
+        reset_probability: f64,
+        max_iterations: usize,
+        source_id: VertexId,
+    ) -> Result<Graph<f64, f64>, GraphError> {
+        self.page_rank_converged_with_source(
+            tolerance,
+            reset_probability,
+            max_iterations,
+            Some(source_id),
+        )
+    }
+
+    fn page_rank_converged_with_source(
+        &self,
+        tolerance: f64,
+        reset_probability: f64,
+        max_iterations: usize,
+        source_id: Option<VertexId>,
+    ) -> Result<Graph<f64, f64>, GraphError> {
         if tolerance.is_nan() || tolerance < 0.0 {
             return Err(GraphError::InvalidTolerance);
         }
@@ -802,7 +865,27 @@ impl<V, E> Graph<V, E> {
         // GraphX's initial vertex program receives reset/(1-reset), including
         // its IEEE NaN behavior at reset=1. Do not replace this by reset itself.
         let initial = (1.0 - reset_probability) * (reset_probability / (1.0 - reset_probability));
-        let mut ranks: BTreeMap<_, _> = self.vertices.keys().map(|&id| (id, initial)).collect();
+        // Personalized GraphX marks the source's initial delta specially: its
+        // first vertex program returns rank=1, while other vertices start at 0.
+        let mut ranks: BTreeMap<_, _> = self
+            .vertices
+            .keys()
+            .map(|&id| {
+                (
+                    id,
+                    match source_id {
+                        Some(source) => {
+                            if source == id {
+                                1.0
+                            } else {
+                                0.0
+                            }
+                        }
+                        None => initial,
+                    },
+                )
+            })
+            .collect();
         let mut deltas = ranks.clone();
         let mut active: BTreeSet<_> = self.vertices.keys().copied().collect();
         for _ in 0..max_iterations {
@@ -824,7 +907,7 @@ impl<V, E> Graph<V, E> {
                 active.insert(id);
             }
         }
-        normalize_page_ranks(&mut ranks);
+        normalize_page_ranks(&mut ranks, source_id.is_some());
         Ok(Graph {
             vertices: ranks,
             edges,
@@ -1227,11 +1310,17 @@ impl<V: Clone> Graph<V, f64> {
 
 // GraphX normalizes ordinary PageRank to vertex count. Preserve IEEE values
 // when rank_sum is zero/NaN, as the reference does for boundary reset values.
-fn normalize_page_ranks(ranks: &mut BTreeMap<VertexId, f64>) {
+fn normalize_page_ranks(ranks: &mut BTreeMap<VertexId, f64>, personalized: bool) {
     let rank_sum: f64 = ranks.values().sum();
-    let scale = ranks.len() as f64 / rank_sum;
-    for rank in ranks.values_mut() {
-        *rank *= scale;
+    if personalized {
+        for rank in ranks.values_mut() {
+            *rank /= rank_sum;
+        }
+    } else {
+        let scale = ranks.len() as f64 / rank_sum;
+        for rank in ranks.values_mut() {
+            *rank *= scale;
+        }
     }
 }
 
