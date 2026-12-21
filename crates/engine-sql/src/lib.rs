@@ -75,6 +75,7 @@ mod spark_ailake;
 mod spark_avro;
 mod spark_extract_value;
 mod lambda_reindex;
+mod sliding_fallback;
 mod spark_decimal_arith;
 mod spark_pivot;
 mod spark_overflow;
@@ -17849,6 +17850,7 @@ impl NativeSession {
                 .with_analyzer_rule(Arc::new(trunc_null::TruncNullFormatRule))
                 .with_analyzer_rule(Arc::new(first_last_window::SparkFirstLastWindowNullsRule))
                 .with_analyzer_rule(Arc::new(window_rank_types::SparkWindowRankTypesRule))
+                .with_analyzer_rule(Arc::new(sliding_fallback::SlidingFallbackRule))
                 .with_physical_optimizer_rule(Arc::new(lambda_reindex::LambdaReindexRule)),
         )
         .build();
