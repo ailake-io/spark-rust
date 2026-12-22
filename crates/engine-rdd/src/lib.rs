@@ -3228,52 +3228,78 @@ where
     {
         let output_partitions = partitioner.num_partitions();
         let parent = self.clone();
+        let materialized = Arc::new(Mutex::<Option<Result<Vec<Vec<(K, C)>>, RddError>>>::new(
+            None,
+        ));
         Rdd {
             partition_count: output_partitions,
             cache_clear: None,
             metadata: RddMetadata::new(),
             compute: Arc::new(move |requested| {
-                let mut global_positions = std::collections::HashMap::<K, usize>::new();
-                let mut global = Vec::<(K, C)>::new();
+                let mut cache = materialized.lock().map_err(|_| RddError::CachePoisoned)?;
+                if cache.is_none() {
+                    let mut result: Result<Vec<Vec<(K, C)>>, RddError> =
+                        Ok(vec![Vec::new(); output_partitions]);
+                    'source: {
+                        let mut global_positions =
+                            std::collections::HashMap::<K, (usize, usize)>::new();
+                        for partition in 0..parent.partition_count {
+                            let values = match parent.compute_partition(partition) {
+                                Ok(values) => values,
+                                Err(error) => {
+                                    result = Err(error);
+                                    break 'source;
+                                }
+                            };
+                            let mut local_positions = std::collections::HashMap::<K, usize>::new();
+                            let mut local = Vec::<(K, C)>::new();
+                            for (key, value) in values {
+                                if let Some(index) = local_positions.get(&key).copied() {
+                                    let current = local[index].1.clone();
+                                    local[index].1 = merge_value(current, value);
+                                } else {
+                                    local_positions.insert(key.clone(), local.len());
+                                    local.push((key, create_combiner(value)));
+                                }
+                            }
 
-                for partition in 0..parent.partition_count {
-                    let mut local_positions = std::collections::HashMap::<K, usize>::new();
-                    let mut local = Vec::<(K, C)>::new();
-                    for (key, value) in parent.compute_partition(partition)? {
-                        if let Some(index) = local_positions.get(&key).copied() {
-                            let current = local[index].1.clone();
-                            local[index].1 = merge_value(current, value);
-                        } else {
-                            local_positions.insert(key.clone(), local.len());
-                            local.push((key, create_combiner(value)));
+                            for (key, combiner) in local {
+                                if let Some((target, index)) = global_positions.get(&key).copied() {
+                                    let current = result
+                                        .as_mut()
+                                        .expect("combine result is available")[target][index]
+                                        .1
+                                        .clone();
+                                    result.as_mut().expect("combine result is available")[target]
+                                        [index]
+                                        .1 = merge_combiners(current, combiner);
+                                } else {
+                                    let target = partitioner.get_partition(&key);
+                                    if target >= output_partitions {
+                                        result = Err(RddError::InvalidPartitionIndex {
+                                            partition: target,
+                                            partition_count: output_partitions,
+                                        });
+                                        break 'source;
+                                    }
+                                    let output =
+                                        result.as_mut().expect("combine result is available");
+                                    let index = output[target].len();
+                                    output[target].push((key.clone(), combiner));
+                                    global_positions.insert(key, (target, index));
+                                }
+                            }
                         }
                     }
-
-                    for (key, combiner) in local {
-                        if let Some(index) = global_positions.get(&key).copied() {
-                            let current = global[index].1.clone();
-                            global[index].1 = merge_combiners(current, combiner);
-                        } else {
-                            global_positions.insert(key.clone(), global.len());
-                            global.push((key, combiner));
-                        }
-                    }
+                    *cache = Some(result);
                 }
-
-                let mut output = Vec::new();
-                for (key, value) in global {
-                    let target = partitioner.get_partition(&key);
-                    if target >= output_partitions {
-                        return Err(RddError::InvalidPartitionIndex {
-                            partition: target,
-                            partition_count: output_partitions,
-                        });
-                    }
-                    if target == requested {
-                        output.push((key, value));
-                    }
+                match cache.as_ref().expect("combine result is materialized") {
+                    Ok(partitions) => partitions
+                        .get(requested)
+                        .cloned()
+                        .ok_or(RddError::PartitionOutOfBounds(requested)),
+                    Err(error) => Err(error.clone()),
                 }
-                Ok(output)
             }),
         }
     }
