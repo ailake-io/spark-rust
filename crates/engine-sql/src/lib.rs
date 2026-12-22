@@ -11584,15 +11584,30 @@ pub fn user_error_message(error: &DataFusionError) -> String {
     if text.contains("invalid date fields") {
         return "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Invalid value for date fields: the year, month or day is out of range. SQLSTATE: 22023".to_owned();
     }
-    if let Some(value) = between(&text, "Cannot cast value '", "' to value of ") {
-        return format!(
-            "[CAST_INVALID_INPUT] The value '{value}' of the type \"STRING\" cannot be cast because it is malformed. Correct the value as per the syntax, or change its target type. Use `try_cast` to tolerate malformed input and return NULL instead. SQLSTATE: 22018"
-        );
-    }
-    if let Some(value) = between(&text, "Cannot cast string '", "' to value of ") {
-        return format!(
-            "[CAST_INVALID_INPUT] The value '{value}' of the type \"STRING\" cannot be cast because it is malformed. Correct the value as per the syntax, or change its target type. Use `try_cast` to tolerate malformed input and return NULL instead. SQLSTATE: 22018"
-        );
+    for prefix in ["Cannot cast value '", "Cannot cast string '"] {
+        if let Some(value) = between(&text, prefix, "' to value of ") {
+            // Arrow names the target type after the value: show Spark's name.
+            let target = between(&text, &format!("{prefix}{value}' to value of "), " type")
+                .and_then(|arrow| {
+                    Some(match arrow.as_str() {
+                        "Int8" => "TINYINT",
+                        "Int16" => "SMALLINT",
+                        "Int32" => "INT",
+                        "Int64" => "BIGINT",
+                        "Float32" => "FLOAT",
+                        "Float64" => "DOUBLE",
+                        "Boolean" => "BOOLEAN",
+                        "Date32" => "DATE",
+                        time if time.starts_with("Time64(") => "TIME(6)",
+                        _ => return None,
+                    })
+                })
+                .map(|name| format!(" to \"{name}\""))
+                .unwrap_or_default();
+            return format!(
+                "[CAST_INVALID_INPUT] The value '{value}' of the type \"STRING\" cannot be cast{target} because it is malformed. Correct the value as per the syntax, or change its target type. Use `try_cast` to tolerate malformed input and return NULL instead. SQLSTATE: 22018"
+            );
+        }
     }
     if let Some(value) = between(&text, "Can't cast value ", " to type ") {
         let target = text

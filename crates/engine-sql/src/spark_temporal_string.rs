@@ -63,6 +63,41 @@ impl AnalyzerRule for SparkTemporalStringRule {
                             return Ok(Transformed::yes(expr.cast_to(&ltz_type, &schema)?));
                         }
                     }
+                    // Spark reads TIME as a timestamp on the current date
+                    // (CAST and date_trunc's implicit cast).
+                    let is_time = |inner: &Expr| {
+                        matches!(inner.get_type(&schema), Ok(DataType::Time64(_) | DataType::Time32(_)))
+                    };
+                    let time_to_timestamp = |inner: Expr| {
+                        Expr::ScalarFunction(ScalarFunction::new_udf(
+                            Arc::new(ScalarUDF::new_from_impl(SparkTimeToTimestamp {
+                                signature: Signature::any(1, Volatility::Stable),
+                                timezone: timezone.clone(),
+                            })),
+                            vec![inner],
+                        ))
+                    };
+                    if let Expr::Cast(Cast { expr: inner, field })
+                    | Expr::TryCast(TryCast { expr: inner, field }) = &expr
+                    {
+                        if matches!(field.data_type(), DataType::Timestamp(_, _)) && is_time(inner) {
+                            let target = field.data_type().clone();
+                            let converted = time_to_timestamp(inner.as_ref().clone());
+                            return Ok(Transformed::yes(converted.cast_to(&target, &schema)?));
+                        }
+                    }
+                    if let Expr::ScalarFunction(function) = &expr {
+                        if function.func.name().eq_ignore_ascii_case("date_trunc")
+                            && function.args.len() == 2
+                            && is_time(&function.args[1])
+                        {
+                            let mut args = function.args.clone();
+                            args[1] = time_to_timestamp(args[1].clone());
+                            return Ok(Transformed::yes(Expr::ScalarFunction(
+                                ScalarFunction::new_udf(Arc::clone(&function.func), args),
+                            )));
+                        }
+                    }
                     if let Expr::Cast(Cast { expr: inner, field })
                     | Expr::TryCast(TryCast { expr: inner, field }) = &expr
                     {
@@ -671,6 +706,79 @@ pub(crate) fn format_timestamp(
     let mut text = local.format("%Y-%m-%d %H:%M:%S").to_string();
     append_fraction(&mut text, local.and_utc().timestamp_subsec_nanos());
     Ok(text)
+}
+
+/// TIME → TIMESTAMP: the time of day on the session's current date.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct SparkTimeToTimestamp {
+    signature: Signature,
+    timezone: String,
+}
+
+impl ScalarUDFImpl for SparkTimeToTimestamp {
+    fn name(&self) -> &str {
+        "spark_time_to_timestamp"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Timestamp(
+            TimeUnit::Microsecond,
+            Some(Arc::from(self.timezone.as_str())),
+        ))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        use chrono::TimeZone;
+        let today = timezone_datetime(&Utc::now(), &self.timezone)?.date();
+        let midnight = today.and_hms_opt(0, 0, 0).expect("midnight is valid");
+        let to_utc = |local: NaiveDateTime| -> Option<i64> {
+            if let Ok(timezone) = self.timezone.parse::<chrono_tz::Tz>() {
+                return timezone
+                    .from_local_datetime(&local)
+                    .earliest()
+                    .map(|value| value.timestamp_micros());
+            }
+            parse_fixed_offset(&self.timezone)?
+                .from_local_datetime(&local)
+                .earliest()
+                .map(|value| value.timestamp_micros())
+        };
+        let micros_of_day = |value: &ScalarValue| -> Option<i64> {
+            match value {
+                ScalarValue::Time64Microsecond(value) => *value,
+                ScalarValue::Time64Nanosecond(value) => value.map(|nanos| nanos / 1_000),
+                ScalarValue::Time32Second(value) => value.map(|secs| i64::from(secs) * 1_000_000),
+                ScalarValue::Time32Millisecond(value) => {
+                    value.map(|millis| i64::from(millis) * 1_000)
+                }
+                _ => None,
+            }
+        };
+        let convert = |value: &ScalarValue| {
+            micros_of_day(value).and_then(|micros| {
+                to_utc(midnight + chrono::Duration::microseconds(micros))
+            })
+        };
+        let timezone = Some(Arc::from(self.timezone.as_str()));
+        match &args.args[0] {
+            ColumnarValue::Scalar(value) => Ok(ColumnarValue::Scalar(
+                ScalarValue::TimestampMicrosecond(convert(value), timezone),
+            )),
+            ColumnarValue::Array(array) => {
+                let values = (0..array.len())
+                    .map(|row| ScalarValue::try_from_array(array, row).map(|v| convert(&v)))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(ColumnarValue::Array(Arc::new(
+                    datafusion::arrow::array::TimestampMicrosecondArray::from(values)
+                        .with_timezone_opt(timezone),
+                )))
+            }
+        }
+    }
 }
 
 fn timezone_datetime(utc: &DateTime<Utc>, timezone: &str) -> Result<NaiveDateTime> {

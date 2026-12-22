@@ -187,11 +187,7 @@ impl Qualifier {
     }
 
     fn scalar(self, amount: i128) -> Result<ScalarValue> {
-        let overflow = || {
-            DataFusionError::Execution(
-                "[INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION] Integer overflow while operating with intervals. SQLSTATE: 22015".into(),
-            )
-        };
+        let overflow = interval_overflow;
         if self.year_month() {
             let months = i32::try_from(amount).map_err(|_| overflow())?;
             return Ok(ScalarValue::IntervalYearMonth(Some(months)));
@@ -203,6 +199,12 @@ impl Qualifier {
             nanoseconds: ((amount % MICROS_PER_DAY) * 1_000) as i64,
         })))
     }
+}
+
+fn interval_overflow() -> DataFusionError {
+    DataFusionError::Execution(
+        "[INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION] Integer overflow while operating with intervals. SQLSTATE: 22015".into(),
+    )
 }
 
 /// `INTERVAL [+|-]'<value>' <qualifier>` with the target's own qualifier.
@@ -239,9 +241,9 @@ fn parse_bare(text: &str, qualifier: Qualifier) -> Option<i128> {
                 let (years, months) = body.split_once('-')?;
                 let months = number(months)?;
                 (months < 12).then_some(())?;
-                number(years)? * 12 + months
+                number(years)?.checked_mul(12)?.checked_add(months)?
             }
-            (Unit::Year, _) => number(body)? * 12,
+            (Unit::Year, _) => number(body)?.checked_mul(12)?,
             _ => number(body)?,
         }
     } else {
@@ -265,15 +267,16 @@ fn parse_bare(text: &str, qualifier: Qualifier) -> Option<i128> {
             return None;
         }
         let mut micros = match day {
-            Some(day) => number(day)? * MICROS_PER_DAY,
+            Some(day) => number(day)?.checked_mul(MICROS_PER_DAY)?,
             None => 0,
         };
         for (piece, unit) in pieces.into_iter().zip(units) {
-            micros += if unit == Unit::Second {
+            let part = if unit == Unit::Second {
                 seconds_micros(piece)?
             } else {
-                number(piece)? * unit.size()
+                number(piece)?.checked_mul(unit.size())?
             };
+            micros = micros.checked_add(part)?;
         }
         micros
     };
@@ -295,7 +298,11 @@ fn seconds_micros(text: &str) -> Option<i128> {
     while digits.len() < 6 {
         digits.push('0');
     }
-    Some(whole.parse::<i128>().ok()? * MICROS_PER_SECOND + digits.parse::<i128>().ok()?)
+    whole
+        .parse::<i128>()
+        .ok()?
+        .checked_mul(MICROS_PER_SECOND)?
+        .checked_add(digits.parse::<i128>().ok()?)
 }
 
 fn literal_text(args: &ReturnFieldArgs, index: usize) -> Option<String> {
@@ -401,8 +408,17 @@ impl ScalarUDFImpl for SparkCastInterval {
                 | ScalarValue::LargeUtf8(Some(text))
                 | ScalarValue::Utf8View(Some(text)) => qualifier.parse_value(&text)?,
                 ScalarValue::Decimal128(Some(raw), _, scale) => {
-                    let scaled = i128::from(raw) * qualifier.end.numeric_scale();
-                    crate::try_avg::div_half_up(scaled, 10_i128.pow(u32::from(scale as u8)))
+                    let scaled = raw.checked_mul(qualifier.end.numeric_scale());
+                    let power = 10_i128.checked_pow(u32::from(scale.unsigned_abs()));
+                    match (scaled, power) {
+                        (Some(scaled), Some(power)) if scale >= 0 => {
+                            crate::try_avg::div_half_up(scaled, power)
+                        }
+                        (Some(scaled), Some(power)) => {
+                            scaled.checked_mul(power).ok_or_else(interval_overflow)?
+                        }
+                        _ => return Err(interval_overflow()),
+                    }
                 }
                 ScalarValue::IntervalYearMonth(Some(months)) => {
                     let unit = qualifier.end.truncation();
@@ -426,7 +442,7 @@ impl ScalarUDFImpl for SparkCastInterval {
                             "cannot cast {other:?} to an interval"
                         )));
                     };
-                    i128::from(integer) * qualifier.end.numeric_scale()
+                    i128::from(integer) * qualifier.end.numeric_scale() // i64 × ≤8.64e10 fits i128
                 }
             };
             qualifier.scalar(amount)
@@ -467,6 +483,8 @@ mod tests {
         assert_eq!(parse("1:02.5", "minute to second"), Some(MICROS_PER_MINUTE + 2_500_000));
         assert_eq!(parse("-1-11", "year to month"), Some(-23));
         assert_eq!(parse("2", "year"), Some(24));
+        assert_eq!(parse(&"9".repeat(38), "day"), None);
+        assert_eq!(parse(&format!("1 {}", "9".repeat(38)), "day to hour"), None);
         assert_eq!(Qualifier::parse("day to second").unwrap().pattern(), "d h:m:s.n");
         assert_eq!(Qualifier::parse("minute to second").unwrap().pattern(), "m:s.n");
     }

@@ -143,6 +143,12 @@ impl SparkDateTruncFunction {
                         Coercion::new_exact(TypeSignatureClass::Native(logical_string())),
                         Coercion::new_exact(TypeSignatureClass::Native(logical_date())),
                     ]),
+                    // TIME: the analyzer turns it into a timestamp on the
+                    // current date (spark_temporal_string) before coercion.
+                    TypeSignature::Coercible(vec![
+                        Coercion::new_exact(TypeSignatureClass::Native(logical_string())),
+                        Coercion::new_exact(TypeSignatureClass::Time),
+                    ]),
                 ],
                 Volatility::Immutable,
             ),
@@ -275,6 +281,14 @@ impl ScalarUDFImpl for SparkDateTruncFunction {
         match &args[1] {
             DataType::Timestamp(_, _) => Ok(args[1].clone()),
             DataType::Date32 | DataType::Date64 => Ok(self.date_return_type()),
+            DataType::Time32(_) | DataType::Time64(_) => Ok(DataType::Timestamp(
+                TimeUnit::Microsecond,
+                Some(
+                    self.session_timezone
+                        .clone()
+                        .unwrap_or_else(|| Arc::from("UTC")),
+                ),
+            )),
             other => Err(DataFusionError::Plan(format!(
                 "date_trunc expects a timestamp or date, got {other}"
             ))),
