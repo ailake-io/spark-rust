@@ -594,7 +594,14 @@ fn spark_exception_classes(class: Option<&str>, state: Option<&str>) -> &'static
     let class = class.unwrap_or("");
     let state = state.unwrap_or("");
     let base = class.split('.').next().unwrap_or("");
-    if base == "OPERATION_CANCELED" {
+    if base == "STREAM_FAILED" {
+        &[
+            "org.apache.spark.sql.streaming.StreamingQueryException",
+            "org.apache.spark.SparkThrowable",
+            "java.lang.Exception",
+            "java.lang.Throwable",
+        ]
+    } else if base == "OPERATION_CANCELED" {
         &[
             "org.apache.spark.SparkSQLException",
             "java.sql.SQLException",

@@ -41,6 +41,10 @@ pub(crate) struct StreamingQueryHandle {
     exception: std::sync::RwLock<Option<String>>,
     progress: std::sync::RwLock<Vec<String>>,
     cycles_completed: AtomicU64,
+    /// processAllAvailable requests, and the latest request a cycle that
+    /// started after it found nothing left to run for.
+    drain_requested: AtomicU64,
+    drained: AtomicU64,
     wake: Arc<Notify>,
     cycle_done: Arc<Notify>,
     terminated: Arc<Notify>,
@@ -58,6 +62,8 @@ impl StreamingQueryHandle {
             exception: std::sync::RwLock::new(None),
             progress: std::sync::RwLock::new(Vec::new()),
             cycles_completed: AtomicU64::new(0),
+            drain_requested: AtomicU64::new(0),
+            drained: AtomicU64::new(0),
             wake: Arc::new(Notify::new()),
             cycle_done: Arc::new(Notify::new()),
             terminated: Arc::new(Notify::new()),
@@ -95,6 +101,23 @@ impl StreamingQueryHandle {
 
     fn is_terminated(&self) -> bool {
         self.status_string() == "TERMINATED"
+    }
+
+    fn exception_message(&self) -> Option<String> {
+        self.exception.read().ok().and_then(|guard| guard.clone())
+    }
+
+    /// Spark's error for blocking calls on a query that failed.
+    fn failure(&self) -> Option<ConnectError> {
+        if !self.is_terminated() {
+            return None;
+        }
+        self.exception_message().map(|message| {
+            ConnectError::UnsupportedPlan(format!(
+                "[STREAM_FAILED] Query [id = {}, runId = {}] terminated with exception: {message} SQLSTATE: XXKST",
+                self.id, self.run_id
+            ))
+        })
     }
 
     fn push_progress(&self, json: String) {
@@ -664,13 +687,29 @@ struct WatermarkSpec {
 
 struct AppendAggregateSpec {
     event_time_col: String,
-    window: Option<TumblingWindowSpec>,
+    window: Option<WindowSpec>,
+    /// Session windows: the other grouping keys over the watermarked input.
+    session_keys: Option<proto::Relation>,
 }
 
-struct TumblingWindowSpec {
-    duration_us: i64,
+struct WindowSpec {
+    kind: WindowKind,
     grouping_index: usize,
 }
+
+enum WindowKind {
+    /// `window(time, duration[, slide[, startTime]])`.
+    Time {
+        duration_us: i64,
+        slide_us: i64,
+        offset_us: i64,
+    },
+    /// `session_window(time, gap)`.
+    Session { gap_us: i64 },
+}
+
+/// Column holding each pending row's window in append aggregation state.
+const STREAM_WINDOW_COLUMN: &str = "__spark_rust_stream_window";
 
 struct DedupSpec {
     columns: Vec<String>,
@@ -769,8 +808,8 @@ fn append_aggregate_watermark(
     let unsupported = || {
         ConnectError::UnsupportedPlan(concat!(
         "streaming append aggregation requires a direct groupBy of the raw watermarked ",
-        "event-time column or one fixed tumbling window over it, over a streaming read ",
-        "with the memory sink; sliding/session windows and other aggregate plans are unsupported",
+        "event-time column or one time/session window over it, over a streaming read ",
+        "with the memory sink; other aggregate plans are unsupported",
     ).into())
     };
     let Some(RelType::Aggregate(aggregate)) = &input.rel_type else {
@@ -797,10 +836,12 @@ fn append_aggregate_watermark(
                 has_event_key |= attribute.unparsed_identifier == watermark.event_time;
             }
             Some(proto::expression::ExprType::UnresolvedFunction(function))
-                if function.function_name.eq_ignore_ascii_case("window")
+                if (function.function_name.eq_ignore_ascii_case("window")
+                    && (2..=4).contains(&function.arguments.len())
+                    || function.function_name.eq_ignore_ascii_case("session_window")
+                        && function.arguments.len() == 2)
                     && !function.is_user_defined_function
                     && !function.is_distinct
-                    && (2..=3).contains(&function.arguments.len())
                     && window.is_none() =>
             {
                 if !matches!(&function.arguments[0].expr_type,
@@ -809,14 +850,33 @@ fn append_aggregate_watermark(
                 {
                     return Err(unsupported());
                 }
-                let duration_us = tumbling_duration_us(&function.arguments[1])?;
-                if function.arguments.len() == 3
-                    && tumbling_duration_us(&function.arguments[2])? != duration_us
-                {
-                    return Err(unsupported());
-                }
-                window = Some(TumblingWindowSpec {
-                    duration_us,
+                let kind = if function.function_name.eq_ignore_ascii_case("session_window") {
+                    WindowKind::Session {
+                        gap_us: tumbling_duration_us(&function.arguments[1])?,
+                    }
+                } else {
+                    let duration_us = tumbling_duration_us(&function.arguments[1])?;
+                    let slide_us = match function.arguments.get(2) {
+                        Some(slide) => tumbling_duration_us(slide)?,
+                        None => duration_us,
+                    };
+                    let offset_us = match function.arguments.get(3) {
+                        Some(offset) => signed_duration_us(offset)?,
+                        None => 0,
+                    };
+                    if slide_us > duration_us || offset_us.abs() >= slide_us {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "window slide must not exceed its duration and |startTime| must be less than the slide".into(),
+                        ));
+                    }
+                    WindowKind::Time {
+                        duration_us,
+                        slide_us,
+                        offset_us,
+                    }
+                };
+                window = Some(WindowSpec {
+                    kind,
                     grouping_index: index,
                 });
             }
@@ -834,10 +894,411 @@ fn append_aggregate_watermark(
         return Err(unsupported());
     }
     parse_spark_duration(&watermark.delay_threshold)?;
+    let session_keys = match &window {
+        Some(WindowSpec {
+            kind: WindowKind::Session { .. },
+            grouping_index,
+        }) => Some(proto::Relation {
+            common: None,
+            rel_type: Some(RelType::Project(Box::new(proto::Project {
+                input: aggregate.input.clone(),
+                expressions: aggregate
+                    .grouping_expressions
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| index != grouping_index)
+                    .map(|(_, key)| key.clone())
+                    .collect(),
+            }))),
+        }),
+        _ => None,
+    };
     Ok(Some(AppendAggregateSpec {
         event_time_col: watermark.event_time.clone(),
         window,
+        session_keys,
     }))
+}
+
+/// A `"<n> <unit>"` duration that may be zero or negative (window startTime).
+fn signed_duration_us(expression: &proto::Expression) -> Result<i64, ConnectError> {
+    if let Some(proto::expression::ExprType::Literal(proto::expression::Literal {
+        literal_type: Some(proto::expression::literal::LiteralType::String(text)),
+        ..
+    })) = &expression.expr_type
+    {
+        let trimmed = text.trim();
+        if let Some(rest) = trimmed.strip_prefix('-') {
+            let positive = proto::Expression {
+                common: None,
+                expr_type: Some(proto::expression::ExprType::Literal(proto::expression::Literal {
+                    literal_type: Some(proto::expression::literal::LiteralType::String(
+                        rest.trim().to_owned(),
+                    )),
+                    ..Default::default()
+                })),
+            };
+            return tumbling_duration_us(&positive).map(|value| -value);
+        }
+        if trimmed.split_whitespace().next() == Some("0") {
+            return Ok(0);
+        }
+    }
+    tumbling_duration_us(expression)
+}
+
+fn window_struct_type(timezone: &Option<Arc<str>>) -> datafusion::arrow::datatypes::Fields {
+    let timestamp_type = DataType::Timestamp(TimeUnit::Microsecond, timezone.clone());
+    datafusion::arrow::datatypes::Fields::from(vec![
+        Field::new("start", timestamp_type.clone(), false),
+        Field::new("end", timestamp_type, false),
+    ])
+}
+
+/// `batch` rows at `indices` plus the window column built from `windows`.
+fn with_window_column(
+    batch: &RecordBatch,
+    indices: Vec<u64>,
+    windows: Vec<(i64, i64)>,
+    timezone: &Option<Arc<str>>,
+) -> Result<RecordBatch, ConnectError> {
+    let fields = window_struct_type(timezone);
+    let (starts, ends): (Vec<i64>, Vec<i64>) = windows.into_iter().unzip();
+    let structs = datafusion::arrow::array::StructArray::new(
+        fields.clone(),
+        vec![
+            Arc::new(TimestampMicrosecondArray::from(starts).with_timezone_opt(timezone.clone()))
+                as ArrayRef,
+            Arc::new(TimestampMicrosecondArray::from(ends).with_timezone_opt(timezone.clone()))
+                as ArrayRef,
+        ],
+        None,
+    );
+    let indices = datafusion::arrow::array::UInt64Array::from(indices);
+    let schema = batch.schema();
+    let mut columns = Vec::with_capacity(batch.num_columns() + 1);
+    let mut output_fields = Vec::with_capacity(batch.num_columns() + 1);
+    for (field, column) in schema.fields().iter().zip(batch.columns()) {
+        if field.name() == STREAM_WINDOW_COLUMN {
+            continue;
+        }
+        output_fields.push(Arc::clone(field));
+        columns.push(
+            datafusion::arrow::compute::take(column, &indices, None)
+                .map_err(ConnectError::Arrow)?,
+        );
+    }
+    output_fields.push(Arc::new(Field::new(
+        STREAM_WINDOW_COLUMN,
+        DataType::Struct(fields),
+        false,
+    )));
+    columns.push(Arc::new(structs));
+    RecordBatch::try_new(
+        Arc::new(Schema::new_with_metadata(output_fields, schema.metadata().clone())),
+        columns,
+    )
+    .map_err(ConnectError::Arrow)
+}
+
+fn event_column(
+    batch: &RecordBatch,
+    event_column: &str,
+) -> Result<(usize, Option<Arc<str>>), ConnectError> {
+    let index = batch
+        .schema()
+        .index_of(event_column)
+        .map_err(ConnectError::Arrow)?;
+    match batch.column(index).data_type() {
+        DataType::Timestamp(_, timezone) => Ok((index, timezone.clone())),
+        _ => Err(ConnectError::UnsupportedPlan(
+            "append aggregate event-time column must have timestamp type".into(),
+        )),
+    }
+}
+
+/// Spark's TimeWindowing: one row per window containing the event (rows
+/// with a null event time form no window).
+fn explode_time_windows(
+    batches: Vec<RecordBatch>,
+    event: &str,
+    duration_us: i64,
+    slide_us: i64,
+    offset_us: i64,
+) -> Result<Vec<RecordBatch>, ConnectError> {
+    let count = (duration_us + slide_us - 1) / slide_us;
+    let mut output = Vec::new();
+    for batch in batches {
+        if batch.schema().index_of(STREAM_WINDOW_COLUMN).is_ok() {
+            output.push(batch);
+            continue;
+        }
+        let (index, timezone) = event_column(&batch, event)?;
+        let mut indices = Vec::new();
+        let mut windows = Vec::new();
+        for row in 0..batch.num_rows() {
+            let Some(time) = timestamp_ns(batch.column(index), row)? else {
+                continue;
+            };
+            let time = i64::try_from(time.div_euclid(1_000)).map_err(|_| {
+                ConnectError::UnsupportedPlan("window timestamp overflow".into())
+            })?;
+            let last_start = time - (time - offset_us).rem_euclid(slide_us);
+            for i in 0..count {
+                let start = last_start - i * slide_us;
+                let end = start + duration_us;
+                if start <= time && time < end {
+                    indices.push(row as u64);
+                    windows.push((start, end));
+                }
+            }
+        }
+        if !indices.is_empty() {
+            output.push(with_window_column(&batch, indices, windows, &timezone)?);
+        }
+    }
+    Ok(output)
+}
+
+/// Splits rows into (finalized, open) by the time their group closes: the
+/// window end for windowed rows, `time + gap` for a session's single event,
+/// else the event time. Rows without a time stay open.
+fn split_by_close_time(
+    batches: Vec<RecordBatch>,
+    event: &str,
+    watermark_ms: Option<i64>,
+    gap_us: i64,
+) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>), ConnectError> {
+    let mut ready = Vec::new();
+    let mut pending = Vec::new();
+    for batch in batches {
+        let window = batch.schema().index_of(STREAM_WINDOW_COLUMN).ok();
+        let mut ready_indices = Vec::new();
+        let mut pending_indices = Vec::new();
+        let ends = match window {
+            Some(window) => {
+                let structs = batch
+                    .column(window)
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::StructArray>()
+                    .ok_or_else(|| ConnectError::UnsupportedPlan("invalid window state".into()))?;
+                Some(Arc::clone(structs.column(1)))
+            }
+            None => None,
+        };
+        let (index, _) = event_column(&batch, event)?;
+        for row in 0..batch.num_rows() {
+            let close_ns = match &ends {
+                Some(ends) => timestamp_ns(ends, row)?,
+                None => timestamp_ns(batch.column(index), row)?
+                    .map(|time| time + i128::from(gap_us) * 1_000),
+            };
+            if close_ns
+                .zip(watermark_ms)
+                .is_some_and(|(time, watermark)| time <= i128::from(watermark) * 1_000_000)
+            {
+                ready_indices.push(row as u64);
+            } else {
+                pending_indices.push(row as u64);
+            }
+        }
+        for (indices, output) in [(ready_indices, &mut ready), (pending_indices, &mut pending)] {
+            if indices.is_empty() {
+                continue;
+            }
+            let indices = datafusion::arrow::array::UInt64Array::from(indices);
+            let columns = batch
+                .columns()
+                .iter()
+                .map(|column| {
+                    datafusion::arrow::compute::take(column, &indices, None)
+                        .map_err(ConnectError::Arrow)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            output
+                .push(RecordBatch::try_new(batch.schema(), columns).map_err(ConnectError::Arrow)?);
+        }
+    }
+    Ok((ready, pending))
+}
+
+/// Session windows over the pending rows: per key, events merge while an
+/// event starts no later than the session end (`max time + gap`). Rows of
+/// sessions ending at or before the watermark are returned with their
+/// session; the rest stay pending.
+async fn split_sessions(
+    session: &ConnectSession,
+    keys: &proto::Relation,
+    batches: Vec<RecordBatch>,
+    event: &str,
+    gap_us: i64,
+    watermark_ms: Option<i64>,
+) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>), ConnectError> {
+    let Some(first) = batches.first() else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let Some(watermark_ms) = watermark_ms else {
+        return Ok((Vec::new(), batches));
+    };
+    let Some(proto::relation::RelType::Project(project)) = &keys.rel_type else {
+        return Err(ConnectError::UnsupportedPlan("invalid session keys".into()));
+    };
+    if project.expressions.is_empty() {
+        return Err(ConnectError::UnsupportedPlan(
+            "Global aggregation with session window in streaming query is not supported.".into(),
+        ));
+    }
+    let batch = datafusion::arrow::compute::concat_batches(&first.schema(), &batches)
+        .map_err(ConnectError::Arrow)?;
+    let key_batches = execute_remainder(session, keys, vec![batch.clone()]).await?;
+    let key_batch = match key_batches.first() {
+        Some(first) => datafusion::arrow::compute::concat_batches(&first.schema(), &key_batches)
+            .map_err(ConnectError::Arrow)?,
+        None => return Ok((Vec::new(), vec![batch])),
+    };
+    if key_batch.num_rows() != batch.num_rows() {
+        return Err(ConnectError::UnsupportedPlan(
+            "session window keys changed the row count".into(),
+        ));
+    }
+    let (index, timezone) = event_column(&batch, event)?;
+    let mut groups: HashMap<Vec<ScalarValue>, Vec<(i64, usize)>> = HashMap::new();
+    for row in 0..batch.num_rows() {
+        let Some(time) = timestamp_ns(batch.column(index), row)? else {
+            continue;
+        };
+        let time = i64::try_from(time.div_euclid(1_000))
+            .map_err(|_| ConnectError::UnsupportedPlan("session timestamp overflow".into()))?;
+        let key = key_batch
+            .columns()
+            .iter()
+            .map(|column| {
+                ScalarValue::try_from_array(column, row)
+                    .map(super::canonicalize_set_operation_value)
+                    .map_err(ConnectError::Sql)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        groups.entry(key).or_default().push((time, row));
+    }
+    let watermark_us = i128::from(watermark_ms) * 1_000;
+    let mut ready_rows = Vec::new();
+    let mut ready_windows = Vec::new();
+    let mut is_ready = vec![false; batch.num_rows()];
+    for (_, mut events) in groups {
+        events.sort_unstable();
+        let mut start = 0;
+        while start < events.len() {
+            let mut end = events[start].0 + gap_us;
+            let mut next = start + 1;
+            while next < events.len() && events[next].0 <= end {
+                end = end.max(events[next].0 + gap_us);
+                next += 1;
+            }
+            if i128::from(end) <= watermark_us {
+                for &(_, row) in &events[start..next] {
+                    is_ready[row] = true;
+                    ready_rows.push(row as u64);
+                    ready_windows.push((events[start].0, end));
+                }
+            }
+            start = next;
+        }
+    }
+    let ready = if ready_rows.is_empty() {
+        Vec::new()
+    } else {
+        vec![with_window_column(&batch, ready_rows, ready_windows, &timezone)?]
+    };
+    // Rows with a null event time form no session and are dropped.
+    let pending_rows = (0..batch.num_rows())
+        .filter(|&row| !is_ready[row] && batch.column(index).is_valid(row))
+        .map(|row| row as u64)
+        .collect::<Vec<_>>();
+    let pending = if pending_rows.is_empty() {
+        Vec::new()
+    } else {
+        let indices = datafusion::arrow::array::UInt64Array::from(pending_rows);
+        let columns = batch
+            .columns()
+            .iter()
+            .map(|column| {
+                datafusion::arrow::compute::take(column, &indices, None)
+                    .map_err(ConnectError::Arrow)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        vec![RecordBatch::try_new(batch.schema(), columns).map_err(ConnectError::Arrow)?]
+    };
+    Ok((ready, pending))
+}
+
+impl AppendAggregateSpec {
+    /// Adds each new row's windows (time windows) before lateness filtering.
+    fn prepare(&self, batches: Vec<RecordBatch>) -> Result<Vec<RecordBatch>, ConnectError> {
+        match &self.window {
+            Some(WindowSpec {
+                kind:
+                    WindowKind::Time {
+                        duration_us,
+                        slide_us,
+                        offset_us,
+                    },
+                ..
+            }) => explode_time_windows(
+                batches,
+                &self.event_time_col,
+                *duration_us,
+                *slide_us,
+                *offset_us,
+            ),
+            _ => Ok(batches),
+        }
+    }
+
+    fn gap_us(&self) -> i64 {
+        match &self.window {
+            Some(WindowSpec {
+                kind: WindowKind::Session { gap_us },
+                ..
+            }) => *gap_us,
+            _ => 0,
+        }
+    }
+
+    /// Drops rows whose group was already finalized by `watermark_ms`.
+    fn drop_late(
+        &self,
+        batches: Vec<RecordBatch>,
+        watermark_ms: Option<i64>,
+    ) -> Result<Vec<RecordBatch>, ConnectError> {
+        let batches = self.prepare(batches)?;
+        Ok(split_by_close_time(batches, &self.event_time_col, watermark_ms, self.gap_us())?.1)
+    }
+
+    /// (rows of groups finalized by `watermark_ms`, rows still open).
+    async fn finalize(
+        &self,
+        session: &ConnectSession,
+        batches: Vec<RecordBatch>,
+        watermark_ms: Option<i64>,
+    ) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>), ConnectError> {
+        match &self.session_keys {
+            Some(keys) => {
+                split_sessions(
+                    session,
+                    keys,
+                    batches,
+                    &self.event_time_col,
+                    self.gap_us(),
+                    watermark_ms,
+                )
+                .await
+            }
+            None => {
+                let batches = self.prepare(batches)?;
+                split_by_close_time(batches, &self.event_time_col, watermark_ms, 0)
+            }
+        }
+    }
 }
 
 fn tumbling_duration_us(expression: &proto::Expression) -> Result<i64, ConnectError> {
@@ -886,68 +1347,6 @@ fn timestamp_ns(column: &ArrayRef, row: usize) -> Result<Option<i128>, ConnectEr
             _ => None,
         },
     )
-}
-
-fn split_finalized_event_groups(
-    batches: Vec<RecordBatch>,
-    event_column: &str,
-    watermark_ms: Option<i64>,
-    window_duration_us: Option<i64>,
-) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>), ConnectError> {
-    let mut ready = Vec::new();
-    let mut pending = Vec::new();
-    for batch in batches {
-        let index = batch
-            .schema()
-            .index_of(event_column)
-            .map_err(ConnectError::Arrow)?;
-        if !matches!(batch.column(index).data_type(), DataType::Timestamp(_, _)) {
-            return Err(ConnectError::UnsupportedPlan(
-                "append aggregate event-time column must have timestamp type".into(),
-            ));
-        }
-        let mut ready_indices = Vec::new();
-        let mut pending_indices = Vec::new();
-        for row in 0..batch.num_rows() {
-            let time_ns = timestamp_ns(batch.column(index), row)?;
-            let finalization_ns = if let Some(duration) = window_duration_us {
-                // Window(NULL) creates no group. Lateness and finalization use
-                // the window end; older events can still touch an open window.
-                let Some(time_ns) = time_ns else {
-                    continue;
-                };
-                let width = i128::from(duration);
-                Some((time_ns.div_euclid(1_000).div_euclid(width) + 1) * width * 1_000)
-            } else {
-                time_ns
-            };
-            if finalization_ns
-                .zip(watermark_ms)
-                .is_some_and(|(time, watermark)| time <= i128::from(watermark) * 1_000_000)
-            {
-                ready_indices.push(row as u64);
-            } else {
-                pending_indices.push(row as u64);
-            }
-        }
-        for (indices, output) in [(ready_indices, &mut ready), (pending_indices, &mut pending)] {
-            if indices.is_empty() {
-                continue;
-            }
-            let indices = datafusion::arrow::array::UInt64Array::from(indices);
-            let columns = batch
-                .columns()
-                .iter()
-                .map(|column| {
-                    datafusion::arrow::compute::take(column, &indices, None)
-                        .map_err(ConnectError::Arrow)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            output
-                .push(RecordBatch::try_new(batch.schema(), columns).map_err(ConnectError::Arrow)?);
-        }
-    }
-    Ok((ready, pending))
 }
 
 fn validate_update_mode(
@@ -1471,6 +1870,17 @@ impl ConnectSession {
                 "memory streaming sink requires a queryName".into(),
             ));
         }
+        // Spark's memory sink table exists (empty) as soon as the query starts.
+        if sink_format == "memory" && !start.query_name.is_empty() {
+            let plan = proto::Plan {
+                op_type: Some(proto::plan::OpType::Root(input.clone())),
+            };
+            if let Ok(schema) = self.analyze_plan_schema(&plan).await {
+                if self.sql.table(&start.query_name).await.is_err() {
+                    let _ = self.sql.register_batches(&start.query_name, schema, vec![Vec::new()]);
+                }
+            }
+        }
         let trigger_interval = match &start.trigger {
             Some(proto::write_stream_operation_start::Trigger::ProcessingTimeInterval(text)) => {
                 Some(parse_spark_duration(text)?)
@@ -1619,7 +2029,12 @@ impl ConnectSession {
             Some(proto::streaming_query_command::Command::Status(_)) => {
                 Some(proto::streaming_query_command_result::ResultType::Status(
                     proto::streaming_query_command_result::StatusResult {
-                        status_message: handle.status_string(),
+                        status_message: match handle.exception_message() {
+                            Some(message) if handle.is_terminated() => {
+                                format!("Terminated with exception: {message}")
+                            }
+                            _ => handle.status_string(),
+                        },
                         is_data_available: !handle.is_terminated(),
                         is_trigger_active: false,
                         is_active: !handle.is_terminated(),
@@ -1666,16 +2081,20 @@ impl ConnectSession {
                 None
             }
             Some(proto::streaming_query_command::Command::ProcessAllAvailable(_)) => {
-                let before = handle.cycles_completed.load(Ordering::SeqCst);
+                // Spark blocks until the data available now and the batches it
+                // makes necessary (watermark-advancing no-data batches) ran.
+                let request = handle.drain_requested.fetch_add(1, Ordering::SeqCst) + 1;
                 handle.force_cycle.store(true, Ordering::SeqCst);
                 handle.wake.notify_waiters();
-                for _ in 0..200 {
-                    if handle.cycles_completed.load(Ordering::SeqCst) > before
-                        || handle.is_terminated()
-                    {
-                        break;
-                    }
+                let deadline = std::time::Instant::now() + Duration::from_secs(600);
+                while handle.drained.load(Ordering::SeqCst) < request
+                    && !handle.is_terminated()
+                    && std::time::Instant::now() < deadline
+                {
                     tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                if let Some(error) = handle.failure() {
+                    return Err(error);
                 }
                 None
             }
@@ -1694,8 +2113,11 @@ impl ConnectSession {
                 let (exception_message, error_class, stack_trace) =
                     match handle.exception.read().ok().and_then(|g| g.clone()) {
                         Some(message) => (
-                            Some(message.clone()),
-                            Some("org.apache.spark.sql.ConnectException".to_string()),
+                            Some(format!(
+                                "[STREAM_FAILED] Query [id = {}, runId = {}] terminated with exception: {message}",
+                                handle.id, handle.run_id
+                            )),
+                            Some("STREAM_FAILED".to_string()),
                             Some(message),
                         ),
                         None => (None, None, None),
@@ -1713,6 +2135,9 @@ impl ConnectSession {
             Some(proto::streaming_query_command::Command::AwaitTermination(await_termination)) => {
                 let timeout_ms = await_termination.timeout_ms;
                 let terminated = wait_terminated(&handle, timeout_ms).await;
+                if let Some(error) = handle.failure() {
+                    return Err(error);
+                }
                 Some(
                     proto::streaming_query_command_result::ResultType::AwaitTermination(
                         proto::streaming_query_command_result::AwaitTerminationResult {
@@ -1886,6 +2311,8 @@ async fn run_streaming_loop(
             if handle.stopped.load(Ordering::SeqCst) {
                 break;
             }
+            let drain_request = handle.drain_requested.load(Ordering::SeqCst);
+            let watermark_before = checkpoint_watermark_ms;
             // Collect new source rows for this trigger.
             let (new_batches, exhausted) = collect_trigger(&session, &mut source).await?;
             let idle = new_batches.iter().map(|b| b.num_rows()).sum::<usize>() == 0;
@@ -1894,12 +2321,9 @@ async fn run_streaming_loop(
             // to finalize remaining eligible groups, including AvailableNow.
             let idle_ready = if idle {
                 if let Some(spec) = &append_watermark {
-                    let (ready, _) = split_finalized_event_groups(
-                        accumulated_rows.clone(),
-                        &spec.event_time_col,
-                        checkpoint_watermark_ms,
-                        spec.window.as_ref().map(|window| window.duration_us),
-                    )?;
+                    let (ready, _) = spec
+                        .finalize(&session, accumulated_rows.clone(), checkpoint_watermark_ms)
+                        .await?;
                     !ready.is_empty()
                 } else {
                     false
@@ -1907,7 +2331,8 @@ async fn run_streaming_loop(
             } else {
                 false
             };
-            if !idle || idle_ready {
+            let ran = !idle || idle_ready;
+            if ran {
                 // Watermark/dedup extraction from the plan shape.
                 let (watermark, dedup) = extract_plan_specs(&input_relation);
                 let filtering_watermark_ms = checkpoint_watermark_ms;
@@ -1947,13 +2372,7 @@ async fn run_streaming_loop(
                 let filtered = if let Some(spec) = &append_watermark {
                     // Previously finalized event keys must never be reopened,
                     // including events exactly equal to the watermark.
-                    split_finalized_event_groups(
-                        new_batches,
-                        &spec.event_time_col,
-                        filtering_watermark_ms,
-                        spec.window.as_ref().map(|window| window.duration_us),
-                    )?
-                    .1
+                    spec.drop_late(new_batches, filtering_watermark_ms)?
                 } else {
                     apply_watermark_dedup(
                         new_batches,
@@ -2004,12 +2423,13 @@ async fn run_streaming_loop(
                     } else {
                         filtering_watermark_ms
                     };
-                    let (ready, pending) = split_finalized_event_groups(
-                        std::mem::take(&mut accumulated_rows),
-                        &spec.event_time_col,
-                        finalization_watermark,
-                        spec.window.as_ref().map(|window| window.duration_us),
-                    )?;
+                    let (ready, pending) = spec
+                        .finalize(
+                            &session,
+                            std::mem::take(&mut accumulated_rows),
+                            finalization_watermark,
+                        )
+                        .await?;
                     accumulated_rows = pending;
                     let output =
                         execute_append_aggregate(&session, &input_relation, ready, spec).await?;
@@ -2139,13 +2559,23 @@ async fn run_streaming_loop(
             if available_now {
                 continue;
             }
+            if !ran {
+                handle.drained.fetch_max(drain_request, Ordering::SeqCst);
+                if drain_request == handle.drain_requested.load(Ordering::SeqCst) {
+                    handle.force_cycle.store(false, Ordering::SeqCst);
+                }
+            } else if handle.force_cycle.load(Ordering::SeqCst)
+                || (append_watermark.is_some() && checkpoint_watermark_ms != watermark_before)
+            {
+                // Spark runs the next batch at once while data is pending or a
+                // watermark advance can finalize state (no-data batch).
+                continue;
+            }
             // Sleep until next trigger or a force-cycle request.
             let sleep_fut = tokio::time::sleep(interval);
             tokio::select! {
                 _ = sleep_fut => {}
-                _ = handle.wake.notified() => {
-                    handle.force_cycle.store(false, Ordering::SeqCst);
-                }
+                _ = handle.wake.notified() => {}
             }
         }
         Ok(())
@@ -2154,8 +2584,12 @@ async fn run_streaming_loop(
     match result {
         Ok(()) => {}
         Err(error) => {
+            let message = match error {
+                ConnectError::UnsupportedPlan(message) => message,
+                other => other.to_string(),
+            };
             if let Ok(mut slot) = handle.exception.write() {
-                *slot = Some(error.to_string());
+                *slot = Some(message);
             }
         }
     }
@@ -2537,67 +2971,11 @@ async fn execute_append_aggregate(
     let Some(window) = &spec.window else {
         return execute_remainder(session, input_relation, batches).await;
     };
-    let Some(first) = batches.first() else {
+    if batches.is_empty() {
         return Ok(Vec::new());
-    };
-    let mut internal = "__spark_rust_stream_window".to_owned();
-    while first.schema().index_of(&internal).is_ok() {
-        internal.push('_');
     }
-    let mut materialized = Vec::new();
-    for batch in batches {
-        let schema = batch.schema();
-        let index = schema.index_of(&spec.event_time_col)?;
-        let DataType::Timestamp(_, timezone) = batch.column(index).data_type() else {
-            return Err(ConnectError::UnsupportedPlan(
-                "window event time must be a timestamp".into(),
-            ));
-        };
-        let mut starts = Vec::with_capacity(batch.num_rows());
-        let mut ends = Vec::with_capacity(batch.num_rows());
-        for row in 0..batch.num_rows() {
-            let time = timestamp_ns(batch.column(index), row)?
-                .ok_or_else(|| {
-                    ConnectError::UnsupportedPlan("null event cannot form a tumbling window".into())
-                })?
-                .div_euclid(1_000);
-            let width = i128::from(window.duration_us);
-            let start = time.div_euclid(width) * width;
-            let overflow =
-                |_| ConnectError::UnsupportedPlan("tumbling window timestamp overflow".into());
-            starts.push(i64::try_from(start).map_err(overflow)?);
-            ends.push(i64::try_from(start + width).map_err(overflow)?);
-        }
-        let timestamp_type = DataType::Timestamp(TimeUnit::Microsecond, timezone.clone());
-        let fields = datafusion::arrow::datatypes::Fields::from(vec![
-            Field::new("start", timestamp_type.clone(), false),
-            Field::new("end", timestamp_type, false),
-        ]);
-        let windows = datafusion::arrow::array::StructArray::new(
-            fields.clone(),
-            vec![
-                Arc::new(
-                    TimestampMicrosecondArray::from(starts).with_timezone_opt(timezone.clone()),
-                ) as ArrayRef,
-                Arc::new(TimestampMicrosecondArray::from(ends).with_timezone_opt(timezone.clone()))
-                    as ArrayRef,
-            ],
-            None,
-        );
-        let mut output_fields = schema.fields().iter().cloned().collect::<Vec<_>>();
-        output_fields.push(Arc::new(Field::new(
-            &internal,
-            DataType::Struct(fields),
-            false,
-        )));
-        let output_schema = Arc::new(Schema::new_with_metadata(
-            output_fields,
-            schema.metadata().clone(),
-        ));
-        let mut columns = batch.columns().to_vec();
-        columns.push(Arc::new(windows));
-        materialized.push(RecordBatch::try_new(output_schema, columns)?);
-    }
+    let internal = STREAM_WINDOW_COLUMN.to_owned();
+    let materialized = batches;
     let mut rewritten = input_relation.clone();
     let Some(proto::relation::RelType::Aggregate(aggregate)) = &mut rewritten.rel_type else {
         return Err(ConnectError::UnsupportedPlan(
@@ -2617,10 +2995,14 @@ async fn execute_append_aggregate(
     if let Some(proto::expression::ExprType::Alias(alias)) = &mut key.expr_type {
         alias.expr = Some(Box::new(attribute));
     } else {
+        let name = match window.kind {
+            WindowKind::Time { .. } => "window",
+            WindowKind::Session { .. } => "session_window",
+        };
         key.expr_type = Some(proto::expression::ExprType::Alias(Box::new(
             proto::expression::Alias {
                 expr: Some(Box::new(attribute)),
-                name: vec!["window".into()],
+                name: vec![name.into()],
                 metadata: None,
             },
         )));
@@ -4050,9 +4432,19 @@ mod checkpoint_tests {
                 "{value}"
             );
         }
+        // A sliding window (slide below the duration) is accepted; a slide
+        // above the duration is not.
         assert!(
             append_aggregate_watermark(
                 &tumbling_aggregate(std::path::Path::new("input"), Some("1 second")),
+                "memory"
+            )
+            .unwrap()
+            .is_some()
+        );
+        assert!(
+            append_aggregate_watermark(
+                &tumbling_aggregate(std::path::Path::new("input"), Some("3 seconds")),
                 "memory"
             )
             .is_err()
@@ -4085,8 +4477,8 @@ mod checkpoint_tests {
             ],
         )
         .unwrap();
-        let (ready, pending) =
-            split_finalized_event_groups(vec![batch], "ts", Some(0), Some(2_000_000)).unwrap();
+        let windows = explode_time_windows(vec![batch], "ts", 2_000_000, 2_000_000, 0).unwrap();
+        let (ready, pending) = split_by_close_time(windows, "ts", Some(0), 0).unwrap();
         assert_eq!(ready.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
         assert_eq!(pending.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
     }
@@ -4281,7 +4673,7 @@ mod checkpoint_tests {
         )
         .unwrap();
         let (ready, pending) =
-            split_finalized_event_groups(vec![batch], "ts", Some(1), None).unwrap();
+            split_by_close_time(vec![batch], "ts", Some(1), 0).unwrap();
         assert_eq!(ready[0].num_rows(), 2);
         assert_eq!(pending[0].num_rows(), 2);
         assert!(pending[0].column(0).is_null(1));

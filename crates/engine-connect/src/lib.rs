@@ -8840,6 +8840,12 @@ impl ConnectSession {
         schema: Option<SchemaRef>,
     ) -> Result<NativeQuery, ConnectError> {
         if files.is_empty() {
+            if let Some(schema) = schema {
+                return self
+                    .sql
+                    .read_batches(schema, vec![Vec::new()])
+                    .map_err(ConnectError::Sql);
+            }
             return Err(ConnectError::UnsupportedPlan(format!(
                 "[UNABLE_TO_INFER_SCHEMA] Unable to infer schema for {format_name}. It must be specified manually. SQLSTATE: 42KD9"
             )));
@@ -8925,6 +8931,22 @@ impl ConnectSession {
             }
         }
         match self.read_data_source_unchecked(format, path, options, schema).await {
+            // An existing directory without data files: Spark cannot infer a schema.
+            Err(error)
+                if !glob
+                    && !engine_sql::is_object_store_path(path)
+                    && error.to_string().contains("No files found at ") =>
+            {
+                let name = match format.to_ascii_lowercase().as_str() {
+                    "parquet" => "Parquet".to_owned(),
+                    "orc" => "ORC".to_owned(),
+                    "avro" => "Avro".to_owned(),
+                    other => other.to_ascii_uppercase(),
+                };
+                Err(ConnectError::UnsupportedPlan(format!(
+                    "[UNABLE_TO_INFER_SCHEMA] Unable to infer schema for {name}. It must be specified manually. SQLSTATE: 42KD9"
+                )))
+            }
             Err(error) if !glob && error.to_string().contains("No files found at ") => {
                 Err(not_found())
             }
@@ -9028,6 +9050,12 @@ impl ConnectSession {
                     .map_err(ConnectError::UnsupportedPlan)?
                     .map(|files| files.into_iter().map(|file| file.path).collect::<Vec<_>>());
                 if files.as_ref().is_some_and(Vec::is_empty) {
+                    if let Some(schema) = schema {
+                        return self
+                            .sql
+                            .read_batches(schema, vec![Vec::new()])
+                            .map_err(ConnectError::Sql);
+                    }
                     return Err(ConnectError::UnsupportedPlan(
                         "[UNABLE_TO_INFER_SCHEMA] Unable to infer schema for CSV. It must be specified manually. SQLSTATE: 42KD9".into(),
                     ));
@@ -9219,8 +9247,10 @@ impl ConnectSession {
                     let selecting = file_selection::FILE_SELECTION_OPTIONS
                         .iter()
                         .any(|key| options.contains_key(*key));
-                    (selecting || files.iter().any(|file| !file.partitions.is_empty()))
-                        .then_some(files)
+                    (selecting
+                        || files.is_empty()
+                        || files.iter().any(|file| !file.partitions.is_empty()))
+                    .then_some(files)
                 } else {
                     None
                 };
@@ -12218,8 +12248,10 @@ impl ConnectSession {
                             &expression.expr_type
                         {
                             if function.function_name.eq_ignore_ascii_case("window") {
-                                let window = connect_expression(expression, &self.sql)?;
-                                query = query.filter(window.is_not_null())?;
+                                if let Some(time) = function.arguments.first() {
+                                    let time = connect_expression(time, &self.sql)?;
+                                    query = query.filter(time.is_not_null())?;
+                                }
                             }
                         }
                     }

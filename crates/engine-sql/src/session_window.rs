@@ -142,7 +142,8 @@ fn rewrite(aggregate: &Aggregate, zone: Option<Arc<str>>) -> Result<Option<Logic
     let opens = when(
         col("__sw_prev")
             .is_null()
-            .or(time.clone().gt_eq(col("__sw_prev") + gap.clone())),
+            // Spark merges an event starting at the session end.
+            .or(time.clone().gt(col("__sw_prev") + gap.clone())),
         lit(1i64),
     )
     .otherwise(lit(0i64))?;

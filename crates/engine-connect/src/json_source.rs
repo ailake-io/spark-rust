@@ -321,6 +321,9 @@ pub(crate) fn read_json(
     time_zone: &str,
 ) -> Result<(SchemaRef, Vec<RecordBatch>), String> {
     if files.is_empty() {
+        if let Some(schema) = schema {
+            return Ok((schema, Vec::new()));
+        }
         return Err(
             "[UNABLE_TO_INFER_SCHEMA] Unable to infer schema for JSON. It must be specified manually. SQLSTATE: 42KD9"
                 .into(),

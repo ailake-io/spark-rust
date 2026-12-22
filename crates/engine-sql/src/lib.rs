@@ -78,6 +78,7 @@ mod lambda_reindex;
 mod case_idents;
 mod scalar_subquery_fallback;
 mod session_window;
+mod sliding_window;
 mod time_type_gate;
 mod escaped_literals;
 mod sliding_fallback;
@@ -18079,6 +18080,7 @@ impl NativeSession {
                     scalar_subquery_fallback::ScalarSubqueryFallbackRule,
                 ))
                 .with_analyzer_rule(Arc::new(session_window::SessionWindowRule))
+                .with_analyzer_rule(Arc::new(sliding_window::SlidingWindowRule))
                 .with_analyzer_rule(Arc::new(time_type_gate::TimeTypeGateRule(Arc::clone(
                     &time_type_enabled,
                 ))))
@@ -18632,6 +18634,9 @@ impl NativeSession {
         context.register_udf(ScalarUDF::new_from_impl(TimeBucketFunction::new()));
         context.register_udf(ScalarUDF::new_from_impl(
             spark_time_window::SparkWindowArrayFunction::new(session_timezone.clone()),
+        ));
+        context.register_udf(ScalarUDF::new_from_impl(
+            sliding_window::SlidingWindowFunction::new(session_timezone.clone()),
         ));
         context.register_udf(ScalarUDF::new_from_impl(
             spark_time_window::WindowTimeFunction::new(),
@@ -19212,9 +19217,7 @@ impl NativeSession {
                 _ => false,
             };
             if !tumbling {
-                return Err(DataFusionError::Plan(
-                    "sliding window() is only supported in SQL GROUP BY".into(),
-                ));
+                return Ok(self.context.udf("spark_sliding_window")?.call(arguments));
             }
             let windows = self.context.udf("spark_window_array")?.call(arguments);
             return Ok(self

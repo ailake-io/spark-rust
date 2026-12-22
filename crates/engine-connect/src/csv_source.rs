@@ -428,6 +428,9 @@ fn read_csv_impl(
     schema_only: bool,
 ) -> Result<(SchemaRef, Vec<RecordBatch>), String> {
     if files.is_empty() {
+        if let Some(schema) = schema {
+            return Ok((schema, Vec::new()));
+        }
         return Err(
             "[UNABLE_TO_INFER_SCHEMA] Unable to infer schema for CSV. It must be specified manually. SQLSTATE: 42KD9"
                 .into(),
