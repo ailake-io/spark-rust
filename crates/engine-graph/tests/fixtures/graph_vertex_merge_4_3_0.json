@@ -1,0 +1,4 @@
+[{"case":"duplicates_endpoints_and_extremes","vertices":[[-9223372036854775808,7],[1,13],[2,-5],[3,7],[9,99]],"edges":[[-9223372036854775808,1,"extreme"],[1,2,"a"],[1,2,"parallel"],[2,3,"b"],[3,3,"self"]]},
+{"case":"empty_vertices_with_edges","vertices":[[-9223372036854775808,-4],[1,-4],[2,-4],[3,-4]],"edges":[[-9223372036854775808,1,"extreme"],[1,2,"a"],[1,2,"parallel"],[2,3,"b"],[3,3,"self"]]},
+{"case":"duplicates_without_edges","vertices":[[5,10],[8,-2]],"edges":[]},
+{"case":"empty_graph","vertices":[],"edges":[]}]

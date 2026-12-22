@@ -621,6 +621,50 @@ impl<V, E> Graph<V, E> {
         }
     }
 
+    /// Constructs a graph from explicit vertices and edges, combining
+    /// duplicate explicit vertex attributes with `merge`. Missing edge
+    /// endpoints receive `default_vertex_attr`, and explicit isolated
+    /// vertices are retained. As in Spark's `VertexRDD(vertices, edges,
+    /// default, mergeFunc)`, callers should provide an associative and
+    /// commutative merge function.
+    pub fn from_vertices_and_edges_with_merge<F>(
+        vertices: impl IntoIterator<Item = (VertexId, V)>,
+        edges: Vec<Edge<E>>,
+        default_vertex_attr: V,
+        merge: F,
+    ) -> Self
+    where
+        V: Clone,
+        F: Fn(V, V) -> V,
+    {
+        let mut vertex_map = BTreeMap::new();
+        for (id, attr) in vertices {
+            match vertex_map.entry(id) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(attr);
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    let merged = merge(entry.get().clone(), attr);
+                    entry.insert(merged);
+                }
+            }
+        }
+        for edge in &edges {
+            vertex_map
+                .entry(edge.src_id)
+                .or_insert_with(|| default_vertex_attr.clone());
+            vertex_map
+                .entry(edge.dst_id)
+                .or_insert_with(|| default_vertex_attr.clone());
+        }
+        Self {
+            vertices: vertex_map,
+            edges,
+            vertices_cached: true,
+            edges_cached: true,
+        }
+    }
+
     /// Constructs a graph. Vertex identifiers must be unique, and every edge
     /// endpoint must be present in `vertices`.
     pub fn try_new(
