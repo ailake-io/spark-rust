@@ -25,6 +25,7 @@ pub enum EdgeDirection {
     Out,
     In,
     Either,
+    Both,
 }
 
 /// Active-edge selection used by Pregel message rounds.
@@ -249,6 +250,7 @@ pub enum GraphError {
     InvalidTolerance,
     EmptyPageRankSources,
     InvalidGeneratorSize,
+    UnsupportedEdgeDirection,
     InvalidPartitionCount,
     InvalidPartitionAssignment { index: i32 },
     Persistence(String),
@@ -270,6 +272,10 @@ impl fmt::Display for GraphError {
                 write!(f, "personalized PageRank sources must not be empty")
             }
             Self::InvalidGeneratorSize => write!(f, "graph generator dimensions are invalid"),
+            Self::UnsupportedEdgeDirection => write!(
+                f,
+                "collectEdges does not support EdgeDirection.Both. UseEdgeDirection.Either instead."
+            ),
             Self::InvalidPartitionCount => {
                 write!(f, "graph partition count must be in 1..=Int.MaxValue")
             }
@@ -525,11 +531,14 @@ impl<V, E> Graph<V, E> {
 
     /// Collects adjacent vertex ids and attributes for each vertex.
     /// Parallel edges remain separate entries, and isolated vertices map to
-    /// an empty list.
+    /// an empty list. `EdgeDirection::Both` returns an error, as in GraphX.
     pub fn collect_neighbors(
         &self,
         direction: EdgeDirection,
-    ) -> BTreeMap<VertexId, Vec<(VertexId, &V)>> {
+    ) -> Result<BTreeMap<VertexId, Vec<(VertexId, &V)>>, GraphError> {
+        if direction == EdgeDirection::Both {
+            return Err(GraphError::UnsupportedEdgeDirection);
+        }
         let mut result: BTreeMap<_, _> = self.vertices.keys().map(|&id| (id, Vec::new())).collect();
         for edge in &self.edges {
             if matches!(direction, EdgeDirection::Out | EdgeDirection::Either) {
@@ -545,7 +554,7 @@ impl<V, E> Graph<V, E> {
                     .push((edge.src_id, &self.vertices[&edge.src_id]));
             }
         }
-        result
+        Ok(result)
     }
 
     /// Combines parallel directed edges with the same endpoints.
