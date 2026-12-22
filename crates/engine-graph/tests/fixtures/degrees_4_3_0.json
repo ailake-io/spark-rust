@@ -1,0 +1,1 @@
+[{"name":"in","degrees":[[-1,1],[0,1],[1,4],[2,1]]},{"name":"out","degrees":[[-9223372036854775808,1],[-1,1],[0,2],[1,3]]},{"name":"total","degrees":[[-9223372036854775808,1],[-1,2],[0,3],[1,7],[2,1]]},{"name":"empty_in","degrees":[]},{"name":"empty_out","degrees":[]},{"name":"empty_total","degrees":[]}]
