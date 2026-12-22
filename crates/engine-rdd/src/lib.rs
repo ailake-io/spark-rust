@@ -1599,23 +1599,38 @@ where
             return Err(RddError::InvalidPartitionCount);
         }
         let parent = self.clone();
+        let materialized = Arc::new(Mutex::<Option<Result<Vec<Vec<T>>, RddError>>>::new(None));
         Ok(Self {
             partition_count: partitions,
             cache_clear: None,
             metadata: RddMetadata::new(),
             compute: Arc::new(move |requested| {
-                let mut output = Vec::new();
-                for partition in 0..parent.partition_count {
-                    let mut rng = SparkXorShiftRandom::new(partition as i64);
-                    let mut position = rng.next_int(partitions);
-                    for value in parent.compute_partition(partition)? {
-                        position = position.wrapping_add(1);
-                        if position % partitions == requested {
-                            output.push(value);
+                let mut cache = materialized.lock().map_err(|_| RddError::CachePoisoned)?;
+                if cache.is_none() {
+                    let result = (|| {
+                        let mut output = vec![Vec::new(); partitions];
+                        for partition in 0..parent.partition_count {
+                            let mut rng = SparkXorShiftRandom::new(partition as i64);
+                            let mut position = rng.next_int(partitions);
+                            for value in parent.compute_partition(partition)? {
+                                position = position.wrapping_add(1);
+                                output[position % partitions].push(value);
+                            }
                         }
+                        Ok(output)
+                    })();
+                    match result {
+                        Ok(output) => *cache = Some(Ok(output)),
+                        Err(error) => return Err(error),
                     }
                 }
-                Ok(output)
+                match cache.as_ref().expect("repartition result is materialized") {
+                    Ok(output) => output
+                        .get(requested)
+                        .cloned()
+                        .ok_or(RddError::PartitionOutOfBounds(requested)),
+                    Err(error) => Err(error.clone()),
+                }
             }),
         })
     }
@@ -5875,7 +5890,7 @@ impl std::error::Error for RddError {}
 
 #[cfg(test)]
 mod tests {
-    use super::{JavaRandom, Rdd, RddError, take_sample_fraction};
+    use super::{JavaRandom, Rdd, RddError, RddMetadata, take_sample_fraction};
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5994,6 +6009,39 @@ mod tests {
                 .expect("coalesced partitions"),
             expected
         );
+    }
+
+    #[test]
+    fn repartition_retries_source_after_failed_shuffle_materialization() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_by_partition = Arc::clone(&calls);
+        let source = Rdd {
+            partition_count: 2,
+            compute: Arc::new(move |partition| {
+                let call = calls_by_partition.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    return Err(RddError::Io("temporary source failure".to_owned()));
+                }
+                Ok(vec![partition as i32])
+            }),
+            cache_clear: None,
+            metadata: RddMetadata::new(),
+        };
+        let repartitioned = source.repartition(3).expect("repartition");
+
+        assert!(matches!(
+            repartitioned.collect_partitions(),
+            Err(RddError::Io(message)) if message == "temporary source failure"
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            repartitioned
+                .collect_partitions()
+                .expect("retry shuffle")
+                .len(),
+            3
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
     #[test]
