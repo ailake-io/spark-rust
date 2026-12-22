@@ -427,6 +427,7 @@ pub enum GraphError {
     InvalidTolerance,
     EmptyPageRankSources,
     InvalidGeneratorSize,
+    InvalidRandomEdgeVertexBound,
     UnsupportedEdgeDirection,
     UnsupportedNeighborIdDirection,
     InvalidPartitionCount,
@@ -473,6 +474,7 @@ impl fmt::Display for GraphError {
                 write!(f, "personalized PageRank sources must not be empty")
             }
             Self::InvalidGeneratorSize => write!(f, "graph generator dimensions are invalid"),
+            Self::InvalidRandomEdgeVertexBound => write!(f, "bound must be positive"),
             Self::UnsupportedEdgeDirection => write!(
                 f,
                 "collectEdges does not support EdgeDirection.Both. UseEdgeDirection.Either instead."

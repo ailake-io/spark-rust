@@ -57,6 +57,43 @@ fn fresh_log_normal_seed() -> i64 {
     (value ^ (value >> 31)) as i64
 }
 
+/// Generates GraphX `GraphGenerators.generateRandomEdges` output using the
+/// same `java.util.Random` stream for explicit seeds. A count at or below zero
+/// returns an empty vector, matching Scala `Array.fill`; a positive count
+/// requires a positive exclusive vertex bound. The local edge budget is kept
+/// at [`MAX_GENERATED_EDGES`].
+pub fn generate_random_edges(
+    src: i32,
+    num_edges: i32,
+    max_vertex_id: i32,
+    seed: i64,
+) -> Result<Vec<Edge<i32>>, GraphError> {
+    if num_edges <= 0 {
+        return Ok(Vec::new());
+    }
+    if max_vertex_id <= 0 {
+        return Err(GraphError::InvalidRandomEdgeVertexBound);
+    }
+    let num_edges = num_edges as usize;
+    if num_edges > MAX_GENERATED_EDGES {
+        return Err(GraphError::InvalidGeneratorSize);
+    }
+    let mut rng = JavaRandom::new(if seed == -1 {
+        fresh_log_normal_seed()
+    } else {
+        seed
+    });
+    Ok((0..num_edges)
+        .map(|_| {
+            Edge::new(
+                i64::from(src),
+                i64::from(rng.next_int_bound(max_vertex_id)),
+                1,
+            )
+        })
+        .collect())
+}
+
 impl JavaRandom {
     const MULTIPLIER: u64 = 0x5DEECE66D;
     const ADDEND: u64 = 0xB;
