@@ -10,7 +10,7 @@ A superfície local anterior de `Graph::aggregate_messages` devolvia `BTreeMap`,
 
 O oracle observou `1:7, 2:78, 3:179` para envios distintos à origem/destino, incluindo a contribuição dupla do self-loop; o vértice isolado sem mensagem foi omitido. Um caso vazio retornou `VertexRDD` vazio. `TripletFields.Src` produziu `1:10, 2:20, 3:30`. Os resultados Spark tinham duas partições e HashPartitioner de duas partições, sem cache.
 
-Os valores e IDs coincidem. `Graph::from_partitioned` agora carrega a contagem local de partições, e a saída de `aggregate_messages` preserva essa contagem; graphs construídos por listas planas continuam com `num_partitions=None`. O `Graph` local ainda não armazena o `HashPartitioner`/índice nem a routing table GraphX, portanto `VertexRDD::routing_table()` permanece `None`. Detalhes em [`graph-vertex-partition-count-2026-12-22.md`](graph-vertex-partition-count-2026-12-22.md).
+Os valores e IDs coincidem. `Graph::from_partitioned` carrega a contagem e a routing table locais, que `vertex_rdd` e as duas formas de `aggregate_messages` propagam; a saída pode enviar IDs e atributos por edge partition. Graphs construídos por listas planas continuam com `num_partitions=None` e routing table ausente. A tabela é metadata calculado localmente, sem `HashPartitioner` Spark nem execução distribuída. Detalhes em [`graph-vertex-partition-count-2026-12-22.md`](graph-vertex-partition-count-2026-12-22.md) e [`graph-vertex-routing-2026-12-22.md`](graph-vertex-routing-2026-12-22.md).
 
 ## Validação
 

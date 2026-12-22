@@ -142,6 +142,10 @@ pub struct Graph<V, E> {
     /// explicitly partitioned local graph. Ordinary flat constructors do not
     /// infer an RDD partitioner from their in-memory collections.
     vertex_num_partitions: Option<usize>,
+    /// GraphX-style endpoint routes for the partitioned local edge layout.
+    /// Flat constructors and structural transforms that alter edge placement
+    /// leave this unset.
+    vertex_routing_table: Option<std::sync::Arc<VertexRoutingTable>>,
 }
 
 impl<V: PartialEq, E: PartialEq> PartialEq for Graph<V, E> {
@@ -151,6 +155,7 @@ impl<V: PartialEq, E: PartialEq> PartialEq for Graph<V, E> {
             && cache_flag_value(&self.vertices_cached) == cache_flag_value(&other.vertices_cached)
             && cache_flag_value(&self.edges_cached) == cache_flag_value(&other.edges_cached)
             && self.vertex_num_partitions == other.vertex_num_partitions
+            && self.vertex_routing_table == other.vertex_routing_table
     }
 }
 
@@ -681,6 +686,7 @@ impl<V, E> Graph<V, E> {
             edges_cached: cache_flag(true),
             checkpoint_files: Default::default(),
             vertex_num_partitions: None,
+            vertex_routing_table: None,
         }
     }
 
@@ -727,12 +733,14 @@ impl<V, E> Graph<V, E> {
             edges_cached: cache_flag(true),
             checkpoint_files: Default::default(),
             vertex_num_partitions: None,
+            vertex_routing_table: None,
         }
     }
 
     /// Reassembles a flat graph from an explicitly partitioned local graph.
     /// The local edge-partition count becomes the known vertex partition
-    /// count; this does not recreate a Spark RDD partitioner or routing table.
+    /// count, and endpoint routing is rebuilt from those partitions. This does
+    /// not recreate a Spark RDD partitioner or distributed routing execution.
     pub fn from_partitioned(partitioned: &PartitionedGraph<V, E>) -> Self
     where
         V: Clone + 'static,
@@ -747,6 +755,10 @@ impl<V, E> Graph<V, E> {
             .iter()
             .flat_map(|partition| partition.edges().iter().cloned())
             .collect();
+        let edge_rdd = EdgeRDD::from_partitioned(partitioned);
+        let indexed_vertices = VertexRDD::from_partitioned(partitioned)
+            .with_edges(&edge_rdd)
+            .expect("PartitionedGraph always has a positive partition count");
         Self {
             vertices,
             edges,
@@ -754,6 +766,9 @@ impl<V, E> Graph<V, E> {
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
             vertex_num_partitions: Some(partitioned.num_partitions()),
+            vertex_routing_table: indexed_vertices
+                .routing_table
+                .map(|table| std::sync::Arc::new((*table).clone())),
         }
     }
 
@@ -783,6 +798,7 @@ impl<V, E> Graph<V, E> {
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
             vertex_num_partitions: None,
+            vertex_routing_table: None,
         })
     }
 
@@ -1037,6 +1053,7 @@ impl<V, E> Graph<V, E> {
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
+            vertex_routing_table: self.vertex_routing_table.clone(),
         }
     }
 
@@ -1060,6 +1077,7 @@ impl<V, E> Graph<V, E> {
             edges_cached: cache_flag(true),
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
+            vertex_routing_table: self.vertex_routing_table.clone(),
         }
     }
 
@@ -1080,6 +1098,7 @@ impl<V, E> Graph<V, E> {
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
+            vertex_routing_table: self.vertex_routing_table.clone(),
         }
     }
 
@@ -1101,6 +1120,7 @@ impl<V, E> Graph<V, E> {
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
+            vertex_routing_table: self.vertex_routing_table.clone(),
         }
     }
 
@@ -1141,6 +1161,7 @@ impl<V, E> Graph<V, E> {
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
+            vertex_routing_table: self.vertex_routing_table.clone(),
         }
     }
 
@@ -1258,6 +1279,7 @@ impl<V, E> Graph<V, E> {
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
+            vertex_routing_table: None,
         }
     }
 
@@ -1303,6 +1325,7 @@ impl<V, E> Graph<V, E> {
             edges_cached: cache_flag(true),
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
+            vertex_routing_table: None,
         }
     }
 
@@ -1344,6 +1367,7 @@ impl<V, E> Graph<V, E> {
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
+            vertex_routing_table: self.vertex_routing_table.clone(),
         }
     }
 
@@ -1369,6 +1393,7 @@ impl<V, E> Graph<V, E> {
             edges_cached: cache_flag(true),
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
+            vertex_routing_table: self.vertex_routing_table.clone(),
         }
     }
 
@@ -1389,6 +1414,10 @@ impl<V, E> Graph<V, E> {
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
+            vertex_routing_table: self
+                .vertex_routing_table
+                .as_ref()
+                .map(|table| std::sync::Arc::new(table.reversed())),
         }
     }
 
@@ -1435,6 +1464,7 @@ impl<V, E> Graph<V, E> {
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
+            vertex_routing_table: None,
         }
     }
 
@@ -1525,6 +1555,7 @@ impl<V, E> Graph<V, E> {
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
+            vertex_routing_table: None,
         }
     }
 
@@ -1575,6 +1606,10 @@ impl<V, E> Graph<V, E> {
     {
         let mut result = VertexRDD::from_map(self.aggregate_messages_map(send, merge));
         result.num_partitions = self.vertex_num_partitions;
+        result.routing_table = self
+            .vertex_routing_table
+            .as_ref()
+            .map(|table| std::rc::Rc::new((**table).clone()));
         result
     }
 
@@ -1628,6 +1663,10 @@ impl<V, E> Graph<V, E> {
         let mut result =
             VertexRDD::from_map(self.aggregate_messages_with_fields_map(fields, send, merge));
         result.num_partitions = self.vertex_num_partitions;
+        result.routing_table = self
+            .vertex_routing_table
+            .as_ref()
+            .map(|table| std::rc::Rc::new((**table).clone()));
         result
     }
 
@@ -1729,6 +1768,7 @@ impl<V, E> Graph<V, E> {
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
+            vertex_routing_table: self.vertex_routing_table.clone(),
         })
     }
 
@@ -1836,6 +1876,7 @@ impl<V, E> Graph<V, E> {
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
+            vertex_routing_table: self.vertex_routing_table.clone(),
         })
     }
 
@@ -1890,6 +1931,7 @@ impl<V, E> Graph<V, E> {
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
+            vertex_routing_table: self.vertex_routing_table.clone(),
         })
     }
 
@@ -1994,6 +2036,7 @@ impl<V, E> Graph<V, E> {
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
+            vertex_routing_table: self.vertex_routing_table.clone(),
         })
     }
 
@@ -2046,6 +2089,7 @@ impl<V, E> Graph<V, E> {
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
+            vertex_routing_table: self.vertex_routing_table.clone(),
         })
     }
 
@@ -2186,6 +2230,7 @@ impl<V, E> Graph<V, E> {
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
+            vertex_routing_table: self.vertex_routing_table.clone(),
         })
     }
 
@@ -2245,6 +2290,7 @@ impl<V, E> Graph<V, E> {
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
+            vertex_routing_table: self.vertex_routing_table.clone(),
         })
     }
 
@@ -2293,6 +2339,7 @@ impl<V, E> Graph<V, E> {
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
+            vertex_routing_table: self.vertex_routing_table.clone(),
         }
     }
 
@@ -2499,6 +2546,7 @@ impl<V, E: Clone> Graph<V, E> {
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
+            vertex_routing_table: self.vertex_routing_table.clone(),
         }
     }
 }
@@ -3663,6 +3711,10 @@ impl<V, E> Graph<V, E> {
     {
         let mut rdd = VertexRDD::from_map(self.vertices.clone());
         rdd.num_partitions = self.vertex_num_partitions;
+        rdd.routing_table = self
+            .vertex_routing_table
+            .as_ref()
+            .map(|table| std::rc::Rc::new((**table).clone()));
         rdd.lineage = vec!["Graph.vertexRDD".to_string()];
         rdd
     }
