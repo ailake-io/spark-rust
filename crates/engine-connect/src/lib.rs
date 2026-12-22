@@ -26,6 +26,7 @@ mod python_map_partitions;
 mod file_selection;
 mod xml_source;
 mod json_source;
+mod csv_source;
 mod python_udf;
 mod rdd_accumulator_updates;
 mod spark_builtin_functions;
@@ -6642,7 +6643,6 @@ impl ConnectSession {
                             "dateformat",
                             "timestampformat",
                             "timestampntzformat",
-                            "ignorenullfields",
                             "linesep",
                             "encoding",
                             "charset",
@@ -6843,6 +6843,40 @@ impl ConnectSession {
             std::fs::create_dir_all(path_obj).map_err(io)?;
             let file = path_obj.join(format!("part-00000-{}-c000.xml", uuid::Uuid::new_v4()));
             std::fs::write(&file, text).map_err(io)?;
+            engine_sql::write_hadoop_crc(&file).map_err(ConnectError::Sql)?;
+            let success = path_obj.join("_SUCCESS");
+            std::fs::write(&success, []).map_err(io)?;
+            engine_sql::write_hadoop_crc(&success).map_err(ConnectError::Sql)?;
+            return Ok(());
+        }
+        let explicit_nulls = format == "json"
+            && write.options.iter().any(|(key, value)| {
+                key.eq_ignore_ascii_case("ignoreNullFields") && value.eq_ignore_ascii_case("false")
+            });
+        if explicit_nulls {
+            if remote || !write.partitioning_columns.is_empty() {
+                return Err(ConnectError::UnsupportedPlan(
+                    "native JSON writer supports ignoreNullFields=false only for unpartitioned local paths".into(),
+                ));
+            }
+            let batches = query.collect().await.map_err(ConnectError::Sql)?;
+            let mut writer = arrow_json::WriterBuilder::new()
+                .with_explicit_nulls(true)
+                .build::<_, arrow_json::writer::LineDelimited>(Vec::new());
+            for batch in &batches {
+                writer
+                    .write(batch)
+                    .map_err(|error| ConnectError::UnsupportedPlan(error.to_string()))?;
+            }
+            writer
+                .finish()
+                .map_err(|error| ConnectError::UnsupportedPlan(error.to_string()))?;
+            let io = |error: std::io::Error| {
+                ConnectError::UnsupportedPlan(format!("could not write JSON to {local_path:?}: {error}"))
+            };
+            std::fs::create_dir_all(path_obj).map_err(io)?;
+            let file = path_obj.join(format!("part-00000-{}-c000.json", uuid::Uuid::new_v4()));
+            std::fs::write(&file, writer.into_inner()).map_err(io)?;
             engine_sql::write_hadoop_crc(&file).map_err(ConnectError::Sql)?;
             let success = path_obj.join("_SUCCESS");
             std::fs::write(&success, []).map_err(io)?;
@@ -7732,6 +7766,45 @@ impl ConnectSession {
                 // Empty unquoted fields are null whatever `nullValue` is.
                 let null_value = options.get("nullvalue").copied().unwrap_or("");
                 let null_regex = Some(format!("^(?:{})?$", escape_regex(null_value)));
+                let local = path.strip_prefix("file://").unwrap_or(path);
+                // ponytail: whole input in memory; larger inputs stream through
+                // DataFusion, where malformed rows fail the read.
+                const NATIVE_CSV_MAX_BYTES: u64 = 256 * 1024 * 1024;
+                if !engine_sql::is_object_store_path(path) && std::path::Path::new(local).exists() {
+                    let listed = file_selection::list_files(path, &options)
+                        .map_err(ConnectError::UnsupportedPlan)?;
+                    let bytes: u64 = listed
+                        .iter()
+                        .filter_map(|file| std::fs::metadata(&file.path).ok())
+                        .map(|meta| meta.len())
+                        .sum();
+                    if bytes <= NATIVE_CSV_MAX_BYTES {
+                        let csv_options = csv_source::CsvOptions {
+                            header,
+                            infer_schema,
+                            delimiter,
+                            quote,
+                            escape,
+                            comment,
+                            terminator,
+                            null_value: null_value.to_string(),
+                            prefers_decimal: option_bool(&options, "prefersdecimal")?
+                                .unwrap_or(false),
+                            mode: csv_source::Mode::parse(options.get("mode").copied()),
+                            corrupt_column: options
+                                .get("columnnameofcorruptrecord")
+                                .map_or("_corrupt_record".into(), |v| v.to_string()),
+                        };
+                        let time_zone = self
+                            .sql
+                            .get_spark_config("spark.sql.session.timeZone")
+                            .unwrap_or_else(|| "UTC".into());
+                        let (schema, batch) =
+                            csv_source::read_csv(&listed, &csv_options, schema, &time_zone)
+                                .map_err(ConnectError::UnsupportedPlan)?;
+                        return Ok(self.sql.read_batches(schema, vec![vec![batch]])?);
+                    }
+                }
                 let files = file_selection::select_files(path, &options)
                     .map_err(ConnectError::UnsupportedPlan)?
                     .map(|files| files.into_iter().map(|file| file.path).collect::<Vec<_>>());
@@ -14925,6 +14998,8 @@ fn validate_csv_options(options: &HashMap<String, &str>) -> Result<(), ConnectEr
         // ponytail: malformed rows fail the read in every mode (no
         // PERMISSIVE nulls or DROPMALFORMED); well-formed input matches.
         "mode",
+        "columnnameofcorruptrecord",
+        "prefersdecimal",
         "pathglobfilter",
         "recursivefilelookup",
         "modifiedbefore",

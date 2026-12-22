@@ -1,0 +1,463 @@
+//! Spark's CSV data source for local files: positional columns (`_c0..`
+//! without a header), Spark's type inference, ragged rows padded or cut and
+//! treated as malformed, corrupt records per `mode`, and partition columns.
+
+use std::sync::Arc;
+
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use datafusion::arrow::record_batch::RecordBatch;
+use serde_json::Value;
+
+use crate::file_selection::SelectedFile;
+use crate::json_source::append_partitions;
+use crate::xml_source::{decode_rows, is_timestamp};
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Mode {
+    Permissive,
+    DropMalformed,
+    FailFast,
+}
+
+pub(crate) struct CsvOptions {
+    pub header: bool,
+    pub infer_schema: bool,
+    pub delimiter: u8,
+    /// 0 disables quoting.
+    pub quote: u8,
+    pub escape: Option<u8>,
+    pub comment: Option<u8>,
+    pub terminator: Option<u8>,
+    pub null_value: String,
+    pub prefers_decimal: bool,
+    pub mode: Mode,
+    pub corrupt_column: String,
+}
+
+impl Mode {
+    pub(crate) fn parse(value: Option<&str>) -> Mode {
+        match value.map(str::to_ascii_uppercase).as_deref() {
+            Some("DROPMALFORMED") => Mode::DropMalformed,
+            Some("FAILFAST") => Mode::FailFast,
+            _ => Mode::Permissive,
+        }
+    }
+}
+
+/// One record: its fields (None = null) and the raw line.
+struct Record {
+    fields: Vec<Option<String>>,
+    raw: String,
+}
+
+fn records(text: &str, options: &CsvOptions) -> Result<Vec<Record>, String> {
+    let mut builder = csv::ReaderBuilder::new();
+    builder
+        .has_headers(false)
+        .flexible(true)
+        .delimiter(options.delimiter)
+        .comment(options.comment)
+        .escape(options.escape)
+        .double_quote(true);
+    if options.quote == 0 {
+        builder.quoting(false);
+    } else {
+        builder.quote(options.quote);
+    }
+    if let Some(terminator) = options.terminator {
+        builder.terminator(csv::Terminator::Any(terminator));
+    }
+    let mut reader = builder.from_reader(text.as_bytes());
+    let mut parsed = Vec::new();
+    let mut record = csv::StringRecord::new();
+    loop {
+        let start = reader.position().byte() as usize;
+        match reader.read_record(&mut record) {
+            Ok(false) => break,
+            Ok(true) => {
+                let end = reader.position().byte() as usize;
+                let raw = text
+                    .get(start..end.min(text.len()))
+                    .unwrap_or("")
+                    .trim_end_matches(['\n', '\r'])
+                    .to_string();
+                // Spark skips blank lines.
+                if record.len() == 1 && record[0].is_empty() {
+                    continue;
+                }
+                let fields = record
+                    .iter()
+                    .map(|field| {
+                        (!field.is_empty() && field != options.null_value)
+                            .then(|| field.to_string())
+                    })
+                    .collect();
+                parsed.push(Record { fields, raw });
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(parsed)
+}
+
+/// Inferred column type, in Spark's widening order.
+#[derive(Clone, Copy, PartialEq)]
+enum T {
+    Null,
+    Int,
+    Long,
+    Decimal(u8, i8),
+    Double,
+    Bool,
+    Date,
+    Timestamp,
+    Str,
+}
+
+fn valid_date(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    let number = |range: std::ops::Range<usize>| text[range].parse::<u32>().ok();
+    let (Some(year), Some(month), Some(day)) = (number(0..4), number(5..7), number(8..10)) else {
+        return false;
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=days).contains(&day)
+}
+
+fn is_special_double(text: &str) -> bool {
+    matches!(text, "NaN" | "Infinity" | "-Infinity" | "+Infinity")
+}
+
+fn infer(text: &str, prefers_decimal: bool) -> T {
+    if text.parse::<i32>().is_ok() {
+        return T::Int;
+    }
+    if text.parse::<i64>().is_ok() {
+        return T::Long;
+    }
+    let numeric = text.bytes().any(|b| b.is_ascii_digit())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E'));
+    if numeric && text.parse::<f64>().is_ok() {
+        let unsigned = text.trim_start_matches(['-', '+']);
+        if unsigned.bytes().all(|b| b.is_ascii_digit()) {
+            let digits = unsigned.trim_start_matches('0').len().max(1);
+            if digits <= 38 {
+                return T::Decimal(digits as u8, 0);
+            }
+        } else if prefers_decimal && !unsigned.contains(['e', 'E']) {
+            let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+            let precision = format!("{whole}{fraction}")
+                .trim_start_matches('0')
+                .len()
+                .max(1)
+                .max(fraction.len());
+            if precision <= 38 {
+                return T::Decimal(precision as u8, fraction.len() as i8);
+            }
+        }
+        return T::Double;
+    }
+    if is_special_double(text) {
+        return T::Double;
+    }
+    if valid_date(text) {
+        return T::Date;
+    }
+    if is_timestamp(text) && valid_date(&text[..10]) {
+        return T::Timestamp;
+    }
+    if text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("false") {
+        return T::Bool;
+    }
+    T::Str
+}
+
+fn widen(a: (u8, i8), b: (u8, i8)) -> T {
+    let scale = a.1.max(b.1);
+    let integral = (a.0 as i16 - a.1 as i16).max(b.0 as i16 - b.1 as i16);
+    T::Decimal((integral + scale as i16).min(38) as u8, scale)
+}
+
+fn as_decimal(t: T) -> Option<(u8, i8)> {
+    match t {
+        T::Int => Some((10, 0)),
+        T::Long => Some((20, 0)),
+        T::Decimal(p, s) => Some((p, s)),
+        _ => None,
+    }
+}
+
+fn merge(a: T, b: T) -> T {
+    match (a, b) {
+        (a, b) if a == b => a,
+        (T::Null, other) | (other, T::Null) => other,
+        (T::Int, T::Long) | (T::Long, T::Int) => T::Long,
+        (T::Double, x) | (x, T::Double) if as_decimal(x).is_some() => T::Double,
+        (x, y) if as_decimal(x).is_some() && as_decimal(y).is_some() => {
+            widen(as_decimal(x).unwrap(), as_decimal(y).unwrap())
+        }
+        (T::Date, T::Timestamp) | (T::Timestamp, T::Date) => T::Timestamp,
+        _ => T::Str,
+    }
+}
+
+fn arrow_type(t: T) -> DataType {
+    match t {
+        T::Null | T::Str => DataType::Utf8,
+        T::Int => DataType::Int32,
+        T::Long => DataType::Int64,
+        T::Decimal(p, s) => DataType::Decimal128(p, s),
+        T::Double => DataType::Float64,
+        T::Bool => DataType::Boolean,
+        T::Date => DataType::Date32,
+        T::Timestamp => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+    }
+}
+
+/// `text` as a JSON value of `data_type`; Err when Spark fails the field.
+fn convert(text: &str, data_type: &DataType) -> Result<Value, ()> {
+    let integer = |min: i64, max: i64| match text.parse::<i64>() {
+        Ok(v) if (min..=max).contains(&v) => Ok(Value::from(v)),
+        _ => Err(()),
+    };
+    match data_type {
+        DataType::Int8 => integer(i8::MIN.into(), i8::MAX.into()),
+        DataType::Int16 => integer(i16::MIN.into(), i16::MAX.into()),
+        DataType::Int32 => integer(i32::MIN.into(), i32::MAX.into()),
+        DataType::Int64 => integer(i64::MIN, i64::MAX),
+        DataType::Float32 | DataType::Float64 => {
+            if is_special_double(text) {
+                // ponytail: NaN/Infinity read as null (JSON cannot carry them).
+                return Ok(Value::Null);
+            }
+            match text.parse::<f64>() {
+                Ok(v) if v.is_finite() && text.bytes().any(|b| b.is_ascii_digit()) => {
+                    Ok(serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number))
+                }
+                _ => Err(()),
+            }
+        }
+        DataType::Decimal128(precision, scale) => {
+            let unsigned = text.trim_start_matches(['-', '+']);
+            let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+            let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+            let integral = whole.trim_start_matches('0').len();
+            if whole.is_empty() && fraction.is_empty()
+                || !digits(whole)
+                || !digits(fraction)
+                || integral > (*precision as i16 - *scale as i16).max(0) as usize
+            {
+                return Err(());
+            }
+            serde_json::from_str::<Value>(&format!(
+                "{}{}{}",
+                if text.starts_with('-') { "-" } else { "" },
+                if whole.is_empty() { "0" } else { whole },
+                if fraction.is_empty() {
+                    String::new()
+                } else {
+                    format!(".{fraction}")
+                }
+            ))
+            .map_err(|_| ())
+        }
+        DataType::Boolean => {
+            if text.eq_ignore_ascii_case("true") {
+                Ok(Value::Bool(true))
+            } else if text.eq_ignore_ascii_case("false") {
+                Ok(Value::Bool(false))
+            } else {
+                Err(())
+            }
+        }
+        DataType::Date32 => valid_date(text)
+            .then(|| Value::String(text.into()))
+            .ok_or(()),
+        DataType::Timestamp(..) => (valid_date(text)
+            || (is_timestamp(text) && valid_date(&text[..10])))
+        .then(|| Value::String(text.into()))
+        .ok_or(()),
+        _ => Ok(Value::String(text.into())),
+    }
+}
+
+/// Header names: empty ones are `_c<i>`, case-insensitive duplicates get
+/// their index appended, as Spark does.
+fn column_names(header: Option<&[Option<String>]>, count: usize) -> Vec<String> {
+    let names = (0..count)
+        .map(|i| {
+            header
+                .and_then(|h| h.get(i).cloned().flatten())
+                .unwrap_or_else(|| format!("_c{i}"))
+        })
+        .collect::<Vec<_>>();
+    names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let duplicate = names
+                .iter()
+                .filter(|other| other.eq_ignore_ascii_case(name))
+                .count()
+                > 1;
+            if duplicate && header.is_some() {
+                format!("{name}{i}")
+            } else {
+                name.clone()
+            }
+        })
+        .collect()
+}
+
+/// Read `files` into one batch. `time_zone` reads zone-less timestamps.
+pub(crate) fn read_csv(
+    files: &[SelectedFile],
+    options: &CsvOptions,
+    schema: Option<SchemaRef>,
+    time_zone: &str,
+) -> Result<(SchemaRef, RecordBatch), String> {
+    if files.is_empty() {
+        return Err(
+            "[UNABLE_TO_INFER_SCHEMA] Unable to infer schema for CSV. It must be specified manually. SQLSTATE: 42KD9"
+                .into(),
+        );
+    }
+    let mut header: Option<Vec<Option<String>>> = None;
+    let mut rows: Vec<(usize, Record)> = Vec::new();
+    for (index, file) in files.iter().enumerate() {
+        let text =
+            std::fs::read_to_string(&file.path).map_err(|e| format!("{}: {e}", file.path))?;
+        let mut parsed = records(&text, options)
+            .map_err(|e| format!("malformed CSV in {}: {e}", file.path))?
+            .into_iter();
+        if options.header {
+            let first = parsed.next().map(|r| r.fields);
+            if header.is_none() {
+                header = first;
+            }
+        }
+        rows.extend(parsed.map(|r| (index, r)));
+    }
+    let partition_names = files
+        .iter()
+        .flat_map(|f| f.partitions.iter().map(|(k, _)| k.clone()))
+        .collect::<Vec<_>>();
+    let user_schema = schema.is_some();
+    let data_schema: SchemaRef = match schema.as_ref() {
+        Some(schema) => Arc::new(Schema::new(
+            schema
+                .fields()
+                .iter()
+                .filter(|f| !partition_names.contains(f.name()))
+                .cloned()
+                .collect::<Vec<_>>(),
+        )),
+        None => {
+            let count = header
+                .as_ref()
+                .map(Vec::len)
+                .or_else(|| rows.first().map(|(_, r)| r.fields.len()))
+                .unwrap_or(0);
+            let names = column_names(header.as_deref(), count);
+            let fields = names
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let t = if options.infer_schema {
+                        rows.iter()
+                            .filter_map(|(_, r)| r.fields.get(i).cloned().flatten())
+                            .map(|text| infer(&text, options.prefers_decimal))
+                            .fold(T::Null, merge)
+                    } else {
+                        T::Str
+                    };
+                    Field::new(name, arrow_type(t), true)
+                })
+                .collect::<Vec<_>>();
+            Arc::new(Schema::new(fields))
+        }
+    };
+    let corrupt_index = data_schema
+        .fields()
+        .iter()
+        .position(|f| f.name() == &options.corrupt_column && user_schema);
+    let value_count = data_schema.fields().len() - usize::from(corrupt_index.is_some());
+    let mut json_rows = Vec::with_capacity(rows.len());
+    let mut row_files = Vec::with_capacity(rows.len());
+    for (file, record) in &rows {
+        let mut malformed = record.fields.len() != value_count;
+        let mut object = serde_json::Map::new();
+        let mut token = 0;
+        for (index, field) in data_schema.fields().iter().enumerate() {
+            if Some(index) == corrupt_index {
+                continue;
+            }
+            let value = match record.fields.get(token).cloned().flatten() {
+                None => Value::Null,
+                Some(text) => convert(&text, field.data_type()).unwrap_or_else(|()| {
+                    malformed = true;
+                    Value::Null
+                }),
+            };
+            token += 1;
+            object.insert(field.name().clone(), value);
+        }
+        if malformed {
+            match options.mode {
+                Mode::DropMalformed => continue,
+                Mode::FailFast => {
+                    return Err(format!(
+                        "[FAILED_READ_FILE.NO_HINT] Encountered error while reading file file://{}.  SQLSTATE: KD001",
+                        files[*file].path
+                    ));
+                }
+                Mode::Permissive => {
+                    if corrupt_index.is_some() {
+                        object.insert(
+                            options.corrupt_column.clone(),
+                            Value::String(record.raw.clone()),
+                        );
+                    }
+                }
+            }
+        }
+        json_rows.push(Value::Object(object));
+        row_files.push(*file);
+    }
+    let data = decode_rows(&json_rows, &data_schema, time_zone)?;
+    append_partitions(files, schema.as_ref(), data, &row_files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn infers_and_flags_like_spark() {
+        let fold = |values: &[&str]| values.iter().map(|v| infer(v, false)).fold(T::Null, merge);
+        assert!(fold(&["1", "x"]) == T::Str);
+        assert!(fold(&["2.5", "3", "5"]) == T::Double);
+        assert!(fold(&["1", "3000000000"]) == T::Long);
+        assert!(fold(&["2024-01-02", "2024-01-03 04:05:06"]) == T::Timestamp);
+        assert!(fold(&["2024-01-02", "bad"]) == T::Str);
+        assert!(fold(&["12345678901234567890123"]) == T::Decimal(23, 0));
+        assert!(convert("x", &DataType::Int32).is_err());
+        assert!(convert("2024-02-30", &DataType::Date32).is_err());
+        assert_eq!(
+            column_names(Some(&[Some("a".into()), None, Some("A".into())]), 3),
+            ["a0", "_c1", "A2"]
+        );
+    }
+}

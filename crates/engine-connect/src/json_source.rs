@@ -418,14 +418,32 @@ pub(crate) fn read_json(
         row_files.push(*file);
     }
     let data = decode_rows(&json_rows, &data_schema, time_zone)?;
-    if partition_columns.is_empty() {
-        return Ok((data_schema, data));
+    append_partitions(files, schema.as_ref(), data, &row_files)
+}
+
+/// `data` plus the partition columns of each row's file (`row_files`),
+/// typed by the user schema or Spark's partition inference.
+pub(crate) fn append_partitions(
+    files: &[SelectedFile],
+    schema: Option<&SchemaRef>,
+    data: RecordBatch,
+    row_files: &[usize],
+) -> Result<(SchemaRef, RecordBatch), String> {
+    let mut partition_columns: Vec<String> = Vec::new();
+    for file in files {
+        for (key, _) in &file.partitions {
+            if !partition_columns.contains(key) {
+                partition_columns.push(key.clone());
+            }
+        }
     }
-    let mut fields = data_schema.fields().iter().cloned().collect::<Vec<_>>();
+    if partition_columns.is_empty() {
+        return Ok((data.schema(), data));
+    }
+    let mut fields = data.schema().fields().iter().cloned().collect::<Vec<_>>();
     let mut columns = data.columns().to_vec();
     for column in &partition_columns {
         let data_type = schema
-            .as_ref()
             .and_then(|s| s.field_with_name(column).ok())
             .map(|f| f.data_type().clone())
             .unwrap_or_else(|| file_selection::partition_type(files, column));

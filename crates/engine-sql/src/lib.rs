@@ -21944,6 +21944,15 @@ impl NativeQuery {
                     })
             })
             .collect::<Result<Vec<_>>>()?;
+        // Escaping turns '/' into %2F; '.'/'..' alone would still climb.
+        if let Some(name) = partition_by
+            .iter()
+            .find(|name| name.is_empty() || *name == "." || *name == "..")
+        {
+            return Err(DataFusionError::Plan(format!(
+                "invalid partition column name {name:?}"
+            )));
+        }
         let data_indices = (0..schema.fields().len())
             .filter(|i| !key_indices.contains(i))
             .collect::<Vec<_>>();
@@ -21966,7 +21975,7 @@ impl NativeQuery {
                         } else {
                             spark_escape_path_name(key.as_string::<i32>().value(row))
                         };
-                        format!("{}={value}", schema.field(i).name())
+                        format!("{}={value}", spark_escape_path_name(schema.field(i).name()))
                     })
                     .collect::<Vec<_>>()
                     .join("/");
