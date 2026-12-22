@@ -706,6 +706,13 @@ fn spark_status(code: tonic::Code, message: String) -> Status {
     if let Some(state) = state {
         metadata.insert("sqlState".to_owned(), state.to_owned());
     }
+    // Spark prints legacy error messages without their `[class]` prefix.
+    let display = match class {
+        Some(class) if class.starts_with("_LEGACY_ERROR_") => message
+            .strip_prefix(&format!("[{class}]"))
+            .map_or_else(|| message.clone(), |rest| rest.trim_start().to_owned()),
+        _ => message.clone(),
+    };
     let info = RpcErrorInfo {
         reason: classes[0].to_owned(),
         domain: "org.apache.spark".to_owned(),
@@ -713,13 +720,13 @@ fn spark_status(code: tonic::Code, message: String) -> Status {
     };
     let details = RpcStatus {
         code: code as i32,
-        message: message.clone(),
+        message: display.clone(),
         details: vec![prost_types::Any {
             type_url: "type.googleapis.com/google.rpc.ErrorInfo".to_owned(),
             value: info.encode_to_vec(),
         }],
     };
-    Status::with_details(code, message, details.encode_to_vec().into())
+    Status::with_details(code, display, details.encode_to_vec().into())
 }
 
 /// Defaults of client-side display configs PySpark reads (`df.cache()`

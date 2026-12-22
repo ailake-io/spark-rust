@@ -4491,6 +4491,21 @@ impl ConnectSession {
                         if table.managed { "MANAGED" } else { "EXTERNAL" }.into(),
                     );
                     detail("Provider", table.provider.clone());
+                    if let Some(bucket) = &table.bucket_spec {
+                        let quoted = |columns: &[String]| {
+                            format!(
+                                "[{}]",
+                                columns
+                                    .iter()
+                                    .map(|c| format!("`{}`", c.replace('`', "``")))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        };
+                        detail("Num Buckets", bucket.num_buckets.to_string());
+                        detail("Bucket Columns", quoted(&bucket.bucket_columns));
+                        detail("Sort Columns", quoted(&bucket.sort_columns));
+                    }
                     if let Some(comment) = table.properties.get(TABLE_COMMENT_PROPERTY) {
                         detail("Comment", comment.clone());
                     }
@@ -4509,6 +4524,15 @@ impl ConnectSession {
                         );
                     }
                     detail("Location", format!("file:{}", table.location.display()));
+                    let storage = table
+                        .options
+                        .iter()
+                        .filter(|(key, _)| !key.eq_ignore_ascii_case("path"))
+                        .map(|(key, value)| format!("{key}={value}"))
+                        .collect::<Vec<_>>();
+                    if !storage.is_empty() {
+                        detail("Storage Properties", format!("[{}]", storage.join(", ")));
+                    }
                     if !partitions.is_empty() {
                         detail("Partition Provider", "Catalog".into());
                     }
@@ -5541,7 +5565,18 @@ impl ConnectSession {
         let current_database = self.current_database()?;
         let mut registered = std::collections::HashSet::new();
         for table in tables {
-            let query = self.read_catalog_table(&table).await?;
+            // One unreadable table must not break statements on the others.
+            let query = match self.read_catalog_table(&table).await {
+                Ok(query) => query,
+                Err(error) => {
+                    eprintln!(
+                        "skipping catalog table {}.{}: {error}",
+                        table.database,
+                        table.name
+                    );
+                    continue;
+                }
+            };
             let schema = table.database.clone();
             self.sql
                 .sql(&format!("CREATE SCHEMA IF NOT EXISTS `{schema}`"))
@@ -8423,12 +8458,15 @@ impl ConnectSession {
                     .iter()
                     .map(|(key, value)| (key.to_ascii_lowercase(), value.as_str()))
                     .collect::<HashMap<_, _>>();
+                // Spark ignores unknown options; refuse only known ones whose
+                // effect is not implemented (legacy calendar rebasing).
                 let unsupported = without_foreign_options("parquet", &lowered)
-                    .into_keys()
-                    .filter(|key| {
-                        key != "mergeschema"
-                            && !file_selection::FILE_SELECTION_OPTIONS.contains(&key.as_str())
+                    .into_iter()
+                    .filter(|(key, value)| {
+                        matches!(key.as_str(), "datetimerebasemode" | "int96rebasemode")
+                            && !value.eq_ignore_ascii_case("CORRECTED")
                     })
+                    .map(|(key, _)| key)
                     .collect::<Vec<_>>();
                 if !unsupported.is_empty() {
                     return Err(ConnectError::UnsupportedPlan(format!(
@@ -19212,7 +19250,7 @@ fn normalize_columns(
 fn assert_not_bucketed(write: &proto::WriteOperation, operation: &str) -> Result<(), ConnectError> {
     if write.bucket_by.is_none() && !write.sort_column_names.is_empty() {
         return Err(ConnectError::UnsupportedPlan(
-            "[SORT_BY_WITHOUT_BUCKETING] sortBy must be used together with bucketBy.".into(),
+            "[SORT_BY_WITHOUT_BUCKETING] sortBy must be used together with bucketBy. SQLSTATE: 42601".into(),
         ));
     }
     if write.bucket_by.is_some() {
@@ -19239,7 +19277,7 @@ fn requested_bucket_spec(
     let Some(bucket) = write.bucket_by.as_ref() else {
         if !write.sort_column_names.is_empty() {
             return Err(ConnectError::UnsupportedPlan(
-                "[SORT_BY_WITHOUT_BUCKETING] sortBy must be used together with bucketBy.".into(),
+                "[SORT_BY_WITHOUT_BUCKETING] sortBy must be used together with bucketBy. SQLSTATE: 42601".into(),
             ));
         }
         return Ok(None);
