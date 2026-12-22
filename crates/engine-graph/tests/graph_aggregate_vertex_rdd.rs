@@ -182,11 +182,7 @@ fn graph_from_partitioned_preserves_vertex_partition_count_in_rdd_outputs() {
             .routing_table(),
         expected_routing.routing_table()
     );
-    assert!(
-        partitioned_graph
-            .convert_to_canonical_edges()
-            .vertex_rdd()
-            .routing_table()
-            .is_none()
-    );
+    let canonical = partitioned_graph.convert_to_canonical_edges();
+    assert_eq!(canonical.vertex_rdd().num_partitions(), Some(2));
+    assert!(canonical.vertex_rdd().routing_table().is_some());
 }
