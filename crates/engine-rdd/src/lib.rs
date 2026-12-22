@@ -3738,8 +3738,13 @@ where
     where
         W: Clone + Send + Sync + 'static,
     {
-        self.full_outer_join_with_partitions(other, self.partition_count.max(other.partition_count))
-            .expect("an RDD always has at least one partition")
+        let partition_count = self
+            .partition_count
+            .checked_add(other.partition_count)
+            .filter(|count| *count <= i32::MAX as usize)
+            .expect("the default fullOuterJoin partition count fits Spark's i32 limit");
+        self.full_outer_join_with_partitions(other, partition_count)
+            .expect("the default fullOuterJoin partition count is valid")
     }
 
     pub fn full_outer_join_with_partitions<W>(
@@ -3751,54 +3756,82 @@ where
         W: Clone + Send + Sync + 'static,
     {
         if partition_count == 0 {
-            return Err(RddError::InvalidPartitionCount);
+            return Ok(Rdd {
+                partition_count: 0,
+                cache_clear: None,
+                metadata: RddMetadata::new(),
+                compute: Arc::new(|requested| Err(RddError::PartitionOutOfBounds(requested))),
+            });
         }
+        HashPartitioner::new(partition_count)?;
         let left = self.clone();
         let right = other.clone();
+        let materialized = Arc::new(Mutex::<
+            Option<Result<Vec<Vec<(K, (Option<V>, Option<W>))>>, RddError>>,
+        >::new(None));
         Ok(Rdd {
             partition_count,
             cache_clear: None,
             metadata: RddMetadata::new(),
             compute: Arc::new(move |requested| {
-                let mut right_rows = Vec::<(K, W)>::new();
-                let mut right_positions = std::collections::HashMap::<K, Vec<usize>>::new();
-                for partition in 0..right.partition_count {
-                    for (key, value) in right.compute_partition(partition)? {
-                        right_positions
-                            .entry(key.clone())
-                            .or_default()
-                            .push(right_rows.len());
-                        right_rows.push((key, value));
-                    }
-                }
+                let mut cache = materialized.lock().map_err(|_| RddError::CachePoisoned)?;
+                if cache.is_none() {
+                    let result: Result<Vec<Vec<(K, (Option<V>, Option<W>))>>, RddError> = (|| {
+                        let mut right_rows = Vec::<(K, W)>::new();
+                        let mut right_positions = std::collections::HashMap::<K, Vec<usize>>::new();
+                        for partition in 0..right.partition_count {
+                            for (key, value) in right.compute_partition(partition)? {
+                                right_positions
+                                    .entry(key.clone())
+                                    .or_default()
+                                    .push(right_rows.len());
+                                right_rows.push((key, value));
+                            }
+                        }
 
-                let mut matched_right = vec![false; right_rows.len()];
-                let mut output = Vec::new();
-                for partition in 0..left.partition_count {
-                    for (key, value) in left.compute_partition(partition)? {
-                        if let Some(matches) = right_positions.get(&key) {
-                            for index in matches {
-                                matched_right[*index] = true;
-                                if partition_index(&key, partition_count) == requested {
-                                    output.push((
-                                        key.clone(),
-                                        (Some(value.clone()), Some(right_rows[*index].1.clone())),
-                                    ));
+                        let mut matched_right = vec![false; right_rows.len()];
+                        let mut output = vec![Vec::new(); partition_count];
+                        for partition in 0..left.partition_count {
+                            for (key, value) in left.compute_partition(partition)? {
+                                let target = partition_index(&key, partition_count);
+                                if let Some(matches) = right_positions.get(&key) {
+                                    for index in matches {
+                                        matched_right[*index] = true;
+                                        output[target].push((
+                                            key.clone(),
+                                            (
+                                                Some(value.clone()),
+                                                Some(right_rows[*index].1.clone()),
+                                            ),
+                                        ));
+                                    }
+                                } else {
+                                    output[target].push((key, (Some(value), None)));
                                 }
                             }
-                        } else if partition_index(&key, partition_count) == requested {
-                            output.push((key, (Some(value), None)));
                         }
-                    }
-                }
 
-                for (index, (key, value)) in right_rows.into_iter().enumerate() {
-                    if !matched_right[index] && partition_index(&key, partition_count) == requested
-                    {
-                        output.push((key, (None, Some(value))));
-                    }
+                        for (index, (key, value)) in right_rows.into_iter().enumerate() {
+                            if !matched_right[index] {
+                                let target = partition_index(&key, partition_count);
+                                output[target].push((key, (None, Some(value))));
+                            }
+                        }
+                        Ok(output)
+                    })(
+                    );
+                    *cache = Some(result);
                 }
-                Ok(output)
+                match cache
+                    .as_ref()
+                    .expect("fullOuterJoin result is materialized")
+                {
+                    Ok(partitions) => partitions
+                        .get(requested)
+                        .cloned()
+                        .ok_or(RddError::PartitionOutOfBounds(requested)),
+                    Err(error) => Err(error.clone()),
+                }
             }),
         })
     }
