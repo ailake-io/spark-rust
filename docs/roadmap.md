@@ -511,7 +511,7 @@ the full Java `Pattern` dialect still needs differential testing.
    junções, `group_with_many` agrupa várias fontes com o mesmo tipo Rust de
    valor e mantém os valores separados por origem, `zipPartitions` sem exigir
    igual número de elementos por partição,
-   hash de chaves primitivas compatível com Spark, ordenação por faixa
+   hash de chaves primitivas compatível com Spark, `filter` lazy que preserva partições e ordem local (comparado em [rdd-filter-2026-12-22.md](pt/rdd-filter-2026-12-22.md)), ordenação por faixa
    com partições configuráveis, filtros por faixa, amostragem comum/estratificada
    (`sampleByKeyExact` incluído), amostra de tamanho fixo, união/interseção/subtração,
    coalescência, `collect` em ordem de partição e fatiamento `parallelize` com
@@ -537,9 +537,9 @@ the full Java `Pattern` dialect still needs differential testing.
    e shuffle Rust. `cleanShuffleDependencies` tem um no-op local documentado:
    este executor não grava arquivos de shuffle, enquanto as closures da linhagem
    precisam continuar disponíveis para recalcular partições. O inventário
-   separado da API PySpark `RDD` lista 106 métodos: 41 operações locais ainda
+   separado da API PySpark `RDD` lista 106 métodos: 40 operações locais ainda
    não tiveram semântica Spark verificada, 15 têm auditoria parcial pendente,
-   43 têm testes focados de subconjuntos e 7 dependem de runtime ausente ou ainda
+   44 têm testes focados de subconjuntos e 7 dependem de runtime ausente ou ainda
    não têm suporte nativo. Portanto, RDD local ainda
    não fechou paridade completa com `pyspark.RDD`.
    As ações `take_ordered_by` e `top_by` aceitam seletores de chave Rust,
