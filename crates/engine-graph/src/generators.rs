@@ -198,7 +198,22 @@ pub fn rmat_graph(
 /// Builds a row-major grid. Edges point from each cell to its lower and right
 /// neighbors, matching GraphX `gridGraph`; vertices carry `(row, column)` and
 /// edges carry `1.0`.
-pub fn grid_graph(rows: usize, columns: usize) -> Result<Graph<(i32, i32), f64>, GraphError> {
+pub fn grid_graph<R, C>(rows: R, columns: C) -> Result<Graph<(i32, i32), f64>, GraphError>
+where
+    R: TryInto<i64>,
+    C: TryInto<i64>,
+{
+    let rows = rows
+        .try_into()
+        .map_err(|_| GraphError::InvalidGeneratorSize)?;
+    let columns = columns
+        .try_into()
+        .map_err(|_| GraphError::InvalidGeneratorSize)?;
+    if rows < 0 || columns < 0 {
+        return Graph::try_new([], Vec::new());
+    }
+    let rows = rows as usize;
+    let columns = columns as usize;
     let vertex_count = rows
         .checked_mul(columns)
         .filter(|count| *count <= i32::MAX as usize)
@@ -227,12 +242,26 @@ pub fn grid_graph(rows: usize, columns: usize) -> Result<Graph<(i32, i32), f64>,
 }
 
 /// Builds a directed star with vertex `0` at the center and edges from every
-/// other vertex to it, matching GraphX `starGraph`.
-pub fn star_graph(vertex_count: usize) -> Result<Graph<i32, i32>, GraphError> {
-    if vertex_count > i32::MAX as usize {
+/// other vertex to it, matching GraphX `starGraph`. GraphX constructs vertices
+/// from the generated edge tuples, so counts zero and one both produce an
+/// empty graph (there are no edges from which to infer a vertex).
+pub fn star_graph<N>(vertex_count: N) -> Result<Graph<i32, i32>, GraphError>
+where
+    N: TryInto<i64>,
+{
+    let vertex_count = vertex_count
+        .try_into()
+        .map_err(|_| GraphError::InvalidGeneratorSize)?;
+    if vertex_count < 0 {
+        return Graph::try_new([], Vec::new());
+    }
+    if vertex_count > i32::MAX as i64 {
         return Err(GraphError::InvalidGeneratorSize);
     }
-    let vertices = (0..vertex_count).map(|id| (id as i64, 1));
+    let vertex_count = vertex_count as usize;
+    let vertices = (0..vertex_count)
+        .filter(|_| vertex_count > 1)
+        .map(|id| (id as i64, 1));
     let edges = (1..vertex_count)
         .map(|id| Edge::new(id as i64, 0, 1))
         .collect();
