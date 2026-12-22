@@ -111,15 +111,30 @@ impl<E> Edge<E> {
     }
 }
 
+type CacheFlag = std::sync::Arc<std::sync::atomic::AtomicBool>;
+
+fn cache_flag(value: bool) -> CacheFlag {
+    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(value))
+}
+
+fn cache_flag_value(flag: &CacheFlag) -> bool {
+    flag.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn set_cache_flag(flag: &CacheFlag, value: bool) {
+    flag.store(value, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// A locally-held property graph with deterministic vertex and edge traversal.
 #[derive(Clone, Debug)]
 pub struct Graph<V, E> {
     vertices: BTreeMap<VertexId, V>,
     edges: Vec<Edge<E>>,
-    /// Local VertexRDD and EdgeRDD persistence intent. GraphX builders default
-    /// both to MEMORY_ONLY; storage and materialization remain local metadata.
-    vertices_cached: bool,
-    edges_cached: bool,
+    /// Local VertexRDD and EdgeRDD persistence intent. Clones and transforms
+    /// that retain an RDD share its atomic flag, as GraphX handles share
+    /// StorageLevel state; storage and materialization remain local metadata.
+    vertices_cached: CacheFlag,
+    edges_cached: CacheFlag,
     /// Local checkpoint file paths shared by clones, matching the fact that
     /// Spark Graph clones can share checkpointed vertex and edge RDDs.
     checkpoint_files: std::sync::Arc<std::sync::Mutex<Option<Vec<std::path::PathBuf>>>>,
@@ -129,8 +144,8 @@ impl<V: PartialEq, E: PartialEq> PartialEq for Graph<V, E> {
     fn eq(&self, other: &Self) -> bool {
         self.vertices == other.vertices
             && self.edges == other.edges
-            && self.vertices_cached == other.vertices_cached
-            && self.edges_cached == other.edges_cached
+            && cache_flag_value(&self.vertices_cached) == cache_flag_value(&other.vertices_cached)
+            && cache_flag_value(&self.edges_cached) == cache_flag_value(&other.edges_cached)
     }
 }
 
@@ -621,11 +636,11 @@ impl<V, E> Graph<V, E> {
     where
         V: Clone,
     {
-        let mut graph = Self::from_vertices_and_edges([], edges, default_vertex_attr);
+        let graph = Self::from_vertices_and_edges([], edges, default_vertex_attr);
         // GraphX Graph.fromEdges caches the EdgeRDD but only sets the target
         // storage level on its generated VertexRDD.
-        graph.vertices_cached = false;
-        graph.edges_cached = true;
+        set_cache_flag(&graph.vertices_cached, false);
+        set_cache_flag(&graph.edges_cached, true);
         graph
     }
 
@@ -657,8 +672,8 @@ impl<V, E> Graph<V, E> {
         Self {
             vertices: vertex_map,
             edges,
-            vertices_cached: true,
-            edges_cached: true,
+            vertices_cached: cache_flag(true),
+            edges_cached: cache_flag(true),
             checkpoint_files: Default::default(),
         }
     }
@@ -702,8 +717,8 @@ impl<V, E> Graph<V, E> {
         Self {
             vertices: vertex_map,
             edges,
-            vertices_cached: true,
-            edges_cached: true,
+            vertices_cached: cache_flag(true),
+            edges_cached: cache_flag(true),
             checkpoint_files: Default::default(),
         }
     }
@@ -730,8 +745,8 @@ impl<V, E> Graph<V, E> {
         Ok(Self {
             vertices: vertex_map,
             edges,
-            vertices_cached: false,
-            edges_cached: false,
+            vertices_cached: cache_flag(false),
+            edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
         })
     }
@@ -975,6 +990,7 @@ impl<V, E> Graph<V, E> {
         E: Clone,
         F: FnMut(VertexId, &V) -> V,
     {
+        set_cache_flag(&self.vertices_cached, true);
         Graph {
             vertices: self
                 .vertices
@@ -982,8 +998,8 @@ impl<V, E> Graph<V, E> {
                 .map(|(&id, value)| (id, map(id, value)))
                 .collect(),
             edges: self.edges.clone(),
-            vertices_cached: true,
-            edges_cached: false,
+            vertices_cached: cache_flag(true),
+            edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
         }
     }
@@ -1004,8 +1020,8 @@ impl<V, E> Graph<V, E> {
                 .map(|(&id, value)| (id, map(id, value)))
                 .collect(),
             edges: self.edges.clone(),
-            vertices_cached: true,
-            edges_cached: true,
+            vertices_cached: cache_flag(true),
+            edges_cached: cache_flag(true),
             checkpoint_files: Default::default(),
         }
     }
@@ -1023,8 +1039,8 @@ impl<V, E> Graph<V, E> {
                 .iter()
                 .map(|edge| Edge::new(edge.src_id, edge.dst_id, map(edge)))
                 .collect(),
-            vertices_cached: self.vertices_cached,
-            edges_cached: false,
+            vertices_cached: std::sync::Arc::clone(&self.vertices_cached),
+            edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
         }
     }
@@ -1035,6 +1051,7 @@ impl<V, E> Graph<V, E> {
         V: Clone,
         M: FnMut(EdgeTriplet<'_, V, E>) -> F,
     {
+        set_cache_flag(&self.vertices_cached, true);
         Graph {
             vertices: self.vertices.clone(),
             edges: self
@@ -1042,8 +1059,8 @@ impl<V, E> Graph<V, E> {
                 .into_iter()
                 .map(|triplet| Edge::new(triplet.src_id, triplet.dst_id, map(triplet)))
                 .collect(),
-            vertices_cached: true,
-            edges_cached: false,
+            vertices_cached: std::sync::Arc::clone(&self.vertices_cached),
+            edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
         }
     }
@@ -1058,6 +1075,7 @@ impl<V, E> Graph<V, E> {
         V: Clone,
         M: FnMut(EdgeTripletView<'_, V, E>) -> F,
     {
+        set_cache_flag(&self.vertices_cached, true);
         Graph {
             vertices: self.vertices.clone(),
             edges: self
@@ -1080,8 +1098,8 @@ impl<V, E> Graph<V, E> {
                     Edge::new(edge.src_id, edge.dst_id, map(triplet))
                 })
                 .collect(),
-            vertices_cached: true,
-            edges_cached: false,
+            vertices_cached: std::sync::Arc::clone(&self.vertices_cached),
+            edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
         }
     }
@@ -1191,8 +1209,8 @@ impl<V, E> Graph<V, E> {
                 .into_iter()
                 .map(|((src, dst), attr)| Edge::new(src, dst, attr))
                 .collect(),
-            vertices_cached: false,
-            edges_cached: false,
+            vertices_cached: cache_flag(false),
+            edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
         }
     }
@@ -1235,8 +1253,8 @@ impl<V, E> Graph<V, E> {
                 .into_iter()
                 .map(|((src, dst), attr)| Edge::new(src, dst, attr))
                 .collect(),
-            vertices_cached: false,
-            edges_cached: false,
+            vertices_cached: cache_flag(false),
+            edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
         }
     }
@@ -1271,8 +1289,8 @@ impl<V, E> Graph<V, E> {
                 .map(|(&id, attr)| (id, join(id, attr, updates.get(&id))))
                 .collect(),
             edges: self.edges.clone(),
-            vertices_cached: false,
-            edges_cached: false,
+            vertices_cached: cache_flag(false),
+            edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
         }
     }
@@ -1290,8 +1308,8 @@ impl<V, E> Graph<V, E> {
                 .iter()
                 .map(|edge| Edge::new(edge.dst_id, edge.src_id, edge.attr.clone()))
                 .collect(),
-            vertices_cached: false,
-            edges_cached: false,
+            vertices_cached: cache_flag(false),
+            edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
         }
     }
@@ -1334,8 +1352,8 @@ impl<V, E> Graph<V, E> {
         Self {
             vertices,
             edges,
-            vertices_cached: false,
-            edges_cached: false,
+            vertices_cached: cache_flag(false),
+            edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
         }
     }
@@ -1423,8 +1441,8 @@ impl<V, E> Graph<V, E> {
         Self {
             vertices,
             edges,
-            vertices_cached: false,
-            edges_cached: false,
+            vertices_cached: cache_flag(false),
+            edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
         }
     }
@@ -1584,8 +1602,8 @@ impl<V, E> Graph<V, E> {
         Ok(Graph {
             vertices: ranks,
             edges,
-            vertices_cached: false,
-            edges_cached: false,
+            vertices_cached: cache_flag(false),
+            edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
         })
     }
@@ -1690,8 +1708,8 @@ impl<V, E> Graph<V, E> {
         Ok(Graph {
             vertices: ranks,
             edges,
-            vertices_cached: false,
-            edges_cached: false,
+            vertices_cached: cache_flag(false),
+            edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
         })
     }
@@ -1743,8 +1761,8 @@ impl<V, E> Graph<V, E> {
         Ok(Graph {
             vertices: ranks,
             edges,
-            vertices_cached: false,
-            edges_cached: false,
+            vertices_cached: cache_flag(false),
+            edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
         })
     }
@@ -1846,8 +1864,8 @@ impl<V, E> Graph<V, E> {
         Ok(Graph {
             vertices: ranks,
             edges,
-            vertices_cached: false,
-            edges_cached: false,
+            vertices_cached: cache_flag(false),
+            edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
         })
     }
@@ -1897,8 +1915,8 @@ impl<V, E> Graph<V, E> {
         Ok(Graph {
             vertices: labels,
             edges: self.edges.clone(),
-            vertices_cached: false,
-            edges_cached: false,
+            vertices_cached: cache_flag(false),
+            edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
         })
     }
@@ -2036,8 +2054,8 @@ impl<V, E> Graph<V, E> {
         Ok(Graph {
             vertices: labels,
             edges: self.edges.clone(),
-            vertices_cached: false,
-            edges_cached: false,
+            vertices_cached: cache_flag(false),
+            edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
         })
     }
@@ -2094,8 +2112,8 @@ impl<V, E> Graph<V, E> {
         Ok(Graph {
             vertices: labels,
             edges: self.edges.clone(),
-            vertices_cached: false,
-            edges_cached: false,
+            vertices_cached: cache_flag(false),
+            edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
         })
     }
@@ -2141,8 +2159,8 @@ impl<V, E> Graph<V, E> {
         Graph {
             vertices: counts,
             edges: self.edges.clone(),
-            vertices_cached: false,
-            edges_cached: false,
+            vertices_cached: cache_flag(false),
+            edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
         }
     }
@@ -2346,8 +2364,8 @@ impl<V, E: Clone> Graph<V, E> {
         Graph {
             vertices: shortest_paths(self, landmarks.iter().copied()),
             edges: self.edges.clone(),
-            vertices_cached: false,
-            edges_cached: false,
+            vertices_cached: cache_flag(false),
+            edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
         }
     }
@@ -3466,44 +3484,44 @@ impl<E> EdgeRDD<E> {
 impl<V, E> Graph<V, E> {
     /// Mark the local VertexRDD and EdgeRDD persisted (Spark `cache()`).
     pub fn cache(&mut self) -> &mut Self {
-        self.vertices_cached = true;
-        self.edges_cached = true;
+        set_cache_flag(&self.vertices_cached, true);
+        set_cache_flag(&self.edges_cached, true);
         self
     }
 
     /// Mark both graph collections persisted at the local default level.
     pub fn persist(&mut self) -> &mut Self {
-        self.vertices_cached = true;
-        self.edges_cached = true;
+        set_cache_flag(&self.vertices_cached, true);
+        set_cache_flag(&self.edges_cached, true);
         self
     }
 
     /// Drop the cached VertexRDD only (Spark `unpersistVertices()`).
     pub fn unpersist_vertices(&mut self) -> &mut Self {
-        self.vertices_cached = false;
+        set_cache_flag(&self.vertices_cached, false);
         self
     }
 
     /// Drop both cached graph collections (Spark `unpersist()`).
     pub fn unpersist(&mut self) -> &mut Self {
-        self.vertices_cached = false;
-        self.edges_cached = false;
+        set_cache_flag(&self.vertices_cached, false);
+        set_cache_flag(&self.edges_cached, false);
         self
     }
 
     /// True when both local graph collections are marked as persisted.
     pub fn is_cached(&self) -> bool {
-        self.vertices_cached && self.edges_cached
+        cache_flag_value(&self.vertices_cached) && cache_flag_value(&self.edges_cached)
     }
 
     /// Local persistence state for graph vertices.
     pub fn is_vertices_cached(&self) -> bool {
-        self.vertices_cached
+        cache_flag_value(&self.vertices_cached)
     }
 
     /// Local persistence state for graph edges.
     pub fn is_edges_cached(&self) -> bool {
-        self.edges_cached
+        cache_flag_value(&self.edges_cached)
     }
 
     /// The graph's vertices as a local `VertexRDD`.

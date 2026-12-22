@@ -27,4 +27,4 @@ O teste focal `graph_transform_cache_metadata_matches_spark_4_3_0` passou **1/1*
 
 Referência permanente: `crates/engine-graph/tests/reference/GraphTransformCacheReference.scala`; fixture: `crates/engine-graph/tests/fixtures/graph_transform_cache_4_3_0.json`; teste focal: `crates/engine-graph/tests/graph_transform_cache_lifecycle.rs`. Evidências do oráculo e da suíte: `target/project_audit/2026-12-22-graph-transform-cache/`.
 
-As flags continuam sendo metadados locais: não executam persistência física, spill, materialização, StorageLevel configurável ou cache distribuído. A chamada `mapTriplets` também persiste a VertexRDD de entrada no Spark; o tipo Graph local não compartilha estado mutável entre clones para representar integralmente esse efeito colateral.
+As flags continuam sendo metadados locais: não executam persistência física, spill, materialização, StorageLevel configurável ou cache distribuído. O compartilhamento de flags entre aliases da VertexRDD e efeitos de cache/unpersist em origem/resultado foi fechado na entrega seguinte; ver [`graph-shared-cache-lifecycle-2026-12-22.md`](graph-shared-cache-lifecycle-2026-12-22.md).

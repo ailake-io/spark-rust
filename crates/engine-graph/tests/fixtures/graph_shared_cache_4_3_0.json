@@ -1,0 +1,19 @@
+{
+  "map_vertices_same_source": [true, true],
+  "map_vertices_same_result": [true, false],
+  "map_vertices_changed_source": [false, true],
+  "map_vertices_changed_result": [true, true],
+  "map_triplets_source": [true, true],
+  "map_triplets_result": [true, false],
+  "map_triplets_after_result_unpersist_vertices": [false, true],
+  "map_triplets_fields_source": [true, true],
+  "map_triplets_fields_result": [true, false],
+  "map_edges_source": [false, true],
+  "map_edges_result": [false, false],
+  "map_edges_after_result_cache_source": [true, true],
+  "map_edges_after_result_cache_result": [true, true],
+  "map_edges_after_result_unpersist_vertices_source": [false, true],
+  "clone_after_cache_source": [true, true],
+  "clone_after_unpersist_vertices_source": [false, true],
+  "clone_after_unpersist_source": [false, false]
+}
