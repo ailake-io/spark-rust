@@ -2,7 +2,7 @@ use engine_rdd::Rdd;
 
 #[test]
 fn coalesce_without_shuffle_uses_spark_contiguous_floor_ranges_with_empty_partitions() {
-    // parallelize creates source partitions [1], [2], [3], [], []. Spark's
+    // Spark parallelize creates source partitions [], [1], [], [2], [3]. Its
     // no-locality coalescer maps 5 -> 3 with floor(i * n / m) boundaries.
     let rdd = Rdd::parallelize(vec![1, 2, 3], 5).expect("source RDD");
 
@@ -11,7 +11,7 @@ fn coalesce_without_shuffle_uses_spark_contiguous_floor_ranges_with_empty_partit
             .expect("coalesce")
             .collect_partitions()
             .expect("partitions"),
-        vec![vec![1], vec![2, 3], vec![]]
+        vec![vec![], vec![1], vec![2, 3]]
     );
 }
 

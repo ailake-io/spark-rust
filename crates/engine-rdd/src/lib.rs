@@ -743,7 +743,8 @@ impl<T> Rdd<T>
 where
     T: Clone + Send + Sync + 'static,
 {
-    /// Divide os valores em partições contíguas e mantém a fonte em memória.
+    /// Divide os valores em intervalos contíguos com limites `floor(i * N / P)`,
+    /// como `SparkContext.parallelize`, e mantém a fonte em memória.
     pub fn parallelize(values: Vec<T>, partitions: usize) -> Result<Self, RddError> {
         // Spark's public RDD APIs represent partition counts as signed 32-bit
         // integers. Reject out-of-range requests before allocating one Vec per
@@ -752,13 +753,14 @@ where
             return Err(RddError::InvalidPartitionCount);
         }
 
-        let mut source = vec![Vec::new(); partitions];
-        let base = values.len() / partitions;
-        let remainder = values.len() % partitions;
+        let value_count = values.len();
+        let mut source = Vec::with_capacity(partitions);
         let mut values = values.into_iter();
-        for (index, partition) in source.iter_mut().enumerate() {
-            let length = base + if index < remainder { 1 } else { 0 };
-            partition.extend(values.by_ref().take(length));
+        for index in 0..partitions {
+            let start = (index as u128 * value_count as u128) / partitions as u128;
+            let end = ((index + 1) as u128 * value_count as u128) / partitions as u128;
+            let length = usize::try_from(end - start).expect("a slice length fits in usize");
+            source.push(values.by_ref().take(length).collect());
         }
 
         let compute = Arc::new(move |partition| {
@@ -5709,9 +5711,9 @@ mod tests {
             vec![
                 ((0, 0), 0),
                 ((0, 1), 1),
-                ((0, 2), 2),
+                ((1, 2), 2),
                 ((1, 3), 3),
-                ((1, 4), 4),
+                ((2, 4), 4),
                 ((2, 5), 5),
                 ((2, 6), 6),
             ]
@@ -5757,12 +5759,12 @@ mod tests {
             with_ids.collect().expect("unique IDs"),
             vec![
                 ((0, 0), 0),
-                ((0, 1), 5),
-                ((1, 2), 1),
-                ((1, 3), 6),
-                ((2, 4), 2),
-                ((3, 5), 3),
-                ((4, 6), 4),
+                ((1, 1), 1),
+                ((2, 2), 2),
+                ((2, 3), 7),
+                ((3, 4), 3),
+                ((4, 5), 4),
+                ((4, 6), 9),
             ]
         );
         // Every source partition is evaluated once when output is collected.
@@ -5776,7 +5778,7 @@ mod tests {
             .zip_with_unique_id();
         assert_eq!(
             with_empty_partitions.collect().expect("unique IDs"),
-            vec![(10, 0), (20, 1)]
+            vec![(10, 1), (20, 3)]
         );
 
         let empty = Rdd::<i32>::parallelize(Vec::new(), 3)

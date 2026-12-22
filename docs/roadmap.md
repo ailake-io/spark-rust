@@ -514,7 +514,10 @@ the full Java `Pattern` dialect still needs differential testing.
    hash de chaves primitivas compatível com Spark, ordenação por faixa
    com partições configuráveis, filtros por faixa, amostragem comum/estratificada
    (`sampleByKeyExact` incluído), amostra de tamanho fixo, união/interseção/subtração,
-   coalescência, ações, cache/unpersist e `getStorageLevel` local
+   coalescência, `collect` em ordem de partição e fatiamento `parallelize` com
+   limites Spark `floor(i * N / P)` (comparados com Spark 4.3.0 em
+   [rdd-collect-order-2026-12-22.md](pt/rdd-collect-order-2026-12-22.md)),
+   ações, cache/unpersist e `getStorageLevel` local
    (`None`/`MEMORY_ONLY`), `localCheckpoint` como snapshot em memória do processo, `isCheckpointed` e
    `getCheckpointFile` para estado local, ações `countApprox`,
    `sumApprox` e `meanApprox` locais com `BoundedDouble`, timeout e intervalos
@@ -534,9 +537,9 @@ the full Java `Pattern` dialect still needs differential testing.
    e shuffle Rust. `cleanShuffleDependencies` tem um no-op local documentado:
    este executor não grava arquivos de shuffle, enquanto as closures da linhagem
    precisam continuar disponíveis para recalcular partições. O inventário
-   separado da API PySpark `RDD` lista 106 métodos: 55 operações locais ainda
-   não tiveram semântica Spark verificada, 25 têm auditoria parcial pendente,
-   19 têm testes focados de subconjuntos e 7 dependem de runtime ausente ou ainda
+   separado da API PySpark `RDD` lista 106 métodos: 42 operações locais ainda
+   não tiveram semântica Spark verificada, 15 têm auditoria parcial pendente,
+   42 têm testes focados de subconjuntos e 7 dependem de runtime ausente ou ainda
    não têm suporte nativo. Portanto, RDD local ainda
    não fechou paridade completa com `pyspark.RDD`.
    As ações `take_ordered_by` e `top_by` aceitam seletores de chave Rust,
