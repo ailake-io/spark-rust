@@ -513,7 +513,13 @@ pub(crate) struct SparkIntervalToNumber {
 impl SparkIntervalToNumber {
     pub(crate) fn new() -> Self {
         Self {
-            signature: Signature::any(2, Volatility::Immutable),
+            signature: Signature::one_of(
+                vec![
+                    datafusion::logical_expr::TypeSignature::Any(2),
+                    datafusion::logical_expr::TypeSignature::Any(3),
+                ],
+                Volatility::Immutable,
+            ),
         }
     }
 }
@@ -540,7 +546,23 @@ impl ScalarUDFImpl for SparkIntervalToNumber {
             DataFusionError::Execution("spark_interval_to_number needs a qualifier".into())
         })?;
         let unit = qualifier.end.truncation();
+        // Optional integer target (`TINYINT`, ...): out of range is CAST_OVERFLOW.
+        let target = match args.args.get(2) {
+            Some(ColumnarValue::Scalar(ScalarValue::Utf8(Some(name)))) => Some(name.clone()),
+            _ => None,
+        };
+        let bounds = target.as_deref().and_then(|name| {
+            Some(match name {
+                "TINYINT" => (i128::from(i8::MIN), i128::from(i8::MAX)),
+                "SMALLINT" => (i128::from(i16::MIN), i128::from(i16::MAX)),
+                "INT" => (i128::from(i32::MIN), i128::from(i32::MAX)),
+                "BIGINT" => (i128::from(i64::MIN), i128::from(i64::MAX)),
+                _ => return None,
+            })
+        });
+        let qualifier_name = qualifier.name();
         let convert = |value: ScalarValue| -> Result<ScalarValue> {
+            let original = value.clone();
             let amount = match value {
                 ScalarValue::IntervalYearMonth(Some(months)) => {
                     i128::from(months) / unit * MICROS_PER_SECOND
@@ -559,6 +581,17 @@ impl ScalarUDFImpl for SparkIntervalToNumber {
                 }
                 _ => return Ok(ScalarValue::Decimal128(None, 38, 6)),
             };
+            if let (Some((low, high)), Some(target)) = (bounds, target.as_deref()) {
+                let whole = amount / MICROS_PER_SECOND;
+                if whole < low || whole > high {
+                    let text = crate::spark_temporal_string::interval_text(&original, &qualifier_name)
+                        .unwrap_or_default();
+                    return Err(DataFusionError::Execution(format!(
+                        "[CAST_OVERFLOW] The value {text} of the type \"INTERVAL {}\" cannot be cast to \"{target}\" due to an overflow. Use `try_cast` to tolerate overflow and return NULL instead. SQLSTATE: 22003",
+                        qualifier_name.to_ascii_uppercase()
+                    )));
+                }
+            }
             Ok(ScalarValue::Decimal128(Some(amount), 38, 6))
         };
         match &args.args[0] {

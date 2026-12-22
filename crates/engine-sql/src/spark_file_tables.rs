@@ -382,11 +382,11 @@ pub(crate) async fn register_file_tables(
     if !lower.contains('/') && !FORMATS.iter().any(|format| lower.contains(format)) {
         return Ok(None);
     }
-    let mut statements = Parser::parse_sql(&crate::spark_dialect::SparkDialect, sql)
-        .ok()
-        .ok_or_else(|| {
-            datafusion::common::DataFusionError::Plan("cannot parse SQL for file tables".into())
-        })?;
+    // SQL this parser rejects has no file tables it could rewrite; later
+    // stages handle (or report) it.
+    let Ok(mut statements) = Parser::parse_sql(&crate::spark_dialect::SparkDialect, sql) else {
+        return Ok(None);
+    };
     let mut collector = Collector::default();
     let _ = statements.visit(&mut collector);
     if collector.found.is_empty() {

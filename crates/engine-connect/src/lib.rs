@@ -4528,7 +4528,19 @@ impl ConnectSession {
                         .options
                         .iter()
                         .filter(|(key, _)| !key.eq_ignore_ascii_case("path"))
-                        .map(|(key, value)| format!("{key}={value}"))
+                        .map(|(key, value)| {
+                            // Spark's default redaction (`spark.redaction.regex`
+                            // and `spark.sql.redaction.options.regex`).
+                            let lower = key.to_ascii_lowercase();
+                            let secret = ["secret", "password", "token", "accesskey", "access.key", "url"]
+                                .iter()
+                                .any(|word| lower.contains(word));
+                            if secret {
+                                format!("{key}=*********(redacted)")
+                            } else {
+                                format!("{key}={value}")
+                            }
+                        })
                         .collect::<Vec<_>>();
                     if !storage.is_empty() {
                         detail("Storage Properties", format!("[{}]", storage.join(", ")));
@@ -15037,9 +15049,29 @@ fn parse_sql_properties(clause: &str) -> Vec<(String, String)> {
     items
         .iter()
         .filter(|item| !item.trim().is_empty())
-        .map(|item| match item.split_once('=') {
-            Some((key, value)) => (unquote(key), unquote(value)),
-            None => (unquote(item), String::new()),
+        .map(|item| {
+            // The key ends at the first `=` or blank outside quotes
+            // (Spark takes both `k = 'v'` and `k 'v'`).
+            let item = item.trim();
+            let mut quote = None::<char>;
+            let end = item
+                .char_indices()
+                .find(|&(_, c)| match quote {
+                    Some(q) => {
+                        if c == q {
+                            quote = None;
+                        }
+                        false
+                    }
+                    None if matches!(c, '\'' | '"' | '`') => {
+                        quote = Some(c);
+                        false
+                    }
+                    None => c == '=' || c.is_whitespace(),
+                })
+                .map_or(item.len(), |(at, _)| at);
+            let value = item[end..].trim_start().trim_start_matches('=');
+            (unquote(&item[..end]), unquote(value))
         })
         .collect()
 }
@@ -15055,6 +15087,7 @@ fn parse_managed_create_table(sql: &str) -> Option<ManagedCreateTable> {
     // The Spark dialect does not parse these after USING; take them out.
     let (sql, partition_clause) = take_paren_clause(sql, "PARTITIONED BY");
     let (sql, properties_clause) = take_paren_clause(&sql, "TBLPROPERTIES");
+    let (sql, options_clause) = take_paren_clause(&sql, "OPTIONS");
     let statements = engine_sql::parse_spark_sql(&sql)?;
     let [Statement::CreateTable(create)] = statements.as_slice() else {
         return None;
@@ -15117,6 +15150,7 @@ fn parse_managed_create_table(sql: &str) -> Option<ManagedCreateTable> {
             .collect(),
         _ => Default::default(),
     };
+    options.extend(options_clause.as_deref().map(parse_sql_properties).unwrap_or_default());
     if let Some(location) = location {
         options.insert("path".into(), location.trim_matches('\'').to_owned());
     }

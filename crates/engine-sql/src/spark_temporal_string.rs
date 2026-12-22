@@ -106,12 +106,35 @@ impl AnalyzerRule for SparkTemporalStringRule {
                         let qualifier = inner.to_field(&schema).ok().and_then(|(_, inner_field)| {
                             crate::spark_interval_cast::interval_qualifier(&inner_field)
                         });
+                        if let Some(qualifier) = &qualifier {
+                            let allowed = exact
+                                || is_string_type(field.data_type())
+                                || matches!(field.data_type(), DataType::Interval(_));
+                            if !allowed {
+                                let shown = interval_expression_text(inner, qualifier);
+                                let target = crate::spark_ddl_type_name(field.data_type())
+                                    .unwrap_or_else(|_| field.data_type().to_string())
+                                    .to_ascii_uppercase();
+                                return Err(DataFusionError::Plan(format!(
+                                    "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot resolve \"CAST({shown} AS {target})\" due to data type mismatch: cannot cast \"INTERVAL {}\" to \"{target}\". SQLSTATE: 42K09",
+                                    qualifier.to_ascii_uppercase()
+                                )));
+                            }
+                        }
                         if let (true, Some(qualifier)) = (exact, qualifier) {
+                            let mut arguments =
+                                vec![inner.as_ref().clone(), datafusion::prelude::lit(qualifier)];
+                            // CAST (not TRY_CAST) to an integer fails on overflow.
+                            if matches!(expr, Expr::Cast(_)) && field.data_type().is_integer() {
+                                if let Ok(name) = crate::spark_ddl_type_name(field.data_type()) {
+                                    arguments.push(datafusion::prelude::lit(name.to_ascii_uppercase()));
+                                }
+                            }
                             let number = Expr::ScalarFunction(ScalarFunction::new_udf(
                                 Arc::new(ScalarUDF::new_from_impl(
                                     crate::spark_interval_cast::SparkIntervalToNumber::new(),
                                 )),
-                                vec![inner.as_ref().clone(), datafusion::prelude::lit(qualifier)],
+                                arguments,
                             ));
                             let target = field.data_type().clone();
                             let converted = if matches!(expr, Expr::TryCast(_)) {
@@ -706,6 +729,34 @@ pub(crate) fn format_timestamp(
     let mut text = local.format("%Y-%m-%d %H:%M:%S").to_string();
     append_fraction(&mut text, local.and_utc().timestamp_subsec_nanos());
     Ok(text)
+}
+
+/// Spark's SQL text of an interval operand: its value when constant
+/// (`INTERVAL '02' HOUR`), else the column name or expression.
+fn interval_expression_text(expr: &Expr, qualifier: &str) -> String {
+    if expr.column_refs().is_empty() {
+        let context = datafusion::optimizer::simplify_expressions::SimplifyContext::builder()
+            .with_schema(Arc::new(DFSchema::empty()))
+            .with_config_options(Arc::new(datafusion::config::ConfigOptions::default()))
+            .build();
+        let folded = datafusion::optimizer::simplify_expressions::ExprSimplifier::new(context)
+            .simplify(expr.clone());
+        if let Ok(Expr::Literal(value, _)) = folded {
+            if let Some(text) = interval_text(&value, qualifier) {
+                return text;
+            }
+        }
+    }
+    match expr {
+        Expr::Column(column) => column.name.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Spark's text of an interval value of the given qualifier.
+pub(crate) fn interval_text(value: &ScalarValue, qualifier: &str) -> Option<String> {
+    let format = interval_type_format(qualifier).unwrap_or(IntervalFormat::Generic);
+    format_temporal_with_interval_format(value, "UTC", format).ok().flatten()
 }
 
 /// TIME → TIMESTAMP: the time of day on the session's current date.

@@ -3382,8 +3382,47 @@ fn plan_sql_text(request: &proto::ExecutePlanRequest) -> Option<String> {
 
 /// Spark ends analysis errors with the query position: `; line L pos P;`
 /// for SQL text, `;` for DataFrame plans.
+/// Spark's `; line L pos P;` origin of a failing CAST: the `CAST(` whose
+/// `AS <type>` names the message's target type.
+fn cast_error_position(message: &str, sql: &str) -> Option<String> {
+    let target = between_text(message, "\" to \"", "\".")?.to_ascii_lowercase();
+    let lower = sql.to_ascii_lowercase();
+    let squash = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    lower.match_indices("cast(").find_map(|(at, _)| {
+        let mut depth = 0_i32;
+        let mut end = None;
+        for (offset, c) in lower[at + 4..].char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(at + 4 + offset);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let body = squash(&lower[at + 5..end?]);
+        if !body.ends_with(&format!(" as {target}")) {
+            return None;
+        }
+        let before = &sql[..at];
+        let line = before.matches('\n').count() + 1;
+        let pos = before.rsplit('\n').next().unwrap_or(before).chars().count();
+        Some(format!("; line {line} pos {pos};"))
+    })
+}
+
 fn with_error_position(status: Status, sql: Option<&str>) -> Status {
     let message = status.message();
+    if message.starts_with("[DATATYPE_MISMATCH.CAST_") && message.ends_with("SQLSTATE: 42K09") {
+        if let Some(suffix) = sql.and_then(|sql| cast_error_position(message, sql)) {
+            return spark_status(status.code(), format!("{message}{suffix}"));
+        }
+        return status;
+    }
     if !message.starts_with("[UNRESOLVED_COLUMN.") || !message.ends_with("SQLSTATE: 42703") {
         return status;
     }
