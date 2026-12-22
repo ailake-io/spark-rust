@@ -1,0 +1,10 @@
+{
+  "spark_version": "4.3.0",
+  "small_vertex_ids": [0, 1, 2, 3, 4],
+  "small_sample_count": 128,
+  "small_counts": [[0, 21], [1, 31], [2, 33], [3, 16], [4, 27]],
+  "single_samples": [42, 42, 42, 42, 42, 42, 42, 42],
+  "large_vertex_count": 64,
+  "large_sample_count": 32,
+  "large_samples": [50, 55, 19, 36, 5, 50, 38, 25, 43, 62, 35, 16, 18, 29, 1, 27, 56, 50, 10, 18, 3, 18, 2, 14, 53, 19, 60, 49, 34, 60, 34, 18]
+}

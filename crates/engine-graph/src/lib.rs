@@ -9,6 +9,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::hash::{BuildHasher, Hash, Hasher};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub mod generators;
 mod shortest_paths;
@@ -248,6 +251,7 @@ pub enum GraphError {
     InvalidResetProbability,
     InvalidIterationCount,
     InvalidStronglyConnectedIterationCount(i32),
+    EmptyGraph,
     InvalidTolerance,
     EmptyPageRankSources,
     InvalidGeneratorSize,
@@ -273,6 +277,7 @@ impl fmt::Display for GraphError {
                 f,
                 "requirement failed: Number of iterations must be greater than 0, but got {iterations}"
             ),
+            Self::EmptyGraph => write!(f, "cannot pick a random vertex from an empty graph"),
             Self::InvalidTolerance => write!(f, "tolerance must be finite and non-negative"),
             Self::EmptyPageRankSources => {
                 write!(f, "personalized PageRank sources must not be empty")
@@ -353,6 +358,35 @@ impl<V, E> Graph<V, E> {
     /// This is the local equivalent of GraphX `GraphOps.numEdges`.
     pub fn num_edges(&self) -> usize {
         self.edges.len()
+    }
+
+    /// Returns a uniformly selected vertex ID.
+    ///
+    /// GraphX samples its vertex RDD until it obtains a nonempty sample. For
+    /// an empty graph that loop never ends; this local API reports an error so
+    /// callers cannot accidentally block forever.
+    pub fn pick_random_vertex(&self) -> Result<VertexId, GraphError> {
+        static RANDOM_STATE: OnceLock<std::collections::hash_map::RandomState> = OnceLock::new();
+        static NEXT_SAMPLE: AtomicU64 = AtomicU64::new(0);
+
+        let vertex_count = u64::try_from(self.vertices.len()).expect("vertex count fits in u64");
+        if vertex_count == 0 {
+            return Err(GraphError::EmptyGraph);
+        }
+
+        let random_state = RANDOM_STATE.get_or_init(std::collections::hash_map::RandomState::new);
+        let rejection_threshold = vertex_count.wrapping_neg() % vertex_count;
+        loop {
+            let sample_id = NEXT_SAMPLE.fetch_add(1, Ordering::Relaxed);
+            let mut hasher = random_state.build_hasher();
+            sample_id.hash(&mut hasher);
+            let sample = hasher.finish();
+            if sample >= rejection_threshold {
+                let index =
+                    usize::try_from(sample % vertex_count).expect("a sampled index fits in usize");
+                return Ok(*self.vertices.keys().nth(index).expect("index is in range"));
+            }
+        }
     }
 
     /// Split into edge partitions under `strategy`. Edges are assigned
