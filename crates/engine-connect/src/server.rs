@@ -1231,6 +1231,8 @@ impl SparkConnectServer {
                     ml_command.command,
                     Some(
                         proto::ml_command::Command::Fit(_)
+                            | proto::ml_command::Command::CleanCache(_)
+                            | proto::ml_command::Command::Delete(_)
                             | proto::ml_command::Command::Fetch(_)
                             | proto::ml_command::Command::Write(_)
                             | proto::ml_command::Command::Read(_)
