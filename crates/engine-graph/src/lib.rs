@@ -581,6 +581,48 @@ impl<V, E> Graph<V, E> {
         }
     }
 
+    /// Rewrites each edge to `(min(src_id, dst_id), max(src_id, dst_id))`
+    /// and combines collisions by keeping the first local edge attribute.
+    /// Spark's default merge has unspecified selection order across partitions.
+    pub fn convert_to_canonical_edges(&self) -> Graph<V, E>
+    where
+        V: Clone,
+        E: Clone,
+    {
+        self.convert_to_canonical_edges_by(|first, _| first)
+    }
+
+    /// Canonicalizes edge direction and merges same-direction and reverse
+    /// pairs with `merge`, matching GraphX's `convertToCanonicalEdges`.
+    /// GraphX callers should supply a commutative associative merge function.
+    pub fn convert_to_canonical_edges_by<M>(&self, mut merge: M) -> Graph<V, E>
+    where
+        V: Clone,
+        E: Clone,
+        M: FnMut(E, E) -> E,
+    {
+        let mut grouped = BTreeMap::<(VertexId, VertexId), E>::new();
+        for edge in &self.edges {
+            let endpoints = if edge.src_id < edge.dst_id {
+                (edge.src_id, edge.dst_id)
+            } else {
+                (edge.dst_id, edge.src_id)
+            };
+            grouped
+                .entry(endpoints)
+                .and_modify(|current| *current = merge(current.clone(), edge.attr.clone()))
+                .or_insert_with(|| edge.attr.clone());
+        }
+        Graph {
+            vertices: self.vertices.clone(),
+            edges: grouped
+                .into_iter()
+                .map(|((src, dst), attr)| Edge::new(src, dst, attr))
+                .collect(),
+            cached: false,
+        }
+    }
+
     /// Joins values keyed by vertex id into existing vertex attributes.
     pub fn join_vertices<M, F>(&self, updates: &BTreeMap<VertexId, M>, mut join: F) -> Graph<V, E>
     where
