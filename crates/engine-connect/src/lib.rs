@@ -8495,9 +8495,14 @@ impl ConnectSession {
                 let null_value = options.get("nullvalue").copied().unwrap_or("");
                 let null_regex = Some(format!("^(?:{})?$", escape_regex(null_value)));
                 let local = path.strip_prefix("file://").unwrap_or(path);
-                // ponytail: whole input in memory; larger inputs stream through
-                // DataFusion, where malformed rows fail the read.
-                const NATIVE_CSV_MAX_BYTES: u64 = 256 * 1024 * 1024;
+                // ponytail: the native reader streams the files but keeps the
+                // Arrow result in memory; inputs above the limit stream through
+                // DataFusion, where malformed rows fail the read. A streaming
+                // TableProvider would lift the limit.
+                let native_csv_max_bytes: u64 = std::env::var("SPARK_RUST_NATIVE_CSV_MAX_BYTES")
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(2 * 1024 * 1024 * 1024);
                 if !engine_sql::is_object_store_path(path) && std::path::Path::new(local).exists() {
                     let listed = file_selection::list_files(path, &options)
                         .map_err(ConnectError::UnsupportedPlan)?;
@@ -8506,7 +8511,7 @@ impl ConnectSession {
                         .filter_map(|file| std::fs::metadata(&file.path).ok())
                         .map(|meta| meta.len())
                         .sum();
-                    if bytes <= NATIVE_CSV_MAX_BYTES {
+                    if bytes <= native_csv_max_bytes {
                         let csv_options = csv_source::CsvOptions {
                             header,
                             infer_schema,
@@ -8527,10 +8532,10 @@ impl ConnectSession {
                             .sql
                             .get_spark_config("spark.sql.session.timeZone")
                             .unwrap_or_else(|| "UTC".into());
-                        let (schema, batch) =
+                        let (schema, batches) =
                             csv_source::read_csv(&listed, &csv_options, schema, &time_zone)
                                 .map_err(ConnectError::UnsupportedPlan)?;
-                        return Ok(self.sql.read_batches(schema, vec![vec![batch]])?);
+                        return Ok(self.sql.read_batches(schema, vec![batches])?);
                     }
                 }
                 let files = file_selection::select_files(path, &options)

@@ -44,13 +44,19 @@ impl Mode {
     }
 }
 
-/// One record: its fields (None = null) and the raw line.
+/// One record: its fields (None = null) and its byte span in the file.
 struct Record {
     fields: Vec<Option<String>>,
-    raw: String,
+    span: (u64, u64),
 }
 
-fn records(text: &str, options: &CsvOptions) -> Result<Vec<Record>, String> {
+/// Stream the records of `path` to `visit` (blank lines skipped, as Spark).
+/// Only one record is held at a time, whatever the file size.
+fn for_each_record(
+    path: &str,
+    options: &CsvOptions,
+    mut visit: impl FnMut(Record) -> Result<(), String>,
+) -> Result<(), String> {
     let mut builder = csv::ReaderBuilder::new();
     builder
         .has_headers(false)
@@ -67,21 +73,14 @@ fn records(text: &str, options: &CsvOptions) -> Result<Vec<Record>, String> {
     if let Some(terminator) = options.terminator {
         builder.terminator(csv::Terminator::Any(terminator));
     }
-    let mut reader = builder.from_reader(text.as_bytes());
-    let mut parsed = Vec::new();
+    let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut reader = builder.from_reader(std::io::BufReader::with_capacity(1 << 20, file));
     let mut record = csv::StringRecord::new();
     loop {
-        let start = reader.position().byte() as usize;
+        let start = reader.position().byte();
         match reader.read_record(&mut record) {
-            Ok(false) => break,
+            Ok(false) => return Ok(()),
             Ok(true) => {
-                let end = reader.position().byte() as usize;
-                let raw = text
-                    .get(start..end.min(text.len()))
-                    .unwrap_or("")
-                    .trim_end_matches(['\n', '\r'])
-                    .to_string();
-                // Spark skips blank lines.
                 if record.len() == 1 && record[0].is_empty() {
                     continue;
                 }
@@ -92,12 +91,25 @@ fn records(text: &str, options: &CsvOptions) -> Result<Vec<Record>, String> {
                             .then(|| field.to_string())
                     })
                     .collect();
-                parsed.push(Record { fields, raw });
+                visit(Record {
+                    fields,
+                    span: (start, reader.position().byte()),
+                })?;
             }
-            Err(error) => return Err(error.to_string()),
+            Err(error) => return Err(format!("malformed CSV in {path}: {error}")),
         }
     }
-    Ok(parsed)
+}
+
+/// The raw text of a record (for the corrupt-record column), read back from
+/// the file only when a row is malformed.
+fn raw_text(path: &str, (start, end): (u64, u64)) -> Result<String, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    file.seek(SeekFrom::Start(start)).map_err(|e| format!("{path}: {e}"))?;
+    let mut bytes = vec![0; (end - start) as usize];
+    file.read_exact(&mut bytes).map_err(|e| format!("{path}: {e}"))?;
+    Ok(String::from_utf8_lossy(&bytes).trim_end_matches(['\n', '\r']).to_string())
 }
 
 /// Inferred column type, in Spark's widening order.
@@ -321,34 +333,22 @@ fn column_names(header: Option<&[Option<String>]>, count: usize) -> Vec<String> 
         .collect()
 }
 
-/// Read `files` into one batch. `time_zone` reads zone-less timestamps.
+/// Rows converted per batch: memory stays bounded on large inputs.
+const BATCH_ROWS: usize = 8192;
+
+/// Read `files` in two streaming passes (header and inference, then rows).
+/// `time_zone` reads zone-less timestamps.
 pub(crate) fn read_csv(
     files: &[SelectedFile],
     options: &CsvOptions,
     schema: Option<SchemaRef>,
     time_zone: &str,
-) -> Result<(SchemaRef, RecordBatch), String> {
+) -> Result<(SchemaRef, Vec<RecordBatch>), String> {
     if files.is_empty() {
         return Err(
             "[UNABLE_TO_INFER_SCHEMA] Unable to infer schema for CSV. It must be specified manually. SQLSTATE: 42KD9"
                 .into(),
         );
-    }
-    let mut header: Option<Vec<Option<String>>> = None;
-    let mut rows: Vec<(usize, Record)> = Vec::new();
-    for (index, file) in files.iter().enumerate() {
-        let text =
-            std::fs::read_to_string(&file.path).map_err(|e| format!("{}: {e}", file.path))?;
-        let mut parsed = records(&text, options)
-            .map_err(|e| format!("malformed CSV in {}: {e}", file.path))?
-            .into_iter();
-        if options.header {
-            let first = parsed.next().map(|r| r.fields);
-            if header.is_none() {
-                header = first;
-            }
-        }
-        rows.extend(parsed.map(|r| (index, r)));
     }
     let partition_names = files
         .iter()
@@ -365,21 +365,42 @@ pub(crate) fn read_csv(
                 .collect::<Vec<_>>(),
         )),
         None => {
-            let count = header
-                .as_ref()
-                .map(Vec::len)
-                .or_else(|| rows.first().map(|(_, r)| r.fields.len()))
-                .unwrap_or(0);
+            let mut header: Option<Vec<Option<String>>> = None;
+            let mut first_len: Option<usize> = None;
+            let mut types: Vec<T> = Vec::new();
+            for file in files {
+                let mut first = true;
+                for_each_record(&file.path, options, |record| {
+                    let is_header = options.header && first;
+                    first = false;
+                    if is_header {
+                        if header.is_none() {
+                            header = Some(record.fields);
+                        }
+                        return Ok(());
+                    }
+                    first_len.get_or_insert(record.fields.len());
+                    if options.infer_schema {
+                        for (i, field) in record.fields.iter().enumerate() {
+                            if let Some(text) = field {
+                                if i >= types.len() {
+                                    types.resize(i + 1, T::Null);
+                                }
+                                types[i] = merge(types[i], infer(text, options.prefers_decimal));
+                            }
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            let count = header.as_ref().map(Vec::len).or(first_len).unwrap_or(0);
             let names = column_names(header.as_deref(), count);
             let fields = names
                 .into_iter()
                 .enumerate()
                 .map(|(i, name)| {
                     let t = if options.infer_schema {
-                        rows.iter()
-                            .filter_map(|(_, r)| r.fields.get(i).cloned().flatten())
-                            .map(|text| infer(&text, options.prefers_decimal))
-                            .fold(T::Null, merge)
+                        types.get(i).copied().unwrap_or(T::Null)
                     } else {
                         T::Str
                     };
@@ -394,50 +415,79 @@ pub(crate) fn read_csv(
         .iter()
         .position(|f| f.name() == &options.corrupt_column && user_schema);
     let value_count = data_schema.fields().len() - usize::from(corrupt_index.is_some());
-    let mut json_rows = Vec::with_capacity(rows.len());
-    let mut row_files = Vec::with_capacity(rows.len());
-    for (file, record) in &rows {
-        let mut malformed = record.fields.len() != value_count;
-        let mut object = serde_json::Map::new();
-        let mut token = 0;
-        for (index, field) in data_schema.fields().iter().enumerate() {
-            if Some(index) == corrupt_index {
-                continue;
+    let mut batches: Vec<RecordBatch> = Vec::new();
+    let mut output_schema: Option<SchemaRef> = None;
+    let mut json_rows: Vec<Value> = Vec::with_capacity(BATCH_ROWS);
+    let mut row_files: Vec<usize> = Vec::with_capacity(BATCH_ROWS);
+    let mut flush = |json_rows: &mut Vec<Value>,
+                     row_files: &mut Vec<usize>,
+                     batches: &mut Vec<RecordBatch>|
+     -> Result<(), String> {
+        let data = decode_rows(json_rows, &data_schema, time_zone)?;
+        let (out_schema, batch) = append_partitions(files, schema.as_ref(), data, row_files)?;
+        output_schema = Some(out_schema);
+        batches.push(batch);
+        json_rows.clear();
+        row_files.clear();
+        Ok(())
+    };
+    for (file_index, file) in files.iter().enumerate() {
+        let mut first = true;
+        for_each_record(&file.path, options, |record| {
+            let is_header = options.header && first;
+            first = false;
+            if is_header {
+                return Ok(());
             }
-            let value = match record.fields.get(token).cloned().flatten() {
-                None => Value::Null,
-                Some(text) => convert(&text, field.data_type()).unwrap_or_else(|()| {
-                    malformed = true;
-                    Value::Null
-                }),
-            };
-            token += 1;
-            object.insert(field.name().clone(), value);
-        }
-        if malformed {
-            match options.mode {
-                Mode::DropMalformed => continue,
-                Mode::FailFast => {
-                    return Err(format!(
-                        "[FAILED_READ_FILE.NO_HINT] Encountered error while reading file file://{}.  SQLSTATE: KD001",
-                        files[*file].path
-                    ));
+            let mut malformed = record.fields.len() != value_count;
+            let mut object = serde_json::Map::new();
+            let mut token = 0;
+            for (index, field) in data_schema.fields().iter().enumerate() {
+                if Some(index) == corrupt_index {
+                    continue;
                 }
-                Mode::Permissive => {
-                    if corrupt_index.is_some() {
-                        object.insert(
-                            options.corrupt_column.clone(),
-                            Value::String(record.raw.clone()),
-                        );
+                let value = match record.fields.get(token).cloned().flatten() {
+                    None => Value::Null,
+                    Some(text) => convert(&text, field.data_type()).unwrap_or_else(|()| {
+                        malformed = true;
+                        Value::Null
+                    }),
+                };
+                token += 1;
+                object.insert(field.name().clone(), value);
+            }
+            if malformed {
+                match options.mode {
+                    Mode::DropMalformed => return Ok(()),
+                    Mode::FailFast => {
+                        return Err(format!(
+                            "[FAILED_READ_FILE.NO_HINT] Encountered error while reading file file://{}.  SQLSTATE: KD001",
+                            file.path
+                        ));
+                    }
+                    Mode::Permissive => {
+                        if corrupt_index.is_some() {
+                            object.insert(
+                                options.corrupt_column.clone(),
+                                Value::String(raw_text(&file.path, record.span)?),
+                            );
+                        }
                     }
                 }
             }
-        }
-        json_rows.push(Value::Object(object));
-        row_files.push(*file);
+            json_rows.push(Value::Object(object));
+            row_files.push(file_index);
+            if json_rows.len() >= BATCH_ROWS {
+                flush(&mut json_rows, &mut row_files, &mut batches)?;
+            }
+            Ok(())
+        })?;
     }
-    let data = decode_rows(&json_rows, &data_schema, time_zone)?;
-    append_partitions(files, schema.as_ref(), data, &row_files)
+    if !json_rows.is_empty() || batches.is_empty() {
+        flush(&mut json_rows, &mut row_files, &mut batches)?;
+    }
+    let schema = output_schema.expect("flushed at least once");
+    Ok((schema, batches))
 }
 
 #[cfg(test)]
