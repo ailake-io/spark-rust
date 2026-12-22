@@ -17,7 +17,7 @@ Conferido no código do HEAD `ccee8a5` e com probes contra o Spark 4.3.0 de refe
 | Prioridade | Ponto | Estado atual |
 | --- | --- | --- |
 | P1 | Streaming: estado | Agregação ainda acumula as linhas de entrada até a janela fechar (resultado igual ao Spark; memória cresce com janelas abertas). |
-| P2 | `drop(df.col)` depois de join USING | A saída do join USING usa qualificadores internos; `drop(b.v)` com coluna homônima dá "ambiguous" (Spark remove a do lado direito). |
+| P3 | Join USING aninhado | `a.join(b,'k').join(c,'k')` com coluna não-chave repetida (`v` em a, b e c) dá "Ambiguous reference"; `y.*` depois de `join(..., 'k')` não traz a chave. |
 | P3 | Nomes de arquivo em object storage | Saída em S3/GCS/ABFS mantém os nomes do DataFusion (`<id>_<n>.parquet`) e não grava `_SUCCESS`; local já usa `part-NNNNN-<uuid>-c000`. |
 | P2 | Python distribuído | `mapInPandas`/`mapInArrow`/`applyInPandas`/RDD Python rodam em subprocesso no servidor Connect, não nos workers. |
 | P2 | ML | 40 `collect().await` em `ml_command.rs`: treino e parte dos transforms coletam no driver. 163 registros `partial_native_rust`. |
@@ -65,6 +65,7 @@ Todos conferidos com probes contra o Spark 4.3.0 (mesma saída por micro-batch):
 - Escrita com failover de master: saída local passa por `_temporary/<uuid>` e só entra no destino com o job inteiro concluído (como o protocolo de commit do Spark; append que falha não deixa arquivo parcial, igual ao Spark). Escrita que não alcançou o scheduler vai para o novo líder; escrita cortada no meio pela queda do líder roda de novo num staging novo. Conferido com dois masters e `kill -9` no líder durante a escrita: linhas certas, sem duplicata, sem `_temporary` sobrando, e a escrita seguinte na mesma sessão funciona. Object storage usa o mesmo staging (`_temporary/<uuid>/` promovido com rename); conferido com MinIO: append que falha não deixa nada visível nem `_temporary`.
 - `partitionBy` com todas as colunas: `[ALL_PARTITION_COLUMNS_NOT_ALLOWED]` como `AnalysisException`, igual ao Spark (antes, erro interno do Arrow).
 - `assert_true`: mensagem, nome de coluna e `SQLSTATE: P0001` iguais ao Spark (`'(id < 1)' is not true!`); `raise_error` ganhou o sufixo SQLSTATE.
+- Join USING: cada lado mantém um nome ligado ao plan id (ou o `alias()` do usuário). `drop(b.v)`, `drop(a.v)`, `select(b.v, a.v)`, `where(b.v.isNull())` e `x.v`/`y.v` com alias batem com o Spark. `drop(b.k)` da chave escondida é no-op, como no Spark. `select(b.k)` em inner lê a chave de saída.
 - `spark_partition_id()` em cluster: o nó lógico e o físico entram nos codecs do cluster (antes "LogicalExtensionCodec is not provided") e mantêm o número global da partição; resultado igual ao Spark.
 
 ## Benchmark (release, mediana de 3, segundos)

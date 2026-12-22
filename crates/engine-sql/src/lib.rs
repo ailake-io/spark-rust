@@ -17822,6 +17822,11 @@ pub struct NativeSession {
     avro_datetime_rebase_mode_in_read: Arc<RwLock<AvroDatetimeRebaseMode>>,
     /// Connect plan id -> private alias of a join side (freed with the session).
     join_side_aliases: Arc<std::sync::Mutex<std::collections::HashMap<i64, String>>>,
+    /// USING-join keys of a side that are not in the join output, by
+    /// (side alias, lowercase name): the qualifier of the output key that
+    /// holds the same values (`None`: unqualified).
+    join_key_redirects:
+        Arc<std::sync::Mutex<std::collections::HashMap<(String, String), Option<String>>>>,
     /// Connect plan id -> planned `WithRelations` reference (DataFrame subqueries).
     subquery_plans: Arc<
         std::sync::Mutex<std::collections::HashMap<i64, Arc<datafusion::logical_expr::LogicalPlan>>>,
@@ -17927,6 +17932,32 @@ impl NativeSession {
                 plans.clear();
             }
             plans.insert(plan_id, Arc::new(plan));
+        }
+    }
+
+    /// Where `side.name` of a USING join resolves when that key is not in the
+    /// output (see `join_key_redirects`).
+    pub fn join_key_redirect(&self, side: &str, name: &str) -> Option<Option<String>> {
+        self.join_key_redirects
+            .lock()
+            .ok()?
+            .get(&(side.to_owned(), name.to_ascii_lowercase()))
+            .cloned()
+    }
+
+    /// Forget the redirects of `side` (a new join of that side replans them).
+    pub fn clear_join_key_redirects(&self, side: &str) {
+        if let Ok(mut redirects) = self.join_key_redirects.lock() {
+            redirects.retain(|(alias, _), _| alias != side);
+        }
+    }
+
+    pub fn register_join_key_redirect(&self, side: &str, name: &str, target: Option<String>) {
+        if let Ok(mut redirects) = self.join_key_redirects.lock() {
+            if redirects.len() >= 10_000 {
+                redirects.clear();
+            }
+            redirects.insert((side.to_owned(), name.to_ascii_lowercase()), target);
         }
     }
 
@@ -19127,6 +19158,7 @@ impl NativeSession {
         drop_shadowed_aliases(&context);
         Self {
             join_side_aliases: Default::default(),
+            join_key_redirects: Default::default(),
             subquery_plans: Default::default(),
             context,
             case_sensitive,

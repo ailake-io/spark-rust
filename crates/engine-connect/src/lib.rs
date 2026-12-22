@@ -11294,6 +11294,9 @@ impl ConnectSession {
                         .input
                         .as_ref()
                         .ok_or_else(|| ConnectError::UnsupportedPlan("Drop has no input".into()))?;
+                    // Planning the input registers the join side names
+                    // `drop(df.col)` resolves to.
+                    let query = self.plan_relation(input).await?;
                     let mut expression_columns = Vec::with_capacity(drop.columns.len());
                     for expression in &drop.columns {
                         match expression.expr_type.as_ref() {
@@ -11312,7 +11315,6 @@ impl ConnectSession {
                             }
                         }
                     }
-                    let query = self.plan_relation(input).await?;
                     let case_sensitive = self
                         .sql
                         .get_spark_config("spark.sql.caseSensitive")
@@ -11335,9 +11337,19 @@ impl ConnectSession {
                     for (name, side) in expression_columns {
                         // `drop(df1.x)` after a join: only that side's `x`.
                         if let Some(side) = side {
-                            let column = datafusion::common::Column::new(Some(side), name.clone());
+                            let column =
+                                datafusion::common::Column::new(Some(side.clone()), name.clone());
                             if query.schema().has_column(&column) {
                                 qualified_drops.push(column);
+                                continue;
+                            }
+                            // That side's column is not in the output (a
+                            // USING key from the other side): Spark ignores it.
+                            let side_in_output = query
+                                .schema()
+                                .iter()
+                                .any(|(qualifier, _)| qualifier.is_some_and(|q| q.table() == side));
+                            if side_in_output {
                                 continue;
                             }
                         }
@@ -12637,16 +12649,43 @@ impl ConnectSession {
                             }
                         })
                         .collect::<Vec<_>>();
-                    const LEFT_JOIN_ALIAS: &str = "__spark_connect_join_left";
-                    const RIGHT_JOIN_ALIAS: &str = "__spark_connect_join_right";
+                    // Each side keeps a name `df.col` resolves to: the
+                    // user's `alias()`, else one derived from its plan id.
+                    let side_alias = |relation: &proto::Relation, side: &str| {
+                        if let Some(proto::relation::RelType::SubqueryAlias(alias)) =
+                            &relation.rel_type
+                        {
+                            return alias.alias.clone();
+                        }
+                        let plan_id = relation.common.as_ref().and_then(|c| c.plan_id);
+                        format!(
+                            "__spark_connect_join_{side}{}",
+                            plan_id.map_or_else(|| "x".to_owned(), |id| id.to_string())
+                        )
+                    };
+                    let left_alias = side_alias(left_relation, "left");
+                    let mut right_alias = side_alias(right_relation, "right");
+                    if right_alias == left_alias {
+                        right_alias = format!("__spark_connect_join_right_{right_alias}");
+                    }
+                    for (relation, alias) in
+                        [(left_relation, &left_alias), (right_relation, &right_alias)]
+                    {
+                        if let Some(plan_id) = relation.common.as_ref().and_then(|c| c.plan_id) {
+                            self.sql.register_join_side_alias(plan_id, alias.clone());
+                        }
+                        self.sql.clear_join_key_redirects(alias);
+                    }
+                    let (left_join_alias, right_join_alias) =
+                        (left_alias.as_str(), right_alias.as_str());
                     let left_for_join = left
                         .select(left_join_projection)
                         .map_err(ConnectError::Sql)?
-                        .alias(LEFT_JOIN_ALIAS)?;
+                        .alias(left_join_alias)?;
                     let right_for_join = right
                         .select(right_join_projection)
                         .map_err(ConnectError::Sql)?
-                        .alias(RIGHT_JOIN_ALIAS)?;
+                        .alias(right_join_alias)?;
                     let left_key_refs = join_key_names
                         .iter()
                         .map(String::as_str)
@@ -12683,32 +12722,48 @@ impl ConnectSession {
                         left_keys.iter().zip(&right_keys).enumerate()
                     {
                         let join_key_name = &join_key_names[index];
-                        let left_key = qualified_column(LEFT_JOIN_ALIAS, join_key_name);
-                        let right_key = qualified_column(RIGHT_JOIN_ALIAS, join_key_name);
-                        let output_key = match join.join_type {
-                            2 => scalar_functions::coalesce(vec![left_key, right_key]),
-                            4 => right_key,
-                            _ => left_key,
+                        let left_key = qualified_column(left_join_alias, join_key_name);
+                        let right_key = qualified_column(right_join_alias, join_key_name);
+                        // Spark's key is the left side's attribute (the
+                        // right's for a right join, a new one for a full
+                        // join): `df.k` of that side resolves to it.
+                        let (output_key, key_side) = match join.join_type {
+                            2 => (scalar_functions::coalesce(vec![left_key, right_key]), None),
+                            4 => (right_key, Some(right_join_alias)),
+                            _ => (left_key, Some(left_join_alias)),
                         };
                         let output_name = left_schema
                             .field_with_name(left_name)
                             .map_err(|error| ConnectError::UnsupportedPlan(error.to_string()))?
                             .name()
                             .clone();
-                        projection.push(output_key.alias(output_name));
+                        // In an inner join both keys hold the same values,
+                        // so the other side's key reads the output key.
+                        if join.join_type == 1 {
+                            let hidden_name = &right_keys[index];
+                            self.sql.register_join_key_redirect(
+                                right_join_alias,
+                                hidden_name,
+                                Some(left_join_alias.to_owned()),
+                            );
+                        }
+                        projection.push(match key_side {
+                            Some(side) => output_key.alias_qualified(Some(side), output_name),
+                            None => output_key.alias(output_name),
+                        });
                     }
                     projection.extend(
                         left_names
                             .iter()
                             .filter(|name| !left_using_names.contains(name.as_str()))
-                            .map(|name| qualified_column(LEFT_JOIN_ALIAS, name)),
+                            .map(|name| qualified_column(left_join_alias, name)),
                     );
                     if !left_only_join {
                         projection.extend(
                             right_names
                                 .iter()
                                 .filter(|name| !right_using_names.contains(name.as_str()))
-                                .map(|name| qualified_column(RIGHT_JOIN_ALIAS, name)),
+                                .map(|name| qualified_column(right_join_alias, name)),
                         );
                     }
                     joined.select(projection).map_err(ConnectError::Sql)
@@ -18589,8 +18644,12 @@ fn connect_expression(
                     .plan_id
                     .and_then(|plan_id| session.join_side_alias(plan_id))
                 {
+                    let qualifier = match session.join_key_redirect(&alias, &column.name) {
+                        Some(target) => target,
+                        None => Some(alias),
+                    };
                     return Ok(Expr::Column(datafusion::common::Column::new(
-                        Some(alias),
+                        qualifier,
                         column.name,
                     )));
                 }
