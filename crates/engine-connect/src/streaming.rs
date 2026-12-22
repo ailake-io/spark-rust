@@ -1354,17 +1354,29 @@ fn validate_update_mode(
     sink_format: &str,
     foreach: bool,
 ) -> Result<(), ConnectError> {
-    let (watermark, dedup) = extract_plan_specs(input);
+    let (_, dedup) = extract_plan_specs(input);
+    if let Ok(Some(AppendAggregateSpec {
+        window:
+            Some(WindowSpec {
+                kind: WindowKind::Session { .. },
+                ..
+            }),
+        ..
+    })) = append_aggregate_watermark(input, "memory")
+    {
+        return Err(ConnectError::UnsupportedPlan(
+            "[STREAMING_OUTPUT_MODE.UNSUPPORTED_OPERATION] Invalid streaming output mode: update. This output mode is not supported for session window streaming aggregations on streaming DataFrames/DataSets. SQLSTATE: 42KDE".into(),
+        ));
+    }
     if sink_format.eq_ignore_ascii_case("memory")
         && !foreach
         && supports_update_aggregate(input)
-        && watermark.is_none()
         && dedup.is_none()
     {
         Ok(())
     } else {
         Err(ConnectError::UnsupportedPlan(
-            "streaming update mode currently requires a direct unwatermarked GROUPBY aggregate (no nested or post-aggregate plans) and the memory sink".into(),
+            "streaming update mode currently requires a direct GROUPBY aggregate without deduplication (no nested or post-aggregate plans) and the memory sink".into(),
         ))
     }
 }
@@ -2307,6 +2319,15 @@ async fn run_streaming_loop(
         } else {
             None
         };
+        // Update mode over an event-time key (raw or window): late rows are
+        // dropped and finalized groups leave the state, as in append.
+        let update_watermark = if update_snapshot_mode {
+            append_aggregate_watermark(&input_relation, "memory")
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         loop {
             if handle.stopped.load(Ordering::SeqCst) {
                 break;
@@ -2373,13 +2394,26 @@ async fn run_streaming_loop(
                     // Previously finalized event keys must never be reopened,
                     // including events exactly equal to the watermark.
                     spec.drop_late(new_batches, filtering_watermark_ms)?
+                } else if let Some(spec) = &update_watermark {
+                    spec.drop_late(new_batches, filtering_watermark_ms)?
                 } else {
+                    // Only a stateful operator keyed by event time drops late
+                    // rows: deduplication on the event time (or within the
+                    // watermark). Stateless queries, complete mode and other
+                    // keys keep them.
+                    let drops_late = dedup.as_ref().is_some_and(|dedup| {
+                        dedup.within_watermark
+                            || dedup.all_columns
+                            || watermark.as_ref().is_some_and(|watermark| {
+                                dedup.columns.contains(&watermark.event_time_col)
+                            })
+                    });
                     apply_watermark_dedup(
                         new_batches,
                         watermark.as_ref(),
                         dedup.as_ref(),
                         &mut dedup_state,
-                        filtering_watermark_ms,
+                        filtering_watermark_ms.filter(|_| drops_late),
                         checkpoint_watermark_ms,
                     )?
                 };
@@ -2474,18 +2508,49 @@ async fn run_streaming_loop(
                     } else {
                         0
                     };
-                    let touched_output = if update_snapshot_mode && group_columns != 0 {
-                        execute_remainder(&session, &touched_relation, filtered.clone()).await?
+                    let output = if let Some(spec) = &update_watermark {
+                        // State rows carry their window; finalized groups are
+                        // evicted after the trigger's updates are emitted.
+                        let touched_output =
+                            execute_append_aggregate(&session, &touched_relation, filtered.clone(), spec)
+                                .await?;
+                        accumulated_rows.extend(filtered.clone());
+                        let output = execute_append_aggregate(
+                            &session,
+                            &input_relation,
+                            accumulated_rows.clone(),
+                            spec,
+                        )
+                        .await?;
+                        let finalization_watermark = if idle {
+                            checkpoint_watermark_ms
+                        } else {
+                            filtering_watermark_ms
+                        };
+                        accumulated_rows = spec
+                            .finalize(
+                                &session,
+                                std::mem::take(&mut accumulated_rows),
+                                finalization_watermark,
+                            )
+                            .await?
+                            .1;
+                        update_rows(output, &touched_output, group_columns)?
                     } else {
-                        Vec::new()
+                        let touched_output = if update_snapshot_mode && group_columns != 0 {
+                            execute_remainder(&session, &touched_relation, filtered.clone()).await?
+                        } else {
+                            Vec::new()
+                        };
+                        accumulated_rows.extend(filtered.clone());
+                        let exec_batches = accumulated_rows.clone();
+                        let mut output =
+                            execute_remainder(&session, &input_relation, exec_batches).await?;
+                        if update_snapshot_mode && group_columns != 0 {
+                            output = update_rows(output, &touched_output, group_columns)?;
+                        }
+                        output
                     };
-                    accumulated_rows.extend(filtered.clone());
-                    let exec_batches = accumulated_rows.clone();
-                    let mut output =
-                        execute_remainder(&session, &input_relation, exec_batches).await?;
-                    if update_snapshot_mode && group_columns != 0 {
-                        output = update_rows(output, &touched_output, group_columns)?;
-                    }
                     write_sink(
                         &session,
                         &sink_format,
@@ -2731,7 +2796,8 @@ fn apply_watermark_dedup(
         for row in 0..batch.num_rows() {
             let event_time = event_times[row];
             if let (Some(wm), Some(et)) = (filtering_watermark_micros, event_time) {
-                if et < wm {
+                // Spark drops events at or before the watermark.
+                if et <= wm {
                     continue;
                 }
             }
@@ -4835,7 +4901,8 @@ mod checkpoint_tests {
             .as_any()
             .downcast_ref::<datafusion::arrow::array::TimestampMillisecondArray>()
             .unwrap();
-        assert_eq!(timestamps.values(), &[5_000, 6_000]);
+        // Spark drops events at the watermark too (Spark 4.3.0 probe).
+        assert_eq!(timestamps.values(), &[6_000]);
 
         let schema = Arc::new(Schema::new(vec![
             Field::new(
