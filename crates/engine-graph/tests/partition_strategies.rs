@@ -106,19 +106,22 @@ fn graph_and_edge_rdd_move_each_edge_to_the_reference_partition() {
 }
 
 #[test]
-fn corrected_1d_formula_and_invalid_assignment_are_explicit() {
+fn corrected_1d_formula_and_hash_partition_bucket_are_explicit() {
     // The previous 48271/mod-Int.MaxValue formula returned 1 here; Spark returns 2.
     assert_eq!(PartitionStrategy::EdgePartition1D.edge_partition(1, 5), 2);
     let graph =
         Graph::try_new([(i64::MIN, ()), (0, ())], vec![Edge::new(i64::MIN, 0, ())]).unwrap();
-    assert!(matches!(
-        graph.partition_by(PartitionStrategy::EdgePartition1D, 3),
-        Err(GraphError::InvalidPartitionAssignment { index: -2 })
-    ));
-    assert!(matches!(
-        EdgeRDD::from_graph(&graph, 3),
-        Err(GraphError::InvalidPartitionAssignment { index: -2 })
-    ));
+    assert_eq!(
+        PartitionStrategy::EdgePartition1D.get_partition(i64::MIN, 0, 3),
+        -2
+    );
+    let partitioned = graph
+        .partition_by(PartitionStrategy::EdgePartition1D, 3)
+        .unwrap();
+    assert_eq!(partitioned.partition(1).edges().len(), 1);
+    let edge_rdd = EdgeRDD::from_partitioned(&partitioned);
+    let from_graph = EdgeRDD::from_graph(&graph, 3).unwrap();
+    assert_eq!(from_graph.partitions(), edge_rdd.partitions());
     assert!(matches!(
         graph.partition_by(PartitionStrategy::EdgePartition1D, 0),
         Err(GraphError::InvalidPartitionCount)
@@ -127,4 +130,96 @@ fn corrected_1d_formula_and_invalid_assignment_are_explicit() {
         graph.partition_by(PartitionStrategy::EdgePartition1D, i32::MAX as usize + 1),
         Err(GraphError::InvalidPartitionCount)
     ));
+}
+
+#[test]
+fn signed_strategy_indices_are_normalized_like_spark_hash_partitioner() {
+    let reference: serde_json::Value = serde_json::from_str(include_str!(
+        "fixtures/partition_strategy_hash_buckets_4_3_0.json"
+    ))
+    .unwrap();
+    let pairs = [
+        (i64::MIN, 0),
+        (i64::MIN, 1),
+        (0, i64::MIN),
+        (i64::MIN, i64::MAX),
+        (i64::MAX, i64::MIN),
+        (-1, i64::MIN),
+        (i64::MIN, -1),
+        (1, i64::MAX),
+        (i64::MAX, 1),
+        (0, 1),
+        (1, 0),
+    ];
+    let graph = Graph::from_edges(
+        pairs
+            .into_iter()
+            .enumerate()
+            .map(|(tag, (src_id, dst_id))| Edge::new(src_id, dst_id, tag))
+            .collect(),
+        (),
+    );
+
+    for name in [
+        "EdgePartition1D",
+        "EdgePartition2D",
+        "RandomVertexCut",
+        "CanonicalRandomVertexCut",
+    ] {
+        for row in reference[name].as_array().unwrap() {
+            let num_partitions = row["partitions"].as_u64().unwrap() as usize;
+            let mut expected: Vec<_> = row["edges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|edge| {
+                    (
+                        edge[0].as_i64().unwrap() as usize,
+                        edge[1].as_i64().unwrap(),
+                        edge[2].as_i64().unwrap(),
+                        edge[3].as_u64().unwrap() as usize,
+                    )
+                })
+                .collect();
+            expected.sort();
+
+            let partitioned = graph.partition_by(strategy(name), num_partitions).unwrap();
+            let mut actual: Vec<_> = partitioned
+                .partitions()
+                .iter()
+                .enumerate()
+                .flat_map(|(partition_id, partition)| {
+                    partition
+                        .edges()
+                        .iter()
+                        .map(move |edge| (partition_id, edge.src_id, edge.dst_id, edge.attr))
+                })
+                .collect();
+            actual.sort();
+            assert_eq!(actual, expected, "{name}, n={num_partitions}");
+
+            let edge_rdd = EdgeRDD::from_partitioned(&partitioned);
+            for (partition_id, partition) in partitioned.partitions().iter().enumerate() {
+                assert_eq!(edge_rdd.partitions()[partition_id], partition.edges());
+            }
+            if name == "EdgePartition1D" {
+                let rebuilt = EdgeRDD::from_graph(&graph, num_partitions).unwrap();
+                let mut rebuilt_rows: Vec<_> = rebuilt
+                    .partitions()
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(partition_id, edges)| {
+                        edges
+                            .iter()
+                            .map(move |edge| (partition_id, edge.src_id, edge.dst_id, edge.attr))
+                    })
+                    .collect();
+                rebuilt_rows.sort();
+                assert_eq!(
+                    rebuilt_rows, expected,
+                    "EdgeRDD::from_graph {name}, n={num_partitions}"
+                );
+            }
+        }
+    }
 }

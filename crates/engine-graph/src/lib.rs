@@ -227,11 +227,15 @@ fn checked_edge_partition(
     dst: VertexId,
     partitions: usize,
 ) -> Result<usize, GraphError> {
+    if partitions == 0 || partitions > i32::MAX as usize {
+        return Err(GraphError::InvalidPartitionCount);
+    }
     let index = strategy.get_partition(src, dst, partitions);
-    usize::try_from(index)
-        .ok()
-        .filter(|index| *index < partitions)
-        .ok_or(GraphError::InvalidPartitionAssignment { index })
+    // GraphImpl.partitionBy routes this signed strategy result through a
+    // Spark HashPartitioner, which applies Utils.nonNegativeMod to its Int
+    // key. Long overflow can make getPartition negative, but it still maps to
+    // a valid bucket instead of being rejected.
+    Ok(index.rem_euclid(partitions as i32) as usize)
 }
 
 /// One edge partition of a vertex-cut graph: edges assigned to this
