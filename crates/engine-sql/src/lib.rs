@@ -11481,6 +11481,56 @@ pub fn user_error_message(error: &DataFusionError) -> String {
             "[UNRESOLVED_ROUTINE] Cannot resolve routine `{name}` on search path [`system`.`builtin`, `system`.`session`, `spark_catalog`.`default`]. SQLSTATE: 42883"
         );
     }
+    let not_found = match error.find_root() {
+        DataFusionError::SchemaError(schema_error, _) => match schema_error.as_ref() {
+            datafusion::common::SchemaError::FieldNotFound {
+                field,
+                valid_fields,
+            } => Some((field, valid_fields)),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some((field, valid_fields)) = not_found {
+        let quote = |relation: Option<&datafusion::common::TableReference>, name: &str| {
+            let mut parts: Vec<String> = relation
+                .map(|r| r.to_vec().into_iter().map(|p| format!("`{p}`")).collect())
+                .unwrap_or_default();
+            parts.push(format!("`{name}`"));
+            parts.join(".")
+        };
+        let qualified = field.relation.is_some();
+        let shown = quote(field.relation.as_ref(), &field.name);
+        // Spark suggests up to five visible columns, closest names first.
+        let mut candidates: Vec<String> = Vec::new();
+        for column in valid_fields {
+            let candidate = if qualified {
+                quote(column.relation.as_ref(), &column.name)
+            } else {
+                quote(None, &column.name)
+            };
+            if !column.name.starts_with("__") && !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+        if candidates.is_empty() {
+            return format!(
+                "[UNRESOLVED_COLUMN.WITHOUT_SUGGESTION] A column, variable, or function parameter with name {shown} cannot be resolved. SQLSTATE: 42703"
+            );
+        }
+        let plain = |s: &str| s.replace('`', "");
+        candidates.sort_by_key(|candidate| {
+            datafusion::common::utils::datafusion_strsim::levenshtein(
+                &plain(candidate),
+                &plain(&shown),
+            )
+        });
+        candidates.truncate(5);
+        return format!(
+            "[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column, variable, or function parameter with name {shown} cannot be resolved. Did you mean one of the following? [{}]. SQLSTATE: 42703",
+            candidates.join(", ")
+        );
+    }
     if let Some(name) = between(&text, "No field named ", ".") {
         let name = name.trim_matches('"');
         return format!(

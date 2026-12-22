@@ -129,3 +129,4 @@ As pendências deste relatório são o ponto de partida documentado; nenhuma ale
 - Pendência: cliente Python 3.14 às vezes espera ~60 s ao sair sem `spark.stop()` contra o nosso servidor (corrida no finalizador do grpc; RPCs completam OK). A investigar.
 - ORC: escritor nativo grava DECIMAL (cópia `vendor/orc-rust` com encoder DECIMAL; Spark lê de volta igual) e leitura de diretório unifica nulabilidade entre arquivos (ORC DECIMAL do Spark agora lê). Tipos aninhados (struct/array/map) no escritor ORC seguem pendentes.
 - Nomes: intervalo com faixa (`INTERVAL '1 02' DAY TO HOUR`).
+- Erro de coluna não resolvida: `UNRESOLVED_COLUMN.WITH_SUGGESTION` com até 5 sugestões por distância de edição (qualificadas quando o nome é qualificado), como no Spark; `WITHOUT_SUGGESTION` só sem colunas visíveis. Falta só o sufixo de posição (`line 1 pos 7`).
