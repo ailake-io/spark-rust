@@ -11,3 +11,8 @@ A suíte completa `engine-graph` passou **40 testes, zero falhas e zero ignorado
 O oráculo, fixture e teste estão em `crates/engine-graph/tests`; logs e resumo ficam em `target/project_audit/2026-12-21-graph-triangle-count/`. Após o teste, `du -sb target` mediu **149,54 GB**. Durante o fechamento, o target compartilhado voltou a crescer; a última medida foi **150.28 GB**, acima da cota de 150 GB, enquanto havia compilação Rust ativa do Claude. A limpeza dos artefatos compartilhados fica para depois que os compiladores terminarem. O container próprio terminou e foi removido.
 
 A verificação não prova equivalência universal nem desempenho em grafos grandes. Execução GraphX distribuída, scheduler, shuffle, mensagens entre executores e recuperação continuam pendentes. Em produção o cálculo continua em Rust; a JVM foi usada somente como oráculo. Os arquivos ORC/SQL do Claude foram preservados.
+
+
+## Reteste em 2026-12-22
+
+A suíte completa `engine-graph` voltou a passar, agora com 104 testes, zero falhas e zero ignorados. O teste diferencial de 11 grafos segue incluído. O CSV principal e o inventário foram corrigidos: o resumo da linha ainda marcava a comparação como pendente apesar do relatório e fixture já existentes. Nenhuma mudança de produção foi necessária.
