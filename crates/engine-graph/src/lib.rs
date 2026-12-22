@@ -138,6 +138,10 @@ pub struct Graph<V, E> {
     /// Local checkpoint file paths shared by clones, matching the fact that
     /// Spark Graph clones can share checkpointed vertex and edge RDDs.
     checkpoint_files: std::sync::Arc<std::sync::Mutex<Option<Vec<std::path::PathBuf>>>>,
+    /// Vertex HashPartitioner count when the graph was built from an
+    /// explicitly partitioned local graph. Ordinary flat constructors do not
+    /// infer an RDD partitioner from their in-memory collections.
+    vertex_num_partitions: Option<usize>,
 }
 
 impl<V: PartialEq, E: PartialEq> PartialEq for Graph<V, E> {
@@ -146,6 +150,7 @@ impl<V: PartialEq, E: PartialEq> PartialEq for Graph<V, E> {
             && self.edges == other.edges
             && cache_flag_value(&self.vertices_cached) == cache_flag_value(&other.vertices_cached)
             && cache_flag_value(&self.edges_cached) == cache_flag_value(&other.edges_cached)
+            && self.vertex_num_partitions == other.vertex_num_partitions
     }
 }
 
@@ -675,6 +680,7 @@ impl<V, E> Graph<V, E> {
             vertices_cached: cache_flag(true),
             edges_cached: cache_flag(true),
             checkpoint_files: Default::default(),
+            vertex_num_partitions: None,
         }
     }
 
@@ -720,6 +726,34 @@ impl<V, E> Graph<V, E> {
             vertices_cached: cache_flag(true),
             edges_cached: cache_flag(true),
             checkpoint_files: Default::default(),
+            vertex_num_partitions: None,
+        }
+    }
+
+    /// Reassembles a flat graph from an explicitly partitioned local graph.
+    /// The local edge-partition count becomes the known vertex partition
+    /// count; this does not recreate a Spark RDD partitioner or routing table.
+    pub fn from_partitioned(partitioned: &PartitionedGraph<V, E>) -> Self
+    where
+        V: Clone + 'static,
+        E: Clone,
+    {
+        let vertices = VertexRDD::from_partitioned(partitioned)
+            .collect()
+            .into_iter()
+            .collect();
+        let edges = partitioned
+            .partitions()
+            .iter()
+            .flat_map(|partition| partition.edges().iter().cloned())
+            .collect();
+        Self {
+            vertices,
+            edges,
+            vertices_cached: cache_flag(false),
+            edges_cached: cache_flag(false),
+            checkpoint_files: Default::default(),
+            vertex_num_partitions: Some(partitioned.num_partitions()),
         }
     }
 
@@ -748,6 +782,7 @@ impl<V, E> Graph<V, E> {
             vertices_cached: cache_flag(false),
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
+            vertex_num_partitions: None,
         })
     }
 
@@ -1001,6 +1036,7 @@ impl<V, E> Graph<V, E> {
             vertices_cached: cache_flag(true),
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
+            vertex_num_partitions: self.vertex_num_partitions,
         }
     }
 
@@ -1023,6 +1059,7 @@ impl<V, E> Graph<V, E> {
             vertices_cached: cache_flag(true),
             edges_cached: cache_flag(true),
             checkpoint_files: Default::default(),
+            vertex_num_partitions: self.vertex_num_partitions,
         }
     }
 
@@ -1042,6 +1079,7 @@ impl<V, E> Graph<V, E> {
             vertices_cached: std::sync::Arc::clone(&self.vertices_cached),
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
+            vertex_num_partitions: self.vertex_num_partitions,
         }
     }
 
@@ -1062,6 +1100,7 @@ impl<V, E> Graph<V, E> {
             vertices_cached: std::sync::Arc::clone(&self.vertices_cached),
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
+            vertex_num_partitions: self.vertex_num_partitions,
         }
     }
 
@@ -1101,6 +1140,7 @@ impl<V, E> Graph<V, E> {
             vertices_cached: std::sync::Arc::clone(&self.vertices_cached),
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
+            vertex_num_partitions: self.vertex_num_partitions,
         }
     }
 
@@ -1217,6 +1257,7 @@ impl<V, E> Graph<V, E> {
             vertices_cached: std::sync::Arc::clone(&self.vertices_cached),
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
+            vertex_num_partitions: self.vertex_num_partitions,
         }
     }
 
@@ -1261,6 +1302,7 @@ impl<V, E> Graph<V, E> {
             vertices_cached: cache_flag(true),
             edges_cached: cache_flag(true),
             checkpoint_files: Default::default(),
+            vertex_num_partitions: self.vertex_num_partitions,
         }
     }
 
@@ -1301,6 +1343,7 @@ impl<V, E> Graph<V, E> {
             vertices_cached: std::sync::Arc::clone(&self.vertices_cached),
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
+            vertex_num_partitions: self.vertex_num_partitions,
         }
     }
 
@@ -1325,6 +1368,7 @@ impl<V, E> Graph<V, E> {
             vertices_cached: cache_flag(true),
             edges_cached: cache_flag(true),
             checkpoint_files: Default::default(),
+            vertex_num_partitions: self.vertex_num_partitions,
         }
     }
 
@@ -1344,6 +1388,7 @@ impl<V, E> Graph<V, E> {
             vertices_cached: cache_flag(false),
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
+            vertex_num_partitions: self.vertex_num_partitions,
         }
     }
 
@@ -1389,6 +1434,7 @@ impl<V, E> Graph<V, E> {
             vertices_cached: cache_flag(false),
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
+            vertex_num_partitions: self.vertex_num_partitions,
         }
     }
 
@@ -1478,6 +1524,7 @@ impl<V, E> Graph<V, E> {
             vertices_cached: cache_flag(false),
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
+            vertex_num_partitions: self.vertex_num_partitions,
         }
     }
 
@@ -1526,7 +1573,9 @@ impl<V, E> Graph<V, E> {
         Send: FnMut(VertexId, &V, VertexId, &V, &E) -> (Option<M>, Option<M>),
         Merge: FnMut(M, M) -> M,
     {
-        VertexRDD::from_map(self.aggregate_messages_map(send, merge))
+        let mut result = VertexRDD::from_map(self.aggregate_messages_map(send, merge));
+        result.num_partitions = self.vertex_num_partitions;
+        result
     }
 
     /// Eager map convenience for [`Graph::aggregate_messages`].
@@ -1576,7 +1625,10 @@ impl<V, E> Graph<V, E> {
         Send: FnMut(EdgeTripletView<'_, V, E>) -> (Option<M>, Option<M>),
         Merge: FnMut(M, M) -> M,
     {
-        VertexRDD::from_map(self.aggregate_messages_with_fields_map(fields, send, merge))
+        let mut result =
+            VertexRDD::from_map(self.aggregate_messages_with_fields_map(fields, send, merge));
+        result.num_partitions = self.vertex_num_partitions;
+        result
     }
 
     /// Eager map convenience for [`Graph::aggregate_messages_with_fields`].
@@ -1676,6 +1728,7 @@ impl<V, E> Graph<V, E> {
             vertices_cached: cache_flag(false),
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
+            vertex_num_partitions: self.vertex_num_partitions,
         })
     }
 
@@ -1782,6 +1835,7 @@ impl<V, E> Graph<V, E> {
             vertices_cached: cache_flag(false),
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
+            vertex_num_partitions: self.vertex_num_partitions,
         })
     }
 
@@ -1835,6 +1889,7 @@ impl<V, E> Graph<V, E> {
             vertices_cached: cache_flag(false),
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
+            vertex_num_partitions: self.vertex_num_partitions,
         })
     }
 
@@ -1938,6 +1993,7 @@ impl<V, E> Graph<V, E> {
             vertices_cached: cache_flag(false),
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
+            vertex_num_partitions: self.vertex_num_partitions,
         })
     }
 
@@ -1989,6 +2045,7 @@ impl<V, E> Graph<V, E> {
             vertices_cached: cache_flag(false),
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
+            vertex_num_partitions: self.vertex_num_partitions,
         })
     }
 
@@ -2128,6 +2185,7 @@ impl<V, E> Graph<V, E> {
             vertices_cached: cache_flag(false),
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
+            vertex_num_partitions: self.vertex_num_partitions,
         })
     }
 
@@ -2186,6 +2244,7 @@ impl<V, E> Graph<V, E> {
             vertices_cached: cache_flag(false),
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
+            vertex_num_partitions: self.vertex_num_partitions,
         })
     }
 
@@ -2233,6 +2292,7 @@ impl<V, E> Graph<V, E> {
             vertices_cached: cache_flag(false),
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
+            vertex_num_partitions: self.vertex_num_partitions,
         }
     }
 
@@ -2438,6 +2498,7 @@ impl<V, E: Clone> Graph<V, E> {
             vertices_cached: cache_flag(false),
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
+            vertex_num_partitions: self.vertex_num_partitions,
         }
     }
 }
@@ -3601,6 +3662,7 @@ impl<V, E> Graph<V, E> {
         V: Clone + 'static,
     {
         let mut rdd = VertexRDD::from_map(self.vertices.clone());
+        rdd.num_partitions = self.vertex_num_partitions;
         rdd.lineage = vec!["Graph.vertexRDD".to_string()];
         rdd
     }

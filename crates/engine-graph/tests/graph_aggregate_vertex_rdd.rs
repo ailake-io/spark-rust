@@ -1,4 +1,4 @@
-use engine_graph::{Edge, Graph, TripletFields, VertexRDD};
+use engine_graph::{Edge, Graph, PartitionStrategy, TripletFields, VertexRDD};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -72,4 +72,31 @@ fn aggregate_messages_returns_vertex_rdd_matching_spark_values() {
         |left, right| left + right,
     );
     assert_eq!(map, expected("sent"));
+}
+
+#[test]
+fn graph_from_partitioned_preserves_vertex_partition_count_in_rdd_outputs() {
+    let partitioned = graph()
+        .partition_by(PartitionStrategy::RandomVertexCut, 2)
+        .unwrap();
+    let partitioned_graph = Graph::from_partitioned(&partitioned);
+    assert_eq!(partitioned_graph.vertex_rdd().num_partitions(), Some(2));
+
+    let messages = partitioned_graph.aggregate_messages(
+        |_, _, _, _, attr| (Some(*attr), Some(*attr * 10)),
+        |left, right| left + right,
+    );
+    assert_eq!(
+        messages.collect().into_iter().collect::<BTreeMap<_, _>>(),
+        expected("sent")
+    );
+    assert_eq!(messages.num_partitions(), Some(2));
+    assert!(messages.routing_table().is_none());
+
+    let mapped = partitioned_graph.map_vertices(|_, value| value + 1);
+    assert_eq!(mapped.vertex_rdd().num_partitions(), Some(2));
+    let mapped_edges = partitioned_graph.map_edges(|edge| edge.attr.to_string());
+    assert_eq!(mapped_edges.vertex_rdd().num_partitions(), Some(2));
+    let filtered = partitioned_graph.subgraph(|triplet| *triplet.edge_attr > 0, |_, _| true);
+    assert_eq!(filtered.vertex_rdd().num_partitions(), Some(2));
 }
