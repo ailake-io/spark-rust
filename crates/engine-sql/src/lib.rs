@@ -19964,6 +19964,20 @@ impl NativeSession {
         spark_object_store::delete_all(&self.context.runtime_env(), path).await
     }
 
+    /// Write one object (object stores replace an object atomically).
+    pub async fn object_store_put(&self, path: &str, bytes: Vec<u8>) -> Result<()> {
+        spark_object_store::put(&self.context.runtime_env(), path, bytes).await
+    }
+
+    /// One object's bytes, `None` when it does not exist.
+    pub async fn object_store_get(&self, path: &str, max_bytes: u64) -> Result<Option<Vec<u8>>> {
+        let runtime = self.context.runtime_env();
+        if !spark_object_store::is_object(&runtime, path).await? {
+            return Ok(None);
+        }
+        Ok(Some(spark_object_store::get_bytes(&runtime, path, max_bytes).await?.to_vec()))
+    }
+
     /// Whether `path` (local or object storage) holds a Delta `_delta_log`.
     pub async fn is_delta_table(&self, path: &str) -> Result<bool> {
         spark_delta::DeltaRoot::new(&self.context, path)?

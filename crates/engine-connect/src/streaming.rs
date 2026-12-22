@@ -170,7 +170,9 @@ struct RestoredCheckpoint {
 struct StreamingCheckpoint {
     // Keep the advisory OS lock alive for the entire query. Never unlink the
     // lock file: replacing its inode would permit another writer to lock it.
-    _lock: std::fs::File,
+    _lock: Option<std::fs::File>,
+    /// The state object of a checkpoint on object storage (`s3a://...`).
+    remote_state: Option<String>,
     directory: std::path::PathBuf,
     state_path: std::path::PathBuf,
     fingerprint: String,
@@ -178,6 +180,20 @@ struct StreamingCheckpoint {
 
 impl StreamingCheckpoint {
     fn new(location: &str, fingerprint: String) -> Result<Self, ConnectError> {
+        if engine_sql::is_object_store_path(location.trim()) {
+            // ponytail: object stores have no locks; like Spark, one writer
+            // per checkpointLocation is the caller's responsibility.
+            return Ok(Self {
+                _lock: None,
+                remote_state: Some(format!(
+                    "{}/_spark_rust_streaming_checkpoint.json",
+                    location.trim().trim_end_matches('/')
+                )),
+                directory: std::path::PathBuf::new(),
+                state_path: std::path::PathBuf::new(),
+                fingerprint,
+            });
+        }
         let path = local_checkpoint_path(location)?;
         std::fs::create_dir_all(&path).map_err(|error| {
             ConnectError::UnsupportedPlan(format!(
@@ -205,21 +221,34 @@ impl StreamingCheckpoint {
             ))
         })?;
         Ok(Self {
-            _lock: lock,
+            _lock: Some(lock),
+            remote_state: None,
             state_path: directory.join("_spark_rust_streaming_checkpoint.json"),
             directory,
             fingerprint,
         })
     }
 
+    /// Restores a local or object-storage checkpoint.
+    async fn restore_from_session(
+        &self,
+        session: &ConnectSession,
+        source: &mut SourceKind,
+    ) -> Result<RestoredCheckpoint, ConnectError> {
+        let Some(path) = &self.remote_state else {
+            return self.restore(source);
+        };
+        let bytes = session
+            .sql
+            .object_store_get(path, MAX_STREAMING_CHECKPOINT_BYTES)
+            .await
+            .map_err(|error| checkpoint_error(format!("cannot read {path}: {error}")))?;
+        self.restore_bytes(source, bytes)
+    }
+
     fn restore(&self, source: &mut SourceKind) -> Result<RestoredCheckpoint, ConnectError> {
         if !self.state_path.exists() {
-            return Ok(RestoredCheckpoint {
-                batch_id: 0,
-                dedup_state: HashMap::new(),
-                accumulated_rows: Vec::new(),
-                watermark_ms: None,
-            });
+            return self.restore_bytes(source, None);
         }
         let metadata = std::fs::metadata(&self.state_path).map_err(|error| {
             ConnectError::UnsupportedPlan(format!(
@@ -240,6 +269,22 @@ impl StreamingCheckpoint {
                 self.state_path.display()
             ))
         })?;
+        self.restore_bytes(source, Some(bytes))
+    }
+
+    fn restore_bytes(
+        &self,
+        source: &mut SourceKind,
+        bytes: Option<Vec<u8>>,
+    ) -> Result<RestoredCheckpoint, ConnectError> {
+        let Some(bytes) = bytes else {
+            return Ok(RestoredCheckpoint {
+                batch_id: 0,
+                dedup_state: HashMap::new(),
+                accumulated_rows: Vec::new(),
+                watermark_ms: None,
+            });
+        };
         let state: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
             ConnectError::UnsupportedPlan(format!(
                 "streaming checkpoint {} is invalid JSON: {error}",
@@ -304,6 +349,27 @@ impl StreamingCheckpoint {
         })
     }
 
+    /// Saves to a local or object-storage checkpoint.
+    async fn save_to_session(
+        &self,
+        session: &ConnectSession,
+        source: &SourceKind,
+        batch_id: u64,
+        dedup_state: &HashMap<String, i64>,
+        accumulated_rows: &[RecordBatch],
+        watermark_ms: Option<i64>,
+    ) -> Result<(), ConnectError> {
+        let Some(path) = &self.remote_state else {
+            return self.save(source, batch_id, dedup_state, accumulated_rows, watermark_ms);
+        };
+        let bytes = self.state_bytes(source, batch_id, dedup_state, accumulated_rows, watermark_ms)?;
+        session
+            .sql
+            .object_store_put(path, bytes)
+            .await
+            .map_err(|error| checkpoint_error(format!("cannot write {path}: {error}")))
+    }
+
     fn save(
         &self,
         source: &SourceKind,
@@ -312,6 +378,18 @@ impl StreamingCheckpoint {
         accumulated_rows: &[RecordBatch],
         watermark_ms: Option<i64>,
     ) -> Result<(), ConnectError> {
+        let bytes = self.state_bytes(source, batch_id, dedup_state, accumulated_rows, watermark_ms)?;
+        self.write_local(&bytes)
+    }
+
+    fn state_bytes(
+        &self,
+        source: &SourceKind,
+        batch_id: u64,
+        dedup_state: &HashMap<String, i64>,
+        accumulated_rows: &[RecordBatch],
+        watermark_ms: Option<i64>,
+    ) -> Result<Vec<u8>, ConnectError> {
         let accumulated_rows_ipc = if accumulated_rows.is_empty() {
             String::new()
         } else {
@@ -335,6 +413,10 @@ impl StreamingCheckpoint {
                 "streaming checkpoint exceeds the {MAX_STREAMING_CHECKPOINT_BYTES} byte limit"
             )));
         }
+        Ok(bytes)
+    }
+
+    fn write_local(&self, bytes: &[u8]) -> Result<(), ConnectError> {
         let temporary = self.directory.join(format!(
             "._spark_rust_streaming_checkpoint.{}.tmp",
             uuid::Uuid::new_v4()
@@ -3218,7 +3300,7 @@ impl ConnectSession {
             None
         };
         let restored = if let Some(checkpoint) = &checkpoint {
-            Some(checkpoint.restore(&mut source)?)
+            Some(checkpoint.restore_from_session(self, &mut source).await?)
         } else {
             None
         };
@@ -3898,13 +3980,16 @@ async fn run_streaming_loop(
                 handle.push_progress(progress_json(&handle, batch_id, input_rows_total));
             }
             if let Some(checkpoint) = &checkpoint {
-                checkpoint.save(
-                    &source,
-                    batch_id,
-                    &dedup_state,
-                    &accumulated_rows,
-                    checkpoint_watermark_ms,
-                )?;
+                checkpoint
+                    .save_to_session(
+                        &session,
+                        &source,
+                        batch_id,
+                        &dedup_state,
+                        &accumulated_rows,
+                        checkpoint_watermark_ms,
+                    )
+                    .await?;
             }
             if handle.stopped.load(Ordering::SeqCst) {
                 break;
