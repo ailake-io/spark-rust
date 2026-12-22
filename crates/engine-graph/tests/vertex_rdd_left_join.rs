@@ -33,7 +33,7 @@ fn left_join_and_left_zip_join_match_spark_reference() {
         let result = if label.starts_with("vertex_rdd_") {
             let other = VertexRDD::from_map(updates.into_iter().collect::<BTreeMap<_, _>>())
                 .partitioned_by_hash(partitions);
-            base.left_zip_join(&other, mapped)
+            base.left_zip_join(&other, mapped).unwrap()
         } else {
             base.left_join(updates, mapped)
         };
@@ -102,10 +102,12 @@ fn left_zip_join_keeps_evaluation_lazy_and_reuses_cached_inputs() {
 
     let callbacks = Rc::new(Cell::new(0));
     let observed_callbacks = callbacks.clone();
-    let result = left.left_zip_join(&right, move |_, old, update| {
-        observed_callbacks.set(observed_callbacks.get() + 1);
-        update.map(|value| old * 100 + value).unwrap_or(-old)
-    });
+    let result = left
+        .left_zip_join(&right, move |_, old, update| {
+            observed_callbacks.set(observed_callbacks.get() + 1);
+            update.map(|value| old * 100 + value).unwrap_or(-old)
+        })
+        .unwrap();
 
     assert_eq!(left_evaluations.get(), 0);
     assert_eq!(right_evaluations.get(), 0);

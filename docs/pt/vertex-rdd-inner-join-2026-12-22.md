@@ -10,6 +10,6 @@ Os três testes focados passaram e a suíte completa `engine-graph` passou **94/
 
 ## Limites
 
-Spark `innerZipJoin` exige índice compartilhado; a estrutura Rust não rastreia identidade de índice e faz lookup por `VertexId`. Ambos os overloads Rust trabalham com dados locais, sem `VertexPartition`, shuffle, scheduling, serialização, recuperação nem execução distribuída. A metadata de partições é local e preserva apenas a contagem do lado esquerdo.
+A documentação Scala declara que `innerZipJoin` requer índice compartilhado, mas o oracle Spark4.3.0 aceitou instâncias independentes e conjuntos de IDs diferentes quando ambas tinham três partições. Com três contra duas partições, Spark lançou `IllegalArgumentException: Can't zip RDDs with unequal numbers of partitions: List(3, 2)`. Rust faz lookup por `VertexId` e agora devolve `GraphError::VertexRddPartitionCountMismatch` para contagens locais conhecidas e diferentes; o erro ocorre na chamada, antes da action. `None` representa contagem desconhecida. Os overloads Rust seguem locais, sem `VertexPartition`, shuffle, scheduling, serialização ou recuperação.
 
 Fixture: `crates/engine-graph/tests/fixtures/vertex_rdd_inner_join_4_3_0.json`. Evidência do oráculo: `target/project_audit/2026-12-22-vertex-rdd-inner-join/`. Fonte: [VertexRDD.scala do Spark 4.3.0](https://raw.githubusercontent.com/apache/spark/v4.3.0/graphx/src/main/scala/org/apache/spark/graphx/VertexRDD.scala).

@@ -444,6 +444,10 @@ pub enum GraphError {
         expected: usize,
         actual: usize,
     },
+    VertexRddPartitionCountMismatch {
+        left_partitions: usize,
+        right_partitions: usize,
+    },
     VertexRddReindexFailed,
     Persistence(String),
 }
@@ -508,6 +512,13 @@ impl fmt::Display for GraphError {
             } => write!(
                 f,
                 "partition {partition_id} map returned {actual} attributes for {expected} edges"
+            ),
+            Self::VertexRddPartitionCountMismatch {
+                left_partitions,
+                right_partitions,
+            } => write!(
+                f,
+                "Can't zip RDDs with unequal numbers of partitions: List({left_partitions}, {right_partitions})"
             ),
             Self::VertexRddReindexFailed => write!(f, "requirement failed"),
             Self::Persistence(detail) => write!(f, "graph checkpoint failed: {detail}"),
@@ -2553,16 +2564,30 @@ impl<V: Clone> VertexRDD<V> {
     /// Local counterpart to Spark `VertexRDD.leftZipJoin`. The callback runs
     /// for every left vertex and receives `None` when its ID is absent on the
     /// right. Right-only IDs are ignored. Both inputs are evaluated lazily by
-    /// the result, which keeps this RDD's local partition metadata. Unlike
-    /// Spark, this local representation does not track shared index identity;
-    /// it matches values by vertex ID even for independently built inputs.
-    pub fn left_zip_join<W, R, F>(&self, other: &VertexRDD<W>, map: F) -> VertexRDD<R>
+    /// the result, which keeps this RDD's local partition metadata. Spark
+    /// 4.3.0 accepts independently built inputs with equal partition counts in
+    /// measured cases; this method matches by ID and rejects known count mismatches.
+    pub fn left_zip_join<W, R, F>(
+        &self,
+        other: &VertexRDD<W>,
+        map: F,
+    ) -> Result<VertexRDD<R>, GraphError>
     where
         V: 'static,
         W: Clone + 'static,
         R: Clone + 'static,
         F: Fn(VertexId, &V, Option<&W>) -> R + 'static,
     {
+        if let (Some(left_partitions), Some(right_partitions)) =
+            (self.num_partitions, other.num_partitions)
+        {
+            if left_partitions != right_partitions {
+                return Err(GraphError::VertexRddPartitionCountMismatch {
+                    left_partitions,
+                    right_partitions,
+                });
+            }
+        }
         let left = self.clone_shallow();
         let right = other.clone_shallow();
         let compute = std::rc::Rc::new(move || {
@@ -2572,11 +2597,11 @@ impl<V: Clone> VertexRDD<V> {
                 .map(|(id, value)| (id, map(id, &value, right.get(&id))))
                 .collect()
         });
-        VertexRDD::from_thunk(
+        Ok(VertexRDD::from_thunk(
             compute,
             self.num_partitions,
             self.child_lineage("leftZipJoin"),
-        )
+        ))
     }
 
     /// Local counterpart to Spark `VertexRDD.innerJoin(RDD[(VertexId, W)])`.
@@ -2617,15 +2642,29 @@ impl<V: Clone> VertexRDD<V> {
     /// Local counterpart to Spark `VertexRDD.innerZipJoin`. Only IDs present
     /// in both inputs reach `map` and appear in the result. Both inputs are
     /// evaluated lazily and the result keeps this RDD's partition metadata.
-    /// Spark requires a shared index; this local representation does not track
-    /// index identity and matches by vertex ID.
-    pub fn inner_zip_join<W, R, F>(&self, other: &VertexRDD<W>, map: F) -> VertexRDD<R>
+    /// Spark 4.3.0 accepts independently built inputs with equal partition
+    /// counts in measured cases; this method matches by ID and rejects known count mismatches.
+    pub fn inner_zip_join<W, R, F>(
+        &self,
+        other: &VertexRDD<W>,
+        map: F,
+    ) -> Result<VertexRDD<R>, GraphError>
     where
         V: 'static,
         W: Clone + 'static,
         R: Clone + 'static,
         F: Fn(VertexId, &V, &W) -> R + 'static,
     {
+        if let (Some(left_partitions), Some(right_partitions)) =
+            (self.num_partitions, other.num_partitions)
+        {
+            if left_partitions != right_partitions {
+                return Err(GraphError::VertexRddPartitionCountMismatch {
+                    left_partitions,
+                    right_partitions,
+                });
+            }
+        }
         let left = self.clone_shallow();
         let right = other.clone_shallow();
         let compute = std::rc::Rc::new(move || {
@@ -2637,11 +2676,11 @@ impl<V: Clone> VertexRDD<V> {
                 })
                 .collect()
         });
-        VertexRDD::from_thunk(
+        Ok(VertexRDD::from_thunk(
             compute,
             self.num_partitions,
             self.child_lineage("innerZipJoin"),
-        )
+        ))
     }
 
     /// Spark `VertexRDD.minus(VertexRDD)`: retain values from this RDD whose

@@ -1,0 +1,8 @@
+[{"case":"left_zip_same_index","vertices":[[1,21],[2,20],[3,61]]},
+{"case":"inner_zip_same_index","vertices":[[1,21],[3,61]]},
+{"case":"left_zip_independent_index","vertices":[[1,20],[2,40],[3,60]]},
+{"case":"inner_zip_independent_index","vertices":[[1,20],[2,40],[3,60]]},
+{"case":"left_zip_different_index_set","vertices":[[1,20],[2,20],[3,60]]},
+{"case":"inner_zip_different_index_set","vertices":[[1,20],[3,60]]},
+{"case":"left_zip_different_partition_count","exceptionClass":"IllegalArgumentException","message":"Can't zip RDDs with unequal numbers of partitions: List(3, 2)"},
+{"case":"inner_zip_different_partition_count","exceptionClass":"IllegalArgumentException","message":"Can't zip RDDs with unequal numbers of partitions: List(3, 2)"}]
