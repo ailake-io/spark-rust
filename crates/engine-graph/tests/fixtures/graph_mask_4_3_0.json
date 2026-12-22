@@ -1,0 +1,1 @@
+[{"name":"intersection","vertices":[[-1,"10"],[0,"20"],[1,"30"],[2,"40"]],"edges":[[-1,0,"a"],[0,1,"b1"],[0,1,"b2"],[1,-1,"back"],[1,1,"self"]]},{"name":"vertex_only","vertices":[[0,"20"]],"edges":[]}]
