@@ -1,0 +1,20 @@
+{
+  "case": "graph_checkpoint_two_rdds",
+  "spark": {
+    "stages": [
+      {"stage": "before_checkpoint", "isCheckpointed": false, "checkpointFiles": 0},
+      {"stage": "after_checkpoint_mark", "isCheckpointed": false, "checkpointFiles": 0},
+      {"stage": "after_edges_count", "isCheckpointed": false, "checkpointFiles": 1},
+      {"stage": "after_vertices_count", "isCheckpointed": true, "checkpointFiles": 2}
+    ],
+    "vertices": 4,
+    "edges": 2
+  },
+  "localRust": {
+    "operation": "checkpoint_to_dir",
+    "isCheckpointedAfterReturn": true,
+    "checkpointFiles": ["vertices.jsonl", "edges.jsonl"],
+    "isCheckpointedAfterReload": false,
+    "timingDifference": "local file checkpoint writes both components synchronously; GraphX marks lazily and checkpoints each RDD when an action materializes it"
+  }
+}

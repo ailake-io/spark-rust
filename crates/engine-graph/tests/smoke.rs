@@ -197,7 +197,18 @@ fn edge_partition_1d_matches_spark_assignment() {
 
 #[test]
 fn graph_checkpoint_round_trip() {
-    let graph = sample_graph();
+    let oracle: serde_json::Value = serde_json::from_str(include_str!(
+        "fixtures/graph_checkpoint_lifecycle_4_3_0.json"
+    ))
+    .unwrap();
+    let graph = Graph::from_vertices_and_edges(
+        [(1, 10), (2, 20), (3, 30), (99, 990)],
+        vec![Edge::new(1, 2, 7), Edge::new(2, 3, 8)],
+        -1,
+    );
+    let clone = graph.clone();
+    assert!(!graph.is_checkpointed());
+    assert!(graph.get_checkpoint_files().is_empty());
     let dir = std::env::temp_dir().join(format!(
         "spark_rust_graph_checkpoint_test_{}",
         std::process::id()
@@ -206,14 +217,96 @@ fn graph_checkpoint_round_trip() {
     graph
         .checkpoint_to_dir(&dir, |attr| attr.to_string(), |attr| attr.to_string())
         .unwrap();
+    assert!(graph.is_checkpointed());
+    assert!(clone.is_checkpointed());
+    assert!(!graph.reverse().is_checkpointed());
+    let checkpoint_files = graph.get_checkpoint_files();
+    let spark_completed = oracle["spark"]["stages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert_eq!(
+        graph.is_checkpointed(),
+        spark_completed["isCheckpointed"].as_bool().unwrap()
+    );
+    assert_eq!(
+        checkpoint_files.len(),
+        spark_completed["checkpointFiles"].as_u64().unwrap() as usize
+    );
+    assert_eq!(
+        checkpoint_files
+            .iter()
+            .map(|path| path.file_name().unwrap().to_str().unwrap())
+            .collect::<Vec<_>>(),
+        oracle["localRust"]["checkpointFiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_str().unwrap())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        checkpoint_files,
+        vec![dir.join("vertices.jsonl"), dir.join("edges.jsonl")]
+    );
     let restored = Graph::<i32, i32>::from_checkpoint_dir(
         &dir,
         |text| text.parse::<i32>().map_err(|e| e.to_string()),
         |text| text.parse::<i32>().map_err(|e| e.to_string()),
     )
     .unwrap();
-    assert_eq!(restored, graph);
+    assert!(!restored.is_checkpointed());
+    assert!(restored.get_checkpoint_files().is_empty());
+    assert_eq!(restored.vertices(), graph.vertices());
+    assert_eq!(restored.edges(), graph.edges());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn graph_checkpoint_status_requires_both_local_files() {
+    let graph = Graph::<i32, i32>::try_new(Vec::new(), Vec::new()).unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "spark_rust_empty_graph_checkpoint_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!graph.is_checkpointed());
+    graph
+        .checkpoint_to_dir(&dir, |attr| attr.to_string(), |attr| attr.to_string())
+        .unwrap();
+    assert!(graph.is_checkpointed());
+    assert_eq!(
+        std::fs::metadata(&graph.get_checkpoint_files()[0])
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        std::fs::metadata(&graph.get_checkpoint_files()[1])
+            .unwrap()
+            .len(),
+        0
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let partial = std::env::temp_dir().join(format!(
+        "spark_rust_checkpoint_partial_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&partial);
+    std::fs::create_dir_all(partial.join("_SUCCESS")).unwrap();
+    let uncheckpointed = sample_graph();
+    assert!(
+        uncheckpointed
+            .checkpoint_to_dir(&partial, |attr| attr.to_string(), |attr| attr.to_string())
+            .is_err()
+    );
+    assert!(!uncheckpointed.is_checkpointed());
+    assert!(uncheckpointed.get_checkpoint_files().is_empty());
+    assert!(partial.join("vertices.jsonl").exists());
+    assert!(partial.join("edges.jsonl").exists());
+    let _ = std::fs::remove_dir_all(partial);
 }
 
 #[test]

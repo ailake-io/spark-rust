@@ -112,7 +112,7 @@ impl<E> Edge<E> {
 }
 
 /// A locally-held property graph with deterministic vertex and edge traversal.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Graph<V, E> {
     vertices: BTreeMap<VertexId, V>,
     edges: Vec<Edge<E>>,
@@ -120,7 +120,21 @@ pub struct Graph<V, E> {
     /// both to MEMORY_ONLY; storage and materialization remain local metadata.
     vertices_cached: bool,
     edges_cached: bool,
+    /// Local checkpoint file paths shared by clones, matching the fact that
+    /// Spark Graph clones can share checkpointed vertex and edge RDDs.
+    checkpoint_files: std::sync::Arc<std::sync::Mutex<Option<Vec<std::path::PathBuf>>>>,
 }
+
+impl<V: PartialEq, E: PartialEq> PartialEq for Graph<V, E> {
+    fn eq(&self, other: &Self) -> bool {
+        self.vertices == other.vertices
+            && self.edges == other.edges
+            && self.vertices_cached == other.vertices_cached
+            && self.edges_cached == other.edges_cached
+    }
+}
+
+impl<V: Eq, E: Eq> Eq for Graph<V, E> {}
 
 /// Spark 4.3.0 GraphX edge partition strategies, implemented in Rust.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -645,6 +659,7 @@ impl<V, E> Graph<V, E> {
             edges,
             vertices_cached: true,
             edges_cached: true,
+            checkpoint_files: Default::default(),
         }
     }
 
@@ -689,6 +704,7 @@ impl<V, E> Graph<V, E> {
             edges,
             vertices_cached: true,
             edges_cached: true,
+            checkpoint_files: Default::default(),
         }
     }
 
@@ -716,6 +732,7 @@ impl<V, E> Graph<V, E> {
             edges,
             vertices_cached: false,
             edges_cached: false,
+            checkpoint_files: Default::default(),
         })
     }
 
@@ -854,7 +871,35 @@ impl<V, E> Graph<V, E> {
             .map_err(|e| GraphError::Persistence(format!("write edges checkpoint: {e}")))?;
         std::fs::write(dir.join("_SUCCESS"), [])
             .map_err(|e| GraphError::Persistence(format!("write checkpoint marker: {e}")))?;
+        *self
+            .checkpoint_files
+            .lock()
+            .expect("checkpoint state mutex poisoned") =
+            Some(vec![dir.join("vertices.jsonl"), dir.join("edges.jsonl")]);
         Ok(())
+    }
+
+    /// Whether both local graph components have been written by
+    /// `checkpoint_to_dir`, matching Spark Graph's requirement that both
+    /// vertices and edges are checkpointed. This local checkpoint is
+    /// synchronous and file-based; Spark's checkpoint is marked lazily and
+    /// materialized by RDD actions.
+    pub fn is_checkpointed(&self) -> bool {
+        self.checkpoint_files
+            .lock()
+            .expect("checkpoint state mutex poisoned")
+            .is_some()
+    }
+
+    /// Local paths for the vertex and edge checkpoint files, in that order.
+    /// The list is empty until `checkpoint_to_dir` succeeds.
+    pub fn get_checkpoint_files(&self) -> Vec<std::path::PathBuf> {
+        self.checkpoint_files
+            .lock()
+            .expect("checkpoint state mutex poisoned")
+            .as_ref()
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Restore a graph written by [`Self::checkpoint_to_dir`].
@@ -936,6 +981,7 @@ impl<V, E> Graph<V, E> {
             edges: self.edges.clone(),
             vertices_cached: false,
             edges_cached: false,
+            checkpoint_files: Default::default(),
         }
     }
 
@@ -954,6 +1000,7 @@ impl<V, E> Graph<V, E> {
                 .collect(),
             vertices_cached: false,
             edges_cached: false,
+            checkpoint_files: Default::default(),
         }
     }
 
@@ -972,6 +1019,7 @@ impl<V, E> Graph<V, E> {
                 .collect(),
             vertices_cached: false,
             edges_cached: false,
+            checkpoint_files: Default::default(),
         }
     }
 
@@ -1009,6 +1057,7 @@ impl<V, E> Graph<V, E> {
                 .collect(),
             vertices_cached: false,
             edges_cached: false,
+            checkpoint_files: Default::default(),
         }
     }
 
@@ -1119,6 +1168,7 @@ impl<V, E> Graph<V, E> {
                 .collect(),
             vertices_cached: false,
             edges_cached: false,
+            checkpoint_files: Default::default(),
         }
     }
 
@@ -1162,6 +1212,7 @@ impl<V, E> Graph<V, E> {
                 .collect(),
             vertices_cached: false,
             edges_cached: false,
+            checkpoint_files: Default::default(),
         }
     }
 
@@ -1197,6 +1248,7 @@ impl<V, E> Graph<V, E> {
             edges: self.edges.clone(),
             vertices_cached: false,
             edges_cached: false,
+            checkpoint_files: Default::default(),
         }
     }
 
@@ -1215,6 +1267,7 @@ impl<V, E> Graph<V, E> {
                 .collect(),
             vertices_cached: false,
             edges_cached: false,
+            checkpoint_files: Default::default(),
         }
     }
 
@@ -1258,6 +1311,7 @@ impl<V, E> Graph<V, E> {
             edges,
             vertices_cached: false,
             edges_cached: false,
+            checkpoint_files: Default::default(),
         }
     }
 
@@ -1346,6 +1400,7 @@ impl<V, E> Graph<V, E> {
             edges,
             vertices_cached: false,
             edges_cached: false,
+            checkpoint_files: Default::default(),
         }
     }
 
@@ -1506,6 +1561,7 @@ impl<V, E> Graph<V, E> {
             edges,
             vertices_cached: false,
             edges_cached: false,
+            checkpoint_files: Default::default(),
         })
     }
 
@@ -1611,6 +1667,7 @@ impl<V, E> Graph<V, E> {
             edges,
             vertices_cached: false,
             edges_cached: false,
+            checkpoint_files: Default::default(),
         })
     }
 
@@ -1663,6 +1720,7 @@ impl<V, E> Graph<V, E> {
             edges,
             vertices_cached: false,
             edges_cached: false,
+            checkpoint_files: Default::default(),
         })
     }
 
@@ -1765,6 +1823,7 @@ impl<V, E> Graph<V, E> {
             edges,
             vertices_cached: false,
             edges_cached: false,
+            checkpoint_files: Default::default(),
         })
     }
 
@@ -1815,6 +1874,7 @@ impl<V, E> Graph<V, E> {
             edges: self.edges.clone(),
             vertices_cached: false,
             edges_cached: false,
+            checkpoint_files: Default::default(),
         })
     }
 
@@ -1953,6 +2013,7 @@ impl<V, E> Graph<V, E> {
             edges: self.edges.clone(),
             vertices_cached: false,
             edges_cached: false,
+            checkpoint_files: Default::default(),
         })
     }
 
@@ -2010,6 +2071,7 @@ impl<V, E> Graph<V, E> {
             edges: self.edges.clone(),
             vertices_cached: false,
             edges_cached: false,
+            checkpoint_files: Default::default(),
         })
     }
 
@@ -2056,6 +2118,7 @@ impl<V, E> Graph<V, E> {
             edges: self.edges.clone(),
             vertices_cached: false,
             edges_cached: false,
+            checkpoint_files: Default::default(),
         }
     }
 
@@ -2260,6 +2323,7 @@ impl<V, E: Clone> Graph<V, E> {
             edges: self.edges.clone(),
             vertices_cached: false,
             edges_cached: false,
+            checkpoint_files: Default::default(),
         }
     }
 }
