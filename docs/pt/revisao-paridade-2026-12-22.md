@@ -7,7 +7,6 @@ Conferido no código do HEAD `ccee8a5` e com probes contra o Spark 4.3.0 de refe
 - Erros/serviços Connect: interrupt, CloneSession, FetchErrorDetails e ErrorInfo com errorClass/SQLSTATE implementados.
 - K8s de exemplo: PVC `spark-rust-data` e Service `spark-rust-connect` definidos; validado em kind e Docker Compose com a imagem release.
 - Saída do cliente após erro: era o `CleanCache` de ML; corrigido.
-- Stream-stream join: recusado de forma explícita (antes juntava o stream com ele mesmo).
 - SQL: subquery escalar correlacionada não-equi, `LEFT JOIN USING` entre `range()` e escrita ORC de decimal/aninhados batem com o Spark.
 - Catálogo: tabelas em object storage (S3), `CREATE TABLE ... LOCATION` externa, funções SQL (`SHOW/DESCRIBE/CREATE/DROP FUNCTION`), `Storage Properties` na ordem do Spark.
 - Leitura: CSV nativo em streaming até 2 GiB, column pruning do CSV em DROPMALFORMED/FAILFAST, ordem de linhas de scans sem ORDER BY determinística e igual à do Spark.
@@ -17,9 +16,8 @@ Conferido no código do HEAD `ccee8a5` e com probes contra o Spark 4.3.0 de refe
 
 | Prioridade | Ponto | Estado atual |
 | --- | --- | --- |
-| P1 | Streaming: janelas | Só janela tumbling fixa ou groupBy direto do event time com watermark, sink memory. Deslizante, sessão, offset e múltiplas janelas são recusadas (`append_aggregate_watermark`, probe confirmado: Spark aceita janela deslizante). |
-| P1 | Streaming: estado | Não incremental: acumula linhas de entrada; sem eviction por chave. |
-| P1 | Streaming: stream-stream join | Recusado; falta implementar com estado e watermark por lado. |
+| P1 | Streaming: estado | Agregação ainda acumula as linhas de entrada até a janela fechar (resultado igual ao Spark; memória cresce com janelas abertas). |
+| P1 | Streaming: stream-stream join | Inner, left/right/full outer e left semi com watermark e condição de tempo batem com o Spark. Faltam: checkpoint de query com join, agregação/dedup sobre join com watermark, join em modo update/complete (recusados com mensagem). |
 | P1 | Streaming: durabilidade | Checkpoint local; sem teste de queda do servidor inteiro, sink durável entre processos e FS remoto. |
 | P1 | Cancelamento | `interrupt` não cancela tarefa já rodando no scheduler de cluster. |
 | P1 | Failover de escrita | Sem retry nem commit idempotente entre líderes. Failover de leitura só testado com retentativa simples. |
@@ -44,6 +42,16 @@ Contagem de status é documental, não percentual de paridade: DataFrame 212 (15
 - `repartition(n)` distribui como o round-robin do Spark: cada partição de entrada ordenada pelo hash do `UnsafeRow`, início em `XORShiftRandom(id).nextInt(n)`. Conferido contra Spark com int, string, double, nulo e boolean.
 - `limit(n)` sem filtro lê os mesmos arquivos do Spark (DataFusion não descarta arquivos por estatística antes da escolha).
 - JSON com schema inferido decodifica o texto direto com arrow-json; volta ao caminho registro a registro em qualquer recusa (linha corrompida, tipo divergente).
+
+## Streaming (2026-12-22, noite)
+
+Todos conferidos com probes contra o Spark 4.3.0 (mesma saída por micro-batch):
+
+- Janelas em streaming: deslizante, com offset e `session_window` (append, update, complete), além da tumbling; atraso e finalização por fim de janela; sessão de chave global e sessão em update falham com as mensagens do Spark.
+- Watermark: descarte de atrasados só em operadores com estado pelo event time (`et <= watermark`); stateless, complete e chaves sem tempo mantêm as linhas; `processAllAvailable` roda o batch sem dados após o watermark avançar; falha da query vira `STREAM_FAILED` (`StreamingQueryException`).
+- Stream-stream join (hash join simétrico): estado por lado, entradas atrasadas descartadas, eviction pelos limites da condição de tempo (`lt BETWEEN rt - x AND rt + y`, igualdade de tempo, `USING`), outer joins emitindo linhas sem par ao sair do estado, left semi emitindo na primeira correspondência; self-join com fontes independentes.
+- `withColumn`/`withColumnRenamed`/`drop`/`toDF` sobre stream; tabela do sink memory existe vazia desde o início e aceita colunas com nome repetido.
+- Batch: `createDataFrame`/`toDF` com nomes de coluna repetidos (antes erro de schema).
 
 ## Benchmark (release, mediana de 3, segundos)
 

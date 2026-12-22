@@ -10198,12 +10198,15 @@ impl ConnectSession {
                         };
                         return self
                             .sql
-                            .read_batches(schema, vec![Vec::new()])
+                            .read_batches(unique_schema_names(schema), vec![Vec::new()])
                             .map_err(ConnectError::Sql);
                     };
                     let reader = StreamReader::try_new(std::io::Cursor::new(data), None)?;
                     let physical_schema = reader.schema();
-                    let schema = local_relation_metadata_schema(physical_schema, local.schema.as_deref())?;
+                    let schema = unique_schema_names(local_relation_metadata_schema(
+                        physical_schema,
+                        local.schema.as_deref(),
+                    )?);
                     let batches = reader.map(|batch| {
                         let batch = batch?;
                         // Zero-column batches (command results) carry only a row count.
@@ -11274,7 +11277,7 @@ impl ConnectSession {
                         .ok_or_else(|| ConnectError::UnsupportedPlan("ToDF has no input".into()))?;
                     self.plan_relation(input)
                         .await?
-                        .rename_columns(&rename.column_names)
+                        .rename_columns(&unique_names(&rename.column_names))
                         .map_err(ConnectError::Sql)
                 }
                 Some(proto::relation::RelType::SubqueryAlias(alias)) => {
@@ -15214,6 +15217,43 @@ fn spark_named(value: Expr, expression: &proto::Expression) -> Expr {
         Some(name) => value.alias(name),
         None => value,
     }
+}
+
+/// `names` with later duplicates suffixed as in [`unique_output_names`].
+fn unique_names(names: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    names
+        .iter()
+        .map(|name| {
+            if seen.insert(name.clone()) {
+                return name.clone();
+            }
+            let mut n = 2;
+            loop {
+                let alias = engine_sql::spark_duplicate_name(name, n);
+                if seen.insert(alias.clone()) {
+                    break alias;
+                }
+                n += 1;
+            }
+        })
+        .collect()
+}
+
+/// `schema` with later duplicate field names suffixed.
+fn unique_schema_names(schema: SchemaRef) -> SchemaRef {
+    let names = schema.fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>();
+    let unique = unique_names(&names);
+    if unique == names {
+        return schema;
+    }
+    let fields = schema
+        .fields()
+        .iter()
+        .zip(unique)
+        .map(|(field, name)| Arc::new(field.as_ref().clone().with_name(name)))
+        .collect::<Vec<_>>();
+    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
 }
 
 /// Spark allows duplicate output names, DataFusion does not: later
