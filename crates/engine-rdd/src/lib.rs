@@ -2791,13 +2791,19 @@ fn read_checkpoint_partition<T: DeserializeOwned>(
 
 impl<K, V> Rdd<(K, V)>
 where
-    K: Clone + Eq + std::hash::Hash + Send + Sync + 'static,
+    K: Clone + Send + Sync + 'static,
     V: Clone + Send + Sync + 'static,
 {
     pub fn keys(&self) -> Rdd<K> {
         self.map(|(key, _)| key)
     }
+}
 
+impl<K, V> Rdd<(K, V)>
+where
+    K: Clone + Eq + std::hash::Hash + Send + Sync + 'static,
+    V: Clone + Send + Sync + 'static,
+{
     pub fn values(&self) -> Rdd<V> {
         self.map(|(_, value)| value)
     }
