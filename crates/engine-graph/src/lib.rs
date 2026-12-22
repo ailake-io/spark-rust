@@ -2570,6 +2570,71 @@ impl<V: Clone> VertexRDD<V> {
         )
     }
 
+    /// Local counterpart to Spark `VertexRDD.innerJoin(RDD[(VertexId, W)])`.
+    /// Only IDs present on both sides reach `map` and appear in the result.
+    /// The input iterator is consumed when this method is called. Duplicate
+    /// right IDs keep the last value in iterator order; Spark leaves that
+    /// choice unspecified. The result is lazy and keeps this RDD's partition
+    /// metadata.
+    pub fn inner_join<I, W, R, F>(&self, other: I, map: F) -> VertexRDD<R>
+    where
+        V: 'static,
+        W: Clone + 'static,
+        R: Clone + 'static,
+        I: IntoIterator<Item = (VertexId, W)>,
+        F: Fn(VertexId, &V, &W) -> R + 'static,
+    {
+        let mut updates = BTreeMap::new();
+        for (id, value) in other {
+            updates.insert(id, value);
+        }
+        let updates = std::rc::Rc::new(updates);
+        let left = self.clone_shallow();
+        let compute = std::rc::Rc::new(move || {
+            left.materialize_owned()
+                .into_iter()
+                .filter_map(|(id, value)| {
+                    updates.get(&id).map(|update| (id, map(id, &value, update)))
+                })
+                .collect()
+        });
+        VertexRDD::from_thunk(
+            compute,
+            self.num_partitions,
+            self.child_lineage("innerJoin"),
+        )
+    }
+
+    /// Local counterpart to Spark `VertexRDD.innerZipJoin`. Only IDs present
+    /// in both inputs reach `map` and appear in the result. Both inputs are
+    /// evaluated lazily and the result keeps this RDD's partition metadata.
+    /// Spark requires a shared index; this local representation does not track
+    /// index identity and matches by vertex ID.
+    pub fn inner_zip_join<W, R, F>(&self, other: &VertexRDD<W>, map: F) -> VertexRDD<R>
+    where
+        V: 'static,
+        W: Clone + 'static,
+        R: Clone + 'static,
+        F: Fn(VertexId, &V, &W) -> R + 'static,
+    {
+        let left = self.clone_shallow();
+        let right = other.clone_shallow();
+        let compute = std::rc::Rc::new(move || {
+            let left = left.materialize_owned();
+            let right = right.materialize_owned();
+            left.into_iter()
+                .filter_map(|(id, value)| {
+                    right.get(&id).map(|update| (id, map(id, &value, update)))
+                })
+                .collect()
+        });
+        VertexRDD::from_thunk(
+            compute,
+            self.num_partitions,
+            self.child_lineage("innerZipJoin"),
+        )
+    }
+
     /// Spark `VertexRDD.minus(VertexRDD)`: retain values from this RDD whose
     /// vertex IDs do not occur in `other`. The child stays lazy and keeps this
     /// RDD's local partition metadata.
