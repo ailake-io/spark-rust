@@ -21861,6 +21861,83 @@ impl NativeQuery {
         Ok(batches)
     }
 
+    /// Local `partitionBy` ORC write: rows grouped by the partition values
+    /// into `col=value/` directories (NULL as `__HIVE_DEFAULT_PARTITION__`),
+    /// each holding one file without the partition columns.
+    pub async fn write_orc_partitioned(
+        &self,
+        root: &std::path::Path,
+        partition_by: &[String],
+    ) -> Result<()> {
+        use datafusion::arrow::array::{Array, AsArray, UInt32Array};
+        let schema = self.arrow_schema();
+        let batches = self.collect().await?;
+        let key_indices = partition_by
+            .iter()
+            .map(|name| {
+                schema
+                    .fields()
+                    .iter()
+                    .position(|f| f.name().eq_ignore_ascii_case(name))
+                    .ok_or_else(|| {
+                        DataFusionError::Plan(format!("partition column {name:?} not found"))
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let data_indices = (0..schema.fields().len())
+            .filter(|i| !key_indices.contains(i))
+            .collect::<Vec<_>>();
+        let data_schema = Arc::new(schema.project(&data_indices)?);
+        let mut groups: std::collections::BTreeMap<String, Vec<RecordBatch>> =
+            Default::default();
+        for batch in &batches {
+            let keys = key_indices
+                .iter()
+                .map(|&i| datafusion::arrow::compute::cast(batch.column(i), &DataType::Utf8))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut rows: std::collections::BTreeMap<String, Vec<u32>> = Default::default();
+            for row in 0..batch.num_rows() {
+                let dir = key_indices
+                    .iter()
+                    .zip(&keys)
+                    .map(|(&i, key)| {
+                        let value = if key.is_null(row) {
+                            "__HIVE_DEFAULT_PARTITION__".to_string()
+                        } else {
+                            spark_escape_path_name(key.as_string::<i32>().value(row))
+                        };
+                        format!("{}={value}", schema.field(i).name())
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/");
+                rows.entry(dir).or_default().push(row as u32);
+            }
+            let data = batch.project(&data_indices)?;
+            for (dir, rows) in rows {
+                let indices = UInt32Array::from(rows);
+                let columns = data
+                    .columns()
+                    .iter()
+                    .map(|c| datafusion::arrow::compute::take(c, &indices, None))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                groups
+                    .entry(dir)
+                    .or_default()
+                    .push(RecordBatch::try_new(data_schema.clone(), columns)?);
+            }
+        }
+        let job = uuid_v4_string();
+        for (dir, batches) in groups {
+            let dir = root.join(dir);
+            std::fs::create_dir_all(&dir).map_err(|e| {
+                DataFusionError::Execution(format!("cannot create {}: {e}", dir.display()))
+            })?;
+            let file = dir.join(format!("part-00000-{job}.c000.orc"));
+            orc_writer::write_orc_file(&file.to_string_lossy(), data_schema.clone(), &batches)?;
+        }
+        Ok(())
+    }
+
     pub async fn write_csv(&self, path: &str) -> Result<Vec<RecordBatch>> {
         self.0
             .clone()
@@ -22307,4 +22384,36 @@ impl NativeGroupedData {
             .aggregate(self.groups, expressions)
             .map(NativeQuery)
     }
+}
+
+/// Spark's `ExternalCatalogUtils.escapePathName` for partition values.
+pub(crate) fn spark_escape_path_name(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        let special = matches!(
+            ch,
+            '\u{01}'..='\u{1F}'
+                | '"'
+                | '#'
+                | '%'
+                | '\''
+                | '*'
+                | '/'
+                | ':'
+                | '='
+                | '?'
+                | '\\'
+                | '\u{7F}'
+                | '{'
+                | '['
+                | ']'
+                | '^'
+        );
+        if special {
+            out.push_str(&format!("%{:02X}", ch as u32));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }

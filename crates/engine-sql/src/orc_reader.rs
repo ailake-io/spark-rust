@@ -2,6 +2,7 @@
 //! (DataFusion). A conversão é feita lote a lote para limitar o pico de memória.
 
 use arrow59::array::RecordBatchReader;
+use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::arrow::ipc::reader::StreamReader as Arrow60StreamReader;
 use datafusion::arrow::record_batch::RecordBatch as Arrow60RecordBatch;
 use datafusion::common::DataFusionError;
@@ -214,9 +215,47 @@ fn finish(
         })?;
         reader.schema()
     };
-    // Retain owned schema independently of any batch.
-    let schema = Arc::new(schema.as_ref().clone());
+    // Spark timestamps are microseconds; ORC decodes nanoseconds.
+    let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(
+        schema
+            .fields()
+            .iter()
+            .map(|f| f.as_ref().clone().with_data_type(micros(f.data_type())))
+            .collect::<Vec<_>>(),
+    ));
+    let batches = batches
+        .iter()
+        .map(|batch| {
+            let columns = batch
+                .columns()
+                .iter()
+                .zip(schema.fields())
+                .map(|(c, f)| datafusion::arrow::compute::cast(c, f.data_type()))
+                .collect::<Result<Vec<_>, _>>()?;
+            Arrow60RecordBatch::try_new(schema.clone(), columns)
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| {
+            DataFusionError::Execution(format!("ORC timestamp cast failed: {error}"))
+        })?;
     Ok((schema, batches))
+}
+
+/// `data_type` with nanosecond timestamps as microseconds, at any depth.
+fn micros(data_type: &DataType) -> DataType {
+    let field = |f: &datafusion::arrow::datatypes::FieldRef| {
+        Arc::new(f.as_ref().clone().with_data_type(micros(f.data_type())))
+    };
+    match data_type {
+        DataType::Timestamp(TimeUnit::Nanosecond, tz) => {
+            DataType::Timestamp(TimeUnit::Microsecond, tz.clone())
+        }
+        DataType::Struct(fields) => DataType::Struct(fields.iter().map(field).collect()),
+        DataType::List(f) => DataType::List(field(f)),
+        DataType::LargeList(f) => DataType::LargeList(field(f)),
+        DataType::Map(f, sorted) => DataType::Map(field(f), *sorted),
+        other => other.clone(),
+    }
 }
 
 #[cfg(test)]

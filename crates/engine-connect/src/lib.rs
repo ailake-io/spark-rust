@@ -6667,10 +6667,12 @@ impl ConnectSession {
             ));
         }
         if format == "orc"
-            && (!write.partitioning_columns.is_empty() || !write.sort_column_names.is_empty())
+            && (!write.sort_column_names.is_empty()
+                || (remote && !write.partitioning_columns.is_empty()))
         {
             return Err(ConnectError::UnsupportedPlan(
-                "native ORC writer does not yet support partitionBy or sortBy".into(),
+                "native ORC writer does not yet support sortBy or partitionBy on object storage"
+                    .into(),
             ));
         }
 
@@ -6940,14 +6942,20 @@ impl ConnectSession {
                     "could not create ORC output directory {local_path:?}: {error}"
                 ))
             })?;
-            let file_name = if mode == SaveMode::Append && exists {
-                format!("part-{}.orc", uuid::Uuid::new_v4())
+            if !write.partitioning_columns.is_empty() {
+                query
+                    .write_orc_partitioned(path_obj, &write.partitioning_columns)
+                    .await?;
             } else {
-                "part-00000.orc".to_owned()
-            };
-            query
-                .write_orc(&path_obj.join(file_name).to_string_lossy())
-                .await?;
+                let file_name = if mode == SaveMode::Append && exists {
+                    format!("part-{}.orc", uuid::Uuid::new_v4())
+                } else {
+                    "part-00000.orc".to_owned()
+                };
+                query
+                    .write_orc(&path_obj.join(file_name).to_string_lossy())
+                    .await?;
+            }
             let success_marker = path_obj.join("_SUCCESS");
             if !success_marker.exists() {
                 std::fs::File::create(&success_marker).map_err(|error| {
@@ -7659,10 +7667,13 @@ impl ConnectSession {
         });
         let mut result: Option<NativeQuery> = None;
         for file in files {
-            let mut query = self
-                .sql
-                .read_parquet_with_schema(&file.path, file_schema.clone())
-                .await?;
+            let mut query = if format_name == "ORC" {
+                self.sql.read_orc(&file.path)?
+            } else {
+                self.sql
+                    .read_parquet_with_schema(&file.path, file_schema.clone())
+                    .await?
+            };
             for (column, data_type) in columns.iter().zip(&types) {
                 let value = file
                     .partitions
@@ -7850,7 +7861,10 @@ impl ConnectSession {
                 }
                 let unsupported = options
                     .keys()
-                    .filter(|key| key.as_str() != "mergeschema")
+                    .filter(|key| {
+                        key.as_str() != "mergeschema"
+                            && !file_selection::FILE_SELECTION_OPTIONS.contains(&key.as_str())
+                    })
                     .cloned()
                     .collect::<Vec<_>>();
                 if !unsupported.is_empty() {
@@ -7859,7 +7873,28 @@ impl ConnectSession {
                         unsupported.join(", ")
                     )));
                 }
-                let query = if engine_sql::is_object_store_path(path) {
+                let local_dir = !engine_sql::is_object_store_path(path)
+                    && std::path::Path::new(path.strip_prefix("file://").unwrap_or(path)).is_dir();
+                // Partitioned directories and file selection read file by file.
+                let files = if local_dir {
+                    let files = file_selection::list_files(path, &options)
+                        .map_err(ConnectError::UnsupportedPlan)?;
+                    let selecting = file_selection::FILE_SELECTION_OPTIONS
+                        .iter()
+                        .any(|key| options.contains_key(*key));
+                    (selecting || files.iter().any(|file| !file.partitions.is_empty()))
+                        .then_some(files)
+                } else {
+                    None
+                };
+                let query = if let Some(files) = files {
+                    let schema = schema.map(parse_spark_schema).transpose()?;
+                    let query = self.read_selected_files("ORC", files, schema.clone()).await?;
+                    return match schema {
+                        Some(schema) => apply_data_source_schema(&self.sql, query, schema),
+                        None => Ok(query),
+                    };
+                } else if engine_sql::is_object_store_path(path) {
                     self.sql.read_orc_remote(path, None).await?
                 } else {
                     self.sql.read_orc(path)?

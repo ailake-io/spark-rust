@@ -33,6 +33,15 @@ pub(crate) fn select_files(
     {
         return Ok(None);
     }
+    list_files(path, options).map(Some)
+}
+
+/// Data files under `path` with their partition values, filtered by the
+/// file selection options.
+pub(crate) fn list_files(
+    path: &str,
+    options: &HashMap<String, &str>,
+) -> Result<Vec<SelectedFile>, String> {
     let local = path.strip_prefix("file://").unwrap_or(path);
     if local.contains("://") {
         return Err(format!(
@@ -107,7 +116,7 @@ pub(crate) fn select_files(
             partitions,
         });
     }
-    Ok(Some(selected))
+    Ok(selected)
 }
 
 fn collect(dir: &Path, out: &mut Vec<String>) -> Result<(), String> {

@@ -56,6 +56,12 @@ pub trait ColumnStripeEncoder: EstimateMemory {
     /// Emit buffered streams to be written to the writer, and reset state
     /// in preparation for next stripe.
     fn finish(&mut self) -> Vec<Stream>;
+
+    /// Nested (struct/list/map) columns also take the lengths of their
+    /// non-null entries; leaf columns ignore them.
+    fn encode_nested(&mut self, array: &ArrayRef, _lengths: &[i64]) -> Result<()> {
+        self.encode_array(array)
+    }
 }
 
 // TODO: simplify these generics, probably overcomplicating things here
@@ -593,6 +599,92 @@ impl ColumnStripeEncoder for DecimalColumnEncoder {
                 bytes: present.finish(),
             });
         }
+        streams
+    }
+}
+
+/// Struct, list and map columns: a PRESENT stream for their own nulls and,
+/// for list and map, a LENGTH stream with each non-null entry's size. Child
+/// columns are encoded separately with only the non-null parent rows.
+pub struct NestedColumnEncoder {
+    present: Option<BooleanEncoder>,
+    lengths: Option<RleV2Encoder<i64, UnsignedEncoding>>,
+    rows: usize,
+}
+
+impl NestedColumnEncoder {
+    pub fn new(with_lengths: bool) -> Self {
+        Self {
+            present: None,
+            lengths: with_lengths.then(RleV2Encoder::new),
+            rows: 0,
+        }
+    }
+
+    /// Record `array`'s nulls and the lengths of its non-null entries.
+    fn record(&mut self, array: &ArrayRef, lengths: &[i64]) {
+        match (array.nulls(), &mut self.present) {
+            (Some(nulls), Some(present)) => present.extend(nulls),
+            (Some(nulls), None) => {
+                let mut present = BooleanEncoder::new();
+                present.extend_present(self.rows);
+                present.extend(nulls);
+                self.present = Some(present);
+            }
+            (None, Some(present)) => present.extend_present(array.len()),
+            (None, None) => {}
+        }
+        if let Some(encoder) = self.lengths.as_mut() {
+            for &length in lengths {
+                encoder.write_one(length);
+            }
+        }
+        self.rows += array.len();
+    }
+}
+
+impl EstimateMemory for NestedColumnEncoder {
+    fn estimate_memory_size(&self) -> usize {
+        self.present.as_ref().map_or(0, |p| p.estimate_memory_size())
+            + self.lengths.as_ref().map_or(0, |l| l.estimate_memory_size())
+    }
+}
+
+impl ColumnStripeEncoder for NestedColumnEncoder {
+    fn encode_array(&mut self, array: &ArrayRef) -> Result<()> {
+        self.record(array, &[]);
+        Ok(())
+    }
+
+    fn encode_nested(&mut self, array: &ArrayRef, lengths: &[i64]) -> Result<()> {
+        self.record(array, lengths);
+        Ok(())
+    }
+
+    fn column_encoding(&self) -> ColumnEncoding {
+        if self.lengths.is_some() {
+            ColumnEncoding::DirectV2
+        } else {
+            ColumnEncoding::Direct
+        }
+    }
+
+    fn finish(&mut self) -> Vec<Stream> {
+        let mut streams = Vec::new();
+        if let Some(lengths) = self.lengths.as_mut() {
+            streams.push(Stream {
+                kind: StreamType::Length,
+                bytes: lengths.take_inner(),
+            });
+        }
+        if let Some(present) = self.present.as_mut() {
+            streams.push(Stream {
+                kind: StreamType::Present,
+                bytes: present.finish(),
+            });
+        }
+        self.present = None;
+        self.rows = 0;
         streams
     }
 }

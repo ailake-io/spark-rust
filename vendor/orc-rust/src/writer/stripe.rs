@@ -23,7 +23,7 @@ use arrow::datatypes::{
     TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
 };
 use prost::Message;
-use snafu::ResultExt;
+use snafu::{IntoError, ResultExt};
 
 use crate::compression::Compressor;
 use crate::error::{IoSnafu, Result};
@@ -34,7 +34,7 @@ use super::column::{
     BinaryColumnEncoder, BooleanColumnEncoder, ByteColumnEncoder, ColumnStripeEncoder,
     DateColumnEncoder, DoubleColumnEncoder, FloatColumnEncoder, Int16ColumnEncoder,
     Int32ColumnEncoder, Int64ColumnEncoder, LargeBinaryColumnEncoder, LargeStringColumnEncoder,
-    StringColumnEncoder, TimestampColumnEncoder, DecimalColumnEncoder,
+    StringColumnEncoder, TimestampColumnEncoder, DecimalColumnEncoder, NestedColumnEncoder,
 };
 use super::{ColumnEncoding, StreamType};
 
@@ -73,6 +73,8 @@ pub struct StripeWriter<W> {
     writer: W,
     /// Flattened columns, in order of their column ID.
     columns: Vec<Box<dyn ColumnStripeEncoder>>,
+    /// Each top-level field's column subtree (indexes into `columns`).
+    tree: Vec<Node>,
     pub row_count: usize,
     compressor: Compressor,
     timezone: Option<String>,
@@ -93,10 +95,16 @@ impl<W: Write> StripeWriter<W> {
         compressor: Compressor,
         timezone: Option<String>,
     ) -> Self {
-        let columns = schema.fields().iter().map(create_encoder).collect();
+        let mut columns = Vec::new();
+        let tree = schema
+            .fields()
+            .iter()
+            .map(|field| build_node(field.data_type(), &mut columns))
+            .collect();
         Self {
             writer,
             columns,
+            tree,
             row_count: 0,
             compressor,
             timezone,
@@ -107,8 +115,8 @@ impl<W: Write> StripeWriter<W> {
     /// to required batch size.
     pub fn encode_batch(&mut self, batch: &RecordBatch) -> Result<()> {
         // TODO: consider how to handle nested types (including parent nullability)
-        for (array, encoder) in batch.columns().iter().zip(self.columns.iter_mut()) {
-            encoder.encode_array(array)?;
+        for (array, node) in batch.columns().iter().zip(self.tree.iter()) {
+            encode_node(node, array, &mut self.columns)?;
         }
         self.row_count += batch.num_rows();
         Ok(())
@@ -183,6 +191,143 @@ impl<W: Write> StripeWriter<W> {
     /// When finished writing all stripes, return the inner writer.
     pub fn finish(self) -> (W, Compressor) {
         (self.writer, self.compressor)
+    }
+}
+
+/// Column subtree of one field, in ORC pre-order column ids.
+enum Node {
+    Leaf(usize),
+    Struct(usize, Vec<Node>),
+    List(usize, Box<Node>),
+    Map(usize, Box<Node>, Box<Node>),
+}
+
+fn build_node(data_type: &ArrowDataType, columns: &mut Vec<Box<dyn ColumnStripeEncoder>>) -> Node {
+    let id = columns.len();
+    match data_type {
+        ArrowDataType::Struct(fields) => {
+            columns.push(Box::new(NestedColumnEncoder::new(false)));
+            let children = fields
+                .iter()
+                .map(|field| build_node(field.data_type(), columns))
+                .collect();
+            Node::Struct(id, children)
+        }
+        ArrowDataType::List(field) | ArrowDataType::LargeList(field) => {
+            columns.push(Box::new(NestedColumnEncoder::new(true)));
+            Node::List(id, Box::new(build_node(field.data_type(), columns)))
+        }
+        ArrowDataType::Map(entries, _) => {
+            columns.push(Box::new(NestedColumnEncoder::new(true)));
+            let ArrowDataType::Struct(kv) = entries.data_type() else {
+                unimplemented!("map entries must be a struct")
+            };
+            let key = build_node(kv[0].data_type(), columns);
+            let value = build_node(kv[1].data_type(), columns);
+            Node::Map(id, Box::new(key), Box::new(value))
+        }
+        other => {
+            let field = std::sync::Arc::new(arrow::datatypes::Field::new("", other.clone(), true));
+            columns.push(create_encoder(&field));
+            Node::Leaf(id)
+        }
+    }
+}
+
+/// Rows of `array` whose entry is not null (ORC child columns hold values
+/// only for present parent rows).
+fn present_rows(array: &arrow::array::ArrayRef) -> Result<arrow::array::ArrayRef> {
+    if array.null_count() == 0 {
+        return Ok(array.clone());
+    }
+    let mask = arrow::compute::is_not_null(array.as_ref()).map_err(arrow_error)?;
+    arrow::compute::filter(array.as_ref(), &mask).map_err(arrow_error)
+}
+
+fn arrow_error(source: arrow::error::ArrowError) -> crate::error::OrcError {
+    crate::error::ArrowSnafu.into_error(source)
+}
+
+/// The concatenated elements of the non-null entries of a list, and their
+/// lengths.
+fn list_values(
+    offsets: &[i64],
+    values: &arrow::array::ArrayRef,
+    nulls: Option<&arrow::buffer::NullBuffer>,
+) -> Result<(arrow::array::ArrayRef, Vec<i64>)> {
+    let rows = offsets.len().saturating_sub(1);
+    let valid = |row: usize| nulls.is_none_or(|n| n.is_valid(row));
+    let lengths = (0..rows)
+        .filter(|&row| valid(row))
+        .map(|row| offsets[row + 1] - offsets[row])
+        .collect::<Vec<_>>();
+    let contiguous = (0..rows).all(|row| valid(row) || offsets[row + 1] == offsets[row]);
+    let elements = if contiguous {
+        let start = offsets.first().copied().unwrap_or(0) as usize;
+        let end = offsets.last().copied().unwrap_or(0) as usize;
+        values.slice(start, end - start)
+    } else {
+        let parts = (0..rows)
+            .filter(|&row| valid(row))
+            .map(|row| {
+                values.slice(offsets[row] as usize, (offsets[row + 1] - offsets[row]) as usize)
+            })
+            .collect::<Vec<_>>();
+        let refs = parts.iter().map(|part| part.as_ref()).collect::<Vec<_>>();
+        if refs.is_empty() {
+            values.slice(0, 0)
+        } else {
+            arrow::compute::concat(&refs).map_err(arrow_error)?
+        }
+    };
+    Ok((elements, lengths))
+}
+
+fn encode_node(
+    node: &Node,
+    array: &arrow::array::ArrayRef,
+    columns: &mut [Box<dyn ColumnStripeEncoder>],
+) -> Result<()> {
+    use arrow::array::AsArray;
+    match node {
+        Node::Leaf(id) => columns[*id].encode_array(array),
+        Node::Struct(id, children) => {
+            columns[*id].encode_nested(array, &[])?;
+            let present = present_rows(array)?;
+            let present = present.as_struct();
+            for (child, node) in present.columns().iter().zip(children) {
+                encode_node(node, child, columns)?;
+            }
+            Ok(())
+        }
+        Node::List(id, child) => {
+            let (offsets, values) = match array.data_type() {
+                ArrowDataType::LargeList(_) => {
+                    let list = array.as_list::<i64>();
+                    (list.offsets().iter().copied().collect::<Vec<_>>(), list.values().clone())
+                }
+                _ => {
+                    let list = array.as_list::<i32>();
+                    (
+                        list.offsets().iter().map(|&o| o as i64).collect::<Vec<_>>(),
+                        list.values().clone(),
+                    )
+                }
+            };
+            let (elements, lengths) = list_values(&offsets, &values, array.nulls())?;
+            columns[*id].encode_nested(array, &lengths)?;
+            encode_node(child, &elements, columns)
+        }
+        Node::Map(id, key, value) => {
+            let map = array.as_map();
+            let offsets = map.offsets().iter().map(|&o| o as i64).collect::<Vec<_>>();
+            let entries: arrow::array::ArrayRef = std::sync::Arc::new(map.entries().clone());
+            let (entries, lengths) = list_values(&offsets, &entries, array.nulls())?;
+            columns[*id].encode_nested(array, &lengths)?;
+            let entries = entries.as_struct();
+            encode_node(key, entries.column(0), columns)?;
+            encode_node(value, entries.column(1), columns)
+        }
     }
 }
 

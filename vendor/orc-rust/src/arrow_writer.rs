@@ -190,89 +190,87 @@ impl<W: Write> ArrowWriter<W> {
 }
 
 fn serialize_schema(schema: &SchemaRef) -> Vec<proto::Type> {
-    let mut types = vec![];
-
-    let field_names = schema
-        .fields()
-        .iter()
-        .map(|f| f.name().to_owned())
-        .collect();
-    // TODO: consider nested types
-    let subtypes = (1..(schema.fields().len() as u32 + 1)).collect();
-    let root_type = proto::Type {
+    // Pre-order: the root struct is column 0, then each field's subtree.
+    let mut types = vec![proto::Type::default()];
+    let mut subtypes = Vec::new();
+    for field in schema.fields() {
+        subtypes.push(push_type(field.data_type(), &mut types));
+    }
+    types[0] = proto::Type {
         kind: Some(proto::r#type::Kind::Struct.into()),
         subtypes,
-        field_names,
-        maximum_length: None,
-        precision: None,
-        scale: None,
-        attributes: vec![],
+        field_names: schema.fields().iter().map(|f| f.name().to_owned()).collect(),
+        ..Default::default()
     };
-    types.push(root_type);
-    for field in schema.fields() {
-        let t = match field.data_type() {
-            ArrowDataType::Float32 => proto::Type {
-                kind: Some(proto::r#type::Kind::Float.into()),
-                ..Default::default()
-            },
-            ArrowDataType::Float64 => proto::Type {
-                kind: Some(proto::r#type::Kind::Double.into()),
-                ..Default::default()
-            },
-            ArrowDataType::Int8 => proto::Type {
-                kind: Some(proto::r#type::Kind::Byte.into()),
-                ..Default::default()
-            },
-            ArrowDataType::Int16 => proto::Type {
-                kind: Some(proto::r#type::Kind::Short.into()),
-                ..Default::default()
-            },
-            ArrowDataType::Int32 => proto::Type {
-                kind: Some(proto::r#type::Kind::Int.into()),
-                ..Default::default()
-            },
-            ArrowDataType::Int64 => proto::Type {
-                kind: Some(proto::r#type::Kind::Long.into()),
-                ..Default::default()
-            },
-            ArrowDataType::Date32 => proto::Type {
-                kind: Some(proto::r#type::Kind::Date.into()),
-                ..Default::default()
-            },
-            ArrowDataType::Timestamp(_, None) => proto::Type {
-                kind: Some(proto::r#type::Kind::Timestamp.into()),
-                ..Default::default()
-            },
-            ArrowDataType::Timestamp(_, Some(timezone)) if timezone.as_ref() == "UTC" => {
-                proto::Type {
-                    kind: Some(proto::r#type::Kind::TimestampInstant.into()),
-                    ..Default::default()
-                }
-            }
-            ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 => proto::Type {
-                kind: Some(proto::r#type::Kind::String.into()),
-                ..Default::default()
-            },
-            ArrowDataType::Binary | ArrowDataType::LargeBinary => proto::Type {
-                kind: Some(proto::r#type::Kind::Binary.into()),
-                ..Default::default()
-            },
-            ArrowDataType::Boolean => proto::Type {
-                kind: Some(proto::r#type::Kind::Boolean.into()),
-                ..Default::default()
-            },
-            ArrowDataType::Decimal128(precision, scale) => proto::Type {
-                kind: Some(proto::r#type::Kind::Decimal.into()),
-                precision: Some(u32::from(*precision)),
-                scale: Some(*scale as u32),
-                ..Default::default()
-            },
-            // TODO: support more types
-            _ => unimplemented!("unsupported datatype"),
-        };
-        types.push(t);
-    }
     types
+}
+
+/// Append the ORC type of `data_type` (and its children) and return its id.
+fn push_type(data_type: &ArrowDataType, types: &mut Vec<proto::Type>) -> u32 {
+    let id = types.len() as u32;
+    types.push(proto::Type::default());
+    let kind = |kind: proto::r#type::Kind| proto::Type {
+        kind: Some(kind.into()),
+        ..Default::default()
+    };
+    let t = match data_type {
+        ArrowDataType::Float32 => kind(proto::r#type::Kind::Float),
+        ArrowDataType::Float64 => kind(proto::r#type::Kind::Double),
+        ArrowDataType::Int8 => kind(proto::r#type::Kind::Byte),
+        ArrowDataType::Int16 => kind(proto::r#type::Kind::Short),
+        ArrowDataType::Int32 => kind(proto::r#type::Kind::Int),
+        ArrowDataType::Int64 => kind(proto::r#type::Kind::Long),
+        ArrowDataType::Date32 => kind(proto::r#type::Kind::Date),
+        ArrowDataType::Timestamp(_, None) => kind(proto::r#type::Kind::Timestamp),
+        ArrowDataType::Timestamp(_, Some(timezone)) if timezone.as_ref() == "UTC" => {
+            kind(proto::r#type::Kind::TimestampInstant)
+        }
+        ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 => kind(proto::r#type::Kind::String),
+        ArrowDataType::Binary | ArrowDataType::LargeBinary => kind(proto::r#type::Kind::Binary),
+        ArrowDataType::Boolean => kind(proto::r#type::Kind::Boolean),
+        ArrowDataType::Decimal128(precision, scale) => proto::Type {
+            kind: Some(proto::r#type::Kind::Decimal.into()),
+            precision: Some(u32::from(*precision)),
+            scale: Some(*scale as u32),
+            ..Default::default()
+        },
+        ArrowDataType::Struct(fields) => {
+            let subtypes = fields
+                .iter()
+                .map(|field| push_type(field.data_type(), types))
+                .collect();
+            proto::Type {
+                kind: Some(proto::r#type::Kind::Struct.into()),
+                subtypes,
+                field_names: fields.iter().map(|f| f.name().to_owned()).collect(),
+                ..Default::default()
+            }
+        }
+        ArrowDataType::List(field) | ArrowDataType::LargeList(field) => {
+            let child = push_type(field.data_type(), types);
+            proto::Type {
+                kind: Some(proto::r#type::Kind::List.into()),
+                subtypes: vec![child],
+                ..Default::default()
+            }
+        }
+        ArrowDataType::Map(entries, _) => {
+            let ArrowDataType::Struct(kv) = entries.data_type() else {
+                unimplemented!("map entries must be a struct")
+            };
+            let key = push_type(kv[0].data_type(), types);
+            let value = push_type(kv[1].data_type(), types);
+            proto::Type {
+                kind: Some(proto::r#type::Kind::Map.into()),
+                subtypes: vec![key, value],
+                ..Default::default()
+            }
+        }
+        // TODO: support more types
+        _ => unimplemented!("unsupported datatype"),
+    };
+    types[id as usize] = t;
+    id
 }
 
 fn serialize_footer(stripes: &[StripeInformation], schema: &SchemaRef) -> proto::Footer {
