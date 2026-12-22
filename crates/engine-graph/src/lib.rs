@@ -444,6 +444,7 @@ pub enum GraphError {
         expected: usize,
         actual: usize,
     },
+    VertexRddReindexFailed,
     Persistence(String),
 }
 
@@ -508,6 +509,7 @@ impl fmt::Display for GraphError {
                 f,
                 "partition {partition_id} map returned {actual} attributes for {expected} edges"
             ),
+            Self::VertexRddReindexFailed => write!(f, "requirement failed"),
             Self::Persistence(detail) => write!(f, "graph checkpoint failed: {detail}"),
         }
     }
@@ -2496,6 +2498,13 @@ impl<V: Clone> VertexRDD<V> {
                 .collect()
         });
         VertexRDD::from_thunk(compute, self.num_partitions, self.child_lineage("filter"))
+    }
+
+    /// Matches the Spark 4.3.0 `VertexRDD.reindex()` failure. Spark maps its
+    /// partition RDD without preserving the partitioner, then rejects the new
+    /// VertexRDD because a partitioner is required.
+    pub fn reindex(&self) -> Result<VertexRDD<V>, GraphError> {
+        Err(GraphError::VertexRddReindexFailed)
     }
 
     /// Inner join on vertex id (Spark `VertexRDD.join`).

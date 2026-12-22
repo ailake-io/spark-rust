@@ -1,0 +1,5 @@
+[{"case":"filtered_vertices","exceptionClass":"IllegalArgumentException","message":"requirement failed"},
+{"case":"all_vertices","exceptionClass":"IllegalArgumentException","message":"requirement failed"},
+{"case":"empty_visible","exceptionClass":"IllegalArgumentException","message":"requirement failed"},
+{"case":"empty_base","exceptionClass":"IllegalArgumentException","message":"requirement failed"},
+{"case":"index_identity","exceptionClass":"IllegalArgumentException","message":"requirement failed"}]
