@@ -1,0 +1,4 @@
+[{"case":"even_ids_and_long_extremes","input":[[-9223372036854775808,20],[-3,3],[-2,2],[-1,1],[0,10],[1,11],[2,12],[3,13],[9223372036854775807,21]],"vertices":[[-9223372036854775808,20],[-2,2],[0,10],[2,12]],"partitions":3},
+{"case":"keep_all","input":[[1,10],[2,20],[3,30]],"vertices":[[1,10],[2,20],[3,30]],"partitions":2},
+{"case":"keep_none","input":[[1,10],[2,20],[3,30]],"vertices":[],"partitions":3},
+{"case":"empty_four_partitions","input":[],"vertices":[],"partitions":4}]
