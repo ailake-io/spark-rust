@@ -14,6 +14,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub mod generators;
+pub mod graph_loader;
+pub use graph_loader::GraphLoader;
 mod shortest_paths;
 pub use shortest_paths::shortest_paths;
 
@@ -428,6 +430,9 @@ pub enum GraphError {
     EmptyPageRankSources,
     InvalidGeneratorSize,
     InvalidRandomEdgeVertexBound,
+    InvalidEdgeListLine(String),
+    InvalidEdgeListVertexId(String),
+    EdgeListRead(String),
     UnsupportedEdgeDirection,
     UnsupportedNeighborIdDirection,
     InvalidPartitionCount,
@@ -475,6 +480,11 @@ impl fmt::Display for GraphError {
             }
             Self::InvalidGeneratorSize => write!(f, "graph generator dimensions are invalid"),
             Self::InvalidRandomEdgeVertexBound => write!(f, "bound must be positive"),
+            Self::InvalidEdgeListLine(line) => write!(f, "Invalid line: {line}"),
+            Self::InvalidEdgeListVertexId(value) => {
+                write!(f, "For input string: \"{value}\"")
+            }
+            Self::EdgeListRead(detail) => write!(f, "edge list read failed: {detail}"),
             Self::UnsupportedEdgeDirection => write!(
                 f,
                 "collectEdges does not support EdgeDirection.Both. UseEdgeDirection.Either instead."
