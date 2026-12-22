@@ -337,7 +337,9 @@ pub(crate) fn read_json(
     // Files are read, parsed and (without a schema) inferred in parallel;
     // rows keep file order.
     let infer_types = schema.is_none();
-    let read_file = |&(file_index, (start, end)): &(usize, (u64, u64))| -> Result<(Vec<Record>, T), String> {
+    // Per task: its text, inferred type and whether it held corrupt records
+    // (records are parsed again only when the fast decode below refuses).
+    let read_file = |&(file_index, (start, end)): &(usize, (u64, u64))| -> Result<(String, T, bool), String> {
         use std::io::{Read, Seek, SeekFrom};
         let path = &files[file_index].path;
         let mut file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
@@ -346,23 +348,24 @@ pub(crate) fn read_json(
         file.take(end - start)
             .read_to_string(&mut text)
             .map_err(|e| format!("{path}: {e}"))?;
+        if !infer_types {
+            return Ok((text, T::Obj(BTreeMap::new()), false));
+        }
         let records = records(&text, options.multi_line);
-        let inferred = if infer_types {
-            records
-                .iter()
-                .filter_map(|r| match r {
-                    Record::Row(row) => Some(infer_object(row, options)),
-                    Record::Corrupt(_) => None,
-                })
-                .fold(T::Obj(BTreeMap::new()), merge)
-        } else {
-            T::Obj(BTreeMap::new())
-        };
-        Ok((records, inferred))
+        let any_corrupt = records.iter().any(|r| matches!(r, Record::Corrupt(_)));
+        let inferred = records
+            .iter()
+            .filter_map(|r| match r {
+                Record::Row(row) => Some(infer_object(row, options)),
+                Record::Corrupt(_) => None,
+            })
+            .fold(T::Obj(BTreeMap::new()), merge);
+        Ok((text, inferred, any_corrupt))
     };
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-    // Records per (file, range) task, in order.
-    let mut rows: Vec<(usize, Vec<Record>)> = Vec::new();
+    // Text per (file, range) task, in order.
+    let mut rows: Vec<(usize, String)> = Vec::new();
+    let mut any_corrupt = false;
     let mut file_types = T::Obj(BTreeMap::new());
     let mut tasks: Vec<(usize, (u64, u64))> = Vec::new();
     for (index, file) in files.iter().enumerate() {
@@ -382,8 +385,9 @@ pub(crate) fn read_json(
                 .collect::<Vec<_>>()
         });
         for (result, &(index, _)) in results.into_iter().zip(chunk) {
-            let (records, inferred) = result?;
-            rows.push((index, records));
+            let (text, inferred, corrupt) = result?;
+            rows.push((index, text));
+            any_corrupt |= corrupt;
             file_types = merge(file_types, inferred);
         }
     }
@@ -398,9 +402,6 @@ pub(crate) fn read_json(
                 .collect::<Vec<_>>(),
         )),
         None => {
-            let any_corrupt = rows
-                .iter()
-                .any(|(_, records)| records.iter().any(|r| matches!(r, Record::Corrupt(_))));
             if any_corrupt && options.mode == Mode::FailFast {
                 return Err(malformed_inference_error());
             }
@@ -428,8 +429,41 @@ pub(crate) fn read_json(
         .filter(|(i, _)| Some(*i) != corrupt_index)
         .map(|(_, f)| f.clone())
         .collect();
+    // Fast path: arrow-json decodes the text straight into an inferred
+    // schema of plain types. Inference makes every value fit its field (a
+    // mix widens or becomes a string, which arrow-json refuses), so any
+    // refusal (corrupt line, number in a string field) falls back to the
+    // record-by-record path with Spark's conversion rules.
+    fn plain(data_type: &DataType) -> bool {
+        match data_type {
+            DataType::Null
+            | DataType::Boolean
+            | DataType::Int64
+            | DataType::Float64
+            | DataType::Utf8 => true,
+            DataType::List(field) => plain(field.data_type()),
+            DataType::Struct(fields) => fields.iter().all(|f| plain(f.data_type())),
+            _ => false,
+        }
+    }
+    let fast = !user_schema
+        && !options.multi_line
+        && corrupt_index.is_none()
+        && data_schema.fields().iter().all(|f| plain(f.data_type()));
     // Conform and decode each task's records in parallel, keeping order.
-    let convert = |file: usize, records: &[Record]| -> Result<Option<RecordBatch>, String> {
+    let convert = |file: usize, text: &str| -> Result<Option<RecordBatch>, String> {
+        if fast {
+            let rows = text.bytes().filter(|&b| b == b'\n').count() + 1;
+            if let Ok(data) = crate::xml_source::decode_lines(text.as_bytes(), rows, &data_schema, time_zone) {
+                if data.num_rows() == 0 {
+                    return Ok(None);
+                }
+                let row_files = vec![file; data.num_rows()];
+                return Ok(Some(append_partitions(files, schema.as_ref(), data, &row_files)?.1));
+            }
+        }
+        let records = records(text, options.multi_line);
+        let records = records.as_slice();
         let mut json_rows = Vec::with_capacity(records.len());
         for record in records {
             let (mut object, raw) = match record {
@@ -472,7 +506,7 @@ pub(crate) fn read_json(
         let results = std::thread::scope(|scope| {
             let handles = chunk
                 .iter()
-                .map(|(file, records)| scope.spawn(move || convert(*file, records)))
+                .map(|(file, text)| scope.spawn(move || convert(*file, text)))
                 .collect::<Vec<_>>();
             handles
                 .into_iter()
