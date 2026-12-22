@@ -17,6 +17,7 @@ pub(crate) const FILE_SELECTION_OPTIONS: &[&str] = &[
 ];
 
 /// One selected file and its `k=v` directory values below the base path.
+#[derive(Debug)]
 pub(crate) struct SelectedFile {
     pub path: String,
     pub partitions: Vec<(String, Option<String>)>,

@@ -12,13 +12,14 @@ use crate::file_selection::SelectedFile;
 use crate::json_source::append_partitions;
 use crate::xml_source::{decode_rows, is_timestamp};
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Mode {
     Permissive,
     DropMalformed,
     FailFast,
 }
 
+#[derive(Clone, Debug)]
 pub(crate) struct CsvOptions {
     pub header: bool,
     pub infer_schema: bool,
@@ -344,6 +345,20 @@ pub(crate) fn read_csv(
     schema: Option<SchemaRef>,
     time_zone: &str,
 ) -> Result<(SchemaRef, Vec<RecordBatch>), String> {
+    read_csv_columns(files, options, schema, time_zone, None)
+}
+
+/// Like [`read_csv`], parsing only the `required` data columns, as Spark's
+/// CSV column pruning does: other columns come back null, and a row is
+/// malformed only when a required value fails to convert (a wrong field
+/// count matters only when every column is required).
+pub(crate) fn read_csv_columns(
+    files: &[SelectedFile],
+    options: &CsvOptions,
+    schema: Option<SchemaRef>,
+    time_zone: &str,
+    required: Option<&[String]>,
+) -> Result<(SchemaRef, Vec<RecordBatch>), String> {
     if files.is_empty() {
         return Err(
             "[UNABLE_TO_INFER_SCHEMA] Unable to infer schema for CSV. It must be specified manually. SQLSTATE: 42KD9"
@@ -415,6 +430,13 @@ pub(crate) fn read_csv(
         .iter()
         .position(|f| f.name() == &options.corrupt_column && user_schema);
     let value_count = data_schema.fields().len() - usize::from(corrupt_index.is_some());
+    let required = required.filter(|names| {
+        !data_schema
+            .fields()
+            .iter()
+            .enumerate()
+            .all(|(i, f)| Some(i) == corrupt_index || names.contains(f.name()))
+    });
     let mut batches: Vec<RecordBatch> = Vec::new();
     let mut output_schema: Option<SchemaRef> = None;
     let mut json_rows: Vec<Value> = Vec::with_capacity(BATCH_ROWS);
@@ -439,14 +461,15 @@ pub(crate) fn read_csv(
             if is_header {
                 return Ok(());
             }
-            let mut malformed = record.fields.len() != value_count;
+            let mut malformed = required.is_none() && record.fields.len() != value_count;
             let mut object = serde_json::Map::new();
             let mut token = 0;
             for (index, field) in data_schema.fields().iter().enumerate() {
                 if Some(index) == corrupt_index {
                     continue;
                 }
-                let value = match record.fields.get(token).cloned().flatten() {
+                let wanted = required.is_none_or(|names| names.contains(field.name()));
+                let value = match record.fields.get(token).cloned().flatten().filter(|_| wanted) {
                     None => Value::Null,
                     Some(text) => convert(&text, field.data_type()).unwrap_or_else(|()| {
                         malformed = true;
@@ -488,6 +511,56 @@ pub(crate) fn read_csv(
     }
     let schema = output_schema.expect("flushed at least once");
     Ok((schema, batches))
+}
+
+/// A CSV scan read when executed, parsing only the projected columns
+/// (Spark's `spark.sql.csv.parser.columnPruning.enabled`): `count()` under
+/// DROPMALFORMED/FAILFAST neither drops nor fails rows.
+#[derive(Debug)]
+pub(crate) struct CsvTable {
+    pub files: Vec<SelectedFile>,
+    pub options: CsvOptions,
+    pub schema: Option<SchemaRef>,
+    pub output_schema: SchemaRef,
+    pub time_zone: String,
+}
+
+#[tonic::async_trait]
+impl datafusion::catalog::TableProvider for CsvTable {
+    fn schema(&self) -> SchemaRef {
+        self.output_schema.clone()
+    }
+    fn table_type(&self) -> datafusion::logical_expr::TableType {
+        datafusion::logical_expr::TableType::Base
+    }
+    async fn scan(
+        &self,
+        _state: &dyn datafusion::catalog::Session,
+        projection: Option<&[usize]>,
+        _filters: &[datafusion::logical_expr::Expr],
+        _limit: Option<usize>,
+    ) -> datafusion::common::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        let required = projection.map(|indexes| {
+            indexes
+                .iter()
+                .map(|&i| self.output_schema.field(i).name().clone())
+                .collect::<Vec<_>>()
+        });
+        let (schema, batches) = read_csv_columns(
+            &self.files,
+            &self.options,
+            self.schema.clone(),
+            &self.time_zone,
+            required.as_deref(),
+        )
+        .map_err(datafusion::error::DataFusionError::Execution)?;
+        let exec = datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
+            &[batches],
+            schema,
+            projection.map(<[usize]>::to_vec),
+        )?;
+        Ok(exec)
+    }
 }
 
 #[cfg(test)]
