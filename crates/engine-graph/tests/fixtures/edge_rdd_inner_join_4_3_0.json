@@ -1,0 +1,6 @@
+[{"case":"parallel_duplicates","left":[[1,2,"L1"],[1,2,"L2"],[2,1,"reverse"],[3,3,"self"],[4,5,"leftOnly"]],"right":[[1,2,"R1"],[1,2,"R2"],[1,2,"R3"],[2,1,"back"],[3,3,"selfR"],[8,9,"rightOnly"]],"edges":[[1,2,"L1|R1"],[1,2,"L2|R1"],[2,1,"reverse|back"],[3,3,"self|selfR"]],"partitions":3},
+{"case":"empty_right","left":[[1,2,"a"]],"right":[],"edges":[],"partitions":3},
+{"case":"no_overlap","left":[[1,2,"a"]],"right":[[2,1,"b"]],"edges":[],"partitions":3},
+{"case":"empty_left","left":[],"right":[[1,2,"b"]],"edges":[],"partitions":3},
+{"case":"long_extremes","left":[[-9223372036854775808,9223372036854775807,"extreme"]],"right":[[-9223372036854775808,9223372036854775807,"match"]],"edges":[[-9223372036854775808,9223372036854775807,"extreme|match"]],"partitions":3},
+{"case":"partition_count_mismatch","left":[[1,2,"a"]],"right":[[1,2,"b"]],"exceptionClass":"IllegalArgumentException","message":"Can't zip RDDs with unequal numbers of partitions: List(3, 2)"}]

@@ -448,6 +448,10 @@ pub enum GraphError {
         left_partitions: usize,
         right_partitions: usize,
     },
+    EdgeRddPartitionCountMismatch {
+        left_partitions: usize,
+        right_partitions: usize,
+    },
     InvalidVertexRddPartitionCount,
     VertexRddReindexFailed,
     Persistence(String),
@@ -515,6 +519,13 @@ impl fmt::Display for GraphError {
                 "partition {partition_id} map returned {actual} attributes for {expected} edges"
             ),
             Self::VertexRddPartitionCountMismatch {
+                left_partitions,
+                right_partitions,
+            } => write!(
+                f,
+                "Can't zip RDDs with unequal numbers of partitions: List({left_partitions}, {right_partitions})"
+            ),
+            Self::EdgeRddPartitionCountMismatch {
                 left_partitions,
                 right_partitions,
             } => write!(
@@ -3000,6 +3011,60 @@ impl<E> EdgeRDD<E> {
                 .chain(std::iter::once("mapEdges".to_string()))
                 .collect(),
         }
+    }
+
+    /// Inner-join edges on the directed `(src_id, dst_id)` key, matching
+    /// Spark `EdgeRDD.innerJoin`. Each left edge is retained when the right
+    /// side has the same key; duplicate left edges remain separate and the
+    /// first right attribute for a duplicate key is used. The inputs must use
+    /// aligned edge partitioning, and known partition-count mismatches fail.
+    pub fn inner_join<W, M, F>(&self, other: &EdgeRDD<W>, map: F) -> Result<EdgeRDD<M>, GraphError>
+    where
+        F: Fn(VertexId, VertexId, &E, &W) -> M,
+    {
+        let left_partitions = self.partitions.len();
+        let right_partitions = other.partitions.len();
+        if left_partitions != right_partitions {
+            return Err(GraphError::EdgeRddPartitionCountMismatch {
+                left_partitions,
+                right_partitions,
+            });
+        }
+        let partitions = self
+            .partitions
+            .iter()
+            .zip(&other.partitions)
+            .map(|(left, right)| {
+                let mut right_by_key = BTreeMap::new();
+                for edge in right {
+                    right_by_key
+                        .entry((edge.src_id, edge.dst_id))
+                        .or_insert(&edge.attr);
+                }
+                left.iter()
+                    .filter_map(|edge| {
+                        right_by_key
+                            .get(&(edge.src_id, edge.dst_id))
+                            .map(|right_attr| {
+                                Edge::new(
+                                    edge.src_id,
+                                    edge.dst_id,
+                                    map(edge.src_id, edge.dst_id, &edge.attr, *right_attr),
+                                )
+                            })
+                    })
+                    .collect()
+            })
+            .collect();
+        Ok(EdgeRDD {
+            partitions,
+            lineage: self
+                .lineage
+                .iter()
+                .cloned()
+                .chain(std::iter::once("innerJoin".to_string()))
+                .collect(),
+        })
     }
 }
 
