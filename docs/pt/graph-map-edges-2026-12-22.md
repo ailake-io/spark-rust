@@ -6,7 +6,7 @@ A sobrecarga por aresta de `Graph.mapEdges` do Apache Spark 4.3.0 foi executada 
 
 Os resultados coincidiram para mapeamento `i32` → `i32` e para conversão `i32` → `String`. Os vértices e seus atributos permaneceram iguais; IDs e endpoints das arestas, direção, paralelas e self-loop foram preservados enquanto os atributos foram mapeados. O caso incluiu um vértice isolado, `Long.MinValue`, `Long.MaxValue` e um grafo vazio. Não foi necessária mudança de produção.
 
-O Spark também oferece uma sobrecarga que recebe identificador da partição e iterador de arestas; a API local `map_edges` só aceita uma função por aresta. Portanto, a paridade medida é da sobrecarga por aresta, e o variant por partição continua pendente ([`Graph.mapEdges` no Spark 4.3.0](https://raw.githubusercontent.com/apache/spark/v4.3.0/graphx/src/main/scala/org/apache/spark/graphx/Graph.scala)).
+O overload com ID da partição e iterador também foi implementado localmente em `PartitionedGraph::map_edges_by_partition`. O callback recebe partições vazias, vê as arestas ordenadas por `(src_id, dst_id)` e precisa retornar exatamente um atributo por entrada. O payload é emprestado, e partições, vértices replicados e endpoints são mantidos. A validação diferencial dessa sobrecarga está em `docs/pt/graph-partition-iterator-maps-2026-12-22.md`. Execução distribuída, serialização e propagação de falhas do Spark continuam fora do runtime local.
 
 ## Validação
 

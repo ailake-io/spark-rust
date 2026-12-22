@@ -282,13 +282,135 @@ impl<V, E> PartitionedGraph<V, E> {
             .map(|(index, _)| index)
             .collect()
     }
+
+    /// Maps each edge partition with its partition ID, preserving partition
+    /// boundaries and vertex replicas. Edges are presented in GraphX's
+    /// lexicographic `(src_id, dst_id)` order. Parallel edges with the same
+    /// endpoints retain their local input order. The callback runs once for
+    /// every partition, including empty partitions, and must produce exactly
+    /// one attribute for each input edge.
+    pub fn map_edges_by_partition<F, M>(
+        &self,
+        mut map: M,
+    ) -> Result<PartitionedGraph<V, F>, GraphError>
+    where
+        V: Clone,
+        M: for<'a> FnMut(usize, std::vec::IntoIter<&'a Edge<E>>) -> Vec<F>,
+    {
+        let mut mapped_partitions = Vec::with_capacity(self.partitions.len());
+        for (partition_id, partition) in self.partitions.iter().enumerate() {
+            let mut edges: Vec<_> = partition.edges.iter().collect();
+            edges.sort_by_key(|edge| (edge.src_id, edge.dst_id));
+            let endpoints: Vec<_> = edges
+                .iter()
+                .map(|edge| (edge.src_id, edge.dst_id))
+                .collect();
+            let attributes = map(partition_id, edges.into_iter());
+            if attributes.len() != endpoints.len() {
+                return Err(GraphError::PartitionMapLengthMismatch {
+                    partition_id,
+                    expected: endpoints.len(),
+                    actual: attributes.len(),
+                });
+            }
+            let edges = endpoints
+                .into_iter()
+                .zip(attributes)
+                .map(|((src_id, dst_id), attr)| Edge::new(src_id, dst_id, attr))
+                .collect();
+            mapped_partitions.push(GraphPartition {
+                vertices: partition.vertices.clone(),
+                edges,
+            });
+        }
+        Ok(PartitionedGraph {
+            partitions: mapped_partitions,
+        })
+    }
+
+    /// Maps edge triplets in each partition, using only endpoint attributes
+    /// selected by `fields`. Partition IDs, vertices, and edge placement are
+    /// retained. Callback order is lexicographic by endpoint IDs, with local
+    /// input order retained for parallel edges with equal endpoints. The
+    /// callback runs for empty partitions too and must return one value per
+    /// input triplet.
+    pub fn map_triplets_by_partition<F, M>(
+        &self,
+        fields: TripletFields,
+        mut map: M,
+    ) -> Result<PartitionedGraph<V, F>, GraphError>
+    where
+        V: Clone,
+        M: for<'a> FnMut(usize, std::vec::IntoIter<EdgeTripletView<'a, V, E>>) -> Vec<F>,
+    {
+        let mut mapped_partitions = Vec::with_capacity(self.partitions.len());
+        for (partition_id, partition) in self.partitions.iter().enumerate() {
+            let mut edge_indices: Vec<_> = (0..partition.edges.len()).collect();
+            edge_indices.sort_by_key(|&index| {
+                let edge = &partition.edges[index];
+                (edge.src_id, edge.dst_id)
+            });
+            let endpoints: Vec<_> = edge_indices
+                .iter()
+                .map(|&index| {
+                    let edge = &partition.edges[index];
+                    (edge.src_id, edge.dst_id)
+                })
+                .collect();
+            let triplets: Vec<_> = edge_indices
+                .iter()
+                .map(|&index| {
+                    let edge = &partition.edges[index];
+                    EdgeTripletView {
+                        src_id: edge.src_id,
+                        src_attr: fields.use_src.then(|| {
+                            partition
+                                .vertices
+                                .get(&edge.src_id)
+                                .expect("source replica")
+                        }),
+                        dst_id: edge.dst_id,
+                        dst_attr: fields.use_dst.then(|| {
+                            partition
+                                .vertices
+                                .get(&edge.dst_id)
+                                .expect("destination replica")
+                        }),
+                        edge_attr: &edge.attr,
+                    }
+                })
+                .collect();
+            let attributes = map(partition_id, triplets.into_iter());
+            if attributes.len() != endpoints.len() {
+                return Err(GraphError::PartitionMapLengthMismatch {
+                    partition_id,
+                    expected: endpoints.len(),
+                    actual: attributes.len(),
+                });
+            }
+            let edges = endpoints
+                .into_iter()
+                .zip(attributes)
+                .map(|((src_id, dst_id), attr)| Edge::new(src_id, dst_id, attr))
+                .collect();
+            mapped_partitions.push(GraphPartition {
+                vertices: partition.vertices.clone(),
+                edges,
+            });
+        }
+        Ok(PartitionedGraph {
+            partitions: mapped_partitions,
+        })
+    }
 }
 
 /// Errors produced by local graph operations, construction, and algorithms.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GraphError {
     DuplicateVertex(VertexId),
-    MissingVertex { vertex_id: VertexId },
+    MissingVertex {
+        vertex_id: VertexId,
+    },
     InvalidResetProbability,
     InvalidIterationCount,
     InvalidPregelIterationCount(i32),
@@ -300,7 +422,14 @@ pub enum GraphError {
     UnsupportedEdgeDirection,
     UnsupportedNeighborIdDirection,
     InvalidPartitionCount,
-    InvalidPartitionAssignment { index: i32 },
+    InvalidPartitionAssignment {
+        index: i32,
+    },
+    PartitionMapLengthMismatch {
+        partition_id: usize,
+        expected: usize,
+        actual: usize,
+    },
     Persistence(String),
 }
 
@@ -343,6 +472,14 @@ impl fmt::Display for GraphError {
             Self::InvalidPartitionAssignment { index } => write!(
                 f,
                 "Spark partition strategy produced invalid partition index {index}"
+            ),
+            Self::PartitionMapLengthMismatch {
+                partition_id,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "partition {partition_id} map returned {actual} attributes for {expected} edges"
             ),
             Self::Persistence(detail) => write!(f, "graph checkpoint failed: {detail}"),
         }
