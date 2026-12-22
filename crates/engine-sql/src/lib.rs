@@ -144,6 +144,7 @@ mod spark_iceberg;
 mod spark_implicit_casts;
 mod spark_interval_arithmetic;
 mod spark_interval_cast;
+mod spark_file_order;
 mod spark_interval_literal_rewrite;
 pub use spark_interval_literal_rewrite::SPARK_INTERVAL_TYPE_METADATA;
 mod spark_listagg;
@@ -18037,7 +18038,8 @@ impl NativeSession {
                 .with_analyzer_rule(Arc::new(time_type_gate::TimeTypeGateRule(Arc::clone(
                     &time_type_enabled,
                 ))))
-                .with_physical_optimizer_rule(Arc::new(lambda_reindex::LambdaReindexRule)),
+                .with_physical_optimizer_rule(Arc::new(lambda_reindex::LambdaReindexRule))
+                .with_physical_optimizer_rule(Arc::new(spark_file_order::SparkFileOrderRule)),
         )
         .build();
         let mut context = SessionContext::new_with_state(state);
@@ -21839,8 +21841,19 @@ impl NativeQuery {
     }
 
     /// Executa o plano e coleta os resultados como lotes colunares Arrow.
+    ///
+    /// Partitions still run in parallel, but their batches come back in
+    /// partition order (not arrival order), so unordered results are stable
+    /// and follow the plan's input order, as Spark's `collect` does.
     pub async fn collect(&self) -> Result<Vec<RecordBatch>> {
-        self.0.clone().collect().await
+        Ok(self
+            .0
+            .clone()
+            .collect_partitioned()
+            .await?
+            .into_iter()
+            .flatten()
+            .collect())
     }
 
     /// Executa a consulta preservando as fronteiras de partição do plano físico.
