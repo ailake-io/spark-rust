@@ -2511,6 +2511,44 @@ impl<V: Clone> VertexRDD<V> {
             .collect()
     }
 
+    /// Spark `VertexRDD.minus(VertexRDD)`: retain values from this RDD whose
+    /// vertex IDs do not occur in `other`. The child stays lazy and keeps this
+    /// RDD's local partition metadata.
+    pub fn minus<W: Clone + 'static>(&self, other: &VertexRDD<W>) -> VertexRDD<V>
+    where
+        V: 'static,
+    {
+        let left = self.clone_shallow();
+        let right = other.clone_shallow();
+        let compute = std::rc::Rc::new(move || {
+            let mine = left.materialize_owned();
+            let theirs = right.materialize_owned();
+            mine.into_iter()
+                .filter(|(id, _)| !theirs.contains_key(id))
+                .collect()
+        });
+        VertexRDD::from_thunk(compute, self.num_partitions, self.child_lineage("minus"))
+    }
+
+    /// Local counterpart to Spark `VertexRDD.minus(RDD[(VertexId, VD)])`.
+    /// Duplicate IDs in the input are treated as one set member.
+    pub fn minus_ids<I>(&self, other_vertex_ids: I) -> VertexRDD<V>
+    where
+        V: 'static,
+        I: IntoIterator<Item = VertexId>,
+    {
+        let excluded: BTreeSet<_> = other_vertex_ids.into_iter().collect();
+        let parent = self.clone_shallow();
+        let compute = std::rc::Rc::new(move || {
+            parent
+                .materialize_owned()
+                .into_iter()
+                .filter(|(id, _)| !excluded.contains(id))
+                .collect()
+        });
+        VertexRDD::from_thunk(compute, self.num_partitions, self.child_lineage("minus"))
+    }
+
     /// Repartition vertices with Spark HashPartitioner semantics,
     /// returning the vertex groups per partition in partition order.
     pub fn repartition(&self, num_partitions: usize) -> Vec<Vec<(VertexId, V)>> {
