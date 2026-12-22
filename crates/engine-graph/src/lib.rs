@@ -2751,6 +2751,33 @@ impl<V> VertexRDD<V> {
         Ok(shipped.into_iter().collect())
     }
 
+    /// Return the visible vertex IDs routed to one edge partition, matching
+    /// GraphX `shipVertexIds`. IDs are unique within the edge partition, and
+    /// entries for absent or filtered vertices are omitted.
+    pub fn ship_vertex_ids(&self, edge_partition_id: usize) -> Result<Vec<VertexId>, GraphError>
+    where
+        V: Clone,
+    {
+        let table = self
+            .routing_table
+            .as_deref()
+            .ok_or(GraphError::VertexRoutingTableUnavailable)?;
+        if edge_partition_id >= table.num_edge_partitions {
+            return Err(GraphError::InvalidEdgePartitionIndex {
+                index: edge_partition_id,
+                partitions: table.num_edge_partitions,
+            });
+        }
+        let vertices = self.materialize_owned();
+        Ok(table
+            .entries_for_edge_partition(edge_partition_id)
+            .expect("edge partition index was validated")
+            .into_iter()
+            .map(|(vertex_id, _)| vertex_id)
+            .filter(|vertex_id| vertices.contains_key(vertex_id))
+            .collect())
+    }
+
     /// Partition index of a vertex under the applied partitioner.
     pub fn partition_of(&self, vertex_id: VertexId) -> Option<usize> {
         self.num_partitions
