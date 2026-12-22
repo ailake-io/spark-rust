@@ -247,6 +247,7 @@ pub enum GraphError {
     MissingVertex { vertex_id: VertexId },
     InvalidResetProbability,
     InvalidIterationCount,
+    InvalidStronglyConnectedIterationCount(i32),
     InvalidTolerance,
     EmptyPageRankSources,
     InvalidGeneratorSize,
@@ -268,6 +269,10 @@ impl fmt::Display for GraphError {
                 write!(f, "reset probability must be finite and in [0, 1]")
             }
             Self::InvalidIterationCount => write!(f, "iteration count must be greater than zero"),
+            Self::InvalidStronglyConnectedIterationCount(iterations) => write!(
+                f,
+                "requirement failed: Number of iterations must be greater than 0, but got {iterations}"
+            ),
             Self::InvalidTolerance => write!(f, "tolerance must be finite and non-negative"),
             Self::EmptyPageRankSources => {
                 write!(f, "personalized PageRank sources must not be empty")
@@ -1244,6 +1249,143 @@ impl<V, E> Graph<V, E> {
                 break;
             }
         }
+        Ok(Graph {
+            vertices: labels,
+            edges: self.edges.clone(),
+            cached: false,
+        })
+    }
+
+    /// Computes GraphX strongly connected components for at most `num_iter`
+    /// outer rounds. Each finalized vertex receives the smallest id in its
+    /// strongly connected component; components not finalized by the limit
+    /// retain their current id, as in GraphX. The algorithm is evaluated over
+    /// the local edge list and does not use a distributed Pregel scheduler.
+    pub fn strongly_connected_components(
+        &self,
+        num_iter: i32,
+    ) -> Result<Graph<VertexId, E>, GraphError>
+    where
+        E: Clone,
+    {
+        if num_iter <= 0 {
+            return Err(GraphError::InvalidStronglyConnectedIterationCount(num_iter));
+        }
+
+        #[derive(Clone, Copy)]
+        struct WorkVertex {
+            color: VertexId,
+            finalized: bool,
+        }
+
+        let mut labels: BTreeMap<_, _> = self.vertices.keys().map(|&id| (id, id)).collect();
+        let mut work: BTreeMap<_, _> = self
+            .vertices
+            .keys()
+            .map(|&id| {
+                (
+                    id,
+                    WorkVertex {
+                        color: id,
+                        finalized: false,
+                    },
+                )
+            })
+            .collect();
+
+        for iteration in 1..=num_iter {
+            // GraphX repeatedly removes finalized vertices and current sources
+            // or sinks before running its two Pregel passes.
+            loop {
+                let mut in_degree: BTreeMap<_, usize> = work.keys().map(|&id| (id, 0)).collect();
+                let mut out_degree = in_degree.clone();
+                for edge in &self.edges {
+                    if work.contains_key(&edge.src_id) && work.contains_key(&edge.dst_id) {
+                        *out_degree.get_mut(&edge.src_id).unwrap() += 1;
+                        *in_degree.get_mut(&edge.dst_id).unwrap() += 1;
+                    }
+                }
+                let to_finalize: Vec<_> = work
+                    .iter()
+                    .filter_map(|(&id, vertex)| {
+                        (vertex.finalized || in_degree[&id] == 0 || out_degree[&id] == 0)
+                            .then_some(id)
+                    })
+                    .collect();
+                if to_finalize.is_empty() {
+                    break;
+                }
+                for id in to_finalize {
+                    if let Some(vertex) = work.remove(&id) {
+                        let has_in_edges = in_degree[&id] > 0;
+                        let has_out_edges = out_degree[&id] > 0;
+                        let label = if has_in_edges && has_out_edges {
+                            vertex.color
+                        } else {
+                            id
+                        };
+                        labels.insert(id, label);
+                    }
+                }
+            }
+
+            if work.is_empty() {
+                break;
+            }
+
+            if iteration < num_iter {
+                // The first Pregel pass starts each remaining vertex with its
+                // own color and propagates the minimum color along outgoing
+                // paths until the local fixed point is reached.
+                let mut colors: BTreeMap<_, _> = work.keys().map(|&id| (id, id)).collect();
+                loop {
+                    let mut next = colors.clone();
+                    for edge in &self.edges {
+                        if let (Some(&source), Some(&destination)) =
+                            (colors.get(&edge.src_id), colors.get(&edge.dst_id))
+                        {
+                            if source < destination {
+                                next.entry(edge.dst_id)
+                                    .and_modify(|current| *current = (*current).min(source));
+                            }
+                        }
+                    }
+                    if next == colors {
+                        break;
+                    }
+                    colors = next;
+                }
+
+                // The second Pregel pass walks backward over edges whose
+                // endpoints have the same color, marking vertices that can
+                // reach that color's root. Those vertices form a finalized SCC.
+                let mut finalized: BTreeSet<_> = colors
+                    .iter()
+                    .filter_map(|(&id, &color)| (id == color).then_some(id))
+                    .collect();
+                loop {
+                    let mut next = finalized.clone();
+                    for edge in &self.edges {
+                        if colors.get(&edge.src_id) == colors.get(&edge.dst_id)
+                            && colors.contains_key(&edge.src_id)
+                            && finalized.contains(&edge.dst_id)
+                        {
+                            next.insert(edge.src_id);
+                        }
+                    }
+                    if next == finalized {
+                        break;
+                    }
+                    finalized = next;
+                }
+
+                for (&id, vertex) in &mut work {
+                    vertex.color = colors[&id];
+                    vertex.finalized = finalized.contains(&id);
+                }
+            }
+        }
+
         Ok(Graph {
             vertices: labels,
             edges: self.edges.clone(),
