@@ -13,3 +13,6 @@ O contrato está em [`GraphOps.degrees` no Spark 4.3.0](https://raw.githubuserco
 O diferencial focal passou **1/1 teste**. A suíte completa de `engine-graph` passou **61/61 testes**, sem falhas ou ignorados. `cargo fmt -p engine-graph -- --check` e `git diff --check` passaram.
 
 Script Scala e fixture versionada: `crates/engine-graph/tests/reference/DegreesReference.scala` e `crates/engine-graph/tests/fixtures/degrees_4_3_0.json`. Saída e logs do Spark: `target/project_audit/2026-12-22-graph-degrees/`.
+## Complemento: lifecycle de cache
+
+`inDegrees`, `outDegrees` e `degrees` passam por `aggregateMessages` e cacheiam os vértices da origem, preservando o estado das arestas. Veja [`graph-aggregate-cache-lifecycle-2026-12-22.md`](graph-aggregate-cache-lifecycle-2026-12-22.md).

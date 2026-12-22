@@ -15,3 +15,6 @@ O contrato está em [`GraphOps.collectNeighborIds` do Spark 4.3.0](https://raw.g
 O diferencial focal passou **1/1 teste**. A suíte completa de `engine-graph` passou **59/59 testes**, sem falhas ou ignorados. `cargo fmt -p engine-graph -- --check` e `git diff --check` passaram.
 
 Script Scala e fixture versionada: `crates/engine-graph/tests/reference/CollectNeighborIdsReference.scala` e `crates/engine-graph/tests/fixtures/collect_neighbor_ids_4_3_0.json`. Saída e logs do Spark: `target/project_audit/2026-12-22-graph-collect-neighbor-ids/`.
+## Complemento: lifecycle de cache
+
+`collectNeighborIds` cacheia os vértices da origem no Spark 4.3.0; o resultado inicia sem cache. `EdgeDirection.Both` falha antes da agregação sem mudar a origem. Veja [`graph-aggregate-cache-lifecycle-2026-12-22.md`](graph-aggregate-cache-lifecycle-2026-12-22.md).

@@ -15,3 +15,6 @@ Antes, o enum Rust não expunha `Both` e `collect_neighbors` devolvia o mapa dir
 O diferencial passou **1/1 teste focal** e a suíte completa `engine-graph` passou **51 testes, zero falhas e zero ignorados**. `cargo fmt -p engine-graph -- --check` passou. Comando: `cargo test -p engine-graph --offline --locked --target-dir target/graph-parity71 -j 2`.
 
 A referência oficial está em [GraphOps.scala do Spark 4.3.0](https://raw.githubusercontent.com/apache/spark/v4.3.0/graphx/src/main/scala/org/apache/spark/graphx/GraphOps.scala). Script, fixture e teste ficam em `crates/engine-graph/tests`; os logs e a saída do oráculo ficam em `target/project_audit/2026-12-22-graph-collect-neighbors/`. O algoritmo Rust segue em memória local; o diferencial não cobre agregação/shuffle distribuídos nem ordenação global de arrays em RDD.
+## Complemento: lifecycle de cache
+
+`collectNeighbors` cacheia os vértices da origem por seu caminho `aggregateMessages`; o resultado inicia sem cache. `EdgeDirection.Both` falha antes dessa chamada e não muda a origem. Detalhes em [`graph-aggregate-cache-lifecycle-2026-12-22.md`](graph-aggregate-cache-lifecycle-2026-12-22.md).

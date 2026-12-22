@@ -13,3 +13,6 @@ O contrato está em [`GraphOps.collectEdges` do Spark 4.3.0](https://raw.githubu
 O diferencial focal passou **1/1 teste**. A suíte completa de `engine-graph` passou **60/60 testes**, sem falhas ou ignorados. `cargo fmt -p engine-graph -- --check` e `git diff --check` passaram.
 
 Script Scala e fixture versionada: `crates/engine-graph/tests/reference/CollectEdgesReference.scala` e `crates/engine-graph/tests/fixtures/collect_edges_4_3_0.json`. Saída e logs do Spark: `target/project_audit/2026-12-22-graph-collect-edges/`.
+## Complemento: lifecycle de cache
+
+`collectEdges` cacheia os vértices da origem pelo caminho `aggregateMessages`; arestas preservam seu estado e o resultado inicia sem cache. `EdgeDirection.Both` falha sem alterar as flags. Veja [`graph-aggregate-cache-lifecycle-2026-12-22.md`](graph-aggregate-cache-lifecycle-2026-12-22.md).

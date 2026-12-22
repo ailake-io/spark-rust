@@ -1,0 +1,14 @@
+{
+  "aggregate_source": [true, true],
+  "aggregate_uncached_edges_source": [true, false],
+  "aggregate_fields_source": [true, true],
+  "in_degrees_source": [true, true],
+  "out_degrees_source": [true, true],
+  "degrees_source": [true, true],
+  "collect_neighbors_source": [true, true],
+  "collect_neighbor_ids_source": [true, true],
+  "collect_edges_source": [true, true],
+  "collect_neighbors_both_error_source": [false, true],
+  "collect_neighbor_ids_both_error_source": [false, true],
+  "collect_edges_both_error_source": [false, true]
+}

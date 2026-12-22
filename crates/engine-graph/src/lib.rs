@@ -1104,7 +1104,8 @@ impl<V, E> Graph<V, E> {
         }
     }
 
-    /// Collects adjacent vertex ids and attributes for each vertex.
+    /// Collects adjacent vertex ids and attributes for each vertex, marking
+    /// source vertices cached like GraphX's aggregateMessages path.
     /// Parallel edges remain separate entries, and isolated vertices map to
     /// an empty list. `EdgeDirection::Both` returns an error, as in GraphX.
     pub fn collect_neighbors(
@@ -1114,6 +1115,7 @@ impl<V, E> Graph<V, E> {
         if direction == EdgeDirection::Both {
             return Err(GraphError::UnsupportedEdgeDirection);
         }
+        set_cache_flag(&self.vertices_cached, true);
         let mut result: BTreeMap<_, _> = self.vertices.keys().map(|&id| (id, Vec::new())).collect();
         for edge in &self.edges {
             if matches!(direction, EdgeDirection::Out | EdgeDirection::Either) {
@@ -1134,7 +1136,8 @@ impl<V, E> Graph<V, E> {
 
     /// Collects adjacent vertex IDs for every vertex in the selected
     /// direction. Parallel edges remain duplicated; `Both` is unsupported by
-    /// GraphX and returns its neighbor-ID-specific error.
+    /// GraphX and returns its neighbor-ID-specific error. Successful calls
+    /// mark source vertices cached like GraphX.
     pub fn collect_neighbor_ids(
         &self,
         direction: EdgeDirection,
@@ -1160,7 +1163,8 @@ impl<V, E> Graph<V, E> {
     /// Collects original incident edges for vertices with at least one edge
     /// in the selected direction. Isolated vertices are omitted; `Either`
     /// contributes each edge to both endpoints, including two copies to a
-    /// self-loop vertex, as in GraphX.
+    /// self-loop vertex, as in GraphX. Successful calls mark source vertices
+    /// cached like GraphX's aggregateMessages path.
     pub fn collect_edges(
         &self,
         direction: EdgeDirection,
@@ -1171,6 +1175,7 @@ impl<V, E> Graph<V, E> {
         if direction == EdgeDirection::Both {
             return Err(GraphError::UnsupportedEdgeDirection);
         }
+        set_cache_flag(&self.vertices_cached, true);
         let mut result = BTreeMap::new();
         for edge in &self.edges {
             if matches!(direction, EdgeDirection::Out | EdgeDirection::Either) {
@@ -1476,8 +1481,10 @@ impl<V, E> Graph<V, E> {
         }
     }
 
-    /// Returns nonzero incoming edge counts, matching GraphX's degree view.
+    /// Returns nonzero incoming edge counts and marks source vertices cached,
+    /// matching GraphX's aggregateMessages-backed degree view.
     pub fn in_degrees(&self) -> BTreeMap<VertexId, u64> {
+        set_cache_flag(&self.vertices_cached, true);
         let mut counts = BTreeMap::new();
         for edge in &self.edges {
             *counts.entry(edge.dst_id).or_insert(0) += 1;
@@ -1485,8 +1492,10 @@ impl<V, E> Graph<V, E> {
         counts
     }
 
-    /// Returns nonzero outgoing edge counts, matching GraphX's degree view.
+    /// Returns nonzero outgoing edge counts and marks source vertices cached,
+    /// matching GraphX's aggregateMessages-backed degree view.
     pub fn out_degrees(&self) -> BTreeMap<VertexId, u64> {
+        set_cache_flag(&self.vertices_cached, true);
         let mut counts = BTreeMap::new();
         for edge in &self.edges {
             *counts.entry(edge.src_id).or_insert(0) += 1;
@@ -1495,8 +1504,10 @@ impl<V, E> Graph<V, E> {
     }
 
     /// Returns nonzero total incident edge counts. Self-loops count twice, as
-    /// they contribute one incoming and one outgoing edge.
+    /// they contribute one incoming and one outgoing edge. Source vertices
+    /// are marked cached, as in GraphX.
     pub fn degrees(&self) -> BTreeMap<VertexId, u64> {
+        set_cache_flag(&self.vertices_cached, true);
         let mut counts = self.in_degrees();
         for edge in &self.edges {
             *counts.entry(edge.src_id).or_insert(0) += 1;
@@ -1506,7 +1517,8 @@ impl<V, E> Graph<V, E> {
 
     /// Aggregates optional messages sent to each edge endpoint. The callback
     /// returns `(message_for_source, message_for_destination)` per directed
-    /// edge; messages for a vertex are folded in edge input order.
+    /// edge; messages for a vertex are folded in edge input order. Calling
+    /// this marks source vertices cached, matching GraphX.
     pub fn aggregate_messages<M, Send, Merge>(
         &self,
         mut send: Send,
@@ -1517,6 +1529,7 @@ impl<V, E> Graph<V, E> {
         M: Clone,
         Merge: FnMut(M, M) -> M,
     {
+        set_cache_flag(&self.vertices_cached, true);
         let mut messages = BTreeMap::<VertexId, M>::new();
         for edge in &self.edges {
             let src = &self.vertices[&edge.src_id];
@@ -1534,7 +1547,8 @@ impl<V, E> Graph<V, E> {
         messages
     }
 
-    /// Aggregates endpoint messages with Spark-style selected triplet fields.
+    /// Aggregates endpoint messages with Spark-style selected triplet fields
+    /// and marks source vertices cached, matching GraphX.
     ///
     /// The callback returns an optional message for the source and destination
     /// respectively. Endpoint attributes omitted by `fields` are `None`; edge
@@ -1550,6 +1564,7 @@ impl<V, E> Graph<V, E> {
         M: Clone,
         Merge: FnMut(M, M) -> M,
     {
+        set_cache_flag(&self.vertices_cached, true);
         let mut messages = BTreeMap::<VertexId, M>::new();
         for edge in &self.edges {
             let triplet = EdgeTripletView {
