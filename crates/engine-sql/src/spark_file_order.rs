@@ -1,14 +1,15 @@
 //! Spark reads the files of a scan largest first (`FilePartition` packing
 //! sorts splits by length, descending), so unordered results list the rows
 //! of bigger files first, ties in Hadoop's listing order (readdir for local
-//! files). DataFusion keeps path order. This rule sorts the scan's files the
-//! Spark way across all groups, then refills the groups in order, keeping
-//! each group's size, so collected rows follow Spark's partition order.
+//! files). DataFusion keeps path order and splits by its own sizes. This
+//! rule rebuilds the scan's partitions as Spark's `FilePartition` does, so
+//! partitions, their files and collected row order follow Spark.
 
 use std::sync::Arc;
 
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Result, config::ConfigOptions};
+use datafusion::datasource::listing::{FileRange, PartitionedFile};
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
@@ -21,7 +22,7 @@ impl PhysicalOptimizerRule for SparkFileOrderRule {
     fn optimize(
         &self,
         plan: Arc<dyn ExecutionPlan>,
-        _config: &ConfigOptions,
+        config_options: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         plan.transform_up(|plan| {
             let Some(source) = plan.downcast_ref::<DataSourceExec>() else {
@@ -30,44 +31,94 @@ impl PhysicalOptimizerRule for SparkFileOrderRule {
             let Some(config) = source.data_source().downcast_ref::<FileScanConfig>() else {
                 return Ok(Transformed::no(plan));
             };
-            // Sorted scans and split files must keep their order.
-            let keep = !config.output_ordering.is_empty()
+            // Sorted scans keep their order.
+            let original_groups = config.file_groups.len();
+            if !config.output_ordering.is_empty()
                 || config.file_groups.iter().map(FileGroup::len).sum::<usize>() < 2
-                || config
-                    .file_groups
-                    .iter()
-                    .flat_map(FileGroup::iter)
-                    .any(|file| file.range.is_some());
-            if keep {
+                    && config
+                        .file_groups
+                        .iter()
+                        .flat_map(FileGroup::iter)
+                        .all(|file| file.range.is_none())
+            {
                 return Ok(Transformed::no(plan));
             }
-            let mut files = config
+            // Whole files (DataFusion's byte ranges merged back), in listing order.
+            let splittable = config
                 .file_groups
                 .iter()
-                .flat_map(|group| group.files().to_vec())
-                .collect::<Vec<_>>();
-            // Spark's sort is stable over Hadoop's listing, which for local
-            // files is the directory's readdir order: equal sizes follow it
-            // (then the path).
+                .flat_map(FileGroup::iter)
+                .any(|file| file.range.is_some());
+            let mut files: Vec<PartitionedFile> = Vec::new();
+            for file in config.file_groups.iter().flat_map(FileGroup::iter) {
+                if !files.iter().any(|f| f.object_meta.location == file.object_meta.location) {
+                    let mut whole = file.clone();
+                    whole.range = None;
+                    files.push(whole);
+                }
+            }
             let listing = readdir_positions(&files);
             files.sort_by(|a, b| {
-                b.object_meta
-                    .size
-                    .cmp(&a.object_meta.size)
-                    .then_with(|| {
-                        listing
-                            .get(a.object_meta.location.as_ref())
-                            .cmp(&listing.get(b.object_meta.location.as_ref()))
-                    })
+                listing
+                    .get(a.object_meta.location.as_ref())
+                    .cmp(&listing.get(b.object_meta.location.as_ref()))
                     .then_with(|| a.object_meta.location.cmp(&b.object_meta.location))
             });
-            let mut files = files.into_iter();
-            // Group statistics no longer describe the refilled groups.
-            let groups = config
-                .file_groups
-                .iter()
-                .map(|group| FileGroup::new(files.by_ref().take(group.len()).collect()))
-                .collect::<Vec<_>>();
+            // FilePartition.maxSplitBytes with Spark's defaults
+            // (maxPartitionBytes 128 MiB, openCostInBytes 4 MiB, minimum
+            // partitions = cores).
+            const MAX_PARTITION_BYTES: u64 = 128 << 20;
+            const OPEN_COST: u64 = 4 << 20;
+            let cores = config_options.execution.target_partitions.max(1) as u64;
+            let total: u64 = files.iter().map(|f| f.object_meta.size + OPEN_COST).sum();
+            let max_split = MAX_PARTITION_BYTES.min(OPEN_COST.max(total / cores));
+            let mut splits: Vec<PartitionedFile> = Vec::new();
+            for file in files {
+                let size = file.object_meta.size;
+                if splittable && size > max_split {
+                    let mut start = 0;
+                    while start < size {
+                        let end = (start + max_split).min(size);
+                        let mut split = file.clone();
+                        split.range = Some(FileRange {
+                            start: start as i64,
+                            end: end as i64,
+                        });
+                        splits.push(split);
+                        start = end;
+                    }
+                } else {
+                    splits.push(file);
+                }
+            }
+            let length = |f: &PartitionedFile| {
+                f.range
+                    .as_ref()
+                    .map_or(f.object_meta.size, |r| (r.end - r.start) as u64)
+            };
+            // Stable: equal lengths keep listing (readdir) order.
+            splits.sort_by(|a, b| length(b).cmp(&length(a)));
+            // FilePartition.getFilePartitions: next-fit packing.
+            let mut groups: Vec<Vec<PartitionedFile>> = Vec::new();
+            let mut current: Vec<PartitionedFile> = Vec::new();
+            let mut current_size = 0;
+            for split in splits {
+                let size = length(&split);
+                if !current.is_empty() && current_size + size > max_split {
+                    groups.push(std::mem::take(&mut current));
+                    current_size = 0;
+                }
+                current_size += size + OPEN_COST;
+                current.push(split);
+            }
+            if !current.is_empty() {
+                groups.push(current);
+            }
+            // A single-partition scan may feed operators that need one partition.
+            if original_groups == 1 {
+                groups = vec![groups.concat()];
+            }
+            let groups = groups.into_iter().map(FileGroup::new).collect::<Vec<_>>();
             let config = FileScanConfigBuilder::from(config.clone())
                 .with_file_groups(groups)
                 .build();

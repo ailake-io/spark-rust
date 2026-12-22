@@ -144,6 +144,7 @@ mod spark_iceberg;
 mod spark_implicit_casts;
 mod spark_interval_arithmetic;
 mod spark_interval_cast;
+mod ordered_limit;
 mod spark_file_order;
 mod spark_interval_literal_rewrite;
 pub use spark_interval_literal_rewrite::SPARK_INTERVAL_TYPE_METADATA;
@@ -18080,7 +18081,8 @@ impl NativeSession {
                     &time_type_enabled,
                 ))))
                 .with_physical_optimizer_rule(Arc::new(lambda_reindex::LambdaReindexRule))
-                .with_physical_optimizer_rule(Arc::new(spark_file_order::SparkFileOrderRule)),
+                .with_physical_optimizer_rule(Arc::new(spark_file_order::SparkFileOrderRule))
+                .with_physical_optimizer_rule(Arc::new(ordered_limit::OrderedLimitRule)),
         )
         .build();
         let mut context = SessionContext::new_with_state(state);

@@ -109,6 +109,7 @@ impl AggregateUDFImpl for ModeFunction {
         Ok(Box::new(ModeAccumulator {
             value_type,
             counts: HashMap::new(),
+            inserted: Vec::new(),
             deterministic: None,
             order_by_descending: args.order_bys.first().map(|sort| sort.options.descending),
         }))
@@ -156,6 +157,8 @@ fn is_orderable_scalar(t: &DataType) -> bool {
 struct ModeAccumulator {
     value_type: DataType,
     counts: HashMap<ScalarValue, u64>,
+    /// Distinct values in first-seen order (Spark's map insertion order).
+    inserted: Vec<ScalarValue>,
     deterministic: Option<bool>,
     order_by_descending: Option<bool>,
 }
@@ -170,6 +173,9 @@ impl ModeAccumulator {
             return Err(DataFusionError::Execution(format!(
                 "mode exceeds the local distinct-value limit of {MAX_DISTINCT_VALUES}"
             )));
+        }
+        if !self.counts.contains_key(&value) {
+            self.inserted.push(value.clone());
         }
         let current = self.counts.entry(value).or_default();
         *current = current.checked_add(count).ok_or_else(|| {
@@ -259,15 +265,25 @@ impl Accumulator for ModeAccumulator {
                     } else {
                         ordering.reverse()
                     }
-                } else if self.deterministic.unwrap_or(false) {
-                    compare_values(ka, kb).unwrap_or(Ordering::Equal).reverse()
                 } else {
-                    Ordering::Equal
+                    compare_values(ka, kb).unwrap_or(Ordering::Equal).reverse()
                 }
             })
         }) else {
             return ScalarValue::try_from(&self.value_type);
         };
+        if self.order_by_descending.is_none() && !self.deterministic.unwrap_or(false) {
+            // Spark: `buffer.maxBy(_._2)` over its OpenHashMap, i.e. the
+            // first most frequent value in hash-slot order.
+            let max_count = self.counts[candidate];
+            let order = open_hash_order(&self.inserted);
+            if let Some(first) = order
+                .into_iter()
+                .find(|key| self.counts.get(key) == Some(&max_count))
+            {
+                return Ok(first);
+            }
+        }
         Ok(candidate.clone())
     }
     fn size(&self) -> usize {
@@ -279,8 +295,11 @@ impl Accumulator for ModeAccumulator {
                 .sum::<usize>()
     }
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        let mut entries = self.counts.iter().collect::<Vec<_>>();
-        entries.sort_by(|(a, _), (b, _)| compare_values(a, b).unwrap_or(Ordering::Equal));
+        let entries = self
+            .inserted
+            .iter()
+            .map(|value| (value, &self.counts[value]))
+            .collect::<Vec<_>>();
         let values = entries
             .iter()
             .map(|(v, _)| (*v).clone())
@@ -366,10 +385,98 @@ fn compare_values(a: &ScalarValue, b: &ScalarValue) -> Option<Ordering> {
     }
 }
 
+fn mix_k1(k1: u32) -> u32 {
+    k1.wrapping_mul(0xcc9e_2d51).rotate_left(15).wrapping_mul(0x1b87_3593)
+}
+
+fn mix_h1(h1: u32, k1: u32) -> u32 {
+    (h1 ^ k1).rotate_left(13).wrapping_mul(5).wrapping_add(0xe654_6b64)
+}
+
+fn fmix(mut h: u32, length: u32) -> u32 {
+    h ^= length;
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xc2b2_ae35);
+    h ^ (h >> 16)
+}
+
+/// Java `hashCode` of the boxed Catalyst value Spark keeps in the map
+/// (`UTF8String` hashes its bytes with Spark's Murmur3, seed 42).
+fn java_hash(value: &ScalarValue) -> u32 {
+    let long = |v: i64| (v ^ ((v as u64) >> 32) as i64) as i32 as u32;
+    match value {
+        ScalarValue::Int8(Some(v)) => *v as i32 as u32,
+        ScalarValue::Int16(Some(v)) => *v as i32 as u32,
+        ScalarValue::Int32(Some(v)) | ScalarValue::Date32(Some(v)) => *v as u32,
+        ScalarValue::Int64(Some(v))
+        | ScalarValue::TimestampMicrosecond(Some(v), _)
+        | ScalarValue::Time64Microsecond(Some(v)) => long(*v),
+        ScalarValue::Boolean(Some(v)) => if *v { 1231 } else { 1237 },
+        ScalarValue::Float32(Some(v)) => {
+            if v.is_nan() { 0x7fc0_0000 } else { v.to_bits() }
+        }
+        ScalarValue::Float64(Some(v)) => {
+            long(if v.is_nan() { 0x7ff8_0000_0000_0000 } else { v.to_bits() as i64 })
+        }
+        ScalarValue::Utf8(Some(text))
+        | ScalarValue::LargeUtf8(Some(text))
+        | ScalarValue::Utf8View(Some(text)) => {
+            let bytes = text.as_bytes();
+            let aligned = bytes.len() - bytes.len() % 4;
+            let mut h1 = 42_u32;
+            for word in bytes[..aligned].chunks_exact(4) {
+                h1 = mix_h1(h1, mix_k1(u32::from_le_bytes([word[0], word[1], word[2], word[3]])));
+            }
+            for &byte in &bytes[aligned..] {
+                h1 = mix_h1(h1, mix_k1(byte as i8 as i32 as u32));
+            }
+            fmix(h1, bytes.len() as u32)
+        }
+        _ => 0,
+    }
+}
+
+/// Iteration order of Spark's `OpenHashMap` holding `keys` (inserted in the
+/// given order): slot `murmur3_32(hashCode) & mask` with triangular probing,
+/// capacity 64 doubling past a 0.7 load factor.
+fn open_hash_order(keys: &[ScalarValue]) -> Vec<ScalarValue> {
+    let mut capacity = 64_usize;
+    while keys.len() > (capacity as f64 * 0.7) as usize {
+        capacity *= 2;
+    }
+    let mut slots: Vec<Option<ScalarValue>> = vec![None; capacity];
+    for key in keys {
+        let hash = fmix(mix_h1(0, mix_k1(java_hash(key))), 4) as usize;
+        let mut position = hash & (capacity - 1);
+        let mut delta = 1;
+        while slots[position].is_some() {
+            position = (position + delta) & (capacity - 1);
+            delta += 1;
+        }
+        slots[position] = Some(key.clone());
+    }
+    slots.into_iter().flatten().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::normalize_mode_key;
     use datafusion::common::ScalarValue;
+
+    #[test]
+    fn ties_follow_spark_open_hash_map_order() {
+        // Spark 4.3.0: mode of (1),(2),(2),(3),(3) is 3.
+        let order = super::open_hash_order(&[
+            ScalarValue::Int32(Some(1)),
+            ScalarValue::Int32(Some(2)),
+            ScalarValue::Int32(Some(3)),
+        ]);
+        let two = order.iter().position(|v| v == &ScalarValue::Int32(Some(2)));
+        let three = order.iter().position(|v| v == &ScalarValue::Int32(Some(3)));
+        assert!(three < two);
+    }
 
     #[test]
     fn mode_key_canonicalizes_distinct_nan_payloads() {
