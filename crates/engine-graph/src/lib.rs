@@ -719,6 +719,16 @@ impl<V, E> Graph<V, E> {
         self.mask(&selected)
     }
 
+    /// Removes self-loop edges while preserving every vertex and all other
+    /// directed edges, matching GraphX's `GraphOps.removeSelfEdges`.
+    pub fn remove_self_edges(&self) -> Self
+    where
+        V: Clone,
+        E: Clone,
+    {
+        self.subgraph(|triplet| triplet.src_id != triplet.dst_id, |_, _| true)
+    }
+
     /// Keeps this graph's vertices and edges also present in `other`, matching
     /// edges by directed `(src_id, dst_id)` endpoints.
     pub fn mask<W, F>(&self, other: &Graph<W, F>) -> Self
