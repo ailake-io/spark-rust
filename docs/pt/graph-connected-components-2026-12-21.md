@@ -11,3 +11,8 @@ A suíte completa de `engine-graph` passou **42 testes, zero falhas e zero ignor
 O script Scala, fixture e testes estão em `crates/engine-graph/tests`. Logs e resumo ficam em `target/project_audit/2026-12-21-graph-connected-components/`. O target compartilhado mediu 150.55 GB durante o fechamento, acima da cota de 150 GB; havia compilações de outros binários ativas, então não removi artefatos compartilhados. A limpeza segura fica para depois que os compiladores terminarem.
 
 A implementação executa localmente em Rust. A comparação não certifica scheduler GraphX distribuído, Pregel/RDD entre executores, shuffle, mensagens, recuperação, escala ou paridade universal de erros. O Spark foi usado somente como oráculo.
+
+
+## Reteste em 2026-12-22
+
+A suíte completa `engine-graph` passou novamente com 104 testes, zero falhas e zero ignorados; os 21 casos de ConnectedComponents continuam cobertos. O inventário foi alinhado ao relatório e preserva o gap real da classe de erro. Não houve alteração de produção.
