@@ -739,6 +739,15 @@ impl<T> Clone for Rdd<T> {
     }
 }
 
+fn zero_partition_rdd<T>() -> Rdd<T> {
+    Rdd {
+        partition_count: 0,
+        cache_clear: None,
+        metadata: RddMetadata::new(),
+        compute: Arc::new(|requested| Err(RddError::PartitionOutOfBounds(requested))),
+    }
+}
+
 impl<T> Rdd<T>
 where
     T: Clone + Send + Sync + 'static,
@@ -2464,7 +2473,38 @@ where
         K: Clone + Eq + std::hash::Hash + Send + Sync + 'static,
         F: Fn(&T) -> K + Send + Sync + 'static,
     {
-        self.key_by(function).group_by_key()
+        self.group_by_with_partitions(self.partition_count, function)
+            .expect("the source partition count is valid")
+    }
+
+    /// `group_by` com número explícito de partições, como `RDD.groupBy`.
+    pub fn group_by_with_partitions<K, F>(
+        &self,
+        output_partitions: usize,
+        function: F,
+    ) -> Result<Rdd<(K, Vec<T>)>, RddError>
+    where
+        K: Clone + Eq + std::hash::Hash + Send + Sync + 'static,
+        F: Fn(&T) -> K + Send + Sync + 'static,
+    {
+        self.key_by(function)
+            .group_by_key_with_partitions(output_partitions)
+    }
+
+    /// `group_by` com particionador customizado, equivalente ao `partitionFunc`
+    /// de PySpark para tipos de chave suportados pelo particionador Rust.
+    pub fn group_by_with_partitioner<K, P, F>(
+        &self,
+        partitioner: P,
+        function: F,
+    ) -> Result<Rdd<(K, Vec<T>)>, RddError>
+    where
+        K: Clone + Eq + std::hash::Hash + Send + Sync + 'static,
+        P: RddPartitioner<K>,
+        F: Fn(&T) -> K + Send + Sync + 'static,
+    {
+        self.key_by(function)
+            .group_by_key_with_partitioner(partitioner)
     }
 
     /// Reduz todos os elementos; um RDD vazio retorna `EmptyReduce`.
@@ -3087,32 +3127,20 @@ where
         output_partitions: usize,
     ) -> Result<Rdd<(K, Vec<V>)>, RddError> {
         if output_partitions == 0 {
-            return Err(RddError::InvalidPartitionCount);
+            return Ok(zero_partition_rdd());
         }
-        let parent = self.clone();
-        Ok(Rdd {
-            partition_count: output_partitions,
-            cache_clear: None,
-            metadata: RddMetadata::new(),
-            compute: Arc::new(move |requested| {
-                let mut positions = std::collections::HashMap::<K, usize>::new();
-                let mut grouped = Vec::<(K, Vec<V>)>::new();
-                for partition in 0..parent.partition_count {
-                    for (key, value) in parent.compute_partition(partition)? {
-                        if let Some(index) = positions.get(&key).copied() {
-                            grouped[index].1.push(value);
-                        } else {
-                            positions.insert(key.clone(), grouped.len());
-                            grouped.push((key, vec![value]));
-                        }
-                    }
-                }
-                Ok(grouped
-                    .into_iter()
-                    .filter(|(key, _)| partition_index(key, output_partitions) == requested)
-                    .collect())
-            }),
-        })
+        self.combine_by_key_with_partitions(
+            output_partitions,
+            |value| vec![value],
+            |mut values, value| {
+                values.push(value);
+                values
+            },
+            |mut left, right| {
+                left.extend(right);
+                left
+            },
+        )
     }
 
     /// `group_by_key` com particionador customizado implementado em Rust.
@@ -3123,6 +3151,9 @@ where
     where
         P: RddPartitioner<K>,
     {
+        if partitioner.num_partitions() == 0 {
+            return Ok(zero_partition_rdd());
+        }
         self.combine_by_key_with_partitioner(
             partitioner,
             |value| vec![value],
@@ -6066,10 +6097,16 @@ mod tests {
                 .expect("empty aggregateByKey")
                 .is_empty()
         );
-        assert!(matches!(
-            empty.group_by_key_with_partitions(0),
-            Err(RddError::InvalidPartitionCount)
-        ));
+        let zero_group_by_key = empty
+            .group_by_key_with_partitions(0)
+            .expect("zero-partition groupByKey");
+        assert_eq!(zero_group_by_key.num_partitions(), 0);
+        assert!(
+            zero_group_by_key
+                .collect()
+                .expect("zero-partition groupByKey action")
+                .is_empty()
+        );
         assert!(matches!(
             empty.reduce_by_key_with_partitions(0, |left, right| left + right),
             Err(RddError::InvalidPartitionCount)
