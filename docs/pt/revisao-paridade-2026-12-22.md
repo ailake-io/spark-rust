@@ -36,3 +36,30 @@ Conferido no código do HEAD `ccee8a5` e com probes contra o Spark 4.3.0 de refe
 ## Inventários (`compat/spark-4.3.0/*.csv`)
 
 Contagem de status é documental, não percentual de paridade: DataFrame 212 (153 subsets testados, 36 auditoria pendente, 9 cobertura a auditar); RDD 106 (73 testados, 14 pendentes, 12 não verificados, 7 ausentes); ML/Graph 163 parciais; funções SQL 573 e PySpark 568 com evidência mista; 325 providers DataFusion registrados.
+
+## Correções de 2026-12-22 (tarde)
+
+- `spark_partition_id()` devolve a partição real (antes sempre 0); coluna `SPARK_PARTITION_ID()`.
+- `range()` sem `numPartitions` usa o número de cores (`defaultParallelism` do `local[*]`).
+- `repartition(n)` distribui como o round-robin do Spark: cada partição de entrada ordenada pelo hash do `UnsafeRow`, início em `XORShiftRandom(id).nextInt(n)`. Conferido contra Spark com int, string, double, nulo e boolean.
+- `limit(n)` sem filtro lê os mesmos arquivos do Spark (DataFusion não descarta arquivos por estatística antes da escolha).
+- JSON com schema inferido decodifica o texto direto com arrow-json; volta ao caminho registro a registro em qualquer recusa (linha corrompida, tipo divergente).
+
+## Benchmark (release, mediana de 3, segundos)
+
+| Caso | Spark 4.3.0 | spark-rust |
+| --- | --- | --- |
+| range agg 50M | 0,84 | 0,42 |
+| parquet filter+agg | 4,94 | 1,01 |
+| join 10M×100k | 1,31 | 0,10 |
+| sort top 2M | 2,12 | 0,06 |
+| window 2M | 2,40 | 0,19 |
+| distinct | 1,27 | 0,15 |
+| CSV leitura+agg | 3,46 | 1,49 |
+| JSON leitura+agg | 1,75 | 1,37 |
+| parquet write 5M | 4,78 | 0,35 |
+| UDF Python 200k | 2,09 | 0,37 |
+| collect 1M | 5,33 | 4,79 |
+| pico RSS (bench inteiro) | 2,4 GB | 1,3 GB |
+
+`MALLOC_ARENA_MAX=4` (glibc) baixa o pico para 0,9 GB, com window ~45% mais lento; `MALLOC_ARENA_MAX=2` dobra o tempo do JSON. Padrão mantido.
