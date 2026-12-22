@@ -331,10 +331,22 @@ impl<V, E> Graph<V, E> {
     }
 
     pub fn vertex_count(&self) -> usize {
-        self.vertices.len()
+        self.num_vertices()
     }
 
     pub fn edge_count(&self) -> usize {
+        self.num_edges()
+    }
+
+    /// Returns the number of vertices, including isolated vertices.
+    /// This is the local equivalent of GraphX `GraphOps.numVertices`.
+    pub fn num_vertices(&self) -> usize {
+        self.vertices.len()
+    }
+
+    /// Returns the number of edges, including parallel edges and self-loops.
+    /// This is the local equivalent of GraphX `GraphOps.numEdges`.
+    pub fn num_edges(&self) -> usize {
         self.edges.len()
     }
 
