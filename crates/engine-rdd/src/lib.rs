@@ -5594,9 +5594,7 @@ where
                 let ordering = spark_double_cmp(pair[0], pair[1]);
                 ordering.is_gt() || (ordering.is_eq() && !equal_single_bucket)
             })
-            || buckets[..buckets.len() - 1]
-                .iter()
-                .any(|value| value.is_nan())
+            || buckets.iter().any(|value| value.is_nan())
         {
             return Err(RddError::InvalidHistogramBuckets);
         }
@@ -5617,7 +5615,7 @@ where
     }
 
     /// Divide o intervalo observado em faixas uniformes e devolve limites e
-    /// contagens. Rejeita RDD vazio e valores NaN/infinito, como Spark.
+    /// contagens. Ignora NaN e rejeita RDD sem valores finitos, como Spark.
     pub fn histogram(&self, bucket_count: usize) -> Result<(Vec<f64>, Vec<u64>), RddError> {
         if bucket_count == 0 || bucket_count > i32::MAX as usize {
             return Err(RddError::InvalidHistogramBucketCount);
@@ -5626,7 +5624,10 @@ where
         for partition in 0..self.partition_count {
             let mut partial = DoubleStats::empty();
             for value in self.compute_partition(partition)? {
-                partial.add(value.to_histogram_f64())?;
+                let value = value.to_histogram_f64();
+                if !value.is_nan() {
+                    partial.add(value)?;
+                }
             }
             stats.merge(partial)?;
         }
@@ -5675,7 +5676,7 @@ fn histogram_bucket(buckets: &[f64], value: f64, even_buckets: bool) -> Option<u
     }
 
     if value.is_nan() {
-        return buckets[last].is_nan().then_some(last - 1);
+        return None;
     }
     match buckets.binary_search_by(|bucket| spark_double_cmp(*bucket, value)) {
         Ok(index) if index < last => Some(index),
