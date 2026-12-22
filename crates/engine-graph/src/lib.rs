@@ -2511,6 +2511,65 @@ impl<V: Clone> VertexRDD<V> {
             .collect()
     }
 
+    /// Local counterpart to Spark `VertexRDD.leftJoin(RDD[(VertexId, W)])`.
+    /// Every vertex on the left is passed to `map`; missing right values are
+    /// `None`, and right-only IDs are discarded. The input iterator is
+    /// consumed when this method is called. Duplicate right IDs keep the last
+    /// value in iterator order; Spark leaves that choice unspecified, making
+    /// this deterministic policy one valid Spark outcome.
+    /// The result itself stays lazy and keeps this RDD's partition metadata.
+    pub fn left_join<I, W, R, F>(&self, other: I, map: F) -> VertexRDD<R>
+    where
+        V: 'static,
+        W: Clone + 'static,
+        R: Clone + 'static,
+        I: IntoIterator<Item = (VertexId, W)>,
+        F: Fn(VertexId, &V, Option<&W>) -> R + 'static,
+    {
+        let mut updates = BTreeMap::new();
+        for (id, value) in other {
+            updates.insert(id, value);
+        }
+        let updates = std::rc::Rc::new(updates);
+        let left = self.clone_shallow();
+        let compute = std::rc::Rc::new(move || {
+            left.materialize_owned()
+                .into_iter()
+                .map(|(id, value)| (id, map(id, &value, updates.get(&id))))
+                .collect()
+        });
+        VertexRDD::from_thunk(compute, self.num_partitions, self.child_lineage("leftJoin"))
+    }
+
+    /// Local counterpart to Spark `VertexRDD.leftZipJoin`. The callback runs
+    /// for every left vertex and receives `None` when its ID is absent on the
+    /// right. Right-only IDs are ignored. Both inputs are evaluated lazily by
+    /// the result, which keeps this RDD's local partition metadata. Unlike
+    /// Spark, this local representation does not track shared index identity;
+    /// it matches values by vertex ID even for independently built inputs.
+    pub fn left_zip_join<W, R, F>(&self, other: &VertexRDD<W>, map: F) -> VertexRDD<R>
+    where
+        V: 'static,
+        W: Clone + 'static,
+        R: Clone + 'static,
+        F: Fn(VertexId, &V, Option<&W>) -> R + 'static,
+    {
+        let left = self.clone_shallow();
+        let right = other.clone_shallow();
+        let compute = std::rc::Rc::new(move || {
+            let left = left.materialize_owned();
+            let right = right.materialize_owned();
+            left.into_iter()
+                .map(|(id, value)| (id, map(id, &value, right.get(&id))))
+                .collect()
+        });
+        VertexRDD::from_thunk(
+            compute,
+            self.num_partitions,
+            self.child_lineage("leftZipJoin"),
+        )
+    }
+
     /// Spark `VertexRDD.minus(VertexRDD)`: retain values from this RDD whose
     /// vertex IDs do not occur in `other`. The child stays lazy and keeps this
     /// RDD's local partition metadata.
