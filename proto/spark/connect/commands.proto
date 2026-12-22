@@ -139,7 +139,10 @@ message WriteOperation {
   BucketBy bucket_by = 8;
 
   // (Optional) A list of configuration options.
-  map<string, string> options = 9;
+  // spark-rust: declared as repeated entries, wire-identical to
+  // `map<string, string>`, so the client's option order survives decoding
+  // (Spark keeps it: it shows in DESCRIBE's Storage Properties).
+  repeated OrderedOption options = 9;
 
   // (Optional) Columns used for clustering the table.
   repeated string clustering_columns = 10;
@@ -557,4 +560,10 @@ message ExecuteExternalCommand {
 
   // (Optional) The options for the runner.
   map<string, string> options = 3;
+}
+
+// spark-rust: one entry of a `map<string, string>` field, in wire order.
+message OrderedOption {
+  string key = 1;
+  string value = 2;
 }

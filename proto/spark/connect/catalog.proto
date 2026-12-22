@@ -163,7 +163,8 @@ message CreateExternalTable {
   optional DataType schema = 4;
   // Options could be empty for valid data source format.
   // The map key is case insensitive.
-  map<string, string> options = 5;
+  // spark-rust: repeated entries, wire-identical to the map (keeps order).
+  repeated CatalogOption options = 5;
 }
 
 // See `spark.catalog.createTable`
@@ -180,7 +181,8 @@ message CreateTable {
   optional DataType schema = 5;
   // Options could be empty for valid data source format.
   // The map key is case insensitive.
-  map<string, string> options = 6;
+  // spark-rust: repeated entries, wire-identical to the map (keeps order).
+  repeated CatalogOption options = 6;
 }
 
 // See `spark.catalog.dropTempView`
@@ -321,4 +323,10 @@ message AnalyzeTable {
   // (Required)
   string table_name = 1;
   bool no_scan = 2;
+}
+
+// spark-rust: one entry of a `map<string, string>` field, in wire order.
+message CatalogOption {
+  string key = 1;
+  string value = 2;
 }

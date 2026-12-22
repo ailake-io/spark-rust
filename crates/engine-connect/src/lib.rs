@@ -952,7 +952,7 @@ impl ConnectSession {
                 Ok(())
             }
             Some(CommandType::WriteOperation(write)) => {
-                no_paths(&write.options)?;
+                no_paths(&option_map(&write.options))?;
                 match write.save_type.as_ref() {
                     Some(proto::write_operation::SaveType::Table(table)) => {
                         catalog_table(&table.table_name)
@@ -2298,7 +2298,7 @@ impl ConnectSession {
             source: write.provider.clone(),
             mode: save_mode as i32,
             partitioning_columns,
-            options: write.options.clone(),
+            options: ordered_options(&write.options),
             bucket_by,
             clustering_columns: write.clustering_columns.clone(),
             ..Default::default()
@@ -2493,7 +2493,7 @@ impl ConnectSession {
             sort_column_names: Vec::new(),
             partitioning_columns: resolved.plain_columns(),
             bucket_by: None,
-            options: HashMap::new(),
+            options: Vec::new(),
             clustering_columns: write.clustering_columns.clone(),
             with_schema_evolution: false,
         };
@@ -2896,7 +2896,7 @@ impl ConnectSession {
                 )),
                 mode: SaveMode::Overwrite as i32,
                 partitioning_columns: Vec::new(),
-                options: HashMap::new(),
+                options: Vec::new(),
                 ..Default::default()
             })
             .await?;
@@ -4031,6 +4031,7 @@ impl ConnectSession {
             }
             // `CREATE TABLE t (...) USING fmt [AS SELECT ...]` without LOCATION:
             // a managed table, written like `saveAsTable`.
+            let create_options = create.ordered_options();
             let body = match create.query {
                 Some(query) => query,
                 None => format!(
@@ -4070,8 +4071,8 @@ impl ConnectSession {
                             save_method: TableSaveMethod::SaveAsTable as i32,
                         })),
                         mode: mode as i32,
+                        options: create_options,
                         partitioning_columns: create.partition_by,
-                        options: create.options,
                         ..Default::default()
                     },
                 )),
@@ -4612,9 +4613,8 @@ impl ConnectSession {
                         },
                     );
                     let storage = table
-                        .options
-                        .iter()
-                        .filter(|(key, _)| !key.eq_ignore_ascii_case("path"))
+                        .spark_ordered_options()
+                        .into_iter()
                         .map(|(key, value)| {
                             // Spark's default redaction (`spark.redaction.regex`
                             // and `spark.sql.redaction.options.regex`).
@@ -6318,6 +6318,7 @@ impl ConnectSession {
             managed: false,
             schema_ddl: schema_fields_to_ddl(&fields)?,
             partition_columns: create.partition_by,
+            option_order: create.option_order.clone(),
             options: create.options.into_iter().collect(),
             properties: create.properties.into_iter().collect(),
             bucket_spec: None,
@@ -6359,6 +6360,7 @@ impl ConnectSession {
             schema_ddl: schema_fields_to_ddl(&fields)?,
             partition_columns: Vec::new(),
             options: [("viewText".to_owned(), body.to_owned())].into_iter().collect(),
+            option_order: Vec::new(),
             properties: Default::default(),
             bucket_spec: None,
         };
@@ -6873,6 +6875,7 @@ impl ConnectSession {
         database: &str,
         name: &str,
     ) -> Result<(), ConnectError> {
+        let write_options = option_map(&write.options);
         use proto::write_operation::SaveMode;
 
         let (database_exists, default_location) = {
@@ -6901,8 +6904,7 @@ impl ConnectSession {
                 "native table writer supports parquet, csv, json, text and orc; got {source:?}"
             )));
         }
-        let explicit_location = write
-            .options
+        let explicit_location = write_options
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case("path"))
             .map(|(_, value)| {
@@ -7088,8 +7090,7 @@ impl ConnectSession {
                 "[_LEGACY_ERROR_TEMP_1241] CREATE-TABLE-AS-SELECT cannot create table with location to a non-empty directory {shown}. To allow overwriting the existing non-empty directory, set 'spark.sql.legacy.allowNonEmptyLocationInCTAS' to true."
             )));
         }
-        let options = write
-            .options
+        let options = write_options
             .iter()
             .filter(|(key, _)| !key.eq_ignore_ascii_case("path"))
             .map(|(key, value)| (key.clone(), value.clone()))
@@ -7103,7 +7104,7 @@ impl ConnectSession {
                 )),
                 mode: SaveMode::Overwrite as i32,
                 partitioning_columns: partition_columns.clone(),
-                options: options.clone(),
+                options: ordered_options(&options),
                 ..Default::default()
             })
             .await?;
@@ -7131,6 +7132,7 @@ impl ConnectSession {
             schema_ddl: schema_fields_to_ddl(&fields)?,
             partition_columns,
             options: options.into_iter().collect(),
+            option_order: write.options.pairs().into_iter().map(|(key, _)| key).collect(),
             properties: Default::default(),
             bucket_spec,
         };
@@ -7421,11 +7423,7 @@ impl ConnectSession {
                 SaveMode::Append
             } as i32,
             partitioning_columns: table.partition_columns.clone(),
-            options: table
-                .options
-                .iter()
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect(),
+            options: ordered_options(&table.options.clone().into_iter().collect::<HashMap<_, _>>()),
             ..Default::default()
         })
         .await?;
@@ -7533,11 +7531,9 @@ impl ConnectSession {
                         )),
                         mode: proto::write_operation::SaveMode::Overwrite as i32,
                         partitioning_columns: table.partition_columns.clone(),
-                        options: table
-                            .options
-                            .iter()
-                            .map(|(key, value)| (key.clone(), value.clone()))
-                            .collect(),
+                        options: ordered_options(
+                            &table.options.clone().into_iter().collect::<HashMap<_, _>>(),
+                        ),
                         ..Default::default()
                     }),
                 )
@@ -7588,8 +7584,7 @@ impl ConnectSession {
 
     async fn execute_jdbc_write(&self, write: &proto::WriteOperation) -> Result<(), ConnectError> {
         use proto::write_operation::SaveMode;
-        let options_ci: std::collections::HashMap<String, String> = write
-            .options
+        let options_ci: std::collections::HashMap<String, String> = option_map(&write.options)
             .iter()
             .map(|(key, value)| (key.to_ascii_lowercase(), value.clone()))
             .collect();
@@ -7656,6 +7651,7 @@ impl ConnectSession {
         write: &proto::WriteOperation,
     ) -> Result<(), ConnectError> {
         use proto::write_operation::{SaveMode, SaveType};
+        let write_options = option_map(&write.options);
 
         if write
             .source
@@ -7705,13 +7701,13 @@ impl ConnectSession {
         }
 
         let csv_options = if format == "csv" {
-            Some(csv_writer_options(&write.options)?)
+            Some(csv_writer_options(&write_options)?)
         } else {
             None
         };
 
         let (text_line_sep, text_compression) = if format == "text" {
-            for key in write.options.keys() {
+            for key in write_options.keys() {
                 if !key.eq_ignore_ascii_case("lineSep") && !key.eq_ignore_ascii_case("compression")
                 {
                     return Err(ConnectError::UnsupportedPlan(format!(
@@ -7719,14 +7715,12 @@ impl ConnectSession {
                     )));
                 }
             }
-            let line_sep = write
-                .options
+            let line_sep = write_options
                 .iter()
                 .find(|(key, _)| key.eq_ignore_ascii_case("lineSep"))
                 .map(|(_, value)| value.as_str())
                 .unwrap_or("\n");
-            let compression = write
-                .options
+            let compression = write_options
                 .iter()
                 .find(|(key, _)| key.eq_ignore_ascii_case("compression"))
                 .map(|(_, value)| value.as_str());
@@ -7738,8 +7732,7 @@ impl ConnectSession {
             // Parquet write). Parquet/ORC options only pick codecs and
             // encodings (ponytail: accepted, written with the default codec);
             // JSON options that change the text written are refused.
-            let mut names = write
-                .options
+            let mut names = write_options
                 .keys()
                 .filter(|key| {
                     format == "json"
@@ -7792,7 +7785,7 @@ impl ConnectSession {
             mode => mode,
         };
         if format == "iceberg" {
-            if !write.options.is_empty() {
+            if !write_options.is_empty() {
                 return Err(ConnectError::UnsupportedPlan(
                     "native Iceberg writer does not yet support per-write options".into(),
                 ));
@@ -7837,7 +7830,7 @@ impl ConnectSession {
             return Ok(());
         }
         if format == "delta" {
-            if !write.options.is_empty() {
+            if !write_options.is_empty() {
                 return Err(ConnectError::UnsupportedPlan(
                     "native Delta writer does not yet support per-write options".into(),
                 ));
@@ -7931,8 +7924,7 @@ impl ConnectSession {
                     "native XML writer only supports local paths".into(),
                 ));
             }
-            let options = write
-                .options
+            let options = write_options
                 .iter()
                 .map(|(key, value)| (key.to_ascii_lowercase(), value.as_str()))
                 .collect::<HashMap<_, _>>();
@@ -7954,7 +7946,7 @@ impl ConnectSession {
             return Ok(());
         }
         let explicit_nulls = format == "json"
-            && write.options.iter().any(|(key, value)| {
+            && write_options.iter().any(|(key, value)| {
                 key.eq_ignore_ascii_case("ignoreNullFields") && value.eq_ignore_ascii_case("false")
             });
         if explicit_nulls {
@@ -8041,8 +8033,7 @@ impl ConnectSession {
             // The write option wins over spark.sql.parquet.compression.codec.
             let text_codec = (format == "csv" || format == "json")
                 .then(|| {
-                    write
-                        .options
+                    write_options
                         .iter()
                         .find(|(key, _)| {
                             key.eq_ignore_ascii_case("compression")
@@ -8053,8 +8044,7 @@ impl ConnectSession {
                 .flatten();
             let compression: Option<String> = (format == "parquet")
                 .then(|| {
-                    write
-                        .options
+                    write_options
                         .iter()
                         .find(|(key, _)| {
                             key.eq_ignore_ascii_case("compression")
@@ -15553,6 +15543,8 @@ struct ManagedCreateTable {
     query: Option<String>,
     partition_by: Vec<String>,
     options: std::collections::HashMap<String, String>,
+    /// Option keys in SQL order (`path` last when LOCATION is given).
+    option_order: Vec<String>,
     replace: bool,
     if_not_exists: bool,
     properties: Vec<(String, String)>,
@@ -15646,6 +15638,26 @@ fn parse_sql_properties(clause: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+impl ManagedCreateTable {
+    fn ordered_options(&self) -> Vec<proto::OrderedOption> {
+        let mut keys = self.option_order.clone();
+        let mut rest = self
+            .options
+            .keys()
+            .filter(|key| !keys.contains(key))
+            .cloned()
+            .collect::<Vec<_>>();
+        rest.sort();
+        keys.extend(rest);
+        keys.into_iter()
+            .filter_map(|key| {
+                let value = self.options.get(&key)?.clone();
+                Some(proto::OrderedOption { key, value })
+            })
+            .collect()
+    }
+}
+
 fn parse_managed_create_table(sql: &str) -> Option<ManagedCreateTable> {
     use datafusion::sql::sqlparser::ast::{
         CreateTableOptions, HiveDistributionStyle, HiveIOFormat, Statement,
@@ -15708,7 +15720,7 @@ fn parse_managed_create_table(sql: &str) -> Option<ManagedCreateTable> {
             }
         }
     }
-    let mut options: std::collections::HashMap<String, String> = match &create.table_options {
+    let mut ordered: Vec<(String, String)> = match &create.table_options {
         CreateTableOptions::Options(options) | CreateTableOptions::With(options) => options
             .iter()
             .filter_map(|option| match option {
@@ -15721,10 +15733,17 @@ fn parse_managed_create_table(sql: &str) -> Option<ManagedCreateTable> {
             .collect(),
         _ => Default::default(),
     };
-    options.extend(options_clause.as_deref().map(parse_sql_properties).unwrap_or_default());
+    ordered.extend(options_clause.as_deref().map(parse_sql_properties).unwrap_or_default());
     if let Some(location) = location {
-        options.insert("path".into(), location.trim_matches('\'').to_owned());
+        ordered.push(("path".into(), location.trim_matches('\'').to_owned()));
     }
+    let mut option_order: Vec<String> = Vec::new();
+    for (key, _) in &ordered {
+        if !option_order.contains(key) {
+            option_order.push(key.clone());
+        }
+    }
+    let options: std::collections::HashMap<String, String> = ordered.into_iter().collect();
     let mut properties = properties_clause
         .as_deref()
         .map(parse_sql_properties)
@@ -15772,6 +15791,7 @@ fn parse_managed_create_table(sql: &str) -> Option<ManagedCreateTable> {
         query: create.query.as_ref().map(|query| query.to_string()),
         partition_by,
         options,
+        option_order,
         replace: create.or_replace,
         if_not_exists: create.if_not_exists,
     })
@@ -16471,6 +16491,46 @@ fn parse_spark_ddl_field(definition: &str) -> Result<Field, ConnectError> {
 }
 
 /// `<type> [NOT NULL] COMMENT '<text>'` → (`<type> [NOT NULL]`, text).
+/// Options of a Connect message as `(key, value)` pairs in the order the
+/// client sent them (ordered entries) or any order (plain maps).
+pub(crate) trait OptionPairs {
+    fn pairs(&self) -> Vec<(String, String)>;
+}
+
+impl OptionPairs for Vec<proto::OrderedOption> {
+    fn pairs(&self) -> Vec<(String, String)> {
+        self.iter().map(|o| (o.key.clone(), o.value.clone())).collect()
+    }
+}
+
+impl OptionPairs for Vec<proto::CatalogOption> {
+    fn pairs(&self) -> Vec<(String, String)> {
+        self.iter().map(|o| (o.key.clone(), o.value.clone())).collect()
+    }
+}
+
+impl OptionPairs for HashMap<String, String> {
+    fn pairs(&self) -> Vec<(String, String)> {
+        let mut pairs = self.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>();
+        pairs.sort();
+        pairs
+    }
+}
+
+/// Options as a map (a later duplicate key wins, as protobuf maps decode).
+pub(crate) fn option_map(options: &impl OptionPairs) -> HashMap<String, String> {
+    options.pairs().into_iter().collect()
+}
+
+/// Options as wire-ordered `WriteOperation` entries.
+pub(crate) fn ordered_options(options: &impl OptionPairs) -> Vec<proto::OrderedOption> {
+    options
+        .pairs()
+        .into_iter()
+        .map(|(key, value)| proto::OrderedOption { key, value })
+        .collect()
+}
+
 fn split_ddl_comment(type_text: &str) -> (&str, Option<String>) {
     let trimmed = type_text.trim_end();
     if !trimmed.ends_with('\'') {

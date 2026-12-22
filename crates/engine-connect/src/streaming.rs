@@ -2791,7 +2791,7 @@ async fn write_sink(
                 },
                 partitioning_columns: partitioning.to_vec(),
                 clustering_columns: clustering.to_vec(),
-                options: options.clone(),
+                options: crate::ordered_options(options),
                 ..Default::default()
             };
             session.execute_write_operation(&write).await
@@ -2832,7 +2832,7 @@ async fn write_sink(
                 },
                 partitioning_columns: partitioning.to_vec(),
                 clustering_columns: clustering.to_vec(),
-                options: options.clone(),
+                options: crate::ordered_options(options),
                 ..Default::default()
             };
             session.execute_write_operation(&write).await
@@ -3052,7 +3052,7 @@ async fn write_checkpointed_local_partitioned_file_batch(
         )),
         mode: proto::write_operation::SaveMode::Append as i32,
         partitioning_columns: partitioning.to_vec(),
-        options: options.clone(),
+        options: crate::ordered_options(options),
         ..Default::default()
     };
     if let Err(error) = session.execute_write_operation(&write).await {

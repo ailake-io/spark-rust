@@ -18028,7 +18028,10 @@ impl NativeSession {
             .set_bool(
                 "datafusion.execution.enable_ansi_mode",
                 options.ansi_enabled,
-            );
+            )
+            // Spark tasks read their own files: with stealing, rows of
+            // unordered scans come back in a different order on every run.
+            .set_bool("datafusion.execution.enable_file_stream_work_stealing", false);
         if let Some(time_zone) = options.time_zone {
             config = config.set_str("datafusion.execution.time_zone", &time_zone);
         }

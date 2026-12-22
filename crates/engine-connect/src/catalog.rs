@@ -30,6 +30,9 @@ pub(crate) struct CatalogTable {
     pub schema_ddl: String,
     pub partition_columns: Vec<String>,
     pub options: BTreeMap<String, String>,
+    /// Option keys in the order the writer gave them, `path` included
+    /// (Spark's storage-properties order depends on it).
+    pub option_order: Vec<String>,
     /// `TBLPROPERTIES` (`DataFrameWriterV2.tableProperty`).
     pub properties: BTreeMap<String, String>,
     pub bucket_spec: Option<BucketSpec>,
@@ -59,6 +62,31 @@ impl std::fmt::Display for BucketSpec {
 }
 
 impl CatalogTable {
+    /// Options (without `path`) in the order Spark's `Map` iterates them:
+    /// insertion order while the writer had at most four options
+    /// (`Map1`..`Map4`), else `immutable.HashMap`'s CHAMP trie order.
+    pub fn spark_ordered_options(&self) -> Vec<(String, String)> {
+        let mut keys = self
+            .option_order
+            .iter()
+            .filter(|key| self.options.contains_key(*key))
+            .cloned()
+            .collect::<Vec<_>>();
+        for key in self.options.keys() {
+            if !keys.contains(key) {
+                keys.push(key.clone());
+            }
+        }
+        let total = self.option_order.len().max(self.options.len());
+        if total > 4 {
+            keys = champ_order(keys);
+        }
+        keys.into_iter()
+            .filter(|key| !key.eq_ignore_ascii_case("path"))
+            .filter_map(|key| self.options.get(&key).map(|value| (key, value.clone())))
+            .collect()
+    }
+
     /// Nome qualificado como o Spark exibe em mensagens: `spark_catalog`.`db`.`t`.
     pub fn quoted_name(&self) -> String {
         format!("`spark_catalog`.`{}`.`{}`", self.database, self.name)
@@ -74,6 +102,7 @@ impl CatalogTable {
             "schema": self.schema_ddl,
             "partitionColumns": self.partition_columns,
             "options": self.options,
+            "optionOrder": self.option_order,
             "properties": self.properties,
             "bucketSpec": self.bucket_spec.as_ref().map(|spec| json!({
                 "numBuckets": spec.num_buckets,
@@ -99,6 +128,11 @@ impl CatalogTable {
                 .map(|column| column.as_str().map(str::to_owned))
                 .collect::<Option<_>>()?,
             options: string_map(value.get("options")?)?,
+            option_order: value
+                .get("optionOrder")
+                .and_then(Value::as_array)
+                .map(|keys| keys.iter().filter_map(|k| k.as_str().map(str::to_owned)).collect())
+                .unwrap_or_default(),
             properties: string_map(value.get("properties")?)?,
             bucket_spec: match value.get("bucketSpec") {
                 None | Some(Value::Null) => None,
@@ -1131,6 +1165,7 @@ mod tests {
             schema_ddl: "a INT".into(),
             partition_columns: vec![],
             options: BTreeMap::from([("k".into(), "v".into())]),
+            option_order: Vec::new(),
             properties: BTreeMap::from([("owner".into(), "me".into())]),
             bucket_spec: Some(BucketSpec {
                 num_buckets: 4,
@@ -1341,4 +1376,66 @@ pub(crate) fn show_create_table(
         out.push_str(&concat_by_multi_lines(&quote_pairs(&properties)));
     }
     out
+}
+
+/// Java `String.hashCode` (UTF-16 code units).
+fn java_string_hash(text: &str) -> i32 {
+    text.encode_utf16()
+        .fold(0_i32, |hash, unit| hash.wrapping_mul(31).wrapping_add(i32::from(unit)))
+}
+
+/// `scala.collection.Hashing.improve`, applied by `immutable.HashMap`.
+fn scala_improve(hash: i32) -> i32 {
+    let mut h = hash.wrapping_add(!(hash << 9));
+    h ^= ((h as u32) >> 14) as i32;
+    h = h.wrapping_add(h << 4);
+    h ^ ((h as u32) >> 10) as i32
+}
+
+/// Iteration order of Scala 2.13's `immutable.HashMap` (CHAMP): at each
+/// level, keys alone in their 5-bit hash fragment come first (by fragment),
+/// then sub-tries of shared fragments (by fragment), depth first.
+pub(crate) fn champ_order(keys: Vec<String>) -> Vec<String> {
+    fn order(entries: Vec<(u32, String)>, shift: u32, output: &mut Vec<String>) {
+        if shift >= 32 {
+            output.extend(entries.into_iter().map(|(_, key)| key));
+            return;
+        }
+        let mut groups = BTreeMap::<u32, Vec<(u32, String)>>::new();
+        for entry in entries {
+            groups.entry((entry.0 >> shift) & 31).or_default().push(entry);
+        }
+        let mut nodes = Vec::new();
+        for (_, group) in groups {
+            if group.len() == 1 {
+                output.extend(group.into_iter().map(|(_, key)| key));
+            } else {
+                nodes.push(group);
+            }
+        }
+        for group in nodes {
+            order(group, shift + 5, output);
+        }
+    }
+    let entries = keys
+        .into_iter()
+        .map(|key| (scala_improve(java_string_hash(&key)) as u32, key))
+        .collect();
+    let mut output = Vec::new();
+    order(entries, 0, &mut output);
+    output
+}
+
+#[cfg(test)]
+mod champ_order_tests {
+    /// Orders Spark 4.3.0 printed in DESCRIBE's Storage Properties.
+    #[test]
+    fn matches_scala_hash_map_iteration() {
+        let keys = |list: &[&str]| list.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        assert_eq!(super::champ_order(keys(&["m", "c", "q", "aa", "b"])), keys(&["m", "c", "aa", "q", "b"]));
+        assert_eq!(
+            super::champ_order(keys(&["opt1", "header", "sep", "z9", "cmpx", "foo", "bar", "x_y"])),
+            keys(&["opt1", "x_y", "bar", "header", "cmpx", "foo", "sep", "z9"])
+        );
+    }
 }
