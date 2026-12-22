@@ -15,3 +15,8 @@ Para `numIter = 0`, a mensagem Rust coincide com Spark (`requirement failed: Num
 O teste focal passou **1/1**; a suíte completa de `engine-graph` passou **67/67 testes**, sem falhas ou ignorados. `cargo fmt -p engine-graph -- --check` e `git diff --check` passaram.
 
 Referência e fixture permanentes: `crates/engine-graph/tests/reference/StronglyConnectedComponentsReference.scala` e `crates/engine-graph/tests/fixtures/strongly_connected_components_4_3_0.json`. Saída, logs e probe Pregel estão em `target/project_audit/2026-12-22-graph-scc/`.
+
+
+## Reteste em 2026-12-22
+
+A suíte completa `engine-graph` passou novamente com 104 testes, zero falhas e zero ignorados; o teste focal SCC passou 1/1. O inventário recebeu a linha 144 que faltava e o resumo GraphOps foi alinhado ao teste existente. O algoritmo de produção não precisou de alteração.
