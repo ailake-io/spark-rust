@@ -41,6 +41,12 @@ impl XmlOptions {
                 )
             }
         };
+        if writing {
+            require_xml_name(&row_tag)?;
+            if let Some(root) = options.get("roottag") {
+                require_xml_name(root)?;
+            }
+        }
         Ok(Self {
             row_tag,
             root_tag: options.get("roottag").map_or("ROWS", |v| v).to_string(),
@@ -74,6 +80,29 @@ struct Element {
     text: String,
 }
 
+const MAX_XML_DEPTH: usize = 1000;
+
+/// XML `Name` production (ASCII subset plus any non-ASCII letter): names
+/// written as tags or attributes must not break the document.
+pub(crate) fn is_xml_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_alphabetic() || first == '_' || first == ':')
+        && chars.all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | ':' | '-' | '.'))
+}
+
+fn require_xml_name(name: &str) -> Result<(), String> {
+    if is_xml_name(name) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{name:?} is not a valid XML element or attribute name"
+        ))
+    }
+}
+
 fn parse_rows(text: &str, row_tag: &str) -> Result<Vec<Element>, String> {
     let mut reader = quick_xml::Reader::from_str(text);
     let mut stack: Vec<(String, Element)> = Vec::new();
@@ -99,6 +128,12 @@ fn parse_rows(text: &str, row_tag: &str) -> Result<Vec<Element>, String> {
     loop {
         match reader.read_event().map_err(|error| error.to_string())? {
             Event::Start(start) => {
+                // Conversion and inference recurse per level.
+                if stack.len() >= MAX_XML_DEPTH {
+                    return Err(format!(
+                        "XML nesting deeper than {MAX_XML_DEPTH} levels is not supported"
+                    ));
+                }
                 let name = String::from_utf8_lossy(start.local_name().as_ref()).into_owned();
                 if row_depth.is_none() && name == row_tag {
                     row_depth = Some(stack.len());
@@ -603,13 +638,20 @@ fn scalar_text(value: &Value) -> String {
 }
 
 /// One element (`name`) for `value`, indented `depth` levels of four spaces.
-fn write_element(out: &mut String, name: &str, value: &Value, depth: usize, options: &XmlOptions) {
+fn write_element(
+    out: &mut String,
+    name: &str,
+    value: &Value,
+    depth: usize,
+    options: &XmlOptions,
+) -> Result<(), String> {
+    require_xml_name(name)?;
     let indent = "    ".repeat(depth);
     match value {
         Value::Null => {}
         Value::Array(items) => {
             for item in items {
-                write_element(out, name, item, depth, options);
+                write_element(out, name, item, depth, options)?;
             }
         }
         Value::Object(fields) => {
@@ -625,9 +667,11 @@ fn write_element(out: &mut String, name: &str, value: &Value, depth: usize, opti
                 } else if !options.attribute_prefix.is_empty()
                     && key.starts_with(&options.attribute_prefix)
                 {
+                    let attribute = &key[options.attribute_prefix.len()..];
+                    require_xml_name(attribute)?;
                     attributes.push_str(&format!(
                         " {}=\"{}\"",
-                        &key[options.attribute_prefix.len()..],
+                        attribute,
                         escape(&scalar_text(value), true)
                     ));
                 } else {
@@ -637,14 +681,14 @@ fn write_element(out: &mut String, name: &str, value: &Value, depth: usize, opti
             if children.is_empty() {
                 let text = text.map(|t| escape(&t, false)).unwrap_or_default();
                 out.push_str(&format!("{indent}<{name}{attributes}>{text}</{name}>\n"));
-                return;
+                return Ok(());
             }
             out.push_str(&format!("{indent}<{name}{attributes}>\n"));
             if let Some(text) = text {
                 out.push_str(&format!("{indent}    {}\n", escape(&text, false)));
             }
             for (key, value) in children {
-                write_element(out, key, value, depth + 1, options);
+                write_element(out, key, value, depth + 1, options)?;
             }
             out.push_str(&format!("{indent}</{name}>\n"));
         }
@@ -655,6 +699,7 @@ fn write_element(out: &mut String, name: &str, value: &Value, depth: usize, opti
             ));
         }
     }
+    Ok(())
 }
 
 /// The whole file text Spark writes for `batches`.
@@ -712,6 +757,16 @@ mod tests {
         let mut map = HashMap::new();
         map.insert("rowtag".to_string(), "row");
         XmlOptions::parse(&map, false).unwrap()
+    }
+
+    #[test]
+    fn rejects_bad_names_and_deep_nesting() {
+        assert!(is_xml_name("a_b-1.c"));
+        assert!(!is_xml_name("a b"));
+        assert!(!is_xml_name("x><evil"));
+        assert!(!is_xml_name("1a"));
+        let deep = format!("<row>{}{}</row>", "<a>".repeat(2000), "</a>".repeat(2000));
+        assert!(parse_rows(&deep, "row").is_err());
     }
 
     #[test]
