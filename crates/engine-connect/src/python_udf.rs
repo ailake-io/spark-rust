@@ -555,13 +555,18 @@ if eval_type == 302:
             if hasattr(_obj, "terminate"):
                 _collect_arrow(_obj.terminate(), len(arg_rows) - 1 if arg_rows else 0)
 else:
+    if table_args:
+        from pyspark.sql import Row
+        for _row in arg_rows:
+            for _i in table_args:
+                _row[_i] = Row(**_row[_i])
     with contextlib.redirect_stdout(sys.stderr):
         if partitions:
             for (_gs, _ge) in partitions:
                 _gobj = func() if isinstance(func, type) else func
                 _geval = _gobj.eval if hasattr(_gobj, "eval") else _gobj
                 for row_index in range(_gs, _ge):
-                    for produced in _geval(*arg_rows[row_index]):
+                    for produced in _geval(*arg_rows[row_index]) or ():
                         if isinstance(produced, (list, tuple)):
                             values = list(produced)
                         else:
@@ -576,7 +581,7 @@ else:
                         results.append({"input": max(_gs, _ge - 1) if _ge > _gs else _gs, "values": [_jsonable(v) for v in values]})
         else:
             for row_index, row in enumerate(arg_rows):
-                for produced in eval_fn(*row):
+                for produced in eval_fn(*row) or ():
                     if isinstance(produced, (list, tuple)):
                         values = list(produced)
                     else:

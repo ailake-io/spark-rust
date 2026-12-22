@@ -601,7 +601,7 @@ fn spark_exception_classes(class: Option<&str>, state: Option<&str>) -> &'static
             "java.lang.Exception",
             "java.lang.Throwable",
         ]
-    } else if base.starts_with("PARSE_") || state == "42601" {
+    } else if base.starts_with("PARSE_") || base == "INVALID_SQL_SYNTAX" || state == "42601" {
         &[
             "org.apache.spark.sql.catalyst.parser.ParseException",
             "org.apache.spark.sql.AnalysisException",

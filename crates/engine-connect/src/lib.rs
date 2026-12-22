@@ -3166,6 +3166,7 @@ impl ConnectSession {
             Table {
                 sql: String,
                 partition_cols: Vec<String>,
+                single_partition: bool,
             },
             Column(String),
         }
@@ -3180,17 +3181,30 @@ impl ConnectSession {
                         "TABLE UDTF argument requires a relation".into(),
                     ));
                 }
-                // Split off an optional trailing PARTITION BY <cols> (this
-                // token is the last separated argument; see caller).
-                let (rel_text, partition_cols) = split_partition_by(rest);
-                let sql = if rel_text.starts_with('(') && rel_text.ends_with(')') {
-                    rel_text[1..rel_text.len() - 1].trim().to_string()
+                if !rest.starts_with('(') {
+                    let name = rest.split_whitespace().next().unwrap_or(rest);
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "[INVALID_SQL_SYNTAX.INVALID_TABLE_FUNCTION_IDENTIFIER_ARGUMENT_MISSING_PARENTHESES] Invalid SQL syntax: Syntax error: call to table-valued function is invalid because parentheses are missing around the provided TABLE argument `{name}`; please surround this with parentheses and try again. SQLSTATE: 42000"
+                    )));
+                }
+                let spec = parse_table_argument(rest);
+                // Rows reach the worker grouped by the partition columns and
+                // in the requested order, as Spark's repartition + sort.
+                let mut sort_keys = spec.partition_cols.clone();
+                sort_keys.extend(spec.order_by.iter().cloned());
+                let sql = if sort_keys.is_empty() {
+                    spec.relation_sql
                 } else {
-                    format!("SELECT * FROM {rel_text}")
+                    format!(
+                        "SELECT * FROM ({}) __udtf_table_arg ORDER BY {}",
+                        spec.relation_sql,
+                        sort_keys.join(", ")
+                    )
                 };
                 return Ok(ArgToken::Table {
                     sql,
-                    partition_cols,
+                    partition_cols: spec.partition_cols,
+                    single_partition: spec.single_partition,
                 });
             }
             if let Some(value) = parse_literal(trimmed) {
@@ -3214,26 +3228,81 @@ impl ConnectSession {
             )))
         }
 
-        fn split_partition_by(rest: &str) -> (String, Vec<String>) {
-            let lower = rest.to_ascii_lowercase();
-            if let Some(at) = lower.rfind("partition by") {
-                let before = rest[..at].trim();
-                let after = rest[at + "partition by".len()..].trim();
-                let cols = after
-                    .split(',')
-                    .map(|c| {
-                        c.trim()
-                            .rsplit('.')
-                            .next()
-                            .unwrap_or(c.trim())
-                            .trim_matches('`')
-                            .to_string()
-                    })
-                    .filter(|c| !c.is_empty())
-                    .collect();
-                (before.to_string(), cols)
+        struct TableArgument {
+            relation_sql: String,
+            partition_cols: Vec<String>,
+            single_partition: bool,
+            order_by: Vec<String>,
+        }
+
+        /// `TABLE(name)` / `TABLE(<query>)`, then optional
+        /// `WITH SINGLE PARTITION` or `PARTITION BY x | (x, y)`, then optional
+        /// `ORDER BY s | (s, t)`.
+        fn parse_table_argument(rest: &str) -> TableArgument {
+            let (relation, tail) = match find_matching_paren(rest, 0) {
+                Some(close) => (rest[1..close].trim(), rest[close + 1..].trim()),
+                None => (rest, ""),
+            };
+            let first_word = relation
+                .split(|ch: char| ch.is_whitespace() || ch == '(')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let relation_sql = if matches!(
+                first_word.as_str(),
+                "select" | "with" | "values" | "from" | "table"
+            ) {
+                relation.to_string()
             } else {
-                (rest.to_string(), Vec::new())
+                format!("SELECT * FROM {relation}")
+            };
+            let list = |text: &str| -> Vec<String> {
+                let text = text.trim();
+                let inner = if text.starts_with('(') && find_matching_paren(text, 0) == Some(text.len() - 1) {
+                    &text[1..text.len() - 1]
+                } else {
+                    text
+                };
+                split_top_level_args(inner)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|item| item.trim().to_string())
+                    .filter(|item| !item.is_empty())
+                    .collect()
+            };
+            let lower = tail.to_ascii_lowercase();
+            let order_at = lower.find("order by").or_else(|| lower.find("sort by"));
+            let (partition_text, order_by) = match order_at {
+                Some(at) => {
+                    let keyword = if lower[at..].starts_with("order") { "order by" } else { "sort by" };
+                    (&tail[..at], list(&tail[at + keyword.len()..]))
+                }
+                None => (tail, Vec::new()),
+            };
+            let partition_lower = partition_text.trim().to_ascii_lowercase();
+            let single_partition = partition_lower.starts_with("with single partition");
+            let partition_cols = ["partition by", "distribute by"]
+                .iter()
+                .find_map(|keyword| {
+                    partition_lower
+                        .strip_prefix(keyword)
+                        .map(|_| list(&partition_text.trim()[keyword.len()..]))
+                })
+                .unwrap_or_default()
+                .into_iter()
+                .map(|col| {
+                    col.rsplit('.')
+                        .next()
+                        .unwrap_or(&col)
+                        .trim_matches('`')
+                        .to_string()
+                })
+                .collect();
+            TableArgument {
+                relation_sql,
+                partition_cols,
+                single_partition,
+                order_by,
             }
         }
 
@@ -3340,17 +3409,22 @@ impl ConnectSession {
         let after_from_lower = &lower[from_at + " from ".len()..];
 
         // ---- Head form: SELECT <list> FROM <udtf>(<args>) ----
-        if let Some(open) = after_from.find('(') {
+        if let Some((open, close)) = after_from
+            .find('(')
+            .and_then(|open| find_matching_paren(after_from, open).map(|close| (open, close)))
+        {
             let name = after_from[..open].trim();
+            // Whatever follows the call (alias, WHERE, ORDER BY, LIMIT) runs
+            // over the UDTF result.
+            let tail = after_from[close + 1..].trim();
             if !name.is_empty()
-                && after_from.ends_with(')')
                 && name
                     .chars()
                     .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
             {
                 if let Some(udtf) = registered_for(name)? {
                     let projection = projection.clone();
-                    let args_text = &after_from[open + 1..after_from.len() - 1];
+                    let args_text = &after_from[open + 1..close];
                     let tokens = split_top_level_args(args_text).ok_or_else(|| {
                         ConnectError::UnsupportedPlan("malformed UDTF arguments in SQL".into())
                     })?;
@@ -3390,6 +3464,9 @@ impl ConnectSession {
                             _ => None,
                         })
                         .unwrap_or_default();
+                    let single_partition = classified.iter().any(|t| {
+                        matches!(t, ArgToken::Table { single_partition: true, .. })
+                    });
                     let (arg_rows, partitions) = if table_positions.is_empty() {
                         (
                             vec![
@@ -3421,7 +3498,9 @@ impl ConnectSession {
                         }
                         // Partition groups: consecutive runs of equal
                         // partition-column values in the (first) table arg.
-                        let partitions: Option<Vec<(usize, usize)>> = if partition_cols.is_empty() {
+                        let partitions: Option<Vec<(usize, usize)>> = if single_partition {
+                            Some(vec![(0, row_count)])
+                        } else if partition_cols.is_empty() {
                             None
                         } else {
                             let schema = &table_schemas[0];
@@ -3454,21 +3533,6 @@ impl ConnectSession {
                             }
                             Some(groups)
                         };
-                        let is_arrow = udtf.eval_type == 302;
-                        let partition_drop: Vec<usize> = if partitions.is_some() {
-                            let schema = &table_schemas[0];
-                            partition_cols
-                                .iter()
-                                .filter_map(|name| {
-                                    schema
-                                        .fields()
-                                        .iter()
-                                        .position(|f| f.name().eq_ignore_ascii_case(name))
-                                })
-                                .collect()
-                        } else {
-                            Vec::new()
-                        };
                         let mut rows = Vec::with_capacity(row_count);
                         for row_idx in 0..row_count {
                             let mut row = Vec::new();
@@ -3480,28 +3544,17 @@ impl ConnectSession {
                                         let table = &table_rows[table_ordinal];
                                         let schema = &table_schemas[table_ordinal];
                                         table_ordinal += 1;
-                                        if is_arrow {
-                                            let mut obj = serde_json::Map::new();
-                                            for (field, value) in
-                                                schema.fields().iter().zip(&table[row_idx])
-                                            {
-                                                let drop = partition_cols.iter().any(|name| {
-                                                    name.eq_ignore_ascii_case(field.name())
-                                                });
-                                                if !drop {
-                                                    obj.insert(field.name().clone(), value.clone());
-                                                }
-                                            }
-                                            row.push(serde_json::Value::Object(obj));
-                                        } else {
-                                            for (col_idx, value) in
-                                                table[row_idx].iter().enumerate()
-                                            {
-                                                if !partition_drop.contains(&col_idx) {
-                                                    row.push(value.clone());
-                                                }
-                                            }
+                                        // One argument per TABLE, partition
+                                        // columns included as in Spark: the
+                                        // worker turns it into a Row (or an
+                                        // Arrow batch for eval_type 302).
+                                        let mut obj = serde_json::Map::new();
+                                        for (field, value) in
+                                            schema.fields().iter().zip(&table[row_idx])
+                                        {
+                                            obj.insert(field.name().clone(), value.clone());
                                         }
+                                        row.push(serde_json::Value::Object(obj));
                                     }
                                     ArgToken::Column(_) => unreachable!(),
                                 }
@@ -3510,11 +3563,7 @@ impl ConnectSession {
                         }
                         (rows, partitions)
                     };
-                    let table_args_for_worker: Vec<usize> = if udtf.eval_type == 302 {
-                        table_positions.clone()
-                    } else {
-                        Vec::new()
-                    };
+                    let table_args_for_worker = table_positions.clone();
                     let grouped = python_udf::run_python_udtf_rows_grouped(
                         &udtf,
                         &arg_rows,
@@ -3539,6 +3588,23 @@ impl ConnectSession {
                                 format!("build Python UDTF output batch: {error}"),
                             ))
                         })?;
+                    if !tail.is_empty() {
+                        use std::sync::atomic::{AtomicUsize, Ordering};
+                        static TAIL_VIEW: AtomicUsize = AtomicUsize::new(0);
+                        let view = format!(
+                            "__spark_udtf_head_{}",
+                            TAIL_VIEW.fetch_add(1, Ordering::Relaxed)
+                        );
+                        self.sql
+                            .register_batch(&view, batch)
+                            .map_err(ConnectError::Sql)?;
+                        return self
+                            .sql
+                            .sql(&format!("SELECT {select_list} FROM {view} {tail}"))
+                            .await
+                            .map(Some)
+                            .map_err(ConnectError::Sql);
+                    }
                     let query = self.finish_udtf_batch(batch, &projection).await?;
                     return Ok(Some(query));
                 }
@@ -15392,7 +15458,12 @@ fn connect_data_type(data_type: &proto::DataType) -> Result<ArrowDataType, Conne
                 let schema = parse_spark_schema(&unparsed.data_type_string)?;
                 Ok(ArrowDataType::Struct(schema.fields().clone().into()))
             } else {
-                parse_spark_ddl_type(&unparsed.data_type_string)
+                // `x int` (one field) is a struct too, as DataType.fromDDL.
+                parse_spark_ddl_type(&unparsed.data_type_string).or_else(|type_error| {
+                    parse_spark_schema(&unparsed.data_type_string)
+                        .map(|schema| ArrowDataType::Struct(schema.fields().clone()))
+                        .map_err(|_| type_error)
+                })
             }
         }
         Some(Kind::Variant(_)) => Ok(engine_sql::variant_type()),
