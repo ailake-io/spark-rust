@@ -2465,6 +2465,7 @@ dependencies = [
  "prost 0.14.6",
  "prost-types",
  "protoc-bin-vendored",
+ "quick-xml",
  "rand 0.9.5",
  "rustls",
  "serde_json",

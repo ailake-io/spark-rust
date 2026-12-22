@@ -24,6 +24,7 @@ mod python_cogroup_map;
 mod python_group_map;
 mod python_map_partitions;
 mod file_selection;
+mod xml_source;
 mod python_udf;
 mod rdd_accumulator_updates;
 mod spark_builtin_functions;
@@ -6588,12 +6589,12 @@ impl ConnectSession {
         }
         let format = write.source.as_deref().unwrap_or("parquet");
         let format = format.to_ascii_lowercase();
-        if !["parquet", "csv", "json", "text", "orc", "delta", "iceberg"]
+        if !["parquet", "csv", "json", "text", "orc", "delta", "iceberg", "xml"]
             .iter()
             .any(|supported| format == *supported)
         {
             return Err(ConnectError::UnsupportedPlan(format!(
-                "native file writer supports parquet, csv, json, text, orc, delta, and iceberg; got {format:?}"
+                "native file writer supports parquet, csv, json, text, orc, xml, delta, and iceberg; got {format:?}"
             )));
         }
 
@@ -6817,6 +6818,34 @@ impl ConnectSession {
             ConnectError::UnsupportedPlan("WriteOperation has no input relation".into())
         })?;
         let query = self.plan_relation(input).await?;
+        if format == "xml" {
+            if remote {
+                return Err(ConnectError::UnsupportedPlan(
+                    "native XML writer only supports local paths".into(),
+                ));
+            }
+            let options = write
+                .options
+                .iter()
+                .map(|(key, value)| (key.to_ascii_lowercase(), value.as_str()))
+                .collect::<HashMap<_, _>>();
+            let xml_options = xml_source::XmlOptions::parse(&options, true)
+                .map_err(ConnectError::UnsupportedPlan)?;
+            let batches = query.collect().await.map_err(ConnectError::Sql)?;
+            let text =
+                xml_source::write_xml(&batches, &xml_options).map_err(ConnectError::UnsupportedPlan)?;
+            let io = |error: std::io::Error| {
+                ConnectError::UnsupportedPlan(format!("could not write XML to {local_path:?}: {error}"))
+            };
+            std::fs::create_dir_all(path_obj).map_err(io)?;
+            let file = path_obj.join(format!("part-00000-{}-c000.xml", uuid::Uuid::new_v4()));
+            std::fs::write(&file, text).map_err(io)?;
+            engine_sql::write_hadoop_crc(&file).map_err(ConnectError::Sql)?;
+            let success = path_obj.join("_SUCCESS");
+            std::fs::write(&success, []).map_err(io)?;
+            engine_sql::write_hadoop_crc(&success).map_err(ConnectError::Sql)?;
+            return Ok(());
+        }
         if format == "text" {
             if mode == SaveMode::Append && exists && !remote {
                 let output_name = path_obj
@@ -7922,6 +7951,30 @@ impl ConnectSession {
                     }
                     _ => Ok(query),
                 }
+            }
+            "xml" => {
+                let options = options
+                    .iter()
+                    .map(|(key, value)| (key.to_ascii_lowercase(), value.as_str()))
+                    .collect::<HashMap<_, _>>();
+                let xml_options = xml_source::XmlOptions::parse(&options, false)
+                    .map_err(ConnectError::UnsupportedPlan)?;
+                let schema = schema.map(parse_spark_schema).transpose()?;
+                let mut selection = options.clone();
+                selection.insert("recursivefilelookup".into(), "true");
+                let files = file_selection::select_files(path, &selection)
+                    .map_err(ConnectError::UnsupportedPlan)?
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|file| file.path)
+                    .collect::<Vec<_>>();
+                let time_zone = self
+                    .sql
+                    .get_spark_config("spark.sql.session.timeZone")
+                    .unwrap_or_else(|| "UTC".into());
+                let (schema, batch) = xml_source::read_xml(&files, &xml_options, schema, &time_zone)
+                    .map_err(ConnectError::UnsupportedPlan)?;
+                Ok(self.sql.read_batches(schema, vec![vec![batch]])?)
             }
             _ => Err(ConnectError::UnsupportedPlan(format!(
                 "native data source format {format} is not supported"

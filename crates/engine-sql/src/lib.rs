@@ -11400,7 +11400,7 @@ fn spark_output_files(root: &std::path::Path) -> std::collections::HashSet<std::
 
 /// Hadoop's local checksum sidecar `.<name>.crc`: `crc\0`, 512 bytes per
 /// checksum, then the big-endian CRC32 of each 512-byte chunk.
-fn write_hadoop_crc(file: &std::path::Path) -> Result<()> {
+pub fn write_hadoop_crc(file: &std::path::Path) -> Result<()> {
     let data = std::fs::read(file)?;
     let mut crc = b"crc\0".to_vec();
     crc.extend_from_slice(&512_i32.to_be_bytes());

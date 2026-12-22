@@ -30,6 +30,7 @@ tokio-stream = "0.1"
 uuid = { version = "1.29", features = ["v4"] }
 fancy-regex.workspace = true
 half = "2.7.1"
+quick-xml = "0.41"
 
 [build-dependencies]
 protoc-bin-vendored = "3.3.0"
