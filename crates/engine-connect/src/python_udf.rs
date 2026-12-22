@@ -1069,6 +1069,64 @@ impl PythonUdfFunction {
     }
 }
 
+/// Prefix of the string literal that stands for `name =>` in SQL calls to
+/// registered Python UDFs; the UDF turns it back into a keyword argument.
+const SQL_KWARG_MARKER: &str = "\u{1}spark_rust_kwarg:";
+
+/// `f(id, c => 7)` → `f(id, '<marker>c', 7)` inside calls to the given
+/// Python UDFs. None when nothing changes.
+pub(crate) fn mark_sql_keyword_arguments(
+    sql: &str,
+    udf_names: &std::collections::HashSet<String>,
+) -> Option<String> {
+    use datafusion::sql::sqlparser::dialect::GenericDialect;
+    use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
+    let tokens = Tokenizer::new(&GenericDialect {}, sql).tokenize().ok()?;
+    let mut calls: Vec<bool> = Vec::new();
+    let mut out = String::with_capacity(sql.len());
+    let mut changed = false;
+    let mut previous_word: Option<String> = None;
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        match token {
+            Token::LParen => {
+                calls.push(
+                    previous_word
+                        .as_deref()
+                        .is_some_and(|name| udf_names.contains(&name.to_ascii_lowercase())),
+                );
+            }
+            Token::RParen => {
+                calls.pop();
+            }
+            Token::Word(word) if calls.last() == Some(&true) => {
+                let next = tokens[index + 1..]
+                    .iter()
+                    .position(|t| !matches!(t, Token::Whitespace(_)))
+                    .map(|offset| index + 1 + offset);
+                if let Some(arrow) = next.filter(|&at| tokens[at] == Token::RArrow) {
+                    out.push_str(&format!("'{SQL_KWARG_MARKER}{}', ", word.value));
+                    changed = true;
+                    index = arrow + 1;
+                    previous_word = None;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        if !matches!(token, Token::Whitespace(_)) {
+            previous_word = match token {
+                Token::Word(word) => Some(word.value.clone()),
+                _ => None,
+            };
+        }
+        out.push_str(&token.to_string());
+        index += 1;
+    }
+    changed.then_some(out)
+}
+
 impl PythonUdfFunction {
     pub(crate) fn with_kwargs(mut self, names: &[String]) -> Self {
         self.kwargs = names.join(",");
@@ -1161,7 +1219,27 @@ impl ScalarUDFImpl for PythonUdfFunction {
         )))
     }
 
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+    fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        // SQL `name => value`: a marker literal precedes each named value.
+        let mut kwargs = self.kwargs.clone();
+        let marker_at = |value: &ColumnarValue| match value {
+            ColumnarValue::Scalar(ScalarValue::Utf8(Some(text))) => {
+                text.strip_prefix(SQL_KWARG_MARKER).map(str::to_owned)
+            }
+            _ => None,
+        };
+        if args.args.iter().any(|value| marker_at(value).is_some()) {
+            let mut names = Vec::new();
+            let mut kept = Vec::with_capacity(args.args.len());
+            for value in args.args.drain(..) {
+                match marker_at(&value) {
+                    Some(name) => names.push(name),
+                    None => kept.push(value),
+                }
+            }
+            args.args = kept;
+            kwargs = names.join(",");
+        }
         let input_types = args
             .args
             .iter()
@@ -1198,7 +1276,7 @@ impl ScalarUDFImpl for PythonUdfFunction {
                 &self.name,
                 &self.command,
                 &self.python_version,
-                &self.kwargs,
+                &kwargs,
                 self.eval_type,
                 &self.output_type,
                 &arrays,
@@ -1224,7 +1302,7 @@ impl ScalarUDFImpl for PythonUdfFunction {
             &self.name,
             &self.command,
             &self.python_version,
-            &self.kwargs,
+            &kwargs,
             &Value::Array(rows),
         )?;
         let values = output.as_array().ok_or_else(|| {

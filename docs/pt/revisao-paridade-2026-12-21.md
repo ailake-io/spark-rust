@@ -134,4 +134,5 @@ As pendências deste relatório são o ponto de partida documentado; nenhuma ale
 - `lateralJoin`: referências externas por nome (`col.outer()` não marca o proto), por alias (`a.id`) ou plan id; lados direitos com ToDF/CachedLocalRelation; inner/left/condição/agregação iguais ao Spark.
 - UDTF Python em SQL: tipo de retorno DDL de um campo (`x int`); argumento `TABLE(nome)`/`TABLE(consulta)` chega ao `eval` como `Row` com todas as colunas; `PARTITION BY`/`WITH SINGLE PARTITION` + `ORDER BY` agrupam e ordenam como o Spark; `eval` sem `yield`; cláusulas depois da chamada (`WHERE`, `ORDER BY`, `LIMIT`, alias); `TABLE t` sem parênteses dá o mesmo `INVALID_SQL_SYNTAX` do Spark.
 - UDTF Python via DataFrame (`T(lit(3))`, expressões, `asTable()` com `partitionBy`/`withSinglePartition`/`orderBy`) e argumentos de expressão em SQL; kwargs em UDF Python no DataFrame (`f(col, b=lit(5))`, inclusive pandas_udf).
-- Pendentes desta frente: argumento nomeado em SQL para UDF Python registrada (`f(id, c => 7)`), formato do `explain()`.
+- Argumento nomeado em SQL para UDF Python registrada (`f(id, c => 7)`, com lacunas de parâmetros com default) e nomes de coluna `f(id, c => 7)` em SQL e DataFrame.
+- Pendentes desta frente: formato do `explain()`.

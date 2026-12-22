@@ -352,6 +352,8 @@ pub struct ConnectSession {
     temp_views: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     /// Python UDTFs registered by name through Spark Connect.
     registered_udtf: Arc<RwLock<HashMap<String, python_udf::RegisteredUdtf>>>,
+    /// Lowercase names of registered Python UDFs (for SQL `name => value`).
+    python_udf_names: Arc<RwLock<std::collections::HashSet<String>>>,
     /// Fitted ML models by ObjectRef id (Spark Connect MLCommand cache).
     ml_models: Arc<RwLock<HashMap<String, ml_command::FittedMlModel>>>,
     /// ML summaries by ObjectRef id (Spark Connect MLCommand cache).
@@ -760,6 +762,7 @@ impl ConnectSession {
             current_database: Arc::new(std::sync::Mutex::new(catalog::DEFAULT_DATABASE.to_owned())),
             temp_views: Arc::default(),
             registered_udtf: Arc::default(),
+            python_udf_names: Arc::default(),
             ml_models: Arc::default(),
             ml_summaries: Arc::default(),
             streaming_queries: Arc::default(),
@@ -784,6 +787,7 @@ impl ConnectSession {
             current_database: Arc::new(std::sync::Mutex::new(catalog::DEFAULT_DATABASE.to_owned())),
             temp_views: Arc::default(),
             registered_udtf: Arc::default(),
+            python_udf_names: Arc::default(),
             ml_models: Arc::default(),
             ml_summaries: Arc::default(),
             streaming_queries: Arc::default(),
@@ -1834,6 +1838,9 @@ impl ConnectSession {
                 self.sql
                     .register_scalar_udf((*udf).clone())
                     .map_err(ConnectError::Sql)?;
+                if let Ok(mut names) = self.python_udf_names.write() {
+                    names.insert(function.function_name.to_ascii_lowercase());
+                }
                 Ok(())
             }
             Some(proto::command::CommandType::RegisterTableFunction(function)) => {
@@ -3880,6 +3887,13 @@ impl ConnectSession {
     /// `spark.sql`: comandos de catálogo rodam no catálogo de sessão; o resto
     /// segue ao DataFusion.
     async fn run_sql(&self, query: &str) -> Result<NativeQuery, ConnectError> {
+        let rewritten = self
+            .python_udf_names
+            .read()
+            .ok()
+            .filter(|names| !names.is_empty() && query.contains("=>"))
+            .and_then(|names| python_udf::mark_sql_keyword_arguments(query, &names));
+        let query = rewritten.as_deref().unwrap_or(query);
         if self.restricted && !restricted_sql_ok(query) {
             return Err(restricted_error("this SQL statement"));
         }
@@ -13881,6 +13895,9 @@ fn spark_sql_text(expression: &proto::Expression) -> Option<String> {
                 .map(spark_sql_text)
                 .collect::<Option<Vec<_>>>()?;
             format!("{}({})", function.function_name, args.join(", "))
+        }
+        ExprType::NamedArgumentExpression(named) => {
+            format!("{} => {}", named.key, spark_sql_text(named.value.as_deref()?)?)
         }
         ExprType::UnresolvedNamedLambdaVariable(_) => "namedlambdavariable()".into(),
         ExprType::LambdaFunction(lambda) => {

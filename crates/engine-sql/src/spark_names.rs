@@ -412,9 +412,28 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
                             FunctionArg::Unnamed(FunctionArgExpr::Wildcard) if name == "count" => {
                                 "1".to_string()
                             }
+                            FunctionArg::Named {
+                                name: arg_name,
+                                arg: FunctionArgExpr::Expr(e),
+                                ..
+                            } => format!("{} => {}", arg_name.value, argument_name(e)?),
                             _ => return None,
                         });
                     }
+                    // Connect marks `k => v` for Python UDFs as a literal
+                    // before the value (see engine-connect python_udf).
+                    let mut merged: Vec<String> = Vec::with_capacity(args.len());
+                    let mut pending: Option<String> = None;
+                    for arg in args {
+                        match arg.strip_prefix("\u{1}spark_rust_kwarg:") {
+                            Some(key) => pending = Some(key.to_string()),
+                            None => merged.push(match pending.take() {
+                                Some(key) => format!("{key} => {arg}"),
+                                None => arg,
+                            }),
+                        }
+                    }
+                    let args = merged;
                     (
                         matches!(
                             list.duplicate_treatment,
