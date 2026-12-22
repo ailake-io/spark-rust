@@ -240,7 +240,7 @@ impl<V, E> PartitionedGraph<V, E> {
     }
 }
 
-/// Errors produced by local graph construction and iterative algorithms.
+/// Errors produced by local graph operations, construction, and algorithms.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GraphError {
     DuplicateVertex(VertexId),
@@ -251,6 +251,7 @@ pub enum GraphError {
     EmptyPageRankSources,
     InvalidGeneratorSize,
     UnsupportedEdgeDirection,
+    UnsupportedNeighborIdDirection,
     InvalidPartitionCount,
     InvalidPartitionAssignment { index: i32 },
     Persistence(String),
@@ -275,6 +276,10 @@ impl fmt::Display for GraphError {
             Self::UnsupportedEdgeDirection => write!(
                 f,
                 "collectEdges does not support EdgeDirection.Both. UseEdgeDirection.Either instead."
+            ),
+            Self::UnsupportedNeighborIdDirection => write!(
+                f,
+                "It doesn't make sense to collect neighbor ids without a direction. (EdgeDirection.Both is not supported; use EdgeDirection.Either instead.)"
             ),
             Self::InvalidPartitionCount => {
                 write!(f, "graph partition count must be in 1..=Int.MaxValue")
@@ -555,6 +560,31 @@ impl<V, E> Graph<V, E> {
             }
         }
         Ok(result)
+    }
+
+    /// Collects adjacent vertex IDs for every vertex in the selected
+    /// direction. Parallel edges remain duplicated; `Both` is unsupported by
+    /// GraphX and returns its neighbor-ID-specific error.
+    pub fn collect_neighbor_ids(
+        &self,
+        direction: EdgeDirection,
+    ) -> Result<BTreeMap<VertexId, Vec<VertexId>>, GraphError> {
+        if direction == EdgeDirection::Both {
+            return Err(GraphError::UnsupportedNeighborIdDirection);
+        }
+        Ok(self
+            .collect_neighbors(direction)?
+            .into_iter()
+            .map(|(id, neighbors)| {
+                (
+                    id,
+                    neighbors
+                        .into_iter()
+                        .map(|(neighbor_id, _)| neighbor_id)
+                        .collect(),
+                )
+            })
+            .collect())
     }
 
     /// Combines parallel directed edges with the same endpoints.
