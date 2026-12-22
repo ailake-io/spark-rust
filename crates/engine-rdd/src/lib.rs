@@ -2646,31 +2646,47 @@ where
     where
         T: Eq + std::hash::Hash,
     {
+        let partition_count = self
+            .partition_count
+            .checked_add(other.partition_count)
+            .filter(|count| *count <= i32::MAX as usize)
+            .expect("the default intersection partition count fits Spark's i32 limit");
         let left = self.clone();
         let right = other.clone();
-        let partition_count = self.partition_count.max(other.partition_count);
+        let materialized = Arc::new(Mutex::<Option<Result<Vec<Vec<T>>, RddError>>>::new(None));
         Self {
             partition_count,
             cache_clear: None,
             metadata: RddMetadata::new(),
             compute: Arc::new(move |requested| {
-                let mut right_values = HashSet::new();
-                for partition in 0..right.partition_count {
-                    right_values.extend(right.compute_partition(partition)?);
-                }
-                let mut emitted = HashSet::new();
-                let mut output = Vec::new();
-                for partition in 0..left.partition_count {
-                    for value in left.compute_partition(partition)? {
-                        if right_values.contains(&value)
-                            && emitted.insert(value.clone())
-                            && partition_index(&value, partition_count) == requested
-                        {
-                            output.push(value);
+                let mut cache = materialized.lock().map_err(|_| RddError::CachePoisoned)?;
+                if cache.is_none() {
+                    let result = (|| {
+                        let mut right_values = HashSet::new();
+                        for partition in 0..right.partition_count {
+                            right_values.extend(right.compute_partition(partition)?);
                         }
-                    }
+                        let mut output = vec![Vec::new(); partition_count];
+                        let mut emitted = HashSet::new();
+                        for partition in 0..left.partition_count {
+                            for value in left.compute_partition(partition)? {
+                                if right_values.contains(&value) && emitted.insert(value.clone()) {
+                                    let target = partition_index(&value, partition_count);
+                                    output[target].push(value);
+                                }
+                            }
+                        }
+                        Ok(output)
+                    })();
+                    *cache = Some(result);
                 }
-                Ok(output)
+                match cache.as_ref().expect("intersection result is materialized") {
+                    Ok(partitions) => partitions
+                        .get(requested)
+                        .cloned()
+                        .ok_or(RddError::PartitionOutOfBounds(requested)),
+                    Err(error) => Err(error.clone()),
+                }
             }),
         }
     }
