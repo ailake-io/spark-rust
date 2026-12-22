@@ -488,6 +488,46 @@ impl fmt::Display for GraphError {
 
 impl std::error::Error for GraphError {}
 
+impl<V> Graph<V, i32> {
+    /// Constructs an edge graph from `(src_id, dst_id)` pairs. Each edge gets
+    /// attribute `1`, and every referenced vertex gets `default_vertex_attr`.
+    /// With `unique_edges_by = None`, duplicate directed edges remain
+    /// separate. With a strategy, duplicates for the same directed endpoint
+    /// pair are combined into their count, matching GraphX `fromEdgeTuples`.
+    /// The local graph has no RDD partition metadata, so the strategy selects
+    /// whether duplicates are combined; the resulting edge values do not
+    /// depend on which strategy is supplied.
+    pub fn from_edge_tuples(
+        raw_edges: impl IntoIterator<Item = (VertexId, VertexId)>,
+        default_vertex_attr: V,
+        unique_edges_by: Option<PartitionStrategy>,
+    ) -> Self
+    where
+        V: Clone,
+    {
+        let raw_edges: Vec<_> = raw_edges.into_iter().collect();
+        let edges: Vec<Edge<i32>> = if unique_edges_by.is_some() {
+            let mut counts = BTreeMap::<(VertexId, VertexId), i32>::new();
+            for (src_id, dst_id) in raw_edges {
+                counts
+                    .entry((src_id, dst_id))
+                    .and_modify(|count| *count = count.wrapping_add(1))
+                    .or_insert(1);
+            }
+            counts
+                .into_iter()
+                .map(|((src_id, dst_id), count)| Edge::new(src_id, dst_id, count))
+                .collect()
+        } else {
+            raw_edges
+                .into_iter()
+                .map(|(src_id, dst_id)| Edge::new(src_id, dst_id, 1))
+                .collect()
+        };
+        Self::from_edges(edges, default_vertex_attr)
+    }
+}
+
 impl<V, E> Graph<V, E> {
     /// Constructs a graph from edges, assigning `default_vertex_attr` to each
     /// distinct endpoint. Parallel edges and their input order are retained.
