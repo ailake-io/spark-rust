@@ -2486,16 +2486,62 @@ where
 
     pub fn min(&self) -> Result<T, RddError>
     where
-        T: Ord,
+        T: PartialOrd,
     {
-        self.reduce(std::cmp::min)
+        self.reduce(|left, right| {
+            if right.partial_cmp(&left) == Some(std::cmp::Ordering::Less) {
+                right
+            } else {
+                left
+            }
+        })
     }
 
     pub fn max(&self) -> Result<T, RddError>
     where
-        T: Ord,
+        T: PartialOrd,
     {
-        self.reduce(std::cmp::max)
+        self.reduce(|left, right| {
+            if right.partial_cmp(&left) == Some(std::cmp::Ordering::Greater) {
+                right
+            } else {
+                left
+            }
+        })
+    }
+
+    /// Retorna o maior item pela chave, mantendo o primeiro item em empate.
+    pub fn max_by<K, F>(&self, key: F) -> Result<T, RddError>
+    where
+        K: PartialOrd,
+        F: Fn(&T) -> K,
+    {
+        self.reduce(|left, right| {
+            let left_key = key(&left);
+            let right_key = key(&right);
+            if right_key.partial_cmp(&left_key) == Some(std::cmp::Ordering::Greater) {
+                right
+            } else {
+                left
+            }
+        })
+    }
+
+    /// Retorna o menor item pela chave, mantendo o primeiro item em empate.
+    pub fn min_by<K, F>(&self, key: F) -> Result<T, RddError>
+    where
+        K: PartialOrd,
+        F: Fn(&T) -> K,
+    {
+        self.reduce(|left, right| {
+            let left_key = key(&left);
+            let right_key = key(&right);
+            if right_key.partial_cmp(&left_key) == Some(std::cmp::Ordering::Less) {
+                right
+            } else {
+                left
+            }
+        })
     }
 
     /// Remove duplicatas mantendo a primeira ocorrência observada.
