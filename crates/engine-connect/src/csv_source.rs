@@ -401,18 +401,17 @@ fn read_csv_impl(
                 .collect::<Vec<_>>(),
         )),
         None => {
-            let mut header: Option<Vec<Option<String>>> = None;
-            let mut first_len: Option<usize> = None;
-            let mut types: Vec<T> = Vec::new();
-            for file in files {
+            // Per file (in parallel): header, first row length, column types.
+            let infer_file = |file: &SelectedFile| -> Result<(Option<Vec<Option<String>>>, Option<usize>, Vec<T>), String> {
+                let mut header = None;
+                let mut first_len = None;
+                let mut types: Vec<T> = Vec::new();
                 let mut first = true;
                 for_each_record(&file.path, options, |record| {
                     let is_header = options.header && first;
                     first = false;
                     if is_header {
-                        if header.is_none() {
-                            header = Some(record.fields);
-                        }
+                        header = Some(record.fields);
                         return Ok(());
                     }
                     first_len.get_or_insert(record.fields.len());
@@ -428,6 +427,38 @@ fn read_csv_impl(
                     }
                     Ok(())
                 })?;
+                Ok((header, first_len, types))
+            };
+            let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+            let mut header: Option<Vec<Option<String>>> = None;
+            let mut first_len: Option<usize> = None;
+            let mut types: Vec<T> = Vec::new();
+            for chunk in files.chunks(threads) {
+                let results = std::thread::scope(|scope| {
+                    let handles = chunk
+                        .iter()
+                        .map(|file| scope.spawn(move || infer_file(file)))
+                        .collect::<Vec<_>>();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().unwrap_or_else(|_| Err("CSV reader thread panicked".into())))
+                        .collect::<Vec<_>>()
+                });
+                for result in results {
+                    let (file_header, file_len, file_types) = result?;
+                    if header.is_none() {
+                        header = file_header;
+                    }
+                    if first_len.is_none() {
+                        first_len = file_len;
+                    }
+                    if types.len() < file_types.len() {
+                        types.resize(file_types.len(), T::Null);
+                    }
+                    for (i, t) in file_types.into_iter().enumerate() {
+                        types[i] = merge(types[i], t);
+                    }
+                }
             }
             let count = header.as_ref().map(Vec::len).or(first_len).unwrap_or(0);
             let names = column_names(header.as_deref(), count);

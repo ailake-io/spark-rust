@@ -150,6 +150,15 @@ fn infer_number(text: &str, options: &JsonOptions) -> T {
     T::Double
 }
 
+fn infer_object(fields: &serde_json::Map<String, Value>, options: &JsonOptions) -> T {
+    T::Obj(
+        fields
+            .iter()
+            .map(|(key, value)| (key.clone(), infer(value, options)))
+            .collect(),
+    )
+}
+
 fn infer(value: &Value, options: &JsonOptions) -> T {
     match value {
         Value::Null => T::Null,
@@ -164,12 +173,7 @@ fn infer(value: &Value, options: &JsonOptions) -> T {
                 .map(|item| infer(item, options))
                 .fold(T::Null, merge),
         )),
-        Value::Object(fields) => T::Obj(
-            fields
-                .iter()
-                .map(|(key, value)| (key.clone(), infer(value, options)))
-                .collect(),
-        ),
+        Value::Object(fields) => infer_object(fields, options),
     }
 }
 
@@ -330,15 +334,47 @@ pub(crate) fn read_json(
             }
         }
     }
-    let mut rows: Vec<(usize, Record)> = Vec::new();
-    for (index, file) in files.iter().enumerate() {
+    // Files are read, parsed and (without a schema) inferred in parallel;
+    // rows keep file order.
+    let infer_types = schema.is_none();
+    let read_file = |file: &SelectedFile| -> Result<(Vec<Record>, T), String> {
         let text =
             std::fs::read_to_string(&file.path).map_err(|e| format!("{}: {e}", file.path))?;
-        rows.extend(
-            records(&text, options.multi_line)
+        let records = records(&text, options.multi_line);
+        let inferred = if infer_types {
+            records
+                .iter()
+                .filter_map(|r| match r {
+                    Record::Row(row) => Some(infer_object(row, options)),
+                    Record::Corrupt(_) => None,
+                })
+                .fold(T::Obj(BTreeMap::new()), merge)
+        } else {
+            T::Obj(BTreeMap::new())
+        };
+        Ok((records, inferred))
+    };
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let mut rows: Vec<(usize, Record)> = Vec::new();
+    let mut file_types = T::Obj(BTreeMap::new());
+    let mut index = 0;
+    for chunk in files.chunks(threads) {
+        let results = std::thread::scope(|scope| {
+            let handles = chunk
+                .iter()
+                .map(|file| scope.spawn(move || read_file(file)))
+                .collect::<Vec<_>>();
+            handles
                 .into_iter()
-                .map(|r| (index, r)),
-        );
+                .map(|h| h.join().unwrap_or_else(|_| Err("JSON reader thread panicked".into())))
+                .collect::<Vec<_>>()
+        });
+        for result in results {
+            let (records, inferred) = result?;
+            rows.extend(records.into_iter().map(|r| (index, r)));
+            file_types = merge(file_types, inferred);
+            index += 1;
+        }
     }
     let user_schema = schema.is_some();
     let data_schema: SchemaRef = match schema.as_ref() {
@@ -355,13 +391,7 @@ pub(crate) fn read_json(
             if any_corrupt && options.mode == Mode::FailFast {
                 return Err(malformed_inference_error());
             }
-            let mut inferred = rows
-                .iter()
-                .filter_map(|(_, r)| match r {
-                    Record::Row(row) => Some(infer(&Value::Object(row.clone()), options)),
-                    Record::Corrupt(_) => None,
-                })
-                .fold(T::Obj(BTreeMap::new()), merge);
+            let mut inferred = file_types;
             if any_corrupt && options.mode == Mode::Permissive {
                 if let T::Obj(fields) = &mut inferred {
                     fields.insert(options.corrupt_column.clone(), T::Str);
