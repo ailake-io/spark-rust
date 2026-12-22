@@ -22314,6 +22314,27 @@ impl NativeQuery {
                 )?;
             }
         }
+        // View types land in the Parquet Arrow-schema hint; files written
+        // with them fail to merge with plain Utf8 files of the same table.
+        let viewed = frame.schema().fields().iter().any(|field| {
+            matches!(field.data_type(), DataType::Utf8View | DataType::BinaryView)
+        });
+        if viewed {
+            let columns = frame
+                .schema()
+                .iter()
+                .map(|(qualifier, field)| {
+                    let column = Expr::Column(datafusion::common::Column::from((qualifier, field)));
+                    match field.data_type() {
+                        DataType::Utf8View => column.cast_to(&DataType::Utf8, frame.schema()),
+                        DataType::BinaryView => column.cast_to(&DataType::Binary, frame.schema()),
+                        _ => Ok(column),
+                    }
+                    .map(|expr| expr.alias(field.name()))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            frame = frame.select(columns)?;
+        }
         let sort_by = sort_by
             .iter()
             .map(|name| col(name).sort(true, true))

@@ -3949,6 +3949,11 @@ impl ConnectSession {
             )?);
         }
         if let Some(create) = parse_managed_create_table(query) {
+            // LOCATION without a query registers the existing files (Spark
+            // never writes here; an empty write would replace the data).
+            if create.query.is_none() && create.options.contains_key("path") {
+                return self.create_table_over_location(create).await;
+            }
             // `CREATE TABLE t (...) USING fmt [AS SELECT ...]` without LOCATION:
             // a managed table, written like `saveAsTable`.
             let body = match create.query {
@@ -4523,7 +4528,14 @@ impl ConnectSession {
                             ),
                         );
                     }
-                    detail("Location", format!("file:{}", table.location.display()));
+                    detail(
+                        "Location",
+                        if catalog::is_remote(&table.location) {
+                            table.location.display().to_string()
+                        } else {
+                            format!("file:{}", table.location.display())
+                        },
+                    );
                     let storage = table
                         .options
                         .iter()
@@ -5671,7 +5683,24 @@ impl ConnectSession {
             .collect::<HashMap<_, _>>();
         let explicit_schema = (table.provider != "text").then_some(data_ddl.as_str());
         let mut parts = Vec::new();
-        if table.partition_columns.is_empty() {
+        if catalog::is_remote(&table.location) {
+            // Object store: one listing read; the reader discovers `k=v`
+            // partition directories itself. No objects yet = empty table.
+            let explicit = if table.partition_columns.is_empty() { explicit_schema } else { None };
+            match self
+                .read_data_source(
+                    &table.provider,
+                    &table.location.to_string_lossy(),
+                    &options,
+                    explicit,
+                )
+                .await
+            {
+                Ok(query) => parts.push(query),
+                Err(error) if error.to_string().contains("[PATH_NOT_FOUND]") => {}
+                Err(error) => return Err(error),
+            }
+        } else if table.partition_columns.is_empty() {
             if catalog::has_data_files(&table.location) {
                 parts.push(
                     self.read_data_source(
@@ -5813,6 +5842,77 @@ impl ConnectSession {
             .map_err(|_| ConnectError::UnsupportedPlan("catalog lock is poisoned".into()))?
             .get(database, name)
             .cloned())
+    }
+
+    /// `CREATE TABLE t USING fmt LOCATION 'path'`: an external table over the
+    /// existing files, its schema inferred from them (nothing is written).
+    async fn create_table_over_location(
+        &self,
+        create: ManagedCreateTable,
+    ) -> Result<NativeQuery, ConnectError> {
+        let (database, bare) =
+            catalog::parse_table_identifier(&create.name, &self.current_database()?)?;
+        if self.catalog_table(&database, &bare)?.is_some() {
+            if create.if_not_exists {
+                return Ok(self.sql.read_batches(
+                    Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+                    vec![Vec::new()],
+                )?);
+            }
+            if !create.replace {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "[TABLE_OR_VIEW_ALREADY_EXISTS] Cannot create table or view `spark_catalog`.`{database}`.`{bare}` because it already exists. SQLSTATE: 42P07"
+                )));
+            }
+        }
+        let path = create.options.get("path").cloned().unwrap_or_default();
+        let options = create
+            .options
+            .iter()
+            .filter(|(key, _)| !key.eq_ignore_ascii_case("path"))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect::<HashMap<_, _>>();
+        let fields = if create.columns.is_empty() {
+            let query = self
+                .read_data_source(&create.format.to_ascii_lowercase(), &path, &options, None)
+                .await?;
+            query
+                .arrow_schema()
+                .fields()
+                .iter()
+                .map(|field| field.as_ref().clone().with_nullable(true))
+                .collect::<datafusion::arrow::datatypes::Fields>()
+        } else {
+            // Declared columns; partition columns go last, as Spark stores them.
+            let (data, partitions): (Vec<_>, Vec<_>) = create.columns.iter().partition(|(name, _)| {
+                !create.partition_by.iter().any(|part| part.eq_ignore_ascii_case(name))
+            });
+            let ddl = data
+                .into_iter()
+                .chain(partitions)
+                .map(|(name, data_type)| format!("{} {data_type}", quote_sql_identifier(name)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            parse_spark_schema(&ddl)?.fields().clone()
+        };
+        let table = catalog::CatalogTable {
+            database,
+            name: bare,
+            provider: create.format.to_ascii_lowercase(),
+            location: std::path::PathBuf::from(path.strip_prefix("file:").unwrap_or(&path)),
+            managed: false,
+            schema_ddl: schema_fields_to_ddl(&fields)?,
+            partition_columns: create.partition_by,
+            options: create.options.into_iter().collect(),
+            properties: create.properties.into_iter().collect(),
+            bucket_spec: None,
+        };
+        self.update_catalog(|catalog| catalog.put(table))?;
+        self.sync_catalog_tables().await?;
+        Ok(self.sql.read_batches(
+            Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+            vec![Vec::new()],
+        )?)
     }
 
     /// `CREATE [OR REPLACE] VIEW`: stored in the shared catalog (listed as VIEW).
@@ -6388,7 +6488,7 @@ impl ConnectSession {
             .find(|(key, _)| key.eq_ignore_ascii_case("path"))
             .map(|(_, value)| {
                 let path = PathBuf::from(value.strip_prefix("file://").unwrap_or(value));
-                if path.is_absolute() {
+                if path.is_absolute() || catalog::is_remote(&path) {
                     path
                 } else {
                     std::env::current_dir().unwrap_or_default().join(path)
@@ -6544,18 +6644,29 @@ impl ConnectSession {
         }
         let managed = explicit_location.is_none();
         let location = explicit_location.unwrap_or(default_location);
-        let non_empty = location.is_dir()
-            && std::fs::read_dir(&location).is_ok_and(|mut entries| entries.next().is_some());
+        let remote = catalog::is_remote(&location);
+        let non_empty = if remote {
+            // Any readable object under the prefix counts as existing data.
+            self.read_data_source(&source, &location.to_string_lossy(), &HashMap::new(), None)
+                .await
+                .is_ok()
+        } else {
+            location.is_dir()
+                && std::fs::read_dir(&location).is_ok_and(|mut entries| entries.next().is_some())
+        };
+        let shown = if remote {
+            location.display().to_string()
+        } else {
+            format!("file:{}", location.display())
+        };
         if managed && non_empty {
             return Err(ConnectError::UnsupportedPlan(format!(
-                "[LOCATION_ALREADY_EXISTS] Cannot name the managed table as `spark_catalog`.`{database}`.`{name}`, as its associated location 'file:{}' already exists. Please pick a different table name, or remove the existing location first.",
-                location.display()
+                "[LOCATION_ALREADY_EXISTS] Cannot name the managed table as `spark_catalog`.`{database}`.`{name}`, as its associated location '{shown}' already exists. Please pick a different table name, or remove the existing location first."
             )));
         }
         if !managed && non_empty && matches!(mode, SaveMode::ErrorIfExists | SaveMode::Ignore) {
             return Err(ConnectError::UnsupportedPlan(format!(
-                "[_LEGACY_ERROR_TEMP_1241] CREATE-TABLE-AS-SELECT cannot create table with location to a non-empty directory file:{}. To allow overwriting the existing non-empty directory, set 'spark.sql.legacy.allowNonEmptyLocationInCTAS' to true.",
-                location.display()
+                "[_LEGACY_ERROR_TEMP_1241] CREATE-TABLE-AS-SELECT cannot create table with location to a non-empty directory {shown}. To allow overwriting the existing non-empty directory, set 'spark.sql.legacy.allowNonEmptyLocationInCTAS' to true."
             )));
         }
         let options = write
@@ -6876,7 +6987,9 @@ impl ConnectSession {
                 },
             )),
         };
-        let exists = table.location.exists();
+        // An object-store location always appends: no local directory to test
+        // (treating it as absent overwrote the existing data).
+        let exists = catalog::is_remote(&table.location) || table.location.exists();
         self.execute_write_operation(&proto::WriteOperation {
             input: Some(relation),
             source: Some(table.provider.clone()),
@@ -8310,6 +8423,39 @@ impl ConnectSession {
         Ok(result.expect("at least one file"))
     }
     async fn read_data_source(
+        &self,
+        format: &str,
+        path: &str,
+        options: &HashMap<String, String>,
+        schema: Option<&str>,
+    ) -> Result<NativeQuery, ConnectError> {
+        // Spark checks the path first: `[PATH_NOT_FOUND]` (globs excluded).
+        let not_found = || {
+            let shown = if engine_sql::is_object_store_path(path) || path.starts_with("file:") {
+                path.to_owned()
+            } else {
+                format!("file:{path}")
+            };
+            ConnectError::UnsupportedPlan(format!(
+                "[PATH_NOT_FOUND] Path does not exist: {shown}. SQLSTATE: 42K03"
+            ))
+        };
+        let glob = path.contains(['*', '?', '[', '{']);
+        if !glob && !engine_sql::is_object_store_path(path) {
+            let local = path.strip_prefix("file://").or_else(|| path.strip_prefix("file:"));
+            if !std::path::Path::new(local.unwrap_or(path)).exists() {
+                return Err(not_found());
+            }
+        }
+        match self.read_data_source_unchecked(format, path, options, schema).await {
+            Err(error) if !glob && error.to_string().contains("No files found at ") => {
+                Err(not_found())
+            }
+            other => other,
+        }
+    }
+
+    async fn read_data_source_unchecked(
         &self,
         format: &str,
         path: &str,
@@ -15106,8 +15252,9 @@ fn parse_managed_create_table(sql: &str) -> Option<ManagedCreateTable> {
     };
     // LOCATION makes an external table, written like `saveAsTable` with `path`.
     let location = formats_location.or_else(|| create.location.clone());
+    // Without columns or a query only LOCATION gives the schema (inferred).
     if create.temporary
-        || (create.columns.is_empty() && create.query.is_none())
+        || (create.columns.is_empty() && create.query.is_none() && location.is_none())
     {
         return None;
     }

@@ -443,7 +443,7 @@ pub(crate) fn filter_pattern(names: &[String], pattern: &str) -> Vec<String> {
 }
 
 fn absolute(path: PathBuf) -> PathBuf {
-    if path.is_absolute() {
+    if path.is_absolute() || is_remote(&path) {
         path
     } else {
         std::env::current_dir()
@@ -576,6 +576,11 @@ pub(crate) fn partition_leaves(
 }
 
 /// Indica se o diretório contém arquivos de dados visíveis (ignora `_`/`.`).
+/// `s3://`, `gs://`, `abfss://`, ... locations (no local filesystem calls).
+pub(crate) fn is_remote(location: &Path) -> bool {
+    engine_sql::is_object_store_path(&location.to_string_lossy())
+}
+
 pub(crate) fn has_data_files(directory: &Path) -> bool {
     std::fs::read_dir(directory).is_ok_and(|entries| {
         entries.flatten().any(|entry| {

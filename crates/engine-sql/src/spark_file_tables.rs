@@ -395,7 +395,27 @@ pub(crate) async fn register_file_tables(
     let mut names: HashMap<(String, String), String> = HashMap::new();
     for (index, (format, path)) in collector.found.iter().enumerate() {
         let generated = format!("__spark_file_table_{index}");
-        let query = read_format(session, format, path).await?;
+        let local = path
+            .strip_prefix("file://")
+            .or_else(|| path.strip_prefix("file:"))
+            .unwrap_or(path);
+        if !crate::is_object_store_path(path)
+            && !path.contains(['*', '?', '[', '{'])
+            && !std::path::Path::new(local).exists()
+        {
+            return Err(datafusion::common::DataFusionError::Plan(format!(
+                "[PATH_NOT_FOUND] Path does not exist: file:{local}. SQLSTATE: 42K03"
+            )));
+        }
+        let query = read_format(session, format, path).await.map_err(|error| {
+            if error.to_string().contains("No files found at ") {
+                datafusion::common::DataFusionError::Plan(format!(
+                    "[PATH_NOT_FOUND] Path does not exist: {path}. SQLSTATE: 42K03"
+                ))
+            } else {
+                error
+            }
+        })?;
         session.register_view(&generated, &query, true)?;
         names.insert((format.clone(), path.clone()), generated);
     }
