@@ -1,0 +1,9 @@
+[
+  {"case":"graph_apply_default","verticesCached":true,"edgesCached":true},
+  {"case":"from_edges_default","verticesCached":false,"edgesCached":true},
+  {"case":"from_edge_tuples_default","verticesCached":false,"edgesCached":true},
+  {"case":"cache","verticesCached":true,"edgesCached":true},
+  {"case":"unpersist_vertices","verticesCached":false,"edgesCached":true},
+  {"case":"unpersist_graph","verticesCached":false,"edgesCached":false},
+  {"case":"persist","verticesCached":true,"edgesCached":true}
+]

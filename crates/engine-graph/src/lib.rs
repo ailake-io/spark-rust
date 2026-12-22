@@ -114,10 +114,10 @@ impl<E> Edge<E> {
 pub struct Graph<V, E> {
     vertices: BTreeMap<VertexId, V>,
     edges: Vec<Edge<E>>,
-    /// Local cache state (Spark `cache()`/`persist()` vs `unpersist()`):
-    /// materialization is implicit locally, this tracks the RDD-level
-    /// persistence intent for API parity.
-    cached: bool,
+    /// Local VertexRDD and EdgeRDD persistence intent. GraphX builders default
+    /// both to MEMORY_ONLY; storage and materialization remain local metadata.
+    vertices_cached: bool,
+    edges_cached: bool,
 }
 
 /// Spark 4.3.0 GraphX edge partition strategies, implemented in Rust.
@@ -551,7 +551,12 @@ impl<V, E> Graph<V, E> {
     where
         V: Clone,
     {
-        Self::from_vertices_and_edges([], edges, default_vertex_attr)
+        let mut graph = Self::from_vertices_and_edges([], edges, default_vertex_attr);
+        // GraphX Graph.fromEdges caches the EdgeRDD but only sets the target
+        // storage level on its generated VertexRDD.
+        graph.vertices_cached = false;
+        graph.edges_cached = true;
+        graph
     }
 
     /// Constructs a graph from explicit vertices and edges. Explicit isolated
@@ -582,7 +587,8 @@ impl<V, E> Graph<V, E> {
         Self {
             vertices: vertex_map,
             edges,
-            cached: false,
+            vertices_cached: true,
+            edges_cached: true,
         }
     }
 
@@ -608,7 +614,8 @@ impl<V, E> Graph<V, E> {
         Ok(Self {
             vertices: vertex_map,
             edges,
-            cached: false,
+            vertices_cached: false,
+            edges_cached: false,
         })
     }
 
@@ -827,7 +834,8 @@ impl<V, E> Graph<V, E> {
                 .map(|(&id, value)| (id, map(id, value)))
                 .collect(),
             edges: self.edges.clone(),
-            cached: false,
+            vertices_cached: false,
+            edges_cached: false,
         }
     }
 
@@ -844,7 +852,8 @@ impl<V, E> Graph<V, E> {
                 .iter()
                 .map(|edge| Edge::new(edge.src_id, edge.dst_id, map(edge)))
                 .collect(),
-            cached: false,
+            vertices_cached: false,
+            edges_cached: false,
         }
     }
 
@@ -861,7 +870,8 @@ impl<V, E> Graph<V, E> {
                 .into_iter()
                 .map(|triplet| Edge::new(triplet.src_id, triplet.dst_id, map(triplet)))
                 .collect(),
-            cached: false,
+            vertices_cached: false,
+            edges_cached: false,
         }
     }
 
@@ -897,7 +907,8 @@ impl<V, E> Graph<V, E> {
                     Edge::new(edge.src_id, edge.dst_id, map(triplet))
                 })
                 .collect(),
-            cached: false,
+            vertices_cached: false,
+            edges_cached: false,
         }
     }
 
@@ -1006,7 +1017,8 @@ impl<V, E> Graph<V, E> {
                 .into_iter()
                 .map(|((src, dst), attr)| Edge::new(src, dst, attr))
                 .collect(),
-            cached: false,
+            vertices_cached: false,
+            edges_cached: false,
         }
     }
 
@@ -1048,7 +1060,8 @@ impl<V, E> Graph<V, E> {
                 .into_iter()
                 .map(|((src, dst), attr)| Edge::new(src, dst, attr))
                 .collect(),
-            cached: false,
+            vertices_cached: false,
+            edges_cached: false,
         }
     }
 
@@ -1082,7 +1095,8 @@ impl<V, E> Graph<V, E> {
                 .map(|(&id, attr)| (id, join(id, attr, updates.get(&id))))
                 .collect(),
             edges: self.edges.clone(),
-            cached: false,
+            vertices_cached: false,
+            edges_cached: false,
         }
     }
 
@@ -1099,7 +1113,8 @@ impl<V, E> Graph<V, E> {
                 .iter()
                 .map(|edge| Edge::new(edge.dst_id, edge.src_id, edge.attr.clone()))
                 .collect(),
-            cached: false,
+            vertices_cached: false,
+            edges_cached: false,
         }
     }
 
@@ -1141,7 +1156,8 @@ impl<V, E> Graph<V, E> {
         Self {
             vertices,
             edges,
-            cached: false,
+            vertices_cached: false,
+            edges_cached: false,
         }
     }
 
@@ -1228,7 +1244,8 @@ impl<V, E> Graph<V, E> {
         Self {
             vertices,
             edges,
-            cached: false,
+            vertices_cached: false,
+            edges_cached: false,
         }
     }
 
@@ -1387,7 +1404,8 @@ impl<V, E> Graph<V, E> {
         Ok(Graph {
             vertices: ranks,
             edges,
-            cached: false,
+            vertices_cached: false,
+            edges_cached: false,
         })
     }
 
@@ -1491,7 +1509,8 @@ impl<V, E> Graph<V, E> {
         Ok(Graph {
             vertices: ranks,
             edges,
-            cached: false,
+            vertices_cached: false,
+            edges_cached: false,
         })
     }
 
@@ -1542,7 +1561,8 @@ impl<V, E> Graph<V, E> {
         Ok(Graph {
             vertices: ranks,
             edges,
-            cached: false,
+            vertices_cached: false,
+            edges_cached: false,
         })
     }
 
@@ -1643,7 +1663,8 @@ impl<V, E> Graph<V, E> {
         Ok(Graph {
             vertices: ranks,
             edges,
-            cached: false,
+            vertices_cached: false,
+            edges_cached: false,
         })
     }
 
@@ -1692,7 +1713,8 @@ impl<V, E> Graph<V, E> {
         Ok(Graph {
             vertices: labels,
             edges: self.edges.clone(),
-            cached: false,
+            vertices_cached: false,
+            edges_cached: false,
         })
     }
 
@@ -1829,7 +1851,8 @@ impl<V, E> Graph<V, E> {
         Ok(Graph {
             vertices: labels,
             edges: self.edges.clone(),
-            cached: false,
+            vertices_cached: false,
+            edges_cached: false,
         })
     }
 
@@ -1885,7 +1908,8 @@ impl<V, E> Graph<V, E> {
         Ok(Graph {
             vertices: labels,
             edges: self.edges.clone(),
-            cached: false,
+            vertices_cached: false,
+            edges_cached: false,
         })
     }
 
@@ -1930,7 +1954,8 @@ impl<V, E> Graph<V, E> {
         Graph {
             vertices: counts,
             edges: self.edges.clone(),
-            cached: false,
+            vertices_cached: false,
+            edges_cached: false,
         }
     }
 
@@ -2133,7 +2158,8 @@ impl<V, E: Clone> Graph<V, E> {
         Graph {
             vertices: shortest_paths(self, landmarks.iter().copied()),
             edges: self.edges.clone(),
-            cached: false,
+            vertices_cached: false,
+            edges_cached: false,
         }
     }
 }
@@ -2648,26 +2674,46 @@ impl<E> EdgeRDD<E> {
 }
 
 impl<V, E> Graph<V, E> {
-    /// Mark the graph cached (Spark `cache()`), returning `&mut Self` for chaining.
+    /// Mark the local VertexRDD and EdgeRDD persisted (Spark `cache()`).
     pub fn cache(&mut self) -> &mut Self {
-        self.cached = true;
+        self.vertices_cached = true;
+        self.edges_cached = true;
         self
     }
 
-    /// Mark the graph persisted at the default level (Spark `persist()`).
+    /// Mark both graph collections persisted at the local default level.
     pub fn persist(&mut self) -> &mut Self {
-        self.cached = true;
+        self.vertices_cached = true;
+        self.edges_cached = true;
         self
     }
 
-    /// Drop the cached state (Spark `unpersist()`).
+    /// Drop the cached VertexRDD only (Spark `unpersistVertices()`).
+    pub fn unpersist_vertices(&mut self) -> &mut Self {
+        self.vertices_cached = false;
+        self
+    }
+
+    /// Drop both cached graph collections (Spark `unpersist()`).
     pub fn unpersist(&mut self) -> &mut Self {
-        self.cached = false;
+        self.vertices_cached = false;
+        self.edges_cached = false;
         self
     }
 
+    /// True when both local graph collections are marked as persisted.
     pub fn is_cached(&self) -> bool {
-        self.cached
+        self.vertices_cached && self.edges_cached
+    }
+
+    /// Local persistence state for graph vertices.
+    pub fn is_vertices_cached(&self) -> bool {
+        self.vertices_cached
+    }
+
+    /// Local persistence state for graph edges.
+    pub fn is_edges_cached(&self) -> bool {
+        self.edges_cached
     }
 
     /// The graph's vertices as a local `VertexRDD`.
