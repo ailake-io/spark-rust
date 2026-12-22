@@ -58,6 +58,47 @@ pub struct EdgeTriplet<'a, V, E> {
     pub edge_attr: &'a E,
 }
 
+/// Fields requested by GraphX edge-triplet and message callbacks.
+///
+/// Spark uses these flags to avoid joining vertex attributes that callbacks do
+/// not need. The local graph is already materialized, but the flags still
+/// control which endpoint attributes appear in [`EdgeTripletView`]. The edge
+/// payload remains available for every selection, matching Spark 4.3.0's
+/// observed callbacks even when `use_edge` is false.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TripletFields {
+    pub use_src: bool,
+    pub use_dst: bool,
+    pub use_edge: bool,
+}
+
+impl TripletFields {
+    pub const NONE: Self = Self::new(false, false, false);
+    pub const EDGE_ONLY: Self = Self::new(false, false, true);
+    pub const SRC: Self = Self::new(true, false, true);
+    pub const DST: Self = Self::new(false, true, true);
+    pub const ALL: Self = Self::new(true, true, true);
+
+    pub const fn new(use_src: bool, use_dst: bool, use_edge: bool) -> Self {
+        Self {
+            use_src,
+            use_dst,
+            use_edge,
+        }
+    }
+}
+
+/// A local triplet callback view with explicit availability for endpoint data.
+/// The edge payload is always present, as it is in measured Spark callbacks.
+#[derive(Clone, Copy, Debug)]
+pub struct EdgeTripletView<'a, V, E> {
+    pub src_id: VertexId,
+    pub src_attr: Option<&'a V>,
+    pub dst_id: VertexId,
+    pub dst_attr: Option<&'a V>,
+    pub edge_attr: &'a E,
+}
+
 impl<E> Edge<E> {
     pub fn new(src_id: VertexId, dst_id: VertexId, attr: E) -> Self {
         Self {
@@ -590,6 +631,42 @@ impl<V, E> Graph<V, E> {
         }
     }
 
+    /// Maps edges using the fields selected by `fields`.
+    ///
+    /// Unselected endpoint attributes are represented as `None`, so safe Rust
+    /// callers cannot accidentally read data that Spark omits from a triplet.
+    /// The edge payload stays available for all flag combinations.
+    pub fn map_triplets_with_fields<F, M>(&self, fields: TripletFields, mut map: M) -> Graph<V, F>
+    where
+        V: Clone,
+        M: FnMut(EdgeTripletView<'_, V, E>) -> F,
+    {
+        Graph {
+            vertices: self.vertices.clone(),
+            edges: self
+                .edges
+                .iter()
+                .map(|edge| {
+                    let triplet = EdgeTripletView {
+                        src_id: edge.src_id,
+                        src_attr: fields
+                            .use_src
+                            .then(|| self.vertices.get(&edge.src_id).expect("validated source")),
+                        dst_id: edge.dst_id,
+                        dst_attr: fields.use_dst.then(|| {
+                            self.vertices
+                                .get(&edge.dst_id)
+                                .expect("validated destination")
+                        }),
+                        edge_attr: &edge.attr,
+                    };
+                    Edge::new(edge.src_id, edge.dst_id, map(triplet))
+                })
+                .collect(),
+            cached: false,
+        }
+    }
+
     /// Collects adjacent vertex ids and attributes for each vertex.
     /// Parallel edges remain separate entries, and isolated vertices map to
     /// an empty list. `EdgeDirection::Both` returns an error, as in GraphX.
@@ -972,6 +1049,50 @@ impl<V, E> Graph<V, E> {
                     messages
                         .entry(id)
                         .and_modify(|current| *current = merge((*current).clone(), message.clone()))
+                        .or_insert(message);
+                }
+            }
+        }
+        messages
+    }
+
+    /// Aggregates endpoint messages with Spark-style selected triplet fields.
+    ///
+    /// The callback returns an optional message for the source and destination
+    /// respectively. Endpoint attributes omitted by `fields` are `None`; edge
+    /// payloads remain available for all field selections.
+    pub fn aggregate_messages_with_fields<M, Send, Merge>(
+        &self,
+        fields: TripletFields,
+        mut send: Send,
+        mut merge: Merge,
+    ) -> BTreeMap<VertexId, M>
+    where
+        Send: FnMut(EdgeTripletView<'_, V, E>) -> (Option<M>, Option<M>),
+        M: Clone,
+        Merge: FnMut(M, M) -> M,
+    {
+        let mut messages = BTreeMap::<VertexId, M>::new();
+        for edge in &self.edges {
+            let triplet = EdgeTripletView {
+                src_id: edge.src_id,
+                src_attr: fields
+                    .use_src
+                    .then(|| self.vertices.get(&edge.src_id).expect("validated source")),
+                dst_id: edge.dst_id,
+                dst_attr: fields.use_dst.then(|| {
+                    self.vertices
+                        .get(&edge.dst_id)
+                        .expect("validated destination")
+                }),
+                edge_attr: &edge.attr,
+            };
+            let (to_src, to_dst) = send(triplet);
+            for (id, message) in [(edge.src_id, to_src), (edge.dst_id, to_dst)] {
+                if let Some(message) = message {
+                    messages
+                        .entry(id)
+                        .and_modify(|current| *current = merge(current.clone(), message.clone()))
                         .or_insert(message);
                 }
             }
