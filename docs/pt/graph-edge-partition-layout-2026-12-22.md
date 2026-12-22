@@ -2,7 +2,7 @@
 
 ## Implementação
 
-`Graph::from_partitioned` passa a guardar o ID de edge partition associado a cada edge, sem manter outra cópia dos payloads. `Graph::edge_rdd(n)` reconstitui as mesmas partições quando `n` corresponde ao layout salvo; se o chamador pede outro número, usa o caminho local `EdgePartition1D` existente.
+`Graph::from_partitioned` passa a guardar o ID de edge partition associado a cada edge, sem manter outra cópia dos payloads. `Graph::from_partitioned_with_vertex_partitions` aceita separadamente a contagem da VertexRDD quando ela difere da contagem de edge partitions. `Graph::edge_rdd(n)` reconstitui as mesmas partições quando `n` corresponde ao layout salvo; se o chamador pede outro número, usa o caminho local `EdgePartition1D` existente.
 
 As transformações que mantêm as edges preservam os IDs: mapeamentos de atributos, joins, algoritmos, `reverse` e `map_triplets`. `subgraph` e `mask` conservam os IDs das edges restantes. `group_edges` combina edges dentro de cada partição e mantém a partição resultante. As tabelas de roteamento também continuam como metadata da VertexRDD nessas operações, como GraphX; entradas antigas podem permanecer após filtros de edge, mas atributos de vértices removidos não são enviados. `convert_to_canonical_edges` não conserva a posição anterior: reduz por par canônico e reconstrói o layout pelo hash das chaves, quando a contagem local de edge partitions é conhecida. A tabela de rotas é recalculada com a contagem de vertex partitions retida. O diferencial está em [`graph-canonical-edge-routing-2026-12-22.md`](graph-canonical-edge-routing-2026-12-22.md).
 

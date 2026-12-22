@@ -1,5 +1,6 @@
 {
   "num_vertex_partitions": 4,
+  "num_vertex_partitions_distinct": 3,
   "num_edge_partitions": 4,
   "edge_partitions": [
     [[1, 2, 3], [1, 4, 6]],

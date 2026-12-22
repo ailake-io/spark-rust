@@ -2,7 +2,7 @@
 
 ## Implementação
 
-`Graph::convert_to_canonical_edges_by` continua usando os pares não direcionados `(min(src,dst), max(src,dst))` para combinar edges. Quando o grafo tem uma contagem local de edge partitions conhecida, o resultado agora reconstrói o layout que a redução por chave do Spark produziria: cada par canônico vai para `HashPartitioner` usando o hash Scala de `(srcId, dstId)`, com módulo não negativo pelo número de edge partitions. O número de partições de vértices é mantido separadamente, e uma nova `VertexRoutingTable` é construída sobre o layout canônico.
+`Graph::convert_to_canonical_edges_by` continua usando os pares não direcionados `(min(src,dst), max(src,dst))` para combinar edges. Quando o grafo tem uma contagem local de edge partitions conhecida, o resultado agora reconstrói o layout que a redução por chave do Spark produziria: cada par canônico vai para `HashPartitioner` usando o hash Scala de `(srcId, dstId)`, com módulo não negativo pelo número de edge partitions. O número de partições de vértices é mantido separadamente, e uma nova `VertexRoutingTable` é construída sobre o layout canônico. Desde a entrega144, `Graph::from_partitioned_with_vertex_partitions` permite especificar a contagem de vértices diferente da contagem das edges; o teste 3/4 está em [`graph-independent-partition-counts-2026-12-22.md`](graph-independent-partition-counts-2026-12-22.md).
 
 Graphs construídos por coleções planas continuam sem contagens conhecidas. Nesse caso o código não inventa `defaultParallelism` e deixa layout e routing desconhecidos. Nenhuma execução de shuffle distribuído foi adicionada.
 

@@ -1,4 +1,4 @@
-use engine_graph::{Edge, Graph, PartitionStrategy, VertexRDD};
+use engine_graph::{Edge, Graph, GraphError, PartitionStrategy, VertexRDD};
 use serde_json::Value;
 
 const REFERENCE: &str = include_str!("fixtures/graph_canonical_edge_routing_4_3_0.json");
@@ -84,6 +84,40 @@ fn canonical_edges_rebuild_spark_partition_layout_and_vertex_routes() {
         shipped(&canonical.vertex_rdd(), false, true),
         expected_routes(&fixture, "route_destination")
     );
+
+    let distinct_counts = Graph::from_partitioned_with_vertex_partitions(&graph, 3)
+        .unwrap()
+        .convert_to_canonical_edges_by(|left, right| left + right);
+    assert_eq!(
+        distinct_counts.vertex_rdd().num_partitions(),
+        fixture["num_vertex_partitions_distinct"]
+            .as_u64()
+            .map(|n| n as usize)
+    );
+    let distinct_routing = distinct_counts.vertex_rdd();
+    let distinct_table = distinct_routing.routing_table().unwrap();
+    assert_eq!(distinct_table.num_vertex_partitions(), 3);
+    assert_eq!(distinct_table.num_edge_partitions(), 4);
+    assert_eq!(
+        distinct_counts.edge_rdd(4).unwrap().partitions(),
+        expected_edges(&fixture)
+    );
+    assert_eq!(
+        shipped(&distinct_routing, true, false),
+        expected_routes(&fixture, "route_source")
+    );
+    assert_eq!(
+        shipped(&distinct_routing, false, true),
+        expected_routes(&fixture, "route_destination")
+    );
+    assert!(matches!(
+        Graph::from_partitioned_with_vertex_partitions(&graph, 0),
+        Err(GraphError::InvalidVertexRddPartitionCount)
+    ));
+    assert!(matches!(
+        Graph::from_partitioned_with_vertex_partitions(&graph, i32::MAX as usize + 1),
+        Err(GraphError::InvalidVertexRddPartitionCount)
+    ));
 
     let flat = Graph::from_edges(vec![Edge::new(1, 2, 1), Edge::new(2, 1, 2)], -1)
         .convert_to_canonical_edges_by(|left, right| left + right);

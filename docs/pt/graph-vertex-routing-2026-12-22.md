@@ -6,7 +6,7 @@
 
 Transformações que mantêm IDs e endpoints preservam as rotas, incluindo mapeamentos de atributos, joins e algoritmos que mantêm as edges. `Graph::reverse` troca flags de origem/destino, mantendo a partição. `subgraph`, `mask` e `group_edges` preservam a routing table da VertexRDD como GraphX; após filtros, entradas podem apontar para edges removidas, mas shipping de atributos ignora vértices sem valor. `convert_to_canonical_edges` reduz por chave e reconstrói o layout; se as contagens locais forem conhecidas, recalcula as rotas sobre as edges canônicas com o hash de par do Spark. O caso foi verificado em [`graph-canonical-edge-routing-2026-12-22.md`](graph-canonical-edge-routing-2026-12-22.md).
 
-Graphs criados por construtores planos continuam sem routing table, pois não possuem edge-partition layout explícito. A tabela local não representa um objeto `HashPartitioner` real nem executa shuffle, replicação, transporte remoto, scheduler ou recuperação distribuída.
+`Graph::from_partitioned_with_vertex_partitions` permite que o número de partições da VertexRDD difira do número de edge partitions e constrói as rotas com a contagem de vértices explícita. Spark 4.3.0 manteve 3 vertex partitions e 4 edge partitions em `partitionBy`; detalhe em [`graph-independent-partition-counts-2026-12-22.md`](graph-independent-partition-counts-2026-12-22.md). Graphs criados por construtores planos continuam sem routing table, pois não possuem edge-partition layout explícito. A tabela local não representa um objeto `HashPartitioner` real nem executa shuffle, replicação, transporte remoto, scheduler ou recuperação distribuída.
 
 ## Verificação
 

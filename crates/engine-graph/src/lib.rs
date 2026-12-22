@@ -760,7 +760,27 @@ impl<V, E> Graph<V, E> {
         V: Clone + 'static,
         E: Clone,
     {
-        let vertices = VertexRDD::from_partitioned(partitioned)
+        Self::from_partitioned_with_vertex_partitions(partitioned, partitioned.num_partitions())
+            .expect("PartitionedGraph always has a positive Spark partition count")
+    }
+
+    /// Reassembles a locally partitioned graph while retaining an explicit
+    /// vertex partition count independent from its edge partition count.
+    /// This models GraphX graphs whose existing VertexRDD and newly partitioned
+    /// EdgeRDD have different layouts; it does not create a Spark partitioner
+    /// or perform distributed routing.
+    pub fn from_partitioned_with_vertex_partitions(
+        partitioned: &PartitionedGraph<V, E>,
+        num_vertex_partitions: usize,
+    ) -> Result<Self, GraphError>
+    where
+        V: Clone + 'static,
+        E: Clone,
+    {
+        if num_vertex_partitions == 0 || num_vertex_partitions > i32::MAX as usize {
+            return Err(GraphError::InvalidVertexRddPartitionCount);
+        }
+        let vertices: BTreeMap<VertexId, V> = VertexRDD::from_partitioned(partitioned)
             .collect()
             .into_iter()
             .collect();
@@ -778,22 +798,21 @@ impl<V, E> Graph<V, E> {
             })
             .collect();
         let edge_rdd = EdgeRDD::from_partitioned(partitioned);
-        let indexed_vertices = VertexRDD::from_partitioned(partitioned)
-            .with_edges(&edge_rdd)
-            .expect("PartitionedGraph always has a positive partition count");
-        Self {
+        let indexed_vertices = VertexRDD::from_pairs(vertices.clone(), num_vertex_partitions)?
+            .with_edges(&edge_rdd)?;
+        Ok(Self {
             vertices,
             edges,
             vertices_cached: cache_flag(false),
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
-            vertex_num_partitions: Some(partitioned.num_partitions()),
+            vertex_num_partitions: Some(num_vertex_partitions),
             vertex_routing_table: indexed_vertices
                 .routing_table
                 .map(|table| std::sync::Arc::new((*table).clone())),
             edge_partition_ids: Some(std::sync::Arc::new(edge_partition_ids)),
             edge_num_partitions: Some(partitioned.num_partitions()),
-        }
+        })
     }
 
     /// Constructs a graph. Vertex identifiers must be unique, and every edge
