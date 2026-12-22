@@ -4,7 +4,11 @@ use engine_sql::NativeSession;
 /// Spark 4.3.0 cast functions: `float(x)` is `CAST(x AS FLOAT)`, etc.
 #[tokio::test]
 async fn cast_functions_match_spark() {
-    let batches = NativeSession::new()
+    let session = NativeSession::new();
+    session
+        .set_spark_config("spark.sql.timeType.enabled", "true")
+        .unwrap();
+    let batches = session
         .sql(
             "SELECT typeof(boolean('true')), typeof(tinyint('1')), typeof(smallint('1')), \
              typeof(int('1')), typeof(bigint('1')), typeof(float('1')), typeof(double('1')), \

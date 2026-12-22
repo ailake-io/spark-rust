@@ -18,6 +18,9 @@ async fn casts_temporal_values_to_spark_strings() {
         timestamp_nanos_types_enabled: true,
         ..SparkSessionOptions::default()
     });
+    session
+        .set_spark_config("spark.sql.timeType.enabled", "true")
+        .unwrap();
     let batches = session
         .sql(
             "SELECT \
