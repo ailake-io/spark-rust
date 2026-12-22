@@ -2549,6 +2549,42 @@ impl<V: Clone> VertexRDD<V> {
         VertexRDD::from_thunk(compute, self.num_partitions, self.child_lineage("minus"))
     }
 
+    /// Spark `VertexRDD.aggregateUsingIndex`: reduce messages for IDs present
+    /// in this VertexRDD and return only IDs that received a message. The
+    /// output keeps this VertexRDD's local partition metadata.
+    pub fn aggregate_using_index<W, I, F>(&self, messages: I, merge: F) -> VertexRDD<W>
+    where
+        V: 'static,
+        W: Clone + 'static,
+        I: IntoIterator<Item = (VertexId, W)>,
+        F: Fn(W, W) -> W + 'static,
+    {
+        let messages = std::rc::Rc::new(messages.into_iter().collect::<Vec<_>>());
+        let merge = std::rc::Rc::new(merge);
+        let indexed_vertices = self.clone_shallow();
+        let compute = std::rc::Rc::new(move || {
+            let indexed_vertices = indexed_vertices.materialize_owned();
+            let mut aggregated = BTreeMap::<VertexId, W>::new();
+            for (vertex_id, message) in messages.iter() {
+                if !indexed_vertices.contains_key(vertex_id) {
+                    continue;
+                }
+                match aggregated.get_mut(vertex_id) {
+                    Some(current) => *current = merge(current.clone(), message.clone()),
+                    None => {
+                        aggregated.insert(*vertex_id, message.clone());
+                    }
+                }
+            }
+            aggregated
+        });
+        VertexRDD::from_thunk(
+            compute,
+            self.num_partitions,
+            self.child_lineage("aggregateUsingIndex"),
+        )
+    }
+
     /// Repartition vertices with Spark HashPartitioner semantics,
     /// returning the vertex groups per partition in partition order.
     pub fn repartition(&self, num_partitions: usize) -> Vec<Vec<(VertexId, V)>> {
