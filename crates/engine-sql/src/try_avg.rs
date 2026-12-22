@@ -396,10 +396,11 @@ fn interval_avg_result_type(field: &FieldRef) -> Option<String> {
                 .get(crate::spark_interval_literal_rewrite::SPARK_INTERVAL_TYPE_METADATA)
                 .map(String::as_str);
             Some(
-                if matches!(
-                    input_type,
-                    Some("day" | "hour" | "minute" | "second" | "day to second")
-                ) {
+                if input_type.is_some_and(|name| {
+                    ["day", "hour", "minute", "second"]
+                        .iter()
+                        .any(|field| name.starts_with(field))
+                }) {
                     "day to second".to_owned()
                 } else {
                     // Spark widens a YEAR/MONTH interval average to the combined
@@ -685,7 +686,7 @@ const MILLIS_PER_DAY: i128 = 86_400_000;
 const NANOS_PER_DAY: i128 = 86_400_000_000_000;
 
 /// Integer division rounding half away from zero (`count` is positive).
-fn div_half_up(value: i128, count: i128) -> i128 {
+pub(crate) fn div_half_up(value: i128, count: i128) -> i128 {
     let quotient = value / count;
     let remainder = value % count;
     if remainder.abs() * 2 >= count {

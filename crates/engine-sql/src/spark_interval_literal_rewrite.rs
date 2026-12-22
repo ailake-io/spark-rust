@@ -90,10 +90,15 @@ impl ScalarUDFImpl for SparkIntervalTypeMarker {
 }
 
 pub(crate) fn rewrite_qualified_intervals(sql: &str) -> Option<String> {
-    let mut statements = Parser::parse_sql(&crate::spark_dialect::SparkDialect, sql).ok()?;
+    let marked = mark_interval_types(sql);
+    let mut statements = Parser::parse_sql(
+        &crate::spark_dialect::SparkDialect,
+        marked.as_deref().unwrap_or(sql),
+    )
+    .ok()?;
     let mut rewriter = IntervalRewriter::default();
     let _ = statements.visit(&mut rewriter);
-    rewriter.changed.then(|| {
+    (rewriter.changed || marked.is_some()).then(|| {
         statements
             .iter()
             .map(ToString::to_string)
@@ -107,10 +112,224 @@ struct IntervalRewriter {
     changed: bool,
 }
 
+const INTERVAL_TYPE_PREFIX: &str = "__spark_interval_type_";
+
+/// sqlparser cannot read `INTERVAL DAY [TO SECOND]` as a type: replace each
+/// such type (an `INTERVAL` keyword directly followed by a field word) with
+/// a custom type name the cast rewrite below recognizes.
+fn mark_interval_types(sql: &str) -> Option<String> {
+    use sqlparser::tokenizer::{Location, Token, Tokenizer};
+    if !sql.to_ascii_lowercase().contains("interval") {
+        return None;
+    }
+    let tokens = Tokenizer::new(&crate::spark_dialect::SparkDialect, sql)
+        .tokenize_with_location()
+        .ok()?;
+    let field = |index: usize| match tokens.get(index).map(|token| &token.token) {
+        Some(Token::Word(word)) if word.quote_style.is_none() => {
+            let name = word.value.to_ascii_lowercase();
+            ["year", "month", "day", "hour", "minute", "second"]
+                .contains(&name.as_str())
+                .then_some(name)
+        }
+        _ => None,
+    };
+    let word = |index: usize, text: &str| {
+        matches!(tokens.get(index).map(|token| &token.token), Some(Token::Word(word)) if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(text))
+    };
+    let next_solid = |from: usize| {
+        (from..tokens.len()).find(|&index| !matches!(tokens[index].token, Token::Whitespace(_)))
+    };
+    // Byte offset of a 1-based line/column (columns count chars).
+    let line_starts: Vec<usize> = std::iter::once(0)
+        .chain(sql.match_indices('\n').map(|(at, _)| at + 1))
+        .collect();
+    let offset = |location: Location| -> Option<usize> {
+        let line = *line_starts.get(usize::try_from(location.line).ok()?.checked_sub(1)?)?;
+        let column = usize::try_from(location.column).ok()?.checked_sub(1)?;
+        Some(
+            sql[line..]
+                .char_indices()
+                .nth(column)
+                .map_or(sql.len(), |(at, _)| line + at),
+        )
+    };
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        if word(index, "interval") {
+            if let Some(start_at) = next_solid(index + 1) {
+                if let Some(start) = field(start_at) {
+                    let mut name = start;
+                    let mut last = start_at;
+                    if let Some(to_at) = next_solid(start_at + 1).filter(|&at| word(at, "to")) {
+                        if let Some(end_at) = next_solid(to_at + 1) {
+                            if let Some(end) = field(end_at) {
+                                name = format!("{name}_to_{end}");
+                                last = end_at;
+                            }
+                        }
+                    }
+                    let from = offset(tokens[index].span.start)?;
+                    let to = offset(tokens[last].span.end)?;
+                    replacements.push((from, to, format!("{INTERVAL_TYPE_PREFIX}{name}")));
+                    index = last + 1;
+                    continue;
+                }
+            }
+        }
+        index += 1;
+    }
+    if replacements.is_empty() {
+        return None;
+    }
+    let mut out = sql.to_owned();
+    for (from, to, text) in replacements.into_iter().rev() {
+        out.replace_range(from..to, &text);
+    }
+    Some(out)
+}
+
+/// `CAST(x AS INTERVAL q)` → `spark_interval_type_q(spark_cast_interval(x, 'q', '<cast sql>'))`.
+fn rewrite_interval_cast(expression: &mut Expr) -> bool {
+    let Expr::Cast {
+        expr, data_type, ..
+    } = expression
+    else {
+        return false;
+    };
+    let sqlparser::ast::DataType::Custom(name, modifiers) = data_type else {
+        return false;
+    };
+    let type_name = name.to_string().to_ascii_lowercase();
+    let Some(qualifier) = type_name.strip_prefix(INTERVAL_TYPE_PREFIX) else {
+        return false;
+    };
+    if !modifiers.is_empty() {
+        return false;
+    }
+    let qualifier = qualifier.replace('_', " ");
+    let cast_sql = format!(
+        "CAST({} AS INTERVAL {})",
+        restore_interval_types(&expr.to_string()),
+        qualifier.to_ascii_uppercase()
+    );
+    let text = |value: String| {
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(
+            Value::SingleQuotedString(value).with_empty_span(),
+        )))
+    };
+    let value = (**expr).clone();
+    let call = function_call(
+        "spark_cast_interval",
+        FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: None,
+            args: vec![
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(value)),
+                text(qualifier.clone()),
+                text(cast_sql),
+            ],
+            clauses: vec![],
+        }),
+    );
+    *expression = marker_call(&qualifier, call);
+    true
+}
+
+/// Undo [`mark_interval_types`] in text shown to users.
+fn restore_interval_types(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(INTERVAL_TYPE_PREFIX) {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + INTERVAL_TYPE_PREFIX.len()..];
+        let end = tail
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(tail.len());
+        out.push_str("INTERVAL ");
+        out.push_str(&tail[..end].replace('_', " ").to_ascii_uppercase());
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+const INTERVAL_FIELDS: [&str; 6] = ["year", "month", "day", "hour", "minute", "second"];
+
+/// `(start, end)` field indexes of a marker such as `spark_interval_type_day_to_hour`.
+fn marker_range(expression: &Expr) -> Option<(usize, usize)> {
+    let Expr::Function(function) = expression else {
+        return None;
+    };
+    let name = function.name.to_string().to_ascii_lowercase();
+    let qualifier = name.strip_prefix("spark_interval_type_")?;
+    let (start, end) = qualifier.split_once("_to_").unwrap_or((qualifier, qualifier));
+    let index = |name: &str| INTERVAL_FIELDS.iter().position(|field| *field == name);
+    Some((index(start)?, index(end)?))
+}
+
+/// Spark widens VALUES columns of one interval family to the union of
+/// their fields (`HOUR` and `DAY` rows give `DAY TO HOUR`).
+fn widen_values_intervals(values: &mut sqlparser::ast::Values) -> bool {
+    let width = values.rows.first().map_or(0, |row| row.len());
+    let mut changed = false;
+    for column in 0..width {
+        let ranges: Vec<Option<(usize, usize)>> = values
+            .rows
+            .iter()
+            .map(|row| row.get(column).and_then(marker_range))
+            .collect();
+        let present: Vec<(usize, usize)> = ranges.iter().flatten().copied().collect();
+        let Some(first) = present.first() else {
+            continue;
+        };
+        let year_month = first.0 < 2;
+        if present.iter().any(|range| (range.0 < 2) != year_month)
+            || present.iter().all(|range| range == first)
+        {
+            continue;
+        }
+        let start = present.iter().map(|range| range.0).min().unwrap_or(first.0);
+        let end = present.iter().map(|range| range.1).max().unwrap_or(first.1);
+        let qualifier = if start == end {
+            INTERVAL_FIELDS[start].to_owned()
+        } else {
+            format!("{}_to_{}", INTERVAL_FIELDS[start], INTERVAL_FIELDS[end])
+        };
+        for row in values.rows.iter_mut() {
+            if let Some(Expr::Function(function)) = row.get_mut(column) {
+                if marker_range(&Expr::Function(function.clone())).is_some() {
+                    function.name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new(
+                        format!("spark_interval_type_{qualifier}"),
+                    ))]);
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
 impl VisitorMut for IntervalRewriter {
     type Break = ();
 
+    fn post_visit_query(
+        &mut self,
+        query: &mut sqlparser::ast::Query,
+    ) -> ControlFlow<Self::Break> {
+        if let sqlparser::ast::SetExpr::Values(values) = query.body.as_mut() {
+            if widen_values_intervals(values) {
+                self.changed = true;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Self::Break> {
+        if rewrite_interval_cast(expression) {
+            self.changed = true;
+            return ControlFlow::Continue(());
+        }
         if let Expr::Function(function) = expression {
             if let Some(name) = rewrite_interval_arithmetic(function) {
                 function.name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new(name))]);
@@ -447,4 +666,25 @@ fn make_interval(function_name: &str, arguments: Vec<String>) -> Expr {
         over: None,
         within_group: vec![],
     })
+}
+
+#[cfg(test)]
+mod interval_type_tests {
+    #[test]
+    fn rewrites_interval_type_casts() {
+        let sql = super::rewrite_qualified_intervals(
+            "SELECT CAST(x AS INTERVAL DAY TO SECOND), INTERVAL '1' DAY, CAST(NULL AS interval year)",
+        )
+        .unwrap();
+        assert!(sql.contains("spark_cast_interval(x, 'day to second', 'CAST(x AS INTERVAL DAY TO SECOND)')"), "{sql}");
+        assert!(sql.contains("spark_cast_interval(NULL, 'year'"), "{sql}");
+        assert!(!sql.contains("__spark_interval_type_"), "{sql}");
+        assert!(super::mark_interval_types("SELECT 'interval day'").is_none());
+        let sql = super::rewrite_qualified_intervals(
+            "SELECT CAST('INTERVAL ''3'' HOUR' AS INTERVAL HOUR),\n  CAST(x AS INTERVAL day)",
+        )
+        .unwrap();
+        assert!(sql.contains("'INTERVAL ''3'' HOUR', 'hour'"), "{sql}");
+        assert!(sql.contains("spark_cast_interval(x, 'day'"), "{sql}");
+    }
 }

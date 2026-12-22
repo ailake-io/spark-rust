@@ -63,6 +63,30 @@ impl AnalyzerRule for SparkTemporalStringRule {
                             return Ok(Transformed::yes(expr.cast_to(&ltz_type, &schema)?));
                         }
                     }
+                    if let Expr::Cast(Cast { expr: inner, field })
+                    | Expr::TryCast(TryCast { expr: inner, field }) = &expr
+                    {
+                        let exact = field.data_type().is_integer()
+                            || matches!(field.data_type(), DataType::Decimal128(_, _));
+                        let qualifier = inner.to_field(&schema).ok().and_then(|(_, inner_field)| {
+                            crate::spark_interval_cast::interval_qualifier(&inner_field)
+                        });
+                        if let (true, Some(qualifier)) = (exact, qualifier) {
+                            let number = Expr::ScalarFunction(ScalarFunction::new_udf(
+                                Arc::new(ScalarUDF::new_from_impl(
+                                    crate::spark_interval_cast::SparkIntervalToNumber::new(),
+                                )),
+                                vec![inner.as_ref().clone(), datafusion::prelude::lit(qualifier)],
+                            ));
+                            let target = field.data_type().clone();
+                            let converted = if matches!(expr, Expr::TryCast(_)) {
+                                Expr::TryCast(TryCast::new(Box::new(number), target))
+                            } else {
+                                number.cast_to(&target, &schema)?
+                            };
+                            return Ok(Transformed::yes(converted));
+                        }
+                    }
                     let (inner, output_type) = match &expr {
                         Expr::Cast(Cast { expr, field })
                         | Expr::TryCast(TryCast { expr, field })
@@ -133,18 +157,18 @@ enum IntervalFormat {
     Second,
     DayTime,
     Composite,
+    /// Day-time qualifier `start..=end` (0 day, 1 hour, 2 minute, 3 second).
+    DayTimeQualified(u8, u8),
 }
 
 fn interval_format(expression: &Expr, schema: &DFSchema) -> IntervalFormat {
-    if let Expr::Column(column) = expression {
-        if let Ok((_, field)) = schema.qualified_field_from_column(column) {
-            if let Some(label) = field
-                .metadata()
-                .get(crate::spark_interval_literal_rewrite::SPARK_INTERVAL_TYPE_METADATA)
-            {
-                if let Some(format) = interval_type_format(label) {
-                    return format;
-                }
+    if let Ok((_, field)) = expression.to_field(schema) {
+        if let Some(label) = field
+            .metadata()
+            .get(crate::spark_interval_literal_rewrite::SPARK_INTERVAL_TYPE_METADATA)
+        {
+            if let Some(format) = interval_type_format(label) {
+                return format;
             }
         }
     }
@@ -211,7 +235,12 @@ fn interval_type_format(interval_type: &str) -> Option<IntervalFormat> {
         "year to month" => Some(IntervalFormat::YearMonth),
         "second" => Some(IntervalFormat::Second),
         "day to second" => Some(IntervalFormat::DayTime),
-        _ => None,
+        other => {
+            let unit = |name: &str| ["day", "hour", "minute", "second"].iter().position(|u| *u == name);
+            let (start, end) = other.split_once(" to ").unwrap_or((other, other));
+            let (start, end) = (unit(start.trim())?, unit(end.trim())?);
+            (start <= end).then_some(IntervalFormat::DayTimeQualified(start as u8, end as u8))
+        }
     }
 }
 
@@ -357,6 +386,8 @@ fn format_temporal_with_interval_format(
                 + i128::from(value.milliseconds) * NANOS_PER_MILLISECOND;
             if interval_format == IntervalFormat::Second {
                 format_second_interval(nanos)
+            } else if let IntervalFormat::DayTimeQualified(start, end) = interval_format {
+                format_qualified_day_time_interval(nanos, start, end)
             } else {
                 format_day_time_interval(nanos)
             }
@@ -382,6 +413,11 @@ fn format_temporal_with_interval_format(
             ),
             IntervalFormat::Second => format_second_interval(
                 i128::from(value.days) * NANOS_PER_DAY + i128::from(value.nanoseconds),
+            ),
+            IntervalFormat::DayTimeQualified(start, end) => format_qualified_day_time_interval(
+                i128::from(value.days) * NANOS_PER_DAY + i128::from(value.nanoseconds),
+                start,
+                end,
             ),
             IntervalFormat::Composite => {
                 format_composite_interval(value.months, value.days, i128::from(value.nanoseconds))
@@ -489,6 +525,39 @@ fn format_day_time_interval(nanos: i128) -> String {
     let nanos = (within_minute % NANOS_PER_SECOND) as u32;
     let fraction = fraction_text(nanos);
     format!("INTERVAL '{sign}{days} {hours:02}:{minutes:02}:{seconds:02}{fraction}' DAY TO SECOND")
+}
+
+/// Spark's text for `INTERVAL <start> [TO <end>]` day-time types: the
+/// leading field holds the whole amount in its unit, later fields are
+/// zero-padded and anything below `end` is dropped.
+fn format_qualified_day_time_interval(nanos: i128, start: u8, end: u8) -> String {
+    const NAMES: [&str; 4] = ["DAY", "HOUR", "MINUTE", "SECOND"];
+    const SIZES: [i128; 4] = [NANOS_PER_DAY, NANOS_PER_HOUR, NANOS_PER_MINUTE, NANOS_PER_SECOND];
+    let sign = if nanos < 0 { "-" } else { "" };
+    let mut rest = nanos.unsigned_abs() as i128;
+    let mut body = String::new();
+    for unit in start..=end {
+        let size = SIZES[usize::from(unit)];
+        let value = rest / size;
+        rest %= size;
+        if unit > start {
+            body.push(if unit == 1 { ' ' } else { ':' });
+        }
+        if unit == 0 {
+            body.push_str(&value.to_string());
+        } else {
+            body.push_str(&format!("{value:02}"));
+        }
+        if unit == 3 {
+            body.push_str(&fraction_text(rest as u32));
+        }
+    }
+    let name = if start == end {
+        NAMES[usize::from(start)].to_owned()
+    } else {
+        format!("{} TO {}", NAMES[usize::from(start)], NAMES[usize::from(end)])
+    };
+    format!("INTERVAL '{sign}{body}' {name}")
 }
 
 fn format_second_interval(nanos: i128) -> String {
@@ -643,6 +712,14 @@ fn append_fraction(text: &mut String, nanos: u32) {
 mod tests {
     use super::format_temporal;
     use datafusion::common::ScalarValue;
+
+    #[test]
+    fn formats_qualified_day_time_intervals() {
+        let hour = 3_600_000_000_000_i128;
+        assert_eq!(super::format_qualified_day_time_interval(-47 * hour - 1, 1, 1), "INTERVAL '-47' HOUR");
+        assert_eq!(super::format_qualified_day_time_interval(26 * hour, 0, 1), "INTERVAL '1 02' DAY TO HOUR");
+        assert_eq!(super::format_qualified_day_time_interval(62_500_000_000, 2, 3), "INTERVAL '01:02.5' MINUTE TO SECOND");
+    }
 
     #[test]
     fn formats_temporal_values_with_spark_text() {

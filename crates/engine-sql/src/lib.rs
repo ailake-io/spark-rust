@@ -143,6 +143,7 @@ mod spark_hmac;
 mod spark_iceberg;
 mod spark_implicit_casts;
 mod spark_interval_arithmetic;
+mod spark_interval_cast;
 mod spark_interval_literal_rewrite;
 pub use spark_interval_literal_rewrite::SPARK_INTERVAL_TYPE_METADATA;
 mod spark_listagg;
@@ -16315,7 +16316,7 @@ pub fn spark_type_text(data_type: &datafusion::arrow::datatypes::DataType) -> Re
     spark_ddl_type_name(data_type)
 }
 
-fn spark_ddl_type_name(data_type: &datafusion::arrow::datatypes::DataType) -> Result<String> {
+pub(crate) fn spark_ddl_type_name(data_type: &datafusion::arrow::datatypes::DataType) -> Result<String> {
     use datafusion::arrow::datatypes::{DataType, IntervalUnit, TimeUnit};
 
     let nested =
@@ -18558,6 +18559,9 @@ impl NativeSession {
                 spark_interval_literal_rewrite::SparkIntervalTypeMarker::new(interval_type),
             ));
         }
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_interval_cast::SparkCastInterval::new(),
+        ));
         context.register_udf(ScalarUDF::new_from_impl(
             spark_interval_arithmetic::SparkIntervalAbsFunction::new(),
         ));
