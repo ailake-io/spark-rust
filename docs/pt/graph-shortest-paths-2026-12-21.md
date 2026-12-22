@@ -25,3 +25,8 @@ Fixture e testes estão na crate. Logs do baseline, referência Docker, teste fi
 O núcleo executa uma BFS reversa por landmark único presente, localmente, em `O(L × (V + E))`. Não implementa Pregel distribuído, scheduler, shuffle, mensagens entre executores ou recuperação de workers. Compatibilidade universal de erros e comportamento de execução distribuída não foi certificada.
 
 A produção executa em Rust. A JVM foi usada somente como oráculo de teste; dependências reais do plugin continuam para o final. Os arquivos ORC/SQL, manifests e vendor reservados ao Claude foram preservados.
+
+
+## Reteste em 2026-12-22
+
+A suíte completa `engine-graph` passou novamente, agora com 104 testes, zero falhas e zero ignorados; os 35 casos de ShortestPaths estão incluídos. O inventário foi corrigido para registrar o comportamento atual de saltos inteiros até landmarks e a extensão ponderada com nome separado. A implementação de produção não precisou de nova alteração.
