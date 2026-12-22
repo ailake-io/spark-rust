@@ -21421,11 +21421,14 @@ impl NativeQuery {
             .iter()
             .map(String::as_str)
             .collect::<std::collections::HashSet<_>>();
+        // Qualified: kept columns with the same name (join sides) stay distinct.
         let expressions = self
-            .column_names()
+            .0
+            .schema()
+            .columns()
             .into_iter()
-            .filter(|name| !columns.contains(name.as_str()))
-            .map(|name| Expr::Column(datafusion::common::Column::new_unqualified(name)))
+            .filter(|column| !columns.contains(column.name.as_str()))
+            .map(Expr::Column)
             .collect::<Vec<_>>();
         self.0.clone().select(expressions).map(Self)
     }

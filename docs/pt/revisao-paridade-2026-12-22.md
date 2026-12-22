@@ -17,7 +17,7 @@ Conferido no código do HEAD `ccee8a5` e com probes contra o Spark 4.3.0 de refe
 | Prioridade | Ponto | Estado atual |
 | --- | --- | --- |
 | P1 | Streaming: estado | Agregação ainda acumula as linhas de entrada até a janela fechar (resultado igual ao Spark; memória cresce com janelas abertas). |
-| P1 | Streaming: stream-stream join | Inner, left/right/full outer e left semi com watermark e condição de tempo batem com o Spark. Faltam: checkpoint de query com join, agregação/dedup sobre join com watermark, join em modo update/complete (recusados com mensagem). |
+| P1 | Streaming: stream-stream join | Falta checkpoint de query com join (estado do join não persiste; recusado com mensagem). Dedup sobre a saída do join e `drop(df.col)` depois de join USING (qualificador) ainda não conferidos/abertos. |
 | P1 | Streaming: durabilidade | Checkpoint local; sem teste de queda do servidor inteiro, sink durável entre processos e FS remoto. |
 | P1 | Cancelamento | `interrupt` não cancela tarefa já rodando no scheduler de cluster. |
 | P1 | Failover de escrita | Sem retry nem commit idempotente entre líderes. Failover de leitura só testado com retentativa simples. |
@@ -51,6 +51,9 @@ Todos conferidos com probes contra o Spark 4.3.0 (mesma saída por micro-batch):
 - Watermark: descarte de atrasados só em operadores com estado pelo event time (`et <= watermark`); stateless, complete e chaves sem tempo mantêm as linhas; `processAllAvailable` roda o batch sem dados após o watermark avançar; falha da query vira `STREAM_FAILED` (`StreamingQueryException`).
 - Stream-stream join (hash join simétrico): estado por lado, entradas atrasadas descartadas, eviction pelos limites da condição de tempo (`lt BETWEEN rt - x AND rt + y`, igualdade de tempo, `USING`), outer joins emitindo linhas sem par ao sair do estado, left semi emitindo na primeira correspondência; self-join com fontes independentes.
 - `withColumn`/`withColumnRenamed`/`drop`/`toDF` sobre stream; tabela do sink memory existe vazia desde o início e aceita colunas com nome repetido.
+- Agregação seguida de `select`/`where` em append e update; update sem agregação (stateless e `dropDuplicates`) funciona como append; complete sem agregação falha com a mensagem do Spark.
+- Join como fonte do loop principal: agregação com janela sobre join (watermark global = mínimo dos lados), agregação sobre join em update, join em update; mensagens do Spark para join em complete e outer join em update.
+- Batch: `drop(nome)` depois de join mantém colunas homônimas dos dois lados (antes erro de referência ambígua).
 - Batch: `createDataFrame`/`toDF` com nomes de coluna repetidos (antes erro de schema).
 
 ## Benchmark (release, mediana de 3, segundos)

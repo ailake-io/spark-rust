@@ -154,6 +154,7 @@ enum SourceKind {
         root: Option<std::path::PathBuf>,
         last_version: Option<u64>,
     },
+    StreamJoin(Box<StreamJoinSource>),
 }
 
 const STREAMING_CHECKPOINT_VERSION: u64 = 1;
@@ -391,6 +392,9 @@ pub(crate) fn local_checkpoint_path(location: &str) -> Result<std::path::PathBuf
 
 fn source_offset(source: &SourceKind) -> Result<serde_json::Value, ConnectError> {
     Ok(match source {
+        SourceKind::StreamJoin(_) => {
+            return Err(checkpoint_error("stream-stream join offsets are not checkpointed"));
+        }
         SourceKind::Rate { generated, .. } => {
             serde_json::json!({"kind": "rate", "generated": generated})
         }
@@ -431,6 +435,9 @@ fn restore_source_offset(
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
     match (source, kind) {
+        (SourceKind::StreamJoin(_), _) => {
+            return Err(checkpoint_error("stream-stream join offsets are not checkpointed"));
+        }
         (SourceKind::Rate { generated, .. }, "rate") => {
             *generated = value
                 .get("generated")
@@ -526,6 +533,7 @@ fn checkpoint_fingerprint(
         entries
     };
     let source_identity = match source {
+        SourceKind::StreamJoin(_) => serde_json::json!({"kind": "stream_join"}),
         SourceKind::Rate {
             rows_per_second, ..
         } => serde_json::json!({"kind": "rate", "rows_per_second": rows_per_second}),
@@ -680,6 +688,7 @@ fn normalize_relation_for_checkpoint(relation: &mut proto::Relation) {
     }
 }
 
+#[derive(Clone)]
 struct WatermarkSpec {
     event_time_col: String,
     delay: Duration,
@@ -798,6 +807,10 @@ fn contains_aggregate(rel: &proto::Relation) -> bool {
         Some(RelType::Deduplicate(p)) => p.input.as_deref().is_some_and(contains_aggregate),
         Some(RelType::SubqueryAlias(p)) => p.input.as_deref().is_some_and(contains_aggregate),
         Some(RelType::GroupMap(p)) => p.input.as_deref().is_some_and(contains_aggregate),
+        Some(RelType::WithColumns(p)) => p.input.as_deref().is_some_and(contains_aggregate),
+        Some(RelType::WithColumnsRenamed(p)) => p.input.as_deref().is_some_and(contains_aggregate),
+        Some(RelType::Drop(p)) => p.input.as_deref().is_some_and(contains_aggregate),
+        Some(RelType::ToDf(p)) => p.input.as_deref().is_some_and(contains_aggregate),
         Some(RelType::Join(p)) => {
             p.left.as_deref().is_some_and(contains_aggregate)
                 || p.right.as_deref().is_some_and(contains_aggregate)
@@ -824,16 +837,34 @@ fn append_aggregate_watermark(
         "with the memory sink; other aggregate plans are unsupported",
     ).into())
     };
-    let Some(RelType::Aggregate(aggregate)) = &input.rel_type else {
-        return Err(unsupported());
-    };
-    let Some(RelType::WithWatermark(watermark)) = aggregate
-        .input
-        .as_ref()
-        .and_then(|input| input.rel_type.as_ref())
+    let Some(RelType::Aggregate(aggregate)) = aggregate_below(input).and_then(|r| r.rel_type.as_ref())
     else {
         return Err(unsupported());
     };
+    // Watermarked event-time columns: the aggregate's watermarked streaming
+    // read, or either side of a stream-stream join below it.
+    let (event_times, delay) = match aggregate.input.as_deref() {
+        Some(proto::Relation {
+            rel_type: Some(RelType::WithWatermark(watermark)),
+            ..
+        }) if matches!(watermark.input.as_ref().and_then(|input| input.rel_type.as_ref()),
+            Some(RelType::Read(read)) if read.is_streaming) =>
+        {
+            (vec![watermark.event_time.clone()], Some(watermark.delay_threshold.clone()))
+        }
+        Some(input) => {
+            let join = stream_join_below(input).ok_or_else(unsupported)?;
+            let plan = JoinPlan::new(join);
+            let times = [plan.left_watermark, plan.right_watermark]
+                .into_iter()
+                .flatten()
+                .map(|watermark| watermark.event_time_col)
+                .collect::<Vec<_>>();
+            (times, None)
+        }
+        None => return Err(unsupported()),
+    };
+    let mut event_time = None::<String>;
     let mut has_event_key = false;
     let mut window = None;
     for (index, key) in aggregate.grouping_expressions.iter().enumerate() {
@@ -845,7 +876,10 @@ fn append_aggregate_watermark(
         };
         match &expression.expr_type {
             Some(proto::expression::ExprType::UnresolvedAttribute(attribute)) => {
-                has_event_key |= attribute.unparsed_identifier == watermark.event_time;
+                if event_times.contains(&attribute.unparsed_identifier) {
+                    has_event_key = true;
+                    event_time = Some(attribute.unparsed_identifier.clone());
+                }
             }
             Some(proto::expression::ExprType::UnresolvedFunction(function))
                 if (function.function_name.eq_ignore_ascii_case("window")
@@ -856,9 +890,16 @@ fn append_aggregate_watermark(
                     && !function.is_distinct
                     && window.is_none() =>
             {
+                if let Some(proto::expression::ExprType::UnresolvedAttribute(attribute)) =
+                    &function.arguments[0].expr_type
+                {
+                    if event_times.contains(&attribute.unparsed_identifier) {
+                        event_time = Some(attribute.unparsed_identifier.clone());
+                    }
+                }
                 if !matches!(&function.arguments[0].expr_type,
                     Some(proto::expression::ExprType::UnresolvedAttribute(attribute))
-                    if attribute.unparsed_identifier == watermark.event_time)
+                    if event_times.contains(&attribute.unparsed_identifier))
                 {
                     return Err(unsupported());
                 }
@@ -900,12 +941,13 @@ fn append_aggregate_watermark(
         || (!has_event_key && window.is_none())
         || (has_event_key && window.is_some())
         || !aggregate.grouping_sets.is_empty()
-        || !matches!(watermark.input.as_ref().and_then(|input| input.rel_type.as_ref()),
-            Some(RelType::Read(read)) if read.is_streaming)
     {
         return Err(unsupported());
     }
-    parse_spark_duration(&watermark.delay_threshold)?;
+    let event_time = event_time.ok_or_else(unsupported)?;
+    if let Some(delay) = &delay {
+        parse_spark_duration(delay)?;
+    }
     let session_keys = match &window {
         Some(WindowSpec {
             kind: WindowKind::Session { .. },
@@ -926,7 +968,7 @@ fn append_aggregate_watermark(
         _ => None,
     };
     Ok(Some(AppendAggregateSpec {
-        event_time_col: watermark.event_time.clone(),
+        event_time_col: event_time,
         window,
         session_keys,
     }))
@@ -1382,8 +1424,9 @@ fn validate_update_mode(
     }
     if sink_format.eq_ignore_ascii_case("memory")
         && !foreach
-        && supports_update_aggregate(input)
-        && dedup.is_none()
+        && (aggregate_below(input).is_some_and(supports_update_aggregate)
+            && dedup.is_none()
+            || !contains_aggregate(input))
     {
         Ok(())
     } else {
@@ -1653,6 +1696,63 @@ fn stateless_input_mut(rel: &mut proto::Relation) -> Option<&mut proto::Relation
     input.as_deref_mut()
 }
 
+/// Immutable [`stateless_input_mut`].
+fn stateless_input(rel: &proto::Relation) -> Option<&proto::Relation> {
+    use proto::relation::RelType as R;
+    let input = match &rel.rel_type {
+        Some(R::Project(x)) => &x.input,
+        Some(R::Filter(x)) => &x.input,
+        Some(R::Hint(x)) => &x.input,
+        Some(R::SubqueryAlias(x)) => &x.input,
+        Some(R::WithColumns(x)) => &x.input,
+        Some(R::WithColumnsRenamed(x)) => &x.input,
+        Some(R::Drop(x)) => &x.input,
+        Some(R::ToDf(x)) => &x.input,
+        _ => return None,
+    };
+    input.as_deref()
+}
+
+/// The Aggregate reached from `rel` through stateless operators (a
+/// projection or filter over a streaming aggregation).
+fn aggregate_below(rel: &proto::Relation) -> Option<&proto::Relation> {
+    if matches!(rel.rel_type, Some(proto::relation::RelType::Aggregate(_))) {
+        return Some(rel);
+    }
+    stateless_input(rel).and_then(aggregate_below)
+}
+
+fn aggregate_below_mut(rel: &mut proto::Relation) -> Option<&mut proto::Relation> {
+    if matches!(rel.rel_type, Some(proto::relation::RelType::Aggregate(_))) {
+        return Some(rel);
+    }
+    stateless_input_mut(rel).and_then(aggregate_below_mut)
+}
+
+/// Runs the operators above the query's aggregate over aggregated `rows`.
+async fn execute_above_aggregate(
+    session: &ConnectSession,
+    relation: &proto::Relation,
+    rows: Vec<RecordBatch>,
+) -> Result<Vec<RecordBatch>, ConnectError> {
+    let Some(first) = rows.first() else {
+        return Ok(Vec::new());
+    };
+    let local = local_relation(&first.schema(), &rows, None)?;
+    let mut rewritten = relation.clone();
+    if let Some(aggregate) = aggregate_below_mut(&mut rewritten) {
+        *aggregate = keep_plan_id(aggregate, local);
+    }
+    session
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(proto::Plan {
+                op_type: Some(proto::plan::OpType::Root(rewritten)),
+            }),
+            ..Default::default()
+        })
+        .await
+}
+
 /// The stream-stream Join reached from `rel` through stateless operators.
 fn stream_join_mut(rel: &mut proto::Relation) -> Option<&mut proto::Join> {
     if matches!(rel.rel_type, Some(proto::relation::RelType::Join(_))) {
@@ -1665,28 +1765,13 @@ fn stream_join_mut(rel: &mut proto::Relation) -> Option<&mut proto::Join> {
 }
 
 /// Validates a stream-stream join and returns one source per side.
-fn stream_join_sources(
-    input: &proto::Relation,
-    output_mode: &str,
-) -> Result<(SourceKind, SourceKind), ConnectError> {
-    let mut relation = input.clone();
-    if contains_aggregate(input) {
-        return Err(ConnectError::UnsupportedPlan(format!(
-            "[STREAMING_OUTPUT_MODE.UNSUPPORTED_OPERATION] Invalid streaming output mode: {}. This output mode is not supported for streaming aggregations without watermark on streaming DataFrames/DataSets. SQLSTATE: 42KDE",
-            output_mode.to_ascii_lowercase()
-        )));
-    }
-    let Some(join) = stream_join_mut(&mut relation) else {
-        return Err(ConnectError::UnsupportedPlan(
-            "stream-stream joins are supported below stateless operators only".into(),
-        ));
-    };
-    if !output_mode.eq_ignore_ascii_case("append") {
-        return Err(ConnectError::UnsupportedPlan(format!(
-            "[STREAMING_OUTPUT_MODE.UNSUPPORTED_OPERATION] Invalid streaming output mode: {}. This output mode is not supported for stream-stream joins on streaming DataFrames/DataSets. SQLSTATE: 42KDE",
-            output_mode.to_ascii_lowercase()
-        )));
-    }
+fn validate_stream_join(input: &proto::Relation, output_mode: &str) -> Result<(), ConnectError> {
+    let join = stream_join_below(input).ok_or_else(|| {
+        ConnectError::UnsupportedPlan(
+            "stream-stream joins are supported below stateless operators and one aggregate only"
+                .into(),
+        )
+    })?;
     use proto::join::JoinType;
     let join_type = JoinType::try_from(join.join_type).unwrap_or(JoinType::Inner);
     let name = match join_type {
@@ -1698,6 +1783,23 @@ fn stream_join_sources(
         JoinType::Cross => "Cross",
         _ => "Inner",
     };
+    let mode = output_mode.to_ascii_lowercase();
+    let inner = matches!(join_type, JoinType::Inner | JoinType::Unspecified);
+    if mode == "complete" || (mode == "update" && !inner) {
+        let mode_name = if mode == "complete" { "Complete" } else { "Update" };
+        let allowed = if inner { "Append and Update output modes" } else { "Append output mode" };
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "{name} join between two streaming DataFrames/Datasets is not supported in {mode_name} output mode, only in {allowed}"
+        )));
+    }
+    if contains_aggregate(input)
+        && mode == "append"
+        && !matches!(append_aggregate_watermark(input, "memory"), Ok(Some(_)))
+    {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "[STREAMING_OUTPUT_MODE.UNSUPPORTED_OPERATION] Invalid streaming output mode: {mode}. This output mode is not supported for streaming aggregations without watermark on streaming DataFrames/DataSets. SQLSTATE: 42KDE"
+        )));
+    }
     let plan = JoinPlan::new(join);
     let missing = match join_type {
         JoinType::LeftOuter | JoinType::LeftSemi => plan.left_offset_us.is_none(),
@@ -1722,12 +1824,24 @@ fn stream_join_sources(
             ));
         }
     }
-    let source = |side: &Option<Box<proto::Relation>>| {
-        side.as_deref().and_then(detect_source).ok_or_else(|| {
-            ConnectError::UnsupportedPlan("stream-stream join side has no supported source".into())
+    Ok(())
+}
+
+/// The stream-stream Join below `rel`'s stateless operators and aggregate.
+fn stream_join_below(rel: &proto::Relation) -> Option<&proto::Join> {
+    fn find(rel: &proto::Relation) -> Option<&proto::Join> {
+        match &rel.rel_type {
+            Some(proto::relation::RelType::Join(join)) => Some(join),
+            _ => stateless_input(rel).and_then(find),
+        }
+    }
+    let below = aggregate_below(rel)
+        .and_then(|aggregate| match &aggregate.rel_type {
+            Some(proto::relation::RelType::Aggregate(aggregate)) => aggregate.input.as_deref(),
+            _ => None,
         })
-    };
-    Ok((source(&join.left)?, source(&join.right)?))
+        .unwrap_or(rel);
+    find(below)
 }
 
 /// Event-time handling of a stream-stream join: each side's watermark and
@@ -2013,79 +2127,110 @@ fn local_relation(
     })
 }
 
-/// `relation` with the join's streaming inputs replaced by `left`/`right`
-/// rows, the join type replaced when given, and optionally only `columns`
-/// of the join output.
-async fn execute_stream_join(
-    session: &ConnectSession,
-    relation: &proto::Relation,
-    left: (&SchemaRef, &[RecordBatch]),
-    right: (&SchemaRef, &[RecordBatch]),
-    join_type: Option<proto::join::JoinType>,
-    columns: Option<&[&str]>,
-) -> Result<Vec<RecordBatch>, ConnectError> {
-    let mut rewritten = relation.clone();
-    let join = stream_join_mut(&mut rewritten)
-        .ok_or_else(|| ConnectError::UnsupportedPlan("stream-stream join not found".into()))?;
-    if let Some(join_type) = join_type {
-        join.join_type = join_type as i32;
+/// `side`'s chain of nodes down to its streaming read, rebuilt over `rows`
+/// (the side's output): aliases are kept and each plan id stays on a `*`
+/// projection, so `df.col` references and qualifiers of the side resolve.
+fn wrap_side(side: &proto::Relation, rows: proto::Relation) -> proto::Relation {
+    let mut chain = Vec::new();
+    let mut current = Some(side);
+    while let Some(node) = current {
+        chain.push(node);
+        current = match &node.rel_type {
+            Some(proto::relation::RelType::WithWatermark(w)) => w.input.as_deref(),
+            Some(proto::relation::RelType::Deduplicate(d)) => d.input.as_deref(),
+            _ => stateless_input(node),
+        };
     }
-    let (mut watermark, mut dedup) = (None, None);
-    for (side, (schema, rows)) in [(&mut join.left, left), (&mut join.right, right)] {
-        if let Some(input) = side.as_deref() {
-            *side = Some(Box::new(rewrite_source(
-                input,
-                &local_relation(schema, rows, None)?,
-                &mut watermark,
-                &mut dedup,
-            )));
-        }
-    }
-    let root = match columns {
-        Some(columns) => proto::Relation {
-            common: None,
-            rel_type: Some(proto::relation::RelType::Project(Box::new(proto::Project {
-                input: Some(Box::new(proto::Relation {
-                    common: None,
-                    rel_type: Some(proto::relation::RelType::Join(Box::new(join.clone()))),
-                })),
-                expressions: columns
-                    .iter()
-                    .map(|name| proto::Expression {
-                        common: None,
-                        expr_type: Some(proto::expression::ExprType::UnresolvedAttribute(
-                            proto::expression::UnresolvedAttribute {
-                                unparsed_identifier: (*name).into(),
-                                ..Default::default()
-                            },
-                        )),
-                    })
-                    .collect(),
-            }))),
+    chain.into_iter().rev().fold(rows, |inner, node| match &node.rel_type {
+        Some(proto::relation::RelType::SubqueryAlias(alias)) => proto::Relation {
+            common: node.common.clone(),
+            rel_type: Some(proto::relation::RelType::SubqueryAlias(Box::new(
+                proto::SubqueryAlias {
+                    input: Some(Box::new(inner)),
+                    alias: alias.alias.clone(),
+                    qualifier: alias.qualifier.clone(),
+                },
+            ))),
         },
-        None => rewritten,
+        _ => keep_plan_id(node, inner),
+    })
+}
+
+fn attribute(name: &str) -> proto::Expression {
+    proto::Expression {
+        common: None,
+        expr_type: Some(proto::expression::ExprType::UnresolvedAttribute(
+            proto::expression::UnresolvedAttribute {
+                unparsed_identifier: name.into(),
+                ..Default::default()
+            },
+        )),
+    }
+}
+
+/// `(left id, right id)` of the `left` and `right` side rows (each with its
+/// id column) that satisfy the join condition.
+async fn execute_join_pairs(
+    session: &ConnectSession,
+    join: &proto::Join,
+    left: RecordBatch,
+    right: RecordBatch,
+) -> Result<Vec<(i64, i64)>, ConnectError> {
+    let mut pairs = join.clone();
+    pairs.join_type = proto::join::JoinType::Inner as i32;
+    for (side, rows) in [(&mut pairs.left, left), (&mut pairs.right, right)] {
+        let original = side.as_deref().cloned().ok_or_else(|| {
+            ConnectError::UnsupportedPlan("stream-stream join side is missing".into())
+        })?;
+        let local = local_relation(&rows.schema(), std::slice::from_ref(&rows), None)?;
+        *side = Some(Box::new(wrap_side(&original, local)));
+    }
+    let root = proto::Relation {
+        common: None,
+        rel_type: Some(proto::relation::RelType::Project(Box::new(proto::Project {
+            input: Some(Box::new(proto::Relation {
+                common: None,
+                rel_type: Some(proto::relation::RelType::Join(Box::new(pairs))),
+            })),
+            expressions: JOIN_ROW_ID.iter().map(|name| attribute(name)).collect(),
+        }))),
     };
-    session
+    let batches = session
         .execute_plan_batches(&proto::ExecutePlanRequest {
             plan: Some(proto::Plan {
                 op_type: Some(proto::plan::OpType::Root(root)),
             }),
             ..Default::default()
         })
-        .await
+        .await?;
+    let mut output = Vec::new();
+    for batch in batches {
+        let ids = |column: usize| {
+            batch
+                .column(column)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .cloned()
+                .ok_or_else(|| ConnectError::UnsupportedPlan("invalid join row ids".into()))
+        };
+        let (left, right) = (ids(0)?, ids(1)?);
+        output.extend(left.values().iter().copied().zip(right.values().iter().copied()));
+    }
+    Ok(output)
 }
 
 /// One side of a stream-stream join: its source, watermark and state rows
 /// (with whether each has matched a row of the other side).
 struct JoinSide {
     source: SourceKind,
-    schema: Option<SchemaRef>,
     rows: Option<RecordBatch>,
     matched: Vec<bool>,
     max_event_ms: Option<i64>,
 }
 
 const JOIN_ROW_ID: [&str; 2] = ["__spark_rust_join_left_id", "__spark_rust_join_right_id"];
+/// The id column shared by both sides of a USING join replacement.
+const JOIN_ROW_KEY: &str = "__spark_rust_join_row";
 
 impl JoinSide {
     fn len(&self) -> usize {
@@ -2236,326 +2381,351 @@ fn filter_late_rows(
     Ok(output)
 }
 
-async fn leaf_schema(
-    session: &ConnectSession,
-    side: Option<&proto::Relation>,
-) -> Result<SchemaRef, ConnectError> {
-    fn leaf(rel: &proto::Relation) -> Option<proto::Relation> {
-        match &rel.rel_type {
-            Some(proto::relation::RelType::Read(read)) if read.is_streaming => Some(rel.clone()),
-            Some(proto::relation::RelType::RelationChanges(c)) if c.is_streaming => {
-                Some(rel.clone())
-            }
-            Some(proto::relation::RelType::WithWatermark(w)) => w.input.as_deref().and_then(leaf),
-            _ => {
-                let mut copy = rel.clone();
-                stateless_input_mut(&mut copy).and_then(|input| leaf(input))
-            }
-        }
-    }
-    let leaf = side.and_then(leaf).ok_or_else(|| {
-        ConnectError::UnsupportedPlan("stream-stream join side has no source".into())
-    })?;
-    session
-        .analyze_plan_schema(&proto::Plan {
-            op_type: Some(proto::plan::OpType::Root(leaf)),
-        })
-        .await
+/// A stream-stream join as the query's source (Spark's symmetric hash
+/// join). Each side keeps its output rows that can still match; a trigger
+/// joins new left rows with the earlier right rows, then all left rows with
+/// the new right rows. Inputs at or before the previous batch's watermark
+/// are dropped, and state rows the join condition puts beyond the watermark
+/// are evicted (outer joins emit evicted rows that never matched).
+///
+/// A trigger yields "combined" rows: left columns, left id, right columns,
+/// right id (ids null for a missing side). Planning replaces the Join node
+/// with a join of those rows on the ids ([`stream_join_replacement`]), so
+/// everything above the join runs unchanged.
+struct StreamJoinSource {
+    join: proto::Join,
+    plan: JoinPlan,
+    join_type: proto::join::JoinType,
+    sides: [JoinSide; 2],
+    schemas: [SchemaRef; 2],
+    global_ms: i64,
+    eviction_ms: i64,
+    next_id: i64,
 }
 
-/// Stream-stream join (Spark's symmetric hash join): each side keeps the
-/// rows that can still match. A trigger joins new left rows with the
-/// earlier right rows, then all left rows with the new right rows; input
-/// rows at or before the previous batch's watermark are dropped, and state
-/// rows the join condition puts beyond the watermark are evicted (outer
-/// joins emit evicted rows that never matched, padded with nulls).
-#[allow(clippy::too_many_arguments)]
-async fn run_stream_join_loop(
-    session: ConnectSession,
-    handle: Arc<StreamingQueryHandle>,
-    left: SourceKind,
-    right: SourceKind,
-    relation: proto::Relation,
-    sink_format: String,
-    output_mode: String,
-    query_name: String,
-    sink_path: String,
-    table_name: Option<String>,
-    partitioning: Vec<String>,
-    clustering: Vec<String>,
-    options: HashMap<String, String>,
-    trigger_interval: Option<Duration>,
-    available_now: bool,
-    foreach_batch: Option<(Vec<u8>, String)>,
-    foreach_writer: Option<(Vec<u8>, String)>,
-) {
-    use proto::join::JoinType;
-    let interval = trigger_interval.unwrap_or(Duration::from_millis(500));
-    let result: Result<(), ConnectError> = async {
-        let mut copy = relation.clone();
-        let join = stream_join_mut(&mut copy)
-            .ok_or_else(|| ConnectError::UnsupportedPlan("stream-stream join not found".into()))?
-            .clone();
-        let plan = JoinPlan::new(&join);
-        let join_type = JoinType::try_from(join.join_type).unwrap_or(JoinType::Inner);
-        let tracks_matches = matches!(
-            join_type,
-            JoinType::LeftOuter | JoinType::RightOuter | JoinType::FullOuter | JoinType::LeftSemi
-        );
-        let mut sides = [
-            JoinSide {
-                source: left,
-                schema: None,
-                rows: None,
-                matched: Vec::new(),
-                max_event_ms: None,
-            },
-            JoinSide {
-                source: right,
-                schema: None,
-                rows: None,
-                matched: Vec::new(),
-                max_event_ms: None,
-            },
-        ];
-        for (index, side) in [join.left.as_deref(), join.right.as_deref()].into_iter().enumerate() {
-            sides[index].schema = Some(leaf_schema(&session, side).await?);
-        }
-        let watermarks = [plan.left_watermark.as_ref(), plan.right_watermark.as_ref()];
-        let mut global_ms: i64 = 0;
-        let mut eviction_ms: i64 = 0;
-        let mut late_ms: i64 = 0;
-        let mut batch_id = 0_u64;
-        loop {
-            if handle.stopped.load(Ordering::SeqCst) {
-                break;
-            }
-            let drain_request = handle.drain_requested.load(Ordering::SeqCst);
-            let mut new_rows: [Vec<RecordBatch>; 2] = [Vec::new(), Vec::new()];
-            let mut done = [false, false];
-            for index in 0..2 {
-                let (batches, exhausted) = collect_trigger(&session, &mut sides[index].source).await?;
-                done[index] = exhausted;
-                new_rows[index] = batches.into_iter().filter(|b| b.num_rows() > 0).collect();
-            }
-            let input_rows: usize = new_rows.iter().flatten().map(RecordBatch::num_rows).sum();
-            // Spark runs a no-data batch when the watermark moved and state
-            // can be evicted.
-            let no_data_batch = input_rows == 0 && plan.evicts() && global_ms > eviction_ms;
-            let ran = input_rows > 0 || no_data_batch;
-            if ran {
-                late_ms = eviction_ms;
-                eviction_ms = global_ms;
-                for index in 0..2 {
-                    let batches = std::mem::take(&mut new_rows[index]);
-                    new_rows[index] = filter_late_rows(
-                        batches,
-                        watermarks[index],
-                        Some(late_ms),
-                        &mut sides[index].max_event_ms,
-                    )?;
-                }
-                let schemas = [
-                    sides[0].schema.clone().expect("schema set above"),
-                    sides[1].schema.clone().expect("schema set above"),
-                ];
-                let inner = Some(JoinType::Inner).filter(|_| join_type != JoinType::Inner);
-                let mut output = Vec::new();
-                // New left rows with the earlier right rows.
-                let old = [sides[0].len(), sides[1].len()];
-                if !new_rows[0].is_empty() && old[1] > 0 && join_type != JoinType::LeftSemi {
-                    output.extend(
-                        execute_stream_join(
-                            &session,
-                            &relation,
-                            (&schemas[0], &new_rows[0]),
-                            (&schemas[1], &sides[1].state()),
-                            inner,
-                            None,
-                        )
-                        .await?,
-                    );
-                }
-                sides[0].append(&new_rows[0])?;
-                // All left rows with the new right rows.
-                if !new_rows[1].is_empty() && sides[0].len() > 0 && join_type != JoinType::LeftSemi {
-                    output.extend(
-                        execute_stream_join(
-                            &session,
-                            &relation,
-                            (&schemas[0], &sides[0].state()),
-                            (&schemas[1], &new_rows[1]),
-                            inner,
-                            None,
-                        )
-                        .await?,
-                    );
-                }
-                sides[1].append(&new_rows[1])?;
-                if tracks_matches {
-                    let before = sides[0].matched.clone();
-                    let total = [sides[0].len(), sides[1].len()];
-                    for (left_range, right_range) in
-                        [(old[0]..total[0], 0..old[1]), (0..total[0], old[1]..total[1])]
-                    {
-                        let (Some(left_ids), Some(right_ids)) = (
-                            sides[0].with_ids(left_range, JOIN_ROW_ID[0])?,
-                            sides[1].with_ids(right_range, JOIN_ROW_ID[1])?,
-                        ) else {
-                            continue;
-                        };
-                        let pairs = execute_stream_join(
-                            &session,
-                            &relation,
-                            (&left_ids.schema(), &[left_ids.clone()]),
-                            (&right_ids.schema(), &[right_ids.clone()]),
-                            Some(JoinType::Inner),
-                            Some(&JOIN_ROW_ID),
-                        )
-                        .await?;
-                        for batch in pairs {
-                            for (column, side) in [(0, 0), (1, 1)] {
-                                let ids = batch
-                                    .column(column)
-                                    .as_any()
-                                    .downcast_ref::<Int64Array>()
-                                    .ok_or_else(|| {
-                                        ConnectError::UnsupportedPlan("invalid join row ids".into())
-                                    })?;
-                                for id in ids.values() {
-                                    sides[side].matched[*id as usize] = true;
-                                }
-                            }
-                        }
-                    }
-                    if join_type == JoinType::LeftSemi {
-                        let newly = (0..sides[0].len())
-                            .filter(|&row| sides[0].matched[row] && !before.get(row).copied().unwrap_or(false))
-                            .map(|row| row as u64)
-                            .collect::<Vec<_>>();
-                        let rows = sides[0].take(&newly)?;
-                        if !rows.is_empty() {
-                            output.extend(
-                                execute_stream_join(
-                                    &session,
-                                    &relation,
-                                    (&schemas[0], &rows),
-                                    (&schemas[1], &sides[1].state()),
-                                    None,
-                                    None,
-                                )
-                                .await?,
-                            );
-                        }
-                    }
-                }
-                // Evict state the watermark has passed; outer joins emit the
-                // evicted rows that never matched.
-                if eviction_ms > 0 {
-                    let offsets = [plan.left_offset_us, plan.right_offset_us];
-                    for index in 0..2 {
-                        let (Some(offset), Some(watermark)) = (offsets[index], watermarks[index]) else {
-                            continue;
-                        };
-                        let threshold = eviction_ms.saturating_mul(1_000).saturating_add(offset);
-                        let unmatched = sides[index].evict(&watermark.event_time_col, threshold)?;
-                        let emits = match join_type {
-                            JoinType::LeftOuter => index == 0,
-                            JoinType::RightOuter => index == 1,
-                            JoinType::FullOuter => true,
-                            _ => false,
-                        };
-                        if emits && !unmatched.is_empty() {
-                            let (left_rows, right_rows) = if index == 0 {
-                                (unmatched, Vec::new())
-                            } else {
-                                (Vec::new(), unmatched)
-                            };
-                            output.extend(
-                                execute_stream_join(
-                                    &session,
-                                    &relation,
-                                    (&schemas[0], &left_rows),
-                                    (&schemas[1], &right_rows),
-                                    None,
-                                    None,
-                                )
-                                .await?,
-                            );
-                        }
-                    }
-                }
-                write_sink(
-                    &session,
-                    &sink_format,
-                    &output_mode,
-                    &query_name,
-                    &sink_path,
-                    &table_name,
-                    &partitioning,
-                    &clustering,
-                    &options,
-                    output,
-                    false,
-                    &foreach_batch,
-                    &foreach_writer,
-                    batch_id,
-                    None,
+impl StreamJoinSource {
+    async fn new(session: &ConnectSession, input: &proto::Relation) -> Result<Self, ConnectError> {
+        let join = stream_join_below(input)
+            .cloned()
+            .ok_or_else(|| ConnectError::UnsupportedPlan("stream-stream join not found".into()))?;
+        let mut sides = Vec::new();
+        let mut schemas = Vec::new();
+        for side in [&join.left, &join.right] {
+            let side = side.as_deref().ok_or_else(|| {
+                ConnectError::UnsupportedPlan("stream-stream join side is missing".into())
+            })?;
+            let source = detect_source(side).ok_or_else(|| {
+                ConnectError::UnsupportedPlan(
+                    "stream-stream join side has no supported source".into(),
                 )
+            })?;
+            sides.push(JoinSide {
+                source,
+                rows: None,
+                matched: Vec::new(),
+                max_event_ms: None,
+            });
+            let schema = session
+                .analyze_plan_schema(&proto::Plan {
+                    op_type: Some(proto::plan::OpType::Root(side.clone())),
+                })
                 .await?;
-                // Global watermark: the minimum over watermarked sides; a side
-                // without data yet counts as 0. It never moves back.
-                let candidate = (0..2)
-                    .filter_map(|index| {
-                        watermarks[index].map(|watermark| {
-                            sides[index].max_event_ms.map_or(0, |max| {
-                                max.saturating_sub(watermark.delay.as_millis() as i64)
-                            })
-                        })
-                    })
-                    .min();
-                if let Some(candidate) = candidate {
-                    global_ms = global_ms.max(candidate);
-                }
-                batch_id += 1;
-                handle.cycles_completed.store(batch_id, Ordering::SeqCst);
-                handle.push_progress(progress_json(&handle, batch_id, input_rows));
-            }
-            if handle.stopped.load(Ordering::SeqCst) || (available_now && done[0] && done[1] && !ran) {
-                break;
-            }
-            if available_now {
-                continue;
-            }
-            if !ran {
-                handle.drained.fetch_max(drain_request, Ordering::SeqCst);
-                if drain_request == handle.drain_requested.load(Ordering::SeqCst) {
-                    handle.force_cycle.store(false, Ordering::SeqCst);
-                }
-            } else if handle.force_cycle.load(Ordering::SeqCst)
-                || (plan.evicts() && global_ms > eviction_ms)
-            {
-                continue;
-            }
-            tokio::select! {
-                _ = tokio::time::sleep(interval) => {}
-                _ = handle.wake.notified() => {}
-            }
+            let fields = schema
+                .fields()
+                .iter()
+                .map(|field| Arc::new(field.as_ref().clone().with_nullable(true)))
+                .collect::<Vec<_>>();
+            schemas.push(Arc::new(Schema::new(fields)));
         }
-        Ok(())
+        let right_side = sides.pop().expect("two sides");
+        let left_side = sides.pop().expect("two sides");
+        let right_schema = schemas.pop().expect("two sides");
+        let left_schema = schemas.pop().expect("two sides");
+        Ok(StreamJoinSource {
+            plan: JoinPlan::new(&join),
+            join_type: proto::join::JoinType::try_from(join.join_type)
+                .unwrap_or(proto::join::JoinType::Inner),
+            join,
+            sides: [left_side, right_side],
+            schemas: [left_schema, right_schema],
+            global_ms: 0,
+            eviction_ms: 0,
+            next_id: 0,
+        })
     }
-    .await;
-    if let Err(error) = result {
-        let message = match error {
-            ConnectError::UnsupportedPlan(message) => message,
-            other => other.to_string(),
+
+    fn watermark_ms(&self) -> Option<i64> {
+        (self.global_ms > 0).then_some(self.global_ms)
+    }
+
+    /// Spark runs a no-data batch when the watermark moved and state can be
+    /// evicted.
+    fn pending_eviction(&self) -> bool {
+        self.plan.evicts() && self.global_ms > self.eviction_ms
+    }
+
+    fn combined_schema(&self) -> SchemaRef {
+        let mut fields = self.schemas[0].fields().iter().cloned().collect::<Vec<_>>();
+        fields.push(Arc::new(Field::new(JOIN_ROW_ID[0], DataType::Int64, true)));
+        fields.extend(self.schemas[1].fields().iter().cloned());
+        fields.push(Arc::new(Field::new(JOIN_ROW_ID[1], DataType::Int64, true)));
+        Arc::new(Schema::new(fields))
+    }
+
+    /// Combined rows from `rows` left and right side rows (a missing side is
+    /// null); `right_present` gives right ids without right rows (semi).
+    fn combine(
+        &mut self,
+        rows: usize,
+        left: Option<&RecordBatch>,
+        right: Option<&RecordBatch>,
+        right_present: bool,
+    ) -> Result<RecordBatch, ConnectError> {
+        let ids = Arc::new(Int64Array::from_iter_values(
+            (0..rows as i64).map(|row| self.next_id + row),
+        )) as ArrayRef;
+        self.next_id += rows as i64;
+        let part = |schema: &SchemaRef, batch: Option<&RecordBatch>| -> Vec<ArrayRef> {
+            match batch {
+                Some(batch) => batch.columns().to_vec(),
+                None => schema
+                    .fields()
+                    .iter()
+                    .map(|field| datafusion::arrow::array::new_null_array(field.data_type(), rows))
+                    .collect(),
+            }
         };
-        if let Ok(mut slot) = handle.exception.write() {
-            *slot = Some(message);
-        }
+        let null_ids = datafusion::arrow::array::new_null_array(&DataType::Int64, rows);
+        let mut columns = part(&self.schemas[0], left);
+        columns.push(if left.is_some() { ids.clone() } else { null_ids.clone() });
+        columns.extend(part(&self.schemas[1], right));
+        columns.push(if right.is_some() || right_present { ids } else { null_ids });
+        RecordBatch::try_new(self.combined_schema(), columns).map_err(ConnectError::Arrow)
     }
-    handle.set_status("TERMINATED");
-    handle.terminated.notify_waiters();
+
+    async fn step(
+        &mut self,
+        session: &ConnectSession,
+    ) -> Result<(Vec<RecordBatch>, bool), ConnectError> {
+        use proto::join::JoinType;
+        let mut new_rows: [Vec<RecordBatch>; 2] = [Vec::new(), Vec::new()];
+        let mut done = [false, false];
+        for index in 0..2 {
+            let (batches, exhausted) =
+                collect_plain_trigger(session, &mut self.sides[index].source).await?;
+            done[index] = exhausted;
+            let batches = batches.into_iter().filter(|b| b.num_rows() > 0).collect::<Vec<_>>();
+            if batches.is_empty() {
+                continue;
+            }
+            let side = [&self.join.left, &self.join.right][index]
+                .as_deref()
+                .ok_or_else(|| ConnectError::UnsupportedPlan("join side is missing".into()))?;
+            // State keeps the side's output rows (after its own operators).
+            for batch in execute_remainder(session, side, batches).await? {
+                if batch.num_rows() > 0 {
+                    new_rows[index].push(
+                        RecordBatch::try_new(self.schemas[index].clone(), batch.columns().to_vec())
+                            .map_err(ConnectError::Arrow)?,
+                    );
+                }
+            }
+        }
+        let exhausted = done[0] && done[1];
+        let input_rows: usize = new_rows.iter().flatten().map(RecordBatch::num_rows).sum();
+        if input_rows == 0 && !self.pending_eviction() {
+            return Ok((Vec::new(), exhausted));
+        }
+        let late_ms = self.eviction_ms;
+        self.eviction_ms = self.global_ms;
+        let watermarks = [self.plan.left_watermark.clone(), self.plan.right_watermark.clone()];
+        for index in 0..2 {
+            let batches = std::mem::take(&mut new_rows[index]);
+            new_rows[index] = filter_late_rows(
+                batches,
+                watermarks[index].as_ref(),
+                Some(late_ms),
+                &mut self.sides[index].max_event_ms,
+            )?;
+        }
+        let old = [self.sides[0].len(), self.sides[1].len()];
+        self.sides[0].append(&new_rows[0])?;
+        self.sides[1].append(&new_rows[1])?;
+        let total = [self.sides[0].len(), self.sides[1].len()];
+        let mut pairs = Vec::new();
+        for (left_range, right_range) in [(old[0]..total[0], 0..old[1]), (0..total[0], old[1]..total[1])] {
+            let (Some(left_ids), Some(right_ids)) = (
+                self.sides[0].with_ids(left_range, JOIN_ROW_ID[0])?,
+                self.sides[1].with_ids(right_range, JOIN_ROW_ID[1])?,
+            ) else {
+                continue;
+            };
+            pairs.extend(execute_join_pairs(session, &self.join, left_ids, right_ids).await?);
+        }
+        let matched_before = self.sides[0].matched.clone();
+        for &(left, right) in &pairs {
+            self.sides[0].matched[left as usize] = true;
+            self.sides[1].matched[right as usize] = true;
+        }
+        let mut output = Vec::new();
+        if self.join_type == JoinType::LeftSemi {
+            let newly = (0..total[0])
+                .filter(|&row| {
+                    self.sides[0].matched[row] && !matched_before.get(row).copied().unwrap_or(false)
+                })
+                .map(|row| row as u64)
+                .collect::<Vec<_>>();
+            if let Some(rows) = self.sides[0].take(&newly)?.into_iter().next() {
+                output.push(self.combine(rows.num_rows(), Some(&rows), None, true)?);
+            }
+        } else if !pairs.is_empty() {
+            let left_rows = self.sides[0].take(&pairs.iter().map(|p| p.0 as u64).collect::<Vec<_>>())?;
+            let right_rows = self.sides[1].take(&pairs.iter().map(|p| p.1 as u64).collect::<Vec<_>>())?;
+            output.push(self.combine(pairs.len(), left_rows.first(), right_rows.first(), false)?);
+        }
+        if self.eviction_ms > 0 {
+            let offsets = [self.plan.left_offset_us, self.plan.right_offset_us];
+            for index in 0..2 {
+                let (Some(offset), Some(watermark)) = (offsets[index], watermarks[index].as_ref())
+                else {
+                    continue;
+                };
+                let threshold = self.eviction_ms.saturating_mul(1_000).saturating_add(offset);
+                let unmatched = self.sides[index].evict(&watermark.event_time_col, threshold)?;
+                let emits = match self.join_type {
+                    JoinType::LeftOuter => index == 0,
+                    JoinType::RightOuter => index == 1,
+                    JoinType::FullOuter => true,
+                    _ => false,
+                };
+                for rows in unmatched.iter().filter(|_| emits) {
+                    let (left, right) = if index == 0 { (Some(rows), None) } else { (None, Some(rows)) };
+                    output.push(self.combine(rows.num_rows(), left, right, false)?);
+                }
+            }
+        }
+        // Global watermark: the minimum over watermarked sides (a side without
+        // data counts as 0); it never moves back.
+        let candidate = (0..2)
+            .filter_map(|index| {
+                watermarks[index].as_ref().map(|watermark| {
+                    self.sides[index].max_event_ms.map_or(0, |max| {
+                        max.saturating_sub(watermark.delay.as_millis() as i64)
+                    })
+                })
+            })
+            .min();
+        if let Some(candidate) = candidate {
+            self.global_ms = self.global_ms.max(candidate);
+        }
+        if output.is_empty() {
+            // An empty batch still counts as a run (no-data batch).
+            output.push(RecordBatch::new_empty(self.combined_schema()));
+        }
+        Ok((output, exhausted && !self.pending_eviction()))
+    }
+}
+
+/// The Join node replaced by a join of `replacement`'s combined rows (see
+/// [`StreamJoinSource`]) on their ids, keeping the join type, the sides'
+/// aliases and plan ids, and USING columns.
+fn stream_join_replacement(
+    rel: &proto::Relation,
+    join: &proto::Join,
+    replacement: &proto::Relation,
+) -> Result<proto::Relation, ConnectError> {
+    let Some(proto::relation::RelType::LocalRelation(local)) = &replacement.rel_type else {
+        return Err(ConnectError::UnsupportedPlan("stream-stream join rows are missing".into()));
+    };
+    let data = local
+        .data
+        .as_ref()
+        .ok_or_else(|| ConnectError::UnsupportedPlan("stream-stream join rows are missing".into()))?;
+    let reader = StreamReader::try_new(Cursor::new(data), None)?;
+    let schema = reader.schema();
+    let batches = reader.collect::<Result<Vec<_>, _>>()?;
+    let batch = datafusion::arrow::compute::concat_batches(&schema, &batches)?;
+    let left_id = schema.index_of(JOIN_ROW_ID[0])?;
+    let right_id = schema.index_of(JOIN_ROW_ID[1])?;
+    let using = !join.using_columns.is_empty();
+    let semi = join.join_type == proto::join::JoinType::LeftSemi as i32;
+    let side = |columns: Vec<usize>, id: usize, name: &str| -> Result<RecordBatch, ConnectError> {
+        let mut fields = columns
+            .iter()
+            .map(|&column| schema.fields()[column].clone())
+            .collect::<Vec<_>>();
+        fields.push(Arc::new(Field::new(name, DataType::Int64, true)));
+        let mut arrays = columns
+            .iter()
+            .map(|&column| batch.column(column).clone())
+            .collect::<Vec<_>>();
+        arrays.push(batch.column(id).clone());
+        let rows = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)?;
+        let present = datafusion::arrow::compute::is_not_null(batch.column(id))?;
+        Ok(datafusion::arrow::compute::filter_record_batch(&rows, &present)?)
+    };
+    let names = if using { [JOIN_ROW_KEY; 2] } else { JOIN_ROW_ID };
+    // Columns after the right id (e.g. a window column) travel with the left.
+    let left_columns = (0..left_id).chain(right_id + 1..schema.fields().len()).collect();
+    let left = side(left_columns, left_id, names[0])?;
+    let right = side((left_id + 1..right_id).collect(), right_id, names[1])?;
+    let mut replaced = join.clone();
+    for (target, original, rows) in [
+        (&mut replaced.left, &join.left, left),
+        (&mut replaced.right, &join.right, right),
+    ] {
+        let original = original.as_deref().ok_or_else(|| {
+            ConnectError::UnsupportedPlan("stream-stream join side is missing".into())
+        })?;
+        let local = local_relation(&rows.schema(), std::slice::from_ref(&rows), None)?;
+        *target = Some(Box::new(wrap_side(original, local)));
+    }
+    // Ids are dropped as columns of their side (by plan id): dropping by
+    // name would lose the sides' qualifiers that `df.col` references need.
+    let side_id = |side: &Option<Box<proto::Relation>>, name: &str| {
+        let mut expression = attribute(name);
+        if let Some(proto::expression::ExprType::UnresolvedAttribute(attribute)) =
+            &mut expression.expr_type
+        {
+            attribute.plan_id = side
+                .as_deref()
+                .and_then(|side| side.common.as_ref())
+                .and_then(|common| common.plan_id);
+        }
+        expression
+    };
+    let mut columns = Vec::new();
+    let dropped = if using {
+        replaced.using_columns.push(JOIN_ROW_KEY.into());
+        vec![JOIN_ROW_KEY.to_owned()]
+    } else {
+        columns.push(side_id(&join.left, JOIN_ROW_ID[0]));
+        if !semi {
+            columns.push(side_id(&join.right, JOIN_ROW_ID[1]));
+        }
+        replaced.join_condition = Some(proto::Expression {
+            common: None,
+            expr_type: Some(proto::expression::ExprType::UnresolvedFunction(
+                proto::expression::UnresolvedFunction {
+                    function_name: "==".into(),
+                    arguments: vec![attribute(JOIN_ROW_ID[0]), attribute(JOIN_ROW_ID[1])],
+                    ..Default::default()
+                },
+            )),
+        });
+        Vec::new()
+    };
+    Ok(proto::Relation {
+        common: rel.common.clone(),
+        rel_type: Some(proto::relation::RelType::Drop(Box::new(proto::Drop {
+            input: Some(Box::new(proto::Relation {
+                common: None,
+                rel_type: Some(proto::relation::RelType::Join(Box::new(replaced))),
+            })),
+            columns,
+            column_names: dropped,
+        }))),
+    })
 }
 
 /// `replaced` standing in for `original`, keeping the plan id that
@@ -2588,6 +2758,11 @@ fn rewrite_source(
     watermark: &mut Option<WatermarkSpec>,
     dedup: &mut Option<DedupSpec>,
 ) -> proto::Relation {
+    if let Some(proto::relation::RelType::Join(join)) = &rel.rel_type {
+        if has_stream_stream_join(rel) {
+            return stream_join_replacement(rel, join, replacement).unwrap_or_else(|_| rel.clone());
+        }
+    }
     let mut out = rel.clone();
     match &mut out.rel_type {
         // Keep the leaf's plan id so `df.col` references still resolve.
@@ -2835,12 +3010,24 @@ impl ConnectSession {
         let input = start.input.as_ref().ok_or_else(|| {
             ConnectError::UnsupportedPlan("streaming query has no input relation".into())
         })?;
-        let stream_join = if has_stream_stream_join(input) {
-            Some(stream_join_sources(input, &output_mode_text(start))?)
+        if output_mode_text(start).eq_ignore_ascii_case("complete")
+            && !contains_aggregate(input)
+            && !matches!(input.rel_type, Some(proto::relation::RelType::GroupMap(_)))
+        {
+            return Err(ConnectError::UnsupportedPlan(
+                "[STREAMING_OUTPUT_MODE.UNSUPPORTED_OPERATION] Invalid streaming output mode: complete. This output mode is not supported for no streaming aggregations on streaming DataFrames/DataSets. SQLSTATE: 42KDE".into(),
+            ));
+        }
+        let stream_join = has_stream_stream_join(input);
+        if stream_join {
+            validate_stream_join(input, &output_mode_text(start))?;
+        }
+        let detected = if stream_join {
+            Some(SourceKind::StreamJoin(Box::new(StreamJoinSource::new(self, input).await?)))
         } else {
-            None
+            detect_source(input)
         };
-        let mut source = detect_source(input).ok_or_else(|| {
+        let mut source = detected.ok_or_else(|| {
             ConnectError::UnsupportedPlan(
                 "streaming input has no supported streaming source (rate, file, or table snapshot; streaming reads must set is_streaming)"
                     .into(),
@@ -2927,6 +3114,13 @@ impl ConnectSession {
         let checkpoint_location = checkpoint_keys
             .into_iter()
             .find_map(|key| options.remove(&key));
+        if stream_join && checkpoint_location.is_some() {
+            // ponytail: join state is not persisted; add it to the checkpoint
+            // format before allowing restarts.
+            return Err(ConnectError::UnsupportedPlan(
+                "stream-stream joins with a checkpointLocation are not supported yet".into(),
+            ));
+        }
         let partitioning = start.partitioning_column_names.clone();
         let clustering = start.clustering_column_names.clone();
         let checkpoint = if let Some(location) = checkpoint_location {
@@ -2977,41 +3171,6 @@ impl ConnectSession {
         let input_relation = input.clone();
         let loop_handle = handle.clone();
         let result_instance_id = handle.instance_id();
-        if let Some((left, right)) = stream_join {
-            if checkpoint.is_some() {
-                return Err(ConnectError::UnsupportedPlan(
-                    "stream-stream joins with a checkpointLocation are not supported yet".into(),
-                ));
-            }
-            tokio::spawn(async move {
-                run_stream_join_loop(
-                    session,
-                    loop_handle,
-                    left,
-                    right,
-                    input_relation,
-                    sink_format,
-                    output_mode,
-                    query_name,
-                    sink_path,
-                    table_name,
-                    partitioning,
-                    clustering,
-                    options,
-                    trigger_interval,
-                    available_now,
-                    foreach_batch,
-                    foreach_writer,
-                )
-                .await;
-                handle.terminated.notify_waiters();
-            });
-            return Ok(proto::WriteStreamOperationStartResult {
-                query_id: Some(result_instance_id),
-                name: name.clone().unwrap_or_default(),
-                query_started_event_json: None,
-            });
-        }
         tokio::spawn(async move {
             run_streaming_loop(
                 session,
@@ -3338,7 +3497,20 @@ async fn run_streaming_loop(
     }
     handle.cycles_completed.store(batch_id, Ordering::SeqCst);
     let complete_mode = output_mode.eq_ignore_ascii_case("complete");
-    let update_snapshot_mode = output_mode.eq_ignore_ascii_case("update");
+    // Update mode without an aggregate emits each row once, as append.
+    let update_snapshot_mode =
+        output_mode.eq_ignore_ascii_case("update") && contains_aggregate(&input_relation);
+    // Update mode tracks the aggregate's rows; operators above it run on the
+    // updated rows.
+    let update_relation = if update_snapshot_mode {
+        aggregate_below(&input_relation)
+            .cloned()
+            .unwrap_or_else(|| input_relation.clone())
+    } else {
+        input_relation.clone()
+    };
+    let above_aggregate = update_snapshot_mode
+        && !matches!(input_relation.rel_type, Some(proto::relation::RelType::Aggregate(_)));
     let interval = trigger_interval.unwrap_or(Duration::from_millis(500));
     let result: Result<(), ConnectError> = async {
         let append_watermark = if output_mode.eq_ignore_ascii_case("append") {
@@ -3363,6 +3535,15 @@ async fn run_streaming_loop(
             let watermark_before = checkpoint_watermark_ms;
             // Collect new source rows for this trigger.
             let (new_batches, exhausted) = collect_trigger(&session, &mut source).await?;
+            // A stream-stream join's watermark (the minimum over its sides)
+            // moves with each join step, even one without output rows.
+            let previous_watermark_ms = checkpoint_watermark_ms;
+            if let SourceKind::StreamJoin(join) = &source {
+                checkpoint_watermark_ms = join.watermark_ms();
+                if let Ok(mut guard) = session.current_tws_watermark_ms.lock() {
+                    *guard = checkpoint_watermark_ms;
+                }
+            }
             let idle = new_batches.iter().map(|b| b.num_rows()).sum::<usize>() == 0;
             let input_rows_total: usize = new_batches.iter().map(|b| b.num_rows()).sum();
             // Spark performs a no-data microbatch after watermark advancement
@@ -3383,7 +3564,7 @@ async fn run_streaming_loop(
             if ran {
                 // Watermark/dedup extraction from the plan shape.
                 let (watermark, dedup) = extract_plan_specs(&input_relation);
-                let filtering_watermark_ms = checkpoint_watermark_ms;
+                let filtering_watermark_ms = previous_watermark_ms;
                 if let Some(spec) = &watermark {
                     let mut max_event_ms: Option<i64> = None;
                     for batch in &new_batches {
@@ -3416,6 +3597,9 @@ async fn run_streaming_loop(
                     if let Ok(mut guard) = session.current_tws_watermark_ms.lock() {
                         *guard = checkpoint_watermark_ms;
                     }
+                }
+                if let SourceKind::StreamJoin(join) = &source {
+                    checkpoint_watermark_ms = join.watermark_ms();
                 }
                 let filtered = if let Some(spec) = &append_watermark {
                     // Previously finalized event keys must never be reopened,
@@ -3518,7 +3702,7 @@ async fn run_streaming_loop(
                     if let Ok(mut guard) = session.current_tws_replay.lock() {
                         *guard = true;
                     }
-                    let mut touched_relation = input_relation.clone();
+                    let mut touched_relation = update_relation.clone();
                     let group_columns = if update_snapshot_mode {
                         let Some(proto::relation::RelType::Aggregate(aggregate)) =
                             &mut touched_relation.rel_type
@@ -3544,7 +3728,7 @@ async fn run_streaming_loop(
                         accumulated_rows.extend(filtered.clone());
                         let output = execute_append_aggregate(
                             &session,
-                            &input_relation,
+                            &update_relation,
                             accumulated_rows.clone(),
                             spec,
                         )
@@ -3572,10 +3756,15 @@ async fn run_streaming_loop(
                         accumulated_rows.extend(filtered.clone());
                         let exec_batches = accumulated_rows.clone();
                         let mut output =
-                            execute_remainder(&session, &input_relation, exec_batches).await?;
+                            execute_remainder(&session, &update_relation, exec_batches).await?;
                         if update_snapshot_mode && group_columns != 0 {
                             output = update_rows(output, &touched_output, group_columns)?;
                         }
+                        output
+                    };
+                    let output = if above_aggregate {
+                        execute_above_aggregate(&session, &input_relation, output).await?
+                    } else {
                         output
                     };
                     write_sink(
@@ -3658,6 +3847,7 @@ async fn run_streaming_loop(
                 }
             } else if handle.force_cycle.load(Ordering::SeqCst)
                 || (append_watermark.is_some() && checkpoint_watermark_ms != watermark_before)
+                || matches!(&source, SourceKind::StreamJoin(join) if join.pending_eviction())
             {
                 // Spark runs the next batch at once while data is pending or a
                 // watermark advance can finalize state (no-data batch).
@@ -3936,6 +4126,19 @@ async fn collect_trigger(
     source: &mut SourceKind,
 ) -> Result<(Vec<RecordBatch>, bool), ConnectError> {
     match source {
+        SourceKind::StreamJoin(join) => join.step(session).await,
+        other => collect_plain_trigger(session, other).await,
+    }
+}
+
+async fn collect_plain_trigger(
+    session: &ConnectSession,
+    source: &mut SourceKind,
+) -> Result<(Vec<RecordBatch>, bool), ConnectError> {
+    match source {
+        SourceKind::StreamJoin(_) => Err(ConnectError::UnsupportedPlan(
+            "nested stream-stream joins are not supported".into(),
+        )),
         SourceKind::Rate {
             rows_per_second,
             start,
@@ -4070,7 +4273,9 @@ async fn execute_append_aggregate(
     let internal = STREAM_WINDOW_COLUMN.to_owned();
     let materialized = batches;
     let mut rewritten = input_relation.clone();
-    let Some(proto::relation::RelType::Aggregate(aggregate)) = &mut rewritten.rel_type else {
+    let Some(proto::relation::RelType::Aggregate(aggregate)) =
+        aggregate_below_mut(&mut rewritten).and_then(|r| r.rel_type.as_mut())
+    else {
         return Err(ConnectError::UnsupportedPlan(
             "window requires a direct aggregate".into(),
         ));
@@ -6046,7 +6251,7 @@ mod checkpoint_tests {
     }
 
     #[test]
-    fn update_mode_requires_unwatermarked_aggregate_and_memory_sink() {
+    fn update_mode_requires_the_memory_sink() {
         let source = streaming_text_input(std::path::Path::new("input"));
         let aggregate = proto::Relation {
             common: None,
@@ -6059,7 +6264,8 @@ mod checkpoint_tests {
             ))),
         };
         assert!(validate_update_mode(&aggregate, "memory", false).is_ok());
-        assert!(validate_update_mode(&source, "memory", false).is_err());
+        // Without an aggregate, update mode emits rows as append does.
+        assert!(validate_update_mode(&source, "memory", false).is_ok());
         assert!(validate_update_mode(&aggregate, "parquet", false).is_err());
         assert!(validate_update_mode(&aggregate, "memory", true).is_err());
         let filtered_aggregate = proto::Relation {
@@ -6069,7 +6275,7 @@ mod checkpoint_tests {
                 ..Default::default()
             }))),
         };
-        assert!(validate_update_mode(&filtered_aggregate, "memory", false).is_err());
+        assert!(validate_update_mode(&filtered_aggregate, "memory", false).is_ok());
     }
 
     #[tokio::test]
