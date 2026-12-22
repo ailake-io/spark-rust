@@ -6729,10 +6729,9 @@ impl SparkCurrentClockFunction {
                 if precision == 6 || (7..=9).contains(&precision) =>
             {
                 if precision >= 7 && !self.timestamp_nanos_enabled.load(Ordering::Relaxed) {
-                    return Err(DataFusionError::Plan(format!(
-                        "{} precision {precision} requires spark.sql.timestampNanosTypes.enabled=true",
-                        self.name
-                    )));
+                    return Err(DataFusionError::Plan(
+                        "[FEATURE_NOT_ENABLED] The feature Nanosecond-precision timestamp types is not enabled. Consider setting the config spark.sql.timestampNanosTypes.enabled to true to enable this capability. SQLSTATE: 56038".into(),
+                    ));
                 }
                 Ok(precision)
             }
@@ -8789,11 +8788,6 @@ impl ScalarUDFImpl for EpochTimestampFunction {
                 self.name()
             )));
         }
-        if self.unit == EpochTimestampUnit::Nanos && !self.nanos_enabled.load(Ordering::Relaxed) {
-            return Err(DataFusionError::Plan(
-                "timestamp_nanos requires spark.sql.timestampNanosTypes.enabled=true".into(),
-            ));
-        }
         Ok(DataType::Timestamp(
             if self.unit == EpochTimestampUnit::Nanos {
                 TimeUnit::Nanosecond
@@ -8827,11 +8821,6 @@ impl ScalarUDFImpl for EpochTimestampFunction {
                 args.args.len()
             )));
         }
-        if self.unit == EpochTimestampUnit::Nanos && !self.nanos_enabled.load(Ordering::Relaxed) {
-            return Err(DataFusionError::Plan(
-                "timestamp_nanos requires spark.sql.timestampNanosTypes.enabled=true".into(),
-            ));
-        }
         let input_type = args.args[0].data_type();
         if !epoch_timestamp_accepts_input(self.unit, &input_type) {
             return Err(DataFusionError::Plan(format!(
@@ -8839,7 +8828,6 @@ impl ScalarUDFImpl for EpochTimestampFunction {
                 self.name()
             )));
         }
-        let nanos_enabled = Arc::clone(&self.nanos_enabled);
         let unit = self.unit;
         let timezone = self.session_timezone.clone();
         invoke_rowwise(
@@ -8890,11 +8878,6 @@ impl ScalarUDFImpl for EpochTimestampFunction {
                         )
                     }
                     EpochTimestampUnit::Nanos => {
-                        if !nanos_enabled.load(Ordering::Relaxed) {
-                            return Err(DataFusionError::Plan(
-                                "timestamp_nanos requires spark.sql.timestampNanosTypes.enabled=true".into(),
-                            ));
-                        }
                         let nanos = scalar_to_i64(value)?;
                         datafusion::common::ScalarValue::TimestampNanosecond(
                             Some(nanos),
@@ -9107,11 +9090,6 @@ impl ScalarUDFImpl for UnixNanosFunction {
         if arg_types == [datafusion::arrow::datatypes::DataType::Null] {
             return Ok(datafusion::arrow::datatypes::DataType::Decimal128(21, 0));
         }
-        if !self.nanos_enabled.load(Ordering::Relaxed) {
-            return Err(DataFusionError::Plan(
-                "unix_nanos requires spark.sql.timestampNanosTypes.enabled=true".into(),
-            ));
-        }
         if !matches!(
             arg_types,
             [datafusion::arrow::datatypes::DataType::Timestamp(
@@ -9139,11 +9117,6 @@ impl ScalarUDFImpl for UnixNanosFunction {
         if args.args[0].data_type() == datafusion::arrow::datatypes::DataType::Null {
             return Ok(ColumnarValue::Scalar(
                 datafusion::common::ScalarValue::Decimal128(None, 21, 0),
-            ));
-        }
-        if !self.nanos_enabled.load(Ordering::Relaxed) {
-            return Err(DataFusionError::Plan(
-                "unix_nanos requires spark.sql.timestampNanosTypes.enabled=true".into(),
             ));
         }
         if !matches!(

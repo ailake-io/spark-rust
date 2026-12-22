@@ -1504,8 +1504,11 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
             key,
             operation_id,
         };
+        let sql_text = plan_sql_text(request.get_ref());
         let (response, updates) = tokio::select! {
-            result = crate::rdd_accumulator_updates::capture(self.execute_plan_inner(request)) => result?,
+            result = crate::rdd_accumulator_updates::capture(self.execute_plan_inner(request)) => {
+                result.map_err(|status| with_error_position(status, sql_text.as_deref()))?
+            }
             _ = cancel.notified() => {
                 return Err(spark_status(
                     tonic::Code::Cancelled,
@@ -3348,4 +3351,61 @@ mod tests {
             assert_eq!(local.is_local, expected, "{plan:?}");
         }
     }
+}
+
+/// SQL text of a plan whose root is a SQL relation or SQL command.
+fn plan_sql_text(request: &proto::ExecutePlanRequest) -> Option<String> {
+    let relation_sql = |relation: &proto::Relation| match &relation.rel_type {
+        Some(proto::relation::RelType::Sql(sql)) => Some(sql.query.clone()),
+        _ => None,
+    };
+    match request.plan.as_ref()?.op_type.as_ref()? {
+        proto::plan::OpType::Root(relation) => relation_sql(relation),
+        proto::plan::OpType::Command(command) => match command.command_type.as_ref()? {
+            proto::command::CommandType::SqlCommand(sql) => {
+                #[allow(deprecated)]
+                let text = sql.sql.clone();
+                sql.input.as_ref().and_then(relation_sql).or((!text.is_empty()).then_some(text))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Spark ends analysis errors with the query position: `; line L pos P;`
+/// for SQL text, `;` for DataFrame plans.
+fn with_error_position(status: Status, sql: Option<&str>) -> Status {
+    let message = status.message();
+    if !message.starts_with("[UNRESOLVED_COLUMN.") || !message.ends_with("SQLSTATE: 42703") {
+        return status;
+    }
+    let suffix = match (sql, between_text(message, "with name ", " cannot be resolved")) {
+        (Some(sql), Some(name)) => {
+            let needle = name.replace('`', "").to_ascii_lowercase();
+            let lower = sql.to_ascii_lowercase();
+            let boundary = |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+            lower
+                .match_indices(&needle)
+                .find(|(at, _)| {
+                    boundary(lower[..*at].chars().next_back())
+                        && boundary(lower[at + needle.len()..].chars().next())
+                })
+                .map(|(at, _)| {
+                    let before = &sql[..at];
+                    let line = before.matches('\n').count() + 1;
+                    let pos = before.rsplit('\n').next().unwrap_or(before).chars().count();
+                    format!("; line {line} pos {pos};")
+                })
+                .unwrap_or_else(|| ";".into())
+        }
+        _ => ";".into(),
+    };
+    spark_status(status.code(), format!("{message}{suffix}"))
+}
+
+fn between_text<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
+    let from = text.find(start)? + start.len();
+    let to = text[from..].find(end)? + from;
+    Some(&text[from..to])
 }

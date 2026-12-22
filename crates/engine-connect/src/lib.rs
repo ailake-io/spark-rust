@@ -1485,6 +1485,7 @@ impl ConnectSession {
         }
         let query = self.query_for_plan(plan).await?;
         let schema = query.arrow_schema();
+        reject_nanosecond_timestamps(&schema)?;
         let batches = query.collect().await?;
         let row_count = batches.iter().map(|batch| batch.num_rows() as i64).sum();
         // Spark Connect clients validate that each ArrowBatch response
@@ -3891,6 +3892,14 @@ impl ConnectSession {
     /// `spark.sql`: comandos de catálogo rodam no catálogo de sessão; o resto
     /// segue ao DataFusion.
     async fn run_sql(&self, query: &str) -> Result<NativeQuery, ConnectError> {
+        if mentions_nanosecond_timestamp_type(query)
+            && self
+                .sql
+                .get_spark_config("spark.sql.timestampNanosTypes.enabled")
+                .is_none_or(|v| !v.eq_ignore_ascii_case("true"))
+        {
+            return Err(ConnectError::UnsupportedPlan(NANOS_FEATURE_NOT_ENABLED.into()));
+        }
         let rewritten = self
             .python_udf_names
             .read()
@@ -7387,7 +7396,9 @@ impl ConnectSession {
         if let Some(proto::plan::OpType::Root(root)) = &mut schema_plan.op_type {
             *root = self.checkpoint_schema_relation(root)?;
         }
-        Ok(self.query_for_plan(&schema_plan).await?.arrow_schema())
+        let schema = self.query_for_plan(&schema_plan).await?.arrow_schema();
+        reject_nanosecond_timestamps(&schema)?;
+        Ok(schema)
     }
 
     /// Resolve a plan to physical metadata without scanning any input rows.
@@ -19142,4 +19153,80 @@ fn spark_created_time(location: &std::path::Path) -> String {
         rem % 3600 / 60,
         rem % 60
     )
+}
+
+/// Spark Connect does not ship nanosecond timestamps to clients: results and
+/// schemas holding them fail with Spark's UNSUPPORTED_OPERATION.
+fn reject_nanosecond_timestamps(schema: &Schema) -> Result<(), ConnectError> {
+    fn find(data_type: &ArrowDataType) -> Option<&'static str> {
+        use datafusion::arrow::datatypes::TimeUnit;
+        match data_type {
+            ArrowDataType::Timestamp(TimeUnit::Nanosecond, Some(_)) => Some("timestamp_ltz_nanos"),
+            ArrowDataType::Timestamp(TimeUnit::Nanosecond, None) => Some("timestamp_ntz_nanos"),
+            ArrowDataType::List(f) | ArrowDataType::LargeList(f) | ArrowDataType::Map(f, _) => {
+                find(f.data_type())
+            }
+            ArrowDataType::Struct(fields) => fields.iter().find_map(|f| find(f.data_type())),
+            _ => None,
+        }
+    }
+    match schema.fields().iter().find_map(|f| find(f.data_type())) {
+        Some(name) => Err(ConnectError::UnsupportedPlan(format!(
+            "[UNSUPPORTED_OPERATION] data type {name} {{\n  precision: 9\n}}\n is not supported."
+        ))),
+        None => Ok(()),
+    }
+}
+
+const NANOS_FEATURE_NOT_ENABLED: &str = "[FEATURE_NOT_ENABLED] The feature Nanosecond-precision timestamp types is not enabled. Consider setting the config spark.sql.timestampNanosTypes.enabled to true to enable this capability. SQLSTATE: 56038";
+
+/// `TIMESTAMP[_LTZ|_NTZ](p)` with p in 7..=9 outside quotes.
+fn mentions_nanosecond_timestamp_type(sql: &str) -> bool {
+    let upper = sql.to_ascii_uppercase();
+    let bytes = upper.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == b'\'' || c == b'"' || c == b'`' => quote = Some(c),
+            None if upper[i..].starts_with("TIMESTAMP")
+                && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')) =>
+            {
+                let mut rest = &upper[i + 9..];
+                for suffix in ["_LTZ", "_NTZ"] {
+                    if let Some(tail) = rest.strip_prefix(suffix) {
+                        rest = tail;
+                    }
+                }
+                let rest = rest.trim_start();
+                if let Some(inner) = rest.strip_prefix('(') {
+                    let digits = inner.trim_start().split(|c: char| !c.is_ascii_digit()).next();
+                    if digits
+                        .and_then(|d| d.parse::<u32>().ok())
+                        .is_some_and(|p| (7..=9).contains(&p))
+                    {
+                        return true;
+                    }
+                }
+            }
+            None => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg(test)]
+mod nanos_type_gate_tests {
+    #[test]
+    fn finds_nanosecond_types_outside_quotes() {
+        assert!(super::mentions_nanosecond_timestamp_type("SELECT CAST(x AS TIMESTAMP(9))"));
+        assert!(super::mentions_nanosecond_timestamp_type("select cast(x as timestamp_ntz (7))"));
+        assert!(!super::mentions_nanosecond_timestamp_type("SELECT CAST(x AS TIMESTAMP(6))"));
+        assert!(!super::mentions_nanosecond_timestamp_type("SELECT 'TIMESTAMP(9)'"));
+        assert!(!super::mentions_nanosecond_timestamp_type("SELECT current_timestamp()"));
+    }
 }
