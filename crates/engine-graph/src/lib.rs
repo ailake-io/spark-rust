@@ -250,6 +250,7 @@ pub enum GraphError {
     MissingVertex { vertex_id: VertexId },
     InvalidResetProbability,
     InvalidIterationCount,
+    InvalidPregelIterationCount(i32),
     InvalidStronglyConnectedIterationCount(i32),
     EmptyGraph,
     InvalidTolerance,
@@ -273,6 +274,10 @@ impl fmt::Display for GraphError {
                 write!(f, "reset probability must be finite and in [0, 1]")
             }
             Self::InvalidIterationCount => write!(f, "iteration count must be greater than zero"),
+            Self::InvalidPregelIterationCount(iterations) => write!(
+                f,
+                "requirement failed: Maximum number of iterations must be greater than 0, but got {iterations}"
+            ),
             Self::InvalidStronglyConnectedIterationCount(iterations) => write!(
                 f,
                 "requirement failed: Number of iterations must be greater than 0, but got {iterations}"
@@ -1535,7 +1540,7 @@ impl<V, E> Graph<V, E> {
     pub fn pregel<M, VProg, SendMsg, MergeMsg>(
         &self,
         initial_message: M,
-        max_iterations: usize,
+        max_iterations: i32,
         active_direction: ActiveDirection,
         vertex_program: VProg,
         send_message: SendMsg,
@@ -1570,7 +1575,7 @@ impl<V, E> Graph<V, E> {
     pub fn pregel_with_checkpoint<M, VProg, SendMsg, MergeMsg>(
         &self,
         initial_message: M,
-        max_iterations: usize,
+        max_iterations: i32,
         active_direction: ActiveDirection,
         vertex_program: VProg,
         send_message: SendMsg,
@@ -1605,7 +1610,7 @@ impl<V, E> Graph<V, E> {
     fn pregel_impl<M, VProg, SendMsg, MergeMsg>(
         &self,
         initial_message: M,
-        max_iterations: usize,
+        max_iterations: i32,
         active_direction: ActiveDirection,
         mut vertex_program: VProg,
         mut send_message: SendMsg,
@@ -1620,8 +1625,8 @@ impl<V, E> Graph<V, E> {
         SendMsg: FnMut(EdgeTriplet<'_, V, E>) -> Vec<(VertexId, M)>,
         MergeMsg: FnMut(M, M) -> M,
     {
-        if max_iterations == 0 {
-            return Err(GraphError::InvalidIterationCount);
+        if max_iterations <= 0 {
+            return Err(GraphError::InvalidPregelIterationCount(max_iterations));
         }
         let mut graph = self.map_vertices(|id, attr| vertex_program(id, attr, &initial_message));
         let mut active: BTreeSet<_> = graph.vertices.keys().copied().collect();
@@ -1632,7 +1637,7 @@ impl<V, E> Graph<V, E> {
             &mut merge_message,
         );
         let mut iteration = 0;
-        while !messages.is_empty() && iteration < max_iterations {
+        while !messages.is_empty() && iteration < max_iterations as usize {
             graph = graph.outer_join_vertices(&messages, |id, attr, message| match message {
                 Some(message) => vertex_program(id, attr, message),
                 None => attr.clone(),
