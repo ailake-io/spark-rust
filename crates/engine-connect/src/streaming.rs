@@ -392,8 +392,27 @@ pub(crate) fn local_checkpoint_path(location: &str) -> Result<std::path::PathBuf
 
 fn source_offset(source: &SourceKind) -> Result<serde_json::Value, ConnectError> {
     Ok(match source {
-        SourceKind::StreamJoin(_) => {
-            return Err(checkpoint_error("stream-stream join offsets are not checkpointed"));
+        SourceKind::StreamJoin(join) => {
+            let mut sides = Vec::new();
+            for side in &join.sides {
+                let rows_ipc = match &side.rows {
+                    Some(rows) => BASE64.encode(encode_batches(&rows.schema(), std::slice::from_ref(rows))?),
+                    None => String::new(),
+                };
+                sides.push(serde_json::json!({
+                    "source": source_offset(&side.source)?,
+                    "rows_ipc": rows_ipc,
+                    "matched": side.matched,
+                    "max_event_ms": side.max_event_ms,
+                }));
+            }
+            serde_json::json!({
+                "kind": "stream_join",
+                "sides": sides,
+                "global_ms": join.global_ms,
+                "eviction_ms": join.eviction_ms,
+                "next_id": join.next_id,
+            })
         }
         SourceKind::Rate { generated, .. } => {
             serde_json::json!({"kind": "rate", "generated": generated})
@@ -435,8 +454,45 @@ fn restore_source_offset(
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
     match (source, kind) {
-        (SourceKind::StreamJoin(_), _) => {
-            return Err(checkpoint_error("stream-stream join offsets are not checkpointed"));
+        (SourceKind::StreamJoin(join), "stream_join") => {
+            let sides = value
+                .get("sides")
+                .and_then(serde_json::Value::as_array)
+                .filter(|sides| sides.len() == 2)
+                .ok_or_else(|| checkpoint_error("invalid stream-stream join offset"))?;
+            for (side, state) in join.sides.iter_mut().zip(sides) {
+                restore_source_offset(
+                    &mut side.source,
+                    state
+                        .get("source")
+                        .ok_or_else(|| checkpoint_error("join side has no source offset"))?,
+                )?;
+                side.rows = match state.get("rows_ipc").and_then(serde_json::Value::as_str) {
+                    Some(encoded) if !encoded.is_empty() => {
+                        let ipc = BASE64.decode(encoded).map_err(|error| {
+                            checkpoint_error(format!("invalid join state encoding: {error}"))
+                        })?;
+                        let reader = StreamReader::try_new(Cursor::new(ipc), None)?;
+                        let schema = reader.schema();
+                        let batches = reader.collect::<Result<Vec<_>, _>>()?;
+                        Some(datafusion::arrow::compute::concat_batches(&schema, &batches)?)
+                    }
+                    _ => None,
+                };
+                side.matched = state
+                    .get("matched")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|flags| flags.iter().map(|flag| flag.as_bool() == Some(true)).collect())
+                    .unwrap_or_default();
+                if side.matched.len() != side.len() {
+                    return Err(checkpoint_error("join state rows and match flags differ"));
+                }
+                side.max_event_ms = state.get("max_event_ms").and_then(serde_json::Value::as_i64);
+            }
+            let number = |key: &str| value.get(key).and_then(serde_json::Value::as_i64).unwrap_or(0);
+            join.global_ms = number("global_ms");
+            join.eviction_ms = number("eviction_ms");
+            join.next_id = number("next_id");
         }
         (SourceKind::Rate { generated, .. }, "rate") => {
             *generated = value
@@ -824,7 +880,7 @@ fn contains_aggregate(rel: &proto::Relation) -> bool {
 // time can be resolved without losing its lineage through transformations.
 fn append_aggregate_watermark(
     input: &proto::Relation,
-    sink: &str,
+    _sink: &str,
 ) -> Result<Option<AppendAggregateSpec>, ConnectError> {
     use proto::relation::RelType;
     if !contains_aggregate(input) {
@@ -936,8 +992,7 @@ fn append_aggregate_watermark(
             _ => return Err(unsupported()),
         }
     }
-    if sink != "memory"
-        || aggregate.group_type != proto::aggregate::GroupType::Groupby as i32
+    if aggregate.group_type != proto::aggregate::GroupType::Groupby as i32
         || (!has_event_key && window.is_none())
         || (has_event_key && window.is_some())
         || !aggregate.grouping_sets.is_empty()
@@ -3114,13 +3169,7 @@ impl ConnectSession {
         let checkpoint_location = checkpoint_keys
             .into_iter()
             .find_map(|key| options.remove(&key));
-        if stream_join && checkpoint_location.is_some() {
-            // ponytail: join state is not persisted; add it to the checkpoint
-            // format before allowing restarts.
-            return Err(ConnectError::UnsupportedPlan(
-                "stream-stream joins with a checkpointLocation are not supported yet".into(),
-            ));
-        }
+
         let partitioning = start.partitioning_column_names.clone();
         let clustering = start.clustering_column_names.clone();
         let checkpoint = if let Some(location) = checkpoint_location {
@@ -5930,7 +5979,8 @@ mod checkpoint_tests {
                 .unwrap()
                 .is_some()
         );
-        assert!(append_aggregate_watermark(&input, "console").is_err());
+        // Any sink takes a watermarked append aggregation, as in Spark.
+        assert!(append_aggregate_watermark(&input, "console").unwrap().is_some());
         let source = streaming_text_input(std::path::Path::new("input"));
         assert!(
             append_aggregate_watermark(&source, "memory")

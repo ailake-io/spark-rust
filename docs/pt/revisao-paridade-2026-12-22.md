@@ -17,7 +17,7 @@ Conferido no código do HEAD `ccee8a5` e com probes contra o Spark 4.3.0 de refe
 | Prioridade | Ponto | Estado atual |
 | --- | --- | --- |
 | P1 | Streaming: estado | Agregação ainda acumula as linhas de entrada até a janela fechar (resultado igual ao Spark; memória cresce com janelas abertas). |
-| P1 | Streaming: stream-stream join | Falta checkpoint de query com join (estado do join não persiste; recusado com mensagem). Dedup sobre a saída do join e `drop(df.col)` depois de join USING (qualificador) ainda não conferidos/abertos. |
+| P2 | `drop(df.col)` depois de join USING | A saída do join USING usa qualificadores internos; `drop(b.v)` com coluna homônima dá "ambiguous" (Spark remove a do lado direito). |
 | P1 | Streaming: durabilidade | Checkpoint local; sem teste de queda do servidor inteiro, sink durável entre processos e FS remoto. |
 | P1 | Cancelamento | `interrupt` não cancela tarefa já rodando no scheduler de cluster. |
 | P1 | Failover de escrita | Sem retry nem commit idempotente entre líderes. Failover de leitura só testado com retentativa simples. |
@@ -54,6 +54,8 @@ Todos conferidos com probes contra o Spark 4.3.0 (mesma saída por micro-batch):
 - Agregação seguida de `select`/`where` em append e update; update sem agregação (stateless e `dropDuplicates`) funciona como append; complete sem agregação falha com a mensagem do Spark.
 - Join como fonte do loop principal: agregação com janela sobre join (watermark global = mínimo dos lados), agregação sobre join em update, join em update; mensagens do Spark para join em complete e outer join em update.
 - Batch: `drop(nome)` depois de join mantém colunas homônimas dos dois lados (antes erro de referência ambígua).
+- Checkpoint de query com stream-stream join: estado dos lados (linhas, correspondências, watermarks) e offsets salvos; restart continua igual ao Spark (inner, left outer, agregação sobre join, sink parquet).
+- Agregação com watermark em append grava em qualquer sink (parquet, console…), não só memory; restart com checkpoint conferido.
 - Batch: `createDataFrame`/`toDF` com nomes de coluna repetidos (antes erro de schema).
 
 ## Benchmark (release, mediana de 3, segundos)
