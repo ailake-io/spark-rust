@@ -25,6 +25,7 @@ mod python_group_map;
 mod python_map_partitions;
 mod file_selection;
 mod xml_source;
+mod json_source;
 mod python_udf;
 mod rdd_accumulator_updates;
 mod spark_builtin_functions;
@@ -6900,6 +6901,18 @@ impl ConnectSession {
             }
         } else if format != "orc" {
             // The write option wins over spark.sql.parquet.compression.codec.
+            let text_codec = (format == "csv" || format == "json")
+                .then(|| {
+                    write
+                        .options
+                        .iter()
+                        .find(|(key, _)| {
+                            key.eq_ignore_ascii_case("compression")
+                                || key.eq_ignore_ascii_case("codec")
+                        })
+                        .map(|(_, value)| value.clone())
+                })
+                .flatten();
             let compression: Option<String> = (format == "parquet")
                 .then(|| {
                     write
@@ -6915,7 +6928,8 @@ impl ConnectSession {
                                 .get_spark_config("spark.sql.parquet.compression.codec")
                         })
                 })
-                .flatten();
+                .flatten()
+                .or(text_codec);
             query
                 .write_to_path_with_codec(
                     &format,
@@ -7638,21 +7652,7 @@ impl ConnectSession {
                 if let Some(field) = schema.as_ref().and_then(|s| s.field_with_name(column).ok()) {
                     return field.data_type().clone();
                 }
-                let values = files
-                    .iter()
-                    .flat_map(|file| file.partitions.iter())
-                    .filter(|(key, _)| key == column)
-                    .filter_map(|(_, value)| value.as_deref())
-                    .collect::<Vec<_>>();
-                if values.iter().all(|v| v.parse::<i32>().is_ok()) {
-                    ArrowDataType::Int32
-                } else if values.iter().all(|v| v.parse::<i64>().is_ok()) {
-                    ArrowDataType::Int64
-                } else if values.iter().all(|v| v.parse::<f64>().is_ok()) {
-                    ArrowDataType::Float64
-                } else {
-                    ArrowDataType::Utf8
-                }
+                file_selection::partition_type(&files, column)
             })
             .collect::<Vec<_>>();
         let file_schema = schema.map(|schema| {
@@ -7729,12 +7729,22 @@ impl ConnectSession {
                 let options = without_foreign_options("csv", &options);
                 validate_csv_options(&options)?;
                 let schema = schema.map(parse_spark_schema).transpose()?;
+                // Empty unquoted fields are null whatever `nullValue` is.
                 let null_value = options.get("nullvalue").copied().unwrap_or("");
-                let null_regex = Some(format!("^{}$", escape_regex(null_value)));
+                let null_regex = Some(format!("^(?:{})?$", escape_regex(null_value)));
+                let files = file_selection::select_files(path, &options)
+                    .map_err(ConnectError::UnsupportedPlan)?
+                    .map(|files| files.into_iter().map(|file| file.path).collect::<Vec<_>>());
+                if files.as_ref().is_some_and(Vec::is_empty) {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "[UNABLE_TO_INFER_SCHEMA] Unable to infer schema for CSV. It must be specified manually. SQLSTATE: 42KD9".into(),
+                    ));
+                }
                 Ok(self
                     .sql
-                    .read_csv_with_settings(
+                    .read_csv_files_with_settings(
                         path,
+                        files,
                         schema,
                         header,
                         delimiter,
@@ -7754,6 +7764,38 @@ impl ConnectSession {
                     .map(|(key, value)| (key.to_ascii_lowercase(), value.as_str()))
                     .collect::<HashMap<_, _>>();
                 let options = without_foreign_options("json", &options);
+                let local = path.strip_prefix("file://").unwrap_or(path);
+                // ponytail: whole input in memory; larger inputs stream
+                // through DataFusion without corrupt-record handling.
+                const NATIVE_JSON_MAX_BYTES: u64 = 256 * 1024 * 1024;
+                if !engine_sql::is_object_store_path(path)
+                    && std::path::Path::new(local).exists()
+                    && options.keys().all(|key| {
+                        json_source::JsonOptions::KEYS.contains(&key.as_str())
+                            || file_selection::FILE_SELECTION_OPTIONS.contains(&key.as_str())
+                    })
+                {
+                    let files = file_selection::list_files(path, &options)
+                        .map_err(ConnectError::UnsupportedPlan)?;
+                    let bytes: u64 = files
+                        .iter()
+                        .filter_map(|file| std::fs::metadata(&file.path).ok())
+                        .map(|meta| meta.len())
+                        .sum();
+                    if bytes <= NATIVE_JSON_MAX_BYTES {
+                        let json_options = json_source::JsonOptions::parse(&options)
+                            .map_err(ConnectError::UnsupportedPlan)?;
+                        let schema = schema.map(parse_spark_schema).transpose()?;
+                        let time_zone = self
+                            .sql
+                            .get_spark_config("spark.sql.session.timeZone")
+                            .unwrap_or_else(|| "UTC".into());
+                        let (schema, batch) =
+                            json_source::read_json(&files, &json_options, schema, &time_zone)
+                                .map_err(ConnectError::UnsupportedPlan)?;
+                        return Ok(self.sql.read_batches(schema, vec![vec![batch]])?);
+                    }
+                }
                 validate_json_options(&options)?;
                 let multiline = option_bool(&options, "multiline")?.unwrap_or(false);
                 let infer_schema = option_bool(&options, "inferschema")?.unwrap_or(true);
@@ -14724,7 +14766,17 @@ fn parse_option_char(name: &str, value: &str) -> Result<Option<u8>, ConnectError
 fn csv_writer_options(
     options: &HashMap<String, String>,
 ) -> Result<datafusion::common::config::CsvOptions, ConnectError> {
-    const SUPPORTED: &[&str] = &["header", "sep", "delimiter", "quote", "escape", "nullvalue"];
+    const SUPPORTED: &[&str] = &[
+        "header",
+        "sep",
+        "delimiter",
+        "quote",
+        "escape",
+        "nullvalue",
+        "quoteall",
+        "compression",
+        "codec",
+    ];
     let mut normalized = HashMap::with_capacity(options.len());
     for (name, value) in options {
         let key = name.to_ascii_lowercase();
@@ -14777,6 +14829,11 @@ fn csv_writer_options(
         .with_delimiter(delimiter)
         .with_quote(quote)
         .with_escape(escape);
+    // Spark escapes quotes inside values (`\"`) instead of doubling them.
+    writer_options.double_quote = Some(escape.is_none());
+    if option_bool(&normalized, "quoteall")?.unwrap_or(false) {
+        writer_options.quote_style = datafusion::common::parsers::CsvQuoteStyle::Always;
+    }
     writer_options.null_value = normalized.get("nullvalue").map(|value| (*value).to_owned());
     Ok(writer_options)
 }
@@ -14865,6 +14922,14 @@ fn validate_csv_options(options: &HashMap<String, &str>) -> Result<(), ConnectEr
         "linesep",
         "nullvalue",
         "encoding",
+        // ponytail: malformed rows fail the read in every mode (no
+        // PERMISSIVE nulls or DROPMALFORMED); well-formed input matches.
+        "mode",
+        "pathglobfilter",
+        "recursivefilelookup",
+        "modifiedbefore",
+        "modifiedafter",
+        "basepath",
     ];
     if let Some(option) = options
         .keys()

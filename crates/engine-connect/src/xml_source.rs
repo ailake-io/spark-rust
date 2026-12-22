@@ -495,7 +495,7 @@ fn to_json(value: &XVal, data_type: &DataType, value_tag: &str) -> Option<Value>
     }
 }
 
-fn in_zone(data_type: &DataType, time_zone: &str) -> DataType {
+pub(crate) fn in_zone(data_type: &DataType, time_zone: &str) -> DataType {
     match data_type {
         DataType::Timestamp(unit, Some(_)) => DataType::Timestamp(*unit, Some(time_zone.into())),
         DataType::Struct(fields) => DataType::Struct(
@@ -566,53 +566,7 @@ pub(crate) fn read_xml(
             None => json_rows.push(Value::Null),
         }
     }
-    let decode_schema = Arc::new(Schema::new(
-        schema
-            .fields()
-            .iter()
-            .map(|field| {
-                field
-                    .as_ref()
-                    .clone()
-                    .with_data_type(in_zone(field.data_type(), time_zone))
-            })
-            .collect::<Vec<_>>(),
-    ));
-    let mut decoder = arrow_json::ReaderBuilder::new(Arc::clone(&decode_schema))
-        .with_batch_size(json_rows.len().max(1))
-        .build_decoder()
-        .map_err(|error| error.to_string())?;
-    // JSON Lines text: serde_json's arbitrary-precision numbers do not go
-    // through arrow-json's `serialize`.
-    let mut lines = String::new();
-    for row in &json_rows {
-        lines.push_str(&row.to_string());
-        lines.push('\n');
-    }
-    let mut remaining = lines.as_bytes();
-    while !remaining.is_empty() {
-        let consumed = decoder
-            .decode(remaining)
-            .map_err(|error| error.to_string())?;
-        if consumed == 0 {
-            break;
-        }
-        remaining = &remaining[consumed..];
-    }
-    let decoded = decoder
-        .flush()
-        .map_err(|error| error.to_string())?
-        .unwrap_or_else(|| RecordBatch::new_empty(Arc::clone(&decode_schema)));
-    // Same instants, labelled with the schema's zone again.
-    let columns = decoded
-        .columns()
-        .iter()
-        .zip(schema.fields())
-        .map(|(column, field)| datafusion::arrow::compute::cast(column, field.data_type()))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| error.to_string())?;
-    let batch =
-        RecordBatch::try_new(Arc::clone(&schema), columns).map_err(|error| error.to_string())?;
+    let batch = decode_rows(&json_rows, &schema, time_zone)?;
     Ok((schema, batch))
 }
 
@@ -801,4 +755,61 @@ mod tests {
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+/// Decode JSON values shaped like `schema` into one batch; zone-less
+/// timestamp text is read in `time_zone`.
+pub(crate) fn decode_rows(
+    json_rows: &[Value],
+    schema: &SchemaRef,
+    time_zone: &str,
+) -> Result<RecordBatch, String> {
+    let decode_schema = Arc::new(Schema::new(
+        schema
+            .fields()
+            .iter()
+            .map(|field| {
+                field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(in_zone(field.data_type(), time_zone))
+            })
+            .collect::<Vec<_>>(),
+    ));
+    let mut decoder = arrow_json::ReaderBuilder::new(Arc::clone(&decode_schema))
+        .with_batch_size(json_rows.len().max(1))
+        .build_decoder()
+        .map_err(|error| error.to_string())?;
+    // JSON Lines text: serde_json's arbitrary-precision numbers do not go
+    // through arrow-json's `serialize`.
+    let mut lines = String::new();
+    for row in json_rows {
+        lines.push_str(&row.to_string());
+        lines.push('\n');
+    }
+    let mut remaining = lines.as_bytes();
+    while !remaining.is_empty() {
+        let consumed = decoder
+            .decode(remaining)
+            .map_err(|error| error.to_string())?;
+        if consumed == 0 {
+            break;
+        }
+        remaining = &remaining[consumed..];
+    }
+    let decoded = decoder
+        .flush()
+        .map_err(|error| error.to_string())?
+        .unwrap_or_else(|| RecordBatch::new_empty(Arc::clone(&decode_schema)));
+    // Same instants, labelled with the schema's zone again.
+    let columns = decoded
+        .columns()
+        .iter()
+        .zip(schema.fields())
+        .map(|(column, field)| datafusion::arrow::compute::cast(column, field.data_type()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    let batch =
+        RecordBatch::try_new(Arc::clone(schema), columns).map_err(|error| error.to_string())?;
+    Ok(batch)
 }

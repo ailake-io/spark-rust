@@ -20376,8 +20376,49 @@ impl NativeSession {
         infer_schema: bool,
         null_regex: Option<String>,
     ) -> Result<NativeQuery> {
+        self.read_csv_files_with_settings(
+            path,
+            None,
+            schema,
+            has_header,
+            delimiter,
+            quote,
+            escape,
+            comment,
+            terminator,
+            multiline,
+            infer_schema,
+            null_regex,
+        )
+        .await
+    }
+
+    /// `read_csv_with_settings` over the given `files` (any extension, no
+    /// partition discovery) when set, else over `path`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn read_csv_files_with_settings(
+        &self,
+        path: &str,
+        files: Option<Vec<String>>,
+        schema: Option<SchemaRef>,
+        has_header: bool,
+        delimiter: u8,
+        quote: u8,
+        escape: Option<u8>,
+        comment: Option<u8>,
+        terminator: Option<u8>,
+        multiline: bool,
+        infer_schema: bool,
+        null_regex: Option<String>,
+    ) -> Result<NativeQuery> {
         let path = self.listing_path(path).await?;
-        let (schema, partitions) = self.hive_partitions(&path, schema).await?;
+        let user_schema = schema.is_some();
+        let (schema, partitions) = if files.is_some() {
+            (schema.map(|s| s.as_ref().clone()), Vec::new())
+        } else {
+            self.hive_partitions(&path, schema).await?
+        };
+        let partition_names: Vec<String> = partitions.iter().map(|(n, _)| n.clone()).collect();
         let mut options = CsvReadOptions::new()
             .table_partition_cols(partitions)
             .has_header(has_header)
@@ -20397,7 +20438,26 @@ impl NativeSession {
         if let Some(schema) = schema.as_ref() {
             options = options.schema(schema);
         }
-        let frame = self.context.read_csv(&path, options).await?;
+        let mut frame = match files {
+            Some(files) => self.context.read_csv(files, options.file_extension("")).await?,
+            None => self.context.read_csv(&path, options).await?,
+        };
+        if !has_header && !user_schema {
+            // Spark names headerless columns `_c0`, `_c1`, ...
+            let renames: Vec<(String, String)> = frame
+                .schema()
+                .fields()
+                .iter()
+                .filter(|f| !partition_names.contains(f.name()))
+                .filter_map(|f| {
+                    let index = f.name().strip_prefix("column_")?.parse::<usize>().ok()?;
+                    Some((f.name().clone(), format!("_c{}", index - 1)))
+                })
+                .collect();
+            for (from, to) in renames {
+                frame = frame.with_column_renamed(&from, &to)?;
+            }
+        }
         if !narrow_integers {
             return Ok(NativeQuery(frame));
         }
@@ -22086,6 +22146,24 @@ impl NativeQuery {
             .as_deref()
             .map(spark_output_files)
             .unwrap_or_default();
+        // CSV and JSON: Spark's text codecs, as file suffixes.
+        let text_codec = if lower_format == "csv" || lower_format == "json" {
+            use datafusion::common::parsers::CompressionTypeVariant as C;
+            match compression.unwrap_or("none").to_ascii_lowercase().as_str() {
+                "none" | "uncompressed" => Some((C::UNCOMPRESSED, "")),
+                "gzip" => Some((C::GZIP, ".gz")),
+                "bzip2" => Some((C::BZIP2, ".bz2")),
+                "zstd" => Some((C::ZSTD, ".zst")),
+                other => {
+                    return Err(DataFusionError::Plan(format!(
+                        "[CODEC_NOT_AVAILABLE.WITH_AVAILABLE_CODECS_SUGGESTION] The codec {other} is not available. Available codecs are bzip2, deflate, uncompressed, lz4, gzip, snappy, none, zstd. SQLSTATE: 56038"
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+        let compression = if text_codec.is_some() { None } else { compression };
         let (parquet_codec, codec_suffix) = match compression
             .unwrap_or("snappy")
             .to_ascii_lowercase()
@@ -22104,14 +22182,24 @@ impl NativeQuery {
                 )));
             }
         };
+        let text_compression = text_codec.map(|(codec, _)| codec);
+        let codec_suffix = text_codec.map_or(codec_suffix, |(_, suffix)| suffix);
         let written = self
-            .write_to_path_inner(format, path, partition_by, sort_by, csv_options, parquet_codec)
+            .write_to_path_inner(
+                format,
+                path,
+                partition_by,
+                sort_by,
+                csv_options,
+                parquet_codec,
+                text_compression,
+            )
             .await?;
         if let Some(root) = local_root.filter(|root| root.is_dir()) {
             let extension = match lower_format.as_str() {
                 "parquet" => format!("{codec_suffix}.parquet"),
-                "csv" => ".csv".to_string(),
-                "json" => ".json".to_string(),
+                "csv" => format!(".csv{codec_suffix}"),
+                "json" => format!(".json{codec_suffix}"),
                 _ => return Ok(written),
             };
             let job = uuid_v4_string();
@@ -22150,6 +22238,7 @@ impl NativeQuery {
         sort_by: Vec<String>,
         csv_options: Option<CsvOptions>,
         parquet_codec: &str,
+        text_compression: Option<datafusion::common::parsers::CompressionTypeVariant>,
     ) -> Result<Vec<RecordBatch>> {
         let text_layout_supported = partition_by.is_empty() && sort_by.is_empty();
         // Spark writes NULL partition values to `col=__HIVE_DEFAULT_PARTITION__`;
@@ -22188,11 +22277,20 @@ impl NativeQuery {
                 frame.write_parquet(path, options, Some(parquet)).await
             }
             "csv" => {
-                let csv_options =
+                let mut csv_options =
                     csv_options.unwrap_or_else(|| CsvOptions::default().with_has_header(false));
+                if let Some(codec) = text_compression {
+                    csv_options.compression = codec;
+                }
                 frame.write_csv(path, options, Some(csv_options)).await
             }
-            "json" => frame.write_json(path, options, None).await,
+            "json" => {
+                let mut json = datafusion::config::JsonOptions::default();
+                if let Some(codec) = text_compression {
+                    json.compression = codec;
+                }
+                frame.write_json(path, options, Some(json)).await
+            }
             "text" if text_layout_supported => self.write_text(path, "\n").await,
             "text" => Err(DataFusionError::Plan(
                 "native text writer does not support partitioning or sorting".into(),

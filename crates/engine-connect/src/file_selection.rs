@@ -74,7 +74,7 @@ pub(crate) fn list_files(
         return Err(format!("Wrong basePath {base} for the root path: {root}"));
     }
     let mut files = Vec::new();
-    collect(Path::new(root), &mut files)?;
+    collect(Path::new(root), recursive, &mut files)?;
     files.sort();
     let mut selected = Vec::new();
     for file in files {
@@ -119,7 +119,9 @@ pub(crate) fn list_files(
     Ok(selected)
 }
 
-fn collect(dir: &Path, out: &mut Vec<String>) -> Result<(), String> {
+/// Without `recursive`, only `key=value` partition directories are entered,
+/// as Spark does.
+fn collect(dir: &Path, recursive: bool, out: &mut Vec<String>) -> Result<(), String> {
     if dir.is_file() {
         out.push(dir.to_string_lossy().into_owned());
         return Ok(());
@@ -137,7 +139,9 @@ fn collect(dir: &Path, out: &mut Vec<String>) -> Result<(), String> {
         }
         let path = entry.path();
         if path.is_dir() {
-            collect(&path, out)?;
+            if recursive || name.contains('=') {
+                collect(&path, recursive, out)?;
+            }
         } else {
             out.push(path.to_string_lossy().into_owned());
         }
@@ -272,5 +276,28 @@ mod tests {
         );
         assert!(parse_timestamp("k", "2020-01-01").is_err());
         assert_eq!(percent_decode("a%20b"), "a b");
+    }
+}
+
+/// Spark's partition value type inference: int, bigint, double, else string.
+pub(crate) fn partition_type(
+    files: &[SelectedFile],
+    column: &str,
+) -> datafusion::arrow::datatypes::DataType {
+    use datafusion::arrow::datatypes::DataType;
+    let values = files
+        .iter()
+        .flat_map(|file| file.partitions.iter())
+        .filter(|(key, _)| key == column)
+        .filter_map(|(_, value)| value.as_deref())
+        .collect::<Vec<_>>();
+    if values.iter().all(|v| v.parse::<i32>().is_ok()) {
+        DataType::Int32
+    } else if values.iter().all(|v| v.parse::<i64>().is_ok()) {
+        DataType::Int64
+    } else if values.iter().all(|v| v.parse::<f64>().is_ok()) {
+        DataType::Float64
+    } else {
+        DataType::Utf8
     }
 }
