@@ -566,6 +566,32 @@ fn restore_source_offset(
     Ok(())
 }
 
+/// The plan part of a checkpoint fingerprint. Column references by plan id
+/// (`df.col`, e.g. in join conditions) get new ids in every session, so they
+/// are renumbered in order of appearance; plans without them keep the
+/// original encoding (existing checkpoints stay valid).
+fn plan_identity(relation: &proto::Relation) -> String {
+    let text = format!("{relation:?}");
+    const MARKER: &str = "plan_id: Some(";
+    if !text.contains(MARKER) {
+        return BASE64.encode(relation.encode_to_vec());
+    }
+    let mut ids = HashMap::new();
+    let mut output = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find(MARKER) {
+        let after = &rest[at + MARKER.len()..];
+        let end = after.find(')').unwrap_or(0);
+        let next = ids.len();
+        let id = *ids.entry(after[..end].to_owned()).or_insert(next);
+        output.push_str(&rest[..at + MARKER.len()]);
+        output.push_str(&id.to_string());
+        rest = &after[end..];
+    }
+    output.push_str(rest);
+    format!("debug-sha256:{}", BASE64.encode(Sha256::digest(output.as_bytes())))
+}
+
 fn checkpoint_fingerprint(
     source: &SourceKind,
     input_relation: &proto::Relation,
@@ -649,7 +675,7 @@ fn checkpoint_fingerprint(
     let sink_options = sorted_options(options);
     let identity = serde_json::json!({
         "source": source_identity,
-        "plan": BASE64.encode(normalized_relation.encode_to_vec()),
+        "plan": plan_identity(&normalized_relation),
         "sink_format": sink_format,
         "output_mode": output_mode,
         "query_name": query_name,
@@ -7100,5 +7126,27 @@ mod checkpoint_tests {
         assert_eq!(plan.left_offset_us, Some(-5_000_000));
         assert_eq!(plan.right_offset_us, Some(0));
         assert_eq!(interval_text_us("INTERVAL '1 minute 2 seconds'"), Some(62_000_000));
+    }
+
+    #[test]
+    fn plan_identity_ignores_session_plan_ids() {
+        let filter = |plan_id: i64, column: &str| proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Filter(Box::new(proto::Filter {
+                input: None,
+                condition: Some(proto::Expression {
+                    common: None,
+                    expr_type: Some(proto::expression::ExprType::UnresolvedAttribute(
+                        proto::expression::UnresolvedAttribute {
+                            unparsed_identifier: column.into(),
+                            plan_id: Some(plan_id),
+                            ..Default::default()
+                        },
+                    )),
+                }),
+            }))),
+        };
+        assert_eq!(plan_identity(&filter(7, "k")), plan_identity(&filter(42, "k")));
+        assert_ne!(plan_identity(&filter(7, "k")), plan_identity(&filter(7, "v")));
     }
 }
