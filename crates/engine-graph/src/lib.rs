@@ -695,6 +695,30 @@ impl<V, E> Graph<V, E> {
         )
     }
 
+    /// Preprocesses this graph, filters the resulting vertices and edge
+    /// triplets, then projects the selected structure back onto this graph.
+    /// Attributes in the returned graph therefore come from `self`, matching
+    /// GraphX's `GraphOps.filter` behavior.
+    pub fn filter<P, W, F, EF, VF>(
+        &self,
+        preprocess: P,
+        edge_predicate: EF,
+        vertex_predicate: VF,
+    ) -> Self
+    where
+        V: Clone,
+        E: Clone,
+        W: Clone,
+        F: Clone,
+        P: FnOnce(&Graph<V, E>) -> Graph<W, F>,
+        EF: for<'a> FnMut(EdgeTriplet<'a, W, F>) -> bool,
+        VF: FnMut(VertexId, &W) -> bool,
+    {
+        let transformed = preprocess(self);
+        let selected = transformed.subgraph(edge_predicate, vertex_predicate);
+        self.mask(&selected)
+    }
+
     /// Keeps this graph's vertices and edges also present in `other`, matching
     /// edges by directed `(src_id, dst_id)` endpoints.
     pub fn mask<W, F>(&self, other: &Graph<W, F>) -> Self
