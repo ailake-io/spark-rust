@@ -1,0 +1,4 @@
+[{"case":"parallel_reverse_self_and_extremes","input":[[-9223372036854775808,9223372036854775807,"extreme"],[1,2,"a"],[1,2,"parallel"],[2,1,"back"],[3,3,"self"]],"edges":[[1,2,"back"],[2,1,"a"],[2,1,"parallel"],[3,3,"self"],[9223372036854775807,-9223372036854775808,"extreme"]],"partitions":3},
+{"case":"empty_edges","input":[],"edges":[],"partitions":3},
+{"case":"single_edge_one_partition","input":[[8,9,"only"]],"edges":[[9,8,"only"]],"partitions":1},
+{"case":"empty_edges_two_partitions","input":[],"edges":[],"partitions":2}]

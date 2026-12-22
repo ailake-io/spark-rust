@@ -7966,22 +7966,29 @@ impl ConnectSession {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut counters = vec![HashMap::<ScalarValue, i64>::new(); columns.len()];
+        // Largest size each counter reached: sizes Spark's hash table.
+        let mut peaks = vec![0_usize; columns.len()];
 
         // Spark's CollectFrequentItems uses the Karp-Schenker-Papadimitriou
         // frequent-elements counter. It keeps floor(1 / support) candidates,
         // includes null as a value, and may return false positives.
         for batch in query.collect().await? {
             for row in 0..batch.num_rows() {
-                for (counter, column_index) in counters.iter_mut().zip(&indices) {
+                for ((counter, column_index), peak) in
+                    counters.iter_mut().zip(&indices).zip(peaks.iter_mut())
+                {
                     let value = ScalarValue::try_from_array(batch.column(*column_index), row)?;
                     frequent_item_add(counter, value, 1, capacity)?;
+                    *peak = (*peak).max(counter.len());
                 }
             }
         }
 
         let mut output_fields = Vec::with_capacity(columns.len());
         let mut output_arrays = Vec::with_capacity(columns.len());
-        for ((name, input_index), counter) in columns.iter().zip(indices).zip(counters) {
+        for (((name, input_index), counter), peak) in
+            columns.iter().zip(indices).zip(counters).zip(peaks)
+        {
             let input_field = input_schema.field(input_index);
             let item_field = Arc::new(Field::new(
                 "item",
@@ -7989,6 +7996,7 @@ impl ConnectSession {
                 input_field.is_nullable(),
             ));
             let mut values = counter.into_keys().collect::<Vec<_>>();
+            scala_hash_map_order(&mut values, peak);
             let values_array = if values.is_empty() {
                 new_empty_array(input_field.data_type())
             } else {
@@ -19465,4 +19473,113 @@ mod nanos_type_gate_tests {
         assert!(!super::mentions_nanosecond_timestamp_type("SELECT 'TIMESTAMP(9)'"));
         assert!(!super::mentions_nanosecond_timestamp_type("SELECT current_timestamp()"));
     }
+}
+
+/// Order `keys` like iterating Scala 2.13's `mutable.HashMap` that Spark's
+/// freqItems collects into: by bucket `improved & (len - 1)`, then by the
+/// improved hash. `len` is the table size after holding `peak` entries.
+fn scala_hash_map_order(keys: &mut [ScalarValue], peak: usize) {
+    let mut length = 16_usize;
+    while peak as f64 > length as f64 * 0.75 {
+        length *= 2;
+    }
+    let improved = |value: &ScalarValue| {
+        let hash = spark_catalyst_hash(value);
+        hash ^ ((hash as u32) >> 16) as i32
+    };
+    keys.sort_by_key(|value| {
+        let hash = improved(value);
+        ((hash as u32 as usize) & (length - 1), hash)
+    });
+}
+
+/// Scala `##` of a Catalyst internal value (strings are `UTF8String`, hashed
+/// with Murmur3 seed 42; numbers use Scala's cooperative numeric hash).
+fn spark_catalyst_hash(value: &ScalarValue) -> i32 {
+    fn long_hash(value: i64) -> i32 {
+        if value as i32 as i64 == value {
+            value as i32
+        } else {
+            (value ^ ((value as u64) >> 32) as i64) as i32
+        }
+    }
+    fn double_hash(value: f64) -> i32 {
+        let as_int = value as i32;
+        if f64::from(as_int) == value {
+            return as_int;
+        }
+        let as_long = value as i64;
+        if as_long as f64 == value {
+            return long_hash(as_long);
+        }
+        let as_float = value as f32;
+        if f64::from(as_float) == value {
+            // java.lang.Float.hashCode
+            return as_float.to_bits() as i32;
+        }
+        // java.lang.Double.hashCode (NaN canonical).
+        let bits = if value.is_nan() { 0x7ff8_0000_0000_0000 } else { value.to_bits() };
+        (bits ^ (bits >> 32)) as i32
+    }
+    match value {
+        ScalarValue::Utf8(Some(text))
+        | ScalarValue::LargeUtf8(Some(text))
+        | ScalarValue::Utf8View(Some(text)) => spark_murmur3_bytes(text.as_bytes(), 42),
+        ScalarValue::Boolean(Some(value)) => {
+            if *value {
+                1231
+            } else {
+                1237
+            }
+        }
+        ScalarValue::Int8(Some(value)) => i32::from(*value),
+        ScalarValue::Int16(Some(value)) => i32::from(*value),
+        ScalarValue::Int32(Some(value)) => *value,
+        ScalarValue::Int64(Some(value)) => long_hash(*value),
+        ScalarValue::Float32(Some(value)) => {
+            let value = *value;
+            if f64::from(value as i32) == f64::from(value) {
+                value as i32
+            } else if (value as i64) as f32 == value {
+                long_hash(value as i64)
+            } else {
+                // java.lang.Float.hashCode
+                if value.is_nan() { 0x7fc0_0000 } else { value.to_bits() as i32 }
+            }
+        }
+        ScalarValue::Float64(Some(value)) => double_hash(*value),
+        ScalarValue::Date32(Some(value)) => *value,
+        ScalarValue::TimestampMicrosecond(Some(value), _) => long_hash(*value),
+        _ => 0,
+    }
+}
+
+/// Spark's `Murmur3_x86_32.hashUnsafeBytes`: little-endian words, then each
+/// remaining byte mixed on its own (sign-extended).
+fn spark_murmur3_bytes(bytes: &[u8], seed: i32) -> i32 {
+    fn mix_k1(k1: i32) -> i32 {
+        k1.wrapping_mul(0xcc9e_2d51_u32 as i32)
+            .rotate_left(15)
+            .wrapping_mul(0x1b87_3593)
+    }
+    fn mix_h1(h1: i32, k1: i32) -> i32 {
+        (h1 ^ k1)
+            .rotate_left(13)
+            .wrapping_mul(5)
+            .wrapping_add(0xe654_6b64_u32 as i32)
+    }
+    let aligned = bytes.len() - bytes.len() % 4;
+    let mut h1 = seed;
+    for word in bytes[..aligned].chunks_exact(4) {
+        h1 = mix_h1(h1, mix_k1(i32::from_le_bytes([word[0], word[1], word[2], word[3]])));
+    }
+    for &byte in &bytes[aligned..] {
+        h1 = mix_h1(h1, mix_k1(i32::from(byte as i8)));
+    }
+    let mut h = h1 ^ bytes.len() as i32;
+    h ^= ((h as u32) >> 16) as i32;
+    h = h.wrapping_mul(0x85eb_ca6b_u32 as i32);
+    h ^= ((h as u32) >> 13) as i32;
+    h = h.wrapping_mul(0xc2b2_ae35_u32 as i32);
+    h ^ ((h as u32) >> 16) as i32
 }

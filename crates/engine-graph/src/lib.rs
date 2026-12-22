@@ -3013,6 +3013,32 @@ impl<E> EdgeRDD<E> {
         }
     }
 
+    /// Reverse the direction of every edge while retaining attributes and
+    /// local partition placement, matching Spark `EdgeRDD.reverse`.
+    pub fn reverse(&self) -> EdgeRDD<E>
+    where
+        E: Clone,
+    {
+        EdgeRDD {
+            partitions: self
+                .partitions
+                .iter()
+                .map(|partition| {
+                    partition
+                        .iter()
+                        .map(|edge| Edge::new(edge.dst_id, edge.src_id, edge.attr.clone()))
+                        .collect()
+                })
+                .collect(),
+            lineage: self
+                .lineage
+                .iter()
+                .cloned()
+                .chain(std::iter::once("reverse".to_string()))
+                .collect(),
+        }
+    }
+
     /// Inner-join edges on the directed `(src_id, dst_id)` key, matching
     /// Spark `EdgeRDD.innerJoin`. Each left edge is retained when the right
     /// side has the same key; duplicate left edges remain separate and the
