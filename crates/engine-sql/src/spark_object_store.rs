@@ -562,6 +562,29 @@ pub(crate) async fn delete_all(runtime: &RuntimeEnv, path: &str) -> Result<()> {
     Ok(())
 }
 
+/// Moves every object below `staged` to the same relative key below `root`.
+pub(crate) async fn promote(runtime: &RuntimeEnv, staged: &str, root: &str) -> Result<()> {
+    use futures::TryStreamExt;
+    let (store, staged_key) = resolve(runtime, staged.trim_end_matches('/'))?;
+    let (_, root_key) = resolve(runtime, root.trim_end_matches('/'))?;
+    let prefix = format!("{staged_key}/");
+    let objects: Vec<object_store::ObjectMeta> = store
+        .list(Some(&staged_key))
+        .try_collect()
+        .await
+        .map_err(store_error)?;
+    for meta in objects {
+        let Some(relative) = meta.location.as_ref().strip_prefix(&prefix) else {
+            continue;
+        };
+        let target = object_store::path::Path::from(format!("{root_key}/{relative}"));
+        object_store::ObjectStoreExt::rename(store.as_ref(), &meta.location, &target)
+            .await
+            .map_err(store_error)?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn put(runtime: &RuntimeEnv, path: &str, bytes: Vec<u8>) -> Result<()> {
     let (store, key) = resolve(runtime, path)?;
     object_store::ObjectStoreExt::put(store.as_ref(), &key, bytes.into())

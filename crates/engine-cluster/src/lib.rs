@@ -649,7 +649,9 @@ mod tests {
 mod failover_test {
     use std::sync::Arc;
 
-    use ballista_core::execution_plans::{failover_stream, set_scheduler_resolver};
+    use ballista_core::execution_plans::{
+        WRITE_FAILOVER, failover_stream, failover_write_stream, set_scheduler_resolver,
+    };
     use datafusion::arrow::array::Int64Array;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
@@ -757,5 +759,27 @@ mod failover_test {
             .unwrap();
         assert_eq!(values.values(), &[7, 7, 7]);
         assert_eq!(large_attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+ 
+        // A write that could not connect is resubmitted on the new leader; one
+        // that failed after reaching its scheduler is left to the caller.
+        let refused = |url: String| -> BoxStream<'static, Result<RecordBatch>> {
+            if url == "new" {
+                futures::stream::once(async {
+                    Ok(RecordBatch::new_empty(Arc::new(Schema::empty())))
+                })
+                .boxed()
+            } else {
+                futures::stream::once(async {
+                    Err(DataFusionError::Execution("ConnectError(refused)".into()))
+                })
+                .boxed()
+            }
+        };
+        let out: Vec<_> = failover_write_stream("old".into(), refused).collect().await;
+        assert!(out.len() == 1 && out[0].is_ok());
+        let out: Vec<_> = failover_write_stream("old".into(), attempt).collect().await;
+        assert!(out[0].as_ref().unwrap_err().to_string().contains(WRITE_FAILOVER));
+        let out: Vec<_> = failover_write_stream("other".into(), attempt).collect().await;
+        assert!(!out[0].as_ref().unwrap_err().to_string().contains(WRITE_FAILOVER));
     }
 }

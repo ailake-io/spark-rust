@@ -18750,11 +18750,19 @@ fn connect_expression(
                     .call_native_function("count", vec![lit(1i32)])
                     .map_err(ConnectError::Sql);
             }
-            let args = function
+            let mut args = function
                 .arguments
                 .iter()
                 .map(|argument| connect_expression(argument, session))
                 .collect::<Result<Vec<_>, _>>()?;
+            // Spark's assert_true(c) is assert_true(c, "'<c>' is not true!").
+            if name == "assert_true" && args.len() == 1 {
+                if let Some(condition) = spark_auto_name(&function.arguments[0])
+                    .or_else(|| spark_sql_text(&function.arguments[0]))
+                {
+                    args.push(lit(format!("'{condition}' is not true!")));
+                }
+            }
             if name == "in" && args.len() >= 2 {
                 let mut args = args;
                 let value = args.remove(0);

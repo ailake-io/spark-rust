@@ -175,7 +175,7 @@ async fn connect_assert_true_returns_null_and_fails_for_false_or_null() {
             })
             .await
             .expect_err("false or NULL assert_true conditions fail");
-        let expected = custom_message.unwrap_or("assert_true condition is not true");
+        let expected = custom_message.unwrap_or("'condition' is not true!");
         assert!(error.to_string().contains(expected));
     }
 }

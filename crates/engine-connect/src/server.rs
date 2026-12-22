@@ -615,7 +615,10 @@ fn spark_exception_classes(class: Option<&str>, state: Option<&str>) -> &'static
             "java.lang.Exception",
             "java.lang.Throwable",
         ]
-    } else if state.starts_with("42") || base == "FAILED_FUNCTION_CALL" {
+    } else if state.starts_with("42")
+        || base == "FAILED_FUNCTION_CALL"
+        || base == "ALL_PARTITION_COLUMNS_NOT_ALLOWED"
+    {
         &[
             "org.apache.spark.sql.AnalysisException",
             "java.lang.Exception",

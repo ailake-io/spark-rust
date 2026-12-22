@@ -362,7 +362,12 @@ impl<T: 'static + AsLogicalPlan> ExecutionPlan for DistributedQueryExec<T> {
             }
         };
 
-        let stream = failover_stream(self.scheduler_url.clone(), !writes_data(&self.plan), attempt)
+        let stream = if writes_data(&self.plan) {
+            failover_write_stream(self.scheduler_url.clone(), attempt)
+        } else {
+            failover_stream(self.scheduler_url.clone(), true, attempt)
+        };
+        let stream = stream
             .inspect(move |batch| {
                 metric_total_bytes.add(
                     batch
@@ -444,6 +449,78 @@ async fn new_leader(failed: &str, draining: bool) -> Option<String> {
 }
 
 const FAILOVER_READ_BUFFER_LIMIT_BYTES: usize = 8 * 1024 * 1024;
+
+/// spark-rust patch: starts the error of a write whose scheduler failed over
+/// after accepting it. The write may have left partial output, so only the
+/// caller, which knows where it staged that output, can run it again.
+pub const WRITE_FAILOVER: &str = "[SPARK_RUST_WRITE_FAILOVER]";
+
+/// spark-rust patch: runs a write plan. A write that could not even connect
+/// to its scheduler wrote nothing, so it is resubmitted on the new leader;
+/// any other failure fails with [`WRITE_FAILOVER`] when the leader changed.
+/// (The job id is no test of acceptance: it only arrives with the first
+/// status update, possibly after tasks started writing.)
+pub fn failover_write_stream(
+    url: String,
+    attempt: impl Fn(String) -> BoxStream<'static, Result<RecordBatch>> + Send + 'static,
+) -> BoxStream<'static, Result<RecordBatch>> {
+    struct State<A> {
+        url: String,
+        current: Option<BoxStream<'static, Result<RecordBatch>>>,
+        done: bool,
+        attempt: A,
+    }
+    let state = State {
+        url,
+        current: None,
+        done: false,
+        attempt,
+    };
+    futures::stream::unfold(state, |mut state| async move {
+        loop {
+            if state.done {
+                return None;
+            }
+            let url = state.url.clone();
+            let stream = state.current.get_or_insert_with(|| (state.attempt)(url));
+            match stream.next().await {
+                Some(Ok(batch)) => return Some((Ok(batch), state)),
+                None => {
+                    state.done = true;
+                    return None;
+                }
+                Some(Err(error)) => {
+                    let message = error.to_string();
+                    let submitted = !message.contains("ConnectError");
+                    let draining = message.contains("shutting down");
+                    match new_leader(&state.url, draining).await {
+                        Some(leader) if !submitted => {
+                            warn!(
+                                "scheduler {} unreachable for a write ({error}); submitting it on {leader}",
+                                state.url
+                            );
+                            state.url = leader;
+                            state.current = None;
+                        }
+                        Some(leader) => {
+                            state.done = true;
+                            let error = DataFusionError::Execution(format!(
+                                "{WRITE_FAILOVER} scheduler {} failed during the write, new leader {leader}: {error}",
+                                state.url
+                            ));
+                            return Some((Err(error), state));
+                        }
+                        None => {
+                            state.done = true;
+                            return Some((Err(error), state));
+                        }
+                    }
+                }
+            }
+        }
+    })
+    .boxed()
+}
 
 /// Runs `attempt(url)`; read results stay buffered until the attempt completes
 /// so a failed scheduler can be retried without exposing duplicate batches.

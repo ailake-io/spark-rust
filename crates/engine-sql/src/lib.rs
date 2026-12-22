@@ -11352,6 +11352,33 @@ impl ScalarUDFImpl for OwnedAliases {
 /// `col=__HIVE_DEFAULT_PARTITION__`, merging into an existing one (append).
 /// Data files below a write root (recursing into partition directories),
 /// skipping `_SUCCESS`, checksums and other hidden names.
+/// Moves every file under `staged` to the same relative path under `root`.
+fn promote_staged_output(staged: &std::path::Path, root: &std::path::Path) -> std::io::Result<()> {
+    let mut pending = vec![staged.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            // A job with no rows may not create its directory.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let path = entry?.path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let relative = path.strip_prefix(staged).map_err(std::io::Error::other)?;
+            let target = root.join(relative);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::rename(&path, &target)?;
+        }
+    }
+    Ok(())
+}
+
 fn spark_output_files(root: &std::path::Path) -> std::collections::HashSet<std::path::PathBuf> {
     let mut files = std::collections::HashSet::new();
     let mut pending = vec![root.to_path_buf()];
@@ -16518,7 +16545,7 @@ impl ScalarUDFImpl for RaiseErrorFunction {
         let message = message.to_array(args.number_rows)?;
         let message = string_array_value(&message, 0)?;
         Err(DataFusionError::Execution(format!(
-            "[USER_RAISED_EXCEPTION] {message}"
+            "[USER_RAISED_EXCEPTION] {message} SQLSTATE: P0001"
         )))
     }
 }
@@ -16667,14 +16694,20 @@ impl ScalarUDFImpl for AssertTrueFunction {
 
         if conditions.data_type() == &DataType::Null {
             if row_count > 0 {
-                return Err(DataFusionError::Execution(message_at(0)?));
+                return Err(DataFusionError::Execution(format!(
+                    "[USER_RAISED_EXCEPTION] {} SQLSTATE: P0001",
+                    message_at(0)?
+                )));
             }
             return Ok(ColumnarValue::Array(Arc::new(NullArray::new(row_count))));
         }
         let conditions = as_boolean_array(&conditions)?;
         for row in 0..row_count {
             if !conditions.is_valid(row) || !conditions.value(row) {
-                return Err(DataFusionError::Execution(message_at(row)?));
+                return Err(DataFusionError::Execution(format!(
+                    "[USER_RAISED_EXCEPTION] {} SQLSTATE: P0001",
+                    message_at(row)?
+                )));
             }
         }
 
@@ -20991,6 +21024,7 @@ impl NativeSession {
         let query = spark_variant_rewrite::rewrite_variant_explode_args(&query).unwrap_or(query);
         let query = spark_variant_rewrite::rewrite_variant_casts(&query).unwrap_or(query);
         let query = spark_call_args::rewrite_call_args(&query).unwrap_or(query);
+        let query = spark_names::rewrite_assert_true(&query).unwrap_or(query);
         let query = {
             let mut names = Vec::new();
             for table_name in sql_generator::referenced_table_names(&query) {
@@ -21272,6 +21306,7 @@ impl NativeQuery {
         let wrapped = format!("SELECT {expression}");
         let wrapped = spark_string_literals::normalize_string_literals(&wrapped).unwrap_or(wrapped);
         let wrapped = spark_dialect::to_standard_sql(&wrapped).unwrap_or(wrapped);
+        let wrapped = spark_names::rewrite_assert_true(&wrapped).unwrap_or(wrapped);
         let spark_typed_expression = spark_typeof::rewrite_integer_literals(&wrapped)
             .unwrap_or(wrapped)
             .strip_prefix("SELECT ")
@@ -22347,6 +22382,17 @@ impl NativeQuery {
         text_compression: Option<datafusion::common::parsers::CompressionTypeVariant>,
     ) -> Result<Vec<RecordBatch>> {
         let text_layout_supported = partition_by.is_empty() && sort_by.is_empty();
+        let all_partitioned = !partition_by.is_empty()
+            && self.0.schema().fields().iter().all(|field| {
+                partition_by
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(field.name()))
+            });
+        if all_partitioned {
+            return Err(DataFusionError::Plan(
+                "[ALL_PARTITION_COLUMNS_NOT_ALLOWED] Cannot use all columns for partition columns. SQLSTATE: KD005".into(),
+            ));
+        }
         // Spark writes NULL partition values to `col=__HIVE_DEFAULT_PARTITION__`;
         // DataFusion's writer rejects NULLs and that name, so local writes
         // use a stand-in directory renamed afterwards.
@@ -22389,43 +22435,112 @@ impl NativeQuery {
                 .collect::<Result<Vec<_>>>()?;
             frame = frame.select(columns)?;
         }
-        let sort_by = sort_by
+        let sort_by: Vec<_> = sort_by
             .iter()
             .map(|name| col(name).sort(true, true))
             .collect();
-        let options = DataFrameWriteOptions::new()
-            .with_single_file_output(false)
-            .with_partition_by(partition_by)
-            .with_sort_by(sort_by);
-        let written = match format.to_ascii_lowercase().as_str() {
-            "parquet" => {
-                let mut parquet = datafusion::config::TableParquetOptions::default();
-                parquet.global.compression = Some(parquet_codec.parse()?);
-                frame.write_parquet(path, options, Some(parquet)).await
-            }
-            "csv" => {
-                let mut csv_options =
-                    csv_options.unwrap_or_else(|| CsvOptions::default().with_has_header(false));
-                if let Some(codec) = text_compression {
-                    csv_options.compression = codec;
+        // Output is staged under `_temporary/<uuid>` (hidden from readers)
+        // and moved into place only once the whole job succeeded, as Spark's
+        // file commit protocol does: a failed job leaves no partial files. A
+        // write cut by a cluster master failover runs again in a fresh
+        // staging directory.
+        let local_root = std::path::PathBuf::from(path.strip_prefix("file://").unwrap_or(path));
+        let remote = spark_object_store::is_object_store_path(path);
+        let staging_parent = if local {
+            Some(format!("{}/_temporary", local_root.display()))
+        } else if remote {
+            Some(format!("{}/_temporary", path.trim_end_matches('/')))
+        } else {
+            None
+        };
+        let runtime = self.0.task_ctx().runtime_env();
+        let mut attempts = 0;
+        let written = loop {
+            attempts += 1;
+            let staged = staging_parent
+                .as_ref()
+                .map(|parent| format!("{parent}/{}/", uuid_v4_string()));
+            let target = staged.clone().unwrap_or_else(|| path.to_string());
+            let options = DataFrameWriteOptions::new()
+                .with_single_file_output(false)
+                .with_partition_by(partition_by.clone())
+                .with_sort_by(sort_by.clone());
+            let frame = frame.clone();
+            let result = match format.to_ascii_lowercase().as_str() {
+                "parquet" => {
+                    let mut parquet = datafusion::config::TableParquetOptions::default();
+                    parquet.global.compression = Some(parquet_codec.parse()?);
+                    frame.write_parquet(&target, options, Some(parquet)).await
                 }
-                frame.write_csv(path, options, Some(csv_options)).await
-            }
-            "json" => {
-                let mut json = datafusion::config::JsonOptions::default();
-                if let Some(codec) = text_compression {
-                    json.compression = codec;
+                "csv" => {
+                    let mut csv_options = csv_options
+                        .clone()
+                        .unwrap_or_else(|| CsvOptions::default().with_has_header(false));
+                    if let Some(codec) = text_compression {
+                        csv_options.compression = codec;
+                    }
+                    frame.write_csv(&target, options, Some(csv_options)).await
                 }
-                frame.write_json(path, options, Some(json)).await
+                "json" => {
+                    let mut json = datafusion::config::JsonOptions::default();
+                    if let Some(codec) = text_compression {
+                        json.compression = codec;
+                    }
+                    frame.write_json(&target, options, Some(json)).await
+                }
+                "text" if text_layout_supported => self.write_text(&target, "\n").await,
+                "text" => Err(DataFusionError::Plan(
+                    "native text writer does not support partitioning or sorting".into(),
+                )),
+                other => Err(DataFusionError::Plan(format!(
+                    "native file writer does not support format {other}"
+                ))),
+            };
+            let result = match (result, &staged) {
+                (Ok(written), Some(dir)) if remote => {
+                    spark_object_store::promote(&runtime, dir, path).await.map(|()| written)
+                }
+                (Ok(written), Some(dir)) => {
+                    promote_staged_output(std::path::Path::new(dir), &local_root)
+                        .map(|()| written)
+                        .map_err(|error| {
+                            DataFusionError::Execution(format!(
+                                "could not commit the output under {path:?}: {error}"
+                            ))
+                        })
+                }
+                (result, _) => result,
+            };
+            if let Some(dir) = &staged {
+                if remote {
+                    let _ = spark_object_store::delete_all(&runtime, dir.trim_end_matches('/')).await;
+                } else {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
             }
-            "text" if text_layout_supported => self.write_text(path, "\n").await,
-            "text" => Err(DataFusionError::Plan(
-                "native text writer does not support partitioning or sorting".into(),
-            )),
-            other => Err(DataFusionError::Plan(format!(
-                "native file writer does not support format {other}"
-            ))),
-        }?;
+            match result {
+                Ok(written) => break written,
+                // Marker of a write cut by a master failover (see Ballista's
+                // `WRITE_FAILOVER`); the staged attempt was discarded.
+                Err(error)
+                    if staged.is_some()
+                        && attempts < 3
+                        && error.to_string().contains("[SPARK_RUST_WRITE_FAILOVER]") =>
+                {
+                    continue;
+                }
+                Err(error) => {
+                    if let (Some(parent), false) = (&staging_parent, remote) {
+                        let _ = std::fs::remove_dir(parent);
+                    }
+                    return Err(error);
+                }
+            }
+        };
+        if let (Some(parent), false) = (&staging_parent, remote) {
+            // Left in place while another job still stages files here.
+            let _ = std::fs::remove_dir(parent);
+        }
         if local && matches!(format.to_ascii_lowercase().as_str(), "parquet" | "csv" | "json") {
             // Spark marks a completed job output with an empty `_SUCCESS`.
             let root = std::path::Path::new(path.strip_prefix("file://").unwrap_or(path));

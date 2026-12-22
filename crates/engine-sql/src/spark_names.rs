@@ -166,6 +166,41 @@ pub fn parse_spark_sql(sql: &str) -> Option<Vec<sqlparser::ast::Statement>> {
     sqlparser::parser::Parser::parse_sql(&crate::spark_dialect::SparkDialect, sql).ok()
 }
 
+/// Gives every one-argument `assert_true(c)` in `sql` Spark's message
+/// argument `'<c>' is not true!`; `None` when there is none.
+pub(crate) fn rewrite_assert_true(sql: &str) -> Option<String> {
+    if !sql.to_ascii_lowercase().contains("assert_true") {
+        return None;
+    }
+    let mut statements = parse_spark_sql(sql)?;
+    let mut changed = false;
+    let _ = sqlparser::ast::visit_expressions_mut(&mut statements, |expr| {
+        if let Expr::Function(function) = expr {
+            let is_assert = function.name.to_string().eq_ignore_ascii_case("assert_true");
+            if let (true, FunctionArguments::List(list)) = (is_assert, &mut function.args) {
+                if let [FunctionArg::Unnamed(FunctionArgExpr::Expr(condition))] =
+                    list.args.as_slice()
+                {
+                    if let Some(name) = spark_name(condition) {
+                        list.args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::value(
+                            Value::SingleQuotedString(format!("'{name}' is not true!")),
+                        ))));
+                        changed = true;
+                    }
+                }
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    changed.then(|| {
+        statements
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ")
+    })
+}
+
 pub fn spark_expression_name(sql: &str) -> Option<String> {
     let expr = Parser::new(&crate::spark_dialect::SparkDialect)
         .try_with_sql(sql)
@@ -447,6 +482,13 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
             if function.filter.is_some() || !function.within_group.is_empty() {
                 return None;
             }
+            // Spark's assert_true(c) is assert_true(c, "'<c>' is not true!").
+            let args = match args.as_slice() {
+                [condition] if name == "assert_true" => {
+                    vec![condition.clone(), format!("'{condition}' is not true!")]
+                }
+                _ => args,
+            };
             let call = function_call(&name, args, distinct)?;
             match &function.over {
                 None => call,

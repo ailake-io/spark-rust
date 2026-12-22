@@ -18,7 +18,7 @@ Conferido no código do HEAD `ccee8a5` e com probes contra o Spark 4.3.0 de refe
 | --- | --- | --- |
 | P1 | Streaming: estado | Agregação ainda acumula as linhas de entrada até a janela fechar (resultado igual ao Spark; memória cresce com janelas abertas). |
 | P2 | `drop(df.col)` depois de join USING | A saída do join USING usa qualificadores internos; `drop(b.v)` com coluna homônima dá "ambiguous" (Spark remove a do lado direito). |
-| P1 | Failover de escrita | Sem retry nem commit idempotente entre líderes. Failover de leitura só testado com retentativa simples. |
+| P3 | Nomes de arquivo em object storage | Saída em S3/GCS/ABFS mantém os nomes do DataFusion (`<id>_<n>.parquet`) e não grava `_SUCCESS`; local já usa `part-NNNNN-<uuid>-c000`. |
 | P2 | Python distribuído | `mapInPandas`/`mapInArrow`/`applyInPandas`/RDD Python rodam em subprocesso no servidor Connect, não nos workers. |
 | P2 | ML | 40 `collect().await` em `ml_command.rs`: treino e parte dos transforms coletam no driver. 163 registros `partial_native_rust`. |
 | P2 | GraphX | Só execução local. |
@@ -62,6 +62,9 @@ Todos conferidos com probes contra o Spark 4.3.0 (mesma saída por micro-batch):
 
 - `interrupt` em cluster: o cancelamento já chegava ao executor, mas o `range()` gerava linhas sem ceder ao runtime e a tarefa seguia até o fim. Agora o stream é cooperativo e o worker para logo após o interrupt (conferido: CPU do worker cai de 2 cores para 0).
 - `range()` em cluster falhava sempre que o scheduler dava várias partições a uma tarefa ("cannot restrict `SparkRangeExec`"). O nó agora se restringe às partições globais da tarefa.
+- Escrita com failover de master: saída local passa por `_temporary/<uuid>` e só entra no destino com o job inteiro concluído (como o protocolo de commit do Spark; append que falha não deixa arquivo parcial, igual ao Spark). Escrita que não alcançou o scheduler vai para o novo líder; escrita cortada no meio pela queda do líder roda de novo num staging novo. Conferido com dois masters e `kill -9` no líder durante a escrita: linhas certas, sem duplicata, sem `_temporary` sobrando, e a escrita seguinte na mesma sessão funciona. Object storage usa o mesmo staging (`_temporary/<uuid>/` promovido com rename); conferido com MinIO: append que falha não deixa nada visível nem `_temporary`.
+- `partitionBy` com todas as colunas: `[ALL_PARTITION_COLUMNS_NOT_ALLOWED]` como `AnalysisException`, igual ao Spark (antes, erro interno do Arrow).
+- `assert_true`: mensagem, nome de coluna e `SQLSTATE: P0001` iguais ao Spark (`'(id < 1)' is not true!`); `raise_error` ganhou o sufixo SQLSTATE.
 - `spark_partition_id()` em cluster: o nó lógico e o físico entram nos codecs do cluster (antes "LogicalExtensionCodec is not provided") e mantêm o número global da partição; resultado igual ao Spark.
 
 ## Benchmark (release, mediana de 3, segundos)

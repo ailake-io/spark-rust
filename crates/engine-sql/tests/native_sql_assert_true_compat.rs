@@ -28,7 +28,7 @@ async fn assert_true_raises_default_custom_and_null_condition_errors() {
     for (query, expected) in [
         (
             "SELECT assert_true(false)",
-            "assert_true condition is not true",
+            "[USER_RAISED_EXCEPTION] 'false' is not true! SQLSTATE: P0001",
         ),
         ("SELECT assert_true(false, 'must hold')", "must hold"),
         (
