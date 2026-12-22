@@ -135,4 +135,4 @@ As pendências deste relatório são o ponto de partida documentado; nenhuma ale
 - UDTF Python em SQL: tipo de retorno DDL de um campo (`x int`); argumento `TABLE(nome)`/`TABLE(consulta)` chega ao `eval` como `Row` com todas as colunas; `PARTITION BY`/`WITH SINGLE PARTITION` + `ORDER BY` agrupam e ordenam como o Spark; `eval` sem `yield`; cláusulas depois da chamada (`WHERE`, `ORDER BY`, `LIMIT`, alias); `TABLE t` sem parênteses dá o mesmo `INVALID_SQL_SYNTAX` do Spark.
 - UDTF Python via DataFrame (`T(lit(3))`, expressões, `asTable()` com `partitionBy`/`withSinglePartition`/`orderBy`) e argumentos de expressão em SQL; kwargs em UDF Python no DataFrame (`f(col, b=lit(5))`, inclusive pandas_udf).
 - Argumento nomeado em SQL para UDF Python registrada (`f(id, c => 7)`, com lacunas de parâmetros com default) e nomes de coluna `f(id, c => 7)` em SQL e DataFrame.
-- Pendentes desta frente: formato do `explain()`.
+- `explain()` e `EXPLAIN [EXTENDED|FORMATTED|COST|CODEGEN]` com as seções do Spark (`== Parsed/Analyzed/Optimized Logical Plan ==`, `== Physical Plan ==`); o corpo do plano é o do DataFusion (ids `#N` e codegen da JVM não se aplicam).

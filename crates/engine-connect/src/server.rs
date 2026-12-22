@@ -1595,22 +1595,13 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                         },
                     )
                 } else {
-                    let mode = proto::analyze_plan_request::explain::ExplainMode::try_from(
+                    proto::analyze_plan_request::explain::ExplainMode::try_from(
                         query.explain_mode,
                     )
                     .map_err(|_| Status::invalid_argument("unknown explain mode"))?;
-                    let verbose = match mode {
-                        proto::analyze_plan_request::explain::ExplainMode::Simple => false,
-                        proto::analyze_plan_request::explain::ExplainMode::Extended => true,
-                        other => {
-                            return Err(Status::unimplemented(format!(
-                                "native explain mode {other:?} is not implemented"
-                            )));
-                        }
-                    };
                     let explain_string = session
                         .connect
-                        .explain_plan(plan, verbose)
+                        .explain_plan(plan, query.explain_mode)
                         .await
                         .map_err(connect_status)?;
                     proto::analyze_plan_response::Result::Explain(

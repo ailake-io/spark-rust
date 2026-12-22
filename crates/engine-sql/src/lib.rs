@@ -22014,6 +22014,48 @@ impl NativeQuery {
             .map_err(|error| DataFusionError::ArrowError(Box::new(error), None))
     }
 
+    /// `Dataset.explain(mode)` text with Spark's section headers. Mode is
+    /// Spark Connect's ExplainMode: 1 simple, 2 extended, 3 codegen, 4 cost,
+    /// 5 formatted. The plan bodies are DataFusion's.
+    pub async fn spark_explain_string(&self, mode: i32) -> Result<String> {
+        let physical = self.physical_plan_string().await?;
+        let physical = physical.trim_end();
+        let logical = self.0.logical_plan().display_indent().to_string();
+        let optimized = self
+            .0
+            .clone()
+            .into_optimized_plan()?
+            .display_indent()
+            .to_string();
+        let analyzed_schema = self
+            .0
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| format!("{}: {}", field.name(), field.data_type()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Ok(match mode {
+            2 => format!(
+                "== Parsed Logical Plan ==\n{logical}\n\n== Analyzed Logical Plan ==\n{analyzed_schema}\n{logical}\n\n== Optimized Logical Plan ==\n{optimized}\n\n== Physical Plan ==\n{physical}\n"
+            ),
+            3 => format!("Found 0 WholeStageCodegen subtrees.\n\n== Physical Plan ==\n{physical}\n\n"),
+            4 => format!(
+                "== Optimized Logical Plan ==\n{optimized}\n\n== Physical Plan ==\n{physical}\n\n"
+            ),
+            5 => {
+                let nodes = physical
+                    .lines()
+                    .enumerate()
+                    .map(|(index, line)| format!("({}) {}", index + 1, line.trim()))
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                format!("== Physical Plan ==\n{physical}\n\n\n{nodes}\n\n")
+            }
+            _ => format!("== Physical Plan ==\n{physical}\n\n"),
+        })
+    }
+
     /// The physical plan as indented text.
     pub async fn physical_plan_string(&self) -> Result<String> {
         let plan = self.0.clone().create_physical_plan().await?;

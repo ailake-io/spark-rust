@@ -4075,10 +4075,9 @@ impl ConnectSession {
             .map_err(|error| ConnectError::UnsupportedPlan(error.to_string()))?;
             return Ok(self.sql.read_batches(schema, vec![vec![batch]])?);
         }
-        if let Some(inner) = explain_sql_body(query) {
+        if let Some((inner, mode)) = explain_sql_body(query) {
             // Spark answers EXPLAIN with one `plan` string column.
-            let plan = self.sql.sql(inner).await?.physical_plan_string().await?;
-            let text = format!("== Physical Plan ==\n{plan}\n");
+            let text = self.sql.sql(inner).await?.spark_explain_string(mode).await?;
             let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
                 datafusion::arrow::datatypes::Field::new(
                     "plan",
@@ -6964,12 +6963,12 @@ impl ConnectSession {
     pub async fn explain_plan(
         &self,
         plan: &proto::Plan,
-        verbose: bool,
+        mode: i32,
     ) -> Result<String, ConnectError> {
         Ok(self
             .query_for_plan(plan)
             .await?
-            .explain_string(verbose)
+            .spark_explain_string(mode)
             .await?)
     }
 
@@ -14251,7 +14250,8 @@ fn parse_set_sql(sql: &str) -> Option<SetSql> {
 }
 
 /// The statement after `EXPLAIN [EXTENDED|FORMATTED|CODEGEN|COST]`.
-fn explain_sql_body(sql: &str) -> Option<&str> {
+/// `EXPLAIN [mode] <query>`: the query and Connect's ExplainMode number.
+fn explain_sql_body(sql: &str) -> Option<(&str, i32)> {
     let rest = sql.trim_start();
     let rest = rest
         .get(..7)
@@ -14261,15 +14261,15 @@ fn explain_sql_body(sql: &str) -> Option<&str> {
         return None;
     }
     let rest = rest.trim_start();
-    for mode in ["extended", "formatted", "codegen", "cost"] {
+    for (mode, number) in [("extended", 2), ("formatted", 5), ("codegen", 3), ("cost", 4)] {
         if rest.len() > mode.len()
             && rest[..mode.len()].eq_ignore_ascii_case(mode)
             && rest[mode.len()..].starts_with(char::is_whitespace)
         {
-            return Some(rest[mode.len()..].trim_start());
+            return Some((rest[mode.len()..].trim_start(), number));
         }
     }
-    Some(rest)
+    Some((rest, 1))
 }
 
 /// Provider of catalog entries that are persistent views.
