@@ -166,6 +166,7 @@ impl VisitorMut for SparkIntegerLiteralRewriter {
     }
 
     fn pre_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Self::Break> {
+        mark_explicit_int_cast(expression, &mut self.changed);
         set_range_offset_literal_type(expression, true);
         if matches!(expression, Expr::Interval(_)) {
             self.interval_depth += 1;
@@ -221,6 +222,43 @@ impl VisitorMut for SparkIntegerLiteralRewriter {
     }
 }
 
+/// An explicit `CAST(<int literal> AS INT)` is an INT expression, not a
+/// literal: Spark types it DECIMAL(10,0) in decimal arithmetic. Literals
+/// themselves become `CAST(n AS INT)` below, so route the explicit cast
+/// through BIGINT to keep the two apart.
+fn mark_explicit_int_cast(expression: &mut Expr, changed: &mut bool) {
+    let Expr::Cast {
+        expr, data_type, ..
+    } = expression
+    else {
+        return;
+    };
+    if !matches!(
+        data_type,
+        sqlparser::ast::DataType::Int(None) | sqlparser::ast::DataType::Integer(None)
+    ) {
+        return;
+    }
+    let literal = match expr.as_ref() {
+        Expr::Value(value) => matches!(value.value, Value::Number(_, false)),
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => matches!(expr.as_ref(), Expr::Value(value) if matches!(value.value, Value::Number(_, false))),
+        _ => false,
+    };
+    if literal {
+        let inner = expr.as_ref().clone();
+        **expr = Expr::Cast {
+            kind: sqlparser::ast::CastKind::Cast,
+            expr: Box::new(inner),
+            data_type: sqlparser::ast::DataType::BigInt(None),
+            format: None,
+        };
+        *changed = true;
+    }
+}
+
 /// Keep constant arguments that DataFusion's return-field callbacks inspect as
 /// bare literals. Other integer literals still receive Spark's INT typing
 /// rewrite.
@@ -273,6 +311,17 @@ fn bare_integer(expression: &Expr) -> Option<Expr> {
             } if matches!(inner.as_ref(), Expr::Value(value) if matches!(value.value, Value::Number(_, false))) => {
                 Some(expr.as_ref().clone())
             }
+            // An explicit `CAST(n AS INT)` (see `mark_explicit_int_cast`).
+            Expr::Cast {
+                data_type: DataType::BigInt(_),
+                expr: inner,
+                ..
+            } => bare_integer(inner).or_else(|| match inner.as_ref() {
+                Expr::Value(value) if matches!(value.value, Value::Number(_, false)) => {
+                    Some(inner.as_ref().clone())
+                }
+                _ => None,
+            }),
             _ => None,
         },
         Expr::UnaryOp {

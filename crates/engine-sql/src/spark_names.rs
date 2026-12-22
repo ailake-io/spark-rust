@@ -350,7 +350,7 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
             _ => format!(
                 "CAST({} AS {})",
                 spark_name(expr)?,
-                data_type.to_string().to_ascii_uppercase()
+                spark_cast_type_name(data_type)
             ),
         },
         Expr::Cast {
@@ -361,7 +361,7 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
         } => format!(
             "TRY_CAST({} AS {})",
             spark_name(expr)?,
-            data_type.to_string().to_ascii_uppercase()
+            spark_cast_type_name(data_type)
         ),
         Expr::Case {
             operand,
@@ -618,7 +618,7 @@ fn argument_name(expr: &Expr) -> Option<String> {
             Some(format!(
                 "CAST({} AS {})",
                 spark_name(inner)?,
-                data_type.to_string().to_ascii_uppercase()
+                spark_cast_type_name(data_type)
             ))
         }
         _ => spark_name(expr),
@@ -847,4 +847,21 @@ fn frame_bound(bound: &WindowFrameBound) -> Option<String> {
         WindowFrameBound::Preceding(Some(value)) => format!("-{} FOLLOWING", spark_name(value)?),
         WindowFrameBound::Following(Some(value)) => format!("{} FOLLOWING", spark_name(value)?),
     })
+}
+
+/// A cast target as Spark names it in column names (`INTEGER` → `INT`,
+/// bare `DECIMAL` → `DECIMAL(10,0)`).
+fn spark_cast_type_name(data_type: &sqlparser::ast::DataType) -> String {
+    use sqlparser::ast::{DataType, ExactNumberInfo};
+    match data_type {
+        DataType::Int(_) | DataType::Integer(_) => "INT".into(),
+        DataType::Decimal(info) | DataType::Numeric(info) | DataType::Dec(info) => match info {
+            ExactNumberInfo::None => "DECIMAL(10,0)".into(),
+            ExactNumberInfo::Precision(precision) => format!("DECIMAL({precision},0)"),
+            ExactNumberInfo::PrecisionAndScale(precision, scale) => {
+                format!("DECIMAL({precision},{scale})")
+            }
+        },
+        other => other.to_string().to_ascii_uppercase(),
+    }
 }
