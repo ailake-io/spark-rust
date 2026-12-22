@@ -11459,6 +11459,44 @@ pub fn internal_scalar_udf(name: &str) -> Option<Arc<ScalarUDF>> {
     Some(Arc::new(udf))
 }
 
+/// `java.util.Date#toString` text (`Tue Dec 22 00:50:30 BRT 2026`) in the
+/// system time zone, as Spark prints a table's Created Time.
+pub fn jvm_date_string(epoch_seconds: i64) -> String {
+    use chrono::{TimeZone, Utc};
+    let zone = std::env::var("TZ")
+        .ok()
+        .map(|tz| tz.trim_start_matches(':').to_owned())
+        .or_else(|| {
+            std::fs::read_link("/etc/localtime").ok().and_then(|path| {
+                let path = path.to_string_lossy().into_owned();
+                path.split_once("zoneinfo/").map(|(_, zone)| zone.to_owned())
+            })
+        })
+        .or_else(|| std::fs::read_to_string("/etc/timezone").ok().map(|zone| zone.trim().to_owned()));
+    let zone = zone
+        .and_then(|zone| zone.parse::<chrono_tz::Tz>().ok())
+        .unwrap_or(chrono_tz::UTC);
+    let Some(utc) = Utc.timestamp_opt(epoch_seconds, 0).single() else {
+        return String::new();
+    };
+    let local = utc.with_timezone(&zone);
+    let abbreviation = local.format("%Z").to_string();
+    // tzdb spells some zones as offsets; Java keeps its own short names.
+    let abbreviation = match (zone.name(), abbreviation.as_str()) {
+        (
+            "America/Sao_Paulo" | "America/Fortaleza" | "America/Recife" | "America/Bahia"
+            | "America/Belem" | "America/Maceio" | "America/Araguaina" | "America/Santarem",
+            "-03",
+        ) => "BRT".to_owned(),
+        ("America/Sao_Paulo", "-02") => "BRST".to_owned(),
+        (name, "-03") if name.starts_with("America/Argentina/") || name == "America/Buenos_Aires" => {
+            "ART".to_owned()
+        }
+        _ => abbreviation,
+    };
+    format!("{} {abbreviation} {}", local.format("%a %b %d %H:%M:%S"), local.format("%Y"))
+}
+
 pub fn user_error_message(error: &DataFusionError) -> String {
     let mut error = error;
     loop {
