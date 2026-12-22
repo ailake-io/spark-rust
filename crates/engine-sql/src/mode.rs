@@ -276,8 +276,8 @@ impl Accumulator for ModeAccumulator {
             // Spark: `buffer.maxBy(_._2)` over its OpenHashMap, i.e. the
             // first most frequent value in hash-slot order.
             let max_count = self.counts[candidate];
-            let order = open_hash_order(&self.inserted);
-            if let Some(first) = order
+            if let Some(first) = open_hash_order(&self.inserted)
+                .unwrap_or_default()
                 .into_iter()
                 .find(|key| self.counts.get(key) == Some(&max_count))
             {
@@ -293,6 +293,7 @@ impl Accumulator for ModeAccumulator {
                 .iter()
                 .map(|(v, _)| v.size() + std::mem::size_of::<u64>())
                 .sum::<usize>()
+            + self.inserted.iter().map(ScalarValue::size).sum::<usize>()
     }
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
         let entries = self
@@ -404,9 +405,9 @@ fn fmix(mut h: u32, length: u32) -> u32 {
 
 /// Java `hashCode` of the boxed Catalyst value Spark keeps in the map
 /// (`UTF8String` hashes its bytes with Spark's Murmur3, seed 42).
-fn java_hash(value: &ScalarValue) -> u32 {
+fn java_hash(value: &ScalarValue) -> Option<u32> {
     let long = |v: i64| (v ^ ((v as u64) >> 32) as i64) as i32 as u32;
-    match value {
+    Some(match value {
         ScalarValue::Int8(Some(v)) => *v as i32 as u32,
         ScalarValue::Int16(Some(v)) => *v as i32 as u32,
         ScalarValue::Int32(Some(v)) | ScalarValue::Date32(Some(v)) => *v as u32,
@@ -434,30 +435,34 @@ fn java_hash(value: &ScalarValue) -> u32 {
             }
             fmix(h1, bytes.len() as u32)
         }
-        _ => 0,
-    }
+        _ => return None,
+    })
 }
 
 /// Iteration order of Spark's `OpenHashMap` holding `keys` (inserted in the
 /// given order): slot `murmur3_32(hashCode) & mask` with triangular probing,
-/// capacity 64 doubling past a 0.7 load factor.
-fn open_hash_order(keys: &[ScalarValue]) -> Vec<ScalarValue> {
+/// capacity 64 doubling past a 0.7 load factor. `None` for types without a
+/// modelled hash or when probing degenerates (crafted collisions), so the
+/// caller falls back to the lowest value.
+fn open_hash_order(keys: &[ScalarValue]) -> Option<Vec<ScalarValue>> {
     let mut capacity = 64_usize;
     while keys.len() > (capacity as f64 * 0.7) as usize {
         capacity *= 2;
     }
-    let mut slots: Vec<Option<ScalarValue>> = vec![None; capacity];
+    let mut slots: Vec<Option<&ScalarValue>> = vec![None; capacity];
+    let mut probes_left = keys.len().saturating_mul(64);
     for key in keys {
-        let hash = fmix(mix_h1(0, mix_k1(java_hash(key))), 4) as usize;
+        let hash = fmix(mix_h1(0, mix_k1(java_hash(key)?)), 4) as usize;
         let mut position = hash & (capacity - 1);
         let mut delta = 1;
         while slots[position].is_some() {
+            probes_left = probes_left.checked_sub(1)?;
             position = (position + delta) & (capacity - 1);
             delta += 1;
         }
-        slots[position] = Some(key.clone());
+        slots[position] = Some(key);
     }
-    slots.into_iter().flatten().collect()
+    Some(slots.into_iter().flatten().cloned().collect())
 }
 
 #[cfg(test)]
@@ -472,7 +477,8 @@ mod tests {
             ScalarValue::Int32(Some(1)),
             ScalarValue::Int32(Some(2)),
             ScalarValue::Int32(Some(3)),
-        ]);
+        ])
+        .unwrap();
         let two = order.iter().position(|v| v == &ScalarValue::Int32(Some(2)));
         let three = order.iter().position(|v| v == &ScalarValue::Int32(Some(3)));
         assert!(three < two);

@@ -145,6 +145,7 @@ mod spark_implicit_casts;
 mod spark_interval_arithmetic;
 mod spark_interval_cast;
 mod ordered_limit;
+mod spark_partition_id;
 mod spark_file_order;
 mod spark_interval_literal_rewrite;
 pub use spark_interval_literal_rewrite::SPARK_INTERVAL_TYPE_METADATA;
@@ -18069,6 +18070,7 @@ impl NativeSession {
                 .with_analyzer_rule(Arc::new(SparkClockAliasesRule))
                 .with_analyzer_rule(Arc::new(SparkArraysZipNamesRule))
                 .with_analyzer_rule(Arc::new(SparkGroupingIdRule))
+                .with_analyzer_rule(Arc::new(spark_partition_id::SparkPartitionIdRule))
                 .with_analyzer_rule(Arc::new(trunc_null::TruncNullFormatRule))
                 .with_analyzer_rule(Arc::new(first_last_window::SparkFirstLastWindowNullsRule))
                 .with_analyzer_rule(Arc::new(window_rank_types::SparkWindowRankTypesRule))
@@ -18082,7 +18084,8 @@ impl NativeSession {
                 ))))
                 .with_physical_optimizer_rule(Arc::new(lambda_reindex::LambdaReindexRule))
                 .with_physical_optimizer_rule(Arc::new(spark_file_order::SparkFileOrderRule))
-                .with_physical_optimizer_rule(Arc::new(ordered_limit::OrderedLimitRule)),
+                .with_physical_optimizer_rule(Arc::new(ordered_limit::OrderedLimitRule))
+                .with_optimizer_rule(Arc::new(ordered_limit::ListingScanFullListingRule)),
         )
         .build();
         let mut context = SessionContext::new_with_state(state);

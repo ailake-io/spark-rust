@@ -33,6 +33,11 @@ pub struct SparkRange {
     pub partitions: usize,
 }
 
+/// Spark's `defaultParallelism` under `local[*]`: the number of cores.
+pub fn default_parallelism() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
 /// Upper bound on `range` partitions: each one becomes a task.
 pub const MAX_RANGE_PARTITIONS: usize = 65_536;
 
@@ -313,10 +318,11 @@ impl datafusion::catalog::TableFunctionImpl for SparkRangeFunction {
             .iter()
             .map(constant_i64)
             .collect::<Result<Vec<_>>>()?;
+        let default = default_parallelism() as i64;
         let (start, end, step, partitions) = match values.as_slice() {
-            [end] => (0, *end, 1, 1),
-            [start, end] => (*start, *end, 1, 1),
-            [start, end, step] => (*start, *end, *step, 1),
+            [end] => (0, *end, 1, default),
+            [start, end] => (*start, *end, 1, default),
+            [start, end, step] => (*start, *end, *step, default),
             [start, end, step, partitions] => (*start, *end, *step, *partitions),
             _ => {
                 return Err(DataFusionError::Plan(

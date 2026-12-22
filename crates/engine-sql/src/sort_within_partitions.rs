@@ -84,7 +84,10 @@ impl UserDefinedLogicalNodeCore for Node {
 
 pub(crate) fn configure_query_planner(builder: SessionStateBuilder) -> SessionStateBuilder {
     builder.with_query_planner(Arc::new(NativeQueryPlanner {
-        physical: DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(Planner)]),
+        physical: DefaultPhysicalPlanner::with_extension_planners(vec![
+            Arc::new(Planner),
+            Arc::new(crate::spark_partition_id::Planner),
+        ]),
     }))
 }
 

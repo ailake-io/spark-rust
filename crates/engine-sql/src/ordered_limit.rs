@@ -157,3 +157,47 @@ impl ExecutionPlan for OrderedLimitExec {
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, limited)))
     }
 }
+
+/// Spark lists every file of a scan before taking a limit's first rows;
+/// DataFusion's `ListingTable` given a pushed-down `fetch` stops listing once
+/// file statistics cover it, so a different file would be read first. The
+/// limit node above stays, and `OrderedLimitExec` still stops reading early.
+#[derive(Debug, Default)]
+pub struct ListingScanFullListingRule;
+
+impl datafusion::optimizer::OptimizerRule for ListingScanFullListingRule {
+    fn name(&self) -> &str {
+        "listing_scan_full_listing"
+    }
+
+    fn apply_order(&self) -> Option<datafusion::optimizer::ApplyOrder> {
+        Some(datafusion::optimizer::ApplyOrder::BottomUp)
+    }
+
+    fn rewrite(
+        &self,
+        plan: datafusion::logical_expr::LogicalPlan,
+        _config: &dyn datafusion::optimizer::OptimizerConfig,
+    ) -> Result<Transformed<datafusion::logical_expr::LogicalPlan>> {
+        let datafusion::logical_expr::LogicalPlan::TableScan(mut scan) = plan else {
+            return Ok(Transformed::no(plan));
+        };
+        let listing = scan.fetch.is_some()
+            && datafusion::datasource::source_as_provider(&scan.source)
+                .map(|provider| {
+                    provider
+                        .downcast_ref::<datafusion::datasource::listing::ListingTable>()
+                        .is_some()
+                })
+                .unwrap_or(false);
+        if !listing {
+            return Ok(Transformed::no(
+                datafusion::logical_expr::LogicalPlan::TableScan(scan),
+            ));
+        }
+        scan.fetch = None;
+        Ok(Transformed::yes(
+            datafusion::logical_expr::LogicalPlan::TableScan(scan),
+        ))
+    }
+}

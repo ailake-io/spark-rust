@@ -9082,10 +9082,10 @@ impl ConnectSession {
                             .sql
                             .get_spark_config("spark.sql.session.timeZone")
                             .unwrap_or_else(|| "UTC".into());
-                        let (schema, batch) =
+                        let (schema, batches) =
                             json_source::read_json(&files, &json_options, schema, &time_zone)
                                 .map_err(ConnectError::UnsupportedPlan)?;
-                        return Ok(self.sql.read_batches(schema, vec![vec![batch]])?);
+                        return Ok(self.sql.read_batches(schema, vec![batches])?);
                     }
                 }
                 validate_json_options(&options)?;
@@ -10439,7 +10439,11 @@ impl ConnectSession {
                 }
                 Some(proto::relation::RelType::Range(range)) => {
                     let partitions =
-                        range.num_partitions.unwrap_or(1).try_into().map_err(|_| {
+                        range
+                            .num_partitions
+                            .unwrap_or(engine_sql::spark_range::default_parallelism() as i32)
+                            .try_into()
+                            .map_err(|_| {
                             ConnectError::UnsupportedPlan(
                                 "Range partition count must be positive".into(),
                             )
@@ -10501,93 +10505,66 @@ impl ConnectSession {
                             )));
                         }
                         let schema = query.arrow_schema();
-                        // Read at most one row beyond the local guard so an
-                        // oversized relation fails before being collected in full.
-                        let bounded_query = query
-                            .limit(0, Some(MAX_LOCAL_REPARTITION_ROWS + 1))
-                            .map_err(ConnectError::Sql)?;
-                        let input_partitions = bounded_query.collect_partitioned().await?;
+                        // Spark's round-robin exchange: each input partition is
+                        // sorted by its rows' UnsafeRow hash
+                        // (spark.sql.execution.sortBeforeRepartition), then deals
+                        // rows from XORShiftRandom(partitionId).nextInt(n) + 1.
                         let mut output_partitions = vec![Vec::<RecordBatch>::new(); output_count];
-                        let mut output_batch_count = 0_usize;
                         let mut total_rows = 0_usize;
                         let mut total_bytes = 0_usize;
-                        let mut target_partition = 0_usize;
-
-                        // Spark's round-robin exchange may start at a different
-                        // partition depending on task scheduling. The local
-                        // executor assigns rows deterministically in input order.
-                        for batch in input_partitions.iter().flatten() {
-                            total_rows =
-                                total_rows.checked_add(batch.num_rows()).ok_or_else(|| {
-                                    ConnectError::UnsupportedPlan(
-                                        "local repartition row count overflow".into(),
-                                    )
-                                })?;
-                            if total_rows > MAX_LOCAL_REPARTITION_ROWS {
-                                return Err(ConnectError::UnsupportedPlan(format!(
-                                    "local repartition supports at most {MAX_LOCAL_REPARTITION_ROWS} rows"
-                                )));
-                            }
-                            total_bytes = total_bytes
-                                .checked_add(batch.get_array_memory_size())
-                                .ok_or_else(|| {
-                                    ConnectError::UnsupportedPlan(
-                                        "local repartition byte count overflow".into(),
-                                    )
-                                })?;
-                            if total_bytes > MAX_LOCAL_REPARTITION_BYTES {
-                                return Err(ConnectError::UnsupportedPlan(format!(
-                                    "local repartition supports at most {MAX_LOCAL_REPARTITION_BYTES} bytes of Arrow arrays"
-                                )));
-                            }
-                            let mut selected_rows = HashMap::<usize, Vec<u32>>::new();
-                            selected_rows
-                                .try_reserve(batch.num_rows().min(output_count))
-                                .map_err(|error| {
-                                    ConnectError::UnsupportedPlan(format!(
-                                        "cannot allocate local repartition groups: {error}"
-                                    ))
-                                })?;
-                            for row in 0..batch.num_rows() {
-                                let indices = selected_rows.entry(target_partition).or_default();
-                                indices.try_reserve(1).map_err(|error| {
-                                    ConnectError::UnsupportedPlan(format!(
-                                        "cannot allocate local repartition indices: {error}"
-                                    ))
-                                })?;
-                                indices.push(u32::try_from(row).map_err(|_| {
-                                    ConnectError::UnsupportedPlan(
-                                        "repartition input batch exceeds Arrow index range".into(),
-                                    )
-                                })?);
-                                target_partition += 1;
-                                if target_partition == output_count {
-                                    target_partition = 0;
+                        let mut output_batch_count = 0_usize;
+                        let streams = query.execute_stream_partitioned().await?;
+                        for (input_index, mut stream) in streams.into_iter().enumerate() {
+                            let mut batches = Vec::new();
+                            while let Some(batch) = stream.next().await {
+                                let batch = batch?;
+                                total_rows += batch.num_rows();
+                                total_bytes += batch.get_array_memory_size();
+                                if total_rows > MAX_LOCAL_REPARTITION_ROWS {
+                                    return Err(ConnectError::UnsupportedPlan(format!(
+                                        "local repartition supports at most {MAX_LOCAL_REPARTITION_ROWS} rows"
+                                    )));
                                 }
+                                if total_bytes > MAX_LOCAL_REPARTITION_BYTES {
+                                    return Err(ConnectError::UnsupportedPlan(format!(
+                                        "local repartition supports at most {MAX_LOCAL_REPARTITION_BYTES} bytes of Arrow arrays"
+                                    )));
+                                }
+                                batches.push(batch);
                             }
-
-                            for (partition, selected) in selected_rows {
-                                output_batch_count =
-                                    output_batch_count.checked_add(1).ok_or_else(|| {
-                                        ConnectError::UnsupportedPlan(
-                                            "local repartition batch count overflow".into(),
-                                        )
-                                    })?;
+                            let batch = datafusion::arrow::compute::concat_batches(&schema, &batches)?;
+                            if batch.num_rows() == 0 {
+                                continue;
+                            }
+                            let mut order = (0..batch.num_rows() as u32).collect::<Vec<_>>();
+                            if let Some(hashes) = spark_unsafe_row_hashes(&batch) {
+                                order.sort_by_key(|&row| hashes[row as usize]);
+                            }
+                            let mut position = i64::from(
+                                SparkXorShiftRandom::new(input_index as i64)
+                                    .next_int(output_count as i32),
+                            );
+                            let mut selected = vec![Vec::<u32>::new(); output_count];
+                            for row in order {
+                                position += 1;
+                                selected[(position % output_count as i64) as usize].push(row);
+                            }
+                            for (partition, rows) in selected.into_iter().enumerate() {
+                                if rows.is_empty() {
+                                    continue;
+                                }
+                                output_batch_count += 1;
                                 if output_batch_count > MAX_LOCAL_REPARTITION_BATCHES {
                                     return Err(ConnectError::UnsupportedPlan(format!(
                                         "local repartition supports at most {MAX_LOCAL_REPARTITION_BATCHES} output batches"
                                     )));
                                 }
-                                let indices = UInt32Array::from(selected);
+                                let indices = UInt32Array::from(rows);
                                 let columns = batch
                                     .columns()
                                     .iter()
                                     .map(|column| {
-                                        datafusion::arrow::compute::take(
-                                            column.as_ref(),
-                                            &indices,
-                                            None,
-                                        )
+                                        datafusion::arrow::compute::take(column.as_ref(), &indices, None)
                                     })
                                     .collect::<Result<Vec<_>, _>>()?;
                                 output_partitions[partition]
@@ -17194,11 +17171,116 @@ impl SparkXorShiftRandom {
         (next_seed & ((1u64 << bits) - 1)) as u32
     }
 
+    /// `java.util.Random.nextInt(bound)`.
+    fn next_int(&mut self, bound: i32) -> i32 {
+        if bound & bound.wrapping_neg() == bound {
+            return ((i64::from(bound) * i64::from(self.next(31))) >> 31) as i32;
+        }
+        loop {
+            let bits = self.next(31) as i32;
+            let value = bits % bound;
+            if bits.wrapping_sub(value).wrapping_add(bound - 1) >= 0 {
+                return value;
+            }
+        }
+    }
+
     fn next_double(&mut self) -> f64 {
         let high = u64::from(self.next(26));
         let low = u64::from(self.next(27));
         ((high << 27) + low) as f64 / (1u64 << 53) as f64
     }
+}
+
+/// `UnsafeRow.hashCode` (Murmur3 seed 42 over the row's bytes) per row, for
+/// the column types whose UnsafeRow layout is modelled; `None` otherwise.
+fn spark_unsafe_row_hashes(batch: &RecordBatch) -> Option<Vec<i32>> {
+    use datafusion::arrow::array::AsArray;
+    use datafusion::arrow::datatypes::{
+        DataType, Date32Type, Decimal128Type, Float32Type, Float64Type, Int8Type, Int16Type,
+        Int32Type, Int64Type, TimeUnit, TimestampMicrosecondType,
+    };
+    let fields = batch.num_columns();
+    let bitset = fields.div_ceil(64) * 8;
+    for column in batch.columns() {
+        match column.data_type() {
+            DataType::Boolean
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Date32
+            | DataType::Int64
+            | DataType::Timestamp(TimeUnit::Microsecond, _)
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Binary => {}
+            DataType::Decimal128(precision, _) if *precision <= 18 => {}
+            _ => return None,
+        }
+    }
+    let mut hashes = Vec::with_capacity(batch.num_rows());
+    let mut row_bytes = Vec::new();
+    for row in 0..batch.num_rows() {
+        row_bytes.clear();
+        row_bytes.resize(bitset + 8 * fields, 0);
+        for (index, column) in batch.columns().iter().enumerate() {
+            if column.is_null(row) {
+                row_bytes[index / 8] |= 1 << (index % 8);
+                continue;
+            }
+            let slot = bitset + 8 * index;
+            let fixed: Option<[u8; 8]> = match column.data_type() {
+                DataType::Boolean => Some((column.as_boolean().value(row) as i64).to_le_bytes()),
+                DataType::Int8 => Some((column.as_primitive::<Int8Type>().value(row) as u8 as u64).to_le_bytes()),
+                DataType::Int16 => Some((column.as_primitive::<Int16Type>().value(row) as u16 as u64).to_le_bytes()),
+                DataType::Int32 => Some((column.as_primitive::<Int32Type>().value(row) as u32 as u64).to_le_bytes()),
+                DataType::Date32 => Some((column.as_primitive::<Date32Type>().value(row) as u32 as u64).to_le_bytes()),
+                DataType::Int64 => Some(column.as_primitive::<Int64Type>().value(row).to_le_bytes()),
+                DataType::Timestamp(..) => Some(
+                    column.as_primitive::<TimestampMicrosecondType>().value(row).to_le_bytes(),
+                ),
+                DataType::Float32 => {
+                    let value = column.as_primitive::<Float32Type>().value(row);
+                    let bits = if value.is_nan() { 0x7fc0_0000 } else { value.to_bits() };
+                    Some(u64::from(bits).to_le_bytes())
+                }
+                DataType::Float64 => {
+                    let value = column.as_primitive::<Float64Type>().value(row);
+                    let bits = if value.is_nan() { 0x7ff8_0000_0000_0000 } else { value.to_bits() };
+                    Some(bits.to_le_bytes())
+                }
+                DataType::Decimal128(..) => Some(
+                    (column.as_primitive::<Decimal128Type>().value(row) as i64).to_le_bytes(),
+                ),
+                _ => None,
+            };
+            let bytes: &[u8] = match fixed {
+                Some(value) => {
+                    row_bytes[slot..slot + 8].copy_from_slice(&value);
+                    continue;
+                }
+                None => match column.data_type() {
+                    DataType::Utf8 => column.as_string::<i32>().value(row).as_bytes(),
+                    DataType::LargeUtf8 => column.as_string::<i64>().value(row).as_bytes(),
+                    DataType::Utf8View => column.as_string_view().value(row).as_bytes(),
+                    DataType::Binary => column.as_binary::<i32>().value(row),
+                    _ => return None,
+                },
+            };
+            // Variable-length: (offset << 32 | size) in the slot, the bytes
+            // appended word-aligned.
+            let offset = row_bytes.len() as u64;
+            let pointer = (offset << 32) | bytes.len() as u64;
+            row_bytes[slot..slot + 8].copy_from_slice(&pointer.to_le_bytes());
+            row_bytes.extend_from_slice(bytes);
+            row_bytes.resize(row_bytes.len().div_ceil(8) * 8, 0);
+        }
+        hashes.push(spark_murmur3_bytes(&row_bytes, 42));
+    }
+    Some(hashes)
 }
 
 fn spark_hash_seed(seed: i64) -> u64 {

@@ -319,7 +319,7 @@ pub(crate) fn read_json(
     options: &JsonOptions,
     schema: Option<SchemaRef>,
     time_zone: &str,
-) -> Result<(SchemaRef, RecordBatch), String> {
+) -> Result<(SchemaRef, Vec<RecordBatch>), String> {
     if files.is_empty() {
         return Err(
             "[UNABLE_TO_INFER_SCHEMA] Unable to infer schema for JSON. It must be specified manually. SQLSTATE: 42KD9"
@@ -361,7 +361,8 @@ pub(crate) fn read_json(
         Ok((records, inferred))
     };
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let mut rows: Vec<(usize, Record)> = Vec::new();
+    // Records per (file, range) task, in order.
+    let mut rows: Vec<(usize, Vec<Record>)> = Vec::new();
     let mut file_types = T::Obj(BTreeMap::new());
     let mut tasks: Vec<(usize, (u64, u64))> = Vec::new();
     for (index, file) in files.iter().enumerate() {
@@ -382,7 +383,7 @@ pub(crate) fn read_json(
         });
         for (result, &(index, _)) in results.into_iter().zip(chunk) {
             let (records, inferred) = result?;
-            rows.extend(records.into_iter().map(|r| (index, r)));
+            rows.push((index, records));
             file_types = merge(file_types, inferred);
         }
     }
@@ -397,7 +398,9 @@ pub(crate) fn read_json(
                 .collect::<Vec<_>>(),
         )),
         None => {
-            let any_corrupt = rows.iter().any(|(_, r)| matches!(r, Record::Corrupt(_)));
+            let any_corrupt = rows
+                .iter()
+                .any(|(_, records)| records.iter().any(|r| matches!(r, Record::Corrupt(_))));
             if any_corrupt && options.mode == Mode::FailFast {
                 return Err(malformed_inference_error());
             }
@@ -425,40 +428,67 @@ pub(crate) fn read_json(
         .filter(|(i, _)| Some(*i) != corrupt_index)
         .map(|(_, f)| f.clone())
         .collect();
-    let mut json_rows = Vec::with_capacity(rows.len());
-    let mut row_files = Vec::with_capacity(rows.len());
-    for (file, record) in &rows {
-        let (mut object, raw) = match record {
-            Record::Row(row) => {
-                let (object, failed) = conform_object(row, &value_fields);
-                let object = object.unwrap_or_default();
-                let raw = failed.then(|| Value::Object(row.clone()).to_string());
-                (object, raw)
-            }
-            Record::Corrupt(raw) => (serde_json::Map::new(), Some(raw.clone())),
-        };
-        if let Some(raw) = raw {
-            match options.mode {
-                Mode::DropMalformed => continue,
-                Mode::FailFast if user_schema => {
-                    return Err(format!(
-                        "[FAILED_READ_FILE.NO_HINT] Encountered error while reading file file://{}.  SQLSTATE: KD001",
-                        files[*file].path
-                    ));
+    // Conform and decode each task's records in parallel, keeping order.
+    let convert = |file: usize, records: &[Record]| -> Result<Option<RecordBatch>, String> {
+        let mut json_rows = Vec::with_capacity(records.len());
+        for record in records {
+            let (mut object, raw) = match record {
+                Record::Row(row) => {
+                    let (object, failed) = conform_object(row, &value_fields);
+                    let object = object.unwrap_or_default();
+                    let raw = failed.then(|| Value::Object(row.clone()).to_string());
+                    (object, raw)
                 }
-                Mode::FailFast => return Err(malformed_inference_error()),
-                Mode::Permissive => {
-                    if corrupt_index.is_some() {
-                        object.insert(options.corrupt_column.clone(), Value::String(raw));
+                Record::Corrupt(raw) => (serde_json::Map::new(), Some(raw.clone())),
+            };
+            if let Some(raw) = raw {
+                match options.mode {
+                    Mode::DropMalformed => continue,
+                    Mode::FailFast if user_schema => {
+                        return Err(format!(
+                            "[FAILED_READ_FILE.NO_HINT] Encountered error while reading file file://{}.  SQLSTATE: KD001",
+                            files[file].path
+                        ));
+                    }
+                    Mode::FailFast => return Err(malformed_inference_error()),
+                    Mode::Permissive => {
+                        if corrupt_index.is_some() {
+                            object.insert(options.corrupt_column.clone(), Value::String(raw));
+                        }
                     }
                 }
             }
+            json_rows.push(Value::Object(object));
         }
-        json_rows.push(Value::Object(object));
-        row_files.push(*file);
+        if json_rows.is_empty() {
+            return Ok(None);
+        }
+        let data = decode_rows(&json_rows, &data_schema, time_zone)?;
+        let row_files = vec![file; json_rows.len()];
+        Ok(Some(append_partitions(files, schema.as_ref(), data, &row_files)?.1))
+    };
+    let mut batches = Vec::new();
+    for chunk in rows.chunks(threads) {
+        let results = std::thread::scope(|scope| {
+            let handles = chunk
+                .iter()
+                .map(|(file, records)| scope.spawn(move || convert(*file, records)))
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err("JSON reader thread panicked".into())))
+                .collect::<Vec<_>>()
+        });
+        for result in results {
+            batches.extend(result?);
+        }
     }
-    let data = decode_rows(&json_rows, &data_schema, time_zone)?;
-    append_partitions(files, schema.as_ref(), data, &row_files)
+    let empty = decode_rows(&[], &data_schema, time_zone)?;
+    let (output_schema, empty) = append_partitions(files, schema.as_ref(), empty, &[])?;
+    if batches.is_empty() {
+        batches.push(empty);
+    }
+    Ok((output_schema, batches))
 }
 
 /// `data` plus the partition columns of each row's file (`row_files`),
