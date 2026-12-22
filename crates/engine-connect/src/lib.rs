@@ -4004,6 +4004,26 @@ impl ConnectSession {
                 })
                 .await?;
             }
+            if !create.column_comments.is_empty() {
+                let mut table = self
+                    .resolve_table_only(&create.name, "CREATE TABLE")
+                    .await?;
+                let schema = parse_spark_schema(&table.schema_ddl)?;
+                let fields = schema
+                    .fields()
+                    .iter()
+                    .map(|field| {
+                        let comment = create
+                            .column_comments
+                            .iter()
+                            .find(|(name, _)| name.eq_ignore_ascii_case(field.name()))
+                            .map(|(_, comment)| comment.as_str());
+                        Arc::new(with_field_comment(field.as_ref().clone(), comment))
+                    })
+                    .collect::<datafusion::arrow::datatypes::Fields>();
+                table.schema_ddl = schema_fields_to_ddl(&fields)?;
+                self.update_catalog(|catalog| catalog.put(table))?;
+            }
             return Ok(self.sql.read_batches(
                 Arc::new(datafusion::arrow::datatypes::Schema::empty()),
                 vec![Vec::new()],
@@ -4332,7 +4352,11 @@ impl ConnectSession {
                     ],
                 )?)
             }
-            CatalogStatement::DescribeTable { name, extended } => {
+            CatalogStatement::DescribeTable {
+                name,
+                extended,
+                column,
+            } => {
                 // Views temporárias são procuradas pelo nome sem crases.
                 let name = match name.as_slice() {
                     [single] => single.clone(),
@@ -4352,12 +4376,74 @@ impl ConnectSession {
                     .as_ref()
                     .map(|table| table.partition_columns.clone())
                     .unwrap_or_default();
+                // Column comments live in the catalog schema.
+                let catalog_schema = match &catalog_table {
+                    Some(table) => Some(parse_spark_schema(&table.schema_ddl)?),
+                    None => None,
+                };
+                let comment_of = |field: &Field| {
+                    catalog_schema.as_ref().and_then(|schema| {
+                        schema
+                            .fields()
+                            .iter()
+                            .find(|f| f.name().eq_ignore_ascii_case(field.name()))
+                            .and_then(|f| field_comment(f))
+                    })
+                    .or_else(|| field_comment(field))
+                };
+                if let Some(column) = column {
+                    let field = schema
+                        .fields()
+                        .iter()
+                        .find(|field| field.name().eq_ignore_ascii_case(&column))
+                        .ok_or_else(|| {
+                            ConnectError::UnsupportedPlan(format!(
+                                "[COLUMN_NOT_FOUND] The column `{column}` cannot be found. Verify the spelling and correctness of the column name according to the SQL config \"spark.sql.caseSensitive\". SQLSTATE: 42703"
+                            ))
+                        })?;
+                    let mut info = vec![
+                        ("col_name".to_owned(), field.name().clone()),
+                        ("data_type".to_owned(), spark_simple_string(field.data_type())?),
+                        (
+                            "comment".to_owned(),
+                            comment_of(field).unwrap_or_else(|| "NULL".into()),
+                        ),
+                    ];
+                    if extended {
+                        for key in [
+                            "min",
+                            "max",
+                            "num_nulls",
+                            "distinct_count",
+                            "avg_col_len",
+                            "max_col_len",
+                            "histogram",
+                        ] {
+                            info.push((key.to_owned(), "NULL".to_owned()));
+                        }
+                    }
+                    let schema = Arc::new(Schema::new(vec![
+                        Field::new("info_name", DataType::Utf8, false),
+                        Field::new("info_value", DataType::Utf8, false),
+                    ]));
+                    return Ok(RecordBatch::try_new(
+                        schema,
+                        vec![
+                            Arc::new(StringArray::from_iter_values(
+                                info.iter().map(|row| row.0.as_str()),
+                            )),
+                            Arc::new(StringArray::from_iter_values(
+                                info.iter().map(|row| row.1.as_str()),
+                            )),
+                        ],
+                    )?);
+                }
                 let mut rows: Vec<(String, String, Option<String>)> = Vec::new();
                 let describe = |rows: &mut Vec<_>, field: &Field| -> Result<(), ConnectError> {
                     rows.push((
                         field.name().clone(),
                         spark_simple_string(field.data_type())?,
-                        None,
+                        comment_of(field),
                     ));
                     Ok(())
                 };
@@ -5987,6 +6073,74 @@ impl ConnectSession {
                     .collect::<datafusion::arrow::datatypes::Fields>();
                 table.schema_ddl = schema_fields_to_ddl(&fields)?;
                 self.update_catalog(|catalog| catalog.put(table))?;
+                return rows(&[], Vec::new()).map(Some);
+            }
+            let column_change = ["ALTER COLUMN ", "CHANGE COLUMN ", "ALTER ", "CHANGE "]
+                .into_iter()
+                .find(|prefix| after_upper.starts_with(prefix));
+            if let Some(prefix) = column_change {
+                let is_change = prefix.starts_with("CHANGE");
+                let (body, comment) = split_ddl_comment(after_name[prefix.len()..].trim());
+                let words = body.split_whitespace().collect::<Vec<_>>();
+                let unquote = |word: &str| word.trim_matches('`').replace("``", "`");
+                let Some(column) = words.first().map(|word| unquote(word)) else {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "[PARSE_SYNTAX_ERROR] Syntax error at or near end of input. SQLSTATE: 42601".into(),
+                    ));
+                };
+                // ALTER c TYPE t | CHANGE c TYPE t | CHANGE c c2 t
+                let (new_name, new_type) = match &words[1..] {
+                    [] => (None, None),
+                    [kw, ty @ ..] if kw.eq_ignore_ascii_case("TYPE") => (None, Some(ty.join(" "))),
+                    [name, ty @ ..] if is_change && !ty.is_empty() => {
+                        (Some(unquote(name)), Some(ty.join(" ")))
+                    }
+                    _ => {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "[PARSE_SYNTAX_ERROR] Syntax error at or near '{}'. SQLSTATE: 42601",
+                            words[1]
+                        )));
+                    }
+                };
+                let mut table = self.resolve_table_only(&name, "ALTER TABLE ... ALTER COLUMN").await?;
+                let schema = parse_spark_schema(&table.schema_ddl)?;
+                let Some(field) = schema
+                    .fields()
+                    .iter()
+                    .find(|field| field.name().eq_ignore_ascii_case(&column))
+                else {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "[COLUMN_NOT_FOUND] The column `{column}` cannot be found. Verify the spelling and correctness of the column name according to the SQL config \"spark.sql.caseSensitive\". SQLSTATE: 42703"
+                    )));
+                };
+                if let Some(new_type) = &new_type {
+                    let target = parse_spark_ddl_type(new_type)?;
+                    let new_name = new_name.clone().unwrap_or_else(|| field.name().clone());
+                    if &target != field.data_type() || !new_name.eq_ignore_ascii_case(field.name()) {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "[NOT_SUPPORTED_CHANGE_COLUMN] ALTER TABLE ALTER/CHANGE COLUMN is not supported for changing {}'s column `{}` with type \"{}\" to `{new_name}` with type \"{}\". SQLSTATE: 0A000; line 1 pos 0",
+                            table.quoted_name(),
+                            field.name(),
+                            spark_simple_string(field.data_type())?.to_ascii_uppercase(),
+                            spark_simple_string(&target)?.to_ascii_uppercase(),
+                        )));
+                    }
+                }
+                if comment.is_some() {
+                    let fields = schema
+                        .fields()
+                        .iter()
+                        .map(|f| {
+                            if f.name().eq_ignore_ascii_case(&column) {
+                                Arc::new(with_field_comment(f.as_ref().clone(), comment.as_deref()))
+                            } else {
+                                Arc::clone(f)
+                            }
+                        })
+                        .collect::<datafusion::arrow::datatypes::Fields>();
+                    table.schema_ddl = schema_fields_to_ddl(&fields)?;
+                    self.update_catalog(|catalog| catalog.put(table))?;
+                }
                 return rows(&[], Vec::new()).map(Some);
             }
             let partition_op = if after_upper.starts_with("DROP ") {
@@ -14774,6 +14928,8 @@ struct ManagedCreateTable {
     replace: bool,
     if_not_exists: bool,
     properties: Vec<(String, String)>,
+    /// `(column, comment)` from `COMMENT '...'` column options.
+    column_comments: Vec<(String, String)>,
 }
 
 /// `sql` without `keyword (...)` (case-insensitive, outside quotes not
@@ -14922,17 +15078,42 @@ fn parse_managed_create_table(sql: &str) -> Option<ManagedCreateTable> {
         .as_deref()
         .map(parse_sql_properties)
         .unwrap_or_default();
+    let mut column_comments = Vec::new();
     for column in &create.columns {
         for option in &column.options {
-            if let datafusion::sql::sqlparser::ast::ColumnOption::Default(expr) = &option.option {
-                properties.push((
-                    format!("{COLUMN_DEFAULT_PREFIX}{}", column.name.value.to_lowercase()),
-                    expr.to_string(),
-                ));
+            match &option.option {
+                datafusion::sql::sqlparser::ast::ColumnOption::Default(expr) => {
+                    properties.push((
+                        format!("{COLUMN_DEFAULT_PREFIX}{}", column.name.value.to_lowercase()),
+                        expr.to_string(),
+                    ));
+                }
+                datafusion::sql::sqlparser::ast::ColumnOption::Comment(comment) => {
+                    column_comments.push((column.name.value.clone(), comment.clone()));
+                }
+                _ => {}
             }
         }
     }
+    let plain_comment = match &create.table_options {
+        CreateTableOptions::Plain(options) => options.iter().find_map(|option| match option {
+            datafusion::sql::sqlparser::ast::SqlOption::Comment(comment) => {
+                Some(comment.to_string())
+            }
+            _ => None,
+        }),
+        _ => None,
+    };
+    if let Some(comment) = create
+        .comment
+        .as_ref()
+        .map(ToString::to_string)
+        .or(plain_comment)
+    {
+        properties.push((TABLE_COMMENT_PROPERTY.into(), comment));
+    }
     Some(ManagedCreateTable {
+        column_comments,
         properties,
         name: create.name.to_string().replace('`', ""),
         columns,
@@ -15559,6 +15740,9 @@ fn schema_fields_to_ddl(
             if !field.is_nullable() {
                 definition.push_str(" NOT NULL");
             }
+            if let Some(comment) = field_comment(field) {
+                definition.push_str(&format!(" COMMENT '{}'", comment.replace('\'', "''")));
+            }
             Ok(definition)
         })
         .collect::<Result<Vec<_>, ConnectError>>()
@@ -15630,6 +15814,81 @@ fn arrow_type_to_spark_ddl(data_type: &ArrowDataType) -> Result<String, ConnectE
 
 fn parse_spark_ddl_field(definition: &str) -> Result<Field, ConnectError> {
     let (name, type_text) = parse_ddl_identifier_and_rest(definition.trim())?;
+    let (type_text, comment) = split_ddl_comment(type_text);
+    let field = parse_spark_ddl_field_type(name, type_text)?;
+    Ok(with_field_comment(field, comment.as_deref()))
+}
+
+/// `<type> [NOT NULL] COMMENT '<text>'` → (`<type> [NOT NULL]`, text).
+fn split_ddl_comment(type_text: &str) -> (&str, Option<String>) {
+    let trimmed = type_text.trim_end();
+    if !trimmed.ends_with('\'') {
+        return (type_text, None);
+    }
+    // The comment literal is the last quoted string; walk it backwards.
+    let bytes = trimmed.as_bytes();
+    let mut index = bytes.len() - 1;
+    loop {
+        let Some(open) = trimmed[..index].rfind('\'') else {
+            return (type_text, None);
+        };
+        // `''` inside the literal is an escaped quote: keep walking.
+        if open > 0 && bytes[open - 1] == b'\'' {
+            index = open - 1;
+            continue;
+        }
+        let head = trimmed[..open].trim_end();
+        let Some(type_part) = head
+            .len()
+            .checked_sub("COMMENT".len())
+            .filter(|&at| head[at..].eq_ignore_ascii_case("COMMENT"))
+            .filter(|&at| at == 0 || head.as_bytes()[at - 1].is_ascii_whitespace())
+            .map(|at| head[..at].trim_end())
+        else {
+            return (type_text, None);
+        };
+        let text = trimmed[open + 1..trimmed.len() - 1]
+            .replace("''", "'")
+            .replace("\\'", "'");
+        return (type_part, Some(text));
+    }
+}
+
+/// Spark keeps a column comment in the field metadata as `comment`.
+fn field_comment(field: &Field) -> Option<String> {
+    let json = field.metadata().get(CONNECT_METADATA_JSON_KEY)?;
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    value.get("comment")?.as_str().map(ToOwned::to_owned)
+}
+
+fn with_field_comment(field: Field, comment: Option<&str>) -> Field {
+    let mut object = field
+        .metadata()
+        .get(CONNECT_METADATA_JSON_KEY)
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    match comment {
+        Some(comment) => {
+            object.insert("comment".into(), serde_json::Value::String(comment.to_owned()));
+        }
+        None => {
+            object.remove("comment");
+        }
+    }
+    let mut metadata = field.metadata().clone();
+    if object.is_empty() {
+        metadata.remove(CONNECT_METADATA_JSON_KEY);
+    } else {
+        metadata.insert(
+            CONNECT_METADATA_JSON_KEY.to_owned(),
+            serde_json::Value::Object(object).to_string(),
+        );
+    }
+    field.with_metadata(metadata)
+}
+
+fn parse_spark_ddl_field_type(name: String, type_text: &str) -> Result<Field, ConnectError> {
     let upper = type_text.to_ascii_uppercase();
     let nullable = !upper.ends_with(" NOT NULL");
     let type_text = if nullable {

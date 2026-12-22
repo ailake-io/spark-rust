@@ -625,6 +625,8 @@ pub(crate) enum CatalogStatement {
     DescribeTable {
         name: Vec<String>,
         extended: bool,
+        /// `DESCRIBE t col`: one column's details.
+        column: Option<String>,
     },
     /// `SHOW VIEWS [IN db] [LIKE pattern]`.
     ShowViews {
@@ -914,10 +916,20 @@ pub(crate) fn parse_catalog_statement(sql: &str) -> Option<Result<CatalogStateme
         }
         parser.position = start;
         let name = parser.identifier();
-        if !parser.done() {
-            return None;
-        }
-        name.map(|name| CatalogStatement::DescribeTable { name, extended })
+        let column = if parser.done() {
+            None
+        } else {
+            let column = parser.identifier()?.join(".");
+            if !parser.done() {
+                return None;
+            }
+            Some(column)
+        };
+        name.map(|name| CatalogStatement::DescribeTable {
+            name,
+            extended,
+            column,
+        })
     } else if {
         parser.position = 0;
         parser.keywords(&["SHOW", "VIEWS"])
@@ -1176,10 +1188,13 @@ pub(crate) fn show_create_table(
         .iter()
         .map(|field| {
             format!(
-                "{} {}{}",
+                "{} {}{}{}",
                 quote_if_needed(field.name()),
                 spark_sql_type(field.data_type(), simple),
-                if field.is_nullable() { "" } else { " NOT NULL" }
+                if field.is_nullable() { "" } else { " NOT NULL" },
+                crate::field_comment(field)
+                    .map(|comment| format!(" COMMENT '{}'", escape_single_quoted(&comment)))
+                    .unwrap_or_default()
             )
         })
         .collect::<Vec<_>>();
