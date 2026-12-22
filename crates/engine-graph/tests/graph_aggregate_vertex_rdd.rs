@@ -163,21 +163,24 @@ fn graph_from_partitioned_preserves_vertex_partition_count_in_rdd_outputs() {
     );
     let filtered = partitioned_graph.subgraph(|triplet| *triplet.edge_attr > 0, |_, _| true);
     assert_eq!(filtered.vertex_rdd().num_partitions(), Some(2));
-    assert!(filtered.vertex_rdd().routing_table().is_none());
+    assert_eq!(
+        filtered.vertex_rdd().routing_table(),
+        expected_routing.routing_table()
+    );
     let mask_target = Graph::from_edges(vec![Edge::new(1, 2, 0)], 0);
-    assert!(
+    assert_eq!(
         partitioned_graph
             .mask(&mask_target)
             .vertex_rdd()
-            .routing_table()
-            .is_none()
+            .routing_table(),
+        expected_routing.routing_table()
     );
-    assert!(
+    assert_eq!(
         partitioned_graph
             .group_edges(|left, _| left)
             .vertex_rdd()
-            .routing_table()
-            .is_none()
+            .routing_table(),
+        expected_routing.routing_table()
     );
     assert!(
         partitioned_graph

@@ -146,6 +146,10 @@ pub struct Graph<V, E> {
     /// Flat constructors and structural transforms that alter edge placement
     /// leave this unset.
     vertex_routing_table: Option<std::sync::Arc<VertexRoutingTable>>,
+    /// Edge partition ID for each entry in `edges`, in matching iteration
+    /// order. This preserves the local EdgeRDD layout without storing a
+    /// second copy of edge payloads.
+    edge_partition_ids: Option<std::sync::Arc<Vec<usize>>>,
 }
 
 impl<V: PartialEq, E: PartialEq> PartialEq for Graph<V, E> {
@@ -156,6 +160,7 @@ impl<V: PartialEq, E: PartialEq> PartialEq for Graph<V, E> {
             && cache_flag_value(&self.edges_cached) == cache_flag_value(&other.edges_cached)
             && self.vertex_num_partitions == other.vertex_num_partitions
             && self.vertex_routing_table == other.vertex_routing_table
+            && self.edge_partition_ids == other.edge_partition_ids
     }
 }
 
@@ -687,6 +692,7 @@ impl<V, E> Graph<V, E> {
             checkpoint_files: Default::default(),
             vertex_num_partitions: None,
             vertex_routing_table: None,
+            edge_partition_ids: None,
         }
     }
 
@@ -734,6 +740,7 @@ impl<V, E> Graph<V, E> {
             checkpoint_files: Default::default(),
             vertex_num_partitions: None,
             vertex_routing_table: None,
+            edge_partition_ids: None,
         }
     }
 
@@ -755,6 +762,14 @@ impl<V, E> Graph<V, E> {
             .iter()
             .flat_map(|partition| partition.edges().iter().cloned())
             .collect();
+        let edge_partition_ids = partitioned
+            .partitions()
+            .iter()
+            .enumerate()
+            .flat_map(|(partition_id, partition)| {
+                std::iter::repeat(partition_id).take(partition.edges().len())
+            })
+            .collect();
         let edge_rdd = EdgeRDD::from_partitioned(partitioned);
         let indexed_vertices = VertexRDD::from_partitioned(partitioned)
             .with_edges(&edge_rdd)
@@ -769,6 +784,7 @@ impl<V, E> Graph<V, E> {
             vertex_routing_table: indexed_vertices
                 .routing_table
                 .map(|table| std::sync::Arc::new((*table).clone())),
+            edge_partition_ids: Some(std::sync::Arc::new(edge_partition_ids)),
         }
     }
 
@@ -799,6 +815,7 @@ impl<V, E> Graph<V, E> {
             checkpoint_files: Default::default(),
             vertex_num_partitions: None,
             vertex_routing_table: None,
+            edge_partition_ids: None,
         })
     }
 
@@ -1054,6 +1071,7 @@ impl<V, E> Graph<V, E> {
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
             vertex_routing_table: self.vertex_routing_table.clone(),
+            edge_partition_ids: self.edge_partition_ids.clone(),
         }
     }
 
@@ -1078,6 +1096,7 @@ impl<V, E> Graph<V, E> {
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
             vertex_routing_table: self.vertex_routing_table.clone(),
+            edge_partition_ids: self.edge_partition_ids.clone(),
         }
     }
 
@@ -1099,6 +1118,7 @@ impl<V, E> Graph<V, E> {
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
             vertex_routing_table: self.vertex_routing_table.clone(),
+            edge_partition_ids: self.edge_partition_ids.clone(),
         }
     }
 
@@ -1121,6 +1141,7 @@ impl<V, E> Graph<V, E> {
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
             vertex_routing_table: self.vertex_routing_table.clone(),
+            edge_partition_ids: self.edge_partition_ids.clone(),
         }
     }
 
@@ -1162,6 +1183,7 @@ impl<V, E> Graph<V, E> {
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
             vertex_routing_table: self.vertex_routing_table.clone(),
+            edge_partition_ids: self.edge_partition_ids.clone(),
         }
     }
 
@@ -1262,24 +1284,48 @@ impl<V, E> Graph<V, E> {
         E: Clone,
         M: FnMut(E, E) -> E,
     {
-        let mut grouped = BTreeMap::<(VertexId, VertexId), E>::new();
-        for edge in &self.edges {
-            grouped
-                .entry((edge.src_id, edge.dst_id))
-                .and_modify(|current| *current = merge(current.clone(), edge.attr.clone()))
-                .or_insert_with(|| edge.attr.clone());
-        }
+        let (edges, edge_partition_ids) = if let Some(partition_ids) = &self.edge_partition_ids {
+            let mut grouped = BTreeMap::<(usize, VertexId, VertexId), E>::new();
+            for (edge, &partition_id) in self.edges.iter().zip(partition_ids.iter()) {
+                grouped
+                    .entry((partition_id, edge.src_id, edge.dst_id))
+                    .and_modify(|current| *current = merge(current.clone(), edge.attr.clone()))
+                    .or_insert_with(|| edge.attr.clone());
+            }
+            let mut output_partition_ids = Vec::with_capacity(grouped.len());
+            let edges = grouped
+                .into_iter()
+                .map(|((partition_id, src_id, dst_id), attr)| {
+                    output_partition_ids.push(partition_id);
+                    Edge::new(src_id, dst_id, attr)
+                })
+                .collect();
+            (edges, Some(std::sync::Arc::new(output_partition_ids)))
+        } else {
+            let mut grouped = BTreeMap::<(VertexId, VertexId), E>::new();
+            for edge in &self.edges {
+                grouped
+                    .entry((edge.src_id, edge.dst_id))
+                    .and_modify(|current| *current = merge(current.clone(), edge.attr.clone()))
+                    .or_insert_with(|| edge.attr.clone());
+            }
+            (
+                grouped
+                    .into_iter()
+                    .map(|((src_id, dst_id), attr)| Edge::new(src_id, dst_id, attr))
+                    .collect(),
+                None,
+            )
+        };
         Graph {
             vertices: self.vertices.clone(),
-            edges: grouped
-                .into_iter()
-                .map(|((src, dst), attr)| Edge::new(src, dst, attr))
-                .collect(),
+            edges,
             vertices_cached: std::sync::Arc::clone(&self.vertices_cached),
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
-            vertex_routing_table: None,
+            vertex_routing_table: self.vertex_routing_table.clone(),
+            edge_partition_ids,
         }
     }
 
@@ -1326,6 +1372,7 @@ impl<V, E> Graph<V, E> {
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
             vertex_routing_table: None,
+            edge_partition_ids: None,
         }
     }
 
@@ -1368,6 +1415,7 @@ impl<V, E> Graph<V, E> {
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
             vertex_routing_table: self.vertex_routing_table.clone(),
+            edge_partition_ids: self.edge_partition_ids.clone(),
         }
     }
 
@@ -1394,6 +1442,7 @@ impl<V, E> Graph<V, E> {
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
             vertex_routing_table: self.vertex_routing_table.clone(),
+            edge_partition_ids: self.edge_partition_ids.clone(),
         }
     }
 
@@ -1418,6 +1467,7 @@ impl<V, E> Graph<V, E> {
                 .vertex_routing_table
                 .as_ref()
                 .map(|table| std::sync::Arc::new(table.reversed())),
+            edge_partition_ids: self.edge_partition_ids.clone(),
         }
     }
 
@@ -1438,14 +1488,15 @@ impl<V, E> Graph<V, E> {
             .filter(|(id, attr)| vertex_predicate(**id, attr))
             .map(|(&id, attr)| (id, attr.clone()))
             .collect();
-        let edges = self
+        let selected_edges: Vec<_> = self
             .edges
             .iter()
-            .filter(|edge| {
+            .enumerate()
+            .filter_map(|(edge_index, edge)| {
                 let (Some(src_attr), Some(dst_attr)) =
                     (vertices.get(&edge.src_id), vertices.get(&edge.dst_id))
                 else {
-                    return false;
+                    return None;
                 };
                 edge_predicate(EdgeTriplet {
                     src_id: edge.src_id,
@@ -1454,9 +1505,18 @@ impl<V, E> Graph<V, E> {
                     dst_attr,
                     edge_attr: &edge.attr,
                 })
+                .then(|| (edge_index, edge.clone()))
             })
-            .cloned()
             .collect();
+        let edge_partition_ids = self.edge_partition_ids.as_ref().map(|partition_ids| {
+            std::sync::Arc::new(
+                selected_edges
+                    .iter()
+                    .map(|(edge_index, _)| partition_ids[*edge_index])
+                    .collect(),
+            )
+        });
+        let edges = selected_edges.into_iter().map(|(_, edge)| edge).collect();
         Self {
             vertices,
             edges,
@@ -1464,7 +1524,8 @@ impl<V, E> Graph<V, E> {
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
-            vertex_routing_table: None,
+            vertex_routing_table: self.vertex_routing_table.clone(),
+            edge_partition_ids,
         }
     }
 
@@ -1542,12 +1603,22 @@ impl<V, E> Graph<V, E> {
             .filter(|(id, _)| other_vertices.contains(*id))
             .map(|(&id, attr)| (id, attr.clone()))
             .collect();
-        let edges = self
+        let selected_edges: Vec<_> = self
             .edges
             .iter()
-            .filter(|edge| other_edges.contains(&(edge.src_id, edge.dst_id)))
-            .cloned()
+            .enumerate()
+            .filter(|(_, edge)| other_edges.contains(&(edge.src_id, edge.dst_id)))
+            .map(|(edge_index, edge)| (edge_index, edge.clone()))
             .collect();
+        let edge_partition_ids = self.edge_partition_ids.as_ref().map(|partition_ids| {
+            std::sync::Arc::new(
+                selected_edges
+                    .iter()
+                    .map(|(edge_index, _)| partition_ids[*edge_index])
+                    .collect(),
+            )
+        });
+        let edges = selected_edges.into_iter().map(|(_, edge)| edge).collect();
         Self {
             vertices,
             edges,
@@ -1555,7 +1626,8 @@ impl<V, E> Graph<V, E> {
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
-            vertex_routing_table: None,
+            vertex_routing_table: self.vertex_routing_table.clone(),
+            edge_partition_ids,
         }
     }
 
@@ -1769,6 +1841,7 @@ impl<V, E> Graph<V, E> {
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
             vertex_routing_table: self.vertex_routing_table.clone(),
+            edge_partition_ids: self.edge_partition_ids.clone(),
         })
     }
 
@@ -1877,6 +1950,7 @@ impl<V, E> Graph<V, E> {
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
             vertex_routing_table: self.vertex_routing_table.clone(),
+            edge_partition_ids: self.edge_partition_ids.clone(),
         })
     }
 
@@ -1932,6 +2006,7 @@ impl<V, E> Graph<V, E> {
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
             vertex_routing_table: self.vertex_routing_table.clone(),
+            edge_partition_ids: self.edge_partition_ids.clone(),
         })
     }
 
@@ -2037,6 +2112,7 @@ impl<V, E> Graph<V, E> {
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
             vertex_routing_table: self.vertex_routing_table.clone(),
+            edge_partition_ids: self.edge_partition_ids.clone(),
         })
     }
 
@@ -2090,6 +2166,7 @@ impl<V, E> Graph<V, E> {
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
             vertex_routing_table: self.vertex_routing_table.clone(),
+            edge_partition_ids: self.edge_partition_ids.clone(),
         })
     }
 
@@ -2231,6 +2308,7 @@ impl<V, E> Graph<V, E> {
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
             vertex_routing_table: self.vertex_routing_table.clone(),
+            edge_partition_ids: self.edge_partition_ids.clone(),
         })
     }
 
@@ -2291,6 +2369,7 @@ impl<V, E> Graph<V, E> {
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
             vertex_routing_table: self.vertex_routing_table.clone(),
+            edge_partition_ids: self.edge_partition_ids.clone(),
         })
     }
 
@@ -2340,6 +2419,7 @@ impl<V, E> Graph<V, E> {
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
             vertex_routing_table: self.vertex_routing_table.clone(),
+            edge_partition_ids: self.edge_partition_ids.clone(),
         }
     }
 
@@ -2547,6 +2627,7 @@ impl<V, E: Clone> Graph<V, E> {
             checkpoint_files: Default::default(),
             vertex_num_partitions: self.vertex_num_partitions,
             vertex_routing_table: self.vertex_routing_table.clone(),
+            edge_partition_ids: self.edge_partition_ids.clone(),
         }
     }
 }
@@ -3724,6 +3805,22 @@ impl<V, E> Graph<V, E> {
     where
         E: Clone,
     {
+        if self.vertex_num_partitions == Some(num_partitions) {
+            if let Some(partition_ids) = &self.edge_partition_ids {
+                if partition_ids.len() == self.edges.len()
+                    && partition_ids.iter().all(|&pid| pid < num_partitions)
+                {
+                    let mut partitions = vec![Vec::new(); num_partitions];
+                    for (edge, &partition_id) in self.edges.iter().zip(partition_ids.iter()) {
+                        partitions[partition_id].push(edge.clone());
+                    }
+                    return Ok(EdgeRDD {
+                        partitions,
+                        lineage: vec!["Graph.edgeRDD".to_string()],
+                    });
+                }
+            }
+        }
         EdgeRDD::from_graph(self, num_partitions)
     }
 }
