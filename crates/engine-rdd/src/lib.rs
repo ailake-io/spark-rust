@@ -5154,7 +5154,7 @@ impl DoubleStats {
     fn empty() -> Self {
         Self {
             count: 0,
-            mean: f64::NAN,
+            mean: 0.0,
             sum: 0.0,
             min: f64::INFINITY,
             max: f64::NEG_INFINITY,
