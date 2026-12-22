@@ -42,6 +42,8 @@ services:
     environment:
       <<: *env
       SPARK_RUST_CONNECT_ADDR: 0.0.0.0:15002
+      # Tables live on the shared volume so workers write where Connect reads.
+      SPARK_RUST_WAREHOUSE_DIR: /data/warehouse
       SPARK_RUST_MASTER: sr://master:7077
       SPARK_RUST_UC_URL: http://master:8080
       SPARK_RUST_UC_TOKEN: ${SPARK_RUST_TOKEN}

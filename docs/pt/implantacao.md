@@ -89,8 +89,11 @@ SPARK_RUST_TOKEN="$TOKEN" SPARK_RUST_SUBNET=10.250.16.0/24 \
 ## Kubernetes
 
 `deploy/k8s/spark-rust.yaml`: Deployment do master, StatefulSet de workers,
-Deployment do Connect, token vindo de um Secret, um volume ReadWriteMany
-`spark-rust-data` e uma NetworkPolicy que mantém as portas do cluster
+Deployment do Connect e seu Service `spark-rust-connect`, token vindo de um
+Secret, o volume ReadWriteMany `spark-rust-data` (20 Gi; ReadWriteOnce basta
+num nó só, como kind ou minikube) com o warehouse
+(`SPARK_RUST_WAREHOUSE_DIR=/data/warehouse`, compartilhado para os workers
+gravarem onde o Connect lê) e uma NetworkPolicy que mantém as portas do cluster
 privadas. Os workers drenam no SIGTERM (tarefas em execução terminam) antes de
 sair; escale com `kubectl scale statefulset spark-rust-worker --replicas N`.
 
@@ -98,11 +101,11 @@ O manifesto desativa as variáveis automáticas de Services para evitar colisão
 com `SPARK_RUST_MASTER_PORT`. Os workers anunciam seu IP de pod ao scheduler,
 evitando a corrida de publicação DNS durante o registro. O Service headless
 também publica nomes antes de `Ready`. Um initContainer espera a porta do
-scheduler antes de iniciar o worker. Provisione
-o Secret e o PVC antes de aplicar o manifesto. Para acesso local ao Connect:
+scheduler antes de iniciar o worker. Crie o Secret antes de aplicar o
+manifesto. Para acesso local ao Connect:
 
 ```bash
-kubectl port-forward deployment/spark-rust-connect 15002:15002
+kubectl port-forward svc/spark-rust-connect 15002:15002
 ```
 
 Use `sc://localhost:15002/;token=...` nesse túnel.

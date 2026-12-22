@@ -1,6 +1,18 @@
 # Minimal Kubernetes deployment: master + worker StatefulSet + Connect.
 # kubectl create secret generic spark-rust --from-literal=token=$(openssl rand -hex 24)
-# Workers need a shared ReadWriteMany volume (or object storage paths) for data.
+# Workers share the spark-rust-data volume below: it needs a ReadWriteMany
+# storage class (NFS, CephFS, EFS, ...) on multi-node clusters. On a single
+# node (kind, minikube) ReadWriteOnce works.
+# Clients: kubectl port-forward svc/spark-rust-connect 15002 and
+# sc://localhost:15002/;token=... (PySpark turns TLS on for a token with any
+# other host).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: spark-rust-data}
+spec:
+  accessModes: [ReadWriteMany]
+  resources: {requests: {storage: 20Gi}}
+---
 apiVersion: v1
 kind: Service
 metadata: {name: spark-rust-master}
@@ -98,6 +110,8 @@ spec:
           args: ["connect"]
           env:
             - {name: SPARK_RUST_CONNECT_ADDR, value: "0.0.0.0:15002"}
+            # Tables live on the shared volume so workers write where Connect reads.
+            - {name: SPARK_RUST_WAREHOUSE_DIR, value: /data/warehouse}
             - {name: SPARK_RUST_MASTER, value: "sr://spark-rust-master:7077"}
             - {name: SPARK_RUST_UC_URL, value: "http://spark-rust-master:8080"}
             - {name: SPARK_RUST_TOKEN, valueFrom: {secretKeyRef: {name: spark-rust, key: token}}}
@@ -105,6 +119,13 @@ spec:
           ports: [{containerPort: 15002}]
           volumeMounts: [{name: data, mountPath: /data}]
       volumes: [{name: data, persistentVolumeClaim: {claimName: spark-rust-data}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: spark-rust-connect}
+spec:
+  selector: {app: spark-rust-connect}
+  ports: [{name: connect, port: 15002}]
 ---
 # The cluster ports (7077, 50051-50052) have no authentication: only the
 # spark-rust pods may reach them. The UI/API (8080) and Connect (15002)
