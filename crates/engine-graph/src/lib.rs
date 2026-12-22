@@ -3013,6 +3013,32 @@ impl<E> EdgeRDD<E> {
         }
     }
 
+    /// Transform edge attributes while preserving endpoint IDs and local
+    /// partition placement, matching Spark `EdgeRDD.mapValues`.
+    pub fn map_values<F, M>(&self, mut map: F) -> EdgeRDD<M>
+    where
+        F: FnMut(&Edge<E>) -> M,
+    {
+        EdgeRDD {
+            partitions: self
+                .partitions
+                .iter()
+                .map(|partition| {
+                    partition
+                        .iter()
+                        .map(|edge| Edge::new(edge.src_id, edge.dst_id, map(edge)))
+                        .collect()
+                })
+                .collect(),
+            lineage: self
+                .lineage
+                .iter()
+                .cloned()
+                .chain(std::iter::once("mapValues".to_string()))
+                .collect(),
+        }
+    }
+
     /// Reverse the direction of every edge while retaining attributes and
     /// local partition placement, matching Spark `EdgeRDD.reverse`.
     pub fn reverse(&self) -> EdgeRDD<E>

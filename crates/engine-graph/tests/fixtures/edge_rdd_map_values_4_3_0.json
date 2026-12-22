@@ -1,0 +1,4 @@
+[{"case":"parallel_direction_self_and_extremes","input":[[-9223372036854775808,9223372036854775807,"extreme"],[1,2,"a"],[1,2,"parallel"],[2,1,"back"],[3,3,"self"]],"edges":[[-9223372036854775808,9223372036854775807,"EXTREME"],[1,2,"A"],[1,2,"PARALLEL"],[2,1,"BACK"],[3,3,"SELF"]],"partitions":3,"partitionEdges":[[[1,2,"A"]],[[1,2,"PARALLEL"],[2,1,"BACK"]],[[-9223372036854775808,9223372036854775807,"EXTREME"],[3,3,"SELF"]]]},
+{"case":"empty_four_partitions","input":[],"edges":[],"partitions":4,"partitionEdges":[[],[],[],[]]},
+{"case":"single_edge_one_partition","input":[[8,9,"only"]],"edges":[[8,9,"ONLY"]],"partitions":1,"partitionEdges":[[[8,9,"ONLY"]]]},
+{"case":"empty_two_partitions","input":[],"edges":[],"partitions":2,"partitionEdges":[[],[]]}]
