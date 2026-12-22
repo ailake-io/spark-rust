@@ -2560,6 +2560,7 @@ dependencies = [
  "cbc",
  "chrono",
  "chrono-tz",
+ "crc32fast",
  "datafusion",
  "datafusion-spark",
  "ecb",

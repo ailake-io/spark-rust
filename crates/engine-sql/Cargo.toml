@@ -42,6 +42,7 @@ aes = "=0.8.4"
 object_store = { version = "0.14", features = ["aws", "gcp", "azure"] }
 aes-gcm = "=0.10.3"
 getrandom = "=0.3.4"
+crc32fast = "1.5"
 cbc = { version = "=0.1.2", features = ["alloc"] }
 ecb = { version = "=0.1.2", features = ["alloc"] }
 sxd-document = "=0.3.2"

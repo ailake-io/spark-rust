@@ -136,3 +136,6 @@ As pendências deste relatório são o ponto de partida documentado; nenhuma ale
 - UDTF Python via DataFrame (`T(lit(3))`, expressões, `asTable()` com `partitionBy`/`withSinglePartition`/`orderBy`) e argumentos de expressão em SQL; kwargs em UDF Python no DataFrame (`f(col, b=lit(5))`, inclusive pandas_udf).
 - Argumento nomeado em SQL para UDF Python registrada (`f(id, c => 7)`, com lacunas de parâmetros com default) e nomes de coluna `f(id, c => 7)` em SQL e DataFrame.
 - `explain()` e `EXPLAIN [EXTENDED|FORMATTED|COST|CODEGEN]` com as seções do Spark (`== Parsed/Analyzed/Optimized Logical Plan ==`, `== Physical Plan ==`); o corpo do plano é o do DataFusion (ids `#N` e codegen da JVM não se aplicam).
+
+- Leitura: opções de seleção de arquivos (`pathGlobFilter`, `recursiveFileLookup`, `modifiedBefore/After`, `basePath`) e `mergeSchema` no Parquet local; texto com `schema` de uma coluna string (erros do Spark para outros tipos/colunas) e `lineSep`.
+- Escrita Parquet/CSV/JSON local: arquivos `part-NNNNN-<uuid>-c000.<codec>.<ext>` (`.c000` com ponto em partições), `compression` e `spark.sql.parquet.compression.codec` (padrão snappy, erro `CODEC_NOT_AVAILABLE`), sidecars `.crc` do Hadoop (inclusive `._SUCCESS.crc`) validados pelo próprio Spark na leitura.

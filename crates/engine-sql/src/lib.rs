@@ -11372,6 +11372,64 @@ impl ScalarUDFImpl for OwnedAliases {
 
 /// Renames `col=<stand_in>` directories below `root` to Spark's
 /// `col=__HIVE_DEFAULT_PARTITION__`, merging into an existing one (append).
+/// Data files below a write root (recursing into partition directories),
+/// skipping `_SUCCESS`, checksums and other hidden names.
+fn spark_output_files(root: &std::path::Path) -> std::collections::HashSet<std::path::PathBuf> {
+    let mut files = std::collections::HashSet::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('_') || name.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.insert(path);
+            }
+        }
+    }
+    files
+}
+
+/// Hadoop's local checksum sidecar `.<name>.crc`: `crc\0`, 512 bytes per
+/// checksum, then the big-endian CRC32 of each 512-byte chunk.
+fn write_hadoop_crc(file: &std::path::Path) -> Result<()> {
+    let data = std::fs::read(file)?;
+    let mut crc = b"crc\0".to_vec();
+    crc.extend_from_slice(&512_i32.to_be_bytes());
+    for chunk in data.chunks(512) {
+        crc.extend_from_slice(&crc32fast::hash(chunk).to_be_bytes());
+    }
+    let name = file
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    std::fs::write(file.with_file_name(format!(".{name}.crc")), crc)?;
+    Ok(())
+}
+
+fn uuid_v4_string() -> String {
+    let mut bytes = [0u8; 16];
+    let _ = getrandom::fill(&mut bytes);
+    let hex = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    format!(
+        "{}-{}-4{}-{:x}{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[13..16],
+        8 | (bytes[8] & 0x3),
+        &hex[17..20],
+        &hex[20..32]
+    )
+}
+
 fn rename_null_partitions(root: &std::path::Path, stand_in: &str) -> std::io::Result<()> {
     let Ok(entries) = std::fs::read_dir(root) else {
         return Ok(());
@@ -17689,6 +17747,8 @@ pub struct NativeSession {
     time_type_enabled: Arc<AtomicBool>,
     escaped_string_literals: Arc<AtomicBool>,
     pivot_max_values: Arc<AtomicUsize>,
+    /// `spark.sql.parquet.compression.codec` (Spark default snappy).
+    parquet_compression_codec: Arc<std::sync::RwLock<String>>,
     transpose_max_values: Arc<AtomicUsize>,
     legacy_size_of_null_config: Arc<AtomicBool>,
     legacy_size_of_null: Arc<AtomicBool>,
@@ -18997,6 +19057,7 @@ impl NativeSession {
             time_type_enabled,
             escaped_string_literals: Default::default(),
             pivot_max_values,
+            parquet_compression_codec: Arc::new(std::sync::RwLock::new("snappy".into())),
             transpose_max_values,
             legacy_size_of_null_config,
             legacy_size_of_null,
@@ -19265,6 +19326,9 @@ impl NativeSession {
             "spark.sql.pivotMaxValues" => {
                 Some(self.pivot_max_values.load(Ordering::Relaxed).to_string())
             }
+            "spark.sql.parquet.compression.codec" => {
+                self.parquet_compression_codec.read().ok().map(|codec| codec.clone())
+            }
             "spark.sql.transposeMaxValues" => Some(
                 self.transpose_max_values
                     .load(Ordering::Relaxed)
@@ -19474,6 +19538,21 @@ impl NativeSession {
             };
             self.timestamp_nanos_types_enabled
                 .store(enabled, Ordering::Relaxed);
+            return Ok(());
+        }
+        if key == "spark.sql.parquet.compression.codec" {
+            const CODECS: &[&str] = &[
+                "none", "uncompressed", "snappy", "gzip", "lzo", "brotli", "lz4", "lz4_raw", "zstd",
+            ];
+            let codec = value.to_ascii_lowercase();
+            if !CODECS.contains(&codec.as_str()) {
+                return Err(DataFusionError::Configuration(format!(
+                    "[INVALID_CONF_VALUE.OUT_OF_RANGE_OF_OPTIONS] The value '{value}' in the config \"{key}\" is invalid. It should be one of brotli, uncompressed, lzo, snappy, lz4_raw, none, zstd, lz4, gzip. SQLSTATE: 22022"
+                )));
+            }
+            if let Ok(mut current) = self.parquet_compression_codec.write() {
+                *current = codec;
+            }
             return Ok(());
         }
         if key == "spark.sql.pivotMaxValues" {
@@ -21907,6 +21986,94 @@ impl NativeQuery {
         sort_by: Vec<String>,
         csv_options: Option<CsvOptions>,
     ) -> Result<Vec<RecordBatch>> {
+        self.write_to_path_with_codec(format, path, partition_by, sort_by, csv_options, None)
+            .await
+    }
+
+    /// Like `write_to_path_with_options`, with Spark's Parquet `compression`
+    /// option (snappy when unset, as Spark). Local output files are named as
+    /// Spark names them: `part-00000-<uuid>-c000.snappy.parquet`.
+    pub async fn write_to_path_with_codec(
+        &self,
+        format: &str,
+        path: &str,
+        partition_by: Vec<String>,
+        sort_by: Vec<String>,
+        csv_options: Option<CsvOptions>,
+        compression: Option<&str>,
+    ) -> Result<Vec<RecordBatch>> {
+        let lower_format = format.to_ascii_lowercase();
+        let local_root = (!path.contains("://") || path.starts_with("file://"))
+            .then(|| std::path::PathBuf::from(path.strip_prefix("file://").unwrap_or(path)));
+        let existing = local_root
+            .as_deref()
+            .map(spark_output_files)
+            .unwrap_or_default();
+        let (parquet_codec, codec_suffix) = match compression
+            .unwrap_or("snappy")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "none" | "uncompressed" => ("uncompressed", ""),
+            "snappy" => ("snappy", ".snappy"),
+            "gzip" => ("gzip(6)", ".gz"),
+            "zstd" => ("zstd(3)", ".zstd"),
+            "lz4" => ("lz4", ".lz4hadoop"),
+            "lz4_raw" | "lz4raw" => ("lz4_raw", ".lz4raw"),
+            "brotli" => ("brotli(1)", ".br"),
+            other => {
+                return Err(DataFusionError::Plan(format!(
+                    "[CODEC_NOT_AVAILABLE.WITH_AVAILABLE_CODECS_SUGGESTION] The codec {other} is not available. Available codecs are brotli, uncompressed, lzo, snappy, lz4_raw, none, zstd, lz4, gzip. SQLSTATE: 56038"
+                )));
+            }
+        };
+        let written = self
+            .write_to_path_inner(format, path, partition_by, sort_by, csv_options, parquet_codec)
+            .await?;
+        if let Some(root) = local_root.filter(|root| root.is_dir()) {
+            let extension = match lower_format.as_str() {
+                "parquet" => format!("{codec_suffix}.parquet"),
+                "csv" => ".csv".to_string(),
+                "json" => ".json".to_string(),
+                _ => return Ok(written),
+            };
+            let job = uuid_v4_string();
+            let mut fresh = spark_output_files(&root)
+                .into_iter()
+                .filter(|file| !existing.contains(file))
+                .collect::<Vec<_>>();
+            fresh.sort();
+            for (index, file) in fresh.iter().enumerate() {
+                // Spark writes `<uuid>.c000` inside partition directories.
+                let separator = if file.parent() == Some(root.as_path()) { '-' } else { '.' };
+                let target = file.with_file_name(format!(
+                    "part-{index:05}-{job}{separator}c000{extension}"
+                ));
+                std::fs::rename(file, &target).map_err(|error| {
+                    DataFusionError::Execution(format!(
+                        "could not name output file {}: {error}",
+                        file.display()
+                    ))
+                })?;
+                write_hadoop_crc(&target)?;
+            }
+            let success = root.join("_SUCCESS");
+            if success.exists() {
+                write_hadoop_crc(&success)?;
+            }
+        }
+        Ok(written)
+    }
+
+    async fn write_to_path_inner(
+        &self,
+        format: &str,
+        path: &str,
+        partition_by: Vec<String>,
+        sort_by: Vec<String>,
+        csv_options: Option<CsvOptions>,
+        parquet_codec: &str,
+    ) -> Result<Vec<RecordBatch>> {
         let text_layout_supported = partition_by.is_empty() && sort_by.is_empty();
         // Spark writes NULL partition values to `col=__HIVE_DEFAULT_PARTITION__`;
         // DataFusion's writer rejects NULLs and that name, so local writes
@@ -21938,7 +22105,11 @@ impl NativeQuery {
             .with_partition_by(partition_by)
             .with_sort_by(sort_by);
         let written = match format.to_ascii_lowercase().as_str() {
-            "parquet" => frame.write_parquet(path, options, None).await,
+            "parquet" => {
+                let mut parquet = datafusion::config::TableParquetOptions::default();
+                parquet.global.compression = Some(parquet_codec.parse()?);
+                frame.write_parquet(path, options, Some(parquet)).await
+            }
             "csv" => {
                 let csv_options =
                     csv_options.unwrap_or_else(|| CsvOptions::default().with_has_header(false));

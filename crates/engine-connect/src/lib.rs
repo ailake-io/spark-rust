@@ -23,6 +23,7 @@ mod local_relation_cache;
 mod python_cogroup_map;
 mod python_group_map;
 mod python_map_partitions;
+mod file_selection;
 mod python_udf;
 mod rdd_accumulator_updates;
 mod spark_builtin_functions;
@@ -6867,13 +6868,31 @@ impl ConnectSession {
                     .await?;
             }
         } else if format != "orc" {
+            // The write option wins over spark.sql.parquet.compression.codec.
+            let compression: Option<String> = (format == "parquet")
+                .then(|| {
+                    write
+                        .options
+                        .iter()
+                        .find(|(key, _)| {
+                            key.eq_ignore_ascii_case("compression")
+                                || key.eq_ignore_ascii_case("parquet.compression")
+                        })
+                        .map(|(_, value)| value.clone())
+                        .or_else(|| {
+                            self.sql
+                                .get_spark_config("spark.sql.parquet.compression.codec")
+                        })
+                })
+                .flatten();
             query
-                .write_to_path_with_options(
+                .write_to_path_with_codec(
                     &format,
                     local_path,
                     write.partitioning_columns.clone(),
                     write.sort_column_names.clone(),
                     csv_options,
+                    compression.as_deref(),
                 )
                 .await?;
         }
@@ -7553,6 +7572,87 @@ impl ConnectSession {
         Ok(self.sql.read_batches(schema, vec![batches])?)
     }
 
+
+    /// Files chosen by the file-selection options, read one by one with
+    /// their `k=v` directory values as columns (typed as Spark infers
+    /// partition values), then unioned by name.
+    async fn read_selected_files(
+        &self,
+        format_name: &str,
+        files: Vec<file_selection::SelectedFile>,
+        schema: Option<SchemaRef>,
+    ) -> Result<NativeQuery, ConnectError> {
+        if files.is_empty() {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "[UNABLE_TO_INFER_SCHEMA] Unable to infer schema for {format_name}. It must be specified manually. SQLSTATE: 42KD9"
+            )));
+        }
+        let mut columns: Vec<String> = Vec::new();
+        for file in &files {
+            for (key, _) in &file.partitions {
+                if !columns.contains(key) {
+                    columns.push(key.clone());
+                }
+            }
+        }
+        let types = columns
+            .iter()
+            .map(|column| {
+                if let Some(field) = schema.as_ref().and_then(|s| s.field_with_name(column).ok()) {
+                    return field.data_type().clone();
+                }
+                let values = files
+                    .iter()
+                    .flat_map(|file| file.partitions.iter())
+                    .filter(|(key, _)| key == column)
+                    .filter_map(|(_, value)| value.as_deref())
+                    .collect::<Vec<_>>();
+                if values.iter().all(|v| v.parse::<i32>().is_ok()) {
+                    ArrowDataType::Int32
+                } else if values.iter().all(|v| v.parse::<i64>().is_ok()) {
+                    ArrowDataType::Int64
+                } else if values.iter().all(|v| v.parse::<f64>().is_ok()) {
+                    ArrowDataType::Float64
+                } else {
+                    ArrowDataType::Utf8
+                }
+            })
+            .collect::<Vec<_>>();
+        let file_schema = schema.map(|schema| {
+            Arc::new(Schema::new(
+                schema
+                    .fields()
+                    .iter()
+                    .filter(|field| !columns.contains(field.name()))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            ))
+        });
+        let mut result: Option<NativeQuery> = None;
+        for file in files {
+            let mut query = self
+                .sql
+                .read_parquet_with_schema(&file.path, file_schema.clone())
+                .await?;
+            for (column, data_type) in columns.iter().zip(&types) {
+                let value = file
+                    .partitions
+                    .iter()
+                    .find(|(key, _)| key == column)
+                    .and_then(|(_, value)| value.clone());
+                let value = Expr::Cast(datafusion::logical_expr::Cast::new(
+                    Box::new(lit(ScalarValue::Utf8(value))),
+                    data_type.clone(),
+                ));
+                query = query.with_column(column, value)?;
+            }
+            result = Some(match result {
+                None => query,
+                Some(previous) => previous.union_by_name(&query)?,
+            });
+        }
+        Ok(result.expect("at least one file"))
+    }
     async fn read_data_source(
         &self,
         format: &str,
@@ -7633,13 +7733,26 @@ impl ConnectSession {
                     .iter()
                     .map(|(key, value)| (key.to_ascii_lowercase(), value.as_str()))
                     .collect::<HashMap<_, _>>();
-                if !without_foreign_options("parquet", &lowered).is_empty() {
-                    return Err(ConnectError::UnsupportedPlan(
-                        "native Parquet reader options are not implemented yet".into(),
-                    ));
+                let unsupported = without_foreign_options("parquet", &lowered)
+                    .into_keys()
+                    .filter(|key| {
+                        key != "mergeschema"
+                            && !file_selection::FILE_SELECTION_OPTIONS.contains(&key.as_str())
+                    })
+                    .collect::<Vec<_>>();
+                if !unsupported.is_empty() {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "native Parquet reader does not yet support options: {}",
+                        unsupported.join(", ")
+                    )));
                 }
                 let schema = schema.map(parse_spark_schema).transpose()?;
-                Ok(self.sql.read_parquet_with_schema(path, schema).await?)
+                match file_selection::select_files(path, &lowered)
+                    .map_err(ConnectError::UnsupportedPlan)?
+                {
+                    None => Ok(self.sql.read_parquet_with_schema(path, schema).await?),
+                    Some(files) => self.read_selected_files("Parquet", files, schema).await,
+                }
             }
             "avro" => {
                 if !options.is_empty() {
@@ -7739,19 +7852,36 @@ impl ConnectSession {
                 Ok(self.sql.read_arrow(path).await?)
             }
             "text" => {
-                if schema.is_some() {
-                    return Err(ConnectError::UnsupportedPlan(
-                        "native text reader uses the Spark value: STRING schema and does not accept an explicit schema yet".into(),
-                    ));
-                }
+                // An explicit schema renames the single string column.
+                let column = match schema.map(parse_spark_schema).transpose()? {
+                    None => None,
+                    Some(schema) => {
+                        if schema.fields().len() != 1 {
+                            return Err(ConnectError::UnsupportedPlan(format!(
+                                "[TEXT_DATA_SOURCE_SUPPORTS_ONLY_A_SINGLE_COLUMN] Text data source supports only a single column, and you have {} columns. SQLSTATE: 42K0B",
+                                schema.fields().len()
+                            )));
+                        }
+                        let field = schema.field(0);
+                        if !matches!(field.data_type(), ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View) {
+                            return Err(ConnectError::UnsupportedPlan(format!(
+                                "[UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE] The Text datasource doesn't support the column `{}` of the type \"{}\". SQLSTATE: 0A000",
+                                field.name(),
+                                spark_simple_string(field.data_type()).unwrap_or_default().to_ascii_uppercase()
+                            )));
+                        }
+                        Some(field.name().clone())
+                    }
+                };
                 let options = options
                     .iter()
                     .map(|(key, value)| (key.to_ascii_lowercase(), value.as_str()))
                     .collect::<HashMap<_, _>>();
                 let wholetext = option_bool(&options, "wholetext")?.unwrap_or(false);
+                let line_sep = options.get("linesep").copied().filter(|_| !wholetext);
                 let unsupported = options
                     .keys()
-                    .filter(|key| key.as_str() != "wholetext")
+                    .filter(|key| !matches!(key.as_str(), "wholetext" | "linesep"))
                     .cloned()
                     .collect::<Vec<_>>();
                 if !unsupported.is_empty() {
@@ -7760,12 +7890,38 @@ impl ConnectSession {
                         unsupported.join(", ")
                     )));
                 }
-                if engine_sql::is_object_store_path(path) {
-                    return Ok(self.sql.read_text_remote(path, wholetext).await?);
+                let whole = wholetext || line_sep.is_some();
+                let mut query = if engine_sql::is_object_store_path(path) {
+                    self.sql.read_text_remote(path, whole).await?
+                } else {
+                    self.sql
+                        .read_text_with_wholetext(path, whole)
+                        .map_err(ConnectError::Sql)?
+                };
+                if let Some(separator) = line_sep {
+                    // Each file split on the separator; a trailing one ends
+                    // the last line instead of starting an empty one.
+                    use std::sync::atomic::{AtomicUsize, Ordering};
+                    static TEXT_VIEW: AtomicUsize = AtomicUsize::new(0);
+                    let view = format!(
+                        "__spark_text_linesep_{}",
+                        TEXT_VIEW.fetch_add(1, Ordering::Relaxed)
+                    );
+                    self.sql.register_view(&view, &query, true)?;
+                    let sep = format!("'{}'", separator.replace('\'', "''"));
+                    query = self
+                        .sql
+                        .sql(&format!(
+                            "SELECT CAST(unnest(string_to_array(CASE WHEN ends_with(value, {sep}) THEN substr(value, 1, length(value) - length({sep})) ELSE value END, {sep})) AS STRING) AS value FROM {view} WHERE value <> ''"
+                        ))
+                        .await?;
                 }
-                self.sql
-                    .read_text_with_wholetext(path, wholetext)
-                    .map_err(ConnectError::Sql)
+                match column {
+                    Some(name) if name != "value" => {
+                        Ok(query.with_column_renamed("value", &name)?)
+                    }
+                    _ => Ok(query),
+                }
             }
             _ => Err(ConnectError::UnsupportedPlan(format!(
                 "native data source format {format} is not supported"
