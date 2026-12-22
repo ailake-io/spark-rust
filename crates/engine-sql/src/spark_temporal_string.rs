@@ -759,9 +759,11 @@ impl ScalarUDFImpl for SparkTimeToTimestamp {
             }
         };
         let convert = |value: &ScalarValue| {
-            micros_of_day(value).and_then(|micros| {
-                to_utc(midnight + chrono::Duration::microseconds(micros))
-            })
+            micros_of_day(value)
+                .filter(|micros| (0..86_400_000_000).contains(micros))
+                .and_then(|micros| {
+                    to_utc(midnight.checked_add_signed(chrono::Duration::microseconds(micros))?)
+                })
         };
         let timezone = Some(Arc::from(self.timezone.as_str()));
         match &args.args[0] {
