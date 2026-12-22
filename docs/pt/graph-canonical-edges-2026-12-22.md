@@ -13,3 +13,6 @@ GraphX documenta que a função de merge deve ser comutativa e associativa. O Ru
 O diferencial focal passou **1/1 teste**. A suíte completa de `engine-graph` passou **58/58 testes**, sem falhas ou ignorados. `cargo fmt -p engine-graph -- --check` e `git diff --check` passaram.
 
 Script Scala e fixture versionada: `crates/engine-graph/tests/reference/CanonicalEdgesReference.scala` e `crates/engine-graph/tests/fixtures/canonical_edges_4_3_0.json`. Saída e logs do Spark: `target/project_audit/2026-12-22-graph-canonical-edges/`.
+## Complemento: ciclo de cache
+
+Spark 4.3.0 mantém o cache da origem e retorna as novas coleções de vértices e arestas cacheadas. O lifecycle foi medido e implementado localmente; veja [`graph-structural-cache-lifecycle-2026-12-22.md`](graph-structural-cache-lifecycle-2026-12-22.md).

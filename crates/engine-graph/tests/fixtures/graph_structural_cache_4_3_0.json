@@ -1,0 +1,13 @@
+{
+  "group_source": [false, true],
+  "group_result": [false, false],
+  "group_after_result_cache_source": [true, true],
+  "group_after_result_cache_result": [true, true],
+  "group_after_result_unpersist_vertices_source": [false, true],
+  "subgraph_source": [true, true],
+  "subgraph_result": [false, false],
+  "remove_self_source": [true, true],
+  "remove_self_result": [false, false],
+  "canonical_source": [false, true],
+  "canonical_result": [true, true]
+}

@@ -13,3 +13,6 @@ O contrato e a implementação estão em [`GraphOps.removeSelfEdges` no Spark 4.
 O diferencial focal passou **1/1 teste**. A suíte completa de `engine-graph` passou **57/57 testes**, sem falhas ou ignorados. `cargo fmt -p engine-graph -- --check` e `git diff --check` passaram.
 
 Script Scala e fixture versionada: `crates/engine-graph/tests/reference/RemoveSelfEdgesReference.scala` e `crates/engine-graph/tests/fixtures/remove_self_edges_4_3_0.json`. Saída e logs do Spark: `target/project_audit/2026-12-22-graph-remove-self-edges/`.
+## Complemento: ciclo de cache
+
+Como `removeSelfEdges` delega a `subgraph`, Spark 4.3.0 cacheia as coleções da origem e retorna vértices/arestas de saída sem cache. A verificação está em [`graph-structural-cache-lifecycle-2026-12-22.md`](graph-structural-cache-lifecycle-2026-12-22.md).

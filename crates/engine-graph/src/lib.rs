@@ -1209,7 +1209,7 @@ impl<V, E> Graph<V, E> {
                 .into_iter()
                 .map(|((src, dst), attr)| Edge::new(src, dst, attr))
                 .collect(),
-            vertices_cached: cache_flag(false),
+            vertices_cached: std::sync::Arc::clone(&self.vertices_cached),
             edges_cached: cache_flag(false),
             checkpoint_files: Default::default(),
         }
@@ -1253,8 +1253,8 @@ impl<V, E> Graph<V, E> {
                 .into_iter()
                 .map(|((src, dst), attr)| Edge::new(src, dst, attr))
                 .collect(),
-            vertices_cached: cache_flag(false),
-            edges_cached: cache_flag(false),
+            vertices_cached: cache_flag(true),
+            edges_cached: cache_flag(true),
             checkpoint_files: Default::default(),
         }
     }
@@ -1352,6 +1352,7 @@ impl<V, E> Graph<V, E> {
         EF: for<'a> FnMut(EdgeTriplet<'a, V, E>) -> bool,
         VF: FnMut(VertexId, &V) -> bool,
     {
+        set_cache_flag(&self.vertices_cached, true);
         let vertices: BTreeMap<_, _> = self
             .vertices
             .iter()

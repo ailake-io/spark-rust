@@ -13,3 +13,6 @@ GraphX documenta que o grafo deve passar por `partitionBy` e que a função de m
 O diferencial focal passou **1/1 teste**. A suíte completa de `engine-graph` passou **53/53 testes**, sem falhas ou ignorados. `cargo fmt -p engine-graph -- --check` e `git diff --check` passaram.
 
 O script Scala e a fixture versionada estão em `crates/engine-graph/tests/reference/GroupEdgesReference.scala` e `crates/engine-graph/tests/fixtures/group_edges_4_3_0.json`. Saída, log do Spark e cópia de execução ficam em `target/project_audit/2026-12-22-graph-group-edges/`.
+## Complemento: ciclo de cache
+
+O oracle adicional confirmou que `groupEdges` compartilha com a origem o RDD de vértices, enquanto o EdgeRDD do resultado começa sem cache. `cache()` e `unpersistVertices()` no resultado alteram o estado de vértices também observado na origem. Detalhes e os 11 estados medidos: [`graph-structural-cache-lifecycle-2026-12-22.md`](graph-structural-cache-lifecycle-2026-12-22.md).
