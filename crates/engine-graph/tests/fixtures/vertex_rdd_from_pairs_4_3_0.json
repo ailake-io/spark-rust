@@ -1,0 +1,6 @@
+[{"case":"duplicates_and_long_extremes","input":[[-9223372036854775808,-1],[1,10],[1,11],[2,20],[9223372036854775807,99]],"vertices":[[-9223372036854775808,-1],[1,10],[2,20],[9223372036854775807,99]],"partitions":3,"hashPartitions":3},
+{"case":"empty_three_partitions","input":[],"vertices":[],"partitions":3,"hashPartitions":3},
+{"case":"empty_one_partition","input":[],"vertices":[],"partitions":1,"hashPartitions":1},
+{"case":"single_partition","input":[[8,80],[9,90]],"vertices":[[8,80],[9,90]],"partitions":1,"hashPartitions":1},
+{"case":"duplicates_reversed","input":[[7,71],[7,72],[7,73]],"vertices":[[7,71]],"partitions":1,"hashPartitions":1},
+{"case":"zero_partitions","input":[[1,1]],"exceptionClass":"IllegalArgumentException","message":"Positive number of partitions required"}]

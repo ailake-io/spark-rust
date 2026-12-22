@@ -448,6 +448,7 @@ pub enum GraphError {
         left_partitions: usize,
         right_partitions: usize,
     },
+    InvalidVertexRddPartitionCount,
     VertexRddReindexFailed,
     Persistence(String),
 }
@@ -520,6 +521,9 @@ impl fmt::Display for GraphError {
                 f,
                 "Can't zip RDDs with unequal numbers of partitions: List({left_partitions}, {right_partitions})"
             ),
+            Self::InvalidVertexRddPartitionCount => {
+                write!(f, "Positive number of partitions required")
+            }
             Self::VertexRddReindexFailed => write!(f, "requirement failed"),
             Self::Persistence(detail) => write!(f, "graph checkpoint failed: {detail}"),
         }
@@ -2364,6 +2368,30 @@ impl<V> VertexRDD<V> {
             None,
             vec!["VertexRDD".to_string()],
         )
+    }
+
+    /// Construct a local VertexRDD from key-value pairs using Spark's
+    /// `HashPartitioner` count. Duplicate IDs keep the first occurrence in
+    /// iterator order; Spark's duplicate winner is unspecified. `num_partitions`
+    /// must be a positive Spark Int.
+    pub fn from_pairs<I>(vertices: I, num_partitions: usize) -> Result<Self, GraphError>
+    where
+        V: Clone + 'static,
+        I: IntoIterator<Item = (VertexId, V)>,
+    {
+        if num_partitions == 0 || num_partitions > i32::MAX as usize {
+            return Err(GraphError::InvalidVertexRddPartitionCount);
+        }
+        let mut indexed = BTreeMap::new();
+        for (id, value) in vertices {
+            indexed.entry(id).or_insert(value);
+        }
+        let shared = std::rc::Rc::new(indexed);
+        Ok(Self::from_thunk(
+            std::rc::Rc::new(move || (*shared).clone()),
+            Some(num_partitions),
+            vec!["VertexRDD".to_string()],
+        ))
     }
 
     /// Merge a partitioned graph's vertex replicas (first replica wins;
