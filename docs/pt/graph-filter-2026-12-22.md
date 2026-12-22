@@ -17,3 +17,6 @@ A implementação em Spark está em [`GraphOps.filter`](https://raw.githubuserco
 O diferencial focal passou **1/1 teste**. A suíte completa de `engine-graph` passou **56/56 testes**, sem falhas ou ignorados. `cargo fmt -p engine-graph -- --check` e `git diff --check` passaram.
 
 Script Scala e fixture versionada: `crates/engine-graph/tests/reference/GraphFilterReference.scala` e `crates/engine-graph/tests/fixtures/graph_filter_4_3_0.json`. Saída e logs do Spark: `target/project_audit/2026-12-22-graph-filter/`.
+## Complemento: ciclo de cache
+
+`filter` cacheia os vértices da entrada passada a `subgraph`, preserva o estado de cache das arestas dessa entrada e retorna coleções finais sem cache via `mask`. Isso também foi medido quando as arestas já estavam sem cache. Veja [`graph-transform-cache-lifecycle-2026-12-22.md`](graph-transform-cache-lifecycle-2026-12-22.md).

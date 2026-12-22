@@ -15,3 +15,6 @@ Para o oráculo, ambos os grafos foram normalizados com `RandomVertexCut` e duas
 O diferencial focal passou **1/1 teste**. A suíte completa de `engine-graph` passou **52/52 testes**, sem falhas ou ignorados. `cargo fmt -p engine-graph -- --check` também passou.
 
 O script Scala e a fixture versionada estão em `crates/engine-graph/tests/reference/GraphMaskReference.scala` e `crates/engine-graph/tests/fixtures/graph_mask_4_3_0.json`. Saída, log do Spark e cópia de execução ficam em `target/project_audit/2026-12-22-graph-mask/`.
+## Complemento: ciclo de cache
+
+`mask` cria coleções novas sem cache e não compartilha flags com a origem nem com o grafo de máscara. Veja o diferencial de aliases em [`graph-transform-cache-lifecycle-2026-12-22.md`](graph-transform-cache-lifecycle-2026-12-22.md).

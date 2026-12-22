@@ -21,4 +21,4 @@ O diferencial focal passou **1/1 teste**. A suíte completa de `engine-graph` pa
 Script Scala e fixture versionada: `crates/engine-graph/tests/reference/SubgraphReference.scala` e `crates/engine-graph/tests/fixtures/subgraph_4_3_0.json`. Saída e logs do Spark: `target/project_audit/2026-12-22-graph-subgraph/`.
 ## Complemento: ciclo de cache
 
-A consulta adicional do StorageLevel confirmou que a chamada cacheia vértices e arestas da origem, enquanto as novas coleções do resultado começam sem cache. Veja os estados e limites em [`graph-structural-cache-lifecycle-2026-12-22.md`](graph-structural-cache-lifecycle-2026-12-22.md).
+A consulta adicional do StorageLevel confirmou que a chamada cacheia os vértices da origem e preserva o estado anterior das arestas; as novas coleções do resultado começam sem cache. A amostra inicial tinha arestas já cacheadas por `Graph.fromEdges`; a entrada sem cache também foi testada. Veja os estados e limites em [`graph-structural-cache-lifecycle-2026-12-22.md`](graph-structural-cache-lifecycle-2026-12-22.md).

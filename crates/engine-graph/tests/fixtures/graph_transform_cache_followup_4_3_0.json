@@ -1,0 +1,22 @@
+{
+  "reverse_source": [false, true],
+  "reverse_result": [false, false],
+  "reverse_after_result_cache_source": [false, true],
+  "reverse_after_result_cache_result": [true, true],
+  "reverse_after_result_unpersist_vertices_source": [false, true],
+  "mask_source": [false, true],
+  "mask_other": [false, false],
+  "mask_result": [false, false],
+  "mask_after_result_cache_source": [false, true],
+  "mask_after_result_cache_other": [false, false],
+  "mask_after_result_cache_result": [true, true],
+  "mask_after_result_unpersist_vertices_source": [false, true],
+  "mask_after_result_unpersist_vertices_other": [false, false],
+  "filter_source": [true, true],
+  "filter_result": [false, false],
+  "filter_uncached_edges_before": [false, false],
+  "filter_uncached_edges_after_source": [true, false],
+  "filter_uncached_edges_result": [false, false],
+  "subgraph_uncached_edges_source": [true, false],
+  "subgraph_uncached_edges_result": [false, false]
+}

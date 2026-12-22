@@ -17,7 +17,7 @@ Comparei `subgraph`, `removeSelfEdges`, `groupEdges` e `convertToCanonicalEdges`
 | `convertToCanonicalEdges`, origem | não | sim |
 | `convertToCanonicalEdges`, resultado | sim | sim |
 
-O caminho de `groupEdges` compartilha o RDD de vértices com o resultado, mas cria uma coleção de arestas nova e inicialmente não cacheada. `subgraph` (e `removeSelfEdges`, que delega a ele) cacheia as coleções da origem e retorna um grafo com coleções novas, inicialmente não cacheadas. `convertToCanonicalEdges` cria e cacheia ambas as coleções do resultado sem mudar o estado da origem.
+O caminho de `groupEdges` compartilha o RDD de vértices com o resultado, mas cria uma coleção de arestas nova e inicialmente não cacheada. `subgraph` (e `removeSelfEdges`, que delega a ele) cacheia os vértices da origem, preserva o estado anterior das arestas e retorna um grafo com coleções novas, inicialmente não cacheadas. No caso testado, as arestas já estavam cacheadas por `Graph.fromEdges`; veja a verificação com entrada de arestas sem cache em [`graph-transform-cache-lifecycle-2026-12-22.md`](graph-transform-cache-lifecycle-2026-12-22.md). `convertToCanonicalEdges` cria e cacheia ambas as coleções do resultado sem mudar o estado da origem.
 
 ## Implementação e validação
 

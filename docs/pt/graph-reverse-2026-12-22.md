@@ -13,3 +13,6 @@ A validação compara a multiconjunto de arestas, sem exigir ordem global do RDD
 O teste focal passou **1/1**; a suíte completa de `engine-graph` passou **66/66 testes**, sem falhas ou ignorados. `cargo fmt -p engine-graph -- --check` e `git diff --check` passaram.
 
 Referência e fixture permanentes: `crates/engine-graph/tests/reference/GraphReverseReference.scala` e `crates/engine-graph/tests/fixtures/graph_reverse_4_3_0.json`. Saída e logs estão em `target/project_audit/2026-12-22-graph-reverse/`.
+## Complemento: ciclo de cache
+
+`reverse` retorna coleções com flags novas, inicialmente sem cache; `cache()` e `unpersistVertices()` no resultado não afetam a origem. Detalhes: [`graph-transform-cache-lifecycle-2026-12-22.md`](graph-transform-cache-lifecycle-2026-12-22.md).
