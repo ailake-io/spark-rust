@@ -489,6 +489,48 @@ impl fmt::Display for GraphError {
 impl std::error::Error for GraphError {}
 
 impl<V, E> Graph<V, E> {
+    /// Constructs a graph from edges, assigning `default_vertex_attr` to each
+    /// distinct endpoint. Parallel edges and their input order are retained.
+    /// An empty edge list produces a graph without vertices.
+    pub fn from_edges(edges: Vec<Edge<E>>, default_vertex_attr: V) -> Self
+    where
+        V: Clone,
+    {
+        Self::from_vertices_and_edges([], edges, default_vertex_attr)
+    }
+
+    /// Constructs a graph from explicit vertices and edges. Explicit isolated
+    /// vertices are retained, and missing edge endpoints receive the default
+    /// attribute. If an ID occurs more than once in `vertices`, the first
+    /// value is kept deterministically; Spark documents duplicate selection
+    /// as arbitrary.
+    pub fn from_vertices_and_edges(
+        vertices: impl IntoIterator<Item = (VertexId, V)>,
+        edges: Vec<Edge<E>>,
+        default_vertex_attr: V,
+    ) -> Self
+    where
+        V: Clone,
+    {
+        let mut vertex_map = BTreeMap::new();
+        for (id, attr) in vertices {
+            vertex_map.entry(id).or_insert(attr);
+        }
+        for edge in &edges {
+            vertex_map
+                .entry(edge.src_id)
+                .or_insert_with(|| default_vertex_attr.clone());
+            vertex_map
+                .entry(edge.dst_id)
+                .or_insert_with(|| default_vertex_attr.clone());
+        }
+        Self {
+            vertices: vertex_map,
+            edges,
+            cached: false,
+        }
+    }
+
     /// Constructs a graph. Vertex identifiers must be unique, and every edge
     /// endpoint must be present in `vertices`.
     pub fn try_new(
