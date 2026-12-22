@@ -2549,27 +2549,56 @@ where
     where
         T: Eq + std::hash::Hash,
     {
+        self.distinct_with_partitions(self.partition_count)
+            .expect("the existing partition count is valid")
+    }
+
+    /// Remove duplicatas e redistribui os valores em uma contagem explícita
+    /// de partições, como o argumento opcional `numPartitions` de PySpark.
+    pub fn distinct_with_partitions(&self, partition_count: usize) -> Result<Self, RddError>
+    where
+        T: Eq + std::hash::Hash,
+    {
+        HashPartitioner::new(partition_count)?;
         let parent = self.clone();
-        Self {
-            partition_count: self.partition_count,
+        let materialized = Arc::new(Mutex::<Option<Result<Vec<Vec<T>>, RddError>>>::new(None));
+        Ok(Self {
+            partition_count,
             cache_clear: None,
             metadata: RddMetadata::new(),
             compute: Arc::new(move |requested| {
-                let mut seen = HashSet::new();
-                let mut unique = Vec::new();
-                for partition in 0..parent.partition_count {
-                    for value in parent.compute_partition(partition)? {
-                        if seen.insert(value.clone()) {
-                            unique.push(value);
+                let mut cache = materialized.lock().map_err(|_| RddError::CachePoisoned)?;
+                if cache.is_none() {
+                    let mut partitions = vec![Vec::new(); partition_count];
+                    let mut seen = HashSet::new();
+                    let mut result = Ok(());
+                    'source: for partition in 0..parent.partition_count {
+                        match parent.compute_partition(partition) {
+                            Ok(values) => {
+                                for value in values {
+                                    if seen.insert(value.clone()) {
+                                        let target = partition_index(&value, partition_count);
+                                        partitions[target].push(value);
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                result = Err(error);
+                                break 'source;
+                            }
                         }
                     }
+                    *cache = Some(result.map(|()| partitions));
                 }
-                Ok(unique
-                    .into_iter()
-                    .filter(|value| partition_index(value, parent.partition_count) == requested)
-                    .collect())
+                match cache.as_ref().expect("distinct result is materialized") {
+                    Ok(partitions) => partitions
+                        .get(requested)
+                        .cloned()
+                        .ok_or(RddError::PartitionOutOfBounds(requested)),
+                    Err(error) => Err(error.clone()),
+                }
             }),
-        }
+        })
     }
 
     /// Retorna os valores presentes nos dois RDDs, removendo duplicatas.
