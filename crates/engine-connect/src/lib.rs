@@ -12291,7 +12291,12 @@ fn lateral_right_is_independent_leaf(relation: &proto::Relation) -> bool {
     match relation.rel_type.as_ref() {
         Some(proto::relation::RelType::Read(_))
         | Some(proto::relation::RelType::LocalRelation(_))
+        | Some(proto::relation::RelType::CachedLocalRelation(_))
         | Some(proto::relation::RelType::Range(_)) => true,
+        Some(proto::relation::RelType::ToDf(to_df)) => to_df
+            .input
+            .as_deref()
+            .is_some_and(lateral_right_is_independent_leaf),
         Some(proto::relation::RelType::SubqueryAlias(alias)) => alias
             .input
             .as_deref()
@@ -12336,6 +12341,21 @@ async fn execute_correlated_lateral_join(
         })?;
     let left_query = session.plan_relation(left_relation).await?;
     let left_schema = left_query.arrow_schema();
+    let mut right_names = std::collections::HashSet::new();
+    lateral_right_names(session, right_relation, &mut right_names).await;
+    let outer = LateralOuter {
+        plan_id: left_plan_id,
+        alias: match left_relation.rel_type.as_ref() {
+            Some(proto::relation::RelType::SubqueryAlias(alias)) => Some(alias.alias.clone()),
+            _ => None,
+        },
+        left_names: left_schema
+            .fields()
+            .iter()
+            .map(|field| field.name().to_ascii_lowercase())
+            .collect(),
+        right_names,
+    };
     let left_batches = left_query.collect().await.map_err(ConnectError::Sql)?;
     let left_batch = if left_batches.is_empty() {
         RecordBatch::new_empty(Arc::clone(&left_schema))
@@ -12377,12 +12397,12 @@ async fn execute_correlated_lateral_join(
             .collect::<Vec<_>>();
         let null_left = RecordBatch::try_new(Arc::clone(&left_schema), null_columns)?;
         let mut right = base_right;
-        bind_lateral_outer_references(&mut right, left_plan_id, &null_left, 0)?;
+        bind_lateral_outer_references(&mut right, &outer, &null_left, 0)?;
         right_schema = Some(session.plan_relation(&right).await?.arrow_schema());
     } else {
         for left_row in 0..left_batch.num_rows() {
             let mut right = base_right.clone();
-            bind_lateral_outer_references(&mut right, left_plan_id, &left_batch, left_row)?;
+            bind_lateral_outer_references(&mut right, &outer, &left_batch, left_row)?;
             let query = session.plan_relation(&right).await?;
             let schema = query.arrow_schema();
             if let Some(expected) = &right_schema {
@@ -12555,9 +12575,90 @@ async fn execute_correlated_lateral_join(
     joined.select(projection).map_err(ConnectError::Sql)
 }
 
+/// How a LateralJoin's right side refers to the left row: by the left plan
+/// id, by the left alias (`a.id`), or by a name only the left side has
+/// (Spark Connect's `col.outer()` carries no marker).
+struct LateralOuter {
+    plan_id: i64,
+    alias: Option<String>,
+    left_names: std::collections::HashSet<String>,
+    right_names: std::collections::HashSet<String>,
+}
+
+impl LateralOuter {
+    fn local_name<'a>(&self, identifier: &'a str) -> &'a str {
+        match (&self.alias, identifier.split_once('.')) {
+            (Some(alias), Some((qualifier, rest)))
+                if qualifier.trim_matches('`').eq_ignore_ascii_case(alias) =>
+            {
+                rest
+            }
+            _ => identifier,
+        }
+    }
+
+    fn is_outer(&self, attribute: &proto::expression::UnresolvedAttribute) -> bool {
+        if attribute.plan_id.is_some() {
+            return false;
+        }
+        let identifier = &attribute.unparsed_identifier;
+        let name = self.local_name(identifier);
+        if name.len() != identifier.len() {
+            return true;
+        }
+        let name = name.trim_matches('`').to_ascii_lowercase();
+        self.left_names.contains(&name) && !self.right_names.contains(&name)
+    }
+}
+
+/// Every column name the right side can see: its leaves' columns and the
+/// names it assigns.
+async fn lateral_right_names(
+    session: &ConnectSession,
+    relation: &proto::Relation,
+    names: &mut std::collections::HashSet<String>,
+) {
+    use proto::relation::RelType;
+    let mut aliases = |expressions: &[proto::Expression]| {
+        for expression in expressions {
+            if let Some(proto::expression::ExprType::Alias(alias)) = &expression.expr_type {
+                names.extend(alias.name.iter().map(|n| n.to_ascii_lowercase()));
+            }
+        }
+    };
+    let input = match relation.rel_type.as_ref() {
+        Some(RelType::Project(p)) => {
+            aliases(&p.expressions);
+            p.input.as_deref()
+        }
+        Some(RelType::Aggregate(a)) => {
+            aliases(&a.aggregate_expressions);
+            a.input.as_deref()
+        }
+        Some(RelType::Filter(f)) => f.input.as_deref(),
+        Some(RelType::Sort(s)) => s.input.as_deref(),
+        Some(RelType::Limit(l)) => l.input.as_deref(),
+        Some(RelType::SubqueryAlias(a)) => a.input.as_deref(),
+        Some(RelType::Hint(h)) => h.input.as_deref(),
+        Some(RelType::ToDf(t)) => {
+            names.extend(t.column_names.iter().map(|n| n.to_ascii_lowercase()));
+            t.input.as_deref()
+        }
+        _ => {
+            if let Ok(query) = Box::pin(session.plan_relation(relation)).await {
+                names.extend(query.column_names().iter().map(|n| n.to_ascii_lowercase()));
+            }
+            None
+        }
+    };
+    if let Some(input) = input {
+        Box::pin(lateral_right_names(session, input, names)).await;
+    }
+}
+
 fn bind_lateral_outer_references(
     relation: &mut proto::Relation,
-    plan_id: i64,
+    outer: &LateralOuter,
     left_batch: &RecordBatch,
     row: usize,
 ) -> Result<usize, ConnectError> {
@@ -12565,60 +12666,67 @@ fn bind_lateral_outer_references(
     match &mut relation.rel_type {
         Some(proto::relation::RelType::Project(project)) => {
             if let Some(input) = &mut project.input {
-                replaced += bind_lateral_outer_references(input, plan_id, left_batch, row)?;
+                replaced += bind_lateral_outer_references(input, outer, left_batch, row)?;
             }
             for expression in &mut project.expressions {
-                replaced += bind_lateral_outer_expression(expression, plan_id, left_batch, row)?;
+                replaced += bind_lateral_outer_expression(expression, outer, left_batch, row)?;
             }
         }
         Some(proto::relation::RelType::Filter(filter)) => {
             if let Some(input) = &mut filter.input {
-                replaced += bind_lateral_outer_references(input, plan_id, left_batch, row)?;
+                replaced += bind_lateral_outer_references(input, outer, left_batch, row)?;
             }
             if let Some(condition) = &mut filter.condition {
-                replaced += bind_lateral_outer_expression(condition, plan_id, left_batch, row)?;
+                replaced += bind_lateral_outer_expression(condition, outer, left_batch, row)?;
             }
         }
         Some(proto::relation::RelType::Aggregate(aggregate)) => {
             if let Some(input) = &mut aggregate.input {
-                replaced += bind_lateral_outer_references(input, plan_id, left_batch, row)?;
+                replaced += bind_lateral_outer_references(input, outer, left_batch, row)?;
             }
             for expression in aggregate
                 .grouping_expressions
                 .iter_mut()
                 .chain(aggregate.aggregate_expressions.iter_mut())
             {
-                replaced += bind_lateral_outer_expression(expression, plan_id, left_batch, row)?;
+                replaced += bind_lateral_outer_expression(expression, outer, left_batch, row)?;
             }
         }
         Some(proto::relation::RelType::Sort(sort)) => {
             if let Some(input) = &mut sort.input {
-                replaced += bind_lateral_outer_references(input, plan_id, left_batch, row)?;
+                replaced += bind_lateral_outer_references(input, outer, left_batch, row)?;
             }
             for order in &mut sort.order {
                 if let Some(expression) = &mut order.child {
                     replaced +=
-                        bind_lateral_outer_expression(expression, plan_id, left_batch, row)?;
+                        bind_lateral_outer_expression(expression, outer, left_batch, row)?;
                 }
             }
         }
         Some(proto::relation::RelType::Limit(limit)) => {
             if let Some(input) = &mut limit.input {
-                replaced += bind_lateral_outer_references(input, plan_id, left_batch, row)?;
+                replaced += bind_lateral_outer_references(input, outer, left_batch, row)?;
             }
         }
         Some(proto::relation::RelType::SubqueryAlias(alias)) => {
             if let Some(input) = &mut alias.input {
-                replaced += bind_lateral_outer_references(input, plan_id, left_batch, row)?;
+                replaced += bind_lateral_outer_references(input, outer, left_batch, row)?;
             }
         }
         Some(proto::relation::RelType::Hint(hint)) => {
             if let Some(input) = &mut hint.input {
-                replaced += bind_lateral_outer_references(input, plan_id, left_batch, row)?;
+                replaced += bind_lateral_outer_references(input, outer, left_batch, row)?;
+            }
+        }
+        Some(proto::relation::RelType::ToDf(to_df)) => {
+            if let Some(input) = &mut to_df.input {
+                replaced += bind_lateral_outer_references(input, outer, left_batch, row)?;
             }
         }
         Some(proto::relation::RelType::Read(_))
         | Some(proto::relation::RelType::Range(_))
+        | Some(proto::relation::RelType::CachedLocalRelation(_))
+        | Some(proto::relation::RelType::CachedRemoteRelation(_))
         | Some(proto::relation::RelType::LocalRelation(_)) => {}
         _ => {
             return Err(ConnectError::UnsupportedPlan(
@@ -12632,7 +12740,7 @@ fn bind_lateral_outer_references(
 
 fn bind_lateral_outer_expression(
     expression: &mut proto::Expression,
-    plan_id: i64,
+    outer: &LateralOuter,
     left_batch: &RecordBatch,
     row: usize,
 ) -> Result<usize, ConnectError> {
@@ -12644,14 +12752,12 @@ fn bind_lateral_outer_expression(
     };
     let mut replaced = 0;
     match expr_type {
-        ExprType::UnresolvedAttribute(attribute) if attribute.plan_id == Some(plan_id) => {
-            let name = attribute
-                .unparsed_identifier
-                .rsplit('.')
-                .next()
-                .unwrap_or(&attribute.unparsed_identifier)
-                .trim_matches('`');
-            if name.is_empty() || attribute.unparsed_identifier.contains(".") {
+        ExprType::UnresolvedAttribute(attribute)
+            if attribute.plan_id == Some(outer.plan_id) || outer.is_outer(attribute) =>
+        {
+            let identifier = outer.local_name(&attribute.unparsed_identifier);
+            let name = identifier.trim_matches('`');
+            if name.is_empty() || name.contains('.') {
                 return Err(ConnectError::UnsupportedPlan(
                     "correlated LateralJoin currently supports top-level outer columns only".into(),
                 ));
@@ -12682,71 +12788,71 @@ fn bind_lateral_outer_expression(
         }
         ExprType::UnresolvedFunction(function) => {
             for argument in &mut function.arguments {
-                replaced += bind_lateral_outer_expression(argument, plan_id, left_batch, row)?;
+                replaced += bind_lateral_outer_expression(argument, outer, left_batch, row)?;
             }
         }
         ExprType::Alias(alias) => {
             if let Some(child) = &mut alias.expr {
-                replaced += bind_lateral_outer_expression(child, plan_id, left_batch, row)?;
+                replaced += bind_lateral_outer_expression(child, outer, left_batch, row)?;
             }
         }
         ExprType::Cast(cast) => {
             if let Some(child) = &mut cast.expr {
-                replaced += bind_lateral_outer_expression(child, plan_id, left_batch, row)?;
+                replaced += bind_lateral_outer_expression(child, outer, left_batch, row)?;
             }
         }
         ExprType::SortOrder(order) => {
             if let Some(child) = &mut order.child {
-                replaced += bind_lateral_outer_expression(child, plan_id, left_batch, row)?;
+                replaced += bind_lateral_outer_expression(child, outer, left_batch, row)?;
             }
         }
         ExprType::UnresolvedExtractValue(extract) => {
             if let Some(child) = &mut extract.child {
-                replaced += bind_lateral_outer_expression(child, plan_id, left_batch, row)?;
+                replaced += bind_lateral_outer_expression(child, outer, left_batch, row)?;
             }
             if let Some(child) = &mut extract.extraction {
-                replaced += bind_lateral_outer_expression(child, plan_id, left_batch, row)?;
+                replaced += bind_lateral_outer_expression(child, outer, left_batch, row)?;
             }
         }
         ExprType::UpdateFields(update) => {
             if let Some(child) = &mut update.struct_expression {
-                replaced += bind_lateral_outer_expression(child, plan_id, left_batch, row)?;
+                replaced += bind_lateral_outer_expression(child, outer, left_batch, row)?;
             }
             if let Some(child) = &mut update.value_expression {
-                replaced += bind_lateral_outer_expression(child, plan_id, left_batch, row)?;
+                replaced += bind_lateral_outer_expression(child, outer, left_batch, row)?;
             }
         }
         ExprType::LambdaFunction(lambda) => {
             if let Some(child) = &mut lambda.function {
-                replaced += bind_lateral_outer_expression(child, plan_id, left_batch, row)?;
+                replaced += bind_lateral_outer_expression(child, outer, left_batch, row)?;
             }
         }
         ExprType::CommonInlineUserDefinedFunction(function) => {
             for argument in &mut function.arguments {
-                replaced += bind_lateral_outer_expression(argument, plan_id, left_batch, row)?;
+                replaced += bind_lateral_outer_expression(argument, outer, left_batch, row)?;
             }
         }
         ExprType::CallFunction(function) => {
             for argument in &mut function.arguments {
-                replaced += bind_lateral_outer_expression(argument, plan_id, left_batch, row)?;
+                replaced += bind_lateral_outer_expression(argument, outer, left_batch, row)?;
             }
         }
         ExprType::NamedArgumentExpression(argument) => {
             if let Some(value) = &mut argument.value {
-                replaced += bind_lateral_outer_expression(value, plan_id, left_batch, row)?;
+                replaced += bind_lateral_outer_expression(value, outer, left_batch, row)?;
             }
         }
         ExprType::Window(window) => {
             if let Some(function) = &mut window.window_function {
-                replaced += bind_lateral_outer_expression(function, plan_id, left_batch, row)?;
+                replaced += bind_lateral_outer_expression(function, outer, left_batch, row)?;
             }
             for expression in &mut window.partition_spec {
-                replaced += bind_lateral_outer_expression(expression, plan_id, left_batch, row)?;
+                replaced += bind_lateral_outer_expression(expression, outer, left_batch, row)?;
             }
             for order in &mut window.order_spec {
                 if let Some(expression) = &mut order.child {
                     replaced +=
-                        bind_lateral_outer_expression(expression, plan_id, left_batch, row)?;
+                        bind_lateral_outer_expression(expression, outer, left_batch, row)?;
                 }
             }
         }
@@ -12755,12 +12861,12 @@ fn bind_lateral_outer_expression(
                 "nested correlated subqueries inside LateralJoin are not supported yet".into(),
             ));
         }
-        ExprType::UnresolvedStar(star) if star.plan_id == Some(plan_id) => {
+        ExprType::UnresolvedStar(star) if star.plan_id == Some(outer.plan_id) => {
             return Err(ConnectError::UnsupportedPlan(
                 "correlated LateralJoin does not support an outer star reference".into(),
             ));
         }
-        ExprType::UnresolvedRegex(regex) if regex.plan_id == Some(plan_id) => {
+        ExprType::UnresolvedRegex(regex) if regex.plan_id == Some(outer.plan_id) => {
             return Err(ConnectError::UnsupportedPlan(
                 "correlated LateralJoin does not support an outer regex reference".into(),
             ));
