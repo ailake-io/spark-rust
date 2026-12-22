@@ -632,14 +632,15 @@ impl<V, E> Graph<V, E> {
         }
     }
 
-    /// Retains vertices accepted by `vertex_predicate`, then retains accepted
-    /// edges whose two endpoints survived.
-    pub fn subgraph<VF, EF>(&self, mut vertex_predicate: VF, mut edge_predicate: EF) -> Self
+    /// Retains edges accepted by `edge_predicate` and vertices accepted by
+    /// `vertex_predicate`, matching GraphX's `subgraph(edgePredicate, vertexPredicate)`.
+    /// The edge predicate receives both endpoint attributes in an `EdgeTriplet`.
+    pub fn subgraph<EF, VF>(&self, mut edge_predicate: EF, mut vertex_predicate: VF) -> Self
     where
         V: Clone,
         E: Clone,
+        EF: for<'a> FnMut(EdgeTriplet<'a, V, E>) -> bool,
         VF: FnMut(VertexId, &V) -> bool,
-        EF: FnMut(&Edge<E>) -> bool,
     {
         let vertices: BTreeMap<_, _> = self
             .vertices
@@ -651,9 +652,18 @@ impl<V, E> Graph<V, E> {
             .edges
             .iter()
             .filter(|edge| {
-                vertices.contains_key(&edge.src_id)
-                    && vertices.contains_key(&edge.dst_id)
-                    && edge_predicate(edge)
+                let (Some(src_attr), Some(dst_attr)) =
+                    (vertices.get(&edge.src_id), vertices.get(&edge.dst_id))
+                else {
+                    return false;
+                };
+                edge_predicate(EdgeTriplet {
+                    src_id: edge.src_id,
+                    src_attr,
+                    dst_id: edge.dst_id,
+                    dst_attr,
+                    edge_attr: &edge.attr,
+                })
             })
             .cloned()
             .collect();
@@ -662,6 +672,27 @@ impl<V, E> Graph<V, E> {
             edges,
             cached: false,
         }
+    }
+
+    /// Local compatibility helper for the former `subgraph(vertex_predicate,
+    /// edge_predicate)` API. Prefer [`Graph::subgraph`] for GraphX semantics.
+    pub fn subgraph_by_edge<VF, EF>(&self, mut vertex_predicate: VF, mut edge_predicate: EF) -> Self
+    where
+        V: Clone,
+        E: Clone,
+        VF: FnMut(VertexId, &V) -> bool,
+        EF: FnMut(&Edge<E>) -> bool,
+    {
+        self.subgraph(
+            |triplet| {
+                edge_predicate(&Edge::new(
+                    triplet.src_id,
+                    triplet.dst_id,
+                    triplet.edge_attr.clone(),
+                ))
+            },
+            |id, attr| vertex_predicate(id, attr),
+        )
     }
 
     /// Keeps this graph's vertices and edges also present in `other`, matching
