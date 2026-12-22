@@ -453,7 +453,13 @@ pub enum GraphError {
         right_partitions: usize,
     },
     InvalidVertexRddPartitionCount,
+    VertexRddPartitionerRequired,
     VertexRddReindexFailed,
+    InvalidEdgePartitionIndex {
+        index: usize,
+        partitions: usize,
+    },
+    VertexRoutingTableUnavailable,
     Persistence(String),
 }
 
@@ -535,7 +541,17 @@ impl fmt::Display for GraphError {
             Self::InvalidVertexRddPartitionCount => {
                 write!(f, "Positive number of partitions required")
             }
+            Self::VertexRddPartitionerRequired => {
+                write!(f, "VertexRDD must have a partitioner")
+            }
             Self::VertexRddReindexFailed => write!(f, "requirement failed"),
+            Self::InvalidEdgePartitionIndex { index, partitions } => write!(
+                f,
+                "edge partition index {index} is out of bounds for {partitions} partitions"
+            ),
+            Self::VertexRoutingTableUnavailable => {
+                write!(f, "VertexRDD has no routing table; call with_edges first")
+            }
             Self::Persistence(detail) => write!(f, "graph checkpoint failed: {detail}"),
         }
     }
@@ -2352,6 +2368,113 @@ fn normalize_page_ranks(ranks: &mut BTreeMap<VertexId, f64>, personalized: bool)
     }
 }
 
+/// Whether a vertex occurs as an edge source, destination, or both inside a
+/// particular edge partition. Routing tables collapse parallel edges to one
+/// entry per vertex and edge partition, as GraphX does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VertexEndpointFlags {
+    pub source: bool,
+    pub destination: bool,
+}
+
+impl VertexEndpointFlags {
+    fn include(self, include_src: bool, include_dst: bool) -> bool {
+        (include_src && self.source) || (include_dst && self.destination)
+    }
+}
+
+/// Local representation of GraphX routing metadata. Each vertex partition
+/// stores the endpoints that must be shipped to each edge partition. The
+/// structure models routing decisions; it does not perform remote transfer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VertexRoutingTable {
+    num_edge_partitions: usize,
+    routes_by_vertex_partition: Vec<BTreeMap<(usize, VertexId), VertexEndpointFlags>>,
+}
+
+impl VertexRoutingTable {
+    fn from_edges<E>(edges: &EdgeRDD<E>, num_vertex_partitions: usize) -> Self {
+        let mut routes_by_vertex_partition =
+            vec![BTreeMap::<(usize, VertexId), VertexEndpointFlags>::new(); num_vertex_partitions];
+        for (edge_partition_id, partition) in edges.partitions().iter().enumerate() {
+            for edge in partition {
+                let src_partition =
+                    VertexRDD::<()>::partition_id(edge.src_id, num_vertex_partitions);
+                routes_by_vertex_partition[src_partition]
+                    .entry((edge_partition_id, edge.src_id))
+                    .or_default()
+                    .source = true;
+
+                let dst_partition =
+                    VertexRDD::<()>::partition_id(edge.dst_id, num_vertex_partitions);
+                routes_by_vertex_partition[dst_partition]
+                    .entry((edge_partition_id, edge.dst_id))
+                    .or_default()
+                    .destination = true;
+            }
+        }
+        Self {
+            num_edge_partitions: edges.num_partitions(),
+            routes_by_vertex_partition,
+        }
+    }
+
+    /// Number of vertex partitions that own the routing entries.
+    pub fn num_vertex_partitions(&self) -> usize {
+        self.routes_by_vertex_partition.len()
+    }
+
+    /// Number of edge partitions represented by this table.
+    pub fn num_edge_partitions(&self) -> usize {
+        self.num_edge_partitions
+    }
+
+    /// Return the unique vertex IDs and endpoint flags routed to one edge
+    /// partition, in vertex-ID order. `None` means the partition index is out
+    /// of range.
+    pub fn entries_for_edge_partition(
+        &self,
+        edge_partition_id: usize,
+    ) -> Option<Vec<(VertexId, VertexEndpointFlags)>> {
+        if edge_partition_id >= self.num_edge_partitions {
+            return None;
+        }
+        let mut entries = BTreeMap::new();
+        for vertex_partition in &self.routes_by_vertex_partition {
+            for (&(partition_id, vertex_id), &flags) in vertex_partition {
+                if partition_id == edge_partition_id {
+                    entries.insert(vertex_id, flags);
+                }
+            }
+        }
+        Some(entries.into_iter().collect())
+    }
+
+    fn reversed(&self) -> Self {
+        Self {
+            num_edge_partitions: self.num_edge_partitions,
+            routes_by_vertex_partition: self
+                .routes_by_vertex_partition
+                .iter()
+                .map(|partition| {
+                    partition
+                        .iter()
+                        .map(|(&(edge_partition_id, vertex_id), flags)| {
+                            (
+                                (edge_partition_id, vertex_id),
+                                VertexEndpointFlags {
+                                    source: flags.destination,
+                                    destination: flags.source,
+                                },
+                            )
+                        })
+                        .collect()
+                })
+                .collect(),
+        }
+    }
+}
+
 /// Local `VertexRDD` representation: the graph's vertex attributes as a
 /// partitioned-by-id collection (Spark GraphX `VertexRDD` analogue).
 /// Values use local lazy thunk lineage and cache memoization; there is no
@@ -2362,6 +2485,9 @@ pub struct VertexRDD<V> {
     cached: std::rc::Rc<std::cell::RefCell<bool>>,
     /// Number of partitions when a HashPartitioner has been applied.
     num_partitions: Option<usize>,
+    /// Routing metadata installed by `with_edges`; independent of vertex
+    /// attributes so filtering can retain index structure like GraphX.
+    routing_table: Option<std::rc::Rc<VertexRoutingTable>>,
     /// Lineage trail (operation names), mirroring Spark RDD dependencies:
     /// transformations build lazy nodes over their parents and actions
     /// recompute through the lineage unless the RDD is cached.
@@ -2385,6 +2511,7 @@ impl<V> Clone for VertexRDD<V> {
             memo: self.memo.clone(),
             cached: self.cached.clone(),
             num_partitions: self.num_partitions,
+            routing_table: self.routing_table.clone(),
             lineage: self.lineage.clone(),
         }
     }
@@ -2409,6 +2536,7 @@ impl<V> VertexRDD<V> {
             memo: std::rc::Rc::new(std::cell::RefCell::new(None)),
             cached: std::rc::Rc::new(std::cell::RefCell::new(false)),
             num_partitions,
+            routing_table: None,
             lineage,
         }
     }
@@ -2485,6 +2613,80 @@ impl<V> VertexRDD<V> {
         self.num_partitions
     }
 
+    /// Local routing table installed by `with_edges`, if one is available.
+    pub fn routing_table(&self) -> Option<&VertexRoutingTable> {
+        self.routing_table.as_deref()
+    }
+
+    /// Prepare this VertexRDD for joins with an EdgeRDD, matching GraphX
+    /// `VertexRDD.withEdges`. Endpoint IDs are assigned to their current
+    /// HashPartitioner partition and deduplicated per edge partition. A
+    /// VertexRDD without known partition metadata cannot build the routing
+    /// index.
+    pub fn with_edges<E>(&self, edges: &EdgeRDD<E>) -> Result<Self, GraphError> {
+        let num_vertex_partitions = self
+            .num_partitions
+            .ok_or(GraphError::VertexRddPartitionerRequired)?;
+        Ok(Self {
+            routing_table: Some(std::rc::Rc::new(VertexRoutingTable::from_edges(
+                edges,
+                num_vertex_partitions,
+            ))),
+            ..self.clone()
+        })
+    }
+
+    /// Return a VertexRDD whose routing flags have source and destination
+    /// swapped, matching GraphX `reverseRoutingTables`.
+    pub fn reverse_routing_tables(&self) -> Self {
+        let mut reversed = self.clone();
+        reversed.routing_table = self
+            .routing_table
+            .as_ref()
+            .map(|table| std::rc::Rc::new(table.reversed()));
+        reversed
+    }
+
+    /// Return the attributes routed to one edge partition, optionally
+    /// selecting source and/or destination occurrences. Routing entries for
+    /// filtered-out or absent local vertices are skipped, matching
+    /// `ShippableVertexPartition.shipVertexAttributes`.
+    pub fn ship_vertex_attributes(
+        &self,
+        edge_partition_id: usize,
+        include_src: bool,
+        include_dst: bool,
+    ) -> Result<Vec<(VertexId, V)>, GraphError>
+    where
+        V: Clone,
+    {
+        let table = self
+            .routing_table
+            .as_deref()
+            .ok_or(GraphError::VertexRoutingTableUnavailable)?;
+        if edge_partition_id >= table.num_edge_partitions {
+            return Err(GraphError::InvalidEdgePartitionIndex {
+                index: edge_partition_id,
+                partitions: table.num_edge_partitions,
+            });
+        }
+        if !include_src && !include_dst {
+            return Ok(Vec::new());
+        }
+        let vertices = self.materialize_owned();
+        let mut shipped = BTreeMap::new();
+        for partition in &table.routes_by_vertex_partition {
+            for (&(partition_id, vertex_id), &flags) in partition {
+                if partition_id == edge_partition_id && flags.include(include_src, include_dst) {
+                    if let Some(value) = vertices.get(&vertex_id) {
+                        shipped.insert(vertex_id, value.clone());
+                    }
+                }
+            }
+        }
+        Ok(shipped.into_iter().collect())
+    }
+
     /// Partition index of a vertex under the applied partitioner.
     pub fn partition_of(&self, vertex_id: VertexId) -> Option<usize> {
         self.num_partitions
@@ -2526,6 +2728,11 @@ impl<V> VertexRDD<V> {
             .cloned()
             .chain(std::iter::once(op.to_string()))
             .collect()
+    }
+
+    fn with_routing_from<W>(&self, mut child: VertexRDD<W>) -> VertexRDD<W> {
+        child.routing_table = self.routing_table.clone();
+        child
     }
 }
 
@@ -2571,11 +2778,11 @@ impl<V: Clone> VertexRDD<V> {
                 .map(|(&id, value)| (id, map(id, value)))
                 .collect()
         });
-        VertexRDD::from_thunk(
+        self.with_routing_from(VertexRDD::from_thunk(
             compute,
             self.num_partitions,
             self.child_lineage("mapValues"),
-        )
+        ))
     }
 
     pub fn filter<F>(&self, predicate: F) -> VertexRDD<V>
@@ -2591,7 +2798,11 @@ impl<V: Clone> VertexRDD<V> {
                 .filter(|(id, value)| predicate(*id, value))
                 .collect()
         });
-        VertexRDD::from_thunk(compute, self.num_partitions, self.child_lineage("filter"))
+        self.with_routing_from(VertexRDD::from_thunk(
+            compute,
+            self.num_partitions,
+            self.child_lineage("filter"),
+        ))
     }
 
     /// Matches the Spark 4.3.0 `VertexRDD.reindex()` failure. Spark maps its
@@ -2641,7 +2852,11 @@ impl<V: Clone> VertexRDD<V> {
                 .map(|(id, value)| (id, map(id, &value, updates.get(&id))))
                 .collect()
         });
-        VertexRDD::from_thunk(compute, self.num_partitions, self.child_lineage("leftJoin"))
+        self.with_routing_from(VertexRDD::from_thunk(
+            compute,
+            self.num_partitions,
+            self.child_lineage("leftJoin"),
+        ))
     }
 
     /// Local counterpart to Spark `VertexRDD.leftZipJoin`. The callback runs
@@ -2680,11 +2895,11 @@ impl<V: Clone> VertexRDD<V> {
                 .map(|(id, value)| (id, map(id, &value, right.get(&id))))
                 .collect()
         });
-        Ok(VertexRDD::from_thunk(
+        Ok(self.with_routing_from(VertexRDD::from_thunk(
             compute,
             self.num_partitions,
             self.child_lineage("leftZipJoin"),
-        ))
+        )))
     }
 
     /// Local counterpart to Spark `VertexRDD.innerJoin(RDD[(VertexId, W)])`.
@@ -2715,11 +2930,11 @@ impl<V: Clone> VertexRDD<V> {
                 })
                 .collect()
         });
-        VertexRDD::from_thunk(
+        self.with_routing_from(VertexRDD::from_thunk(
             compute,
             self.num_partitions,
             self.child_lineage("innerJoin"),
-        )
+        ))
     }
 
     /// Local counterpart to Spark `VertexRDD.innerZipJoin`. Only IDs present
@@ -2759,11 +2974,11 @@ impl<V: Clone> VertexRDD<V> {
                 })
                 .collect()
         });
-        Ok(VertexRDD::from_thunk(
+        Ok(self.with_routing_from(VertexRDD::from_thunk(
             compute,
             self.num_partitions,
             self.child_lineage("innerZipJoin"),
-        ))
+        )))
     }
 
     /// Spark `VertexRDD.minus(VertexRDD)`: retain values from this RDD whose
@@ -2782,7 +2997,11 @@ impl<V: Clone> VertexRDD<V> {
                 .filter(|(id, _)| !theirs.contains_key(id))
                 .collect()
         });
-        VertexRDD::from_thunk(compute, self.num_partitions, self.child_lineage("minus"))
+        self.with_routing_from(VertexRDD::from_thunk(
+            compute,
+            self.num_partitions,
+            self.child_lineage("minus"),
+        ))
     }
 
     /// Local counterpart to Spark `VertexRDD.minus(RDD[(VertexId, VD)])`.
@@ -2801,7 +3020,11 @@ impl<V: Clone> VertexRDD<V> {
                 .filter(|(id, _)| !excluded.contains(id))
                 .collect()
         });
-        VertexRDD::from_thunk(compute, self.num_partitions, self.child_lineage("minus"))
+        self.with_routing_from(VertexRDD::from_thunk(
+            compute,
+            self.num_partitions,
+            self.child_lineage("minus"),
+        ))
     }
 
     /// Spark `VertexRDD.aggregateUsingIndex`: reduce messages for IDs present
@@ -2833,11 +3056,11 @@ impl<V: Clone> VertexRDD<V> {
             }
             aggregated
         });
-        VertexRDD::from_thunk(
+        self.with_routing_from(VertexRDD::from_thunk(
             compute,
             self.num_partitions,
             self.child_lineage("aggregateUsingIndex"),
-        )
+        ))
     }
 
     /// Repartition vertices with Spark HashPartitioner semantics,
@@ -2904,7 +3127,11 @@ where
                 })
                 .collect()
         });
-        VertexRDD::from_thunk(compute, self.num_partitions, self.child_lineage("diff"))
+        self.with_routing_from(VertexRDD::from_thunk(
+            compute,
+            self.num_partitions,
+            self.child_lineage("diff"),
+        ))
     }
 
     /// Local diagnostic full diff, including added/removed keys and both values.
