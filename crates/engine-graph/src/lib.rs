@@ -1272,8 +1272,36 @@ impl<V, E> Graph<V, E> {
         })
     }
 
-    /// Left outer join of values keyed by vertex id into vertex attributes.
-    pub fn outer_join_vertices<M, W, F>(
+    /// Left outer join that preserves the vertex attribute type. Spark caches
+    /// the input VertexRDD and the newly mapped VertexRDD; the new edge view
+    /// starts unpersisted. The source and result share the input cache flag.
+    pub fn outer_join_vertices<M, F>(
+        &self,
+        updates: &BTreeMap<VertexId, M>,
+        mut join: F,
+    ) -> Graph<V, E>
+    where
+        V: Clone,
+        E: Clone,
+        F: FnMut(VertexId, &V, Option<&M>) -> V,
+    {
+        set_cache_flag(&self.vertices_cached, true);
+        Graph {
+            vertices: self
+                .vertices
+                .iter()
+                .map(|(&id, attr)| (id, join(id, attr, updates.get(&id))))
+                .collect(),
+            edges: self.edges.clone(),
+            vertices_cached: std::sync::Arc::clone(&self.vertices_cached),
+            edges_cached: cache_flag(false),
+            checkpoint_files: Default::default(),
+        }
+    }
+
+    /// Left outer join that changes the vertex attribute type. Spark's
+    /// type-changing GraphX path rebuilds and persists both output collections.
+    pub fn outer_join_vertices_to<M, W, F>(
         &self,
         updates: &BTreeMap<VertexId, M>,
         mut join: F,
@@ -1289,8 +1317,8 @@ impl<V, E> Graph<V, E> {
                 .map(|(&id, attr)| (id, join(id, attr, updates.get(&id))))
                 .collect(),
             edges: self.edges.clone(),
-            vertices_cached: cache_flag(false),
-            edges_cached: cache_flag(false),
+            vertices_cached: cache_flag(true),
+            edges_cached: cache_flag(true),
             checkpoint_files: Default::default(),
         }
     }

@@ -17,3 +17,7 @@ O método Rust recebe updates em `BTreeMap`, que não representa chaves duplicad
 O diferencial focal passou **1/1 teste**. A suíte completa de `engine-graph` passou **55/55 testes**, sem falhas ou ignorados. `cargo fmt -p engine-graph -- --check` e `git diff --check` passaram.
 
 Script Scala e fixture versionada: `crates/engine-graph/tests/reference/JoinVerticesReference.scala` e `crates/engine-graph/tests/fixtures/join_vertices_4_3_0.json`. Saída e logs do Spark: `target/project_audit/2026-12-22-graph-join-vertices/`.
+
+## Complemento — entrega 135
+
+Além dos valores, o cache agora segue o caminho Spark de tipo preservado: `join_vertices` marca as vertices da origem e retorna uma nova vista de edges sem cache. Veja [`graph-join-cache-lifecycle-2026-12-22.md`](graph-join-cache-lifecycle-2026-12-22.md).

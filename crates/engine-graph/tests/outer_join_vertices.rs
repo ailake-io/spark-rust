@@ -56,7 +56,7 @@ fn outer_join_vertices_matches_spark_left_join_semantics() {
         (88, "extra".to_owned()),
         (i64::MIN, "minimum".to_owned()),
     ]);
-    let joined = graph.outer_join_vertices(&updates, |id, old, update| {
+    let joined = graph.outer_join_vertices_to(&updates, |id, old, update| {
         format!(
             "{old}|{}|{id}",
             update.map(String::as_str).unwrap_or("NONE")
@@ -72,7 +72,7 @@ fn outer_join_vertices_matches_spark_left_join_semantics() {
     assert_eq!(joined_edges, expected_edges(&rows[0]));
 
     let empty_updates =
-        graph.outer_join_vertices(&BTreeMap::<i64, String>::new(), |id, old, update| {
+        graph.outer_join_vertices_to(&BTreeMap::<i64, String>::new(), |id, old, update| {
             format!(
                 "{old}|{}|{id}",
                 update.map(String::as_str).unwrap_or("NONE")
@@ -89,7 +89,7 @@ fn outer_join_vertices_matches_spark_left_join_semantics() {
 
     let empty_graph = Graph::<i32, String>::try_new([], Vec::new()).unwrap();
     let only_extra_update = BTreeMap::from([(8, "orphan".to_owned())]);
-    let joined_empty = empty_graph.outer_join_vertices(&only_extra_update, |id, old, update| {
+    let joined_empty = empty_graph.outer_join_vertices_to(&only_extra_update, |id, old, update| {
         format!(
             "{old}|{}|{id}",
             update.map(String::as_str).unwrap_or("NONE")
