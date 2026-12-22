@@ -13,3 +13,7 @@ O contrato de Spark descreve `mapVertices` como transformação dos atributos qu
 O teste focal passou **1/1**; a suíte completa de `engine-graph` passou **62/62 testes**, sem falhas ou ignorados. `cargo fmt -p engine-graph -- --check` e `git diff --check` passaram. A primeira invocação do oracle encontrou um erro de inferência no valor default do script Scala antes de executar o teste; o tipo foi corrigido e a execução seguinte produziu a fixture validada.
 
 Referência e fixture permanentes: `crates/engine-graph/tests/reference/MapVerticesReference.scala` e `crates/engine-graph/tests/fixtures/map_vertices_4_3_0.json`. Saída e logs estão em `target/project_audit/2026-12-22-graph-map-vertices/`.
+
+## Complemento — entrega 133
+
+O ciclo de persistência foi medido separadamente: para tipo preservado Spark retorna vertices em cache e arestas sem cache; para tipo alterado, ambas aparecem em cache. Como Rust não escolhe sobrecarga pelo retorno da closure, a API local agora separa `map_vertices` (mesmo tipo) e `map_vertices_to` (tipo diferente). A comparação e os testes completos estão em [`graph-transform-cache-2026-12-22.md`](graph-transform-cache-2026-12-22.md).

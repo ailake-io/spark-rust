@@ -1,0 +1,17 @@
+{
+  "base": [true, true],
+  "map_vertices_same": [true, false],
+  "map_vertices_changed": [true, true],
+  "map_edges_same": [true, false],
+  "map_edges_changed": [true, false],
+  "map_triplets_same": [true, false],
+  "map_triplets_changed": [true, false],
+  "map_triplets_fields": [true, false],
+  "reverse": [false, false],
+  "partition_by": [false, true],
+  "from_edges": [false, true],
+  "from_edges_map_vertices_same": [true, false],
+  "from_edges_map_vertices_changed": [true, true],
+  "from_edges_map_edges": [false, false],
+  "from_edges_map_triplets": [true, false]
+}

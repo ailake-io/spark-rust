@@ -966,8 +966,33 @@ impl<V, E> Graph<V, E> {
             .collect()
     }
 
-    /// Maps vertex attributes while retaining ids and edge attributes.
-    pub fn map_vertices<W, F>(&self, mut map: F) -> Graph<W, E>
+    /// Maps vertex attributes without changing their type. GraphX caches the
+    /// new VertexRDD and rebuilds the replicated edge view, so the local
+    /// metadata marks vertices persisted and edges unpersisted.
+    pub fn map_vertices<F>(&self, mut map: F) -> Graph<V, E>
+    where
+        V: Clone,
+        E: Clone,
+        F: FnMut(VertexId, &V) -> V,
+    {
+        Graph {
+            vertices: self
+                .vertices
+                .iter()
+                .map(|(&id, value)| (id, map(id, value)))
+                .collect(),
+            edges: self.edges.clone(),
+            vertices_cached: true,
+            edges_cached: false,
+            checkpoint_files: Default::default(),
+        }
+    }
+
+    /// Maps vertex attributes to a different type while retaining IDs and
+    /// edge attributes. GraphX's type-changing path rebuilds and persists both
+    /// collections. The explicit name distinguishes this from [`Self::map_vertices`]
+    /// because Rust does not overload methods based on closure return type.
+    pub fn map_vertices_to<W, F>(&self, mut map: F) -> Graph<W, E>
     where
         E: Clone,
         F: FnMut(VertexId, &V) -> W,
@@ -979,8 +1004,8 @@ impl<V, E> Graph<V, E> {
                 .map(|(&id, value)| (id, map(id, value)))
                 .collect(),
             edges: self.edges.clone(),
-            vertices_cached: false,
-            edges_cached: false,
+            vertices_cached: true,
+            edges_cached: true,
             checkpoint_files: Default::default(),
         }
     }
@@ -998,7 +1023,7 @@ impl<V, E> Graph<V, E> {
                 .iter()
                 .map(|edge| Edge::new(edge.src_id, edge.dst_id, map(edge)))
                 .collect(),
-            vertices_cached: false,
+            vertices_cached: self.vertices_cached,
             edges_cached: false,
             checkpoint_files: Default::default(),
         }
@@ -1017,7 +1042,7 @@ impl<V, E> Graph<V, E> {
                 .into_iter()
                 .map(|triplet| Edge::new(triplet.src_id, triplet.dst_id, map(triplet)))
                 .collect(),
-            vertices_cached: false,
+            vertices_cached: true,
             edges_cached: false,
             checkpoint_files: Default::default(),
         }
@@ -1055,7 +1080,7 @@ impl<V, E> Graph<V, E> {
                     Edge::new(edge.src_id, edge.dst_id, map(triplet))
                 })
                 .collect(),
-            vertices_cached: false,
+            vertices_cached: true,
             edges_cached: false,
             checkpoint_files: Default::default(),
         }
@@ -2380,7 +2405,7 @@ impl<V: Clone> Graph<V, f64> {
                 }
             }
         }
-        self.map_vertices(|id, _attr| distances.get(&id).cloned().unwrap_or_default())
+        self.map_vertices_to(|id, _attr| distances.get(&id).cloned().unwrap_or_default())
     }
 }
 

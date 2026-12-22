@@ -85,7 +85,7 @@ fn map_vertices_matches_spark_for_same_and_changed_types() {
     )
     .unwrap();
 
-    let changed_type = graph.map_vertices(|id, attr| format!("{id}:{}", attr + 1));
+    let changed_type = graph.map_vertices_to(|id, attr| format!("{id}:{}", attr + 1));
     assert_eq!(changed_type.vertices(), &expected_string_vertices(&rows[0]));
     assert_eq!(actual_edges(&changed_type), expected_edges(&rows[0]));
 
@@ -94,7 +94,7 @@ fn map_vertices_matches_spark_for_same_and_changed_types() {
     assert_eq!(actual_edges(&same_type), expected_edges(&rows[1]));
 
     let empty = Graph::<i32, i32>::try_new([], Vec::new()).unwrap();
-    let mapped_empty = empty.map_vertices(|id, attr| format!("{id}:{attr}"));
+    let mapped_empty = empty.map_vertices_to(|id, attr| format!("{id}:{attr}"));
     assert!(expected_string_vertices(&rows[2]).is_empty());
     assert!(expected_edges(&rows[2]).is_empty());
     assert!(mapped_empty.vertices().is_empty());

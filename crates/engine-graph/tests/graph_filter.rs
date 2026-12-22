@@ -77,7 +77,7 @@ fn filter_uses_preprocessed_values_but_returns_original_attributes() {
     let filtered = graph.filter(
         |source| {
             source
-                .map_vertices(|_, attr| (attr * 2).to_string())
+                .map_vertices_to(|_, attr| (attr * 2).to_string())
                 .map_edges(|edge| (edge.attr + 10).to_string())
         },
         |triplet: EdgeTriplet<'_, String, String>| {
