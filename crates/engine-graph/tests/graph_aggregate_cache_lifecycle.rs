@@ -32,7 +32,7 @@ fn graph_aggregate_and_neighbor_ops_match_spark_cache_side_effects() {
         |_, _, _, _, _| (Some(1_i32), Some(1_i32)),
         |left, right| left + right,
     );
-    assert_eq!(aggregate.len(), 3);
+    assert_eq!(aggregate.count(), 3);
     assert_state("aggregate_source", &aggregate_source);
 
     let aggregate_uncached_edges_source = fresh().map_edges(|edge| edge.attr + 1);
@@ -40,7 +40,7 @@ fn graph_aggregate_and_neighbor_ops_match_spark_cache_side_effects() {
         |_, _, _, _, _| (Some(1_i32), Some(1_i32)),
         |left, right| left + right,
     );
-    assert_eq!(aggregate.len(), 3);
+    assert_eq!(aggregate.count(), 3);
     assert_state(
         "aggregate_uncached_edges_source",
         &aggregate_uncached_edges_source,
@@ -52,7 +52,7 @@ fn graph_aggregate_and_neighbor_ops_match_spark_cache_side_effects() {
         |triplet| (triplet.src_attr.copied(), None),
         |left, right| left + right,
     );
-    assert!(!aggregate.is_empty());
+    assert!(aggregate.count() > 0);
     assert_state("aggregate_fields_source", &aggregate_fields_source);
 
     let in_degrees_source = fresh();

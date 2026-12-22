@@ -1,0 +1,8 @@
+{
+  "sent": [[1, 7], [2, 78], [3, 179]],
+  "empty": [],
+  "selected": [[1, 10], [2, 20], [3, 30]],
+  "spark_num_partitions": 2,
+  "spark_partitioner_num_partitions": 2,
+  "spark_result_cached": false
+}

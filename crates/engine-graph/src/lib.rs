@@ -1515,11 +1515,22 @@ impl<V, E> Graph<V, E> {
         counts
     }
 
-    /// Aggregates optional messages sent to each edge endpoint. The callback
-    /// returns `(message_for_source, message_for_destination)` per directed
-    /// edge; messages for a vertex are folded in edge input order. Calling
-    /// this marks source vertices cached, matching GraphX.
-    pub fn aggregate_messages<M, Send, Merge>(
+    /// Aggregates optional messages sent to each edge endpoint and returns a
+    /// local `VertexRDD` containing only vertices that received messages. The
+    /// callback returns `(message_for_source, message_for_destination)` per
+    /// directed edge; messages for a vertex are folded in edge input order.
+    /// Calling this marks source vertices cached, matching GraphX.
+    pub fn aggregate_messages<M, Send, Merge>(&self, send: Send, merge: Merge) -> VertexRDD<M>
+    where
+        M: Clone + 'static,
+        Send: FnMut(VertexId, &V, VertexId, &V, &E) -> (Option<M>, Option<M>),
+        Merge: FnMut(M, M) -> M,
+    {
+        VertexRDD::from_map(self.aggregate_messages_map(send, merge))
+    }
+
+    /// Eager map convenience for [`Graph::aggregate_messages`].
+    pub fn aggregate_messages_map<M, Send, Merge>(
         &self,
         mut send: Send,
         mut merge: Merge,
@@ -1548,12 +1559,28 @@ impl<V, E> Graph<V, E> {
     }
 
     /// Aggregates endpoint messages with Spark-style selected triplet fields
-    /// and marks source vertices cached, matching GraphX.
+    /// and returns a local `VertexRDD` containing only vertices that received
+    /// messages. Source vertices are marked cached, matching GraphX.
     ///
     /// The callback returns an optional message for the source and destination
     /// respectively. Endpoint attributes omitted by `fields` are `None`; edge
     /// payloads remain available for all field selections.
     pub fn aggregate_messages_with_fields<M, Send, Merge>(
+        &self,
+        fields: TripletFields,
+        send: Send,
+        merge: Merge,
+    ) -> VertexRDD<M>
+    where
+        M: Clone + 'static,
+        Send: FnMut(EdgeTripletView<'_, V, E>) -> (Option<M>, Option<M>),
+        Merge: FnMut(M, M) -> M,
+    {
+        VertexRDD::from_map(self.aggregate_messages_with_fields_map(fields, send, merge))
+    }
+
+    /// Eager map convenience for [`Graph::aggregate_messages_with_fields`].
+    pub fn aggregate_messages_with_fields_map<M, Send, Merge>(
         &self,
         fields: TripletFields,
         mut send: Send,

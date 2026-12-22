@@ -12,7 +12,7 @@ GraphX valida `EdgeDirection.Both` e lança antes de chamar a agregação nos tr
 
 Os métodos locais retornavam resultados corretos, mas não marcavam a coleção de vértices da origem como cacheada. Agora `aggregate_messages`, `aggregate_messages_with_fields`, os três cálculos de grau e as coletas de vizinhos/arestas atualizam o handle compartilhado de vértices. Nenhuma dessas operações altera a flag de cache das arestas.
 
-Rust devolve mapas locais eager para as mensagens, graus e coletas, não `VertexRDD`. Portanto o teste valida o efeito de cache na origem, mas não modela StorageLevel físico no resultado, executor, replicação ou RDD distribuído.
+`aggregate_messages` e `aggregate_messages_with_fields` agora devolvem `VertexRDD` local, e as variantes `_map` preservam a visão eager. Graus e coletas seguem como mapas. O `VertexRDD` local ainda não herda partições/routing do GraphX; veja [`graph-aggregate-messages-vertex-rdd-2026-12-22.md`](graph-aggregate-messages-vertex-rdd-2026-12-22.md). Nenhum caminho materializa StorageLevel físico ou executa em RDD distribuído.
 
 ## Validação
 

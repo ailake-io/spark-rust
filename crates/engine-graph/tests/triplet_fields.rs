@@ -106,6 +106,7 @@ fn map_triplets_and_aggregate_messages_match_spark_triplet_fields() {
             },
         );
         let actual: BTreeMap<_, _> = messages
+            .collect()
             .into_iter()
             .map(|(id, mut values)| {
                 values.sort();
@@ -148,7 +149,8 @@ fn map_triplets_and_aggregate_messages_match_spark_triplet_fields() {
                 |_| (Some(1), Some(1)),
                 |left, right| left + right,
             )
-            .is_empty()
+            .count()
+            == 0
     );
     assert_eq!(reference["empty_mapped_edge_count"].as_u64(), Some(0));
     assert_eq!(reference["empty_message_count"].as_u64(), Some(0));

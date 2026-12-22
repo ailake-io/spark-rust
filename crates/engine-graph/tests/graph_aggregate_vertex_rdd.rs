@@ -1,0 +1,75 @@
+use engine_graph::{Edge, Graph, TripletFields, VertexRDD};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+const REFERENCE: &str = include_str!("fixtures/graph_aggregate_vertex_rdd_4_3_0.json");
+
+fn expected(label: &str) -> BTreeMap<i64, i32> {
+    let fixture: Value = serde_json::from_str(REFERENCE).unwrap();
+    fixture[label]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row[0].as_i64().unwrap(), row[1].as_i64().unwrap() as i32))
+        .collect()
+}
+
+fn graph() -> Graph<i32, i32> {
+    Graph::from_vertices_and_edges(
+        [(1, 10), (2, 20), (3, 30), (9, 90)],
+        vec![Edge::new(1, 2, 7), Edge::new(2, 3, 8), Edge::new(3, 3, 9)],
+        0,
+    )
+}
+
+fn assert_local_result(rdd: &VertexRDD<i32>, values: BTreeMap<i64, i32>) {
+    assert_eq!(
+        rdd.collect().into_iter().collect::<BTreeMap<_, _>>(),
+        values
+    );
+    assert_eq!(rdd.num_partitions(), None);
+    assert!(rdd.routing_table().is_none());
+    assert!(!rdd.is_cached());
+}
+
+#[test]
+fn aggregate_messages_returns_vertex_rdd_matching_spark_values() {
+    let graph = graph();
+    let sent = graph.aggregate_messages(
+        |_, _, _, _, attr| (Some(*attr), Some(*attr * 10)),
+        |left, right| left + right,
+    );
+    assert_local_result(&sent, expected("sent"));
+    assert!(graph.is_vertices_cached());
+    let fixture: Value = serde_json::from_str(REFERENCE).unwrap();
+    assert_eq!(fixture["spark_num_partitions"].as_u64(), Some(2));
+    assert_eq!(
+        fixture["spark_partitioner_num_partitions"].as_u64(),
+        Some(2)
+    );
+    assert_eq!(fixture["spark_result_cached"].as_bool(), Some(false));
+    assert_eq!(sent.num_partitions(), None);
+
+    let empty = graph
+        .aggregate_messages::<i32, _, _>(|_, _, _, _, _| (None, None), |left, right| left + right);
+    assert_local_result(&empty, expected("empty"));
+
+    let selected = graph.aggregate_messages_with_fields(
+        TripletFields::SRC,
+        |triplet| (triplet.src_attr.copied(), None),
+        |left, right| left + right,
+    );
+    assert_local_result(&selected, expected("selected"));
+    let selected_map = graph.aggregate_messages_with_fields_map(
+        TripletFields::SRC,
+        |triplet| (triplet.src_attr.copied(), None),
+        |left, right| left + right,
+    );
+    assert_eq!(selected_map, expected("selected"));
+
+    let map = graph.aggregate_messages_map(
+        |_, _, _, _, attr| (Some(*attr), Some(*attr * 10)),
+        |left, right| left + right,
+    );
+    assert_eq!(map, expected("sent"));
+}
