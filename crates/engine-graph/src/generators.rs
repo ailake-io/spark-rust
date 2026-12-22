@@ -2,6 +2,8 @@
 
 use crate::{Edge, Graph, GraphError};
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Local safety ceiling for generated vertices. Random graph generators can
 /// allocate one vertex record per requested id, so untrusted dimensions are
@@ -33,10 +35,89 @@ impl LocalRng {
     fn index(&mut self, upper: usize) -> usize {
         (self.next_u64() % upper as u64) as usize
     }
-    fn normal(&mut self) -> f64 {
-        let u1 = (1.0 - self.unit()).max(f64::MIN_POSITIVE);
-        let u2 = self.unit();
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+}
+
+/// `java.util.Random` compatibility for GraphX's seeded logNormalGraph path.
+struct JavaRandom {
+    seed: u64,
+    cached_gaussian: Option<f64>,
+}
+
+static LOG_NORMAL_SEED_SEQUENCE: AtomicU64 = AtomicU64::new(0x9E3779B97F4A7C15);
+
+fn fresh_log_normal_seed() -> i64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let sequence = LOG_NORMAL_SEED_SEQUENCE.fetch_add(0x9E3779B97F4A7C15, Ordering::Relaxed);
+    let mut value = nanos ^ (std::process::id() as u64).rotate_left(32) ^ sequence;
+    value = (value ^ (value >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94D049BB133111EB);
+    (value ^ (value >> 31)) as i64
+}
+
+impl JavaRandom {
+    const MULTIPLIER: u64 = 0x5DEECE66D;
+    const ADDEND: u64 = 0xB;
+    const MASK: u64 = (1 << 48) - 1;
+
+    fn new(seed: i64) -> Self {
+        Self {
+            seed: (seed as u64 ^ Self::MULTIPLIER) & Self::MASK,
+            cached_gaussian: None,
+        }
+    }
+
+    fn next_bits(&mut self, bits: u32) -> u32 {
+        self.seed = self
+            .seed
+            .wrapping_mul(Self::MULTIPLIER)
+            .wrapping_add(Self::ADDEND)
+            & Self::MASK;
+        (self.seed >> (48 - bits)) as u32
+    }
+
+    fn next_int(&mut self) -> i32 {
+        self.next_bits(32) as i32
+    }
+
+    fn next_int_bound(&mut self, bound: i32) -> i32 {
+        debug_assert!(bound > 0);
+        let bound_u32 = bound as u32;
+        if bound_u32.is_power_of_two() {
+            return ((bound_u32 as u64 * self.next_bits(31) as u64) >> 31) as i32;
+        }
+        loop {
+            let bits = self.next_bits(31) as i32;
+            let value = bits % bound;
+            if bits.wrapping_sub(value).wrapping_add(bound - 1) >= 0 {
+                return value;
+            }
+        }
+    }
+
+    fn next_double(&mut self) -> f64 {
+        let high = (self.next_bits(26) as u64) << 27;
+        let low = self.next_bits(27) as u64;
+        (high + low) as f64 / (1u64 << 53) as f64
+    }
+
+    fn next_gaussian(&mut self) -> f64 {
+        if let Some(value) = self.cached_gaussian.take() {
+            return value;
+        }
+        loop {
+            let x = 2.0 * self.next_double() - 1.0;
+            let y = 2.0 * self.next_double() - 1.0;
+            let radius_squared = x * x + y * y;
+            if radius_squared >= 1.0 || radius_squared == 0.0 {
+                continue;
+            }
+            let scale = (-2.0 * radius_squared.ln() / radius_squared).sqrt();
+            self.cached_gaussian = Some(y * scale);
+            return x * scale;
+        }
     }
 }
 
@@ -70,38 +151,60 @@ pub fn random_graph(
     Graph::try_new(vertices, edges)
 }
 
-/// Generates a local approximation of GraphX `logNormalGraph`.
+/// Generates a seeded GraphX-compatible `logNormalGraph`.
 /// Vertex attributes contain sampled out-degree and edge attributes are `1`.
-/// Each source uses a derived deterministic stream; the seed, degree samples,
-/// target sequence and local single-process layout therefore differ from
-/// Spark's partition-seeded Scala RNGs. `mu` and `sigma` use the normal-space
-/// parameters in `exp(mu + sigma * Z)`; degrees are floored and capped so the
-/// graph remains within the local edge budget.
-pub fn log_normal_graph(
-    num_vertices: usize,
+/// The Java RNG stream, Gaussian rejection sampling, per-source seeds, and
+/// target selection match Spark for a supplied seed. Seed `-1` selects a fresh
+/// local seed, as Spark's default sentinel does. This local version keeps a
+/// vertex/edge budget and a finite retry limit for out-of-range samples.
+pub fn log_normal_graph<N, S>(
+    num_vertices: N,
     mu: f64,
     sigma: f64,
-    seed: u64,
-) -> Result<Graph<i64, i32>, GraphError> {
-    if num_vertices == 0
-        || num_vertices > MAX_GENERATED_VERTICES
-        || !mu.is_finite()
-        || !sigma.is_finite()
-        || sigma < 0.0
-    {
+    seed: S,
+) -> Result<Graph<i64, i32>, GraphError>
+where
+    N: TryInto<i64>,
+    S: TryInto<i128>,
+{
+    let num_vertices = num_vertices
+        .try_into()
+        .map_err(|_| GraphError::InvalidGeneratorSize)?;
+    if num_vertices <= 0 {
+        return Graph::try_new([], Vec::new());
+    }
+    let num_vertices = num_vertices as usize;
+    if num_vertices > MAX_GENERATED_VERTICES || !mu.is_finite() || !sigma.is_finite() {
         return Err(GraphError::InvalidGeneratorSize);
     }
+    const MAX_SAMPLE_RETRIES: usize = 10_000;
+    let seed = seed
+        .try_into()
+        .map_err(|_| GraphError::InvalidGeneratorSize)?;
+    let seed = if seed == -1 {
+        fresh_log_normal_seed()
+    } else {
+        seed as i64
+    };
+    let mut seed_rng = JavaRandom::new(seed);
+    let degree_seed = seed_rng.next_int();
+    let target_seed = seed_rng.next_int();
     let mut vertices = Vec::with_capacity(num_vertices);
     let mut edges = Vec::new();
     let mut total = 0usize;
     for src in 0..num_vertices {
-        let mut degree_rng = LocalRng::new(seed ^ (src as u64).wrapping_mul(0xD6E8FEB86659FD93));
-        let sample = (mu + sigma * degree_rng.normal()).exp();
-        let degree = if !sample.is_finite() {
-            MAX_GENERATED_EDGES
-        } else {
-            sample.floor().clamp(0.0, MAX_GENERATED_EDGES as f64) as usize
-        };
+        let src_id = src as i32;
+        let mut degree_rng = JavaRandom::new((degree_seed ^ src_id) as i64);
+        let mut sample = num_vertices as f64;
+        let mut retries = 0;
+        while sample >= num_vertices as f64 {
+            if retries == MAX_SAMPLE_RETRIES {
+                return Err(GraphError::InvalidGeneratorSize);
+            }
+            retries += 1;
+            sample = (mu + sigma * degree_rng.next_gaussian()).exp();
+        }
+        let degree = sample.floor() as usize;
         if total
             .checked_add(degree)
             .filter(|&n| n <= MAX_GENERATED_EDGES)
@@ -111,10 +214,14 @@ pub fn log_normal_graph(
         }
         total += degree;
         vertices.push((src as i64, degree as i64));
-        let mut target_rng = LocalRng::new(seed.rotate_left(17) ^ src as u64);
-        edges.extend(
-            (0..degree).map(|_| Edge::new(src as i64, target_rng.index(num_vertices) as i64, 1)),
-        );
+        let mut target_rng = JavaRandom::new((target_seed ^ src_id) as i64);
+        edges.extend((0..degree).map(|_| {
+            Edge::new(
+                src as i64,
+                target_rng.next_int_bound(num_vertices as i32) as i64,
+                1,
+            )
+        }));
     }
     Graph::try_new(vertices, edges)
 }
