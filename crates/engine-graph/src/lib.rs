@@ -417,6 +417,10 @@ pub enum GraphError {
     },
     InvalidResetProbability,
     InvalidIterationCount,
+    PageRankVertexCountMismatch {
+        graph_vertices: usize,
+        previous_graph_vertices: usize,
+    },
     InvalidPregelIterationCount(i32),
     InvalidStronglyConnectedIterationCount(i32),
     EmptyGraph,
@@ -448,6 +452,13 @@ impl fmt::Display for GraphError {
                 write!(f, "reset probability must be finite and in [0, 1]")
             }
             Self::InvalidIterationCount => write!(f, "iteration count must be greater than zero"),
+            Self::PageRankVertexCountMismatch {
+                graph_vertices,
+                previous_graph_vertices,
+            } => write!(
+                f,
+                "requirement failed: Graph and previous pageRankGraph must have the same number of vertices but got {graph_vertices} and {previous_graph_vertices}"
+            ),
             Self::InvalidPregelIterationCount(iterations) => write!(
                 f,
                 "requirement failed: Maximum number of iterations must be greater than 0, but got {iterations}"
@@ -1332,6 +1343,52 @@ impl<V, E> Graph<V, E> {
         reset_probability: f64,
     ) -> Result<Graph<f64, f64>, GraphError> {
         self.page_rank_with_source(iterations, reset_probability, None)
+    }
+
+    /// Continues fixed-iteration GraphX PageRank from a previous rank graph.
+    /// Spark checks only that both graphs have the same number of vertices,
+    /// then continues with the previous graph's vertex ranks and weighted edges.
+    pub fn page_rank_with_previous(
+        &self,
+        iterations: usize,
+        reset_probability: f64,
+        previous_page_rank: &Graph<f64, f64>,
+    ) -> Result<Graph<f64, f64>, GraphError> {
+        if iterations == 0 {
+            return Err(GraphError::InvalidIterationCount);
+        }
+        if !reset_probability.is_finite() || !(0.0..=1.0).contains(&reset_probability) {
+            return Err(GraphError::InvalidResetProbability);
+        }
+        if self.vertices.len() != previous_page_rank.vertices.len() {
+            return Err(GraphError::PageRankVertexCountMismatch {
+                graph_vertices: self.vertices.len(),
+                previous_graph_vertices: previous_page_rank.vertices.len(),
+            });
+        }
+
+        let edges = previous_page_rank.edges.clone();
+        let mut ranks = previous_page_rank.vertices.clone();
+        for _ in 0..iterations {
+            let mut incoming = BTreeMap::<VertexId, f64>::new();
+            for edge in &edges {
+                *incoming.entry(edge.dst_id).or_default() += ranks[&edge.src_id] * edge.attr;
+            }
+            ranks = ranks
+                .keys()
+                .map(|&id| {
+                    let received = incoming.get(&id).copied().unwrap_or_default();
+                    (id, reset_probability + (1.0 - reset_probability) * received)
+                })
+                .collect();
+        }
+        normalize_page_ranks(&mut ranks, false);
+
+        Ok(Graph {
+            vertices: ranks,
+            edges,
+            cached: false,
+        })
     }
 
     /// GraphX PageRank.runWithOptions(..., Some(source_id)): teleport only to

@@ -1,0 +1,22 @@
+[
+  {
+    "case": "resume_previous_result",
+    "vertices": [[1, 0.9528571428571431], [2, 0.7357142857142859], [3, 1.3585714285714285], [4, 0.9528571428571431]],
+    "edges": [[1, 2, 0.5], [1, 3, 0.5], [2, 3, 1.0], [3, 1, 0.5], [3, 4, 0.5]]
+  },
+  {
+    "case": "uses_previous_graph_topology",
+    "vertices": [[10, 1.2883424571479851], [20, 1.4063238505489244], [30, 0.7309820814263065], [40, 0.5743516108767835]],
+    "edges": [[10, 20, 0.5], [20, 30, 0.25], [30, 10, 0.75], [40, 10, 0.5]]
+  },
+  {
+    "case": "empty",
+    "vertices": [],
+    "edges": []
+  },
+  {
+    "case": "vertex_count_mismatch",
+    "exceptionClass": "IllegalArgumentException",
+    "message": "requirement failed: Graph and previous pageRankGraph must have the same number of vertices but got 4 and 2"
+  }
+]
