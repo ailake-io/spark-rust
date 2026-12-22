@@ -621,9 +621,14 @@ pub(crate) enum CatalogStatement {
     Use {
         name: String,
     },
-    /// `DESCRIBE [TABLE] name` sem `EXTENDED`/`FORMATTED`/coluna/partição.
+    /// `DESCRIBE [TABLE] [EXTENDED|FORMATTED] name`, sem coluna/partição.
     DescribeTable {
         name: Vec<String>,
+        extended: bool,
+    },
+    /// `SHOW VIEWS [IN db] [LIKE pattern]`.
+    ShowViews {
+        pattern: Option<String>,
     },
 }
 
@@ -891,11 +896,10 @@ pub(crate) fn parse_catalog_statement(sql: &str) -> Option<Result<CatalogStateme
         parser.any_keyword(&["DESCRIBE", "DESC"])
     } {
         parser.keyword("TABLE");
-        // `EXTENDED`/`FORMATTED`, `DESCRIBE FUNCTION|DATABASE|QUERY|...` e
-        // `DESCRIBE t col` ficam com o caminho SQL genérico.
+        // `DESCRIBE FUNCTION|DATABASE|QUERY|...` e `DESCRIBE t col` ficam
+        // com o caminho SQL genérico.
+        let extended = parser.any_keyword(&["EXTENDED", "FORMATTED"]);
         const OTHER: &[&str] = &[
-            "EXTENDED",
-            "FORMATTED",
             "FUNCTION",
             "DATABASE",
             "SCHEMA",
@@ -913,7 +917,17 @@ pub(crate) fn parse_catalog_statement(sql: &str) -> Option<Result<CatalogStateme
         if !parser.done() {
             return None;
         }
-        name.map(|name| CatalogStatement::DescribeTable { name })
+        name.map(|name| CatalogStatement::DescribeTable { name, extended })
+    } else if {
+        parser.position = 0;
+        parser.keywords(&["SHOW", "VIEWS"])
+    } {
+        if parser.any_keyword(&["FROM", "IN"]) {
+            parser.identifier();
+        }
+        parser.keyword("LIKE");
+        let pattern = parser.text();
+        Some(CatalogStatement::ShowViews { pattern })
     } else {
         return None;
     };
@@ -1208,9 +1222,19 @@ pub(crate) fn show_create_table(
             escape_single_quoted(&format!("file:{}", table.location.display()))
         ));
     }
-    if !table.properties.is_empty() {
+    if let Some(comment) = table.properties.get("__spark_rust.comment") {
+        out.push_str(&format!("COMMENT '{}'\n", escape_single_quoted(comment)));
+    }
+    // `__spark_rust.*` entries are internal (comment, column defaults).
+    let properties = table
+        .properties
+        .iter()
+        .filter(|(key, _)| !key.starts_with("__spark_rust."))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<BTreeMap<_, _>>();
+    if !properties.is_empty() {
         out.push_str("TBLPROPERTIES ");
-        out.push_str(&concat_by_multi_lines(&quote_pairs(&table.properties)));
+        out.push_str(&concat_by_multi_lines(&quote_pairs(&properties)));
     }
     out
 }

@@ -4289,7 +4289,41 @@ impl ConnectSession {
             }
             // `DescribeTableCommand` sem detalhes: `describeSchema` e, se houver,
             // `describePartitionInfo`; os tipos saem em `simpleString`.
-            CatalogStatement::DescribeTable { name } => {
+            CatalogStatement::ShowViews { pattern } => {
+                let temporary = self
+                    .temp_views
+                    .lock()
+                    .map_err(|_| {
+                        ConnectError::UnsupportedPlan("temp view lock is poisoned".into())
+                    })?
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let mut names = Vec::new();
+                for view in temporary {
+                    if self.sql.table(&view).await.is_ok() {
+                        names.push(view);
+                    }
+                }
+                names.sort();
+                if let Some(pattern) = &pattern {
+                    names = catalog::filter_pattern(&names, pattern);
+                }
+                let rows = names.len();
+                Ok(RecordBatch::try_new(
+                    Arc::new(Schema::new(vec![
+                        Field::new("namespace", DataType::Utf8, false),
+                        Field::new("viewName", DataType::Utf8, false),
+                        Field::new("isTemporary", DataType::Boolean, false),
+                    ])),
+                    vec![
+                        Arc::new(StringArray::from(vec![""; rows])),
+                        Arc::new(StringArray::from(names)),
+                        Arc::new(datafusion::arrow::array::BooleanArray::from(vec![true; rows])),
+                    ],
+                )?)
+            }
+            CatalogStatement::DescribeTable { name, extended } => {
                 // Views temporárias são procuradas pelo nome sem crases.
                 let name = match name.as_slice() {
                     [single] => single.clone(),
@@ -4301,10 +4335,14 @@ impl ConnectSession {
                 };
                 let relation = self.table_read_relation(&name).await?;
                 let schema = self.plan_relation(&relation).await?.arrow_schema();
-                let partitions = match self.resolve_catalog_object(&name, None).await? {
-                    Some(CatalogObject::Table(table)) => table.partition_columns,
-                    _ => Vec::new(),
+                let catalog_table = match self.resolve_catalog_object(&name, None).await? {
+                    Some(CatalogObject::Table(table)) => Some(table),
+                    _ => None,
                 };
+                let partitions = catalog_table
+                    .as_ref()
+                    .map(|table| table.partition_columns.clone())
+                    .unwrap_or_default();
                 let mut rows: Vec<(String, String, Option<String>)> = Vec::new();
                 let describe = |rows: &mut Vec<_>, field: &Field| -> Result<(), ConnectError> {
                     rows.push((
@@ -4339,6 +4377,45 @@ impl ConnectSession {
                                 ))
                             })?;
                         describe(&mut rows, field)?;
+                    }
+                }
+                if let (true, Some(table)) = (extended, &catalog_table) {
+                    let mut detail = |key: &str, value: String| {
+                        rows.push((key.into(), value, Some(String::new())));
+                    };
+                    detail("", String::new());
+                    detail("# Detailed Table Information", String::new());
+                    detail("Catalog", "spark_catalog".into());
+                    detail("Database", table.database.clone());
+                    detail("Table", table.name.clone());
+                    detail("Created Time", spark_created_time(&table.location));
+                    detail("Last Access", "UNKNOWN".into());
+                    detail("Created By", "Spark 4.3.0".into());
+                    detail(
+                        "Type",
+                        if table.managed { "MANAGED" } else { "EXTERNAL" }.into(),
+                    );
+                    detail("Provider", table.provider.clone());
+                    if let Some(comment) = table.properties.get(TABLE_COMMENT_PROPERTY) {
+                        detail("Comment", comment.clone());
+                    }
+                    let properties = visible_table_properties(&table.properties);
+                    if !properties.is_empty() {
+                        detail(
+                            "Table Properties",
+                            format!(
+                                "[{}]",
+                                properties
+                                    .iter()
+                                    .map(|(k, v)| format!("{k}={v}"))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                        );
+                    }
+                    detail("Location", format!("file:{}", table.location.display()));
+                    if !partitions.is_empty() {
+                        detail("Partition Provider", "Catalog".into());
                     }
                 }
                 let schema = Arc::new(Schema::new(vec![
@@ -5722,13 +5799,76 @@ impl ConnectSession {
                         vec![key, value]
                     })
                     .collect(),
-                None => table
-                    .properties
-                    .iter()
+                None => visible_table_properties(&table.properties)
+                    .into_iter()
                     .map(|(key, value)| vec![key.clone(), value.clone()])
                     .collect(),
             };
             return rows(&["key", "value"], listed).map(Some);
+        }
+        if let Some(rest) = rest_after("COMMENT ON TABLE ") {
+            let name = table_word(rest);
+            let after = rest[rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len())..].trim();
+            let Some(value) = after
+                .get(..2)
+                .filter(|is| is.eq_ignore_ascii_case("IS"))
+                .map(|_| after[2..].trim())
+            else {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "[PARSE_SYNTAX_ERROR] Syntax error at or near end of input. SQLSTATE: 42601"
+                )));
+            };
+            let comment = (!value.eq_ignore_ascii_case("NULL"))
+                .then(|| value.trim_matches(['\'', '"']).replace("''", "'"));
+            self.update_table_properties(&name, |properties| {
+                match comment {
+                    Some(comment) => {
+                        properties.insert(TABLE_COMMENT_PROPERTY.into(), comment);
+                    }
+                    None => {
+                        properties.remove(TABLE_COMMENT_PROPERTY);
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+            return rows(&[], Vec::new()).map(Some);
+        }
+        if let Some(rest) = rest_after("TRUNCATE TABLE ") {
+            let name = table_word(rest);
+            if let Ok(table) = self.resolve_table_only(&name, "TRUNCATE TABLE").await {
+                if table.location.is_dir() {
+                    let io = |error: std::io::Error| {
+                        ConnectError::UnsupportedPlan(format!(
+                            "could not truncate {}: {error}",
+                            table.location.display()
+                        ))
+                    };
+                    std::fs::remove_dir_all(&table.location).map_err(io)?;
+                    std::fs::create_dir_all(&table.location).map_err(io)?;
+                }
+                self.update_catalog(|catalog| {
+                    catalog.touch();
+                    Ok(())
+                })?;
+                return rows(&[], Vec::new()).map(Some);
+            }
+        }
+        if let Some(rest) = rest_after("ALTER VIEW ") {
+            // `ALTER VIEW v AS query` replaces the view's query.
+            let upper_rest = rest.to_ascii_uppercase();
+            if let Some(at) = upper_rest.find(" AS ") {
+                let name = rest[..at].trim();
+                let body = rest[at + 4..].trim();
+                let is_temp = self
+                    .temp_views
+                    .lock()
+                    .map_err(|_| ConnectError::UnsupportedPlan("temp view lock is poisoned".into()))?
+                    .contains(&name.replace('`', "").to_lowercase());
+                let kind = if is_temp { "TEMPORARY VIEW" } else { "VIEW" };
+                Box::pin(self.run_sql(&format!("CREATE OR REPLACE {kind} {name} AS {body}"))).await?;
+                return rows(&[], Vec::new()).map(Some);
+            }
         }
         if let Some(rest) = rest_after("SHOW CREATE TABLE ") {
             let name = table_word(rest);
@@ -5793,6 +5933,145 @@ impl ConnectSession {
                     Ok(())
                 })
                 .await?;
+                return rows(&[], Vec::new()).map(Some);
+            }
+            let after_name = rest[rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len())..]
+                .trim_start();
+            let after_upper = after_name.to_ascii_uppercase();
+            if after_upper.starts_with("RENAME COLUMN ") {
+                let table = self.resolve_table_only(&name, "ALTER TABLE ... RENAME COLUMN").await?;
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "[UNSUPPORTED_FEATURE.TABLE_OPERATION] The feature is not supported: Table {} does not support RENAME COLUMN. Please check the current catalog and namespace to make sure the qualified table name is expected, and also check the catalog implementation which is configured by \"spark.sql.catalog\". SQLSTATE: 0A000",
+                    table.quoted_name()
+                )));
+            }
+            if let Some(clause) = clause("ADD COLUMNS") {
+                let mut table = self.resolve_table_only(&name, "ALTER TABLE ... ADD COLUMNS").await?;
+                let current = parse_spark_schema(&table.schema_ddl)?;
+                let added = parse_spark_schema(&clause)?;
+                for field in added.fields() {
+                    if current
+                        .fields()
+                        .iter()
+                        .any(|f| f.name().eq_ignore_ascii_case(field.name()))
+                    {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "[COLUMN_ALREADY_EXISTS] The column `{}` already exists. Choose another name or rename the existing column. SQLSTATE: 42711",
+                            field.name()
+                        )));
+                    }
+                }
+                // New data columns go before the partition columns.
+                let is_partition = |f: &datafusion::arrow::datatypes::FieldRef| {
+                    table
+                        .partition_columns
+                        .iter()
+                        .any(|p| p.eq_ignore_ascii_case(f.name()))
+                };
+                let fields = current
+                    .fields()
+                    .iter()
+                    .filter(|f| !is_partition(f))
+                    .chain(added.fields().iter())
+                    .chain(current.fields().iter().filter(|f| is_partition(f)))
+                    .cloned()
+                    .collect::<datafusion::arrow::datatypes::Fields>();
+                table.schema_ddl = schema_fields_to_ddl(&fields)?;
+                self.update_catalog(|catalog| catalog.put(table))?;
+                return rows(&[], Vec::new()).map(Some);
+            }
+            let partition_op = if after_upper.starts_with("DROP ") {
+                Some(false)
+            } else if after_upper.starts_with("ADD ") && after_upper.contains("PARTITION") {
+                Some(true)
+            } else {
+                None
+            };
+            if let Some(add) = partition_op {
+                let table = self.resolve_table_only(&name, "ALTER TABLE ... PARTITION").await?;
+                let tolerant = after_upper.contains(if add { "IF NOT EXISTS" } else { "IF EXISTS" });
+                let mut dirs = Vec::new();
+                let mut rest = after_name;
+                while let Some(open) = rest.find('(') {
+                    let close = rest[open..].find(')').map_or(rest.len(), |i| open + i);
+                    let spec = parse_sql_properties(&rest[open + 1..close]);
+                    rest = &rest[(close + 1).min(rest.len())..];
+                    let mut dir = table.location.clone();
+                    for (column, value) in &spec {
+                        if !table.partition_columns.iter().any(|p| p.eq_ignore_ascii_case(column)) {
+                            return Err(ConnectError::UnsupportedPlan(format!(
+                                "[PARTITIONS_NOT_FOUND] The partition(s) PARTITION (`{column}` = {value}) cannot be found in table `{}`.`{}`.",
+                                table.database, table.name
+                            )));
+                        }
+                        dir = dir.join(format!(
+                            "{column}={}",
+                            engine_sql::spark_escape_path_name(value)
+                        ));
+                    }
+                    let shown = spec
+                        .iter()
+                        .map(|(column, value)| format!("`{column}` = {value}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    dirs.push((dir, shown));
+                }
+                for (dir, shown) in dirs {
+                    if !dir.starts_with(&table.location) || dir == table.location {
+                        continue;
+                    }
+                    let io = |error: std::io::Error| {
+                        ConnectError::UnsupportedPlan(format!("{}: {error}", dir.display()))
+                    };
+                    if add {
+                        std::fs::create_dir_all(&dir).map_err(io)?;
+                    } else if dir.is_dir() {
+                        std::fs::remove_dir_all(&dir).map_err(io)?;
+                    } else if !tolerant {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "[PARTITIONS_NOT_FOUND] The partition(s) PARTITION ({shown}) cannot be found in table `{}`.`{}`.\nVerify the partition specification and table name.\nTo tolerate the error on drop use ALTER TABLE … DROP IF EXISTS PARTITION. SQLSTATE: 428FT",
+                            table.database, table.name
+                        )));
+                    }
+                }
+                self.update_catalog(|catalog| {
+                    catalog.touch();
+                    Ok(())
+                })?;
+                return rows(&[], Vec::new()).map(Some);
+            }
+            if after_upper.starts_with("RENAME TO ") {
+                let mut table = self.resolve_table_only(&name, "ALTER TABLE ... RENAME TO").await?;
+                let target = after_name["RENAME TO ".len()..].trim().replace('`', "");
+                let (database, new_name) =
+                    catalog::parse_table_identifier(&target, &table.database)?;
+                if self.catalog_table(&database, &new_name)?.is_some() {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "[TABLE_OR_VIEW_ALREADY_EXISTS] Cannot rename {} to `spark_catalog`.`{database}`.`{new_name}` because it already exists. Choose a different name, drop or replace the existing object, or add the IF NOT EXISTS clause to tolerate pre-existing objects. SQLSTATE: 42P07",
+                        table.quoted_name()
+                    )));
+                }
+                let (old_database, old_name) = (table.database.clone(), table.name.clone());
+                if table.managed {
+                    let location = self.update_catalog(|catalog| {
+                        Ok(catalog.default_table_path(&database, &new_name))
+                    })?;
+                    if table.location.exists() {
+                        std::fs::rename(&table.location, &location).map_err(|error| {
+                            ConnectError::UnsupportedPlan(format!(
+                                "could not move table data to {}: {error}",
+                                location.display()
+                            ))
+                        })?;
+                    }
+                    table.location = location;
+                }
+                table.database = database;
+                table.name = new_name;
+                self.update_catalog(|catalog| {
+                    catalog.remove(&old_database, &old_name)?;
+                    catalog.put(table)
+                })?;
                 return rows(&[], Vec::new()).map(Some);
             }
         }
@@ -6152,9 +6431,11 @@ impl ConnectSession {
         let (TableObject::TableName(table), Some(source)) = (&insert.table, &insert.source) else {
             return Ok(false);
         };
-        if !insert.columns.is_empty() {
-            return Ok(false);
-        }
+        let column_list = insert
+            .columns
+            .iter()
+            .map(|column| column.to_string().replace('`', ""))
+            .collect::<Vec<_>>();
         // `PARTITION (p = 'x')`: static values follow the data columns, as
         // Spark's positional insert; a bare `PARTITION (p)` is dynamic.
         let static_partitions = insert
@@ -6170,7 +6451,47 @@ impl ConnectSession {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let source_sql = if static_partitions.is_empty() {
+        let source_sql = if !column_list.is_empty() {
+            // `INSERT INTO t (cols)`: other columns take their DEFAULT, else NULL.
+            let (db, bare) =
+                catalog::parse_table_identifier(&table.to_string(), &self.current_database()?)?;
+            let Some(target) = self.catalog_table(&db, &bare)? else {
+                return Ok(false);
+            };
+            let schema = parse_spark_schema(&target.schema_ddl)?;
+            let aliases = (0..column_list.len())
+                .map(|i| format!("__c{i}"))
+                .collect::<Vec<_>>();
+            let mut select = Vec::new();
+            for field in schema.fields() {
+                let position = column_list
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(field.name()));
+                let static_value = static_partitions.iter().any(|p| {
+                    p.rsplit(" AS ")
+                        .next()
+                        .is_some_and(|n| n.trim_matches('`').eq_ignore_ascii_case(field.name()))
+                });
+                if static_value {
+                    continue;
+                }
+                let expr = match position {
+                    Some(i) => aliases[i].clone(),
+                    None => target
+                        .properties
+                        .get(&format!("{COLUMN_DEFAULT_PREFIX}{}", field.name().to_lowercase()))
+                        .cloned()
+                        .unwrap_or_else(|| "NULL".into()),
+                };
+                select.push(format!("{expr} AS {}", quote_sql_identifier(field.name())));
+            }
+            select.extend(static_partitions.iter().cloned());
+            format!(
+                "SELECT {} FROM ({source}) AS __spark_insert_source({})",
+                select.join(", "),
+                aliases.join(", ")
+            )
+        } else if static_partitions.is_empty() {
             source.to_string()
         } else {
             format!(
@@ -6199,7 +6520,48 @@ impl ConnectSession {
             }),
             ..Default::default()
         };
-        let mode = if insert.overwrite {
+        let static_values = insert
+            .partitioned
+            .iter()
+            .flatten()
+            .filter_map(|expr| match expr {
+                datafusion::sql::sqlparser::ast::Expr::BinaryOp { left, op, right }
+                    if *op == datafusion::sql::sqlparser::ast::BinaryOperator::Eq =>
+                {
+                    Some((
+                        left.to_string().trim_matches('`').to_owned(),
+                        right.to_string().trim_matches(['\'', '"']).to_owned(),
+                    ))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let mode = if insert.overwrite && !static_values.is_empty() {
+            // Static `PARTITION (p = v)`: only that partition is replaced.
+            let table = self.catalog_table(&database, &name)?.expect("checked above");
+            let mut dir = table.location.clone();
+            for column in &table.partition_columns {
+                let Some((_, value)) = static_values
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(column))
+                else {
+                    break;
+                };
+                dir = dir.join(format!(
+                    "{column}={}",
+                    engine_sql::spark_escape_path_name(value)
+                ));
+            }
+            if dir != table.location && dir.starts_with(&table.location) && dir.is_dir() {
+                std::fs::remove_dir_all(&dir).map_err(|error| {
+                    ConnectError::UnsupportedPlan(format!(
+                        "could not overwrite partition {}: {error}",
+                        dir.display()
+                    ))
+                })?;
+            }
+            SaveMode::Append
+        } else if insert.overwrite {
             SaveMode::Overwrite
         } else {
             SaveMode::Append
@@ -14484,14 +14846,21 @@ fn parse_managed_create_table(sql: &str) -> Option<ManagedCreateTable> {
     let [Statement::CreateTable(create)] = statements.as_slice() else {
         return None;
     };
-    let formats = create.hive_formats.as_ref()?;
-    let Some(HiveIOFormat::Using { format }) = &formats.storage else {
-        return None;
+    // Without USING, Spark 4 creates a data source table in
+    // spark.sql.sources.default (parquet).
+    let (format, formats_location) = match create.hive_formats.as_ref() {
+        Some(formats) => match &formats.storage {
+            Some(HiveIOFormat::Using { format }) => {
+                (format.value.clone(), formats.location.clone())
+            }
+            None if formats.row_format.is_none() => ("parquet".into(), formats.location.clone()),
+            _ => return None,
+        },
+        None => ("parquet".into(), None),
     };
-    if formats.location.is_some()
-        || create.location.is_some()
-        || create.external
-        || create.temporary
+    // LOCATION makes an external table, written like `saveAsTable` with `path`.
+    let location = formats_location.or_else(|| create.location.clone());
+    if create.temporary
         || (create.columns.is_empty() && create.query.is_none())
     {
         return None;
@@ -14535,16 +14904,28 @@ fn parse_managed_create_table(sql: &str) -> Option<ManagedCreateTable> {
             .collect(),
         _ => Default::default(),
     };
-    let _ = &mut options;
-    let properties = properties_clause
+    if let Some(location) = location {
+        options.insert("path".into(), location.trim_matches('\'').to_owned());
+    }
+    let mut properties = properties_clause
         .as_deref()
         .map(parse_sql_properties)
         .unwrap_or_default();
+    for column in &create.columns {
+        for option in &column.options {
+            if let datafusion::sql::sqlparser::ast::ColumnOption::Default(expr) = &option.option {
+                properties.push((
+                    format!("{COLUMN_DEFAULT_PREFIX}{}", column.name.value.to_lowercase()),
+                    expr.to_string(),
+                ));
+            }
+        }
+    }
     Some(ManagedCreateTable {
         properties,
         name: create.name.to_string().replace('`', ""),
         columns,
-        format: format.value.to_ascii_lowercase(),
+        format: format.to_ascii_lowercase(),
         query: create.query.as_ref().map(|query| query.to_string()),
         partition_by,
         options,
@@ -18711,4 +19092,54 @@ mod managed_create_table_tests {
                 .is_some_and(|c| c.partition_by == ["p"])
         );
     }
+}
+
+/// Table property holding `COMMENT ON TABLE`; Spark keeps the comment apart
+/// from TBLPROPERTIES, so it is hidden from them.
+const TABLE_COMMENT_PROPERTY: &str = "__spark_rust.comment";
+/// Prefix of the column `DEFAULT` expressions kept with a table.
+const COLUMN_DEFAULT_PREFIX: &str = "__spark_rust.default.";
+
+/// TBLPROPERTIES as Spark shows them (internal entries left out).
+fn visible_table_properties(
+    properties: &std::collections::BTreeMap<String, String>,
+) -> Vec<(&String, &String)> {
+    properties
+        .iter()
+        .filter(|(key, _)| !key.starts_with("__spark_rust."))
+        .collect()
+}
+
+/// `Created Time` of DESCRIBE EXTENDED: the location's modification time,
+/// in Java's `Date.toString` layout (UTC).
+fn spark_created_time(location: &std::path::Path) -> String {
+    let seconds = std::fs::metadata(location)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |duration| duration.as_secs() as i64);
+    let days = seconds.div_euclid(86_400);
+    let rem = seconds.rem_euclid(86_400);
+    // Civil date from days since the epoch (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    format!(
+        "{} {} {day:02} {:02}:{:02}:{:02} UTC {year}",
+        DAYS[days.rem_euclid(7) as usize],
+        MONTHS[(month - 1) as usize],
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
 }

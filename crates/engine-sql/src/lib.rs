@@ -22494,7 +22494,7 @@ impl NativeGroupedData {
 }
 
 /// Spark's `ExternalCatalogUtils.escapePathName` for partition values.
-pub(crate) fn spark_escape_path_name(value: &str) -> String {
+pub fn spark_escape_path_name(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
         let special = matches!(
