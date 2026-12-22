@@ -1460,6 +1460,74 @@ impl ConnectSession {
         Ok((data, row_count))
     }
 
+    /// Executes a root plan for `ExecutePlan`: Arrow IPC chunks of about
+    /// `spark.connect.grpc.arrow.maxBatchSize` (4 MiB) each, with their row
+    /// counts, as Spark streams results (one message per chunk keeps large
+    /// results under the client's 128 MiB message limit).
+    pub async fn execute_plan_arrow_chunks(
+        &self,
+        plan: &proto::Plan,
+    ) -> Result<
+        (
+            Vec<(Vec<u8>, i64)>,
+            Vec<proto::execute_plan_response::ObservedMetrics>,
+        ),
+        ConnectError,
+    > {
+        const MAX_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+        if let Some(proto::plan::OpType::Root(relation)) = plan.op_type.as_ref() {
+            if matches!(
+                relation.rel_type.as_ref(),
+                Some(proto::relation::RelType::CollectMetrics(_))
+            ) {
+                let (data, rows, metrics) =
+                    self.execute_plan_arrow_response_with_metrics(plan).await?;
+                return Ok((vec![(data, rows)], metrics));
+            }
+        }
+        let query = self.query_for_plan(plan).await?;
+        let schema = query.arrow_schema();
+        reject_nanosecond_timestamps(&schema)?;
+        let batches = query.collect().await?;
+        let mut chunks = Vec::new();
+        let mut pending: Vec<RecordBatch> = Vec::new();
+        let mut pending_bytes = 0_usize;
+        let mut flush = |pending: &mut Vec<RecordBatch>| -> Result<(), ConnectError> {
+            let batch = datafusion::arrow::compute::concat_batches(&schema, pending.iter())
+                .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?;
+            let rows = batch.num_rows() as i64;
+            chunks.push((encode_batches(schema.as_ref(), &[batch])?, rows));
+            pending.clear();
+            Ok(())
+        };
+        for batch in batches {
+            let rows = batch.num_rows();
+            if rows == 0 {
+                continue;
+            }
+            let row_bytes = (batch.get_array_memory_size() / rows).max(1);
+            let mut offset = 0;
+            while offset < rows {
+                let room = MAX_CHUNK_BYTES.saturating_sub(pending_bytes) / row_bytes;
+                let take = room.max(1).min(rows - offset);
+                pending.push(batch.slice(offset, take));
+                pending_bytes += take * row_bytes;
+                offset += take;
+                if pending_bytes >= MAX_CHUNK_BYTES {
+                    flush(&mut pending)?;
+                    pending_bytes = 0;
+                }
+            }
+        }
+        if !pending.is_empty() {
+            flush(&mut pending)?;
+        }
+        if chunks.is_empty() {
+            chunks.push((encode_batches(schema.as_ref(), &[RecordBatch::new_empty(schema.clone())])?, 0));
+        }
+        Ok((chunks, Vec::new()))
+    }
+
     /// Executes a Connect plan and returns Arrow IPC data, row count, and
     /// metrics for a root CollectMetrics relation.
     pub async fn execute_plan_arrow_response_with_metrics(
@@ -8936,6 +9004,7 @@ impl ConnectSession {
                             corrupt_column: options
                                 .get("columnnameofcorruptrecord")
                                 .map_or("_corrupt_record".into(), |v| v.to_string()),
+                            multi_line: multiline,
                         };
                         let time_zone = self
                             .sql

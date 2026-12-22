@@ -337,9 +337,15 @@ pub(crate) fn read_json(
     // Files are read, parsed and (without a schema) inferred in parallel;
     // rows keep file order.
     let infer_types = schema.is_none();
-    let read_file = |file: &SelectedFile| -> Result<(Vec<Record>, T), String> {
-        let text =
-            std::fs::read_to_string(&file.path).map_err(|e| format!("{}: {e}", file.path))?;
+    let read_file = |&(file_index, (start, end)): &(usize, (u64, u64))| -> Result<(Vec<Record>, T), String> {
+        use std::io::{Read, Seek, SeekFrom};
+        let path = &files[file_index].path;
+        let mut file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+        file.seek(SeekFrom::Start(start)).map_err(|e| format!("{path}: {e}"))?;
+        let mut text = String::with_capacity((end - start) as usize);
+        file.take(end - start)
+            .read_to_string(&mut text)
+            .map_err(|e| format!("{path}: {e}"))?;
         let records = records(&text, options.multi_line);
         let inferred = if infer_types {
             records
@@ -357,23 +363,27 @@ pub(crate) fn read_json(
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let mut rows: Vec<(usize, Record)> = Vec::new();
     let mut file_types = T::Obj(BTreeMap::new());
-    let mut index = 0;
-    for chunk in files.chunks(threads) {
+    let mut tasks: Vec<(usize, (u64, u64))> = Vec::new();
+    for (index, file) in files.iter().enumerate() {
+        for range in crate::csv_source::line_ranges(&file.path, !options.multi_line)? {
+            tasks.push((index, range));
+        }
+    }
+    for chunk in tasks.chunks(threads) {
         let results = std::thread::scope(|scope| {
             let handles = chunk
                 .iter()
-                .map(|file| scope.spawn(move || read_file(file)))
+                .map(|task| scope.spawn(move || read_file(task)))
                 .collect::<Vec<_>>();
             handles
                 .into_iter()
                 .map(|h| h.join().unwrap_or_else(|_| Err("JSON reader thread panicked".into())))
                 .collect::<Vec<_>>()
         });
-        for result in results {
+        for (result, &(index, _)) in results.into_iter().zip(chunk) {
             let (records, inferred) = result?;
             rows.extend(records.into_iter().map(|r| (index, r)));
             file_types = merge(file_types, inferred);
-            index += 1;
         }
     }
     let user_schema = schema.is_some();

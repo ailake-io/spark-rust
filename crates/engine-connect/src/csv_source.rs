@@ -33,6 +33,8 @@ pub(crate) struct CsvOptions {
     pub prefers_decimal: bool,
     pub mode: Mode,
     pub corrupt_column: String,
+    /// `multiLine`: records may span lines, so files are not split.
+    pub multi_line: bool,
 }
 
 impl Mode {
@@ -55,6 +57,7 @@ struct Record {
 /// Only one record is held at a time, whatever the file size.
 fn for_each_record(
     path: &str,
+    (range_start, range_end): (u64, u64),
     options: &CsvOptions,
     mut visit: impl FnMut(Record) -> Result<(), String>,
 ) -> Result<(), String> {
@@ -74,7 +77,10 @@ fn for_each_record(
     if let Some(terminator) = options.terminator {
         builder.terminator(csv::Terminator::Any(terminator));
     }
-    let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(range_start))
+        .map_err(|e| format!("{path}: {e}"))?;
+    let file = std::io::Read::take(file, range_end - range_start);
     let mut reader = builder.from_reader(std::io::BufReader::with_capacity(1 << 20, file));
     let mut record = csv::StringRecord::new();
     loop {
@@ -94,12 +100,53 @@ fn for_each_record(
                     .collect();
                 visit(Record {
                     fields,
-                    span: (start, reader.position().byte()),
+                    span: (range_start + start, range_start + reader.position().byte()),
                 })?;
             }
             Err(error) => return Err(format!("malformed CSV in {path}: {error}")),
         }
     }
+}
+
+/// Byte ranges of `path` that start at line starts, about `size` bytes
+/// each (Spark's file splits): the whole file when it is small or records
+/// may span lines.
+pub(crate) fn line_ranges(path: &str, split: bool) -> Result<Vec<(u64, u64)>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    const SPLIT_BYTES: u64 = 16 << 20;
+    let length = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?.len();
+    if !split || length <= SPLIT_BYTES {
+        return Ok(vec![(0, length)]);
+    }
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()) as u64;
+    let size = (length / threads).max(SPLIT_BYTES);
+    let mut file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut bounds = vec![0_u64];
+    let mut offset = size;
+    let mut buffer = [0_u8; 64 * 1024];
+    while offset < length {
+        file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+        let mut position = offset;
+        let found = loop {
+            let read = file.read(&mut buffer).map_err(|e| e.to_string())?;
+            if read == 0 {
+                break None;
+            }
+            if let Some(at) = buffer[..read].iter().position(|&b| b == b'\n') {
+                break Some(position + at as u64 + 1);
+            }
+            position += read as u64;
+        };
+        match found {
+            Some(next) if next < length => {
+                bounds.push(next);
+                offset = next + size;
+            }
+            _ => break,
+        }
+    }
+    bounds.push(length);
+    Ok(bounds.windows(2).map(|w| (w[0], w[1])).collect())
 }
 
 /// The raw text of a record (for the corrupt-record column), read back from
@@ -386,6 +433,13 @@ fn read_csv_impl(
                 .into(),
         );
     }
+    // (file index, byte range) units read in parallel, in file order.
+    let mut tasks: Vec<(usize, (u64, u64))> = Vec::new();
+    for (index, file) in files.iter().enumerate() {
+        for range in line_ranges(&file.path, !options.multi_line)? {
+            tasks.push((index, range));
+        }
+    }
     let partition_names = files
         .iter()
         .flat_map(|f| f.partitions.iter().map(|(k, _)| k.clone()))
@@ -402,12 +456,13 @@ fn read_csv_impl(
         )),
         None => {
             // Per file (in parallel): header, first row length, column types.
-            let infer_file = |file: &SelectedFile| -> Result<(Option<Vec<Option<String>>>, Option<usize>, Vec<T>), String> {
+            let infer_file = |&(file_index, range): &(usize, (u64, u64))| -> Result<(Option<Vec<Option<String>>>, Option<usize>, Vec<T>), String> {
+                let file = &files[file_index];
                 let mut header = None;
                 let mut first_len = None;
                 let mut types: Vec<T> = Vec::new();
-                let mut first = true;
-                for_each_record(&file.path, options, |record| {
+                let mut first = range.0 == 0;
+                for_each_record(&file.path, range, options, |record| {
                     let is_header = options.header && first;
                     first = false;
                     if is_header {
@@ -433,11 +488,11 @@ fn read_csv_impl(
             let mut header: Option<Vec<Option<String>>> = None;
             let mut first_len: Option<usize> = None;
             let mut types: Vec<T> = Vec::new();
-            for chunk in files.chunks(threads) {
+            for chunk in tasks.chunks(threads) {
                 let results = std::thread::scope(|scope| {
                     let handles = chunk
                         .iter()
-                        .map(|file| scope.spawn(move || infer_file(file)))
+                        .map(|task| scope.spawn(move || infer_file(task)))
                         .collect::<Vec<_>>();
                     handles
                         .into_iter()
@@ -496,7 +551,7 @@ fn read_csv_impl(
         .map(|f| format!("{}:", Value::String(f.name().clone())))
         .collect::<Vec<_>>();
     let corrupt_key = format!("{}:", Value::String(options.corrupt_column.clone()));
-    let read_file = |file_index: usize| -> Result<Vec<RecordBatch>, String> {
+    let read_file = |(file_index, range): (usize, (u64, u64))| -> Result<Vec<RecordBatch>, String> {
         let file = &files[file_index];
         let mut batches = Vec::new();
         let mut lines: Vec<u8> = Vec::with_capacity(1 << 20);
@@ -510,8 +565,8 @@ fn read_csv_impl(
             *rows = 0;
             Ok(())
         };
-        let mut first = true;
-        for_each_record(&file.path, options, |record| {
+        let mut first = range.0 == 0;
+        for_each_record(&file.path, range, options, |record| {
             let is_header = options.header && first;
             first = false;
             if is_header {
@@ -586,14 +641,13 @@ fn read_csv_impl(
     };
     // Files are parsed in parallel; batches keep file order.
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let files_to_read = if schema_only { 0 } else { files.len() };
     let mut batches: Vec<RecordBatch> = Vec::new();
-    let indexes = (0..files_to_read).collect::<Vec<_>>();
-    for chunk in indexes.chunks(threads) {
+    let read_tasks = if schema_only { &[][..] } else { &tasks[..] };
+    for chunk in read_tasks.chunks(threads) {
         let results = std::thread::scope(|scope| {
             let handles = chunk
                 .iter()
-                .map(|&i| scope.spawn(move || read_file(i)))
+                .map(|&task| scope.spawn(move || read_file(task)))
                 .collect::<Vec<_>>();
             handles
                 .into_iter()

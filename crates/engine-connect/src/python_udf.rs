@@ -1641,65 +1641,150 @@ fn run_arrow_python_worker(
             "{eval_name} {name} command or Arrow IPC frame exceeds local limit of {MAX_PYTHON_UDF_BATCH_BYTES} bytes"
         )));
     }
-    let executable =
-        std::env::var_os("SPARK_RUST_PYTHON_EXECUTABLE").unwrap_or_else(|| "python3".into());
-    let mut child = worker_command(&executable)
-        .arg("-c")
-        .arg(PYTHON_ARROW_UDF_SCRIPT)
-        .arg(python_version)
-        .arg(MAX_PYTHON_UDF_BATCH_BYTES.to_string())
-        .arg(eval_type.to_string())
-        .env("SPARK_RUST_UDF_KWARGS", kwargs)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| {
-            DataFusionError::Execution(format!(
-                "could not start Python worker for {eval_name} {name} using {:?}; ensure pandas and PyArrow are installed for eval type 200 and set SPARK_RUST_PYTHON_EXECUTABLE to the matching interpreter: {error}",
-                executable
-            ))
-        })?;
-    {
-        let mut stdin = child.stdin.take().ok_or_else(|| {
-            DataFusionError::Execution(format!(
-                "Python worker stdin unavailable for {eval_name} {name}"
-            ))
-        })?;
-        for byte in cloudpickled_command {
-            write!(stdin, "{byte:02x}").map_err(|error| {
-                DataFusionError::Execution(format!(
-                    "could not send Python UDF {name} command to worker: {error}"
-                ))
-            })?;
-        }
-        writeln!(stdin).map_err(|error| {
-            DataFusionError::Execution(format!(
-                "could not send Python UDF {name} command to worker: {error}"
-            ))
-        })?;
-        write_frame(&mut stdin, input_ipc, name)?;
-        write_frame(&mut stdin, output_schema_ipc, name)?;
+    // The script's stdin for one batch: command hex line, then the frames.
+    let mut request = Vec::with_capacity(cloudpickled_command.len() * 2 + input_ipc.len() + 64);
+    for byte in cloudpickled_command {
+        write!(request, "{byte:02x}").map_err(|error| DataFusionError::Execution(error.to_string()))?;
     }
-    let output = child.wait_with_output().map_err(|error| {
-        DataFusionError::Execution(format!(
-            "could not wait for {eval_name} {name} worker: {error}"
-        ))
+    request.push(b'\n');
+    write_frame(&mut request, input_ipc, name)?;
+    write_frame(&mut request, output_schema_ipc, name)?;
+    let key = format!(
+        "{python_version}|{eval_type}|{kwargs}|{:x}",
+        {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            cloudpickled_command.hash(&mut hasher);
+            hasher.finish()
+        }
+    );
+    let mut worker = match ARROW_WORKERS.lock().ok().and_then(|mut pool| pool.get_mut(&key)?.pop()) {
+        Some(worker) => worker,
+        None => ArrowWorker::spawn(python_version, eval_type, kwargs).map_err(|error| {
+            DataFusionError::Execution(format!(
+                "could not start Python worker for {eval_name} {name}; ensure pandas and PyArrow are installed for eval type 200 and set SPARK_RUST_PYTHON_EXECUTABLE to the matching interpreter: {error}"
+            ))
+        })?,
+    };
+    let (ok, payload) = worker.call(&request).map_err(|error| {
+        DataFusionError::Execution(format!("{eval_name} {name} worker failed: {error}"))
     })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    if !ok {
+        // The worker survives a Python exception; keep it for the next batch.
+        release_arrow_worker(key, worker);
         return Err(DataFusionError::Execution(format!(
-            "{eval_name} {name} worker failed ({}): {}",
-            output.status,
-            stderr.trim()
+            "{eval_name} {name} worker failed (exit status: 1): {}",
+            String::from_utf8_lossy(&payload).trim()
         )));
     }
-    if output.stdout.len() > MAX_PYTHON_UDF_BATCH_BYTES {
+    release_arrow_worker(key, worker);
+    if payload.len() > MAX_PYTHON_UDF_BATCH_BYTES {
         return Err(DataFusionError::Execution(format!(
             "{eval_name} {name} output batch exceeds local limit of {MAX_PYTHON_UDF_BATCH_BYTES} bytes"
         )));
     }
-    Ok(output.stdout)
+    Ok(payload)
+}
+
+/// Runs `PYTHON_ARROW_UDF_SCRIPT` once per request inside one long-lived
+/// interpreter, so a UDF pays Python start-up and imports once instead of
+/// once per batch. Frames: request `u64 len + bytes` (the script's stdin);
+/// reply `u8 ok + u64 len + bytes` (its stdout, or the error text).
+const PYTHON_ARROW_UDF_SERVER: &str = r#"
+import io, os, struct, sys, traceback
+script = os.environ["SPARK_RUST_UDF_SCRIPT"]
+code = compile(script, "<spark-rust-arrow-udf>", "exec")
+out = os.fdopen(os.dup(1), "wb")
+inp = sys.stdin.buffer
+argv = list(sys.argv)
+while True:
+    header = inp.read(8)
+    if len(header) != 8:
+        break
+    request = inp.read(struct.unpack(">Q", header)[0])
+    captured = io.BytesIO()
+    sys.stdin = io.TextIOWrapper(io.BytesIO(request))
+    sys.stdout = io.TextIOWrapper(captured, write_through=True)
+    sys.__stdout__ = sys.stdout
+    sys.argv = list(argv)
+    try:
+        exec(code, {"__name__": "__main__"})
+        sys.stdout.flush()
+        status, payload = 1, captured.getvalue()
+    except BaseException:
+        status, payload = 0, traceback.format_exc().encode()
+    finally:
+        sys.stdout = sys.__stderr__
+    out.write(bytes([status]) + struct.pack(">Q", len(payload)) + payload)
+    out.flush()
+"#;
+
+struct ArrowWorker {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::process::ChildStdout,
+}
+
+impl ArrowWorker {
+    fn spawn(python_version: &str, eval_type: i32, kwargs: &str) -> std::io::Result<Self> {
+        let executable =
+            std::env::var_os("SPARK_RUST_PYTHON_EXECUTABLE").unwrap_or_else(|| "python3".into());
+        let mut child = worker_command(&executable)
+            .arg("-c")
+            .arg(PYTHON_ARROW_UDF_SERVER)
+            .arg(python_version)
+            .arg(MAX_PYTHON_UDF_BATCH_BYTES.to_string())
+            .arg(eval_type.to_string())
+            .env("SPARK_RUST_UDF_KWARGS", kwargs)
+            .env("SPARK_RUST_UDF_SCRIPT", PYTHON_ARROW_UDF_SCRIPT)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let stdin = child.stdin.take().ok_or_else(|| std::io::Error::other("no stdin"))?;
+        let stdout = child.stdout.take().ok_or_else(|| std::io::Error::other("no stdout"))?;
+        Ok(Self { child, stdin, stdout })
+    }
+
+    fn call(&mut self, request: &[u8]) -> std::io::Result<(bool, Vec<u8>)> {
+        use std::io::Read;
+        self.stdin.write_all(&(request.len() as u64).to_be_bytes())?;
+        self.stdin.write_all(request)?;
+        self.stdin.flush()?;
+        let mut header = [0_u8; 9];
+        self.stdout.read_exact(&mut header)?;
+        let length = u64::from_be_bytes(header[1..].try_into().expect("8 bytes")) as usize;
+        if length > MAX_PYTHON_UDF_BATCH_BYTES.max(1 << 20) * 2 {
+            return Err(std::io::Error::other("Python worker reply exceeds local limit"));
+        }
+        let mut payload = vec![0_u8; length];
+        self.stdout.read_exact(&mut payload)?;
+        Ok((header[0] == 1, payload))
+    }
+}
+
+impl Drop for ArrowWorker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Idle workers by UDF (command hash, Python version, eval type, kwargs).
+static ARROW_WORKERS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, Vec<ArrowWorker>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn release_arrow_worker(key: String, worker: ArrowWorker) {
+    let Ok(mut pool) = ARROW_WORKERS.lock() else { return };
+    // ponytail: whole-pool reset past 32 UDFs; LRU if many UDFs stay hot.
+    if !pool.contains_key(&key) && pool.len() >= 32 {
+        pool.clear();
+    }
+    let idle = pool.entry(key).or_default();
+    if idle.len() < std::thread::available_parallelism().map_or(4, |n| n.get()) {
+        idle.push(worker);
+    }
 }
 
 fn contains_year_month_interval(data_type: &DataType, depth: usize) -> bool {

@@ -1404,27 +1404,13 @@ impl SparkConnectServer {
             );
             return Ok(Response::new(tokio_stream::iter(vec![Ok(complete)])));
         }
-        let (response_type, observed_metrics) = match plan.op_type.as_ref() {
+        let (chunks, observed_metrics) = match plan.op_type.as_ref() {
             Some(proto::plan::OpType::Command(_)) => unreachable!("command handled above"),
-            Some(proto::plan::OpType::Root(_)) => {
-                let (data, row_count, metrics) = session
-                    .connect
-                    .execute_plan_arrow_response_with_metrics(plan)
-                    .await
-                    .map_err(connect_status)?;
-                (
-                    proto::execute_plan_response::ResponseType::ArrowBatch(
-                        proto::execute_plan_response::ArrowBatch {
-                            row_count,
-                            data,
-                            start_offset: Some(0),
-                            chunk_index: None,
-                            num_chunks_in_batch: None,
-                        },
-                    ),
-                    metrics,
-                )
-            }
+            Some(proto::plan::OpType::Root(_)) => session
+                .connect
+                .execute_plan_arrow_chunks(plan)
+                .await
+                .map_err(connect_status)?,
             Some(proto::plan::OpType::CompressedOperation(_)) => {
                 return Err(Status::unimplemented(
                     "compressed Connect plans are not implemented",
@@ -1432,27 +1418,44 @@ impl SparkConnectServer {
             }
             None => return Err(Status::invalid_argument("plan operation is required")),
         };
-        let response = proto::ExecutePlanResponse {
-            session_id: request.session_id,
-            server_side_session_id: session.server_side_session_id.clone(),
-            operation_id: request
-                .operation_id
-                .unwrap_or_else(|| Uuid::new_v4().to_string()),
-            response_id: Uuid::new_v4().to_string(),
-            metrics: None,
-            observed_metrics,
-            schema: None,
-            response_type: Some(response_type),
-        };
-        let complete = result_complete_response(
-            &response.session_id,
-            &response.server_side_session_id,
-            &response.operation_id,
-        );
-        Ok(Response::new(tokio_stream::iter(vec![
-            Ok(response),
-            Ok(complete),
-        ])))
+        let operation_id = request
+            .operation_id
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let mut responses = Vec::with_capacity(chunks.len() + 1);
+        let mut start_offset = 0_i64;
+        let last = chunks.len().saturating_sub(1);
+        for (index, (data, row_count)) in chunks.into_iter().enumerate() {
+            responses.push(Ok(proto::ExecutePlanResponse {
+                session_id: request.session_id.clone(),
+                server_side_session_id: session.server_side_session_id.clone(),
+                operation_id: operation_id.clone(),
+                response_id: Uuid::new_v4().to_string(),
+                metrics: None,
+                // Spark sends observed metrics after the result batches.
+                observed_metrics: if index == last {
+                    observed_metrics.clone()
+                } else {
+                    Vec::new()
+                },
+                schema: None,
+                response_type: Some(proto::execute_plan_response::ResponseType::ArrowBatch(
+                    proto::execute_plan_response::ArrowBatch {
+                        row_count,
+                        data,
+                        start_offset: Some(start_offset),
+                        chunk_index: None,
+                        num_chunks_in_batch: None,
+                    },
+                )),
+            }));
+            start_offset += row_count;
+        }
+        responses.push(Ok(result_complete_response(
+            &request.session_id,
+            &session.server_side_session_id,
+            &operation_id,
+        )));
+        Ok(Response::new(tokio_stream::iter(responses)))
     }
 }
 
