@@ -764,6 +764,23 @@ pub(crate) fn decode_rows(
     schema: &SchemaRef,
     time_zone: &str,
 ) -> Result<RecordBatch, String> {
+    // JSON Lines text: serde_json's arbitrary-precision numbers do not go
+    // through arrow-json's `serialize`.
+    let mut lines = String::new();
+    for row in json_rows {
+        lines.push_str(&row.to_string());
+        lines.push('\n');
+    }
+    decode_lines(lines.as_bytes(), json_rows.len(), schema, time_zone)
+}
+
+/// Decodes `rows` JSON Lines objects into a batch of `schema`.
+pub(crate) fn decode_lines(
+    lines: &[u8],
+    rows: usize,
+    schema: &SchemaRef,
+    time_zone: &str,
+) -> Result<RecordBatch, String> {
     let decode_schema = Arc::new(Schema::new(
         schema
             .fields()
@@ -777,17 +794,10 @@ pub(crate) fn decode_rows(
             .collect::<Vec<_>>(),
     ));
     let mut decoder = arrow_json::ReaderBuilder::new(Arc::clone(&decode_schema))
-        .with_batch_size(json_rows.len().max(1))
+        .with_batch_size(rows.max(1))
         .build_decoder()
         .map_err(|error| error.to_string())?;
-    // JSON Lines text: serde_json's arbitrary-precision numbers do not go
-    // through arrow-json's `serialize`.
-    let mut lines = String::new();
-    for row in json_rows {
-        lines.push_str(&row.to_string());
-        lines.push('\n');
-    }
-    let mut remaining = lines.as_bytes();
+    let mut remaining = lines;
     while !remaining.is_empty() {
         let consumed = decoder
             .decode(remaining)

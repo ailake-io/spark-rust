@@ -8941,29 +8941,18 @@ impl ConnectSession {
                             .sql
                             .get_spark_config("spark.sql.session.timeZone")
                             .unwrap_or_else(|| "UTC".into());
-                        if csv_options.mode != csv_source::Mode::Permissive {
-                            // Parse at scan time, only the projected columns.
-                            let (output_schema, _) = csv_source::read_csv_columns(
-                                &listed,
-                                &csv_options,
-                                schema.clone(),
-                                &time_zone,
-                                Some(&[]),
-                            )
-                            .map_err(ConnectError::UnsupportedPlan)?;
-                            let table = csv_source::CsvTable {
-                                files: listed,
-                                options: csv_options,
-                                schema,
-                                output_schema,
-                                time_zone,
-                            };
-                            return Ok(self.sql.read_table_provider(Arc::new(table))?);
-                        }
-                        let (schema, batches) =
-                            csv_source::read_csv(&listed, &csv_options, schema, &time_zone)
+                        // Parsed at scan time, only the projected columns.
+                        let output_schema =
+                            csv_source::csv_schema(&listed, &csv_options, schema.clone(), &time_zone)
                                 .map_err(ConnectError::UnsupportedPlan)?;
-                        return Ok(self.sql.read_batches(schema, vec![batches])?);
+                        let table = csv_source::CsvTable {
+                            files: listed,
+                            options: csv_options,
+                            schema,
+                            output_schema,
+                            time_zone,
+                        };
+                        return Ok(self.sql.read_table_provider(Arc::new(table))?);
                     }
                 }
                 let files = file_selection::select_files(path, &options)

@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::file_selection::SelectedFile;
 use crate::json_source::append_partitions;
-use crate::xml_source::{decode_rows, is_timestamp};
+use crate::xml_source::{decode_lines, is_timestamp};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Mode {
@@ -359,6 +359,27 @@ pub(crate) fn read_csv_columns(
     time_zone: &str,
     required: Option<&[String]>,
 ) -> Result<(SchemaRef, Vec<RecordBatch>), String> {
+    read_csv_impl(files, options, schema, time_zone, required, false)
+}
+
+/// The output schema only (inference pass, no row conversion).
+pub(crate) fn csv_schema(
+    files: &[SelectedFile],
+    options: &CsvOptions,
+    schema: Option<SchemaRef>,
+    time_zone: &str,
+) -> Result<SchemaRef, String> {
+    Ok(read_csv_impl(files, options, schema, time_zone, None, true)?.0)
+}
+
+fn read_csv_impl(
+    files: &[SelectedFile],
+    options: &CsvOptions,
+    schema: Option<SchemaRef>,
+    time_zone: &str,
+    required: Option<&[String]>,
+    schema_only: bool,
+) -> Result<(SchemaRef, Vec<RecordBatch>), String> {
     if files.is_empty() {
         return Err(
             "[UNABLE_TO_INFER_SCHEMA] Unable to infer schema for CSV. It must be specified manually. SQLSTATE: 42KD9"
@@ -437,23 +458,27 @@ pub(crate) fn read_csv_columns(
             .enumerate()
             .all(|(i, f)| Some(i) == corrupt_index || names.contains(f.name()))
     });
-    let mut batches: Vec<RecordBatch> = Vec::new();
-    let mut output_schema: Option<SchemaRef> = None;
-    let mut json_rows: Vec<Value> = Vec::with_capacity(BATCH_ROWS);
-    let mut row_files: Vec<usize> = Vec::with_capacity(BATCH_ROWS);
-    let mut flush = |json_rows: &mut Vec<Value>,
-                     row_files: &mut Vec<usize>,
-                     batches: &mut Vec<RecordBatch>|
-     -> Result<(), String> {
-        let data = decode_rows(json_rows, &data_schema, time_zone)?;
-        let (out_schema, batch) = append_partitions(files, schema.as_ref(), data, row_files)?;
-        output_schema = Some(out_schema);
-        batches.push(batch);
-        json_rows.clear();
-        row_files.clear();
-        Ok(())
-    };
-    for (file_index, file) in files.iter().enumerate() {
+    // Pre-escaped `"name":` keys of the JSON line written per row.
+    let keys = data_schema
+        .fields()
+        .iter()
+        .map(|f| format!("{}:", Value::String(f.name().clone())))
+        .collect::<Vec<_>>();
+    let corrupt_key = format!("{}:", Value::String(options.corrupt_column.clone()));
+    let read_file = |file_index: usize| -> Result<Vec<RecordBatch>, String> {
+        let file = &files[file_index];
+        let mut batches = Vec::new();
+        let mut lines: Vec<u8> = Vec::with_capacity(1 << 20);
+        let mut rows = 0_usize;
+        let mut flush = |lines: &mut Vec<u8>, rows: &mut usize| -> Result<(), String> {
+            let data = decode_lines(lines, *rows, &data_schema, time_zone)?;
+            let row_files = vec![file_index; *rows];
+            let (_, batch) = append_partitions(files, schema.as_ref(), data, &row_files)?;
+            batches.push(batch);
+            lines.clear();
+            *rows = 0;
+            Ok(())
+        };
         let mut first = true;
         for_each_record(&file.path, options, |record| {
             let is_header = options.header && first;
@@ -461,27 +486,40 @@ pub(crate) fn read_csv_columns(
             if is_header {
                 return Ok(());
             }
+            let mark = lines.len();
             let mut malformed = required.is_none() && record.fields.len() != value_count;
-            let mut object = serde_json::Map::new();
+            lines.push(b'{');
             let mut token = 0;
             for (index, field) in data_schema.fields().iter().enumerate() {
                 if Some(index) == corrupt_index {
                     continue;
                 }
                 let wanted = required.is_none_or(|names| names.contains(field.name()));
-                let value = match record.fields.get(token).cloned().flatten().filter(|_| wanted) {
-                    None => Value::Null,
-                    Some(text) => convert(&text, field.data_type()).unwrap_or_else(|()| {
-                        malformed = true;
-                        Value::Null
-                    }),
+                let value = match record.fields.get(token).and_then(Option::as_deref).filter(|_| wanted) {
+                    None => None,
+                    Some(text) => convert(text, field.data_type()).map_or_else(
+                        |()| {
+                            malformed = true;
+                            None
+                        },
+                        Some,
+                    ),
                 };
                 token += 1;
-                object.insert(field.name().clone(), value);
+                if let Some(value) = value {
+                    if lines.len() > mark + 1 {
+                        lines.push(b',');
+                    }
+                    lines.extend_from_slice(keys[index].as_bytes());
+                    serde_json::to_writer(&mut lines, &value).map_err(|e| e.to_string())?;
+                }
             }
             if malformed {
                 match options.mode {
-                    Mode::DropMalformed => return Ok(()),
+                    Mode::DropMalformed => {
+                        lines.truncate(mark);
+                        return Ok(());
+                    }
                     Mode::FailFast => {
                         return Err(format!(
                             "[FAILED_READ_FILE.NO_HINT] Encountered error while reading file file://{}.  SQLSTATE: KD001",
@@ -490,26 +528,54 @@ pub(crate) fn read_csv_columns(
                     }
                     Mode::Permissive => {
                         if corrupt_index.is_some() {
-                            object.insert(
-                                options.corrupt_column.clone(),
-                                Value::String(raw_text(&file.path, record.span)?),
-                            );
+                            if lines.len() > mark + 1 {
+                                lines.push(b',');
+                            }
+                            lines.extend_from_slice(corrupt_key.as_bytes());
+                            serde_json::to_writer(
+                                &mut lines,
+                                &Value::String(raw_text(&file.path, record.span)?),
+                            )
+                            .map_err(|e| e.to_string())?;
                         }
                     }
                 }
             }
-            json_rows.push(Value::Object(object));
-            row_files.push(file_index);
-            if json_rows.len() >= BATCH_ROWS {
-                flush(&mut json_rows, &mut row_files, &mut batches)?;
+            lines.extend_from_slice(b"}\n");
+            rows += 1;
+            if rows >= BATCH_ROWS {
+                flush(&mut lines, &mut rows)?;
             }
             Ok(())
         })?;
+        if rows > 0 {
+            flush(&mut lines, &mut rows)?;
+        }
+        Ok(batches)
+    };
+    // Files are parsed in parallel; batches keep file order.
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let files_to_read = if schema_only { 0 } else { files.len() };
+    let mut batches: Vec<RecordBatch> = Vec::new();
+    let indexes = (0..files_to_read).collect::<Vec<_>>();
+    for chunk in indexes.chunks(threads) {
+        let results = std::thread::scope(|scope| {
+            let handles = chunk
+                .iter()
+                .map(|&i| scope.spawn(move || read_file(i)))
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err("CSV reader thread panicked".into())))
+                .collect::<Vec<_>>()
+        });
+        for result in results {
+            batches.extend(result?);
+        }
     }
-    if !json_rows.is_empty() || batches.is_empty() {
-        flush(&mut json_rows, &mut row_files, &mut batches)?;
-    }
-    let schema = output_schema.expect("flushed at least once");
+    let empty = decode_lines(b"", 0, &data_schema, time_zone)?;
+    let (schema, empty) = append_partitions(files, schema.as_ref(), empty, &[])?;
+    let batches = if batches.is_empty() { vec![empty] } else { batches };
     Ok((schema, batches))
 }
 
