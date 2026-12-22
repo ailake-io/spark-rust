@@ -19691,10 +19691,36 @@ impl NativeSession {
     ) -> Result<NativeQuery> {
         let path = self.listing_path(path).await?;
         let (schema, partitions) = self.hive_partitions(&path, schema).await?;
-        let mut options = ParquetReadOptions::default().table_partition_cols(partitions);
-        if let Some(schema) = schema.as_ref() {
-            options = options.schema(schema);
-        }
+        let schema = match schema {
+            Some(schema) => schema,
+            None => {
+                let options = ParquetReadOptions::default().table_partition_cols(partitions.clone());
+                let frame = self.context.read_parquet(&path, options).await?;
+                let schema = frame.schema().as_arrow();
+                if schema.fields().iter().all(|f| as_nullable_field(f) == **f) {
+                    return Ok(NativeQuery(frame));
+                }
+                datafusion::arrow::datatypes::Schema::new(
+                    schema
+                        .fields()
+                        .iter()
+                        .filter(|f| !partitions.iter().any(|(name, _)| name == f.name()))
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                )
+            }
+        };
+        // Spark reads files as `dataSchema.asNullable`.
+        let schema = datafusion::arrow::datatypes::Schema::new(
+            schema
+                .fields()
+                .iter()
+                .map(|f| as_nullable_field(f))
+                .collect::<Vec<_>>(),
+        );
+        let options = ParquetReadOptions::default()
+            .table_partition_cols(partitions)
+            .schema(&schema);
         self.context
             .read_parquet(&path, options)
             .await
@@ -22595,4 +22621,34 @@ pub fn spark_escape_path_name(value: &str) -> String {
         }
     }
     out
+}
+
+/// Spark's `DataType.asNullable` applied to a field.
+fn as_nullable_field(
+    field: &datafusion::arrow::datatypes::Field,
+) -> datafusion::arrow::datatypes::Field {
+    let data_type = match field.data_type() {
+        DataType::Struct(fields) => DataType::Struct(
+            fields.iter().map(|f| Arc::new(as_nullable_field(f))).collect(),
+        ),
+        DataType::List(item) => DataType::List(Arc::new(as_nullable_field(item))),
+        DataType::LargeList(item) => DataType::LargeList(Arc::new(as_nullable_field(item))),
+        DataType::Map(entries, sorted) => {
+            let entries = match entries.data_type() {
+                DataType::Struct(kv) if kv.len() == 2 => entries.as_ref().clone().with_data_type(
+                    DataType::Struct(
+                        vec![
+                            Arc::clone(&kv[0]),
+                            Arc::new(as_nullable_field(&kv[1])),
+                        ]
+                        .into(),
+                    ),
+                ),
+                _ => entries.as_ref().clone(),
+            };
+            DataType::Map(Arc::new(entries), *sorted)
+        }
+        other => other.clone(),
+    };
+    field.clone().with_data_type(data_type).with_nullable(true)
 }
