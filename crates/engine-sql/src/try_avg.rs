@@ -26,6 +26,8 @@ const SPARK_MAX_DECIMAL_PRECISION: u8 = 38;
 pub(crate) struct TryAvgFunction {
     inner: AggregateUDF,
     signature: Signature,
+    /// `avg` semantics for intervals: overflow raises instead of NULL.
+    strict: bool,
 }
 
 impl TryAvgFunction {
@@ -35,8 +37,21 @@ impl TryAvgFunction {
         Self {
             signature: Signature::user_defined(Volatility::Immutable),
             inner,
+            strict: false,
         }
     }
+
+    /// Interval averaging for `avg`, which fails on overflow.
+    pub(crate) fn strict() -> Self {
+        Self {
+            strict: true,
+            ..Self::new()
+        }
+    }
+}
+
+pub(crate) fn is_interval_avg_input(data_type: &DataType) -> bool {
+    interval_avg_kind(data_type).is_some()
 }
 
 impl AggregateUDFImpl for TryAvgFunction {
@@ -153,7 +168,11 @@ impl AggregateUDFImpl for TryAvgFunction {
         let decimal = crate::spark_avg::decimal_parts(&input_type);
         let return_type = self.return_type(std::slice::from_ref(&input_type))?;
         if let Some(kind) = interval_avg_kind(&input_type) {
-            return Ok(Box::new(IntervalAvgAccumulator::new(kind, return_type)));
+            return Ok(Box::new(IntervalAvgAccumulator::new(
+                kind,
+                return_type,
+                self.strict,
+            )));
         }
         if let Some((precision, scale)) = decimal {
             return Ok(Box::new(crate::spark_avg::DecimalAvgAccumulator::new(
@@ -401,10 +420,11 @@ struct IntervalAvgAccumulator {
     sum_nanos: i128,
     count: u64,
     overflow: bool,
+    strict: bool,
 }
 
 impl IntervalAvgAccumulator {
-    fn new(kind: IntervalAvgKind, return_type: DataType) -> Self {
+    fn new(kind: IntervalAvgKind, return_type: DataType, strict: bool) -> Self {
         Self {
             kind,
             return_type,
@@ -413,6 +433,7 @@ impl IntervalAvgAccumulator {
             sum_nanos: 0,
             count: 0,
             overflow: false,
+            strict,
         }
     }
 
@@ -438,6 +459,10 @@ impl IntervalAvgAccumulator {
         match self.kind {
             IntervalAvgKind::YearMonth => i32::try_from(self.sum_months).is_ok(),
             IntervalAvgKind::DayTime => i64::try_from(self.sum_nanos / 1_000).is_ok(),
+            IntervalAvgKind::MonthDayNano if self.sum_months == 0 => {
+                // Spark sums day-time intervals as i64 microseconds.
+                i64::try_from(self.day_time_micros()).is_ok()
+            }
             IntervalAvgKind::MonthDayNano => {
                 i32::try_from(self.sum_months).is_ok()
                     && i32::try_from(self.sum_days).is_ok()
@@ -450,14 +475,23 @@ impl IntervalAvgAccumulator {
         ScalarValue::try_new_null(&self.return_type)
     }
 
+    fn day_time_micros(&self) -> i128 {
+        (self.sum_days * NANOS_PER_DAY + self.sum_nanos) / 1_000
+    }
+
     fn interval_value(&self) -> Result<ScalarValue> {
+        if self.strict && self.count > 0 && (self.overflow || !self.sum_fits()) {
+            return Err(DataFusionError::Execution(
+                "[INTERVAL_ARITHMETIC_OVERFLOW.WITH_SUGGESTION] Integer overflow while operating with intervals. Use `try_add` to tolerate overflow and return NULL instead. SQLSTATE: 22015".into(),
+            ));
+        }
         if self.count == 0 || self.overflow || !self.sum_fits() {
             return self.null_result();
         }
         let count = i128::from(self.count);
         match self.kind {
             IntervalAvgKind::YearMonth => Ok(ScalarValue::IntervalYearMonth(Some(
-                (self.sum_months / count) as i32,
+                div_half_up(self.sum_months, count) as i32,
             ))),
             IntervalAvgKind::DayTime => {
                 let millis = (self.sum_nanos / count) / 1_000_000;
@@ -472,6 +506,23 @@ impl IntervalAvgAccumulator {
                 Ok(ScalarValue::IntervalDayTime(Some(
                     IntervalDayTimeType::make_value(days, millis),
                 )))
+            }
+            // Spark divides with HALF_UP: whole months, or microseconds.
+            IntervalAvgKind::MonthDayNano if self.sum_days == 0 && self.sum_nanos == 0 => {
+                Ok(ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano {
+                    months: div_half_up(self.sum_months, count) as i32,
+                    days: 0,
+                    nanoseconds: 0,
+                })))
+            }
+            IntervalAvgKind::MonthDayNano if self.sum_months == 0 => {
+                let micros = div_half_up(self.day_time_micros(), count);
+                let micros_per_day = NANOS_PER_DAY / 1_000;
+                Ok(ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano {
+                    months: 0,
+                    days: (micros / micros_per_day) as i32,
+                    nanoseconds: ((micros % micros_per_day) * 1_000) as i64,
+                })))
             }
             IntervalAvgKind::MonthDayNano => Ok(ScalarValue::IntervalMonthDayNano(Some(
                 IntervalMonthDayNano {
@@ -630,3 +681,27 @@ fn interval_components(value: ScalarValue, kind: IntervalAvgKind) -> Result<(i12
 }
 
 const MILLIS_PER_DAY: i128 = 86_400_000;
+
+const NANOS_PER_DAY: i128 = 86_400_000_000_000;
+
+/// Integer division rounding half away from zero (`count` is positive).
+fn div_half_up(value: i128, count: i128) -> i128 {
+    let quotient = value / count;
+    let remainder = value % count;
+    if remainder.abs() * 2 >= count {
+        quotient + value.signum()
+    } else {
+        quotient
+    }
+}
+
+#[cfg(test)]
+mod div_half_up_tests {
+    #[test]
+    fn rounds_half_away_from_zero() {
+        assert_eq!(super::div_half_up(3, 2), 2);
+        assert_eq!(super::div_half_up(-3, 2), -2);
+        assert_eq!(super::div_half_up(4, 3), 1);
+        assert_eq!(super::div_half_up(5, 3), 2);
+    }
+}

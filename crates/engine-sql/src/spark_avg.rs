@@ -17,6 +17,8 @@ const MAX_PRECISION: u8 = 38;
 pub(crate) struct SparkAvgFunction {
     inner: AggregateUDF,
     signature: Signature,
+    /// Interval inputs (year-month/day-time), averaged like Spark.
+    interval: crate::try_avg::TryAvgFunction,
 }
 
 impl SparkAvgFunction {
@@ -24,10 +26,15 @@ impl SparkAvgFunction {
         let inner =
             AggregateUDF::new_from_impl(datafusion::functions_aggregate::average::Avg::new());
         Self {
-            signature: inner.signature().clone(),
+            signature: Signature::user_defined(datafusion::logical_expr::Volatility::Immutable),
             inner,
+            interval: crate::try_avg::TryAvgFunction::strict(),
         }
     }
+}
+
+fn is_interval(args: &[DataType]) -> bool {
+    matches!(args, [ty] if crate::try_avg::is_interval_avg_input(ty))
 }
 
 impl AggregateUDFImpl for SparkAvgFunction {
@@ -38,7 +45,29 @@ impl AggregateUDFImpl for SparkAvgFunction {
         &self.signature
     }
 
+    fn coerce_types(&self, args: &[DataType]) -> Result<Vec<DataType>> {
+        if is_interval(args) {
+            return Ok(args.to_vec());
+        }
+        let fields = args
+            .iter()
+            .map(|data_type| Arc::new(Field::new("value", data_type.clone(), true)))
+            .collect::<Vec<_>>();
+        Ok(
+            datafusion::logical_expr::type_coercion::functions::fields_with_udf(
+                &fields,
+                &self.inner,
+            )?
+            .iter()
+            .map(|field| field.data_type().clone())
+            .collect(),
+        )
+    }
+
     fn return_type(&self, args: &[DataType]) -> Result<DataType> {
+        if is_interval(args) {
+            return self.interval.return_type(args);
+        }
         if let [ty] = args {
             if let Some((precision, scale)) = decimal_parts(ty) {
                 return Ok(decimal_avg_type(precision, scale));
@@ -48,6 +77,10 @@ impl AggregateUDFImpl for SparkAvgFunction {
     }
 
     fn return_field(&self, fields: &[FieldRef]) -> Result<FieldRef> {
+        if fields.len() == 1 && crate::try_avg::is_interval_avg_input(fields[0].data_type()) {
+            let field = self.interval.return_field(fields)?;
+            return Ok(Arc::new(field.as_ref().clone().with_name(self.name())));
+        }
         let types = fields
             .iter()
             .map(|f| f.data_type().clone())
@@ -60,6 +93,13 @@ impl AggregateUDFImpl for SparkAvgFunction {
     }
 
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
+        if args
+            .input_fields
+            .first()
+            .is_some_and(|f| crate::try_avg::is_interval_avg_input(f.data_type()))
+        {
+            return self.interval.state_fields(args);
+        }
         let Some((precision, scale)) = args
             .input_fields
             .first()
@@ -75,6 +115,9 @@ impl AggregateUDFImpl for SparkAvgFunction {
             .expr_fields
             .first()
             .ok_or_else(|| DataFusionError::Plan("avg requires an input".into()))?;
+        if crate::try_avg::is_interval_avg_input(input.data_type()) {
+            return self.interval.accumulator(args);
+        }
         if let Some((precision, scale)) = decimal_parts(input.data_type()) {
             let output = self.return_type(std::slice::from_ref(input.data_type()))?;
             return Ok(Box::new(DecimalAvgAccumulator::new(
