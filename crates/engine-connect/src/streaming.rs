@@ -755,6 +755,18 @@ pub(crate) fn contains_streaming(rel: &proto::Relation) -> bool {
         Some(proto::relation::RelType::SubqueryAlias(a)) => {
             a.input.as_ref().is_some_and(|i| contains_streaming(i))
         }
+        Some(proto::relation::RelType::WithColumns(x)) => {
+            x.input.as_ref().is_some_and(|i| contains_streaming(i))
+        }
+        Some(proto::relation::RelType::WithColumnsRenamed(x)) => {
+            x.input.as_ref().is_some_and(|i| contains_streaming(i))
+        }
+        Some(proto::relation::RelType::Drop(x)) => {
+            x.input.as_ref().is_some_and(|i| contains_streaming(i))
+        }
+        Some(proto::relation::RelType::ToDf(x)) => {
+            x.input.as_ref().is_some_and(|i| contains_streaming(i))
+        }
         _ => false,
     }
 }
@@ -1566,6 +1578,14 @@ fn detect_source(rel: &proto::Relation) -> Option<SourceKind> {
         Some(proto::relation::RelType::SubqueryAlias(a)) => {
             a.input.as_ref().and_then(|i| detect_source(i))
         }
+        Some(proto::relation::RelType::WithColumns(x)) => {
+            x.input.as_ref().and_then(|i| detect_source(i))
+        }
+        Some(proto::relation::RelType::WithColumnsRenamed(x)) => {
+            x.input.as_ref().and_then(|i| detect_source(i))
+        }
+        Some(proto::relation::RelType::Drop(x)) => x.input.as_ref().and_then(|i| detect_source(i)),
+        Some(proto::relation::RelType::ToDf(x)) => x.input.as_ref().and_then(|i| detect_source(i)),
         _ => None,
     }
 }
@@ -1608,6 +1628,258 @@ fn has_stream_stream_join(rel: &proto::Relation) -> bool {
     input.as_deref().is_some_and(has_stream_stream_join)
 }
 
+fn output_mode_text(start: &proto::WriteStreamOperationStart) -> String {
+    if start.output_mode.is_empty() {
+        "append".into()
+    } else {
+        start.output_mode.clone()
+    }
+}
+
+/// The input of a relation that only reshapes rows (no state).
+fn stateless_input_mut(rel: &mut proto::Relation) -> Option<&mut proto::Relation> {
+    use proto::relation::RelType as R;
+    let input = match &mut rel.rel_type {
+        Some(R::Project(x)) => &mut x.input,
+        Some(R::Filter(x)) => &mut x.input,
+        Some(R::Hint(x)) => &mut x.input,
+        Some(R::SubqueryAlias(x)) => &mut x.input,
+        Some(R::WithColumns(x)) => &mut x.input,
+        Some(R::WithColumnsRenamed(x)) => &mut x.input,
+        Some(R::Drop(x)) => &mut x.input,
+        Some(R::ToDf(x)) => &mut x.input,
+        _ => return None,
+    };
+    input.as_deref_mut()
+}
+
+/// The stream-stream Join reached from `rel` through stateless operators.
+fn stream_join_mut(rel: &mut proto::Relation) -> Option<&mut proto::Join> {
+    if matches!(rel.rel_type, Some(proto::relation::RelType::Join(_))) {
+        return match &mut rel.rel_type {
+            Some(proto::relation::RelType::Join(join)) => Some(join),
+            _ => None,
+        };
+    }
+    stateless_input_mut(rel).and_then(stream_join_mut)
+}
+
+/// Validates a stream-stream join and returns one source per side.
+fn stream_join_sources(
+    input: &proto::Relation,
+    output_mode: &str,
+) -> Result<(SourceKind, SourceKind), ConnectError> {
+    let mut relation = input.clone();
+    if contains_aggregate(input) {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "[STREAMING_OUTPUT_MODE.UNSUPPORTED_OPERATION] Invalid streaming output mode: {}. This output mode is not supported for streaming aggregations without watermark on streaming DataFrames/DataSets. SQLSTATE: 42KDE",
+            output_mode.to_ascii_lowercase()
+        )));
+    }
+    let Some(join) = stream_join_mut(&mut relation) else {
+        return Err(ConnectError::UnsupportedPlan(
+            "stream-stream joins are supported below stateless operators only".into(),
+        ));
+    };
+    if !output_mode.eq_ignore_ascii_case("append") {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "[STREAMING_OUTPUT_MODE.UNSUPPORTED_OPERATION] Invalid streaming output mode: {}. This output mode is not supported for stream-stream joins on streaming DataFrames/DataSets. SQLSTATE: 42KDE",
+            output_mode.to_ascii_lowercase()
+        )));
+    }
+    use proto::join::JoinType;
+    let join_type = JoinType::try_from(join.join_type).unwrap_or(JoinType::Inner);
+    if !matches!(join_type, JoinType::Inner | JoinType::Unspecified) {
+        let name = match join_type {
+            JoinType::LeftOuter => "LeftOuter",
+            JoinType::RightOuter => "RightOuter",
+            JoinType::FullOuter => "FullOuter",
+            JoinType::LeftSemi => "LeftSemi",
+            JoinType::LeftAnti => "LeftAnti",
+            _ => "Cross",
+        };
+        let (left_wm, _) = join.left.as_deref().map(extract_plan_specs).unwrap_or((None, None));
+        let (right_wm, _) = join.right.as_deref().map(extract_plan_specs).unwrap_or((None, None));
+        if left_wm.is_none() && right_wm.is_none() {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "Stream-stream {name} join between two streaming DataFrame/Datasets is not supported without a watermark in the join keys, or a watermark on the nullable side and an appropriate range condition"
+            )));
+        }
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "stream-stream {name} joins are not supported yet"
+        )));
+    }
+    for side in [&join.left, &join.right] {
+        if side
+            .as_deref()
+            .is_some_and(|side| extract_plan_specs(side).1.is_some() || contains_aggregate(side))
+        {
+            return Err(ConnectError::UnsupportedPlan(
+                "stream-stream join inputs with deduplication or aggregation are not supported yet"
+                    .into(),
+            ));
+        }
+    }
+    let source = |side: &Option<Box<proto::Relation>>| {
+        side.as_deref().and_then(detect_source).ok_or_else(|| {
+            ConnectError::UnsupportedPlan("stream-stream join side has no supported source".into())
+        })
+    };
+    Ok((source(&join.left)?, source(&join.right)?))
+}
+
+/// The query with the join's left and right streaming inputs replaced by
+/// `left` and `right` rows.
+async fn execute_stream_join(
+    session: &ConnectSession,
+    relation: &proto::Relation,
+    left: &[RecordBatch],
+    right: &[RecordBatch],
+) -> Result<Vec<RecordBatch>, ConnectError> {
+    let local = |batches: &[RecordBatch]| -> Result<proto::Relation, ConnectError> {
+        Ok(proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::LocalRelation(proto::LocalRelation {
+                data: Some(encode_batches(&batches[0].schema(), batches)?),
+                schema: None,
+            })),
+        })
+    };
+    let mut rewritten = relation.clone();
+    let join = stream_join_mut(&mut rewritten)
+        .ok_or_else(|| ConnectError::UnsupportedPlan("stream-stream join not found".into()))?;
+    let (mut watermark, mut dedup) = (None, None);
+    for (side, rows) in [(&mut join.left, left), (&mut join.right, right)] {
+        if let Some(input) = side.as_deref() {
+            *side = Some(Box::new(rewrite_source(
+                input,
+                &local(rows)?,
+                &mut watermark,
+                &mut dedup,
+            )));
+        }
+    }
+    session
+        .execute_plan_batches(&proto::ExecutePlanRequest {
+            plan: Some(proto::Plan {
+                op_type: Some(proto::plan::OpType::Root(rewritten)),
+            }),
+            ..Default::default()
+        })
+        .await
+}
+
+/// Inner stream-stream join: each side keeps every row it has seen; a
+/// trigger emits new left rows joined with the earlier right rows, then all
+/// left rows joined with the new right rows, as Spark's symmetric hash join.
+#[allow(clippy::too_many_arguments)]
+async fn run_stream_join_loop(
+    session: ConnectSession,
+    handle: Arc<StreamingQueryHandle>,
+    mut left: SourceKind,
+    mut right: SourceKind,
+    relation: proto::Relation,
+    sink_format: String,
+    output_mode: String,
+    query_name: String,
+    sink_path: String,
+    table_name: Option<String>,
+    partitioning: Vec<String>,
+    clustering: Vec<String>,
+    options: HashMap<String, String>,
+    trigger_interval: Option<Duration>,
+    available_now: bool,
+    foreach_batch: Option<(Vec<u8>, String)>,
+    foreach_writer: Option<(Vec<u8>, String)>,
+) {
+    let interval = trigger_interval.unwrap_or(Duration::from_millis(500));
+    let result: Result<(), ConnectError> = async {
+        let mut left_state: Vec<RecordBatch> = Vec::new();
+        let mut right_state: Vec<RecordBatch> = Vec::new();
+        let mut batch_id = 0_u64;
+        let rows = |batches: &[RecordBatch]| batches.iter().map(|b| b.num_rows()).sum::<usize>();
+        loop {
+            if handle.stopped.load(Ordering::SeqCst) {
+                break;
+            }
+            let drain_request = handle.drain_requested.load(Ordering::SeqCst);
+            let (new_left, left_done) = collect_trigger(&session, &mut left).await?;
+            let (new_right, right_done) = collect_trigger(&session, &mut right).await?;
+            let new_left: Vec<_> = new_left.into_iter().filter(|b| b.num_rows() > 0).collect();
+            let new_right: Vec<_> = new_right.into_iter().filter(|b| b.num_rows() > 0).collect();
+            let input_rows = rows(&new_left) + rows(&new_right);
+            let ran = input_rows > 0;
+            if ran {
+                let mut output = Vec::new();
+                if !new_left.is_empty() && !right_state.is_empty() {
+                    output.extend(
+                        execute_stream_join(&session, &relation, &new_left, &right_state).await?,
+                    );
+                }
+                left_state.extend(new_left);
+                if !new_right.is_empty() && !left_state.is_empty() {
+                    output.extend(
+                        execute_stream_join(&session, &relation, &left_state, &new_right).await?,
+                    );
+                }
+                right_state.extend(new_right);
+                write_sink(
+                    &session,
+                    &sink_format,
+                    &output_mode,
+                    &query_name,
+                    &sink_path,
+                    &table_name,
+                    &partitioning,
+                    &clustering,
+                    &options,
+                    output,
+                    false,
+                    &foreach_batch,
+                    &foreach_writer,
+                    batch_id,
+                    None,
+                )
+                .await?;
+                batch_id += 1;
+                handle.cycles_completed.store(batch_id, Ordering::SeqCst);
+                handle.push_progress(progress_json(&handle, batch_id, input_rows));
+            }
+            if handle.stopped.load(Ordering::SeqCst) || (available_now && left_done && right_done) {
+                break;
+            }
+            if available_now {
+                continue;
+            }
+            if !ran {
+                handle.drained.fetch_max(drain_request, Ordering::SeqCst);
+                if drain_request == handle.drain_requested.load(Ordering::SeqCst) {
+                    handle.force_cycle.store(false, Ordering::SeqCst);
+                }
+            } else if handle.force_cycle.load(Ordering::SeqCst) {
+                continue;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(interval) => {}
+                _ = handle.wake.notified() => {}
+            }
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = result {
+        let message = match error {
+            ConnectError::UnsupportedPlan(message) => message,
+            other => other.to_string(),
+        };
+        if let Ok(mut slot) = handle.exception.write() {
+            *slot = Some(message);
+        }
+    }
+    handle.set_status("TERMINATED");
+    handle.terminated.notify_waiters();
+}
+
 fn rewrite_source(
     rel: &proto::Relation,
     replacement: &proto::Relation,
@@ -1616,11 +1888,16 @@ fn rewrite_source(
 ) -> proto::Relation {
     let mut out = rel.clone();
     match &mut out.rel_type {
+        // Keep the leaf's plan id so `df.col` references still resolve.
         Some(proto::relation::RelType::Read(read)) if read.is_streaming => {
-            return replacement.clone();
+            let mut replaced = replacement.clone();
+            replaced.common = rel.common.clone();
+            return replaced;
         }
         Some(proto::relation::RelType::RelationChanges(changes)) if changes.is_streaming => {
-            return replacement.clone();
+            let mut replaced = replacement.clone();
+            replaced.common = rel.common.clone();
+            return replaced;
         }
         Some(proto::relation::RelType::Project(p)) => {
             if let Some(input) = &p.input {
@@ -1755,7 +2032,24 @@ fn rewrite_source(
                 )));
             }
         }
-        _ => {}
+        _ => {
+            use proto::relation::RelType as R;
+            let input = match &mut out.rel_type {
+                Some(R::WithColumns(x)) => &mut x.input,
+                Some(R::WithColumnsRenamed(x)) => &mut x.input,
+                Some(R::Drop(x)) => &mut x.input,
+                Some(R::ToDf(x)) => &mut x.input,
+                _ => return out,
+            };
+            if let Some(current) = input.as_deref() {
+                *input = Some(Box::new(rewrite_source(
+                    current,
+                    replacement,
+                    watermark,
+                    dedup,
+                )));
+            }
+        }
     }
     out
 }
@@ -1839,15 +2133,11 @@ impl ConnectSession {
         let input = start.input.as_ref().ok_or_else(|| {
             ConnectError::UnsupportedPlan("streaming query has no input relation".into())
         })?;
-        if has_stream_stream_join(input) {
-            // ponytail: one source per query; each micro-batch replaces every
-            // streaming leaf with the same batch, so a stream-stream join would
-            // silently join a stream with itself. Refuse until sources are per side.
-            return Err(ConnectError::UnsupportedPlan(
-                "stream-stream joins are not supported yet; join a stream with a static DataFrame"
-                    .into(),
-            ));
-        }
+        let stream_join = if has_stream_stream_join(input) {
+            Some(stream_join_sources(input, &output_mode_text(start))?)
+        } else {
+            None
+        };
         let mut source = detect_source(input).ok_or_else(|| {
             ConnectError::UnsupportedPlan(
                 "streaming input has no supported streaming source (rate, file, or table snapshot; streaming reads must set is_streaming)"
@@ -1985,6 +2275,41 @@ impl ConnectSession {
         let input_relation = input.clone();
         let loop_handle = handle.clone();
         let result_instance_id = handle.instance_id();
+        if let Some((left, right)) = stream_join {
+            if checkpoint.is_some() {
+                return Err(ConnectError::UnsupportedPlan(
+                    "stream-stream joins with a checkpointLocation are not supported yet".into(),
+                ));
+            }
+            tokio::spawn(async move {
+                run_stream_join_loop(
+                    session,
+                    loop_handle,
+                    left,
+                    right,
+                    input_relation,
+                    sink_format,
+                    output_mode,
+                    query_name,
+                    sink_path,
+                    table_name,
+                    partitioning,
+                    clustering,
+                    options,
+                    trigger_interval,
+                    available_now,
+                    foreach_batch,
+                    foreach_writer,
+                )
+                .await;
+                handle.terminated.notify_waiters();
+            });
+            return Ok(proto::WriteStreamOperationStartResult {
+                query_id: Some(result_instance_id),
+                name: name.clone().unwrap_or_default(),
+                query_started_event_json: None,
+            });
+        }
         tokio::spawn(async move {
             run_streaming_loop(
                 session,
