@@ -2336,7 +2336,7 @@ fn json_to_primitive_array(data_type: &DataType, values: &[Value]) -> Result<Arr
                     if value.is_null() {
                         Ok(None)
                     } else {
-                        value.as_str().map(str::to_owned).map(Some).ok_or_else(|| {
+                        python_str(value).map(Some).ok_or_else(|| {
                             DataFusionError::Execution("Python UDF result is not STRING".into())
                         })
                     }
@@ -2350,7 +2350,7 @@ fn json_to_primitive_array(data_type: &DataType, values: &[Value]) -> Result<Arr
                     if value.is_null() {
                         Ok(None)
                     } else {
-                        value.as_str().map(str::to_owned).map(Some).ok_or_else(|| {
+                        python_str(value).map(Some).ok_or_else(|| {
                             DataFusionError::Execution("Python UDF result is not STRING".into())
                         })
                     }
@@ -2364,7 +2364,7 @@ fn json_to_primitive_array(data_type: &DataType, values: &[Value]) -> Result<Arr
                     if value.is_null() {
                         Ok(None)
                     } else {
-                        value.as_str().map(str::to_owned).map(Some).ok_or_else(|| {
+                        python_str(value).map(Some).ok_or_else(|| {
                             DataFusionError::Execution("Python UDF result is not STRING".into())
                         })
                     }
@@ -3167,5 +3167,17 @@ mod tests {
         assert_eq!(values.len(), 2);
         assert_eq!(values.value(0), 4);
         assert!(values.is_null(1));
+    }
+}
+
+/// A STRING result as Spark's Python worker gives it: other scalars become
+/// their Python `str()` text (`udf.register` defaults to STRING).
+fn python_str(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Number(number) => Some(number.to_string()),
+        serde_json::Value::Bool(true) => Some("True".into()),
+        serde_json::Value::Bool(false) => Some("False".into()),
+        _ => None,
     }
 }

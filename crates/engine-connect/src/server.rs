@@ -2421,7 +2421,35 @@ fn normalize_semantics_relation(relation: &mut proto::Relation) -> Option<()> {
 
     relation.common = None;
     match relation.rel_type.as_mut()? {
-        RelationType::Range(_) => Some(()),
+        // Same data or source: same relation (Catalyst compares contents).
+        RelationType::Range(_)
+        | RelationType::LocalRelation(_)
+        | RelationType::CachedLocalRelation(_)
+        | RelationType::CachedRemoteRelation(_)
+        | RelationType::Read(_) => {
+            Some(())
+        }
+        RelationType::SubqueryAlias(alias) => normalize_semantics_relation(alias.input.as_mut()?),
+        RelationType::ToDf(to_df) => normalize_semantics_relation(to_df.input.as_mut()?),
+        RelationType::Limit(limit) => normalize_semantics_relation(limit.input.as_mut()?),
+        RelationType::Sort(sort) => {
+            normalize_semantics_relation(sort.input.as_mut()?)?;
+            for order in &mut sort.order {
+                normalize_semantics_expression(order.child.as_mut()?)?;
+            }
+            Some(())
+        }
+        RelationType::Aggregate(aggregate) => {
+            normalize_semantics_relation(aggregate.input.as_mut()?)?;
+            for expression in aggregate
+                .grouping_expressions
+                .iter_mut()
+                .chain(aggregate.aggregate_expressions.iter_mut())
+            {
+                normalize_semantics_expression(expression)?;
+            }
+            Some(())
+        }
         RelationType::Project(project) => {
             if let Some(input) = project.input.as_mut() {
                 normalize_semantics_relation(input)?;

@@ -1281,7 +1281,9 @@ impl ConnectSession {
             .clone()
             .ok_or_else(|| {
                 ConnectError::UnsupportedPlan(
-                    "reliable DataFrame checkpoint requires SPARK_RUST_CHECKPOINT_DIR or ConnectSession::set_checkpoint_directory".into(),
+                    // Spark's text; set SPARK_RUST_CHECKPOINT_DIR or
+                    // ConnectSession::set_checkpoint_directory.
+                    "Checkpoint directory has not been set in the SparkContext".into(),
                 )
             })?;
         let relation = command.relation.as_ref().ok_or_else(|| {
@@ -9184,6 +9186,9 @@ impl ConnectSession {
                         .map_err(ConnectError::Sql)
                 }
                 Some(proto::relation::RelType::Project(project)) => {
+                    if let Some(rewritten) = generator_source_rewrite(project) {
+                        return Box::pin(self.plan_relation(&rewritten)).await;
+                    }
                     let input = project.input.as_ref().ok_or_else(|| {
                         ConnectError::UnsupportedPlan(
                             "Project without an input is not supported yet".into(),
@@ -9497,6 +9502,43 @@ impl ConnectSession {
                         .map_err(ConnectError::Sql)
                 }
                 Some(proto::relation::RelType::WithColumns(with_columns)) => {
+                    // A generator adds rows: plan it as `select('*', gen)`.
+                    let generator = with_columns.aliases.iter().any(|alias| {
+                        matches!(
+                            alias.expr.as_deref().and_then(|e| e.expr_type.as_ref()),
+                            Some(proto::expression::ExprType::UnresolvedFunction(f))
+                                if matches!(
+                                    f.function_name.to_ascii_lowercase().as_str(),
+                                    "explode" | "explode_outer" | "posexplode" | "posexplode_outer"
+                                )
+                        )
+                    });
+                    if generator && with_columns.aliases.len() == 1 {
+                        let mut expressions = vec![proto::Expression {
+                            common: None,
+                            expr_type: Some(proto::expression::ExprType::UnresolvedStar(
+                                proto::expression::UnresolvedStar::default(),
+                            )),
+                        }];
+                        expressions.extend(with_columns.aliases.iter().map(|alias| {
+                            proto::Expression {
+                                common: None,
+                                expr_type: Some(proto::expression::ExprType::Alias(Box::new(
+                                    alias.clone(),
+                                ))),
+                            }
+                        }));
+                        let project = proto::Relation {
+                            common: None,
+                            rel_type: Some(proto::relation::RelType::Project(Box::new(
+                                proto::Project {
+                                    input: with_columns.input.clone(),
+                                    expressions,
+                                },
+                            ))),
+                        };
+                        return Box::pin(self.plan_relation(&project)).await;
+                    }
                     let input = with_columns.input.as_ref().ok_or_else(|| {
                         ConnectError::UnsupportedPlan("WithColumns has no input".into())
                     })?;
@@ -10067,6 +10109,161 @@ impl ConnectSession {
                     };
                     input.filter(condition).map_err(ConnectError::Sql)
                 }
+                Some(proto::relation::RelType::AsOfJoin(join)) => {
+                    let candidates = as_of_join_candidates(join)?;
+                    let joined = Box::pin(self.plan_relation(&candidates)).await?;
+                    let schema = joined.arrow_schema();
+                    let temporal = |name: &str| {
+                        schema.field_with_name(name).is_ok_and(|field| {
+                            matches!(
+                                field.data_type(),
+                                datafusion::arrow::datatypes::DataType::Timestamp(..)
+                                    | datafusion::arrow::datatypes::DataType::Date32
+                                    | datafusion::arrow::datatypes::DataType::Date64
+                            )
+                        })
+                    };
+                    let numeric = |name: &str| {
+                        let target = if temporal(name) {
+                            datafusion::arrow::datatypes::DataType::Int64
+                        } else {
+                            datafusion::arrow::datatypes::DataType::Float64
+                        };
+                        Ok::<_, datafusion::error::DataFusionError>(Expr::Cast(datafusion::logical_expr::Cast::new(
+                            Box::new(col(name)),
+                            target,
+                        )))
+                    };
+                    let order = match join.direction.to_ascii_lowercase().as_str() {
+                        "forward" => vec![col("__asof_rv").sort(true, false)],
+                        // Equal distances: Spark keeps the later value.
+                        "nearest" => vec![
+                            datafusion::functions::math::expr_fn::abs(
+                                numeric("__asof_lv").map_err(ConnectError::Sql)?
+                                    - numeric("__asof_rv").map_err(ConnectError::Sql)?,
+                            )
+                            .sort(true, false),
+                            col("__asof_rv").sort(false, false),
+                        ],
+                        _ => vec![col("__asof_rv").sort(false, false)],
+                    };
+                    let rank = datafusion::functions_window::expr_fn::row_number()
+                        .partition_by(vec![col("__asof_lid")])
+                        .order_by(order)
+                        .build()
+                        .map_err(ConnectError::Sql)?;
+                    let mut ranked = joined
+                        .with_window_columns(vec![rank.alias("__asof_rank")])
+                        .map_err(ConnectError::Sql)?
+                        .filter(
+                            Expr::Cast(datafusion::logical_expr::Cast::new(
+                                Box::new(col("__asof_rank")),
+                                datafusion::arrow::datatypes::DataType::Int64,
+                            ))
+                            .eq(lit(1i64)),
+                        )
+                        .map_err(ConnectError::Sql)?;
+                    if !join.join_type.eq_ignore_ascii_case("left")
+                        && !join.join_type.eq_ignore_ascii_case("leftouter")
+                        && !join.join_type.eq_ignore_ascii_case("left_outer")
+                    {
+                        ranked = ranked
+                            .filter(col("__asof_rm").is_not_null())
+                            .map_err(ConnectError::Sql)?;
+                    }
+                    let keep = ranked
+                        .logical_plan()
+                        .schema()
+                        .columns()
+                        .into_iter()
+                        .filter(|column| !column.name.starts_with("__asof_"))
+                        .map(Expr::Column)
+                        .collect::<Vec<_>>();
+                    ranked.select(keep).map_err(ConnectError::Sql)
+                }
+                // `spark.tvf.<generator>(...)`: the generator selected
+                // from a one-row relation, as Spark resolves it.
+                Some(proto::relation::RelType::UnresolvedTableValuedFunction(function)) => {
+                    let name = function.function_name.to_ascii_lowercase();
+                    if !matches!(
+                        name.as_str(),
+                        "explode"
+                            | "explode_outer"
+                            | "posexplode"
+                            | "posexplode_outer"
+                            | "inline"
+                            | "inline_outer"
+                            | "json_tuple"
+                            | "stack"
+                    ) {
+                        // Other table functions through SQL, when every
+                        // argument has a SQL form.
+                        let arguments = function
+                            .arguments
+                            .iter()
+                            .map(spark_sql_text)
+                            .collect::<Option<Vec<_>>>();
+                        if let Some(arguments) = arguments.filter(|_| {
+                            name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        }) {
+                            return self
+                                .sql
+                                .sql(&format!("SELECT * FROM {name}({})", arguments.join(", ")))
+                                .await
+                                .map_err(ConnectError::Sql);
+                        }
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "[UNRESOLVED_ROUTINE] Cannot resolve routine `{}` on search path [`system`.`builtin`, `system`.`session`, `spark_catalog`.`default`]. SQLSTATE: 42883",
+                            function.function_name
+                        )));
+                    }
+                    let one_row = proto::Relation {
+                        common: None,
+                        rel_type: Some(proto::relation::RelType::Range(proto::Range {
+                            start: Some(0),
+                            end: 1,
+                            step: 1,
+                            num_partitions: None,
+                        })),
+                    };
+                    let call = proto::Expression {
+                        common: None,
+                        expr_type: Some(proto::expression::ExprType::UnresolvedFunction(
+                            proto::expression::UnresolvedFunction {
+                                function_name: name,
+                                arguments: function.arguments.clone(),
+                                ..Default::default()
+                            },
+                        )),
+                    };
+                    let project = proto::Relation {
+                        common: None,
+                        rel_type: Some(proto::relation::RelType::Project(Box::new(
+                            proto::Project {
+                                input: Some(Box::new(one_row)),
+                                expressions: vec![call],
+                            },
+                        ))),
+                    };
+                    Box::pin(self.plan_relation(&project)).await
+                }
+                // On a batch DataFrame the watermark changes nothing (Spark
+                // still checks the event-time column exists).
+                Some(proto::relation::RelType::WithWatermark(watermark)) => {
+                    let input = watermark.input.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("WithWatermark has no input".into())
+                    })?;
+                    let input = self.plan_relation(input).await?;
+                    input
+                        .clone()
+                        .select(vec![Expr::Column(
+                            datafusion::common::Column::from_qualified_name_ignore_case(
+                                &watermark.event_time,
+                            ),
+                        )])
+                        .map_err(ConnectError::Sql)?;
+                    Ok(input)
+                }
                 Some(proto::relation::RelType::Limit(limit)) => {
                     // PySpark Connect 4.3 implements DataFrame.isEmpty as
                     // select().take(1), so this standard relation carries the
@@ -10089,7 +10286,7 @@ impl ConnectSession {
                 Some(proto::relation::RelType::Deduplicate(deduplicate)) => {
                     if deduplicate.within_watermark.unwrap_or(false) {
                         return Err(ConnectError::UnsupportedPlan(
-                            "streaming watermark deduplication is not available in the batch engine"
+                            "dropDuplicatesWithinWatermark is not supported with batch DataFrames/DataSets;"
                                 .into(),
                         ));
                     }
@@ -15666,6 +15863,234 @@ fn plan_struct_generator(
     }
     let _ = before;
     Ok(Some(query.select(output)?))
+}
+
+/// The candidate rows of an as-of join: every right row on the keys within
+/// the direction and tolerance, LEFT-joined to each numbered left row, with
+/// the two as-of values projected as `__asof_lv`/`__asof_rv`.
+fn as_of_join_candidates(join: &proto::AsOfJoin) -> Result<proto::Relation, ConnectError> {
+    let expression = |expr_type| proto::Expression {
+        common: None,
+        expr_type: Some(expr_type),
+    };
+    let call = |name: &str, arguments: Vec<proto::Expression>| {
+        expression(proto::expression::ExprType::UnresolvedFunction(
+            proto::expression::UnresolvedFunction {
+                function_name: name.into(),
+                arguments,
+                ..Default::default()
+            },
+        ))
+    };
+    let alias = |expr: proto::Expression, name: &str| {
+        expression(proto::expression::ExprType::Alias(Box::new(
+            proto::expression::Alias {
+                expr: Some(Box::new(expr)),
+                name: vec![name.into()],
+                ..Default::default()
+            },
+        )))
+    };
+    let star = || {
+        expression(proto::expression::ExprType::UnresolvedStar(
+            proto::expression::UnresolvedStar::default(),
+        ))
+    };
+    let missing = |what: &str| ConnectError::UnsupportedPlan(format!("AsOfJoin has no {what}"));
+    let left = join.left.as_deref().ok_or_else(|| missing("left input"))?;
+    let right = join.right.as_deref().ok_or_else(|| missing("right input"))?;
+    let left_as_of = join.left_as_of.clone().ok_or_else(|| missing("left as-of column"))?;
+    let right_as_of = join.right_as_of.clone().ok_or_else(|| missing("right as-of column"))?;
+    // Wrap each side, keeping its plan id so `df.col` references resolve.
+    let wrap = |side: &proto::Relation, extra: Vec<proto::Expression>| {
+        let mut inner = side.clone();
+        let common = inner.common.take();
+        let mut expressions = vec![star()];
+        expressions.extend(extra);
+        proto::Relation {
+            common,
+            rel_type: Some(proto::relation::RelType::Project(Box::new(proto::Project {
+                input: Some(Box::new(inner)),
+                expressions,
+            }))),
+        }
+    };
+    // Inside its own side's wrapper an as-of column needs no plan id.
+    let local = |mut expr: proto::Expression| {
+        if let Some(proto::expression::ExprType::UnresolvedAttribute(attribute)) =
+            expr.expr_type.as_mut()
+        {
+            attribute.plan_id = None;
+        }
+        expr
+    };
+    let plan_id = |side: &proto::Relation| side.common.as_ref().and_then(|c| c.plan_id);
+    let attribute = |name: &str, plan_id: Option<i64>| {
+        expression(proto::expression::ExprType::UnresolvedAttribute(
+            proto::expression::UnresolvedAttribute {
+                unparsed_identifier: name.into(),
+                plan_id,
+                ..Default::default()
+            },
+        ))
+    };
+    let mut conditions = Vec::new();
+    for name in &join.using_columns {
+        conditions.push(call(
+            "==",
+            vec![attribute(name, plan_id(left)), attribute(name, plan_id(right))],
+        ));
+    }
+    conditions.extend(join.join_expr.clone());
+    let (l, r) = (left_as_of.clone(), right_as_of.clone());
+    let exact = join.allow_exact_matches;
+    match join.direction.to_ascii_lowercase().as_str() {
+        "forward" => {
+            conditions.push(call(if exact { ">=" } else { ">" }, vec![r.clone(), l.clone()]));
+            if let Some(tolerance) = join.tolerance.clone() {
+                conditions.push(call("<=", vec![r, call("+", vec![l, tolerance])]));
+            }
+        }
+        "nearest" => {
+            if !exact {
+                conditions.push(call("!=", vec![r.clone(), l.clone()]));
+            }
+            if let Some(tolerance) = join.tolerance.clone() {
+                conditions.push(call(
+                    ">=",
+                    vec![r.clone(), call("-", vec![l.clone(), tolerance.clone()])],
+                ));
+                conditions.push(call("<=", vec![r, call("+", vec![l, tolerance])]));
+            }
+        }
+        _ => {
+            conditions.push(call(if exact { "<=" } else { "<" }, vec![r.clone(), l.clone()]));
+            if let Some(tolerance) = join.tolerance.clone() {
+                conditions.push(call(">=", vec![r, call("-", vec![l, tolerance])]));
+            }
+        }
+    }
+    let condition = conditions
+        .into_iter()
+        .reduce(|a, b| call("and", vec![a, b]))
+        .unwrap_or_else(|| {
+            expression(proto::expression::ExprType::Literal(proto::expression::Literal {
+                literal_type: Some(proto::expression::literal::LiteralType::Boolean(true)),
+                ..Default::default()
+            }))
+        });
+    let joined = proto::Relation {
+        common: None,
+        rel_type: Some(proto::relation::RelType::Join(Box::new(proto::Join {
+            left: Some(Box::new(wrap(
+                left,
+                vec![
+                    alias(call("monotonically_increasing_id", vec![]), "__asof_lid"),
+                    alias(local(left_as_of), "__asof_lv"),
+                ],
+            ))),
+            right: Some(Box::new(wrap(
+                right,
+                vec![
+                    alias(
+                        expression(proto::expression::ExprType::Literal(
+                            proto::expression::Literal {
+                                literal_type: Some(
+                                    proto::expression::literal::LiteralType::Boolean(true),
+                                ),
+                                ..Default::default()
+                            },
+                        )),
+                        "__asof_rm",
+                    ),
+                    alias(local(right_as_of), "__asof_rv"),
+                ],
+            ))),
+            join_condition: Some(condition),
+            join_type: proto::join::JoinType::LeftOuter as i32,
+            ..Default::default()
+        }))),
+    };
+    Ok(joined)
+}
+
+/// `explode(<expression>)` in a Project: compute the collection as a
+/// helper column first, explode that column, then drop the helper.
+fn generator_source_rewrite(project: &proto::Project) -> Option<proto::Relation> {
+    const SOURCE: &str = "__gen_src";
+    let mut expressions = project.expressions.clone();
+    let mut source = None;
+    for expression in &mut expressions {
+        let call = match expression.expr_type.as_mut() {
+            Some(proto::expression::ExprType::Alias(alias)) => alias.expr.as_deref_mut(),
+            _ => Some(&mut *expression),
+        };
+        let Some(proto::expression::ExprType::UnresolvedFunction(function)) =
+            call.and_then(|call| call.expr_type.as_mut())
+        else {
+            continue;
+        };
+        if !matches!(
+            function.function_name.to_ascii_lowercase().as_str(),
+            "explode" | "explode_outer" | "posexplode" | "posexplode_outer"
+        ) || function.arguments.len() != 1
+            || matches!(
+                function.arguments[0].expr_type,
+                Some(proto::expression::ExprType::UnresolvedAttribute(_))
+            )
+        {
+            continue;
+        }
+        let argument = std::mem::replace(
+            &mut function.arguments[0],
+            proto::Expression {
+                common: None,
+                expr_type: Some(proto::expression::ExprType::UnresolvedAttribute(
+                    proto::expression::UnresolvedAttribute {
+                        unparsed_identifier: SOURCE.into(),
+                        ..Default::default()
+                    },
+                )),
+            },
+        );
+        source = Some(argument);
+        break;
+    }
+    let source = source?;
+    let relation = |rel_type| proto::Relation {
+        common: None,
+        rel_type: Some(rel_type),
+    };
+    let inner = relation(proto::relation::RelType::Project(Box::new(proto::Project {
+        input: project.input.clone(),
+        expressions: vec![
+            proto::Expression {
+                common: None,
+                expr_type: Some(proto::expression::ExprType::UnresolvedStar(
+                    proto::expression::UnresolvedStar::default(),
+                )),
+            },
+            proto::Expression {
+                common: None,
+                expr_type: Some(proto::expression::ExprType::Alias(Box::new(
+                    proto::expression::Alias {
+                        expr: Some(Box::new(source)),
+                        name: vec![SOURCE.into()],
+                        ..Default::default()
+                    },
+                ))),
+            },
+        ],
+    })));
+    let outer = relation(proto::relation::RelType::Project(Box::new(proto::Project {
+        input: Some(Box::new(inner)),
+        expressions,
+    })));
+    Some(relation(proto::relation::RelType::Drop(Box::new(proto::Drop {
+        input: Some(Box::new(outer)),
+        column_names: vec![SOURCE.into()],
+        ..Default::default()
+    }))))
 }
 
 fn project_explode_generator(
