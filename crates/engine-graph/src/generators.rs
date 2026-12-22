@@ -120,9 +120,11 @@ pub fn log_normal_graph(
 }
 
 /// Generates a bounded R-MAT graph using GraphX's quadrant probabilities
-/// (a=.45, b=.15, c=.15, d=.25). Unlike Spark, this version accepts a seed,
-/// rejects impossible dimensions before looping, and stores all padded power-
-/// of-two vertices (Spark derives source-degree vertices from generated edges).
+/// (a=.45, b=.15, c=.15, d=.25). The generated adjacency cells occupy the
+/// lower-right quarter of the padded matrix, matching GraphX `rmatGraph`.
+/// Unlike Spark, this local version accepts a seed and rejects impossible
+/// dimensions before looping. Its vertex set contains only edge endpoints,
+/// with out-degree attributes, matching GraphX's `Graph` construction.
 pub fn rmat_graph(
     requested_vertices: usize,
     num_edges: usize,
@@ -158,7 +160,9 @@ pub fn rmat_graph(
             return Err(GraphError::InvalidGeneratorSize);
         }
         attempts += 1;
-        let (mut src, mut dst, mut side) = (0usize, 0usize, n);
+        // GraphX starts `chooseCell` at (N / 2, N / 2) with side N / 2,
+        // restricting samples to the lower-right quarter of the full matrix.
+        let (mut src, mut dst, mut side) = (n / 2, n / 2, n / 2);
         while side > 1 {
             side = side.div_ceil(2);
             let p = rng.unit();
@@ -188,10 +192,14 @@ pub fn rmat_graph(
             Edge::new(src, dst, 1)
         })
         .collect();
-    let vertices = degrees
+    let mut incident = BTreeSet::new();
+    for edge in &edges {
+        incident.insert(edge.src_id);
+        incident.insert(edge.dst_id);
+    }
+    let vertices = incident
         .into_iter()
-        .enumerate()
-        .map(|(id, degree)| (id as i64, degree as i32));
+        .map(|id| (id, degrees[id as usize] as i32));
     Graph::try_new(vertices, edges)
 }
 
