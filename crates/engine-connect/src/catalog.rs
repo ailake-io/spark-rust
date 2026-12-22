@@ -137,7 +137,16 @@ pub(crate) struct SessionCatalog {
     /// Bancos além de `default` (que usa a raiz do warehouse): nome → (local, comentário).
     databases: BTreeMap<String, (PathBuf, Option<String>)>,
     tables: BTreeMap<(String, String), CatalogTable>,
+    /// `CREATE FUNCTION` (persistent): (database, name) → function.
+    functions: BTreeMap<(String, String), CatalogFunction>,
     version: u64,
+}
+
+/// A persistent JVM function: its class and `USING JAR|FILE|ARCHIVE` resources.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CatalogFunction {
+    pub class_name: String,
+    pub resources: Vec<(String, String)>,
 }
 
 pub(crate) type SharedCatalog = Arc<Mutex<SessionCatalog>>;
@@ -178,6 +187,7 @@ impl SessionCatalog {
         let metastore = metastore.map(absolute);
         let mut tables = BTreeMap::new();
         let mut databases = BTreeMap::new();
+        let mut functions = BTreeMap::new();
         if let Some(file) = metastore.as_ref().map(|dir| dir.join(METASTORE_FILE)) {
             if file.exists() {
                 let text = std::fs::read_to_string(&file).map_err(|error| {
@@ -226,6 +236,35 @@ impl SessionCatalog {
                         .map(str::to_owned);
                     databases.insert(name.to_owned(), (PathBuf::from(location), comment));
                 }
+                for entry in value
+                    .get("functions")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    let text = |key: &str| entry.get(key).and_then(Value::as_str).map(str::to_owned);
+                    let (Some(database), Some(name), Some(class_name)) =
+                        (text("database"), text("name"), text("className"))
+                    else {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "invalid function entry in catalog metastore {}",
+                            file.display()
+                        )));
+                    };
+                    let resources = entry
+                        .get("resources")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|resource| {
+                            Some((
+                                resource.get("type")?.as_str()?.to_owned(),
+                                resource.get("uri")?.as_str()?.to_owned(),
+                            ))
+                        })
+                        .collect();
+                    functions.insert((database, name), CatalogFunction { class_name, resources });
+                }
             }
         }
         Ok(Self {
@@ -233,6 +272,7 @@ impl SessionCatalog {
             metastore,
             databases,
             tables,
+            functions,
             version: 1,
         })
     }
@@ -337,7 +377,8 @@ impl SessionCatalog {
             return Err(schema_not_found(name));
         };
         let tables = self.tables_in(name);
-        if !tables.is_empty() && !cascade {
+        let has_functions = self.functions.keys().any(|(db, _)| db == name);
+        if (!tables.is_empty() || has_functions) && !cascade {
             return Err(ConnectError::UnsupportedPlan(format!(
                 "[SCHEMA_NOT_EMPTY] Cannot drop a schema `{name}` because it contains objects. Use DROP SCHEMA ... CASCADE to drop the schema and all its objects."
             )));
@@ -348,6 +389,7 @@ impl SessionCatalog {
             }
             self.tables.remove(&(table.database, table.name));
         }
+        self.functions.retain(|(db, _), _| db != name);
         remove_dir_if_exists(&location)?;
         self.databases.remove(name);
         self.changed()
@@ -357,6 +399,39 @@ impl SessionCatalog {
         self.tables
             .insert((table.database.clone(), table.name.clone()), table);
         self.changed()
+    }
+
+    /// Persistent function names are kept lower-case (Spark's are case-insensitive).
+    pub fn function(&self, database: &str, name: &str) -> Option<&CatalogFunction> {
+        self.functions.get(&(database.to_owned(), name.to_ascii_lowercase()))
+    }
+
+    pub fn functions_in(&self, database: &str) -> Vec<String> {
+        self.functions
+            .keys()
+            .filter(|(db, _)| db == database)
+            .map(|(_, name)| name.clone())
+            .collect()
+    }
+
+    pub fn put_function(
+        &mut self,
+        database: &str,
+        name: &str,
+        function: CatalogFunction,
+    ) -> Result<(), ConnectError> {
+        self.functions
+            .insert((database.to_owned(), name.to_ascii_lowercase()), function);
+        self.changed()
+    }
+
+    pub fn remove_function(&mut self, database: &str, name: &str) -> Result<bool, ConnectError> {
+        let removed = self
+            .functions
+            .remove(&(database.to_owned(), name.to_ascii_lowercase()))
+            .is_some();
+        self.changed()?;
+        Ok(removed)
     }
 
     pub fn remove(&mut self, database: &str, name: &str) -> Result<(), ConnectError> {
@@ -388,6 +463,15 @@ impl SessionCatalog {
                 "comment": comment,
             })).collect::<Vec<_>>(),
             "tables": self.tables.values().map(CatalogTable::to_json).collect::<Vec<_>>(),
+            "functions": self.functions.iter().map(|((database, name), function)| json!({
+                "database": database,
+                "name": name,
+                "className": function.class_name,
+                "resources": function.resources.iter().map(|(kind, uri)| json!({
+                    "type": kind,
+                    "uri": uri,
+                })).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
         });
         // Grava atomicamente para não corromper o metastore em falhas.
         let file = dir.join(METASTORE_FILE);

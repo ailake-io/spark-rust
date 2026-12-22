@@ -29,7 +29,7 @@ mod json_source;
 mod csv_source;
 mod python_udf;
 mod rdd_accumulator_updates;
-mod spark_builtin_functions;
+mod spark_functions;
 mod spark_first_last;
 mod spark_quantile;
 mod streaming;
@@ -354,6 +354,8 @@ pub struct ConnectSession {
     current_database: Arc<std::sync::Mutex<String>>,
     /// Views temporárias locais, que têm precedência sobre tabelas do catálogo.
     temp_views: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    /// `CREATE TEMPORARY FUNCTION`: lower-case name → class name.
+    temp_functions: Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
     /// Python UDTFs registered by name through Spark Connect.
     registered_udtf: Arc<RwLock<HashMap<String, python_udf::RegisteredUdtf>>>,
     /// Lowercase names of registered Python UDFs (for SQL `name => value`).
@@ -765,6 +767,7 @@ impl ConnectSession {
             catalog_registered: Arc::default(),
             current_database: Arc::new(std::sync::Mutex::new(catalog::DEFAULT_DATABASE.to_owned())),
             temp_views: Arc::default(),
+            temp_functions: Arc::default(),
             registered_udtf: Arc::default(),
             python_udf_names: Arc::default(),
             ml_models: Arc::default(),
@@ -790,6 +793,7 @@ impl ConnectSession {
             catalog_registered: Arc::default(),
             current_database: Arc::new(std::sync::Mutex::new(catalog::DEFAULT_DATABASE.to_owned())),
             temp_views: Arc::default(),
+            temp_functions: Arc::default(),
             registered_udtf: Arc::default(),
             python_udf_names: Arc::default(),
             ml_models: Arc::default(),
@@ -3892,6 +3896,77 @@ impl ConnectSession {
     /// `spark.sql`: comandos de catálogo rodam no catálogo de sessão; o resto
     /// segue ao DataFusion.
     async fn run_sql(&self, query: &str) -> Result<NativeQuery, ConnectError> {
+        match self.run_sql_unmapped(query).await {
+            Err(error) => Err(self.user_function_error(error, query)),
+            ok => ok,
+        }
+    }
+
+    /// A call to a `CREATE FUNCTION` function: its JVM class cannot be loaded
+    /// here, as Spark reports for a class missing from the classpath.
+    fn user_function_error(&self, error: ConnectError, query: &str) -> ConnectError {
+        let text = error.to_string();
+        let Some(name) = text
+            .split_once("[UNRESOLVED_ROUTINE] Cannot resolve routine `")
+            .and_then(|(_, rest)| rest.split_once('`'))
+            .map(|(name, _)| name.to_owned())
+        else {
+            return error;
+        };
+        // `db.f(...)` arrives as one dotted name.
+        let (qualifier, lower) = match name.to_ascii_lowercase().rsplit_once('.') {
+            Some((qualifier, bare)) => (Some(qualifier.to_owned()), bare.to_owned()),
+            None => (None, name.to_ascii_lowercase()),
+        };
+        let temporary = qualifier.is_none().then(|| {
+            self.temp_functions
+                .lock()
+                .ok()
+                .and_then(|functions| functions.get(&lower).cloned())
+        });
+        let temporary = temporary.flatten();
+        let database = match &qualifier {
+            Some(qualifier) => qualifier.rsplit('.').next().unwrap_or_default().to_owned(),
+            None => self.current_database().unwrap_or_default(),
+        };
+        let (class_name, shown) = match temporary {
+            Some(class_name) => (class_name, format!("`{lower}`")),
+            None => match self
+                .catalog
+                .lock()
+                .ok()
+                .and_then(|catalog| catalog.function(&database, &lower).cloned())
+            {
+                Some(function) => (
+                    function.class_name,
+                    format!("`spark_catalog`.`{database}`.`{lower}`"),
+                ),
+                None => return error,
+            },
+        };
+        let called = name.to_ascii_lowercase();
+        let position = query
+            .to_ascii_lowercase()
+            .match_indices(&called)
+            .find(|(at, _)| {
+                query[at + called.len()..].trim_start().starts_with('(')
+                    && !query[..*at].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+            })
+            .map(|(at, _)| {
+                let before = &query[..at];
+                format!(
+                    "; line {} pos {}",
+                    before.matches('\n').count() + 1,
+                    before.rsplit('\n').next().unwrap_or(before).chars().count()
+                )
+            })
+            .unwrap_or_default();
+        ConnectError::UnsupportedPlan(format!(
+            "[CANNOT_LOAD_FUNCTION_CLASS] Cannot load class {class_name} when registering the function {shown}, please make sure it is on the classpath. SQLSTATE: 46103{position}"
+        ))
+    }
+
+    async fn run_sql_unmapped(&self, query: &str) -> Result<NativeQuery, ConnectError> {
         if mentions_nanosecond_timestamp_type(query)
             && self
                 .sql
@@ -4732,10 +4807,7 @@ impl ConnectSession {
     }
 
     fn is_builtin_function(name: &str) -> bool {
-        let name = name.to_lowercase();
-        spark_builtin_functions::SPARK_BUILTIN_FUNCTIONS
-            .binary_search(&name.as_str())
-            .is_ok()
+        spark_functions::builtin(name).is_some()
     }
 
     fn catalog_object_not_found(table_name: &str, database: Option<&str>) -> ConnectError {
@@ -4824,8 +4896,9 @@ impl ConnectSession {
                 ],
             )?)
         };
-        let functions_batch = |names: Vec<String>| -> Result<RecordBatch, ConnectError> {
-            let rows = names.len();
+        // (name, catalog/namespace for persistent ones, description, class, temporary)
+        type FunctionRow = (String, Option<String>, Option<String>, Option<String>, bool);
+        let functions_batch = |functions: Vec<FunctionRow>| -> Result<RecordBatch, ConnectError> {
             let schema = Arc::new(Schema::new(vec![
                 Field::new("name", DataType::Utf8, true),
                 Field::new("catalog", DataType::Utf8, true),
@@ -4839,20 +4912,76 @@ impl ConnectSession {
                 Field::new("isTemporary", DataType::Boolean, false),
             ]));
             let mut namespaces = ListBuilder::new(StringBuilder::new());
-            for _ in 0..rows {
-                namespaces.append_null();
+            for (_, database, ..) in &functions {
+                match database {
+                    Some(database) => {
+                        namespaces.values().append_value(database);
+                        namespaces.append(true);
+                    }
+                    None => namespaces.append_null(),
+                }
             }
             Ok(RecordBatch::try_new(
                 schema,
                 vec![
-                    Arc::new(StringArray::from(names)),
-                    Arc::new(StringArray::from(vec![None::<&str>; rows])),
+                    Arc::new(StringArray::from(
+                        functions.iter().map(|f| f.0.clone()).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(StringArray::from(
+                        functions
+                            .iter()
+                            .map(|f| f.1.as_ref().map(|_| "spark_catalog"))
+                            .collect::<Vec<_>>(),
+                    )),
                     Arc::new(namespaces.finish()),
-                    Arc::new(StringArray::from(vec![None::<&str>; rows])),
-                    Arc::new(StringArray::from(vec![None::<&str>; rows])),
-                    Arc::new(BooleanArray::from(vec![true; rows])),
+                    Arc::new(StringArray::from(
+                        functions.iter().map(|f| f.2.clone()).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(StringArray::from(
+                        functions.iter().map(|f| f.3.clone()).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(BooleanArray::from(
+                        functions.iter().map(|f| f.4).collect::<Vec<_>>(),
+                    )),
                 ],
             )?)
+        };
+        // Builtins, then this session's temporary functions, then the
+        // persistent ones of `database` (Spark's resolution order).
+        let lookup_function = |name: &str, database: Option<&str>| -> Result<Option<FunctionRow>, ConnectError> {
+            let lower = name.to_ascii_lowercase();
+            if database.is_none() {
+                if let Some(builtin) = spark_functions::builtin(&lower) {
+                    return Ok(Some((
+                        builtin.name.clone(),
+                        None,
+                        builtin.description.clone(),
+                        builtin.class_name.clone(),
+                        true,
+                    )));
+                }
+                if let Some(class_name) = self
+                    .temp_functions
+                    .lock()
+                    .map_err(|_| ConnectError::UnsupportedPlan("function registry lock is poisoned".into()))?
+                    .get(&lower)
+                {
+                    return Ok(Some((lower, None, Some("N/A.".into()), Some(class_name.clone()), true)));
+                }
+            }
+            let database = match database {
+                Some(database) => database.to_ascii_lowercase(),
+                None => self.current_database()?,
+            };
+            let function = self
+                .catalog
+                .lock()
+                .map_err(|_| ConnectError::UnsupportedPlan("catalog lock is poisoned".into()))?
+                .function(&database, &lower)
+                .cloned();
+            Ok(function.map(|function| {
+                (lower, Some(database), Some("N/A.".into()), Some(function.class_name), false)
+            }))
         };
         let tables_batch = |objects: Vec<CatalogObject>| -> Result<RecordBatch, ConnectError> {
             let mut names = Vec::new();
@@ -5377,22 +5506,24 @@ impl ConnectSession {
                 )]));
                 RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(names))])?
             }
-            // Só há funções builtin: sem funções persistentes nem temporárias
-            // no catálogo nativo. `makeFunction` do Spark as devolve sem
-            // catálogo/namespace e com `isTemporary = true`; `description`
-            // (usage) e `className` saem NULL por não termos `ExpressionInfo`.
+            // Builtins come as Spark's `makeFunction` returns them (no
+            // catalog/namespace, `isTemporary = true`, usage and class from
+            // the embedded Spark 4.3.0 registry); `CREATE FUNCTION` ones
+            // carry `spark_catalog`.`db`, "N/A." and their class.
             CatType::FunctionExists(request) => boolean_value(
-                request.db_name.is_none() && Self::is_builtin_function(&request.function_name),
+                lookup_function(&request.function_name, request.db_name.as_deref())?.is_some(),
             )?,
             CatType::GetFunction(request) => {
-                if request.db_name.is_some() || !Self::is_builtin_function(&request.function_name) {
-                    return Err(ConnectError::UnsupportedPlan(format!(
-                        "[UNRESOLVED_ROUTINE] Cannot resolve routine `{}` on search path [`system`.`builtin`, `system`.`session`, `spark_catalog`.`{}`].",
-                        request.function_name,
-                        self.current_database()?
-                    )));
+                match lookup_function(&request.function_name, request.db_name.as_deref())? {
+                    Some(row) => functions_batch(vec![row])?,
+                    None => {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "[UNRESOLVED_ROUTINE] Cannot resolve routine `{}` on search path [`system`.`builtin`, `system`.`session`, `spark_catalog`.`{}`]. SQLSTATE: 42883;",
+                            request.function_name,
+                            self.current_database()?
+                        )));
+                    }
                 }
-                functions_batch(vec![request.function_name.to_lowercase()])?
             }
             CatType::ListFunctions(request) => {
                 if let Some(database) = &request.db_name {
@@ -5401,15 +5532,38 @@ impl ConnectSession {
                         return Err(catalog::schema_not_found(&name));
                     }
                 }
-                let names = spark_builtin_functions::SPARK_BUILTIN_FUNCTIONS
+                let database = match &request.db_name {
+                    Some(database) => catalog::parse_table_identifier(database, "")?.1,
+                    None => self.current_database()?,
+                };
+                let mut names = spark_functions::builtins()
                     .iter()
-                    .map(|name| (*name).to_owned())
+                    .map(|function| function.name.clone())
                     .collect::<Vec<_>>();
-                let names = match &request.pattern {
+                names.extend(
+                    self.temp_functions
+                        .lock()
+                        .map_err(|_| ConnectError::UnsupportedPlan("function registry lock is poisoned".into()))?
+                        .keys()
+                        .cloned(),
+                );
+                let persistent = self
+                    .catalog
+                    .lock()
+                    .map_err(|_| ConnectError::UnsupportedPlan("catalog lock is poisoned".into()))?
+                    .functions_in(&database);
+                let filter = |names: Vec<String>| match &request.pattern {
                     Some(pattern) => catalog::filter_pattern(&names, pattern),
                     None => names,
                 };
-                functions_batch(names)?
+                let mut rows = Vec::new();
+                for name in filter(names) {
+                    rows.extend(lookup_function(&name, None)?);
+                }
+                for name in filter(persistent) {
+                    rows.extend(lookup_function(&name, Some(&database))?);
+                }
+                functions_batch(rows)?
             }
             other => {
                 return Err(ConnectError::UnsupportedPlan(format!(
@@ -5844,6 +5998,267 @@ impl ConnectSession {
             .cloned())
     }
 
+    /// One-column result of a function command (`function`, `function_desc`).
+    fn function_rows(&self, column: &str, rows: Vec<String>) -> Result<NativeQuery, ConnectError> {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            column,
+            datafusion::arrow::datatypes::DataType::Utf8,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(StringArray::from(rows)) as datafusion::arrow::array::ArrayRef],
+        )?;
+        Ok(self.sql.read_batches(schema, vec![vec![batch]])?)
+    }
+
+    /// The database a function qualifier names (current one when absent);
+    /// it must exist.
+    fn function_database(&self, qualifier: &[String]) -> Result<String, ConnectError> {
+        let database = match qualifier.last() {
+            Some(database) => database.to_ascii_lowercase(),
+            None => self.current_database()?,
+        };
+        if self.catalog_database_row(&database)?.is_none() {
+            return Err(catalog::schema_not_found(&database));
+        }
+        Ok(database)
+    }
+
+    /// `CREATE/DROP FUNCTION`, `SHOW FUNCTIONS` and `DESCRIBE FUNCTION` as
+    /// Spark's session catalog runs them. Persistent functions live in the
+    /// shared catalog, temporary ones in the session; neither can run here
+    /// (their JVM classes are not loadable), as calls report.
+    async fn run_function_statement(
+        &self,
+        statement: spark_functions::FunctionStatement,
+    ) -> Result<NativeQuery, ConnectError> {
+        use spark_functions::{FunctionStatement, ShowScope};
+        let poisoned = || ConnectError::UnsupportedPlan("function registry lock is poisoned".into());
+        let empty = || -> Result<NativeQuery, ConnectError> {
+            Ok(self.sql.read_batches(Arc::new(Schema::empty()), vec![Vec::new()])?)
+        };
+        match statement {
+            FunctionStatement::Create {
+                replace,
+                temporary: true,
+                name,
+                class_name,
+                ..
+            } => {
+                let _ = replace;
+                let endpoint = jvm_plugin::bridge_endpoint();
+                if jvm_plugin::check_bridge(&endpoint).await.is_err() {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "[CANNOT_LOAD_FUNCTION_CLASS] Cannot load class {class_name} when registering the function `{}`, please make sure it is on the classpath. SQLSTATE: 46103",
+                        name.to_ascii_lowercase()
+                    )));
+                }
+                self.temp_functions
+                    .lock()
+                    .map_err(|_| poisoned())?
+                    .insert(name.to_ascii_lowercase(), class_name);
+                empty()
+            }
+            FunctionStatement::Create {
+                replace,
+                if_not_exists,
+                qualifier,
+                name,
+                class_name,
+                resources,
+                ..
+            } => {
+                let database = self.function_database(&qualifier)?;
+                let exists = self
+                    .catalog
+                    .lock()
+                    .map_err(|_| poisoned())?
+                    .function(&database, &name)
+                    .is_some();
+                if exists && if_not_exists {
+                    return empty();
+                }
+                if exists && !replace {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "[ROUTINE_ALREADY_EXISTS] Cannot create the routine `{database}`.`{}` because a routine of that name already exists.",
+                        name.to_ascii_lowercase()
+                    )));
+                }
+                self.update_catalog(|catalog| {
+                    catalog.put_function(
+                        &database,
+                        &name,
+                        catalog::CatalogFunction {
+                            class_name,
+                            resources,
+                        },
+                    )
+                })?;
+                empty()
+            }
+            FunctionStatement::Drop {
+                temporary: true,
+                if_exists,
+                name,
+                ..
+            } => {
+                let removed = self
+                    .temp_functions
+                    .lock()
+                    .map_err(|_| poisoned())?
+                    .remove(&name.to_ascii_lowercase())
+                    .is_some();
+                if !removed && !if_exists {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "[ROUTINE_NOT_FOUND] The routine `{}` cannot be found. Verify the spelling and correctness of the schema and catalog.",
+                        name.to_ascii_lowercase()
+                    )));
+                }
+                empty()
+            }
+            FunctionStatement::Drop {
+                if_exists,
+                qualifier,
+                name,
+                ..
+            } => {
+                if qualifier.is_empty() && spark_functions::builtin(&name).is_some() {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "[FORBIDDEN_OPERATION] The operation DROP is not allowed on the FUNCTION: `{}`. SQLSTATE: 42809",
+                        name.to_ascii_lowercase()
+                    )));
+                }
+                let database = self.function_database(&qualifier)?;
+                let exists = self
+                    .catalog
+                    .lock()
+                    .map_err(|_| poisoned())?
+                    .function(&database, &name)
+                    .is_some();
+                if !exists {
+                    if if_exists {
+                        return empty();
+                    }
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "[ROUTINE_NOT_FOUND] The routine `{database}`.`{}` cannot be found. Verify the spelling and correctness of the schema and catalog.",
+                        name.to_ascii_lowercase()
+                    )));
+                }
+                self.update_catalog(|catalog| catalog.remove_function(&database, &name).map(|_| ()))?;
+                empty()
+            }
+            FunctionStatement::Show {
+                scope,
+                database,
+                pattern,
+            } => {
+                let database = self.function_database(database.as_slice())?;
+                let filter = |names: Vec<String>| match &pattern {
+                    Some(pattern) => catalog::filter_pattern(&names, pattern),
+                    None => names,
+                };
+                let mut rows = Vec::new();
+                if scope != ShowScope::User {
+                    rows.extend(filter(
+                        spark_functions::builtins()
+                            .iter()
+                            .map(|function| function.name.clone())
+                            .collect(),
+                    ));
+                }
+                if scope != ShowScope::System {
+                    let persistent = self
+                        .catalog
+                        .lock()
+                        .map_err(|_| poisoned())?
+                        .functions_in(&database);
+                    rows.extend(
+                        filter(persistent)
+                            .into_iter()
+                            .map(|name| format!("spark_catalog.{database}.{name}")),
+                    );
+                    let mut temporary = self
+                        .temp_functions
+                        .lock()
+                        .map_err(|_| poisoned())?
+                        .keys()
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    if let Ok(names) = self.python_udf_names.read() {
+                        temporary.extend(names.iter().map(|name| name.to_ascii_lowercase()));
+                    }
+                    rows.extend(filter(temporary));
+                }
+                rows.sort();
+                rows.dedup();
+                self.function_rows("function", rows)
+            }
+            FunctionStatement::Describe {
+                extended,
+                qualifier,
+                name,
+                position,
+            } => {
+                let lower = name.to_ascii_lowercase();
+                let user_rows = |shown: String, class_name: String| {
+                    let mut rows = vec![
+                        format!("Function: {shown}"),
+                        format!("Class: {class_name}"),
+                        "Usage: N/A.".to_owned(),
+                    ];
+                    if extended {
+                        rows.push(format!("Extended Usage:\n    No example/argument for {lower}.\n"));
+                    }
+                    rows
+                };
+                if qualifier.is_empty() {
+                    if let Some(function) = spark_functions::builtin(&name) {
+                        let rows = function
+                            .describe
+                            .iter()
+                            .filter(|row| extended || !row.starts_with("Extended Usage:"))
+                            .cloned()
+                            .collect();
+                        return self.function_rows("function_desc", rows);
+                    }
+                    let temporary = self
+                        .temp_functions
+                        .lock()
+                        .map_err(|_| poisoned())?
+                        .get(&lower)
+                        .cloned();
+                    if let Some(class_name) = temporary {
+                        return self.function_rows("function_desc", user_rows(lower.clone(), class_name));
+                    }
+                }
+                let database = self.function_database(&qualifier)?;
+                let persistent = self
+                    .catalog
+                    .lock()
+                    .map_err(|_| poisoned())?
+                    .function(&database, &name)
+                    .cloned();
+                match persistent {
+                    Some(function) => self.function_rows(
+                        "function_desc",
+                        user_rows(format!("spark_catalog.{database}.{lower}"), function.class_name),
+                    ),
+                    None => Err(ConnectError::UnsupportedPlan(format!(
+                        "[UNRESOLVED_ROUTINE] Cannot resolve routine {} on search path [`system`.`builtin`, `system`.`session`, `spark_catalog`.`{}`]. SQLSTATE: 42883; line 1 pos {position};",
+                        qualifier
+                            .iter()
+                            .chain(std::iter::once(&name))
+                            .map(|part| format!("`{part}`"))
+                            .collect::<Vec<_>>()
+                            .join("."),
+                        self.current_database()?
+                    ))),
+                }
+            }
+        }
+    }
+
     /// `CREATE TABLE t USING fmt LOCATION 'path'`: an external table over the
     /// existing files, its schema inferred from them (nothing is written).
     async fn create_table_over_location(
@@ -5971,6 +6386,10 @@ impl ConnectSession {
     /// CREATE TABLE / PARTITIONS / COLUMNS and ALTER TABLE [UN]SET TBLPROPERTIES.
     async fn try_catalog_sql(&self, query: &str) -> Result<Option<NativeQuery>, ConnectError> {
         let text = query.trim().trim_end_matches(';').trim();
+        if let Some(statement) = spark_functions::parse(text) {
+            let statement = statement.map_err(ConnectError::UnsupportedPlan)?;
+            return self.run_function_statement(statement).await.map(Some);
+        }
         let upper = text.to_ascii_uppercase();
         let rest_after = |prefix: &str| -> Option<&str> {
             upper
