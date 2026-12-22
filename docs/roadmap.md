@@ -537,9 +537,9 @@ the full Java `Pattern` dialect still needs differential testing.
    e shuffle Rust. `cleanShuffleDependencies` tem um no-op local documentado:
    este executor não grava arquivos de shuffle, enquanto as closures da linhagem
    precisam continuar disponíveis para recalcular partições. O inventário
-   separado da API PySpark `RDD` lista 106 métodos: 42 operações locais ainda
+   separado da API PySpark `RDD` lista 106 métodos: 41 operações locais ainda
    não tiveram semântica Spark verificada, 15 têm auditoria parcial pendente,
-   42 têm testes focados de subconjuntos e 7 dependem de runtime ausente ou ainda
+   43 têm testes focados de subconjuntos e 7 dependem de runtime ausente ou ainda
    não têm suporte nativo. Portanto, RDD local ainda
    não fechou paridade completa com `pyspark.RDD`.
    As ações `take_ordered_by` e `top_by` aceitam seletores de chave Rust,
