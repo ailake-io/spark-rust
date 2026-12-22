@@ -587,6 +587,38 @@ impl<V, E> Graph<V, E> {
             .collect())
     }
 
+    /// Collects original incident edges for vertices with at least one edge
+    /// in the selected direction. Isolated vertices are omitted; `Either`
+    /// contributes each edge to both endpoints, including two copies to a
+    /// self-loop vertex, as in GraphX.
+    pub fn collect_edges(
+        &self,
+        direction: EdgeDirection,
+    ) -> Result<BTreeMap<VertexId, Vec<Edge<E>>>, GraphError>
+    where
+        E: Clone,
+    {
+        if direction == EdgeDirection::Both {
+            return Err(GraphError::UnsupportedEdgeDirection);
+        }
+        let mut result = BTreeMap::new();
+        for edge in &self.edges {
+            if matches!(direction, EdgeDirection::Out | EdgeDirection::Either) {
+                result
+                    .entry(edge.src_id)
+                    .or_insert_with(Vec::new)
+                    .push(edge.clone());
+            }
+            if matches!(direction, EdgeDirection::In | EdgeDirection::Either) {
+                result
+                    .entry(edge.dst_id)
+                    .or_insert_with(Vec::new)
+                    .push(edge.clone());
+            }
+        }
+        Ok(result)
+    }
+
     /// Combines parallel directed edges with the same endpoints.
     pub fn group_edges<M>(&self, mut merge: M) -> Graph<V, E>
     where
