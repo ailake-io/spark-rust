@@ -148,11 +148,24 @@ impl TableProvider for SparkRangeTable {
 pub struct SparkRangeExec {
     pub range: SparkRange,
     pub with_id: bool,
+    /// The range partitions this node's partitions stand for, when a cluster
+    /// task runs only some of them (`None`: all, in order).
+    pub partition_ids: Option<Vec<usize>>,
     properties: Arc<PlanProperties>,
 }
 
 impl SparkRangeExec {
     pub fn new(range: SparkRange, with_id: bool) -> Self {
+        Self::with_partition_ids(range, with_id, None)
+    }
+
+    /// Only the range partitions `partition_ids`, as this node's partitions.
+    pub fn with_partition_ids(
+        range: SparkRange,
+        with_id: bool,
+        partition_ids: Option<Vec<usize>>,
+    ) -> Self {
+        let partitions = partition_ids.as_ref().map_or(range.partitions, Vec::len);
         let schema = if with_id {
             SparkRange::schema()
         } else {
@@ -160,13 +173,14 @@ impl SparkRangeExec {
         };
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema),
-            Partitioning::UnknownPartitioning(range.partitions),
+            Partitioning::UnknownPartitioning(partitions),
             EmissionType::Incremental,
             Boundedness::Bounded,
         ));
         Self {
             range,
             with_id,
+            partition_ids,
             properties,
         }
     }
@@ -223,6 +237,12 @@ impl ExecutionPlan for SparkRangeExec {
     ) -> Result<SendableRecordBatchStream> {
         let range = self.range;
         let schema = self.properties.eq_properties.schema().clone();
+        let partition = match &self.partition_ids {
+            Some(ids) => *ids.get(partition).ok_or_else(|| {
+                DataFusionError::Internal(format!("SparkRangeExec has no partition {partition}"))
+            })?,
+            None => partition,
+        };
         let (first, after_last) = range.slice(partition);
         let with_id = self.with_id;
         let batch_schema = schema.clone();
@@ -253,9 +273,10 @@ impl ExecutionPlan for SparkRangeExec {
                 )
                 .map_err(Into::into)
             });
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            schema,
-            futures::stream::iter(batches),
+        // Cooperative: an always-ready stream would never yield, so a
+        // cancelled task (interrupt) could not stop before the range ends.
+        Ok(Box::pin(datafusion::physical_plan::coop::cooperative(
+            RecordBatchStreamAdapter::new(schema, futures::stream::iter(batches)),
         )))
     }
 }

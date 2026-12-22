@@ -146,7 +146,7 @@ mod spark_implicit_casts;
 mod spark_interval_arithmetic;
 mod spark_interval_cast;
 mod ordered_limit;
-mod spark_partition_id;
+pub mod spark_partition_id;
 mod spark_file_order;
 mod spark_interval_literal_rewrite;
 pub use spark_interval_literal_rewrite::SPARK_INTERVAL_TYPE_METADATA;

@@ -26,6 +26,36 @@ use datafusion_proto::logical_plan::LogicalExtensionCodec;
 const MAGIC: &[u8] = b"SPARK-RUST-ROWS1";
 /// `range` travels as its parameters and is generated where it runs.
 const RANGE_MAGIC: &[u8] = b"SPARK-RUST-RANGE1";
+const PARTITION_ID_MAGIC: &[u8] = b"SPARK-RUST-PARTITION-ID1";
+
+/// Optional partition ids after a node's own bytes: nothing (all
+/// partitions), or a 1 byte then each id as a little-endian u64.
+fn encode_partition_ids(ids: Option<&[usize]>, buf: &mut Vec<u8>) {
+    if let Some(ids) = ids {
+        buf.push(1);
+        for id in ids {
+            buf.extend_from_slice(&(*id as u64).to_le_bytes());
+        }
+    }
+}
+
+fn decode_partition_ids(bytes: &[u8]) -> Result<Option<Vec<usize>>> {
+    let Some((flag, ids)) = bytes.split_first() else {
+        return Ok(None);
+    };
+    if *flag != 1 || ids.len() % 8 != 0 {
+        return Err(DataFusionError::Internal("bad partition ids encoding".into()));
+    }
+    ids.chunks(8)
+        .map(|chunk| {
+            let value = u64::from_le_bytes(chunk.try_into().expect("8 bytes"));
+            usize::try_from(value)
+                .map_err(|_| DataFusionError::Internal("bad partition id".into()))
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(Some)
+}
+use engine_sql::spark_partition_id::PartitionIdExec;
 use engine_sql::spark_range::{SparkRange, SparkRangeExec, SparkRangeTable};
 
 /// Serializes scalar UDFs that are not in every node's function registry
@@ -88,9 +118,21 @@ impl datafusion_proto::physical_plan::PhysicalExtensionCodec for SparkPhysicalCo
             let (with_id, range) = rest
                 .split_first()
                 .ok_or_else(|| DataFusionError::Internal("truncated range plan".into()))?;
-            return Ok(Arc::new(SparkRangeExec::new(
+            const RANGE_BYTES: usize = 32;
+            let (range, ids) = range.split_at(range.len().min(RANGE_BYTES));
+            return Ok(Arc::new(SparkRangeExec::with_partition_ids(
                 SparkRange::decode(range)?,
                 *with_id != 0,
+                decode_partition_ids(ids)?,
+            )));
+        }
+        if let Some(rest) = buf.strip_prefix(PARTITION_ID_MAGIC) {
+            let input = inputs.first().cloned().ok_or_else(|| {
+                DataFusionError::Internal("SparkPartitionIdExec plan has no input".into())
+            })?;
+            return Ok(Arc::new(PartitionIdExec::with_partition_ids(
+                input,
+                decode_partition_ids(rest)?,
             )));
         }
         self.inner.try_decode(buf, inputs, ctx, converter)
@@ -106,6 +148,12 @@ impl datafusion_proto::physical_plan::PhysicalExtensionCodec for SparkPhysicalCo
             buf.extend_from_slice(RANGE_MAGIC);
             buf.push(u8::from(range.with_id));
             buf.extend_from_slice(&range.range.encode());
+            encode_partition_ids(range.partition_ids.as_deref(), buf);
+            return Ok(());
+        }
+        if let Some(partition_id) = node.downcast_ref::<PartitionIdExec>() {
+            buf.extend_from_slice(PARTITION_ID_MAGIC);
+            encode_partition_ids(partition_id.partition_ids(), buf);
             return Ok(());
         }
         self.inner.try_encode(node, buf, converter)
@@ -132,10 +180,20 @@ impl LogicalExtensionCodec for SparkLogicalCodec {
         inputs: &[LogicalPlan],
         ctx: &TaskContext,
     ) -> Result<Extension> {
+        if buf == PARTITION_ID_MAGIC {
+            let input = inputs.first().cloned().ok_or_else(|| {
+                DataFusionError::Internal("SparkPartitionId plan has no input".into())
+            })?;
+            return engine_sql::spark_partition_id::logical_extension(input);
+        }
         self.inner.try_decode(buf, inputs, ctx)
     }
 
     fn try_encode(&self, node: &Extension, buf: &mut Vec<u8>) -> Result<()> {
+        if engine_sql::spark_partition_id::is_logical_extension(node) {
+            buf.extend_from_slice(PARTITION_ID_MAGIC);
+            return Ok(());
+        }
         self.inner.try_encode(node, buf)
     }
 
@@ -253,5 +311,22 @@ mod range_codec_tests {
             .try_into_physical_plan(&ctx.task_ctx(), &codec)
             .unwrap();
         assert!(decoded.downcast_ref::<SparkRangeExec>().is_some());
+    }
+
+    #[test]
+    fn restricted_range_keeps_its_partition_ids() {
+        let codec = SparkPhysicalCodec::default();
+        let range = SparkRange::new(0, 10, 1, 4).unwrap();
+        let plan: Arc<dyn datafusion::physical_plan::ExecutionPlan> = Arc::new(
+            SparkRangeExec::with_partition_ids(range, true, Some(vec![2, 3])),
+        );
+        let proto = PhysicalPlanNode::try_from_physical_plan(plan, &codec).unwrap();
+        let ctx = SessionContext::new();
+        let decoded = proto
+            .try_into_physical_plan(&ctx.task_ctx(), &codec)
+            .unwrap();
+        assert_eq!(decoded.properties().partitioning.partition_count(), 2);
+        let range = decoded.downcast_ref::<SparkRangeExec>().unwrap();
+        assert_eq!(range.partition_ids, Some(vec![2, 3]));
     }
 }

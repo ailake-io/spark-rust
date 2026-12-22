@@ -108,9 +108,22 @@ fn rewrite(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
 
 /// Logical node: its input plus the `__spark_partition_id` column.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct Node {
+pub struct Node {
     input: LogicalPlan,
     schema: DFSchemaRef,
+}
+
+/// The logical node over `input` (for plan codecs).
+pub fn logical_extension(input: LogicalPlan) -> Result<Extension> {
+    match Node::into_plan(input)? {
+        LogicalPlan::Extension(extension) => Ok(extension),
+        _ => Err(DataFusionError::Internal("SparkPartitionId node".into())),
+    }
+}
+
+/// Whether `extension` is the `SparkPartitionId` node.
+pub fn is_logical_extension(extension: &Extension) -> bool {
+    extension.node.as_any().downcast_ref::<Node>().is_some()
 }
 
 impl PartialOrd for Node {
@@ -202,14 +215,28 @@ impl ExtensionPlanner for Planner {
 
 /// Appends the partition index as an `Int32` column.
 #[derive(Debug)]
-struct PartitionIdExec {
+pub struct PartitionIdExec {
     input: Arc<dyn ExecutionPlan>,
+    /// The global partition each of this node's partitions stands for, when
+    /// a cluster task runs only some of them (`None`: the partition index).
+    partition_ids: Option<Vec<usize>>,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
 }
 
 impl PartitionIdExec {
-    fn new(input: Arc<dyn ExecutionPlan>) -> Self {
+    pub fn new(input: Arc<dyn ExecutionPlan>) -> Self {
+        Self::with_partition_ids(input, None)
+    }
+
+    pub fn partition_ids(&self) -> Option<&[usize]> {
+        self.partition_ids.as_deref()
+    }
+
+    pub fn with_partition_ids(
+        input: Arc<dyn ExecutionPlan>,
+        partition_ids: Option<Vec<usize>>,
+    ) -> Self {
         let mut fields = input.schema().fields().to_vec();
         fields.push(Arc::new(Field::new(COLUMN, DataType::Int32, false)));
         let schema = Arc::new(Schema::new_with_metadata(fields, input.schema().metadata().clone()));
@@ -222,6 +249,7 @@ impl PartitionIdExec {
         ));
         Self {
             input,
+            partition_ids,
             schema,
             properties,
         }
@@ -268,7 +296,10 @@ impl ExecutionPlan for PartitionIdExec {
         mut children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         match (children.pop(), children.is_empty()) {
-            (Some(input), true) => Ok(Arc::new(Self::new(input))),
+            (Some(input), true) => Ok(Arc::new(Self::with_partition_ids(
+                input,
+                self.partition_ids.clone(),
+            ))),
             _ => Err(DataFusionError::Internal(
                 "SparkPartitionIdExec takes one child".into(),
             )),
@@ -282,7 +313,13 @@ impl ExecutionPlan for PartitionIdExec {
     ) -> Result<SendableRecordBatchStream> {
         let schema = Arc::clone(&self.schema);
         let batch_schema = Arc::clone(&schema);
-        let index = i32::try_from(partition)
+        let global = match &self.partition_ids {
+            Some(ids) => *ids.get(partition).ok_or_else(|| {
+                DataFusionError::Internal(format!("SparkPartitionIdExec has no partition {partition}"))
+            })?,
+            None => partition,
+        };
+        let index = i32::try_from(global)
             .map_err(|_| DataFusionError::Execution("partition index overflows INT".into()))?;
         let stream = self.input.execute(partition, context)?.map(move |batch| {
             let batch = batch?;

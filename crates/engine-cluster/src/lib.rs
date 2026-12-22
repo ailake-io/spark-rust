@@ -22,6 +22,40 @@ use datafusion::prelude::SessionConfig;
 use datafusion_proto::protobuf::{LogicalPlanNode, PhysicalPlanNode};
 use engine_sql::NativeSession;
 
+/// Lets the scheduler give a task only some partitions of Spark's own leaf
+/// and partition-id nodes, keeping their global partition numbers.
+#[derive(Debug)]
+struct SparkPartitionSlicer;
+
+impl ballista_core::execution_plans::plan_algebra::PartitionSliceableResolver
+    for SparkPartitionSlicer
+{
+    fn restrict_to_partitions(
+        &self,
+        plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+        children: Vec<Arc<dyn datafusion::physical_plan::ExecutionPlan>>,
+        partitions: &[usize],
+    ) -> Option<Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>>> {
+        use engine_sql::spark_partition_id::PartitionIdExec;
+        use engine_sql::spark_range::SparkRangeExec;
+        if let Some(range) = plan.downcast_ref::<SparkRangeExec>() {
+            return Some(Ok(Arc::new(SparkRangeExec::with_partition_ids(
+                range.range,
+                range.with_id,
+                Some(partitions.to_vec()),
+            ))));
+        }
+        if plan.downcast_ref::<PartitionIdExec>().is_some() {
+            let input = children.into_iter().next()?;
+            return Some(Ok(Arc::new(PartitionIdExec::with_partition_ids(
+                input,
+                Some(partitions.to_vec()),
+            ))));
+        }
+        None
+    }
+}
+
 mod codec;
 pub use codec::{UdfCodec, register_udf_codec};
 
@@ -259,6 +293,7 @@ pub async fn run_master_until<F: std::future::Future>(
         .with_override_config_producer(Arc::new(|| spark_state(None).config().clone()));
     config.override_logical_codec = Some(Arc::new(codec::SparkLogicalCodec::default()));
     config.override_physical_codec = Some(Arc::new(codec::SparkPhysicalCodec::default()));
+    config = config.with_partition_sliceable_resolver(Arc::new(SparkPartitionSlicer));
     config.validate().map_err(external)?;
     let grace = std::time::Duration::from_secs(config.graceful_shutdown_timeout_seconds);
     let cluster = BallistaCluster::new_from_config(&config)

@@ -18,7 +18,6 @@ Conferido no código do HEAD `ccee8a5` e com probes contra o Spark 4.3.0 de refe
 | --- | --- | --- |
 | P1 | Streaming: estado | Agregação ainda acumula as linhas de entrada até a janela fechar (resultado igual ao Spark; memória cresce com janelas abertas). |
 | P2 | `drop(df.col)` depois de join USING | A saída do join USING usa qualificadores internos; `drop(b.v)` com coluna homônima dá "ambiguous" (Spark remove a do lado direito). |
-| P1 | Cancelamento | `interrupt` não cancela tarefa já rodando no scheduler de cluster. |
 | P1 | Failover de escrita | Sem retry nem commit idempotente entre líderes. Failover de leitura só testado com retentativa simples. |
 | P2 | Python distribuído | `mapInPandas`/`mapInArrow`/`applyInPandas`/RDD Python rodam em subprocesso no servidor Connect, não nos workers. |
 | P2 | ML | 40 `collect().await` em `ml_command.rs`: treino e parte dos transforms coletam no driver. 163 registros `partial_native_rust`. |
@@ -58,6 +57,12 @@ Todos conferidos com probes contra o Spark 4.3.0 (mesma saída por micro-batch):
 - Queda do servidor: `kill -9` antes, durante e depois do processamento de um trigger; servidor reiniciado e query retomada em sessão nova com o mesmo checkpoint dão a mesma saída parquet do Spark sem queda (dedup, janela, inner/left outer join, agregação sobre join). O fingerprint do checkpoint renumera os `plan_id` das expressões (antes uma query com `df.col` não retomava em outra sessão).
 - Checkpoint em object storage (`s3a://`, `s3://`, `gs://`, `abfss://`): estado gravado como objeto; conferido com MinIO, checkpoint e sink parquet no S3, `kill -9` e retomada iguais ao Spark. Sem lock entre processos no object store (como o Spark: um escritor por checkpoint).
 - Batch: `createDataFrame`/`toDF` com nomes de coluna repetidos (antes erro de schema).
+
+## Cluster (2026-12-22, noite)
+
+- `interrupt` em cluster: o cancelamento já chegava ao executor, mas o `range()` gerava linhas sem ceder ao runtime e a tarefa seguia até o fim. Agora o stream é cooperativo e o worker para logo após o interrupt (conferido: CPU do worker cai de 2 cores para 0).
+- `range()` em cluster falhava sempre que o scheduler dava várias partições a uma tarefa ("cannot restrict `SparkRangeExec`"). O nó agora se restringe às partições globais da tarefa.
+- `spark_partition_id()` em cluster: o nó lógico e o físico entram nos codecs do cluster (antes "LogicalExtensionCodec is not provided") e mantêm o número global da partição; resultado igual ao Spark.
 
 ## Benchmark (release, mediana de 3, segundos)
 
