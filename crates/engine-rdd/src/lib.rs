@@ -2797,6 +2797,14 @@ where
     pub fn keys(&self) -> Rdd<K> {
         self.map(|(key, _)| key)
     }
+
+    pub fn map_values<U, F>(&self, function: F) -> Rdd<(K, U)>
+    where
+        U: Clone + Send + Sync + 'static,
+        F: Fn(V) -> U + Send + Sync + 'static,
+    {
+        self.map(move |(key, value)| (key, function(value)))
+    }
 }
 
 impl<K, V> Rdd<(K, V)>
@@ -2806,14 +2814,6 @@ where
 {
     pub fn values(&self) -> Rdd<V> {
         self.map(|(_, value)| value)
-    }
-
-    pub fn map_values<U, F>(&self, function: F) -> Rdd<(K, U)>
-    where
-        U: Clone + Send + Sync + 'static,
-        F: Fn(V) -> U + Send + Sync + 'static,
-    {
-        self.map(move |(key, value)| (key, function(value)))
     }
 
     pub fn flat_map_values<U, I, F>(&self, function: F) -> Rdd<(K, U)>
