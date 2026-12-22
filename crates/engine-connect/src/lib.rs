@@ -3434,7 +3434,25 @@ impl ConnectSession {
                     let tokens = Self::rejoin_partition_by_tokens(tokens);
                     let mut classified = Vec::with_capacity(tokens.len());
                     for token in &tokens {
-                        classified.push(classify_token(token)?);
+                        classified.push(match classify_token(token) {
+                            Ok(token) => token,
+                            // A constant expression (`1 + 1`, `upper('a')`)
+                            // is evaluated once.
+                            Err(error) => match self.sql.sql(&format!("SELECT {token}")).await {
+                                Ok(query) => {
+                                    let batches =
+                                        query.collect().await.map_err(ConnectError::Sql)?;
+                                    match batches.iter().find(|batch| batch.num_rows() > 0) {
+                                        Some(batch) => ArgToken::Literal(scalar_to_json(
+                                            &ScalarValue::try_from_array(batch.column(0), 0)
+                                                .map_err(ConnectError::Sql)?,
+                                        )?),
+                                        None => return Err(error),
+                                    }
+                                }
+                                Err(_) => return Err(error),
+                            },
+                        });
                     }
                     if classified.iter().any(|t| matches!(t, ArgToken::Column(_))) {
                         return Err(ConnectError::UnsupportedPlan(
@@ -10249,6 +10267,121 @@ impl ConnectSession {
                 }
                 // `spark.tvf.<generator>(...)`: the generator selected
                 // from a one-row relation, as Spark resolves it.
+                // `MyUdtf(lit(3))` on a DataFrame: the same worker path as
+                // SQL, through a registration that lives for this call.
+                Some(proto::relation::RelType::CommonInlineUserDefinedTableFunction(
+                    function,
+                )) => {
+                    use std::sync::atomic::{AtomicUsize, Ordering};
+                    static INLINE_UDTF: AtomicUsize = AtomicUsize::new(0);
+                    let Some(
+                        proto::common_inline_user_defined_table_function::Function::PythonUdtf(
+                            python,
+                        ),
+                    ) = function.function.as_ref()
+                    else {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "only Python UDTFs are supported by the native Connect engine".into(),
+                        ));
+                    };
+                    let return_type = python
+                        .return_type
+                        .as_ref()
+                        .ok_or_else(|| {
+                            ConnectError::UnsupportedPlan(
+                                "Python UDTF has no return type (analyze() is not supported)"
+                                    .into(),
+                            )
+                        })
+                        .and_then(connect_data_type)?;
+                    let name = format!(
+                        "__spark_inline_udtf_{}",
+                        INLINE_UDTF.fetch_add(1, Ordering::Relaxed)
+                    );
+                    let mut arguments = Vec::with_capacity(function.arguments.len());
+                    for (index, argument) in function.arguments.iter().enumerate() {
+                        // df.asTable(): the relation was registered by plan id
+                        // (WithRelations); expose it as a view for TABLE(...).
+                        if let Some(proto::expression::ExprType::SubqueryExpression(subquery)) =
+                            argument.expr_type.as_ref()
+                        {
+                            let plan = self.sql.subquery_plan(subquery.plan_id).ok_or_else(|| {
+                                ConnectError::UnsupportedPlan(
+                                    "Python UDTF TABLE argument has no registered relation".into(),
+                                )
+                            })?;
+                            let view = format!("{name}_arg{index}");
+                            self.sql
+                                .register_plan_view(&view, plan.as_ref().clone())
+                                .map_err(ConnectError::Sql)?;
+                            let mut text = format!("TABLE({view})");
+                            if let Some(options) = &subquery.table_arg_options {
+                                let keys = |items: Vec<Option<String>>| {
+                                    items.into_iter().collect::<Option<Vec<_>>>().ok_or_else(|| {
+                                        ConnectError::UnsupportedPlan(
+                                            "Python UDTF TABLE argument partition/order needs SQL expressions"
+                                                .into(),
+                                        )
+                                    })
+                                };
+                                if options.with_single_partition == Some(true) {
+                                    text.push_str(" WITH SINGLE PARTITION");
+                                } else if !options.partition_spec.is_empty() {
+                                    let cols = keys(
+                                        options.partition_spec.iter().map(spark_sql_text).collect(),
+                                    )?;
+                                    text.push_str(&format!(" PARTITION BY ({})", cols.join(", ")));
+                                }
+                                if !options.order_spec.is_empty() {
+                                    let order = keys(
+                                        options
+                                            .order_spec
+                                            .iter()
+                                            .map(|order| {
+                                                order.child.as_deref().and_then(spark_sql_text).map(
+                                                    |child| {
+                                                        // SortDirection 2 = DESCENDING
+                                                        if order.direction == 2 {
+                                                            format!("{child} DESC")
+                                                        } else {
+                                                            child
+                                                        }
+                                                    },
+                                                )
+                                            })
+                                            .collect(),
+                                    )?;
+                                    text.push_str(&format!(" ORDER BY ({})", order.join(", ")));
+                                }
+                            }
+                            arguments.push(text);
+                            continue;
+                        }
+                        arguments.push(spark_sql_text(argument).ok_or_else(|| {
+                            ConnectError::UnsupportedPlan(
+                                "Python UDTF arguments must be literals or SQL expressions".into(),
+                            )
+                        })?);
+                    }
+                    let registry_error = || {
+                        ConnectError::UnsupportedPlan("UDTF registry lock is poisoned".into())
+                    };
+                    self.registered_udtf.write().map_err(|_| registry_error())?.insert(
+                        name.clone(),
+                        python_udf::RegisteredUdtf {
+                            command: python.command.clone(),
+                            python_ver: python.python_ver.clone(),
+                            eval_type: python.eval_type,
+                            return_type,
+                        },
+                    );
+                    let result = Box::pin(
+                        self.run_sql(&format!("SELECT * FROM {name}({})", arguments.join(", "))),
+                    )
+                    .await;
+                    self.registered_udtf.write().map_err(|_| registry_error())?.remove(&name);
+                    result
+                }
                 Some(proto::relation::RelType::UnresolvedTableValuedFunction(function)) => {
                     let name = function.function_name.to_ascii_lowercase();
                     if !matches!(
@@ -17025,11 +17158,21 @@ fn connect_expression(
                     ConnectError::UnsupportedPlan("inline Python UDF has no output type".into())
                 })
                 .and_then(connect_data_type)?;
-            let arguments = function
-                .arguments
-                .iter()
-                .map(|argument| connect_expression(argument, session))
-                .collect::<Result<Vec<_>, _>>()?;
+            // `f(col, b=lit(5))`: named arguments follow the positional ones.
+            let mut kwargs = Vec::new();
+            let mut arguments = Vec::with_capacity(function.arguments.len());
+            for argument in &function.arguments {
+                match argument.expr_type.as_ref() {
+                    Some(proto::expression::ExprType::NamedArgumentExpression(named)) => {
+                        let value = named.value.as_deref().ok_or_else(|| {
+                            ConnectError::UnsupportedPlan("named argument has no value".into())
+                        })?;
+                        kwargs.push(named.key.clone());
+                        arguments.push(connect_expression(value, session)?);
+                    }
+                    _ => arguments.push(connect_expression(argument, session)?),
+                }
+            }
             if python.eval_type == 202 {
                 let udf = Arc::new(datafusion::logical_expr::AggregateUDF::new_from_impl(
                     python_udf::GroupedPandasUdf::new(
@@ -17061,7 +17204,8 @@ fn connect_expression(
                     arguments.len(),
                     python.eval_type,
                     function.deterministic,
-                ),
+                )
+                .with_kwargs(&kwargs),
             ));
             Ok(Expr::ScalarFunction(
                 datafusion::logical_expr::expr::ScalarFunction::new_udf(udf, arguments),

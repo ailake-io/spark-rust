@@ -20184,6 +20184,17 @@ impl NativeSession {
 
     /// Registra uma view temporária cujo provider conserva o plano lógico e o
     /// executa sob demanda, sem materializar o resultado na criação.
+    /// A temporary view over a plan registered for a Connect subquery.
+    pub fn register_plan_view(
+        &self,
+        table: &str,
+        plan: datafusion::logical_expr::LogicalPlan,
+    ) -> Result<()> {
+        let provider = Arc::new(datafusion::datasource::ViewTable::new(plan, None));
+        self.context.deregister_table(table)?;
+        self.context.register_table(table, provider).map(|_| ())
+    }
+
     pub fn register_view(&self, table: &str, query: &NativeQuery, replace: bool) -> Result<()> {
         let provider = Arc::new(datafusion::datasource::ViewTable::new(
             query.0.logical_plan().clone(),

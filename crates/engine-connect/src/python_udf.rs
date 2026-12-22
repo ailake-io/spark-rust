@@ -75,6 +75,14 @@ command_hex = sys.stdin.readline().rstrip("\n")
 rows = json.loads(sys.stdin.readline())
 function, _return_type = cloudpickle.loads(bytes.fromhex(command_hex))
 
+# Keyword arguments: the last len(names) inputs are passed by name.
+_kwarg_names = [n for n in os.environ.get("SPARK_RUST_UDF_KWARGS", "").split(",") if n]
+if _kwarg_names:
+    _positional_function = function
+    def function(*args, _f=_positional_function, _names=_kwarg_names):
+        split = len(args) - len(_names)
+        return _f(*args[:split], **dict(zip(_names, args[split:])))
+
 def contains_year_month_interval(data_type, depth=0):
     if data_type is None or depth > 64:
         return False
@@ -219,6 +227,14 @@ except ImportError as error:
 
 command_hex = sys.stdin.buffer.readline().rstrip(b"\n")
 function, _return_type = cloudpickle.loads(bytes.fromhex(command_hex.decode("ascii")))
+
+# Keyword arguments: the last len(names) inputs are passed by name.
+_kwarg_names = [n for n in os.environ.get("SPARK_RUST_UDF_KWARGS", "").split(",") if n]
+if _kwarg_names:
+    _positional_function = function
+    def function(*args, _f=_positional_function, _names=_kwarg_names):
+        split = len(args) - len(_names)
+        return _f(*args[:split], **dict(zip(_names, args[split:])))
 
 def read_blob(stream):
     header = stream.read(8)
@@ -1010,6 +1026,8 @@ pub(crate) struct PythonUdfFunction {
     input_count: usize,
     eval_type: i32,
     signature: Signature,
+    /// Names of trailing keyword arguments, comma separated ("" if none).
+    kwargs: String,
 }
 
 impl PythonUdfFunction {
@@ -1029,6 +1047,7 @@ impl PythonUdfFunction {
             python_version,
             input_count,
             eval_type,
+            kwargs: String::new(),
             signature: if input_count == usize::MAX {
                 // Registered (named) UDFs: arity is only known at call time.
                 Signature::variadic_any(if deterministic {
@@ -1047,6 +1066,13 @@ impl PythonUdfFunction {
                 )
             },
         }
+    }
+}
+
+impl PythonUdfFunction {
+    pub(crate) fn with_kwargs(mut self, names: &[String]) -> Self {
+        self.kwargs = names.join(",");
+        self
     }
 }
 
@@ -1172,6 +1198,7 @@ impl ScalarUDFImpl for PythonUdfFunction {
                 &self.name,
                 &self.command,
                 &self.python_version,
+                &self.kwargs,
                 self.eval_type,
                 &self.output_type,
                 &arrays,
@@ -1197,6 +1224,7 @@ impl ScalarUDFImpl for PythonUdfFunction {
             &self.name,
             &self.command,
             &self.python_version,
+            &self.kwargs,
             &Value::Array(rows),
         )?;
         let values = output.as_array().ok_or_else(|| {
@@ -1307,6 +1335,7 @@ fn run_arrow_python_batches(
     name: &str,
     cloudpickled_command: &[u8],
     python_version: &str,
+    kwargs: &str,
     eval_type: i32,
     output_type: &DataType,
     input_arrays: &[ArrayRef],
@@ -1354,6 +1383,7 @@ fn run_arrow_python_batches(
             name,
             cloudpickled_command,
             python_version,
+            kwargs,
             eval_type,
             &input_ipc,
             &output_schema_ipc,
@@ -1444,6 +1474,7 @@ fn run_grouped_pandas_aggregate(
         name,
         cloudpickled_command,
         python_version,
+        "",
         202,
         &input_ipc,
         &output_schema_ipc,
@@ -1498,6 +1529,7 @@ fn run_arrow_python_worker(
     name: &str,
     cloudpickled_command: &[u8],
     python_version: &str,
+    kwargs: &str,
     eval_type: i32,
     input_ipc: &[u8],
     output_schema_ipc: &[u8],
@@ -1539,6 +1571,7 @@ fn run_arrow_python_worker(
         .arg(python_version)
         .arg(MAX_PYTHON_UDF_BATCH_BYTES.to_string())
         .arg(eval_type.to_string())
+        .env("SPARK_RUST_UDF_KWARGS", kwargs)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2047,6 +2080,7 @@ fn run_python_worker(
     name: &str,
     cloudpickled_command: &[u8],
     python_version: &str,
+    kwargs: &str,
     rows: &Value,
 ) -> Result<Value> {
     validate_python_command_size(name, cloudpickled_command.len())?;
@@ -2068,6 +2102,7 @@ fn run_python_worker(
         .arg(PYTHON_UDF_SCRIPT)
         .arg(python_version)
         .arg(MAX_PYTHON_UDF_BATCH_BYTES.to_string())
+        .env("SPARK_RUST_UDF_KWARGS", kwargs)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
