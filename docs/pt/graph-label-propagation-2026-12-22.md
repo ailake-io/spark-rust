@@ -17,3 +17,8 @@ A suíte completa de `engine-graph` passou **45 testes, zero falhas e zero ignor
 Scripts, fixture e testes estão em `crates/engine-graph/tests`. Logs, as 30 medições de desempate e resumo ficam em `target/project_audit/2026-12-22-graph-label-propagation/`. O target compartilhado mediu 150.57 GB, acima da cota de 150 GB; a limpeza permanece para depois de todos os testes e compilações do projeto.
 
 A execução em Rust é local. Pregel/RDD distribuído, scheduler, shuffle, mensagens entre executores e recuperação continuam pendentes. A JVM foi usada apenas como oráculo. Nenhuma alteração de produção foi necessária para esta auditoria.
+
+
+## Reteste em 2026-12-22
+
+A suíte completa `engine-graph` passou novamente com 104 testes, zero falhas e zero ignorados. Os testes de 45 resultados e empate local seguem incluídos. O inventário foi atualizado para mostrar tanto a cobertura existente quanto a divergência real de desempate; não houve alteração de produção.
