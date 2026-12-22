@@ -3415,8 +3415,55 @@ fn cast_error_position(message: &str, sql: &str) -> Option<String> {
     })
 }
 
+/// `trunc(<TIME>, fmt)`: Spark's DATATYPE_MISMATCH naming the TIME operand.
+fn trunc_time_error(message: &str, sql: &str) -> Option<String> {
+    if !message.contains("Function 'trunc' requires Date, but received Time") {
+        return None;
+    }
+    let lower = sql.to_ascii_lowercase();
+    let at = lower
+        .match_indices("trunc(")
+        .find(|(at, _)| !lower[..*at].ends_with(|c: char| c.is_alphanumeric() || c == '_'))?
+        .0;
+    let rest = &sql[at + 6..];
+    let mut depth = 0_i32;
+    let mut quote = None::<char>;
+    let end = rest
+        .char_indices()
+        .find(|&(_, c)| {
+            match (quote, c) {
+                (Some(q), c) if c == q => quote = None,
+                (Some(_), _) => {}
+                (None, '\'' | '"') => quote = Some(c),
+                (None, '(') => depth += 1,
+                (None, ')') if depth > 0 => depth -= 1,
+                (None, ',' | ')') if depth == 0 => return true,
+                _ => {}
+            }
+            false
+        })?
+        .0;
+    let argument = rest[..end].trim();
+    // `TIME'09:32:05'` prints as `TIME '09:32:05'`.
+    let shown = match argument.get(..4) {
+        Some(head) if head.eq_ignore_ascii_case("TIME") && argument[4..].trim_start().starts_with('\'') => {
+            format!("TIME {}", argument[4..].trim_start())
+        }
+        _ => argument.trim_matches('`').to_owned(),
+    };
+    let before = &sql[..at];
+    let line = before.matches('\n').count() + 1;
+    let pos = before.rsplit('\n').next().unwrap_or(before).chars().count();
+    Some(format!(
+        "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot resolve \"{shown}\" due to data type mismatch: cannot cast \"TIME(6)\" to \"DATE\". SQLSTATE: 42K09; line {line} pos {pos};"
+    ))
+}
+
 fn with_error_position(status: Status, sql: Option<&str>) -> Status {
     let message = status.message();
+    if let Some(text) = sql.and_then(|sql| trunc_time_error(message, sql)) {
+        return spark_status(status.code(), text);
+    }
     if message.starts_with("[DATATYPE_MISMATCH.CAST_") && message.ends_with("SQLSTATE: 42K09") {
         if let Some(suffix) = sql.and_then(|sql| cast_error_position(message, sql)) {
             return spark_status(status.code(), format!("{message}{suffix}"));
