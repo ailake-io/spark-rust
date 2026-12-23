@@ -16,7 +16,7 @@ Conferido no código do HEAD `ccee8a5` e com probes contra o Spark 4.3.0 de refe
 
 | Prioridade | Ponto | Estado atual |
 | --- | --- | --- |
-| P1 | Streaming: estado | Agregação ainda acumula as linhas de entrada até a janela fechar (resultado igual ao Spark; memória cresce com janelas abertas). |
+| P3 | Streaming: restos | `session_window` e agregações não decomponíveis (`collect_list`, `first`…) ainda guardam as linhas de entrada até a sessão/janela fechar; `dropDuplicates` acima de agregação em complete; `except` com stream à esquerda; agregação encadeada em append; Scala `foreach`/`foreachBatch`. |
 | P3 | Join USING aninhado | `a.join(b,'k').join(c,'k')` com coluna não-chave repetida (`v` em a, b e c) dá "Ambiguous reference"; `y.*` depois de `join(..., 'k')` não traz a chave. |
 | P3 | Nomes de arquivo em object storage | Saída em S3/GCS/ABFS mantém os nomes do DataFusion (`<id>_<n>.parquet`) e não grava `_SUCCESS`; local já usa `part-NNNNN-<uuid>-c000`. |
 | P2 | Python distribuído | `mapInPandas`/`mapInArrow`/`applyInPandas`/RDD Python rodam em subprocesso no servidor Connect, não nos workers. |
@@ -86,3 +86,16 @@ Todos conferidos com probes contra o Spark 4.3.0 (mesma saída por micro-batch):
 | pico RSS (bench inteiro) | 2,4 GB | 1,3 GB |
 
 `MALLOC_ARENA_MAX=4` (glibc) baixa o pico para 0,9 GB, com window ~45% mais lento; `MALLOC_ARENA_MAX=2` dobra o tempo do JSON. Padrão mantido.
+
+## Streaming (2026-12-22, madrugada)
+
+Conferido com probes contra o Spark 4.3.0:
+
+- Estado incremental: count/sum/min/max/avg guardam parcial por grupo (não mais as linhas de entrada) em complete, update e append com watermark (janela de tempo ou event time cru); estado mesclado a cada trigger e salvo no checkpoint com o schema de saída; checkpoint antigo com linhas é convertido na retomada.
+- `dropDuplicates` com coluna de event time evicta chaves abaixo do watermark (antes o estado crescia sem limite).
+- Update mode aceita foreach, foreachBatch, console e dedup abaixo da agregação; agregação global em update reemite a linha no batch sem dados após o watermark avançar (como o Spark).
+- `union`/`unionByName` de streams (2 ou mais), com agregação, janela em append/update e watermark global = mínimo dos lados; offsets de cada lado no checkpoint e restart iguais ao Spark.
+- `limit(n)` em append emite no máximo n linhas na query toda (estado no checkpoint).
+- Validações do Spark (AnalysisException, mesma mensagem): sort fora de complete agregado, limit em update, agregação distinta, agregação encadeada fora de append, outer/semi/anti join stream-static não suportados, intersect, except com stream à direita, union stream+batch, `collect`/`count`/`show` de DataFrame de streaming, file sink em update/complete (`STREAMING_OUTPUT_MODE.UNSUPPORTED_DATASOURCE`), file sink sem checkpoint (`checkpointLocation must be specified…`), memory sink fora de complete recusando retomar checkpoint.
+- `spark.sql.streaming.checkpointLocation` da sessão vira `<conf>/<queryName>` quando a query não passa `checkpointLocation`.
+

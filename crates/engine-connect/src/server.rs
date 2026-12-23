@@ -618,6 +618,7 @@ fn spark_exception_classes(class: Option<&str>, state: Option<&str>) -> &'static
     } else if state.starts_with("42")
         || base == "FAILED_FUNCTION_CALL"
         || base == "ALL_PARTITION_COLUMNS_NOT_ALLOWED"
+        || base == "_LEGACY_ERROR_TEMP_1298"
         || base == "_LEGACY_ERROR_TEMP_1299"
     {
         &[
@@ -701,11 +702,27 @@ fn spark_exception_classes(class: Option<&str>, state: Option<&str>) -> &'static
 /// gRPC status carrying a `google.rpc.ErrorInfo` like Spark Connect's, so
 /// clients raise AnalysisException/ParseException/... with errorClass and SQLSTATE.
 fn spark_status(code: tonic::Code, message: String) -> Status {
-    let (class, mut state) = spark_error_parts(&message);
+    let unclassified = message
+        .strip_prefix(crate::UNCLASSIFIED_ANALYSIS_ERROR)
+        .map(str::to_owned);
+    let message = unclassified.clone().unwrap_or(message);
+    let (class, mut state) = if unclassified.is_some() {
+        (None, None)
+    } else {
+        spark_error_parts(&message)
+    };
     if state.is_none() {
         state = class.and_then(|class| known_sql_state(class.split('.').next().unwrap_or(class)));
     }
-    let classes = spark_exception_classes(class, state);
+    let classes = if unclassified.is_some() {
+        &[
+            "org.apache.spark.sql.AnalysisException",
+            "java.lang.Exception",
+            "java.lang.Throwable",
+        ][..]
+    } else {
+        spark_exception_classes(class, state)
+    };
     let mut metadata = HashMap::new();
     metadata.insert(
         "classes".to_owned(),
@@ -1417,6 +1434,15 @@ impl SparkConnectServer {
         }
         let (chunks, observed_metrics) = match plan.op_type.as_ref() {
             Some(proto::plan::OpType::Command(_)) => unreachable!("command handled above"),
+            Some(proto::plan::OpType::Root(root)) if crate::streaming::contains_streaming(root) => {
+                return Err(spark_status(
+                    tonic::Code::InvalidArgument,
+                    format!(
+                        "{}Queries with streaming sources must be executed with writeStream.start(), or from a streaming table or flow definition within a Spark Declarative Pipeline.;",
+                        crate::UNCLASSIFIED_ANALYSIS_ERROR
+                    ),
+                ));
+            }
             Some(proto::plan::OpType::Root(_)) => session
                 .connect
                 .execute_plan_arrow_chunks(plan)

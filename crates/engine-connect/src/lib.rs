@@ -297,6 +297,10 @@ async fn write_durable_checkpoint(
     write_result
 }
 
+/// Prefix of messages Spark raises as an `AnalysisException` without an
+/// error class (the prefix is not shown to clients).
+pub(crate) const UNCLASSIFIED_ANALYSIS_ERROR: &str = "[_UNCLASSIFIED_ANALYSIS] ";
+
 /// Erros de adaptação entre a sessão Rust e o protocolo Connect.
 #[derive(Debug)]
 pub enum ConnectError {

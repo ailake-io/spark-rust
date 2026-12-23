@@ -156,6 +156,7 @@ enum SourceKind {
         last_version: Option<u64>,
     },
     StreamJoin(Box<StreamJoinSource>),
+    Union(Box<UnionSource>),
 }
 
 const STREAMING_CHECKPOINT_VERSION: u64 = 1;
@@ -506,6 +507,16 @@ fn source_offset(source: &SourceKind) -> Result<serde_json::Value, ConnectError>
                 "next_id": join.next_id,
             })
         }
+        SourceKind::Union(union) => {
+            let mut sides = Vec::new();
+            for side in &union.sides {
+                sides.push(serde_json::json!({
+                    "source": source_offset(&side.source)?,
+                    "max_event_ms": side.max_event_ms,
+                }));
+            }
+            serde_json::json!({"kind": "union", "sides": sides, "global_ms": union.global_ms})
+        }
         SourceKind::Rate { generated, .. } => {
             serde_json::json!({"kind": "rate", "generated": generated})
         }
@@ -585,6 +596,23 @@ fn restore_source_offset(
             join.global_ms = number("global_ms");
             join.eviction_ms = number("eviction_ms");
             join.next_id = number("next_id");
+        }
+        (SourceKind::Union(union), "union") => {
+            let sides = value
+                .get("sides")
+                .and_then(serde_json::Value::as_array)
+                .filter(|sides| sides.len() == union.sides.len())
+                .ok_or_else(|| checkpoint_error("invalid streaming union offset"))?;
+            for (side, state) in union.sides.iter_mut().zip(sides) {
+                restore_source_offset(
+                    &mut side.source,
+                    state
+                        .get("source")
+                        .ok_or_else(|| checkpoint_error("union side has no source offset"))?,
+                )?;
+                side.max_event_ms = state.get("max_event_ms").and_then(serde_json::Value::as_i64);
+            }
+            union.global_ms = value.get("global_ms").and_then(serde_json::Value::as_i64);
         }
         (SourceKind::Rate { generated, .. }, "rate") => {
             *generated = value
@@ -708,6 +736,7 @@ fn checkpoint_fingerprint(
     };
     let source_identity = match source {
         SourceKind::StreamJoin(_) => serde_json::json!({"kind": "stream_join"}),
+        SourceKind::Union(_) => serde_json::json!({"kind": "union"}),
         SourceKind::Rate {
             rows_per_second, ..
         } => serde_json::json!({"kind": "rate", "rows_per_second": rows_per_second}),
@@ -950,6 +979,16 @@ pub(crate) fn contains_streaming(rel: &proto::Relation) -> bool {
         Some(proto::relation::RelType::ToDf(x)) => {
             x.input.as_ref().is_some_and(|i| contains_streaming(i))
         }
+        Some(proto::relation::RelType::SetOp(x)) => {
+            x.left_input.as_ref().is_some_and(|i| contains_streaming(i))
+                || x.right_input.as_ref().is_some_and(|i| contains_streaming(i))
+        }
+        Some(proto::relation::RelType::Offset(x)) => {
+            x.input.as_ref().is_some_and(|i| contains_streaming(i))
+        }
+        Some(proto::relation::RelType::Sample(x)) => {
+            x.input.as_ref().is_some_and(|i| contains_streaming(i))
+        }
         _ => false,
     }
 }
@@ -1025,6 +1064,23 @@ fn append_aggregate_watermark(
             Some(RelType::Read(read)) if read.is_streaming) =>
         {
             (vec![watermark.event_time.clone()], Some(watermark.delay_threshold.clone()))
+        }
+        // A streaming union's sides: its output rows carry their event times.
+        Some(input @ proto::Relation {
+            rel_type: Some(RelType::SetOp(_)),
+            ..
+        }) if stream_union_below(input).is_some_and(|union| std::ptr::eq(union, input)) => {
+            fn watermarks(rel: &proto::Relation, out: &mut Vec<String>) {
+                if let Some(RelType::WithWatermark(watermark)) = &rel.rel_type {
+                    out.push(watermark.event_time.clone());
+                }
+                for child in relation_children(rel) {
+                    watermarks(child, out);
+                }
+            }
+            let mut times = Vec::new();
+            watermarks(input, &mut times);
+            (times, None)
         }
         Some(input) => {
             let join = stream_join_below(input).ok_or_else(unsupported)?;
@@ -1915,12 +1971,120 @@ fn timestamp_ns(column: &ArrayRef, row: usize) -> Result<Option<i128>, ConnectEr
     )
 }
 
-fn validate_update_mode(
-    input: &proto::Relation,
-    sink_format: &str,
-    foreach: bool,
-) -> Result<(), ConnectError> {
-    let (_, dedup) = extract_plan_specs(input);
+/// Spark's `UnsupportedOperationChecker` errors (no error class).
+fn unsupported_streaming(message: &str) -> ConnectError {
+    ConnectError::UnsupportedPlan(format!("{}{message};", super::UNCLASSIFIED_ANALYSIS_ERROR))
+}
+
+fn relation_children(rel: &proto::Relation) -> Vec<&proto::Relation> {
+    use proto::relation::RelType as R;
+    let children = match &rel.rel_type {
+        Some(R::Join(x)) => vec![&x.left, &x.right],
+        Some(R::SetOp(x)) => vec![&x.left_input, &x.right_input],
+        Some(R::Aggregate(x)) => vec![&x.input],
+        Some(R::Sort(x)) => vec![&x.input],
+        Some(R::Limit(x)) => vec![&x.input],
+        Some(R::Offset(x)) => vec![&x.input],
+        Some(R::Tail(x)) => vec![&x.input],
+        Some(R::Sample(x)) => vec![&x.input],
+        Some(R::WithWatermark(x)) => vec![&x.input],
+        Some(R::Deduplicate(x)) => vec![&x.input],
+        Some(R::GroupMap(x)) => vec![&x.input],
+        _ => return stateless_input(rel).into_iter().collect(),
+    };
+    children.into_iter().filter_map(|child| child.as_deref()).collect()
+}
+
+fn has_distinct_function(expression: &proto::Expression) -> bool {
+    use proto::expression::ExprType;
+    match &expression.expr_type {
+        Some(ExprType::UnresolvedFunction(function)) => {
+            function.is_distinct || function.arguments.iter().any(has_distinct_function)
+        }
+        Some(ExprType::Alias(alias)) => alias.expr.as_deref().is_some_and(has_distinct_function),
+        Some(ExprType::Cast(cast)) => cast.expr.as_deref().is_some_and(has_distinct_function),
+        _ => false,
+    }
+}
+
+/// Operators Spark rejects in a streaming query, bottom-up as Spark checks.
+fn check_streaming_operators(rel: &proto::Relation, output_mode: &str) -> Result<(), ConnectError> {
+    use proto::relation::RelType as R;
+    for child in relation_children(rel) {
+        check_streaming_operators(child, output_mode)?;
+    }
+    if !contains_streaming(rel) {
+        return Ok(());
+    }
+    let complete = output_mode.eq_ignore_ascii_case("complete");
+    let update = output_mode.eq_ignore_ascii_case("update");
+    let streaming = |side: &Option<Box<proto::Relation>>| side.as_deref().is_some_and(contains_streaming);
+    match &rel.rel_type {
+        Some(R::Sort(sort)) if !(complete && sort.input.as_deref().is_some_and(contains_aggregate)) => {
+            Err(unsupported_streaming(
+                "Sorting is not supported on streaming DataFrames/Datasets, unless it is on aggregated DataFrame/Dataset in Complete output mode",
+            ))
+        }
+        Some(R::Limit(_)) if update => Err(unsupported_streaming(
+            "Limits are not supported on streaming DataFrames/Datasets in Update output mode",
+        )),
+        Some(R::Aggregate(aggregate)) => {
+            if aggregate.aggregate_expressions.iter().any(has_distinct_function) {
+                return Err(unsupported_streaming(
+                    "Distinct aggregations are not supported on streaming DataFrames/Datasets. Consider using approx_count_distinct() instead.",
+                ));
+            }
+            if !output_mode.eq_ignore_ascii_case("append")
+                && aggregate.input.as_deref().is_some_and(contains_aggregate)
+            {
+                return Err(unsupported_streaming(
+                    "Detected pattern of possible 'correctness' issue due to global watermark. The query contains stateful operation which can emit rows older than the current watermark plus allowed late record delay, which are \"late rows\" in downstream stateful operations and these rows can be discarded. Please refer the programming guide doc for more details. If you understand the possible risk of correctness issue and still need to run the query, you can disable this check by setting the config `spark.sql.streaming.statefulOperator.checkCorrectness.enabled` to false.",
+                ));
+            }
+            Ok(())
+        }
+        Some(R::Join(join)) => {
+            use proto::join::JoinType;
+            let (left, right) = (streaming(&join.left), streaming(&join.right));
+            let message = match (JoinType::try_from(join.join_type), left, right) {
+                (Ok(JoinType::RightOuter), true, false) => "RightOuter join with a streaming DataFrame/Dataset on the left and a static DataFrame/DataSet on the right not supported",
+                (Ok(JoinType::FullOuter), true, false) => "FullOuter joins with streaming DataFrames/Datasets on the left and a static DataFrame/Dataset on the right is not supported",
+                (Ok(JoinType::FullOuter), false, true) => "FullOuter joins with streaming DataFrames/Datasets on the right and a static DataFrame/Dataset on the left is not supported",
+                (Ok(JoinType::LeftOuter), false, true) => "LeftOuter join with a streaming DataFrame/Dataset on the right and a static DataFrame/Dataset on the left is not supported",
+                (Ok(JoinType::LeftSemi), false, true) => "LeftSemi join with a streaming DataFrame/Dataset on the right and a static DataFrame/Dataset on the left is not supported",
+                (Ok(JoinType::LeftAnti), false, true) => "LeftAnti joins with a streaming DataFrame/Dataset on the right are not supported",
+                _ => return Ok(()),
+            };
+            Err(unsupported_streaming(message))
+        }
+        Some(R::SetOp(set)) => {
+            use proto::set_operation::SetOpType;
+            let (left, right) = (streaming(&set.left_input), streaming(&set.right_input));
+            match SetOpType::try_from(set.set_op_type) {
+                Ok(SetOpType::Intersect) => Err(unsupported_streaming(
+                    "Intersect of streaming DataFrames/Datasets is not supported",
+                )),
+                Ok(SetOpType::Except) if right => Err(unsupported_streaming(
+                    "Except on a streaming DataFrame/Dataset on the right is not supported",
+                )),
+                Ok(SetOpType::Union) if left != right => Err(unsupported_streaming(
+                    "Union between streaming and batch DataFrames/Datasets is not supported",
+                )),
+                _ => Ok(()),
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+/// File sinks append only (`FileStreamSink`).
+const STREAMING_FILE_SINKS: [&str; 7] = ["parquet", "orc", "json", "csv", "text", "avro", "xml"];
+
+/// Sinks Spark runs with a temporary checkpoint when none is given.
+const TEMPORARY_CHECKPOINT_SINKS: [&str; 5] = ["memory", "console", "noop", "foreach", "foreachBatch"];
+
+/// Update mode works with any non-file sink (file sinks fail earlier).
+fn validate_update_mode(input: &proto::Relation) -> Result<(), ConnectError> {
     if let Ok(Some(AppendAggregateSpec {
         window:
             Some(WindowSpec {
@@ -1934,16 +2098,11 @@ fn validate_update_mode(
             "[STREAMING_OUTPUT_MODE.UNSUPPORTED_OPERATION] Invalid streaming output mode: update. This output mode is not supported for session window streaming aggregations on streaming DataFrames/DataSets. SQLSTATE: 42KDE".into(),
         ));
     }
-    if sink_format.eq_ignore_ascii_case("memory")
-        && !foreach
-        && (aggregate_below(input).is_some_and(supports_update_aggregate)
-            && dedup.is_none()
-            || !contains_aggregate(input))
-    {
+    if aggregate_below(input).is_some_and(supports_update_aggregate) || !contains_aggregate(input) {
         Ok(())
     } else {
         Err(ConnectError::UnsupportedPlan(
-            "streaming update mode currently requires a direct GROUPBY aggregate without deduplication (no nested or post-aggregate plans) and the memory sink".into(),
+            "streaming update mode currently requires a direct GROUPBY aggregate (no nested aggregates)".into(),
         ))
     }
 }
@@ -2368,6 +2527,167 @@ fn validate_stream_join(input: &proto::Relation, output_mode: &str) -> Result<()
 }
 
 /// The stream-stream Join below `rel`'s stateless operators and aggregate.
+/// A union of streaming inputs reached from `rel` (both sides streaming).
+fn stream_union_below(rel: &proto::Relation) -> Option<&proto::Relation> {
+    if let Some(proto::relation::RelType::SetOp(set)) = &rel.rel_type {
+        if set.set_op_type == proto::set_operation::SetOpType::Union as i32 {
+            return contains_streaming(rel).then_some(rel);
+        }
+    }
+    relation_children(rel).into_iter().find_map(stream_union_below)
+}
+
+/// Latest event time (ms) of `column` in `batches`.
+fn max_event_ms(batches: &[RecordBatch], column: &str) -> Result<Option<i64>, ConnectError> {
+    let mut max = None;
+    for batch in batches {
+        let Ok(index) = batch.schema().index_of(column) else {
+            continue;
+        };
+        for row in 0..batch.num_rows() {
+            if let Some(ns) = timestamp_ns(batch.column(index), row)? {
+                let ms = i64::try_from(ns.div_euclid(1_000_000)).unwrap_or(i64::MAX);
+                max = Some(max.map_or(ms, |current: i64| current.max(ms)));
+            }
+        }
+    }
+    Ok(max)
+}
+
+type SourceFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, ConnectError>> + Send + 'a>>;
+
+/// Union of streaming inputs: each side reads its own source; a trigger
+/// runs each side over its new rows and unions the outputs. The watermark
+/// is the minimum of the sides' watermarks (Spark's default policy).
+struct UnionSource {
+    set: proto::Relation,
+    sides: Vec<UnionSide>,
+    global_ms: Option<i64>,
+}
+
+struct UnionSide {
+    relation: proto::Relation,
+    source: SourceKind,
+    schema: SchemaRef,
+    watermark: Option<WatermarkSpec>,
+    max_event_ms: Option<i64>,
+}
+
+impl UnionSource {
+    fn new<'a>(session: &'a ConnectSession, set: &'a proto::Relation) -> SourceFuture<'a, Self> {
+        Box::pin(async move {
+            let Some(proto::relation::RelType::SetOp(op)) = &set.rel_type else {
+                return Err(ConnectError::UnsupportedPlan("streaming union not found".into()));
+            };
+            let mut sides = Vec::new();
+            for side in [&op.left_input, &op.right_input] {
+                let relation = side.as_deref().cloned().ok_or_else(|| {
+                    ConnectError::UnsupportedPlan("streaming union side is missing".into())
+                })?;
+                let source = match stream_union_below(&relation) {
+                    Some(inner) => SourceKind::Union(Box::new(UnionSource::new(session, inner).await?)),
+                    None if has_stream_stream_join(&relation) => {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "stream-stream joins under a streaming union are not supported".into(),
+                        ));
+                    }
+                    None => detect_source(&relation).ok_or_else(|| {
+                        ConnectError::UnsupportedPlan(
+                            "streaming union side has no supported source".into(),
+                        )
+                    })?,
+                };
+                let schema = session
+                    .analyze_plan_schema(&proto::Plan {
+                        op_type: Some(proto::plan::OpType::Root(relation.clone())),
+                    })
+                    .await?;
+                let watermark = extract_plan_specs(&relation).0;
+                sides.push(UnionSide {
+                    relation,
+                    source,
+                    schema,
+                    watermark,
+                    max_event_ms: None,
+                });
+            }
+            Ok(Self {
+                set: set.clone(),
+                sides,
+                global_ms: None,
+            })
+        })
+    }
+
+    fn step<'a>(
+        &'a mut self,
+        session: &'a ConnectSession,
+    ) -> SourceFuture<'a, (Vec<RecordBatch>, bool)> {
+        Box::pin(async move {
+            let mut exhausted = true;
+            let mut inputs = Vec::new();
+            for side in &mut self.sides {
+                let (rows, done) = collect_trigger(session, &mut side.source).await?;
+                exhausted &= done;
+                if let Some(spec) = &side.watermark {
+                    if let Some(ms) = max_event_ms(&rows, &spec.event_time_col)? {
+                        side.max_event_ms = Some(side.max_event_ms.map_or(ms, |max| max.max(ms)));
+                    }
+                }
+                let rows: Vec<RecordBatch> =
+                    rows.into_iter().filter(|batch| batch.num_rows() > 0).collect();
+                let output = if rows.is_empty() {
+                    Vec::new()
+                } else {
+                    execute_remainder(session, &side.relation, rows).await?
+                };
+                let output: Vec<RecordBatch> =
+                    output.into_iter().filter(|batch| batch.num_rows() > 0).collect();
+                inputs.push(output);
+            }
+            let watermarks = self.sides.iter().filter_map(|side| {
+                Some(side.max_event_ms? - side.watermark.as_ref()?.delay.as_millis() as i64)
+            });
+            if let Some(minimum) = watermarks.min() {
+                self.global_ms = Some(self.global_ms.map_or(minimum, |ms| ms.max(minimum)));
+            }
+            if inputs.iter().all(Vec::is_empty) {
+                return Ok((Vec::new(), exhausted));
+            }
+            let mut set = self.set.clone();
+            let Some(proto::relation::RelType::SetOp(op)) = &mut set.rel_type else {
+                return Err(ConnectError::UnsupportedPlan("streaming union not found".into()));
+            };
+            let mut locals = Vec::new();
+            for (side, rows) in self.sides.iter().zip(&inputs) {
+                let rows = if rows.is_empty() {
+                    vec![RecordBatch::new_empty(Arc::clone(&side.schema))]
+                } else {
+                    rows.clone()
+                };
+                let local = local_relation(&rows[0].schema(), &rows, None)?;
+                locals.push(Box::new(keep_plan_id(&side.relation, local)));
+            }
+            op.right_input = locals.pop();
+            op.left_input = locals.pop();
+            let rows = session
+                .execute_plan_batches(&proto::ExecutePlanRequest {
+                    plan: Some(proto::Plan {
+                        op_type: Some(proto::plan::OpType::Root(set)),
+                    }),
+                    ..Default::default()
+                })
+                .await?;
+            Ok((rows, exhausted))
+        })
+    }
+
+    fn watermark_ms(&self) -> Option<i64> {
+        self.global_ms
+    }
+}
+
 fn stream_join_below(rel: &proto::Relation) -> Option<&proto::Join> {
     fn find(rel: &proto::Relation) -> Option<&proto::Join> {
         match &rel.rel_type {
@@ -3316,6 +3636,12 @@ fn rewrite_source(
             replaced.common = rel.common.clone();
             return replaced;
         }
+        // A streaming union's rows come from its `UnionSource`.
+        Some(proto::relation::RelType::SetOp(_)) if contains_streaming(rel) => {
+            let mut replaced = replacement.clone();
+            replaced.common = rel.common.clone();
+            return replaced;
+        }
         Some(proto::relation::RelType::Project(p)) => {
             if let Some(input) = &p.input {
                 p.input = Some(Box::new(rewrite_source(
@@ -3550,6 +3876,39 @@ impl ConnectSession {
         let input = start.input.as_ref().ok_or_else(|| {
             ConnectError::UnsupportedPlan("streaming query has no input relation".into())
         })?;
+        let mode_text = output_mode_text(start).to_ascii_lowercase();
+        if STREAMING_FILE_SINKS.contains(&start.format.to_ascii_lowercase().as_str())
+            && foreach_batch.is_none()
+            && foreach_writer.is_none()
+            && mode_text != "append"
+        {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "[STREAMING_OUTPUT_MODE.UNSUPPORTED_DATASOURCE] Invalid streaming output mode: {mode_text}. This output mode is not supported in Data Source {}. SQLSTATE: 42KDE",
+                start.format
+            )));
+        }
+        let checkpoint_conf = self
+            .sql
+            .get_spark_config("spark.sql.streaming.checkpointLocation")
+            .filter(|location| !location.is_empty());
+        let temporary_checkpoint = foreach_batch.is_some()
+            || foreach_writer.is_some()
+            || TEMPORARY_CHECKPOINT_SINKS
+                .iter()
+                .any(|sink| sink.eq_ignore_ascii_case(&start.format))
+            || (start.format.is_empty()
+                && !matches!(
+                    start.sink_destination,
+                    Some(proto::write_stream_operation_start::SinkDestination::TableName(_))
+                ));
+        if !temporary_checkpoint
+            && checkpoint_conf.is_none()
+            && !start.options.keys().any(|key| key.eq_ignore_ascii_case("checkpointLocation"))
+        {
+            return Err(ConnectError::UnsupportedPlan(
+                "[_LEGACY_ERROR_TEMP_1298] checkpointLocation must be specified either through option(\"checkpointLocation\", ...) or SparkSession.conf.set(\"spark.sql.streaming.checkpointLocation\", ...).".into(),
+            ));
+        }
         if output_mode_text(start).eq_ignore_ascii_case("complete")
             && !contains_aggregate(input)
             && !matches!(input.rel_type, Some(proto::relation::RelType::GroupMap(_)))
@@ -3558,12 +3917,15 @@ impl ConnectSession {
                 "[STREAMING_OUTPUT_MODE.UNSUPPORTED_OPERATION] Invalid streaming output mode: complete. This output mode is not supported for no streaming aggregations on streaming DataFrames/DataSets. SQLSTATE: 42KDE".into(),
             ));
         }
+        check_streaming_operators(input, &mode_text)?;
         let stream_join = has_stream_stream_join(input);
         if stream_join {
             validate_stream_join(input, &output_mode_text(start))?;
         }
         let detected = if stream_join {
             Some(SourceKind::StreamJoin(Box::new(StreamJoinSource::new(self, input).await?)))
+        } else if let Some(set) = stream_union_below(input) {
+            Some(SourceKind::Union(Box::new(UnionSource::new(self, set).await?)))
         } else {
             detect_source(input)
         };
@@ -3636,11 +3998,7 @@ impl ConnectSession {
             start.output_mode.clone()
         };
         if output_mode.eq_ignore_ascii_case("update") {
-            validate_update_mode(
-                input,
-                &sink_format,
-                foreach_batch.is_some() || foreach_writer.is_some(),
-            )?;
+            validate_update_mode(input)?;
         }
         if output_mode.eq_ignore_ascii_case("append") {
             append_aggregate_watermark(input, &sink_format)?;
@@ -3651,9 +4009,21 @@ impl ConnectSession {
             .filter(|key| key.eq_ignore_ascii_case("checkpointLocation"))
             .cloned()
             .collect();
+        // Without the option, Spark checkpoints under the session's
+        // `spark.sql.streaming.checkpointLocation`/<query name or id>.
         let checkpoint_location = checkpoint_keys
             .into_iter()
-            .find_map(|key| options.remove(&key));
+            .find_map(|key| options.remove(&key))
+            .or_else(|| {
+                checkpoint_conf.map(|root| {
+                    let name = if start.query_name.is_empty() {
+                        uuid::Uuid::new_v4().to_string()
+                    } else {
+                        start.query_name.clone()
+                    };
+                    format!("{}/{name}", root.trim_end_matches('/'))
+                })
+            });
         let checkpoint_location_text = checkpoint_location.clone().unwrap_or_default();
 
         let partitioning = start.partitioning_column_names.clone();
@@ -4095,8 +4465,8 @@ async fn run_streaming_loop(
             // A stream-stream join's watermark (the minimum over its sides)
             // moves with each join step, even one without output rows.
             let previous_watermark_ms = checkpoint_watermark_ms;
-            if let SourceKind::StreamJoin(join) = &source {
-                checkpoint_watermark_ms = join.watermark_ms();
+            if let Some(watermark) = composite_watermark_ms(&source) {
+                checkpoint_watermark_ms = watermark;
                 if let Ok(mut guard) = session.current_tws_watermark_ms.lock() {
                     *guard = checkpoint_watermark_ms;
                 }
@@ -4155,35 +4525,34 @@ async fn run_streaming_loop(
                         *guard = checkpoint_watermark_ms;
                     }
                 }
-                if let SourceKind::StreamJoin(join) = &source {
-                    checkpoint_watermark_ms = join.watermark_ms();
+                if let Some(watermark) = composite_watermark_ms(&source) {
+                    checkpoint_watermark_ms = watermark;
                 }
-                let filtered = if let Some(spec) = &append_watermark {
+                // Only a stateful operator keyed by event time drops late
+                // rows: deduplication on the event time (or within the
+                // watermark). Stateless queries, complete mode and other
+                // keys keep them.
+                let drops_late = dedup.as_ref().is_some_and(|dedup| {
+                    dedup.within_watermark
+                        || dedup.all_columns
+                        || watermark.as_ref().is_some_and(|watermark| {
+                            dedup.columns.contains(&watermark.event_time_col)
+                        })
+                });
+                let deduplicated = apply_watermark_dedup(
+                    new_batches,
+                    watermark.as_ref(),
+                    dedup.as_ref(),
+                    &mut dedup_state,
+                    filtering_watermark_ms.filter(|_| drops_late),
+                    checkpoint_watermark_ms,
+                )?;
+                let filtered = if let Some(spec) = append_watermark.as_ref().or(update_watermark.as_ref()) {
                     // Previously finalized event keys must never be reopened,
                     // including events exactly equal to the watermark.
-                    spec.drop_late(new_batches, filtering_watermark_ms)?
-                } else if let Some(spec) = &update_watermark {
-                    spec.drop_late(new_batches, filtering_watermark_ms)?
+                    spec.drop_late(deduplicated, filtering_watermark_ms)?
                 } else {
-                    // Only a stateful operator keyed by event time drops late
-                    // rows: deduplication on the event time (or within the
-                    // watermark). Stateless queries, complete mode and other
-                    // keys keep them.
-                    let drops_late = dedup.as_ref().is_some_and(|dedup| {
-                        dedup.within_watermark
-                            || dedup.all_columns
-                            || watermark.as_ref().is_some_and(|watermark| {
-                                dedup.columns.contains(&watermark.event_time_col)
-                            })
-                    });
-                    apply_watermark_dedup(
-                        new_batches,
-                        watermark.as_ref(),
-                        dedup.as_ref(),
-                        &mut dedup_state,
-                        filtering_watermark_ms.filter(|_| drops_late),
-                        checkpoint_watermark_ms,
-                    )?
+                    deduplicated
                 };
                 let append_batch_committed = checkpoint.as_ref().is_some_and(|checkpoint| {
                     if let Some(output_root) = local_partitioned_file_batch_output_root(
@@ -4254,6 +4623,7 @@ async fn run_streaming_loop(
                                 .await?
                         }
                     };
+                    let output = apply_streaming_limit(&input_relation, &mut dedup_state, output)?;
                     write_sink(
                         &session,
                         &sink_format,
@@ -4419,6 +4789,7 @@ async fn run_streaming_loop(
                     }
                     if !append_batch_committed {
                         let output = execute_remainder(&session, &input_relation, filtered).await?;
+                        let output = apply_streaming_limit(&input_relation, &mut dedup_state, output)?;
                         write_sink(
                             &session,
                             &sink_format,
@@ -4587,6 +4958,14 @@ fn extract_plan_specs(rel: &proto::Relation) -> (Option<WatermarkSpec>, Option<D
                     walk(i, watermark, dedup)
                 }
             }
+            // A union's sides keep their own watermark and dedup state
+            // (`UnionSource`); only the watermark is visible above it.
+            Some(proto::relation::RelType::SetOp(set)) => {
+                let mut ignored = None;
+                for side in [&set.left_input, &set.right_input].into_iter().flatten() {
+                    walk(side, watermark, &mut ignored);
+                }
+            }
             _ => {}
         }
     }
@@ -4666,10 +5045,16 @@ fn apply_watermark_dedup(
             }
             keep.push(row as u32);
         }
-        if let Some(wm) = watermark_micros {
-            if dedup.is_some_and(|d| d.within_watermark) {
-                dedup_state.retain(|_, seen| *seen >= wm);
-            }
+        // Keys at or before the watermark can never recur (later rows with
+        // that event time are late): evict them, as Spark does.
+        let keyed_by_event_time = dedup.is_some_and(|d| {
+            d.within_watermark
+                || event_index.is_some()
+                    && (d.all_columns
+                        || watermark.is_some_and(|w| d.columns.contains(&w.event_time_col)))
+        });
+        if let (Some(wm), true) = (watermark_micros, keyed_by_event_time) {
+            dedup_state.retain(|key, seen| key == STREAM_LIMIT_KEY || *seen >= wm);
         }
         if keep.len() == batch.num_rows() {
             out.push(batch);
@@ -4690,6 +5075,44 @@ fn apply_watermark_dedup(
         }
     }
     Ok(out)
+}
+
+/// Rows an append query's limit has emitted, kept with the dedup state.
+const STREAM_LIMIT_KEY: &str = "\u{0}spark_rust_stream_limit_emitted";
+
+/// Spark's streaming global limit: `limit(n)` in append mode emits at most
+/// `n` rows over the whole query. Only a limit under projections counts.
+fn apply_streaming_limit(
+    relation: &proto::Relation,
+    state: &mut HashMap<String, i64>,
+    batches: Vec<RecordBatch>,
+) -> Result<Vec<RecordBatch>, ConnectError> {
+    use proto::relation::RelType as R;
+    let mut current = relation;
+    let limit = loop {
+        match &current.rel_type {
+            Some(R::Limit(limit)) => break i64::from(limit.limit),
+            Some(R::Filter(_)) | None => return Ok(batches),
+            _ => match stateless_input(current) {
+                Some(input) => current = input,
+                None => return Ok(batches),
+            },
+        }
+    };
+    let emitted = state.get(STREAM_LIMIT_KEY).copied().unwrap_or(0);
+    let mut remaining = usize::try_from(limit - emitted).unwrap_or(0);
+    let mut output = Vec::new();
+    for batch in batches {
+        if remaining == 0 {
+            break;
+        }
+        let rows = batch.num_rows().min(remaining);
+        remaining -= rows;
+        output.push(batch.slice(0, rows));
+    }
+    let total: usize = output.iter().map(RecordBatch::num_rows).sum();
+    state.insert(STREAM_LIMIT_KEY.into(), emitted + total as i64);
+    Ok(output)
 }
 
 fn advance_watermark_ms(
@@ -4747,12 +5170,22 @@ fn append_only_snapshot_rows(
     RecordBatch::try_new(current.schema(), columns).map_err(ConnectError::Arrow)
 }
 
+/// The watermark a join or union source tracks over its sides.
+fn composite_watermark_ms(source: &SourceKind) -> Option<Option<i64>> {
+    match source {
+        SourceKind::StreamJoin(join) => Some(join.watermark_ms()),
+        SourceKind::Union(union) => Some(union.watermark_ms()),
+        _ => None,
+    }
+}
+
 async fn collect_trigger(
     session: &ConnectSession,
     source: &mut SourceKind,
 ) -> Result<(Vec<RecordBatch>, bool), ConnectError> {
     match source {
         SourceKind::StreamJoin(join) => join.step(session).await,
+        SourceKind::Union(union) => union.step(session).await,
         other => collect_plain_trigger(session, other).await,
     }
 }
@@ -4764,6 +5197,9 @@ async fn collect_plain_trigger(
     match source {
         SourceKind::StreamJoin(_) => Err(ConnectError::UnsupportedPlan(
             "nested stream-stream joins are not supported".into(),
+        )),
+        SourceKind::Union(_) => Err(ConnectError::UnsupportedPlan(
+            "streaming unions under a stream-stream join are not supported".into(),
         )),
         SourceKind::Rate {
             rows_per_second,
@@ -6878,7 +7314,7 @@ mod checkpoint_tests {
     }
 
     #[test]
-    fn update_mode_requires_the_memory_sink() {
+    fn update_mode_requires_a_direct_aggregate() {
         let source = streaming_text_input(std::path::Path::new("input"));
         let aggregate = proto::Relation {
             common: None,
@@ -6890,11 +7326,18 @@ mod checkpoint_tests {
                 },
             ))),
         };
-        assert!(validate_update_mode(&aggregate, "memory", false).is_ok());
+        assert!(validate_update_mode(&aggregate).is_ok());
         // Without an aggregate, update mode emits rows as append does.
-        assert!(validate_update_mode(&source, "memory", false).is_ok());
-        assert!(validate_update_mode(&aggregate, "parquet", false).is_err());
-        assert!(validate_update_mode(&aggregate, "memory", true).is_err());
+        assert!(validate_update_mode(&source).is_ok());
+        let nested = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Aggregate(Box::new(proto::Aggregate {
+                input: Some(Box::new(aggregate.clone())),
+                group_type: proto::aggregate::GroupType::Groupby as i32,
+                ..Default::default()
+            }))),
+        };
+        assert!(validate_update_mode(&nested).is_err());
         let filtered_aggregate = proto::Relation {
             common: None,
             rel_type: Some(proto::relation::RelType::Filter(Box::new(proto::Filter {
@@ -6902,7 +7345,7 @@ mod checkpoint_tests {
                 ..Default::default()
             }))),
         };
-        assert!(validate_update_mode(&filtered_aggregate, "memory", false).is_ok());
+        assert!(validate_update_mode(&filtered_aggregate).is_ok());
     }
 
     #[tokio::test]
