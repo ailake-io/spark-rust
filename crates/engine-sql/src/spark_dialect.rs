@@ -484,8 +484,10 @@ impl ScalarUDFImpl for BitwiseNotFunction {
             [
                 data_type @ (DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64),
             ] => Ok(data_type.clone()),
+            // Spark's analysis error is raised by `spark_cast_rules`.
+            [other] => Ok(other.clone()),
             other => Err(DataFusionError::Plan(format!(
-                "~ expects one integral argument, got {other:?}"
+                "~ expects one argument, got {other:?}"
             ))),
         }
     }

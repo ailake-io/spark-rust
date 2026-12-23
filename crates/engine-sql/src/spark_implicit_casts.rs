@@ -44,6 +44,11 @@ enum Rule {
     BooleanText,
     /// `slice(ARRAY, INT, INT)`: STRING positions become INT.
     Slice,
+    /// `pmod`, like `%`: STRING is BIGINT next to an integral operand,
+    /// DOUBLE otherwise.
+    Pmod,
+    /// `shiftleft`/`shiftright`: STRING becomes INT.
+    Shift,
 }
 
 const FUNCTIONS: &[(&str, Rule)] = &[
@@ -100,6 +105,11 @@ const FUNCTIONS: &[(&str, Rule)] = &[
     ("substring_index", Rule::SubstringIndex),
     ("slice", Rule::Slice),
     ("hex", Rule::BooleanText),
+    ("abs", Rule::StringToDouble),
+    ("pmod", Rule::Pmod),
+    ("shiftleft", Rule::Shift),
+    ("shiftright", Rule::Shift),
+    ("shiftrightunsigned", Rule::Shift),
 ];
 
 fn is_string(data_type: &DataType) -> bool {
@@ -109,7 +119,7 @@ fn is_string(data_type: &DataType) -> bool {
     )
 }
 
-fn map_type(rule: Rule, index: usize, data_type: &DataType) -> DataType {
+fn map_type(rule: Rule, index: usize, data_type: &DataType, args: &[DataType]) -> DataType {
     // Spark rejects BOOLEAN where it expects numbers, but casts it to STRING.
     let numeric_or_text =
         data_type.is_numeric() || is_string(data_type) || data_type == &DataType::Null;
@@ -148,6 +158,14 @@ fn map_type(rule: Rule, index: usize, data_type: &DataType) -> DataType {
         }
         Rule::BooleanText if data_type == &DataType::Boolean => DataType::Utf8,
         Rule::Slice if index > 0 && is_string(data_type) => DataType::Int32,
+        Rule::Pmod if is_string(data_type) => {
+            if args.get(1 - index.min(1)).is_some_and(DataType::is_integer) {
+                DataType::Int64
+            } else {
+                DataType::Float64
+            }
+        }
+        Rule::Shift if is_string(data_type) => DataType::Int32,
         _ => data_type.clone(),
     }
 }
@@ -186,7 +204,7 @@ impl ScalarUDFImpl for SparkCoerced {
             .map(|(index, data_type)| {
                 Arc::new(Field::new(
                     format!("c{index}"),
-                    map_type(self.rule, index, data_type),
+                    map_type(self.rule, index, data_type, arg_types),
                     true,
                 ))
             })

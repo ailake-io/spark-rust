@@ -377,6 +377,16 @@ fn check_input_types(function: &ScalarFunction, schema: &DFSchema) -> Result<()>
              the single argument must be a DATE"
         );
     }
+    if name == "~" {
+        let data_type = function.args[0].get_type(schema)?;
+        if !data_type.is_integer() && data_type != DataType::Null {
+            let text = crate::spark_overflow::spark_text(&function.args[0]);
+            return plan_err!(
+                "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"~{text}\" due to data type mismatch: The first parameter requires the \"INTEGRAL\" type, however \"{text}\" has the type \"{}\". SQLSTATE: 42K09",
+                crate::spark_overflow::spark_type(&data_type)
+            );
+        }
+    }
     let Some((_, positions, accepts)) = INPUT_TYPES.iter().find(|(n, ..)| *n == name) else {
         return Ok(());
     };
@@ -426,7 +436,9 @@ fn legacy_cast(inner: &Expr, source: &DataType, target: &DataType) -> Option<Exp
             let value = try_cast(decimal, target.clone());
             // Spark's integral parse has no exponent: '1e3' is NULL, not 1000.
             let null = Expr::Cast(datafusion::logical_expr::Cast::new(
-                Box::new(datafusion::logical_expr::lit(datafusion::common::ScalarValue::Null)),
+                Box::new(datafusion::logical_expr::lit(
+                    datafusion::common::ScalarValue::Null,
+                )),
                 target.clone(),
             ));
             return datafusion::logical_expr::when(

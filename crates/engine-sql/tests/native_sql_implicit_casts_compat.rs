@@ -34,6 +34,10 @@ async fn builtins_cast_inputs_like_spark() {
         ("SELECT sqrt(-3)", "NaN"),
         ("SELECT CAST(unbase64('abc') AS STRING)", "i\u{fffd}"),
         ("SELECT validate_utf8(123)", "123"),
+        ("SELECT abs('-2')", "2.0"),
+        ("SELECT typeof(pmod('7', 2))", "bigint"),
+        ("SELECT pmod('7', 2.5D)", "2.0"),
+        ("SELECT shiftleft('3', 1)", "6"),
     ] {
         assert_eq!(value(sql).await.as_deref(), Ok(expected), "{sql}");
     }
@@ -360,6 +364,9 @@ async fn string_operands_coerce_like_spark_ansi() {
         ("SELECT 1.5D div 1.5D", "BINARY_OP_WRONG_TYPE"),
         ("SELECT 2 & 3.0D", "BINARY_OP_DIFF_TYPES"),
         ("SELECT true + 1", "BINARY_OP_DIFF_TYPES"),
+        ("SELECT ~1.5D", "requires the \"INTEGRAL\" type"),
+        ("SELECT DATE'2020-01-01' - 1.5D", "date_sub(DATE '2020-01-01', 1.5)"),
+        ("SELECT 2L + DATE'2020-01-01'", "date_add(DATE '2020-01-01', 2)"),
     ] {
         let error = value(sql).await.expect_err(sql);
         assert!(error.contains(class), "{sql}: {error}");

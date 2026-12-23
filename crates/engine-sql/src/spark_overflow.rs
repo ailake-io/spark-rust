@@ -394,7 +394,7 @@ fn is_fractional(data_type: &DataType) -> bool {
         )
 }
 
-fn spark_type(data_type: &DataType) -> String {
+pub(crate) fn spark_type(data_type: &DataType) -> String {
     match data_type {
         DataType::Null => "VOID".into(),
         _ if is_text(data_type) => "STRING".into(),
@@ -405,7 +405,7 @@ fn spark_type(data_type: &DataType) -> String {
 }
 
 /// Spark's SQL text of an operand, as analysis errors show it.
-fn spark_text(expr: &Expr) -> String {
+pub(crate) fn spark_text(expr: &Expr) -> String {
     use datafusion::common::ScalarValue;
     match expr {
         Expr::Column(column) => column.name.clone(),
@@ -427,6 +427,12 @@ fn spark_text(expr: &Expr) -> String {
         {
             spark_text(&cast.expr)
         }
+        Expr::Cast(cast)
+            if matches!(cast.expr.as_ref(), Expr::Literal(value, _) if is_text(&value.data_type()))
+                && matches!(cast.field.data_type(), DataType::Date32) =>
+        {
+            format!("DATE '{}'", spark_text(&cast.expr))
+        }
         Expr::Cast(cast) => format!(
             "CAST({} AS {})",
             spark_text(&cast.expr),
@@ -440,6 +446,47 @@ fn spark_text(expr: &Expr) -> String {
         ),
         other => other.schema_name().to_string(),
     }
+}
+
+/// `date + n` / `date - n` are Spark's `date_add`/`date_sub`, whose day
+/// count must be INT, SMALLINT or TINYINT.
+fn date_arithmetic(
+    symbol: &str,
+    left: &Expr,
+    lt: &DataType,
+    right: &Expr,
+    rt: &DataType,
+) -> Result<()> {
+    let date = |t: &DataType| t == &DataType::Date32;
+    let (function, date_expr, days, days_type) = match symbol {
+        "+" if date(lt) => ("date_add", left, right, rt),
+        // A string before a DATE is read as the date.
+        "+" if date(rt) && is_text(lt) => ("date_add", left, right, rt),
+        "+" if date(rt) => ("date_add", right, left, lt),
+        "-" if date(lt) && !is_text(rt) => ("date_sub", left, right, rt),
+        _ => return Ok(()),
+    };
+    if date(days_type) && date(lt) && date(rt) {
+        return Ok(());
+    }
+    let shown = if is_text(days_type) {
+        &DataType::Date32
+    } else {
+        days_type
+    };
+    if matches!(
+        shown,
+        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Null
+    ) || !(shown.is_numeric() || date(shown))
+    {
+        return Ok(());
+    }
+    let days = spark_text(days);
+    Err(DataFusionError::Plan(format!(
+        "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{function}({}, {days})\" due to data type mismatch: The second parameter requires the (\"INT\" or \"SMALLINT\" or \"TINYINT\") type, however \"{days}\" has the type \"{}\". SQLSTATE: 42K09",
+        spark_text(date_expr),
+        spark_type(shown)
+    )))
 }
 
 /// Casts for the two operands (`None` keeps one), or Spark's analysis error.
@@ -641,6 +688,7 @@ impl datafusion::logical_expr::planner::ExprPlanner for StringArithmeticPlanner 
                 spark_text(&expr.right)
             )
         };
+        date_arithmetic(symbol, &expr.left, &lt, &expr.right, &rt)?;
         let (left_cast, right_cast) = operand_types(
             kind,
             symbol,
