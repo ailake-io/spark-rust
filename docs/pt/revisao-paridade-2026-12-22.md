@@ -24,7 +24,6 @@ Conferido no código do HEAD `ccee8a5` e com probes contra o Spark 4.3.0 de refe
 | P2 | GraphX | Só execução local. |
 | P2 | RDD | Sem `collectWithJobGroup`, `getResourceProfile`, `withResources`; `barrier` só local; 14 auditorias pendentes e 12 com semântica não verificada (Codex na frente RDD). |
 | P2 | Lateral correlacionado | Limites: 10 mil linhas à esquerda, 250 mil na saída. |
-| P2 | Avro `from_avro` | Só `mode`, `avroSchema` e rebase; demais opções recusadas. |
 | P2 | Funções | Diferencial dos exemplos SQL 1309/1340; o resto é não determinístico, ULP de float, avro sem pacote, `try_avg` de intervalo. |
 | P3 | JPEG YCCK | Diferença de pixels com tolerância. |
 | Plugin JVM (fica para o fim) | Hadoop/Scala | `saveAsHadoopFile`/`saveAsHadoopDataset` e demais `saveAsHadoop*`; invocar função de `CREATE FUNCTION ... AS 'classe'` (precisa de bridge e tipo de retorno); `CREATE TEMPORARY FUNCTION` com classe; listeners/callbacks Scala. |
@@ -109,6 +108,7 @@ Conferido com probes contra o Spark 4.3.0:
 - `foreachBatch` recebe também os batches vazios (sem dados), como no Spark.
 - `input_file_name()`, `input_file_block_start()`/`_length()` e a coluna oculta `_metadata` (file_path, file_name, file_size, file_block_start, file_block_length, file_modification_time) em leitura de arquivo pela DataFrame API (select, withColumn, filter, groupBy, sort); acima de join com mais de uma fonte, `MULTI_SOURCES_UNSUPPORTED_FOR_EXPRESSION` como no Spark.
 - `input_file_name()`/`_metadata` também em streaming (file source).
+- `from_avro`: `enableStableIdentifiersForUnionType`/`stableIdentifierPrefixForUnionType` (membros `member_int`, `member_<record>`…) e demais opções ignoradas como no Spark (antes recusadas).
 - Join USING encadeado (`a.join(b,"k").join(c,"k")` com `v` nos três) e `y.*` depois de inner join USING iguais ao Spark; referência ambígua dá `AMBIGUOUS_REFERENCE`.
 - Agregação encadeada em append (agregação externa agrupando pela janela/event time da interna, como no Spark; sem isso, `STREAMING_OUTPUT_MODE.UNSUPPORTED_OPERATION`) e join stream-static acima de agregação com watermark.
 - `subtract`/`except` stream-static vira anti join + agregação como no Spark (update funciona; append falha em runtime com `UNSUPPORTED_STREAMING_OPERATOR_WITHOUT_WATERMARK`, também para `exceptAll`).

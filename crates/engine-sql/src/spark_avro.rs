@@ -16,7 +16,7 @@ use arrow_avro::writer::format::AvroBinaryFormat;
 use chrono::Offset;
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BinaryBuilder, Date32Array, ListArray, MapArray, RecordBatch,
-    StructArray, TimestampMicrosecondArray, UInt32Array, new_null_array,
+    ArrayData, StructArray, TimestampMicrosecondArray, UInt32Array, make_array, new_null_array,
 };
 use datafusion::arrow::compute::{cast, concat, take};
 use datafusion::arrow::datatypes::{
@@ -591,11 +591,23 @@ impl ScalarUDFImpl for FromAvroFunction {
             ));
         }
         let schema = constant_string(args.scalar_arguments[1], "from_avro jsonFormatSchema")?;
-        let reader_schema = options(args.scalar_arguments.get(2).copied().flatten())?
-            .into_iter()
+        let options = options(args.scalar_arguments.get(2).copied().flatten())?;
+        let reader_schema = options
+            .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case("avroSchema"))
-            .map(|(_, value)| value);
+            .map(|(_, value)| value.clone());
         let field = output_field(&schema, reader_schema.as_deref())?;
+        let field = match union_prefix(&options) {
+            Some(prefix) => {
+                let renamed = stable_union_names(
+                    field.data_type(),
+                    &avro_json(reader_schema.as_deref().unwrap_or(&schema))?,
+                    &prefix,
+                )?;
+                field.with_data_type(renamed)
+            }
+            None => field,
+        };
         Ok(Arc::new(Field::new(
             self.name(),
             field.data_type().clone(),
@@ -631,7 +643,9 @@ impl ScalarUDFImpl for FromAvroFunction {
         let mut permissive = false;
         let mut reader_schema = None;
         let mut datetime_rebase_mode = self.default_datetime_rebase_mode;
-        for (key, value) in options(scalar_argument(&args, 2).as_ref())? {
+        let option_pairs = options(scalar_argument(&args, 2).as_ref())?;
+        let stable_unions = union_prefix(&option_pairs).is_some();
+        for (key, value) in option_pairs {
             match key.to_ascii_lowercase().as_str() {
                 "mode" if value.eq_ignore_ascii_case("PERMISSIVE") => permissive = true,
                 "mode" if value.eq_ignore_ascii_case("FAILFAST") => permissive = false,
@@ -642,11 +656,8 @@ impl ScalarUDFImpl for FromAvroFunction {
                 }
                 "avroschema" => reader_schema = Some(value),
                 "datetimerebasemode" => datetime_rebase_mode = DatetimeRebaseMode::parse(&value)?,
-                other => {
-                    return Err(DataFusionError::Execution(format!(
-                        "from_avro option {other:?} is not supported"
-                    )));
-                }
+                // Spark ignores the rest (file and writer options).
+                _ => {}
             }
         }
         let rows = args.number_rows;
@@ -717,6 +728,11 @@ impl ScalarUDFImpl for FromAvroFunction {
         };
         let indices: UInt32Array = slots.into_iter().collect();
         let result = take(values.as_ref(), &indices, None)?;
+        let result = if stable_unions {
+            make_array(retype(result.to_data(), &output_type)?)
+        } else {
+            result
+        };
         if result.data_type() != &output_type {
             return Err(DataFusionError::Internal(format!(
                 "from_avro produced {} instead of {output_type}",
@@ -725,6 +741,135 @@ impl ScalarUDFImpl for FromAvroFunction {
         }
         Ok(ColumnarValue::Array(result))
     }
+}
+
+/// `stableIdentifierPrefixForUnionType` when
+/// `enableStableIdentifiersForUnionType` is on.
+fn union_prefix(options: &[(String, String)]) -> Option<String> {
+    let get = |name: &str| {
+        options
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.clone())
+    };
+    get("enableStableIdentifiersForUnionType")
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
+        .then(|| get("stableIdentifierPrefixForUnionType").unwrap_or_else(|| "member_".into()))
+}
+
+fn avro_json(text: &str) -> Result<serde_json::Value> {
+    serde_json::from_str(text).map_err(|error| plan_error(format!("[INVALID_AVRO_SCHEMA] {error}")))
+}
+
+/// `data_type` with union members named `<prefix><avro type name>` as
+/// Spark's `SchemaConverters` does with stable identifiers.
+fn stable_union_names(data_type: &DataType, avro: &serde_json::Value, prefix: &str) -> Result<DataType> {
+    use serde_json::Value;
+    let branch_name = |branch: &Value| -> String {
+        match branch {
+            Value::String(name) => name.rsplit('.').next().unwrap_or(name).to_owned(),
+            Value::Object(object) => object
+                .get("name")
+                .or_else(|| object.get("type"))
+                .and_then(Value::as_str)
+                .map(|name| name.rsplit('.').next().unwrap_or(name).to_owned())
+                .unwrap_or_default(),
+            _ => String::new(),
+        }
+        .to_lowercase()
+    };
+    Ok(match (data_type, avro) {
+        (_, Value::Array(branches)) => {
+            let members: Vec<&Value> = branches.iter().filter(|b| b.as_str() != Some("null")).collect();
+            match data_type {
+                DataType::Struct(fields) if members.len() > 1 && members.len() == fields.len() => {
+                    let mut seen = std::collections::HashSet::new();
+                    let renamed = fields
+                        .iter()
+                        .zip(&members)
+                        .map(|(field, branch)| {
+                            let name = format!("{prefix}{}", branch_name(branch));
+                            if !seen.insert(name.clone()) {
+                                return Err(plan_error(format!(
+                                    "Duplicate stable identifier {name} in an Avro union"
+                                )));
+                            }
+                            Ok(Field::new(
+                                name,
+                                stable_union_names(field.data_type(), branch, prefix)?,
+                                field.is_nullable(),
+                            ))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    DataType::Struct(renamed.into())
+                }
+                _ if members.len() == 1 => stable_union_names(data_type, members[0], prefix)?,
+                _ => data_type.clone(),
+            }
+        }
+        (DataType::Struct(fields), Value::Object(object)) if object.get("type").and_then(Value::as_str) == Some("record") => {
+            let avro_fields = object.get("fields").and_then(Value::as_array).cloned().unwrap_or_default();
+            let renamed = fields
+                .iter()
+                .map(|field| {
+                    let avro_type = avro_fields
+                        .iter()
+                        .find(|f| f.get("name").and_then(Value::as_str) == Some(field.name()))
+                        .and_then(|f| f.get("type"));
+                    Ok(match avro_type {
+                        Some(avro_type) => field
+                            .as_ref()
+                            .clone()
+                            .with_data_type(stable_union_names(field.data_type(), avro_type, prefix)?),
+                        None => field.as_ref().clone(),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            DataType::Struct(renamed.into())
+        }
+        (DataType::List(item), Value::Object(object)) if object.get("type").and_then(Value::as_str) == Some("array") => {
+            match object.get("items") {
+                Some(items) => DataType::List(Arc::new(
+                    item.as_ref().clone().with_data_type(stable_union_names(item.data_type(), items, prefix)?),
+                )),
+                None => data_type.clone(),
+            }
+        }
+        (DataType::Map(entries, sorted), Value::Object(object)) if object.get("type").and_then(Value::as_str) == Some("map") => {
+            match (entries.data_type(), object.get("values")) {
+                (DataType::Struct(kv), Some(values)) if kv.len() == 2 => {
+                    let value = kv[1].as_ref().clone().with_data_type(stable_union_names(kv[1].data_type(), values, prefix)?);
+                    let kv: Fields = vec![kv[0].as_ref().clone(), value].into();
+                    DataType::Map(Arc::new(entries.as_ref().clone().with_data_type(DataType::Struct(kv))), *sorted)
+                }
+                _ => data_type.clone(),
+            }
+        }
+        (_, Value::Object(object)) => match object.get("type") {
+            Some(inner @ (Value::Array(_) | Value::Object(_))) => stable_union_names(data_type, inner, prefix)?,
+            _ => data_type.clone(),
+        },
+        _ => data_type.clone(),
+    })
+}
+
+/// `data` re-labelled as `target`, which differs only in field names.
+fn retype(data: ArrayData, target: &DataType) -> Result<ArrayData> {
+    let children: Vec<DataType> = match target {
+        DataType::Struct(fields) => fields.iter().map(|f| f.data_type().clone()).collect(),
+        DataType::List(item) | DataType::LargeList(item) => vec![item.data_type().clone()],
+        DataType::Map(entries, _) => vec![entries.data_type().clone()],
+        _ => Vec::new(),
+    };
+    let child_data = data
+        .child_data()
+        .iter()
+        .zip(children.iter())
+        .map(|(child, child_type)| retype(child.clone(), child_type))
+        .collect::<Result<Vec<_>>>()?;
+    let builder = data.into_builder().data_type(target.clone());
+    let builder = if child_data.is_empty() { builder } else { builder.child_data(child_data) };
+    Ok(builder.build()?)
 }
 
 /// Spark's default Avro schema for a value of `data_type`
@@ -1192,6 +1337,24 @@ impl datafusion::logical_expr::planner::ExprPlanner for AvroOptionsPlanner {
 mod tests {
     use super::*;
     use datafusion::prelude::SessionContext;
+
+    #[test]
+    fn stable_union_identifiers_follow_avro_type_names() {
+        let avro = avro_json(r#"["null","int",{"type":"record","name":"ns.Inner","fields":[]}]"#).unwrap();
+        let union = DataType::Struct(
+            vec![
+                Field::new("member0", DataType::Int32, true),
+                Field::new("member1", DataType::Struct(Fields::empty()), true),
+            ]
+            .into(),
+        );
+        let renamed = stable_union_names(&union, &avro, "member_").unwrap();
+        let DataType::Struct(fields) = &renamed else { panic!() };
+        assert_eq!(fields[0].name(), "member_int");
+        assert_eq!(fields[1].name(), "member_inner");
+        let data = new_null_array(&union, 2).to_data();
+        assert_eq!(retype(data, &renamed).unwrap().data_type(), &renamed);
+    }
 
     async fn run(sql: &str) -> Vec<String> {
         let context = SessionContext::new();
