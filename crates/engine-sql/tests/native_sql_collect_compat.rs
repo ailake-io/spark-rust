@@ -139,3 +139,33 @@ async fn grouped_collect_keeps_order_returns_empty_lists_and_has_no_item_cap() {
         .to_string();
     assert_eq!(text.matches("1500000").count(), 2, "{text}");
 }
+
+#[tokio::test]
+async fn collect_state_is_bounded_by_bytes() {
+    // The budget is read once per process: rerun this test in a child
+    // process with a tiny budget.
+    if std::env::var("SPARK_RUST_COLLECT_MAX_BYTES").as_deref() != Ok("4096") {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["collect_state_is_bounded_by_bytes", "--exact", "--nocapture"])
+            .env("SPARK_RUST_COLLECT_MAX_BYTES", "4096")
+            .status()
+            .expect("rerun with a small budget");
+        assert!(status.success());
+        return;
+    }
+    let session = NativeSession::new();
+    for sql in [
+        "SELECT id % 10, collect_list(id) FROM range(100000) GROUP BY 1",
+        "SELECT collect_list(id) FROM range(100000)",
+        "SELECT listagg(DISTINCT cast(id AS string)) FROM range(100000)",
+    ] {
+        let err = match session.sql(sql).await {
+            Ok(frame) => frame.collect().await.expect_err(sql),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("SPARK_RUST_COLLECT_MAX_BYTES"),
+            "{sql}: {err}"
+        );
+    }
+}

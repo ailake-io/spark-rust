@@ -20,9 +20,7 @@ use datafusion::logical_expr::{
     Accumulator, AggregateUDFImpl, Signature, TypeSignature, Volatility,
 };
 
-/// Arrow's Utf8 offsets cap one string at i32::MAX bytes; Spark has no
-/// item limit.
-const MAX_BYTES: usize = i32::MAX as usize;
+use crate::collect_aggregates::{max_state_bytes, state_limit_error};
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(crate) struct SparkListaggFunction {
@@ -116,14 +114,14 @@ struct ListaggAccumulator {
 
 impl ListaggAccumulator {
     fn add(&mut self, value: String, keys: Vec<ScalarValue>) -> Result<()> {
+        // Charge the entry and its ORDER BY keys, not just the text.
         let next_bytes = self
             .bytes
-            .checked_add(value.len())
-            .ok_or_else(|| DataFusionError::Execution("listagg byte count overflow".into()))?;
-        if next_bytes > MAX_BYTES {
-            return Err(DataFusionError::Execution(format!(
-                "listagg exceeds the local value-size limit of {MAX_BYTES} bytes"
-            )));
+            .saturating_add(value.len())
+            .saturating_add(std::mem::size_of::<(String, Vec<ScalarValue>)>())
+            .saturating_add(keys.iter().map(ScalarValue::size).sum::<usize>());
+        if next_bytes > max_state_bytes() {
+            return Err(state_limit_error("listagg"));
         }
         self.bytes = next_bytes;
         self.entries.push((value, keys));
@@ -243,13 +241,22 @@ impl Accumulator for ListaggAccumulator {
             return Ok(ScalarValue::Utf8(None));
         }
         let delimiter = self.delimiter.as_deref().unwrap_or_default();
+        // Arrow Utf8 offsets cap one string at i32::MAX bytes.
+        let out_len = distinct_values
+            .iter()
+            .map(|v| v.len())
+            .sum::<usize>()
+            .saturating_add(delimiter.len().saturating_mul(distinct_values.len() - 1));
+        if out_len > i32::MAX as usize {
+            return Err(DataFusionError::Execution(format!(
+                "listagg result of {out_len} bytes exceeds the string size limit"
+            )));
+        }
         Ok(ScalarValue::Utf8(Some(distinct_values.join(delimiter))))
     }
 
     fn size(&self) -> usize {
-        std::mem::size_of_val(self)
-            + self.bytes
-            + self.entries.len() * std::mem::size_of::<(String, Vec<ScalarValue>)>()
+        std::mem::size_of_val(self) + self.bytes
     }
 
     fn state(&mut self) -> Result<Vec<ScalarValue>> {

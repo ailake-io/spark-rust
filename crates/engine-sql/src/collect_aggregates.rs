@@ -4,8 +4,10 @@
 //! repeated values in input order; `collect_set` retains the first
 //! occurrence of each value. Grouped aggregation reuses DataFusion's
 //! `array_agg` groups accumulators (stable arrival order), with empty groups
-//! returned as `[]` like Spark. Like Spark, there is no item limit below the
-//! array length limit.
+//! returned as `[]` like Spark. Spark has no item limit, so state is
+//! bounded by bytes instead: `SPARK_RUST_COLLECT_MAX_BYTES` per accumulator
+//! (default 1 GiB, Spark local mode's default driver memory), since the
+//! session runs without a bounded memory pool.
 
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, ListArray};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
@@ -16,7 +18,26 @@ use datafusion::logical_expr::{
     Accumulator, AggregateUDFImpl, EmitTo, GroupsAccumulator, Signature, TypeSignature, Volatility,
 };
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+/// Byte budget of one collect/listagg accumulator (all groups of a grouped
+/// accumulator together).
+pub(crate) fn max_state_bytes() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("SPARK_RUST_COLLECT_MAX_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1 << 30)
+    })
+}
+
+pub(crate) fn state_limit_error(name: &str) -> DataFusionError {
+    DataFusionError::ResourcesExhausted(format!(
+        "{name} state exceeds {} bytes (SPARK_RUST_COLLECT_MAX_BYTES)",
+        max_state_bytes()
+    ))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum CollectKind {
@@ -122,6 +143,7 @@ impl AggregateUDFImpl for CollectAggregateFunction {
         };
         Ok(Box::new(EmptyAsEmptyList(
             ArrayAgg::default().create_groups_accumulator(args)?,
+            self.name_for(),
         )))
     }
 
@@ -165,7 +187,11 @@ impl CollectAccumulator {
                 return Ok(());
             }
         }
-        self.bytes = self.bytes.saturating_add(value.size());
+        let next = self.bytes.saturating_add(value.size());
+        if next > max_state_bytes() || self.values.len() >= i32::MAX as usize {
+            return Err(state_limit_error("collect aggregate"));
+        }
+        self.bytes = next;
         self.values.push(value);
         Ok(())
     }
@@ -245,10 +271,9 @@ impl Accumulator for CollectAccumulator {
         std::mem::size_of_val(self)
             + self.bytes
             + self.values.len() * std::mem::size_of::<ScalarValue>()
-            + self
-                .seen
-                .as_ref()
-                .map_or(0, |seen| seen.len() * std::mem::size_of::<ScalarValue>())
+            + self.seen.as_ref().map_or(0, |seen| {
+                seen.len() * std::mem::size_of::<ScalarValue>() + self.bytes
+            })
     }
 
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
@@ -282,7 +307,16 @@ impl Accumulator for CollectAccumulator {
 /// array_agg yields NULL for a group with no values; Spark's collect_* yield
 /// `[]`. Empty groups have equal offsets, so dropping the null buffer is
 /// enough. State keeps its nulls (convert_to_state marks skipped rows null).
-struct EmptyAsEmptyList(Box<dyn GroupsAccumulator>);
+struct EmptyAsEmptyList(Box<dyn GroupsAccumulator>, &'static str);
+
+impl EmptyAsEmptyList {
+    fn check(&self) -> Result<()> {
+        if self.0.size() > max_state_bytes() {
+            return Err(state_limit_error(self.1));
+        }
+        Ok(())
+    }
+}
 
 impl GroupsAccumulator for EmptyAsEmptyList {
     fn update_batch(
@@ -293,7 +327,8 @@ impl GroupsAccumulator for EmptyAsEmptyList {
         total_num_groups: usize,
     ) -> Result<()> {
         self.0
-            .update_batch(values, group_indices, opt_filter, total_num_groups)
+            .update_batch(values, group_indices, opt_filter, total_num_groups)?;
+        self.check()
     }
 
     fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
@@ -316,7 +351,9 @@ impl GroupsAccumulator for EmptyAsEmptyList {
         group_indices: &[usize],
         total_num_groups: usize,
     ) -> Result<()> {
-        self.0.merge_batch(values, group_indices, total_num_groups)
+        self.0
+            .merge_batch(values, group_indices, total_num_groups)?;
+        self.check()
     }
 
     fn convert_to_state(
