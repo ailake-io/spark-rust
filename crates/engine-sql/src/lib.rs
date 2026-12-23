@@ -156,6 +156,7 @@ mod spark_interval_cast;
 mod ordered_limit;
 pub mod spark_partition_id;
 pub mod spark_local_scan;
+mod spark_ordered_merge;
 pub mod parquet_user_schema;
 mod spark_file_order;
 mod spark_interval_literal_rewrite;
@@ -18281,6 +18282,7 @@ impl NativeSession {
                 .with_physical_optimizer_rule(Arc::new(lambda_reindex::LambdaReindexRule))
                 .with_physical_optimizer_rule(Arc::new(spark_file_order::SparkFileOrderRule))
                 .with_physical_optimizer_rule(Arc::new(ordered_limit::OrderedLimitRule))
+                .with_physical_optimizer_rule(Arc::new(spark_ordered_merge::SparkOrderedMergeRule))
                 .with_optimizer_rule(Arc::new(ordered_limit::ListingScanFullListingRule)),
         )
         .build();

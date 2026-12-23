@@ -6355,6 +6355,11 @@ impl ConnectSession {
             }
         });
         let referenced = referenced.into_inner().unwrap_or_default();
+        // Every source below is read eagerly into memory, which would get
+        // past the restricted analyzer's file-scan check.
+        if self.restricted && !referenced.is_empty() {
+            return Err(restricted_error("reading files"));
+        }
         for source in referenced {
             let key = match &source {
                 TaggedSource::Table(table) => (table.database.clone(), table.name.clone()),
@@ -6380,9 +6385,6 @@ impl ConnectSession {
                     }
                 }
                 TaggedSource::Path(format, path) => {
-                    if self.restricted {
-                        return Err(restricted_error("reading files"));
-                    }
                     let relation = data_source_relation(&format, &path, std::iter::empty(), None);
                     match self.tagged_read(relation, true).await? {
                         Some(read) => read,
@@ -21417,6 +21419,22 @@ mod restricted_sql_tests {
         let session = super::ConnectSession::for_principal(None, true);
         let query = format!("SELECT * FROM binaryFile.`{}`", dir.display());
         let error = session.run_sql_unmapped(&query).await.err().expect("denied");
+        assert!(error.to_string().contains("INSUFFICIENT_PERMISSIONS"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn restricted_sessions_cannot_read_file_tags() {
+        let dir = std::env::temp_dir().join(format!("spark-rust-restricted-json-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("k=1")).unwrap();
+        std::fs::write(dir.join("k=1").join("a.json"), "{\"a\":1}\n").unwrap();
+        let session = super::ConnectSession::for_principal(None, true);
+        let query = format!("SELECT input_file_name() FROM json.`{}`", dir.display());
+        // Denied while planning (eager file tags) or by the analyzer rule.
+        let error = match session.run_sql_unmapped(&query).await {
+            Ok(query) => query.collect().await.err().expect("denied").to_string(),
+            Err(error) => error.to_string(),
+        };
         assert!(error.to_string().contains("INSUFFICIENT_PERMISSIONS"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
     }

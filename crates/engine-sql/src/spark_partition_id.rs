@@ -58,7 +58,32 @@ impl AnalyzerRule for SparkPartitionIdRule {
     }
 }
 
+/// The three-argument `rand` form is this rule's own (seed, partition id,
+/// row in partition); a user-written one would let the row argument drive
+/// the generator's skip loop.
+fn reject_user_rand_arguments(plan: &LogicalPlan) -> Result<()> {
+    for expr in plan.expressions() {
+        expr.apply(|e| {
+            if let Expr::ScalarFunction(call) = e {
+                let name = call.func.name();
+                let internal = call.args.len() == 3
+                    && call.args[1] == col(COLUMN)
+                    && call.args[2] == col(ROW_COLUMN);
+                if matches!(name, "rand" | "random" | "randn") && call.args.len() > 1 && !internal {
+                    return Err(datafusion::common::DataFusionError::Plan(format!(
+                        "[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `{name}` requires [0, 1] parameters but the actual number is {}. Please, refer to 'https://spark.apache.org/docs/latest/sql-ref-functions.html' for a fix. SQLSTATE: 42605",
+                        call.args.len()
+                    )));
+                }
+            }
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        })?;
+    }
+    Ok(())
+}
+
 fn rewrite(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    reject_user_rand_arguments(&plan)?;
     let uses = plan
         .expressions()
         .iter()
