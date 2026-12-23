@@ -49,8 +49,9 @@ impl AnalyzerRule for SparkOverflowRule {
                 let name = names.save(&expr);
                 let rewritten = expr.transform_up(|expr| {
                     if let Expr::AggregateFunction(aggregate) = &expr {
-                        return checked_sum(aggregate, &schema)
-                            .map(|e| e.map_or_else(|| Transformed::no(expr.clone()), Transformed::yes));
+                        return checked_sum(aggregate, &schema).map(|e| {
+                            e.map_or_else(|| Transformed::no(expr.clone()), Transformed::yes)
+                        });
                     }
                     let Expr::BinaryExpr(BinaryExpr { left, op, right }) = &expr else {
                         return Ok(Transformed::no(expr));
@@ -186,9 +187,8 @@ impl AnalyzerRule for SparkStringArithmeticRule {
     }
 
     fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> Result<LogicalPlan> {
-        let is_string = |t: &DataType| {
-            matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
-        };
+        let is_string =
+            |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
         plan.transform_up_with_subqueries(|plan| {
             let schema = merge_schema(&plan.inputs());
             let names = NamePreserver::new(&plan);
@@ -208,8 +208,7 @@ impl AnalyzerRule for SparkStringArithmeticRule {
                     ) {
                         return Ok(Transformed::no(expr));
                     }
-                    let (Ok(lt), Ok(rt)) = (left.get_type(&schema), right.get_type(&schema))
-                    else {
+                    let (Ok(lt), Ok(rt)) = (left.get_type(&schema), right.get_type(&schema)) else {
                         return Ok(Transformed::no(expr));
                     };
                     let numeric_or_string = |t: &DataType| t.is_numeric() || is_string(t);
@@ -361,44 +360,314 @@ impl datafusion::logical_expr::Accumulator for CheckedSumAccumulator {
     }
 }
 
-/// SQL `'a' + 1`: the planner computes the projection type before analyzer
-/// rules run, so string arithmetic is cast to DOUBLE here, as Spark does.
+/// SQL binary operators with a string, boolean or fractional operand, as
+/// Spark 4 coerces them. The planner computes projection types before
+/// analyzer rules run, so the casts (and Spark's analysis errors) happen
+/// here. Under ANSI a string against an integral operand becomes BIGINT,
+/// against a fractional one DOUBLE, and two strings are an error; without
+/// ANSI string arithmetic is DOUBLE.
 #[derive(Debug)]
-pub(crate) struct StringArithmeticPlanner;
+pub(crate) struct StringArithmeticPlanner {
+    /// `spark.sql.ansi.enabled` of the session.
+    pub(crate) ansi: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpKind {
+    Arithmetic,
+    IntegralDivide,
+    Bitwise,
+}
+
+fn is_text(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    )
+}
+
+fn is_fractional(data_type: &DataType) -> bool {
+    data_type.is_floating()
+        || matches!(
+            data_type,
+            DataType::Decimal128(..) | DataType::Decimal256(..)
+        )
+}
+
+fn spark_type(data_type: &DataType) -> String {
+    match data_type {
+        DataType::Null => "VOID".into(),
+        _ if is_text(data_type) => "STRING".into(),
+        _ => crate::spark_ddl_type_name(data_type)
+            .unwrap_or_else(|_| data_type.to_string())
+            .to_uppercase(),
+    }
+}
+
+/// Spark's SQL text of an operand, as analysis errors show it.
+fn spark_text(expr: &Expr) -> String {
+    use datafusion::common::ScalarValue;
+    match expr {
+        Expr::Column(column) => column.name.clone(),
+        Expr::Alias(alias) => spark_text(&alias.expr),
+        Expr::Literal(value, _) => match value {
+            ScalarValue::Utf8(Some(text))
+            | ScalarValue::LargeUtf8(Some(text))
+            | ScalarValue::Utf8View(Some(text)) => text.clone(),
+            ScalarValue::Float64(Some(value)) => format!("{value:?}"),
+            ScalarValue::Float32(Some(value)) => format!("{value:?}"),
+            value if value.is_null() => "NULL".into(),
+            value => value.to_string(),
+        },
+        // Suffixed (`3.0D`) and narrowed integer literals.
+        Expr::Cast(cast)
+            if matches!(cast.expr.as_ref(), Expr::Literal(value, _)
+                if (is_text(&value.data_type()) && cast.field.data_type().is_numeric())
+                    || (value.data_type().is_integer() && cast.field.data_type().is_integer())) =>
+        {
+            spark_text(&cast.expr)
+        }
+        Expr::Cast(cast) => format!(
+            "CAST({} AS {})",
+            spark_text(&cast.expr),
+            spark_type(cast.field.data_type())
+        ),
+        Expr::BinaryExpr(binary) => format!(
+            "({} {} {})",
+            spark_text(&binary.left),
+            binary.op,
+            spark_text(&binary.right)
+        ),
+        other => other.schema_name().to_string(),
+    }
+}
+
+/// Casts for the two operands (`None` keeps one), or Spark's analysis error.
+fn operand_types(
+    kind: OpKind,
+    symbol: &str,
+    ansi: bool,
+    left: &DataType,
+    right: &DataType,
+    text: &dyn Fn() -> String,
+) -> Result<(Option<DataType>, Option<DataType>)> {
+    let wrong = |data_type: &DataType| {
+        let required = match (kind, symbol) {
+            (OpKind::Bitwise, _) => "\"INTEGRAL\"",
+            (OpKind::IntegralDivide, _) => {
+                "(\"BIGINT\" or \"DECIMAL\" or \"INTERVAL YEAR TO MONTH\" or \"INTERVAL DAY TO SECOND\")"
+            }
+            (_, "+" | "-") => {
+                "(\"NUMERIC\" or \"INTERVAL DAY TO SECOND\" or \"INTERVAL YEAR TO MONTH\" or \"INTERVAL\")"
+            }
+            (_, "/") => "(\"DOUBLE\" or \"DECIMAL\")",
+            _ => "\"NUMERIC\"",
+        };
+        Err(DataFusionError::Plan(format!(
+            "[DATATYPE_MISMATCH.BINARY_OP_WRONG_TYPE] Cannot resolve \"{}\" due to data type mismatch: the binary operator requires the input type {required}, not \"{}\". SQLSTATE: 42K09",
+            text(),
+            spark_type(data_type)
+        )))
+    };
+    let different = |left: String, right: String| {
+        Err(DataFusionError::Plan(format!(
+            "[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot resolve \"{}\" due to data type mismatch: the left and right operands of the binary operator have incompatible types (\"{left}\" and \"{right}\"). SQLSTATE: 42K09",
+            text()
+        )))
+    };
+    // String promotion.
+    let (mut left_type, mut right_type) = (left.clone(), right.clone());
+    let mut casts = (None, None);
+    if !ansi && (is_text(left) || is_text(right)) {
+        // Legacy: strings are DOUBLE.
+        let ok = |t: &DataType| t.is_numeric() || is_text(t) || t.is_null();
+        if kind == OpKind::Arithmetic {
+            return Ok(if ok(left) && ok(right) {
+                (Some(DataType::Float64), Some(DataType::Float64))
+            } else {
+                casts
+            });
+        }
+        if is_text(left) {
+            casts.0 = Some(DataType::Float64);
+            left_type = DataType::Float64;
+        }
+        if is_text(right) {
+            casts.1 = Some(DataType::Float64);
+            right_type = DataType::Float64;
+        }
+    } else if is_text(left) || is_text(right) {
+        let other = if is_text(left) { right } else { left };
+        if is_text(other) || other.is_null() {
+            return wrong(&DataType::Utf8);
+        }
+        if !other.is_numeric() {
+            return Ok(casts);
+        }
+        let target = if other.is_integer() {
+            DataType::Int64
+        } else {
+            DataType::Float64
+        };
+        if is_text(left) {
+            casts.0 = Some(target.clone());
+            left_type = target;
+        } else {
+            casts.1 = Some(target.clone());
+            right_type = target;
+        }
+        if kind == OpKind::Arithmetic && !other.is_integer() {
+            return Ok((Some(DataType::Float64), Some(DataType::Float64)));
+        }
+    }
+    let (left, right) = (&left_type, &right_type);
+    match kind {
+        OpKind::Arithmetic => {
+            let boolean = |t: &DataType| t == &DataType::Boolean;
+            if boolean(left) && boolean(right) {
+                return wrong(left);
+            }
+            if (boolean(left) && right.is_numeric()) || (boolean(right) && left.is_numeric()) {
+                return different(spark_type(left), spark_type(right));
+            }
+        }
+        OpKind::IntegralDivide => {
+            // Integral operands become BIGINT; a decimal next to a float
+            // or double becomes DOUBLE.
+            let normalize = |t: &DataType, other: &DataType| {
+                if t.is_integer() {
+                    DataType::Int64
+                } else if matches!(t, DataType::Decimal128(..) | DataType::Decimal256(..))
+                    && other.is_floating()
+                {
+                    DataType::Float64
+                } else {
+                    t.clone()
+                }
+            };
+            let (l, r) = (normalize(left, right), normalize(right, left));
+            let invalid = |t: &DataType| t.is_floating() || t == &DataType::Boolean;
+            if invalid(&l) || invalid(&r) {
+                return if l == r {
+                    wrong(&l)
+                } else {
+                    different(spark_type(&l), spark_type(&r))
+                };
+            }
+        }
+        OpKind::Bitwise => {
+            if (left.is_integer() || left.is_null()) && (right.is_integer() || right.is_null()) {
+                return Ok(casts);
+            }
+            if left == right {
+                return wrong(left);
+            }
+            let name = |t: &DataType, other: &DataType| {
+                let digits = match t {
+                    DataType::Int8 => 3,
+                    DataType::Int16 => 5,
+                    DataType::Int32 => 10,
+                    DataType::Int64 => 20,
+                    _ => return spark_type(t),
+                };
+                if is_fractional(other) && !other.is_floating() {
+                    format!("DECIMAL({digits},0)")
+                } else {
+                    spark_type(t)
+                }
+            };
+            return different(name(left, right), name(right, left));
+        }
+    }
+    Ok(casts)
+}
 
 impl datafusion::logical_expr::planner::ExprPlanner for StringArithmeticPlanner {
     fn plan_binary_op(
         &self,
-        expr: datafusion::logical_expr::planner::RawBinaryExpr,
+        mut expr: datafusion::logical_expr::planner::RawBinaryExpr,
         schema: &datafusion::common::DFSchema,
-    ) -> Result<datafusion::logical_expr::planner::PlannerResult<datafusion::logical_expr::planner::RawBinaryExpr>>
-    {
+    ) -> Result<
+        datafusion::logical_expr::planner::PlannerResult<
+            datafusion::logical_expr::planner::RawBinaryExpr,
+        >,
+    > {
         use datafusion::logical_expr::planner::PlannerResult;
         use sqlparser::ast::BinaryOperator as B;
-        let op = match expr.op {
-            B::Plus => Operator::Plus,
-            B::Minus => Operator::Minus,
-            B::Multiply => Operator::Multiply,
-            B::Divide => Operator::Divide,
-            B::Modulo => Operator::Modulo,
+        let (kind, symbol, op) = match expr.op {
+            B::Plus => (OpKind::Arithmetic, "+", Some(Operator::Plus)),
+            B::Minus => (OpKind::Arithmetic, "-", Some(Operator::Minus)),
+            B::Multiply => (OpKind::Arithmetic, "*", Some(Operator::Multiply)),
+            B::Divide => (OpKind::Arithmetic, "/", Some(Operator::Divide)),
+            B::Modulo => (OpKind::Arithmetic, "%", Some(Operator::Modulo)),
+            B::MyIntegerDivide => (OpKind::IntegralDivide, "div", None),
+            B::BitwiseAnd => (OpKind::Bitwise, "&", None),
+            B::BitwiseOr => (OpKind::Bitwise, "|", None),
+            B::BitwiseXor | B::PGBitwiseXor => (OpKind::Bitwise, "^", None),
+            B::Eq | B::NotEq | B::Lt | B::LtEq | B::Gt | B::GtEq | B::Spaceship => {
+                // ANSI compares a string with an integral value as BIGINT.
+                if !self.ansi.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(PlannerResult::Original(expr));
+                }
+                let (Ok(lt), Ok(rt)) = (expr.left.get_type(schema), expr.right.get_type(schema))
+                else {
+                    return Ok(PlannerResult::Original(expr));
+                };
+                let bigint = |e: Expr| {
+                    Expr::Cast(datafusion::logical_expr::Cast::new(
+                        Box::new(e),
+                        DataType::Int64,
+                    ))
+                };
+                if is_text(&lt) && rt.is_integer() {
+                    expr.left = bigint(expr.left);
+                } else if is_text(&rt) && lt.is_integer() {
+                    expr.right = bigint(expr.right);
+                }
+                return Ok(PlannerResult::Original(expr));
+            }
             _ => return Ok(PlannerResult::Original(expr)),
         };
-        let is_string =
-            |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
         let (Ok(lt), Ok(rt)) = (expr.left.get_type(schema), expr.right.get_type(schema)) else {
             return Ok(PlannerResult::Original(expr));
         };
-        let ok = |t: &DataType| t.is_numeric() || is_string(t) || t.is_null();
-        if !(is_string(&lt) || is_string(&rt)) || !ok(&lt) || !ok(&rt) {
+        let cast = |e: Expr, data_type: DataType| {
+            Expr::Cast(datafusion::logical_expr::Cast::new(Box::new(e), data_type))
+        };
+        let text = || {
+            format!(
+                "({} {symbol} {})",
+                spark_text(&expr.left),
+                spark_text(&expr.right)
+            )
+        };
+        let (left_cast, right_cast) = operand_types(
+            kind,
+            symbol,
+            self.ansi.load(std::sync::atomic::Ordering::Relaxed),
+            &lt,
+            &rt,
+            &text,
+        )?;
+        if kind != OpKind::IntegralDivide && left_cast.is_none() && right_cast.is_none() {
             return Ok(PlannerResult::Original(expr));
         }
-        let double = |e: Expr| {
-            Expr::Cast(datafusion::logical_expr::Cast::new(Box::new(e), DataType::Float64))
-        };
-        Ok(PlannerResult::Planned(Expr::BinaryExpr(BinaryExpr::new(
-            Box::new(double(expr.left)),
-            op,
-            Box::new(double(expr.right)),
-        ))))
+        if let Some(data_type) = left_cast {
+            expr.left = cast(expr.left, data_type);
+        }
+        if let Some(data_type) = right_cast {
+            expr.right = cast(expr.right, data_type);
+        }
+        if kind == OpKind::IntegralDivide {
+            return Ok(PlannerResult::Planned(Expr::ScalarFunction(
+                ScalarFunction::new_udf(
+                    Arc::new(ScalarUDF::new_from_impl(
+                        crate::spark_division::IntegralDivide::new(),
+                    )),
+                    vec![expr.left, expr.right],
+                ),
+            )));
+        }
+        Ok(PlannerResult::Original(expr))
     }
 }

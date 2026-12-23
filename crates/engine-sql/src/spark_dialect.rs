@@ -428,7 +428,11 @@ impl Dialect for SparkDialect {
             return Some(
                 parser
                     .parse_subexpr(precedence)
-                    .map(|right| call("div", vec![expr.clone(), right])),
+                    .map(|right| Expr::BinaryOp {
+                        left: Box::new(expr.clone()),
+                        op: sqlparser::ast::BinaryOperator::MyIntegerDivide,
+                        right: Box::new(right),
+                    }),
             );
         }
         let name = match parser.peek_token_ref().token {

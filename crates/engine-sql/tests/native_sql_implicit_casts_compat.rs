@@ -336,3 +336,32 @@ async fn generator_columns_are_named_like_spark() {
         Ok("1")
     );
 }
+
+/// Spark 4 ANSI binary operators: a string next to an integral operand is
+/// BIGINT, next to a fractional one DOUBLE; two strings do not resolve.
+#[tokio::test]
+async fn string_operands_coerce_like_spark_ansi() {
+    for (sql, expected) in [
+        ("SELECT typeof('3' * CAST(2 AS SMALLINT))", "bigint"),
+        ("SELECT '3' * 2L", "6"),
+        ("SELECT typeof('2' + 1.5D)", "double"),
+        ("SELECT '7' div 2", "3"),
+        ("SELECT 7 div '2'", "3"),
+        ("SELECT 2 | '3'", "3"),
+        ("SELECT NULL div NULL", ""),
+        ("SELECT '3000000000' > 1", "true"),
+    ] {
+        assert_eq!(value(sql).await.as_deref(), Ok(expected), "{sql}");
+    }
+    for (sql, class) in [
+        ("SELECT '2' + '3'", "BINARY_OP_WRONG_TYPE"),
+        ("SELECT '2' - NULL", "BINARY_OP_WRONG_TYPE"),
+        ("SELECT 7 div 2.5F", "BINARY_OP_DIFF_TYPES"),
+        ("SELECT 1.5D div 1.5D", "BINARY_OP_WRONG_TYPE"),
+        ("SELECT 2 & 3.0D", "BINARY_OP_DIFF_TYPES"),
+        ("SELECT true + 1", "BINARY_OP_DIFF_TYPES"),
+    ] {
+        let error = value(sql).await.expect_err(sql);
+        assert!(error.contains(class), "{sql}: {error}");
+    }
+}

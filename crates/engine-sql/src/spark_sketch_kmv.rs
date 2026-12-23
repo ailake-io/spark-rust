@@ -436,14 +436,14 @@ impl Sketch {
             u64::MAX
         };
         let body = bytes.get(preamble * 8..).ok_or_else(corrupt)?;
-        let (family, width) = match (count, body.len().checked_div(count)) {
+        let (family, width): (_, usize) = match (count, body.len().checked_div(count)) {
             (0, _) => (Family::TupleDouble, 0),
             (_, Some(17)) if body.len() == 17 * count => (Family::TupleDouble, 17),
             (_, Some(13)) if body.len() == 13 * count => (Family::TupleInteger, 13),
             _ => return Err(corrupt()),
         };
-        let mode = match body.get(width - 1) {
-            Some(&code) if width > 0 => Mode::from_code(code)?,
+        let mode = match width.checked_sub(1).and_then(|last| body.get(last)) {
+            Some(&code) => Mode::from_code(code)?,
             _ => Mode::Sum,
         };
         let mut sketch = Self::new(family, ds_lgk(0, count), mode)?;

@@ -11671,8 +11671,10 @@ pub fn user_error_message(error: &DataFusionError) -> String {
         return text;
     }
     // A Spark error raised under another wrapper (e.g. inside an aggregate).
-    if let Some(start) = text.find("Execution error: [") {
-        return text[start + "Execution error: ".len()..].to_owned();
+    for wrapper in ["Execution error: [", "Error during planning: ["] {
+        if let Some(start) = text.find(wrapper) {
+            return text[start + wrapper.len() - 1..].to_owned();
+        }
     }
     // Cluster job failures embed the task error as `...Execution("[CLASS] ...")...`.
     if let Some(start) = text.find("(\"[") {
@@ -17999,6 +18001,8 @@ pub struct NativeSession {
     transpose_max_values: Arc<AtomicUsize>,
     legacy_size_of_null_config: Arc<AtomicBool>,
     legacy_size_of_null: Arc<AtomicBool>,
+    /// `spark.sql.ansi.enabled`, for SQL planning (operator coercion).
+    ansi_enabled: Arc<AtomicBool>,
     legacy_lpad_rpad_always_return_string: Arc<AtomicBool>,
     legacy_java_charsets: Arc<AtomicBool>,
     legacy_coding_error_action: Arc<AtomicBool>,
@@ -18271,6 +18275,7 @@ impl NativeSession {
         let timestamp_type_ntz = Arc::new(AtomicBool::new(options.timestamp_type_ntz));
         let time_type_enabled = Arc::new(AtomicBool::new(false));
         let legacy_size_of_null_config = Arc::new(AtomicBool::new(options.legacy_size_of_null));
+        let ansi_enabled = Arc::new(AtomicBool::new(options.ansi_enabled));
         // The effective Spark behavior is enabled only when legacy mode is on
         // and ANSI mode is off. Keep this shared state available during schema
         // derivation as well as execution.
@@ -18588,7 +18593,9 @@ impl NativeSession {
             session_window::SessionWindowFunction::new(),
         ));
         context
-            .register_expr_planner(Arc::new(spark_overflow::StringArithmeticPlanner))
+            .register_expr_planner(Arc::new(spark_overflow::StringArithmeticPlanner {
+                ansi: Arc::clone(&ansi_enabled),
+            }))
             .expect("register string arithmetic planner");
         context
             .register_expr_planner(Arc::new(spark_avro::AvroOptionsPlanner))
@@ -19383,6 +19390,7 @@ impl NativeSession {
             parquet_compression_codec: Arc::new(std::sync::RwLock::new("snappy".into())),
             transpose_max_values,
             legacy_size_of_null_config,
+            ansi_enabled,
             legacy_size_of_null,
             legacy_lpad_rpad_always_return_string,
             legacy_java_charsets,
@@ -19947,6 +19955,7 @@ impl NativeSession {
         }
         if key == "spark.sql.ansi.enabled" {
             let ansi_enabled = state.config().options().execution.enable_ansi_mode;
+            self.ansi_enabled.store(ansi_enabled, Ordering::Relaxed);
             self.legacy_size_of_null.store(
                 self.legacy_size_of_null_config.load(Ordering::Relaxed) && !ansi_enabled,
                 Ordering::Relaxed,

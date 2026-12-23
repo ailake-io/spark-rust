@@ -98,6 +98,11 @@ async fn theta_sketches_serialize_like_spark() {
         value("SELECT theta_sketch_estimate(theta_sketch_agg(col, 4)) FROM range(100) tab(col)").await,
         "135"
     );
+    // An intersection of only NULL sketches is empty (estimate 0).
+    assert_eq!(
+        value("SELECT tuple_sketch_estimate_double(tuple_intersection_agg_double(sketch)) FROM VALUES (CAST(NULL AS BINARY)) tab(sketch)").await,
+        "0.0"
+    );
     // 100000 values at lgK 12: Spark's sketch is 25618 bytes.
     let large = value("SELECT hex(theta_sketch_agg(col, 12)) FROM range(100000) tab(col)").await;
     assert_eq!(large.len(), 2 * 25618);

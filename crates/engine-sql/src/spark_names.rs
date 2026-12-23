@@ -426,6 +426,7 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
                 ("DOUBLE", Ok(value)) => java_double(value),
                 ("REAL", Ok(_)) => java_number(text.parse::<f32>().ok()?),
                 ("TIME", _) => format!("TIME '{}'", micros(&text)),
+                (name, Ok(_)) if name.starts_with("DECIMAL") => text,
                 (name, _) if name == "TIMESTAMP_NTZ" || name.contains("WITHOUT TIME ZONE") => {
                     format!("TIMESTAMP_NTZ '{}'", timestamp(&text))
                 }

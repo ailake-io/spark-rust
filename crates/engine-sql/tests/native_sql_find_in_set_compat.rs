@@ -54,10 +54,17 @@ async fn find_in_set_evaluates_row_specific_words_and_lists() {
         .collect()
         .await
         .expect("find_in_set batch expression should execute");
-    let output = batches[0]
-        .column(0)
-        .as_any()
-        .downcast_ref::<Int32Array>()
-        .expect("integer result");
-    assert_eq!(output.values(), &[2, 0, 0, 1]);
+    let output: Vec<i32> = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .expect("integer result")
+                .values()
+                .to_vec()
+        })
+        .collect();
+    assert_eq!(output, vec![2, 0, 0, 1]);
 }
