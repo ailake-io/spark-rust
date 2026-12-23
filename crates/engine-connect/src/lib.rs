@@ -359,6 +359,9 @@ pub struct ConnectSession {
     current_database: Arc<std::sync::Mutex<String>>,
     /// Views temporárias locais, que têm precedência sobre tabelas do catálogo.
     temp_views: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    /// Temp views over a plain local file read: `(format, path)`, so SQL's
+    /// `input_file_name()` reads their files (see `catalog_tables_as_files`).
+    file_views: Arc<std::sync::Mutex<HashMap<String, (String, String)>>>,
     /// `CREATE TEMPORARY FUNCTION`: lower-case name → class name.
     temp_functions: Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
     /// Python UDTFs registered by name through Spark Connect.
@@ -772,6 +775,7 @@ impl ConnectSession {
             catalog_registered: Arc::default(),
             current_database: Arc::new(std::sync::Mutex::new(catalog::DEFAULT_DATABASE.to_owned())),
             temp_views: Arc::default(),
+            file_views: Arc::default(),
             temp_functions: Arc::default(),
             registered_udtf: Arc::default(),
             python_udf_names: Arc::default(),
@@ -798,6 +802,7 @@ impl ConnectSession {
             catalog_registered: Arc::default(),
             current_database: Arc::new(std::sync::Mutex::new(catalog::DEFAULT_DATABASE.to_owned())),
             temp_views: Arc::default(),
+            file_views: Arc::default(),
             temp_functions: Arc::default(),
             registered_udtf: Arc::default(),
             python_udf_names: Arc::default(),
@@ -2045,6 +2050,12 @@ impl ConnectSession {
                     self.sql
                         .register_view(&view.name, &query, view.replace)
                         .map_err(ConnectError::Sql)?;
+                    if let Ok(mut views) = self.file_views.lock() {
+                        match plain_file_read(input) {
+                            Some(source) => views.insert(key.clone(), source),
+                            None => views.remove(&key),
+                        };
+                    }
                     self.temp_views
                         .lock()
                         .map_err(|_| {
@@ -6060,15 +6071,23 @@ impl ConnectSession {
         }
     }
 
-    /// `input_file_name()` / `_metadata` over a catalog table of local files
-    /// read with default options: read as its file table (engine-sql tags
-    /// each file). Temp views keep the DataFrame path only.
+    /// `input_file_name()` / `_metadata` over a catalog table or temp view
+    /// of local files read with default options: read as its file table
+    /// (engine-sql tags each file).
     fn catalog_tables_as_files(&self, query: &str) -> Option<String> {
         let current = self.current_database().ok()?;
         let temp_views = self.temp_views.lock().ok()?.clone();
+        // A view hides `_metadata` in Spark; only `input_file_*()` reads through.
+        let file_views = match query.to_ascii_lowercase().contains("_metadata") {
+            true => HashMap::new(),
+            false => self.file_views.lock().ok()?.clone(),
+        };
         engine_sql::spark_input_file::read_tables_as_files(query, |parts| {
             let (database, name) = match parts {
-                [name] if !temp_views.contains(&name.to_lowercase()) => (current.clone(), name),
+                [name] if temp_views.contains(&name.to_lowercase()) => {
+                    return file_views.get(&name.to_lowercase()).cloned();
+                }
+                [name] => (current.clone(), name),
                 [database, name] => (database.clone(), name),
                 [catalog, database, name] if catalog.eq_ignore_ascii_case("spark_catalog") => {
                     (database.clone(), name)
@@ -20564,6 +20583,29 @@ fn visible_table_properties(
 
 /// `Created Time` of DESCRIBE EXTENDED: the location's modification time,
 /// in Java's `Date.toString` layout (UTC).
+/// `(format, path)` of `spark.read.format(f).load(path)` with no schema,
+/// options or filters, over one existing local path.
+fn plain_file_read(relation: &proto::Relation) -> Option<(String, String)> {
+    let Some(proto::relation::RelType::Read(read)) = &relation.rel_type else {
+        return None;
+    };
+    let Some(proto::read::ReadType::DataSource(source)) = &read.read_type else {
+        return None;
+    };
+    let format = source.format.as_deref()?.to_ascii_lowercase();
+    let [path] = source.paths.as_slice() else {
+        return None;
+    };
+    let local = path.strip_prefix("file://").or_else(|| path.strip_prefix("file:")).unwrap_or(path);
+    (matches!(format.as_str(), "json" | "parquet" | "orc" | "text")
+        && source.schema.as_deref().is_none_or(str::is_empty)
+        && source.options.is_empty()
+        && source.predicates.is_empty()
+        && !engine_sql::is_object_store_path(path)
+        && std::path::Path::new(local).exists())
+    .then(|| (format, local.to_owned()))
+}
+
 fn spark_created_time(location: &std::path::Path) -> String {
     let seconds = std::fs::metadata(location)
         .and_then(|meta| meta.modified())
