@@ -825,6 +825,7 @@ fn function_call(name: &str, mut args: Vec<String>, distinct: bool) -> Option<St
         | "hypot" | "power" => return Some(format!("{}({})", name.to_ascii_uppercase(), args.join(", "))),
         "log" if args.len() == 2 => "LOG",
         "rank" => "RANK",
+        "spark_partition_id" => "SPARK_PARTITION_ID",
         "dense_rank" => "DENSE_RANK",
         "percent_rank" => "PERCENT_RANK",
         "cume_dist" => "CUME_DIST",

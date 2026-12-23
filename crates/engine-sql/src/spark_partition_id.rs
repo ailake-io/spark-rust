@@ -65,13 +65,11 @@ fn rewrite(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
         Node::into_plan(input)?
     };
     let names = NamePreserver::new(&plan);
-    let renames = matches!(plan, LogicalPlan::Projection(_));
     let expressions = plan
         .expressions()
         .into_iter()
         .map(|expr| {
             let saved = names.save(&expr);
-            let name = expr.schema_name().to_string();
             let replaced = expr
                 .transform_up(|e| {
                     Ok(if is_call(&e) {
@@ -81,14 +79,9 @@ fn rewrite(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
                     })
                 })?
                 .data;
-            let restored = saved.restore(replaced);
-            // Spark prints the call as `SPARK_PARTITION_ID()`.
-            let spark_name = name.replace("spark_partition_id()", "SPARK_PARTITION_ID()");
-            Ok(if spark_name != name && renames {
-                restored.unalias().alias(spark_name)
-            } else {
-                restored
-            })
+            // Output names stay: parents refer to them. Spark's
+            // `SPARK_PARTITION_ID()` comes from the naming passes.
+            Ok(saved.restore(replaced))
         })
         .collect::<Result<Vec<_>>>()?;
     let original = Arc::clone(plan.schema());

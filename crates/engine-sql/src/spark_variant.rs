@@ -1469,7 +1469,8 @@ impl VariantFunction {
 pub(crate) fn cast_strings(array: &ArrayRef) -> Result<Vec<Option<String>>> {
     Ok(variant_rows(array)?
         .into_iter()
-        .map(|node| node.map(|node| node.cast_string()))
+        // A variant null casts to a SQL NULL, as in Spark.
+        .map(|node| node.filter(|node| !node.is_null()).map(|node| node.cast_string()))
         .collect())
 }
 

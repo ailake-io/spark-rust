@@ -11,7 +11,6 @@ use datafusion::common::tree_node::Transformed;
 use datafusion::common::{Column, Result, ScalarValue, exec_err};
 use datafusion::functions::core::expr_fn::named_struct;
 use datafusion::functions_aggregate::expr_fn::{max, min};
-use datafusion::functions_window::expr_fn::lag;
 use datafusion::logical_expr::{
     Aggregate, ColumnarValue, Expr, ExprFunctionExt, ExprSchemable, LogicalPlan,
     LogicalPlanBuilder, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility, WindowFrame, col,
@@ -118,15 +117,17 @@ fn rewrite(aggregate: &Aggregate, zone: Option<Arc<str>>) -> Result<Option<Logic
             input.schema(),
         )?
     };
-    let gap = match gap {
-        Expr::Literal(ScalarValue::Utf8(Some(text)) | ScalarValue::Utf8View(Some(text)), _) => {
-            lit(ScalarValue::Utf8(Some(text))).cast_to(
-                &DataType::Interval(datafusion::arrow::datatypes::IntervalUnit::MonthDayNano),
-                input.schema(),
-            )?
-        }
-        other => other,
+    // A string gap (also per row, `CASE ... THEN '5 minutes'`) is an interval.
+    let gap = match gap.get_type(input.schema())? {
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => gap.cast_to(
+            &DataType::Interval(datafusion::arrow::datatypes::IntervalUnit::MonthDayNano),
+            input.schema(),
+        )?,
+        _ => gap,
     };
+    // Each event reaches `time + gap`; an event opens a session when it
+    // starts after every earlier event's reach (equal merges, as Spark).
+    let reach = time.clone() + gap.clone();
     let keys: Vec<Expr> = aggregate
         .group_expr
         .iter()
@@ -135,15 +136,20 @@ fn rewrite(aggregate: &Aggregate, zone: Option<Arc<str>>) -> Result<Option<Logic
         .map(|(_, e)| e.clone().unalias())
         .collect();
     let order = vec![time.clone().sort(true, false)];
-    let previous = lag(time.clone(), Some(1), None)
-        .partition_by(keys.clone())
-        .order_by(order.clone())
-        .build()?;
+    let previous = Expr::from(datafusion::logical_expr::expr::WindowFunction::new(
+        datafusion::functions_aggregate::min_max::max_udaf(),
+        vec![reach.clone()],
+    ))
+    .partition_by(keys.clone())
+    .order_by(order.clone())
+    .window_frame(WindowFrame::new_bounds(
+        datafusion::logical_expr::WindowFrameUnits::Rows,
+        datafusion::logical_expr::WindowFrameBound::Preceding(ScalarValue::UInt64(None)),
+        datafusion::logical_expr::WindowFrameBound::Preceding(ScalarValue::UInt64(Some(1))),
+    ))
+    .build()?;
     let opens = when(
-        col("__sw_prev")
-            .is_null()
-            // Spark merges an event starting at the session end.
-            .or(time.clone().gt(col("__sw_prev") + gap.clone())),
+        col("__sw_prev").is_null().or(time.clone().gt(col("__sw_prev"))),
         lit(1i64),
     )
     .otherwise(lit(0i64))?;
@@ -159,7 +165,7 @@ fn rewrite(aggregate: &Aggregate, zone: Option<Arc<str>>) -> Result<Option<Logic
     group.push(col("__sw_id"));
     let mut aggregates = aggregate.aggr_expr.clone();
     aggregates.push(min(time.clone()).alias("__sw_start"));
-    aggregates.push(max(time.clone()).alias("__sw_end"));
+    aggregates.push(max(reach).alias("__sw_end"));
     let grouped = LogicalPlanBuilder::from(input.clone())
         .filter(time.clone().is_not_null())?
         .window(vec![previous.alias("__sw_prev")])?
@@ -189,7 +195,7 @@ fn rewrite(aggregate: &Aggregate, zone: Option<Arc<str>>) -> Result<Option<Logic
                 lit("start"),
                 col("__sw_start").cast_to(&time_type, &grouped_schema)?,
                 lit("end"),
-                (col("__sw_end") + gap.clone()).cast_to(&time_type, &grouped_schema)?,
+                col("__sw_end").cast_to(&time_type, &grouped_schema)?,
             ])
         } else if index < aggregate.group_expr.len() {
             let column = Expr::Column(Column::from(grouped_schema.qualified_field(key_index)));

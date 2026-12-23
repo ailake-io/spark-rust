@@ -24,7 +24,6 @@ Conferido no código do HEAD `ccee8a5` e com probes contra o Spark 4.3.0 de refe
 | P2 | GraphX | Só execução local. |
 | P2 | RDD | Sem `collectWithJobGroup`, `getResourceProfile`, `withResources`; `barrier` só local; 14 auditorias pendentes e 12 com semântica não verificada (Codex na frente RDD). |
 | P3 | Lateral correlacionado | Vários `LATERAL` encadeados no mesmo FROM (o segundo lendo o primeiro) e lado esquerdo com mais de uma tabela; até 10 mil valores distintos do lado de fora por query (DataFrame e SQL). |
-| P2 | Funções | Diferencial dos exemplos SQL 1309/1340; o resto é não determinístico, ULP de float, avro sem pacote, `try_avg` de intervalo. |
 | P3 | JPEG YCCK | Diferença de pixels com tolerância. |
 | Plugin JVM (fica para o fim) | Hadoop/Scala | `saveAsHadoopFile`/`saveAsHadoopDataset` e demais `saveAsHadoop*`; invocar função de `CREATE FUNCTION ... AS 'classe'` (precisa de bridge e tipo de retorno); `CREATE TEMPORARY FUNCTION` com classe; listeners/callbacks Scala. |
 
@@ -112,6 +111,7 @@ Conferido com probes contra o Spark 4.3.0:
 - Codecs de texto: CSV/JSON/text leem e gravam `gzip`, `bzip2`, `deflate`, `lz4`, `snappy` (os três últimos no formato de blocos do Hadoop; arquivos cruzados Spark↔spark-rust conferidos), local e S3; `zstd` recusado com a mesma mensagem do Spark. Antes CSV/JSON comprimidos não eram lidos e o text só gravava gzip.
 - `text` grava `part-00000-<uuid>-c000.txt[.codec]` e cria diretórios pais.
 - LATERAL SQL: valores de fora entram como subquery escalar sobre a tabela da esquerda (nada de valor no texto SQL); limites de 10 milhões de linhas e 1 GiB por lado.
+- Diferencial dos exemplos de funções SQL (`DESCRIBE FUNCTION EXTENDED`): 574/574 funções iguais, 1263 exemplos iguais, 33 não determinísticos, 11 erro dos dois lados, nenhuma divergência. Corrigidos: `session_window` com gap por linha (`CASE ... THEN '5 minutes'`); `spark_partition_id()` dentro de subquery (o renome quebrava a referência do pai); `CAST(variant null AS STRING)` é NULL; o harness liga `spark.sql.timeType.enabled` como o lado Spark.
 - Sink de arquivo do streaming como o Spark: `part-00000-<uuid>-c000.snappy.parquet` (`.c000` em partições; uuid fixo por lote, então o replay sobrescreve), log `_spark_metadata/<lote>` (`v1` + uma entrada JSON por arquivo, `<lote>.compact` a cada 10 lotes) no lugar do marcador próprio, sem `_SUCCESS`; parquet do sink em snappy. Todo lote entra no log, também sem linhas (o leitor do Spark exige log sem lacunas); entrada do lote de outra query no mesmo diretório é erro, sem sobrescrever. O Spark lê a saída do spark-rust e vice-versa.
 - Nomes: `count(*)` sai `count(1)` também em `selectExpr`/`F.expr` e em janela (`count(1) OVER (...)`); `FILTER (WHERE ...)` com o nome do Spark; SQL com `count(*)` e `count(1)` juntos não falha mais com nome duplicado.
 - Subquery escalar correlacionada não-equi com `count(1)` devolvia 1 (em vez de 0) para linha sem correspondência; corrigido.

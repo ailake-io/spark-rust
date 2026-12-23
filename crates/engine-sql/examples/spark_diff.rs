@@ -19,6 +19,10 @@ async fn run(sql: String) -> Result<Value, String> {
         timestamp_nanos_types_enabled: true,
         ..SparkSessionOptions::default()
     });
+    // As spark_side.scala.
+    session
+        .set_spark_config("spark.sql.timeType.enabled", "true")
+        .map_err(|error| error.to_string())?;
     let width = session
         .sql(&sql)
         .await
