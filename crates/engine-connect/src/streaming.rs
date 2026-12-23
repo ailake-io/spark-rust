@@ -11,7 +11,8 @@
 //! by row multiplicity and reject updates/deletes; Python foreach callbacks
 //! execute in local subprocesses, while Scala callbacks are rejected. Update mode supports only unwatermarked aggregate queries to
 //! the memory sink, which emits the groups touched by each trigger, including
-//! unchanged aggregate values. It recomputes from retained input rows each batch.
+//! unchanged aggregate values. Decomposable aggregates (count/sum/min/max/avg)
+//! keep per-group partial state; other aggregates retain their input rows.
 
 use super::{ConnectError, ConnectSession, encode_batches, proto};
 use base64::Engine as _;
@@ -393,8 +394,7 @@ impl StreamingCheckpoint {
         let accumulated_rows_ipc = if accumulated_rows.is_empty() {
             String::new()
         } else {
-            let ipc = encode_batches(&accumulated_rows[0].schema(), accumulated_rows)?;
-            BASE64.encode(ipc)
+            BASE64.encode(raw_ipc(&accumulated_rows[0].schema(), accumulated_rows)?)
         };
         let state = serde_json::json!({
             "version": STREAMING_CHECKPOINT_VERSION,
@@ -442,6 +442,16 @@ impl StreamingCheckpoint {
         }
         Ok(())
     }
+}
+
+/// Arrow IPC keeping the exact types and schema metadata (internal state).
+fn raw_ipc(schema: &Schema, batches: &[RecordBatch]) -> Result<Vec<u8>, ConnectError> {
+    let mut writer = datafusion::arrow::ipc::writer::StreamWriter::try_new(Vec::new(), schema)?;
+    for batch in batches {
+        writer.write(batch)?;
+    }
+    writer.finish()?;
+    Ok(writer.into_inner()?)
 }
 
 fn checkpoint_error(message: impl std::fmt::Display) -> ConnectError {
@@ -1303,12 +1313,17 @@ fn split_by_close_time(
             }
             None => None,
         };
-        let (index, _) = event_column(&batch, event)?;
+        // Windowed aggregation state has no event-time column.
+        let index = match ends {
+            Some(_) => None,
+            None => Some(event_column(&batch, event)?.0),
+        };
         for row in 0..batch.num_rows() {
-            let close_ns = match &ends {
-                Some(ends) => timestamp_ns(ends, row)?,
-                None => timestamp_ns(batch.column(index), row)?
+            let close_ns = match (&ends, index) {
+                (Some(ends), _) => timestamp_ns(ends, row)?,
+                (None, Some(index)) => timestamp_ns(batch.column(index), row)?
                     .map(|time| time + i128::from(gap_us) * 1_000),
+                (None, None) => None,
             };
             if close_ns
                 .zip(watermark_ms)
@@ -1515,6 +1530,340 @@ impl AppendAggregateSpec {
                 split_by_close_time(batches, &self.event_time_col, watermark_ms, 0)
             }
         }
+    }
+}
+
+/// Schema metadata of partial aggregation state: the aggregate's output
+/// schema, so a restored state can be finished without new input.
+const PARTIAL_OUTPUT_SCHEMA_KEY: &str = "spark_rust.partial_aggregate_output";
+
+enum FinalAggregate {
+    /// The partial column at this index, cast to the output type.
+    Column(usize),
+    /// `sum / count` of two partial columns.
+    Average(usize, usize),
+}
+
+/// Incremental aggregation state: per-group partials of decomposable
+/// aggregates (count/sum/min/max/avg) replace the retained input rows.
+/// Other aggregates and session windows keep the input rows.
+struct PartialAggregate {
+    aggregate: proto::Relation,
+    partial: proto::Relation,
+    merges: Vec<&'static str>,
+    finals: Vec<FinalAggregate>,
+    groups: usize,
+    /// Nullable partial columns, with the output schema as metadata.
+    state_schema: Option<SchemaRef>,
+    output: Option<SchemaRef>,
+    disabled: bool,
+}
+
+fn unaliased(expression: &proto::Expression) -> &proto::Expression {
+    match &expression.expr_type {
+        Some(proto::expression::ExprType::Alias(alias)) => {
+            alias.expr.as_deref().map_or(expression, unaliased)
+        }
+        _ => expression,
+    }
+}
+
+fn aliased(expression: proto::Expression, name: &str) -> proto::Expression {
+    proto::Expression {
+        common: None,
+        expr_type: Some(proto::expression::ExprType::Alias(Box::new(
+            proto::expression::Alias {
+                expr: Some(Box::new(expression)),
+                name: vec![name.into()],
+                metadata: None,
+            },
+        ))),
+    }
+}
+
+fn function_call(name: &str, arguments: Vec<proto::Expression>) -> proto::Expression {
+    proto::Expression {
+        common: None,
+        expr_type: Some(proto::expression::ExprType::UnresolvedFunction(
+            proto::expression::UnresolvedFunction {
+                function_name: name.into(),
+                arguments,
+                ..Default::default()
+            },
+        )),
+    }
+}
+
+impl PartialAggregate {
+    fn new(aggregate_rel: &proto::Relation, spec: Option<&AppendAggregateSpec>) -> Option<Self> {
+        use proto::expression::ExprType;
+        let mut partial = aggregate_rel.clone();
+        let Some(proto::relation::RelType::Aggregate(aggregate)) = &mut partial.rel_type else {
+            return None;
+        };
+        if aggregate.group_type != proto::aggregate::GroupType::Groupby as i32
+            || !aggregate.grouping_sets.is_empty()
+            || aggregate.pivot.is_some()
+            || spec.is_some_and(|spec| {
+                spec.session_keys.is_some()
+                    || matches!(
+                        spec.window,
+                        Some(WindowSpec { kind: WindowKind::Session { .. }, .. })
+                    )
+            })
+        {
+            return None;
+        }
+        // Watermarked state keeps each group's window (or raw event time)
+        // under the column `split_by_close_time` reads.
+        let mut event_key = false;
+        for (index, key) in aggregate.grouping_expressions.iter_mut().enumerate() {
+            let name = match spec {
+                Some(AppendAggregateSpec { window: Some(window), .. })
+                    if window.grouping_index == index =>
+                {
+                    STREAM_WINDOW_COLUMN.to_owned()
+                }
+                Some(spec)
+                    if spec.window.is_none()
+                        && matches!(&unaliased(key).expr_type,
+                            Some(ExprType::UnresolvedAttribute(a))
+                                if a.unparsed_identifier == spec.event_time_col
+                                    || a.unparsed_identifier.ends_with(&format!(".{}", spec.event_time_col))) =>
+                {
+                    event_key = true;
+                    spec.event_time_col.clone()
+                }
+                _ => format!("__spark_rust_partial_g{index}"),
+            };
+            *key = aliased(unaliased(key).clone(), &name);
+        }
+        if spec.is_some_and(|spec| spec.window.is_none()) && !event_key {
+            return None;
+        }
+        let mut partials = Vec::new();
+        let mut merges = Vec::new();
+        let mut finals = Vec::new();
+        let mut push = |expression, merge| {
+            let index = partials.len();
+            partials.push(aliased(expression, &format!("__spark_rust_partial_p{index}")));
+            merges.push(merge);
+            index
+        };
+        for expression in &aggregate.aggregate_expressions {
+            let expression = unaliased(expression);
+            let Some(ExprType::UnresolvedFunction(function)) = &expression.expr_type else {
+                return None;
+            };
+            if function.is_distinct
+                || function.is_user_defined_function
+                || function.arguments.len() != 1
+            {
+                return None;
+            }
+            match function.function_name.to_ascii_lowercase().as_str() {
+                "count" | "sum" => finals.push(FinalAggregate::Column(push(expression.clone(), "sum"))),
+                "min" => finals.push(FinalAggregate::Column(push(expression.clone(), "min"))),
+                "max" => finals.push(FinalAggregate::Column(push(expression.clone(), "max"))),
+                "avg" | "mean" => {
+                    let argument = function.arguments[0].clone();
+                    let as_double = proto::Expression {
+                        common: None,
+                        expr_type: Some(ExprType::Cast(Box::new(proto::expression::Cast {
+                            expr: Some(Box::new(argument.clone())),
+                            cast_to_type: Some(proto::expression::cast::CastToType::TypeStr(
+                                "double".into(),
+                            )),
+                            ..Default::default()
+                        }))),
+                    };
+                    let sum = push(function_call("sum", vec![as_double]), "sum");
+                    let count = push(function_call("count", vec![argument]), "sum");
+                    finals.push(FinalAggregate::Average(sum, count));
+                }
+                _ => return None,
+            }
+        }
+        let groups = aggregate.grouping_expressions.len();
+        aggregate.aggregate_expressions = partials;
+        Some(Self {
+            aggregate: aggregate_rel.clone(),
+            partial,
+            merges,
+            finals,
+            groups,
+            state_schema: None,
+            output: None,
+            disabled: false,
+        })
+    }
+
+    async fn run(
+        session: &ConnectSession,
+        relation: &proto::Relation,
+        batches: Vec<RecordBatch>,
+        spec: Option<&AppendAggregateSpec>,
+    ) -> Result<Vec<RecordBatch>, ConnectError> {
+        match spec {
+            Some(spec) => execute_append_aggregate(session, relation, batches, spec).await,
+            None => execute_remainder(session, relation, batches).await,
+        }
+    }
+
+    /// Casts `batches` to the state schema.
+    fn conform(&self, batches: Vec<RecordBatch>) -> Result<Vec<RecordBatch>, ConnectError> {
+        let Some(schema) = &self.state_schema else {
+            return Ok(Vec::new());
+        };
+        batches
+            .into_iter()
+            .filter(|batch| batch.num_rows() > 0)
+            .map(|batch| {
+                let columns = schema
+                    .fields()
+                    .iter()
+                    .zip(batch.columns())
+                    .map(|(field, column)| {
+                        datafusion::arrow::compute::cast(column, field.data_type())
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                RecordBatch::try_new(Arc::clone(schema), columns).map_err(ConnectError::Arrow)
+            })
+            .collect()
+    }
+
+    /// The state after adding `rows` (new input rows) to `state`, or `None`
+    /// when the input rows must be kept instead (`state` is then input rows).
+    async fn absorb(
+        &mut self,
+        session: &ConnectSession,
+        spec: Option<&AppendAggregateSpec>,
+        state: &[RecordBatch],
+        rows: &[RecordBatch],
+    ) -> Result<Option<Vec<RecordBatch>>, ConnectError> {
+        if self.disabled {
+            return Ok(None);
+        }
+        if self.state_schema.is_none() {
+            if let Some(encoded) = state
+                .first()
+                .and_then(|batch| batch.schema().metadata().get(PARTIAL_OUTPUT_SCHEMA_KEY).cloned())
+            {
+                let ipc = BASE64.decode(encoded).map_err(|error| {
+                    checkpoint_error(format!("invalid aggregate state schema: {error}"))
+                })?;
+                self.output = Some(StreamReader::try_new(Cursor::new(ipc), None)?.schema());
+                self.state_schema = Some(state[0].schema());
+            }
+        }
+        // Input rows kept before (a raw checkpoint) become partials too.
+        let (previous, raw): (Vec<RecordBatch>, Vec<RecordBatch>) = if self.state_schema.is_some() {
+            (state.to_vec(), rows.to_vec())
+        } else {
+            (Vec::new(), state.iter().chain(rows).cloned().collect())
+        };
+        let raw: Vec<RecordBatch> = raw.into_iter().filter(|batch| batch.num_rows() > 0).collect();
+        if raw.is_empty() {
+            return Ok(self.state_schema.is_some().then_some(previous));
+        }
+        if self.output.is_none() {
+            let output = Self::run(session, &self.aggregate, raw.clone(), spec).await?;
+            let output = output
+                .first()
+                .map(RecordBatch::schema)
+                .ok_or_else(|| ConnectError::UnsupportedPlan("aggregate returned no schema".into()))?;
+            let averages_are_double = self.finals.iter().enumerate().all(|(index, kind)| {
+                !matches!(kind, FinalAggregate::Average(..))
+                    || output
+                        .fields()
+                        .get(self.groups + index)
+                        .is_some_and(|field| field.data_type() == &DataType::Float64)
+            });
+            if output.fields().len() != self.groups + self.finals.len() || !averages_are_double {
+                self.disabled = true;
+                return Ok(None);
+            }
+            self.output = Some(output);
+        }
+        let partials = Self::run(session, &self.partial, raw, spec).await?;
+        if self.state_schema.is_none() {
+            let (Some(first), Some(output)) = (partials.first(), &self.output) else {
+                return Ok(None);
+            };
+            let fields = first
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| field.as_ref().clone().with_nullable(true))
+                .collect::<Vec<_>>();
+            let encoded = BASE64.encode(raw_ipc(output, &[])?);
+            self.state_schema = Some(Arc::new(Schema::new_with_metadata(
+                fields,
+                HashMap::from([(PARTIAL_OUTPUT_SCHEMA_KEY.to_owned(), encoded)]),
+            )));
+        }
+        let all = self.conform(previous.into_iter().chain(partials).collect())?;
+        let Some(schema) = all.first().map(RecordBatch::schema) else {
+            return Ok(Some(Vec::new()));
+        };
+        let names = schema.fields().iter().map(|field| field.name().clone()).collect::<Vec<_>>();
+        let merge = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Aggregate(Box::new(proto::Aggregate {
+                input: Some(Box::new(local_relation(&schema, &all, None)?)),
+                group_type: proto::aggregate::GroupType::Groupby as i32,
+                grouping_expressions: names[..self.groups].iter().map(|name| attribute(name)).collect(),
+                aggregate_expressions: self
+                    .merges
+                    .iter()
+                    .zip(&names[self.groups..])
+                    .map(|(merge, name)| aliased(function_call(merge, vec![attribute(name)]), name))
+                    .collect(),
+                ..Default::default()
+            }))),
+        };
+        let merged = session
+            .execute_plan_batches(&proto::ExecutePlanRequest {
+                plan: Some(proto::Plan {
+                    op_type: Some(proto::plan::OpType::Root(merge)),
+                }),
+                ..Default::default()
+            })
+            .await?;
+        Ok(Some(self.conform(merged)?))
+    }
+
+    /// The aggregate's output rows for state rows.
+    fn finish(&self, state: &[RecordBatch]) -> Result<Vec<RecordBatch>, ConnectError> {
+        use datafusion::arrow::compute::cast;
+        let Some(output) = &self.output else {
+            return Ok(Vec::new());
+        };
+        let output = Arc::new(Schema::new(output.fields().clone()));
+        state
+            .iter()
+            .filter(|batch| batch.num_rows() > 0)
+            .map(|batch| {
+                let mut columns = (0..self.groups)
+                    .map(|index| cast(batch.column(index), output.field(index).data_type()))
+                    .collect::<Result<Vec<_>, _>>()?;
+                for (index, kind) in self.finals.iter().enumerate() {
+                    let target = output.field(self.groups + index).data_type();
+                    let partial = |at: usize| batch.column(self.groups + at);
+                    columns.push(match kind {
+                        FinalAggregate::Column(at) => cast(partial(*at), target)?,
+                        FinalAggregate::Average(sum, count) => {
+                            let average = datafusion::arrow::compute::kernels::numeric::div(
+                                &cast(partial(*sum), &DataType::Float64)?,
+                                &cast(partial(*count), &DataType::Float64)?,
+                            )?;
+                            cast(&average, target)?
+                        }
+                    });
+                }
+                RecordBatch::try_new(Arc::clone(&output), columns).map_err(ConnectError::Arrow)
+            })
+            .collect()
     }
 }
 
@@ -1892,18 +2241,46 @@ fn aggregate_below_mut(rel: &mut proto::Relation) -> Option<&mut proto::Relation
     stateless_input_mut(rel).and_then(aggregate_below_mut)
 }
 
+/// [`aggregate_below`] also through a sort or limit (complete mode).
+fn aggregate_under(rel: &proto::Relation) -> Option<&proto::Relation> {
+    match &rel.rel_type {
+        Some(proto::relation::RelType::Aggregate(_)) => Some(rel),
+        Some(proto::relation::RelType::Sort(x)) => x.input.as_deref().and_then(aggregate_under),
+        Some(proto::relation::RelType::Limit(x)) => x.input.as_deref().and_then(aggregate_under),
+        _ => stateless_input(rel).and_then(aggregate_under),
+    }
+}
+
+fn aggregate_under_mut(rel: &mut proto::Relation) -> Option<&mut proto::Relation> {
+    use proto::relation::RelType;
+    if matches!(rel.rel_type, Some(RelType::Aggregate(_))) {
+        return Some(rel);
+    }
+    if matches!(rel.rel_type, Some(RelType::Sort(_) | RelType::Limit(_))) {
+        return match &mut rel.rel_type {
+            Some(RelType::Sort(x)) => x.input.as_deref_mut().and_then(aggregate_under_mut),
+            Some(RelType::Limit(x)) => x.input.as_deref_mut().and_then(aggregate_under_mut),
+            _ => None,
+        };
+    }
+    stateless_input_mut(rel).and_then(aggregate_under_mut)
+}
+
 /// Runs the operators above the query's aggregate over aggregated `rows`.
 async fn execute_above_aggregate(
     session: &ConnectSession,
     relation: &proto::Relation,
     rows: Vec<RecordBatch>,
 ) -> Result<Vec<RecordBatch>, ConnectError> {
+    if matches!(relation.rel_type, Some(proto::relation::RelType::Aggregate(_))) {
+        return Ok(rows);
+    }
     let Some(first) = rows.first() else {
         return Ok(Vec::new());
     };
     let local = local_relation(&first.schema(), &rows, None)?;
     let mut rewritten = relation.clone();
-    if let Some(aggregate) = aggregate_below_mut(&mut rewritten) {
+    if let Some(aggregate) = aggregate_under_mut(&mut rewritten) {
         *aggregate = keep_plan_id(aggregate, local);
     }
     session
@@ -3277,6 +3654,7 @@ impl ConnectSession {
         let checkpoint_location = checkpoint_keys
             .into_iter()
             .find_map(|key| options.remove(&key));
+        let checkpoint_location_text = checkpoint_location.clone().unwrap_or_default();
 
         let partitioning = start.partitioning_column_names.clone();
         let clustering = start.clustering_column_names.clone();
@@ -3304,6 +3682,18 @@ impl ConnectSession {
         } else {
             None
         };
+        // Spark's memory sink recovers only in complete mode. (Unit tests
+        // restart memory sinks to observe the restored state.)
+        if cfg!(not(test))
+            && sink_format == "memory"
+            && !output_mode.eq_ignore_ascii_case("complete")
+            && restored.as_ref().is_some_and(|restored| restored.batch_id > 0)
+        {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "[_LEGACY_ERROR_TEMP_1299] This query does not support recovering from checkpoint location. Delete {}/offsets to start over.",
+                checkpoint_location_text.trim_end_matches('/')
+            )));
+        }
         let id = uuid::Uuid::new_v4().to_string();
         let run_id = uuid::Uuid::new_v4().to_string();
         let name = if start.query_name.is_empty() {
@@ -3684,6 +4074,16 @@ async fn run_streaming_loop(
         } else {
             None
         };
+        let mut partial = if complete_mode || update_snapshot_mode || append_watermark.is_some() {
+            aggregate_under(&input_relation).and_then(|aggregate| {
+                PartialAggregate::new(
+                    aggregate,
+                    append_watermark.as_ref().or(update_watermark.as_ref()),
+                )
+            })
+        } else {
+            None
+        };
         loop {
             if handle.stopped.load(Ordering::SeqCst) {
                 break;
@@ -3819,22 +4219,41 @@ async fn run_streaming_loop(
                     }
                 });
                 if let Some(spec) = &append_watermark {
-                    accumulated_rows.extend(filtered);
                     let finalization_watermark = if idle {
                         checkpoint_watermark_ms
                     } else {
                         filtering_watermark_ms
                     };
-                    let (ready, pending) = spec
-                        .finalize(
-                            &session,
-                            std::mem::take(&mut accumulated_rows),
-                            finalization_watermark,
-                        )
-                        .await?;
-                    accumulated_rows = pending;
-                    let output =
-                        execute_append_aggregate(&session, &input_relation, ready, spec).await?;
+                    let state = match &mut partial {
+                        Some(partial) => {
+                            partial
+                                .absorb(&session, Some(spec), &accumulated_rows, &filtered)
+                                .await?
+                        }
+                        None => None,
+                    };
+                    let output = match (state, &partial) {
+                        (Some(state), Some(partial)) => {
+                            let (ready, pending) =
+                                spec.finalize(&session, state, finalization_watermark).await?;
+                            accumulated_rows = pending;
+                            let rows = partial.finish(&ready)?;
+                            execute_above_aggregate(&session, &input_relation, rows).await?
+                        }
+                        _ => {
+                            accumulated_rows.extend(filtered);
+                            let (ready, pending) = spec
+                                .finalize(
+                                    &session,
+                                    std::mem::take(&mut accumulated_rows),
+                                    finalization_watermark,
+                                )
+                                .await?;
+                            accumulated_rows = pending;
+                            execute_append_aggregate(&session, &input_relation, ready, spec)
+                                .await?
+                        }
+                    };
                     write_sink(
                         &session,
                         &sink_format,
@@ -3882,14 +4301,30 @@ async fn run_streaming_loop(
                         let touched_output =
                             execute_append_aggregate(&session, &touched_relation, filtered.clone(), spec)
                                 .await?;
-                        accumulated_rows.extend(filtered.clone());
-                        let output = execute_append_aggregate(
-                            &session,
-                            &update_relation,
-                            accumulated_rows.clone(),
-                            spec,
-                        )
-                        .await?;
+                        let state = match &mut partial {
+                            Some(partial) => {
+                                partial
+                                    .absorb(&session, Some(spec), &accumulated_rows, &filtered)
+                                    .await?
+                            }
+                            None => None,
+                        };
+                        let output = match (state, &partial) {
+                            (Some(state), Some(partial)) => {
+                                accumulated_rows = state;
+                                partial.finish(&accumulated_rows)?
+                            }
+                            _ => {
+                                accumulated_rows.extend(filtered.clone());
+                                execute_append_aggregate(
+                                    &session,
+                                    &update_relation,
+                                    accumulated_rows.clone(),
+                                    spec,
+                                )
+                                .await?
+                            }
+                        };
                         let finalization_watermark = if idle {
                             checkpoint_watermark_ms
                         } else {
@@ -3910,10 +4345,24 @@ async fn run_streaming_loop(
                         } else {
                             Vec::new()
                         };
-                        accumulated_rows.extend(filtered.clone());
-                        let exec_batches = accumulated_rows.clone();
-                        let mut output =
-                            execute_remainder(&session, &update_relation, exec_batches).await?;
+                        let state = match &mut partial {
+                            Some(partial) => {
+                                partial.absorb(&session, None, &accumulated_rows, &filtered).await?
+                            }
+                            None => None,
+                        };
+                        let mut output = match (state, &partial) {
+                            (Some(state), Some(partial)) => {
+                                accumulated_rows = state;
+                                let rows = partial.finish(&accumulated_rows)?;
+                                execute_above_aggregate(&session, &update_relation, rows).await?
+                            }
+                            _ => {
+                                accumulated_rows.extend(filtered.clone());
+                                let exec_batches = accumulated_rows.clone();
+                                execute_remainder(&session, &update_relation, exec_batches).await?
+                            }
+                        };
                         if update_snapshot_mode && group_columns != 0 {
                             output = update_rows(output, &touched_output, group_columns)?;
                         }
@@ -3924,26 +4373,43 @@ async fn run_streaming_loop(
                     } else {
                         output
                     };
-                    write_sink(
-                        &session,
-                        &sink_format,
-                        &output_mode,
-                        &query_name,
-                        &sink_path,
-                        &table_name,
-                        &partitioning,
-                        &clustering,
-                        &options,
-                        output,
-                        complete_mode,
-                        &foreach_batch,
-                        &foreach_writer,
-                        batch_id,
-                        checkpoint
-                            .as_ref()
-                            .map(|checkpoint| checkpoint.fingerprint.as_str()),
-                    )
-                    .await?;
+                    // After the watermark advances Spark runs a no-data batch,
+                    // where a global aggregate (no grouping keys) emits its row
+                    // again.
+                    let replay = update_snapshot_mode
+                        && group_columns == 0
+                        && watermark.is_some()
+                        && checkpoint_watermark_ms != previous_watermark_ms;
+                    let outputs = if replay {
+                        vec![output.clone(), output]
+                    } else {
+                        vec![output]
+                    };
+                    for output in outputs {
+                        write_sink(
+                            &session,
+                            &sink_format,
+                            &output_mode,
+                            &query_name,
+                            &sink_path,
+                            &table_name,
+                            &partitioning,
+                            &clustering,
+                            &options,
+                            output,
+                            complete_mode,
+                            &foreach_batch,
+                            &foreach_writer,
+                            batch_id,
+                            checkpoint
+                                .as_ref()
+                                .map(|checkpoint| checkpoint.fingerprint.as_str()),
+                        )
+                        .await?;
+                    }
+                    if replay {
+                        batch_id += 1;
+                    }
                     if let Ok(mut guard) = session.current_tws_replay.lock() {
                         *guard = false;
                     }

@@ -618,6 +618,7 @@ fn spark_exception_classes(class: Option<&str>, state: Option<&str>) -> &'static
     } else if state.starts_with("42")
         || base == "FAILED_FUNCTION_CALL"
         || base == "ALL_PARTITION_COLUMNS_NOT_ALLOWED"
+        || base == "_LEGACY_ERROR_TEMP_1299"
     {
         &[
             "org.apache.spark.sql.AnalysisException",
