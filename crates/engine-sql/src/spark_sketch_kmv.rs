@@ -506,7 +506,8 @@ impl Sketch {
             count |= usize::from(*byte) << (8 * i);
         }
         at += count_bytes;
-        if bytes.len() != at + (entry_bits as usize * count).div_ceil(8) {
+        // A compact sketch holds at most 2^26 (largest nominal size) hashes.
+        if count > 1 << 26 || bytes.len() != at + (entry_bits as usize * count).div_ceil(8) {
             return Err(corrupt());
         }
         let mut sketch = Self::new(Family::Theta, ds_lgk(0, count), Mode::AlwaysOne)?;
@@ -517,6 +518,10 @@ impl Sketch {
             for _ in 0..entry_bits {
                 delta = (delta << 1) | u64::from((bytes[bit / 8] >> (7 - bit % 8)) & 1);
                 bit += 1;
+            }
+            // Hashes are distinct and ascending: a zero delta is corrupt.
+            if delta == 0 {
+                return Err(corrupt());
             }
             previous = previous.checked_add(delta).ok_or_else(corrupt)?;
             sketch.entries.insert(previous, 1.0);
@@ -713,10 +718,17 @@ fn ds_table_order(hashes: &[u64], lg_nominal: u8) -> Vec<u64> {
     if hashes.len() > mask {
         return hashes.to_vec();
     }
+    // Honest hashes need a few probes each; crafted ones fall back to
+    // sorted order instead of quadratic probing.
+    let mut budget = hashes.len().saturating_mul(64);
     for &hash in hashes {
         let stride = 2 * ((hash >> lg) as usize & 127) + 1;
         let mut slot = hash as usize & mask;
         while table[slot] != 0 {
+            if budget == 0 {
+                return hashes.to_vec();
+            }
+            budget -= 1;
             slot = (slot + stride) & mask;
         }
         table[slot] = hash;
@@ -846,12 +858,14 @@ fn constant_mode(args: &[ArrayRef], index: usize) -> Result<Mode> {
 
 fn lgk_arg(args: &[ArrayRef], index: usize, family: Family) -> Result<u8> {
     let value = constant_i64(args, index, i64::from(family.default_lgk()))?;
-    u8::try_from(value).or_else(|_| {
-        exec_err!(
-            "[{}_INVALID_LG_K] invalid lgConfigK {value}",
+    let (low, high) = family.lgk_range();
+    match u8::try_from(value) {
+        Ok(lgk) if (low..=high).contains(&lgk) => Ok(lgk),
+        _ => exec_err!(
+            "[{}_INVALID_LG_K] lgConfigK must be between {low} and {high}, got {value}",
             family.label().to_ascii_uppercase()
-        )
-    })
+        ),
+    }
 }
 
 fn binary_rows(array: &ArrayRef) -> Result<Vec<Option<Vec<u8>>>> {
