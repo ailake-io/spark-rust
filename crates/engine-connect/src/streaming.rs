@@ -2057,11 +2057,48 @@ fn has_distinct_function(expression: &proto::Expression) -> bool {
 }
 
 /// Operators Spark rejects in a streaming query, bottom-up as Spark checks.
+/// Spark's `rate-micro-batch` option checks (IllegalArgumentException).
+fn check_rate_micro_batch_options(rel: &proto::Relation) -> Result<(), ConnectError> {
+    let Some(proto::relation::RelType::Read(proto::Read {
+        is_streaming: true,
+        read_type: Some(proto::read::ReadType::DataSource(source)),
+        ..
+    })) = &rel.rel_type
+    else {
+        return Ok(());
+    };
+    if !source.format.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("rate-micro-batch")) {
+        return Ok(());
+    }
+    for (name, default, positive) in [
+        ("rowsPerBatch", "0", true),
+        ("startTimestamp", "0", false),
+        ("advanceMillisPerBatch", "1000", false),
+    ] {
+        let raw = source
+            .options
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map_or(default, |(_, value)| value.as_str());
+        let value: i64 = raw.trim().parse().map_err(|_| {
+            ConnectError::UnsupportedPlan(format!("For input string: \"{raw}\""))
+        })?;
+        if (positive && value <= 0) || value < 0 {
+            let rule = if positive { "positive" } else { "non-negative" };
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "Invalid value '{raw}'. The option '{name}' must be {rule}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn check_streaming_operators(rel: &proto::Relation, output_mode: &str) -> Result<(), ConnectError> {
     use proto::relation::RelType as R;
     for child in relation_children(rel) {
         check_streaming_operators(child, output_mode)?;
     }
+    check_rate_micro_batch_options(rel)?;
     if !contains_streaming(rel) {
         return Ok(());
     }
@@ -5360,10 +5397,17 @@ async fn collect_plain_trigger(
         } => {
             // One batch per trigger; AvailableNow stops after it, as Spark's
             // latest offset at the start covers one batch.
-            let base = *batches * *rows_per_batch;
-            let time_micros = (*start_ms + *batches as i64 * *advance_ms) * 1000;
+            let overflow = || ConnectError::UnsupportedPlan("rate-micro-batch offset overflows".into());
+            let base = batches.checked_mul(*rows_per_batch).ok_or_else(overflow)?;
+            let end = base.checked_add(*rows_per_batch).filter(|end| *end <= i64::MAX as u64).ok_or_else(overflow)?;
+            let time_micros = i64::try_from(*batches)
+                .ok()
+                .and_then(|batches| batches.checked_mul(*advance_ms))
+                .and_then(|advance| advance.checked_add(*start_ms))
+                .and_then(|ms| ms.checked_mul(1000))
+                .ok_or_else(overflow)?;
             *batches += 1;
-            let values: Vec<i64> = (base..base + *rows_per_batch).map(|i| i as i64).collect();
+            let values: Vec<i64> = (base..end).map(|i| i as i64).collect();
             let batch = RecordBatch::try_new(
                 rate_schema(),
                 vec![
@@ -5475,6 +5519,10 @@ async fn collect_plain_trigger(
             // Spark commits (and cleans) a batch's files when the next data
             // batch starts.
             for file in to_clean.drain(..) {
+                // Never delete or move through a symlink swapped in since the read.
+                if std::fs::symlink_metadata(&file).map_or(true, |meta| !meta.is_file()) {
+                    continue;
+                }
                 match (clean.as_str(), &archive) {
                     ("delete", _) => {
                         let _ = std::fs::remove_file(&file);
