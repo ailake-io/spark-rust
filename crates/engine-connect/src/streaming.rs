@@ -39,6 +39,8 @@ pub(crate) struct StreamingQueryHandle {
     stopped: AtomicBool,
     force_cycle: AtomicBool,
     status: std::sync::RwLock<String>,
+    /// `StreamingQueryStatus.message`.
+    message: std::sync::RwLock<String>,
     exception: std::sync::RwLock<Option<String>>,
     progress: std::sync::RwLock<Vec<String>>,
     cycles_completed: AtomicU64,
@@ -60,6 +62,7 @@ impl StreamingQueryHandle {
             stopped: AtomicBool::new(false),
             force_cycle: AtomicBool::new(false),
             status: std::sync::RwLock::new("ACTIVE".to_string()),
+            message: std::sync::RwLock::new("Initializing sources".to_string()),
             exception: std::sync::RwLock::new(None),
             progress: std::sync::RwLock::new(Vec::new()),
             cycles_completed: AtomicU64::new(0),
@@ -90,6 +93,12 @@ impl StreamingQueryHandle {
     fn set_status(&self, status: &str) {
         if let Ok(mut guard) = self.status.write() {
             *guard = status.to_string();
+        }
+    }
+
+    fn set_message(&self, message: &str) {
+        if let Ok(mut guard) = self.message.write() {
+            *guard = message.to_string();
         }
     }
 
@@ -132,6 +141,14 @@ impl StreamingQueryHandle {
 }
 
 enum SourceKind {
+    /// `rate-micro-batch`: `rows_per_batch` rows per trigger, the batch's
+    /// timestamp advancing `advance_ms` from `start_ms`.
+    RateMicroBatch {
+        rows_per_batch: u64,
+        start_ms: i64,
+        advance_ms: i64,
+        batches: u64,
+    },
     Rate {
         rows_per_second: f64,
         start: std::time::Instant,
@@ -143,6 +160,8 @@ enum SourceKind {
         paths: Vec<String>,
         schema: Option<String>,
         seen: HashSet<std::path::PathBuf>,
+        /// Files of the last trigger, cleaned (`cleanSource`) once committed.
+        to_clean: Vec<std::path::PathBuf>,
     },
     TableSnapshot {
         relation: proto::Relation,
@@ -520,6 +539,9 @@ fn source_offset(source: &SourceKind) -> Result<serde_json::Value, ConnectError>
         SourceKind::Rate { generated, .. } => {
             serde_json::json!({"kind": "rate", "generated": generated})
         }
+        SourceKind::RateMicroBatch { batches, .. } => {
+            serde_json::json!({"kind": "rate_micro_batch", "batches": batches})
+        }
         SourceKind::Files { seen, .. } => {
             let mut seen: Vec<_> = seen
                 .iter()
@@ -613,6 +635,12 @@ fn restore_source_offset(
                 side.max_event_ms = state.get("max_event_ms").and_then(serde_json::Value::as_i64);
             }
             union.global_ms = value.get("global_ms").and_then(serde_json::Value::as_i64);
+        }
+        (SourceKind::RateMicroBatch { batches, .. }, "rate_micro_batch") => {
+            *batches = value
+                .get("batches")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| checkpoint_error("invalid rate-micro-batch offset"))?;
         }
         (SourceKind::Rate { generated, .. }, "rate") => {
             *generated = value
@@ -740,6 +768,17 @@ fn checkpoint_fingerprint(
         SourceKind::Rate {
             rows_per_second, ..
         } => serde_json::json!({"kind": "rate", "rows_per_second": rows_per_second}),
+        SourceKind::RateMicroBatch {
+            rows_per_batch,
+            start_ms,
+            advance_ms,
+            ..
+        } => serde_json::json!({
+            "kind": "rate_micro_batch",
+            "rows_per_batch": rows_per_batch,
+            "start_ms": start_ms,
+            "advance_ms": advance_ms,
+        }),
         SourceKind::Files {
             format,
             options,
@@ -1613,6 +1652,9 @@ struct PartialAggregate {
     state_schema: Option<SchemaRef>,
     output: Option<SchemaRef>,
     disabled: bool,
+    /// Groups the last trigger updated, and the state rows after merging.
+    last_updated: usize,
+    last_merged: usize,
 }
 
 fn unaliased(expression: &proto::Expression) -> &proto::Expression {
@@ -1751,6 +1793,8 @@ impl PartialAggregate {
             state_schema: None,
             output: None,
             disabled: false,
+            last_updated: 0,
+            last_merged: 0,
         })
     }
 
@@ -1800,6 +1844,8 @@ impl PartialAggregate {
         if self.disabled {
             return Ok(None);
         }
+        self.last_updated = 0;
+        self.last_merged = state.iter().map(RecordBatch::num_rows).sum();
         if self.state_schema.is_none() {
             if let Some(encoded) = state
                 .first()
@@ -1842,6 +1888,7 @@ impl PartialAggregate {
             self.output = Some(output);
         }
         let partials = Self::run(session, &self.partial, raw, spec).await?;
+        self.last_updated = partials.iter().map(RecordBatch::num_rows).sum();
         if self.state_schema.is_none() {
             let (Some(first), Some(output)) = (partials.first(), &self.output) else {
                 return Ok(None);
@@ -1886,7 +1933,9 @@ impl PartialAggregate {
                 ..Default::default()
             })
             .await?;
-        Ok(Some(self.conform(merged)?))
+        let merged = self.conform(merged)?;
+        self.last_merged = merged.iter().map(RecordBatch::num_rows).sum();
+        Ok(Some(merged))
     }
 
     /// The aggregate's output rows for state rows.
@@ -2236,6 +2285,20 @@ fn detect_source(rel: &proto::Relation) -> Option<SourceKind> {
                         start: std::time::Instant::now(),
                         generated: 0,
                     })
+                } else if format == "rate-micro-batch" {
+                    let option = |name: &str| {
+                        source
+                            .options
+                            .iter()
+                            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                            .and_then(|(_, value)| value.trim().parse::<i64>().ok())
+                    };
+                    Some(SourceKind::RateMicroBatch {
+                        rows_per_batch: option("rowsPerBatch").unwrap_or(0).max(0) as u64,
+                        start_ms: option("startTimestamp").unwrap_or(0),
+                        advance_ms: option("advanceMillisPerBatch").unwrap_or(1000),
+                        batches: 0,
+                    })
                 } else if format == "memory" {
                     None
                 } else {
@@ -2245,6 +2308,7 @@ fn detect_source(rel: &proto::Relation) -> Option<SourceKind> {
                         paths: source.paths.clone(),
                         schema: source.schema.clone(),
                         seen: HashSet::new(),
+                        to_clean: Vec::new(),
                     })
                 }
             }
@@ -2649,7 +2713,7 @@ impl UnionSource {
             let watermarks = self.sides.iter().filter_map(|side| {
                 Some(side.max_event_ms? - side.watermark.as_ref()?.delay.as_millis() as i64)
             });
-            if let Some(minimum) = watermarks.min() {
+            if let Some(minimum) = watermarks.min().filter(|minimum| *minimum > 0) {
                 self.global_ms = Some(self.global_ms.map_or(minimum, |ms| ms.max(minimum)));
             }
             if inputs.iter().all(Vec::is_empty) {
@@ -3801,7 +3865,7 @@ pub(crate) fn rate_schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![
         Field::new(
             "timestamp",
-            DataType::Timestamp(TimeUnit::Microsecond, None),
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
             false,
         ),
         Field::new("value", DataType::Int64, false),
@@ -4148,10 +4212,17 @@ impl ConnectSession {
                             Some(message) if handle.is_terminated() => {
                                 format!("Terminated with exception: {message}")
                             }
-                            _ => handle.status_string(),
+                            _ if handle.is_terminated() => "Stopped".into(),
+                            _ => handle.message.read().map(|m| m.clone()).unwrap_or_default(),
                         },
-                        is_data_available: !handle.is_terminated(),
-                        is_trigger_active: false,
+                        is_data_available: handle
+                            .message
+                            .read()
+                            .is_ok_and(|m| m.as_str() == "Processing new data"),
+                        is_trigger_active: handle
+                            .message
+                            .read()
+                            .is_ok_and(|m| m.as_str() == "Processing new data"),
                         is_active: !handle.is_terminated(),
                     },
                 ))
@@ -4215,12 +4286,17 @@ impl ConnectSession {
             }
             Some(proto::streaming_query_command::Command::Explain(explain)) => {
                 let _ = explain;
+                let batches = handle.cycles_completed.load(Ordering::SeqCst);
                 Some(proto::streaming_query_command_result::ResultType::Explain(
                     proto::streaming_query_command_result::ExplainResult {
-                        result: format!(
-                            "StreamingQuery(id={}, runId={})",
-                            handle.id, handle.run_id
-                        ),
+                        result: if batches == 0 {
+                            "No physical plan. Waiting for data.".into()
+                        } else {
+                            format!(
+                                "== Physical Plan ==\nWriteToDataSourceV2 MicroBatchWrite[epoch: {}]\n",
+                                batches - 1
+                            )
+                        },
                     },
                 ))
             }
@@ -4444,6 +4520,21 @@ async fn run_streaming_loop(
         } else {
             None
         };
+        // Spark calls foreachBatch for every micro-batch, empty ones included.
+        let foreach_schema = match &foreach_batch {
+            Some(_) => session
+                .analyze_plan_schema(&proto::Plan {
+                    op_type: Some(proto::plan::OpType::Root(input_relation.clone())),
+                })
+                .await
+                .ok(),
+            None => None,
+        };
+        let (plan_watermark, plan_dedup) = extract_plan_specs(&input_relation);
+        let stateful_watermark = plan_watermark.is_some()
+            && (plan_dedup.is_some() || contains_aggregate(&input_relation) && !complete_mode);
+        let mut batch_watermark_ms = checkpoint_watermark_ms;
+        let mut data_batches: u64 = 0;
         let mut partial = if complete_mode || update_snapshot_mode || append_watermark.is_some() {
             aggregate_under(&input_relation).and_then(|aggregate| {
                 PartialAggregate::new(
@@ -4460,6 +4551,8 @@ async fn run_streaming_loop(
             }
             let drain_request = handle.drain_requested.load(Ordering::SeqCst);
             let watermark_before = checkpoint_watermark_ms;
+            let trigger_started = std::time::Instant::now();
+            let mut output_rows = 0usize;
             // Collect new source rows for this trigger.
             let (new_batches, exhausted) = collect_trigger(&session, &mut source).await?;
             // A stream-stream join's watermark (the minimum over its sides)
@@ -4487,11 +4580,24 @@ async fn run_streaming_loop(
             } else {
                 false
             };
+            // Spark runs a no-data batch once the watermark moves past the
+            // last batch's while a stateful operator can evict or finalize.
+            let idle_ready = idle_ready
+                || idle
+                    && stateful_watermark
+                    && !matches!(source, SourceKind::StreamJoin(_))
+                    && checkpoint_watermark_ms > batch_watermark_ms;
             let ran = !idle || idle_ready;
             if ran {
+                handle.set_message("Processing new data");
                 // Watermark/dedup extraction from the plan shape.
                 let (watermark, dedup) = extract_plan_specs(&input_relation);
                 let filtering_watermark_ms = previous_watermark_ms;
+                batch_watermark_ms = filtering_watermark_ms;
+                let event_time = match &watermark {
+                    Some(spec) => event_time_stats(&new_batches, &spec.event_time_col)?,
+                    None => None,
+                };
                 if let Some(spec) = &watermark {
                     let mut max_event_ms: Option<i64> = None;
                     for batch in &new_batches {
@@ -4547,6 +4653,7 @@ async fn run_streaming_loop(
                     filtering_watermark_ms.filter(|_| drops_late),
                     checkpoint_watermark_ms,
                 )?;
+                let deduplicated_rows: usize = deduplicated.iter().map(RecordBatch::num_rows).sum();
                 let filtered = if let Some(spec) = append_watermark.as_ref().or(update_watermark.as_ref()) {
                     // Previously finalized event keys must never be reopened,
                     // including events exactly equal to the watermark.
@@ -4624,6 +4731,8 @@ async fn run_streaming_loop(
                         }
                     };
                     let output = apply_streaming_limit(&input_relation, &mut dedup_state, output)?;
+                    output_rows = output.iter().map(RecordBatch::num_rows).sum();
+                    let output = with_empty_batch(output, &foreach_schema);
                     write_sink(
                         &session,
                         &sink_format,
@@ -4743,43 +4852,28 @@ async fn run_streaming_loop(
                     } else {
                         output
                     };
-                    // After the watermark advances Spark runs a no-data batch,
-                    // where a global aggregate (no grouping keys) emits its row
-                    // again.
-                    let replay = update_snapshot_mode
-                        && group_columns == 0
-                        && watermark.is_some()
-                        && checkpoint_watermark_ms != previous_watermark_ms;
-                    let outputs = if replay {
-                        vec![output.clone(), output]
-                    } else {
-                        vec![output]
-                    };
-                    for output in outputs {
-                        write_sink(
-                            &session,
-                            &sink_format,
-                            &output_mode,
-                            &query_name,
-                            &sink_path,
-                            &table_name,
-                            &partitioning,
-                            &clustering,
-                            &options,
-                            output,
-                            complete_mode,
-                            &foreach_batch,
-                            &foreach_writer,
-                            batch_id,
-                            checkpoint
-                                .as_ref()
-                                .map(|checkpoint| checkpoint.fingerprint.as_str()),
-                        )
-                        .await?;
-                    }
-                    if replay {
-                        batch_id += 1;
-                    }
+                    output_rows = output.iter().map(RecordBatch::num_rows).sum();
+                    let output = with_empty_batch(output, &foreach_schema);
+                    write_sink(
+                        &session,
+                        &sink_format,
+                        &output_mode,
+                        &query_name,
+                        &sink_path,
+                        &table_name,
+                        &partitioning,
+                        &clustering,
+                        &options,
+                        output,
+                        complete_mode,
+                        &foreach_batch,
+                        &foreach_writer,
+                        batch_id,
+                        checkpoint
+                            .as_ref()
+                            .map(|checkpoint| checkpoint.fingerprint.as_str()),
+                    )
+                    .await?;
                     if let Ok(mut guard) = session.current_tws_replay.lock() {
                         *guard = false;
                     }
@@ -4790,6 +4884,8 @@ async fn run_streaming_loop(
                     if !append_batch_committed {
                         let output = execute_remainder(&session, &input_relation, filtered).await?;
                         let output = apply_streaming_limit(&input_relation, &mut dedup_state, output)?;
+                        output_rows = output.iter().map(RecordBatch::num_rows).sum();
+                    let output = with_empty_batch(output, &foreach_schema);
                         write_sink(
                             &session,
                             &sink_format,
@@ -4812,9 +4908,50 @@ async fn run_streaming_loop(
                         .await?;
                     }
                 }
+                let state_rows = accumulated_rows.iter().map(RecordBatch::num_rows).sum::<usize>();
+                let state = if contains_aggregate(&input_relation) {
+                    Some(StateProgress {
+                        name: "stateStoreSave",
+                        total: state_rows,
+                        updated: partial.as_ref().map_or(0, |partial| partial.last_updated),
+                        removed: partial
+                            .as_ref()
+                            .map_or(0, |partial| partial.last_merged.saturating_sub(state_rows)),
+                        memory: accumulated_rows.iter().map(RecordBatch::get_array_memory_size).sum(),
+                    })
+                } else {
+                    dedup.as_ref().map(|dedup| StateProgress {
+                        name: if dedup.within_watermark { "dedupeWithinWatermark" } else { "dedupe" },
+                        total: dedup_state.keys().filter(|key| *key != STREAM_LIMIT_KEY).count(),
+                        updated: deduplicated_rows,
+                        removed: 0,
+                        memory: 0,
+                    })
+                };
+                if input_rows_total > 0 {
+                    data_batches += 1;
+                }
+                handle.push_progress(progress_json(
+                    &handle,
+                    &BatchProgress {
+                        batch_id,
+                        duration_ms: trigger_started.elapsed().as_millis() as u64,
+                        input_rows: input_rows_total,
+                        output_rows,
+                        event_time,
+                        watermark_ms: watermark.as_ref().map(|_| filtering_watermark_ms.unwrap_or(0)),
+                        state,
+                        sources: source_descriptions(&source),
+                        log_offsets: (
+                            data_batches.checked_sub(if input_rows_total > 0 { 2 } else { 1 }),
+                            data_batches.saturating_sub(1),
+                        ),
+                        sink: sink_description(&sink_format, &sink_path, &table_name),
+                    },
+                ));
                 batch_id += 1;
                 handle.cycles_completed.store(batch_id, Ordering::SeqCst);
-                handle.push_progress(progress_json(&handle, batch_id, input_rows_total));
+                handle.set_message("Waiting for data to arrive");
             }
             if let Some(checkpoint) = &checkpoint {
                 checkpoint
@@ -4843,7 +4980,8 @@ async fn run_streaming_loop(
                     handle.force_cycle.store(false, Ordering::SeqCst);
                 }
             } else if handle.force_cycle.load(Ordering::SeqCst)
-                || (append_watermark.is_some() && checkpoint_watermark_ms != watermark_before)
+                || ((append_watermark.is_some() || stateful_watermark)
+                    && checkpoint_watermark_ms != watermark_before)
                 || matches!(&source, SourceKind::StreamJoin(join) if join.pending_eviction())
             {
                 // Spark runs the next batch at once while data is pending or a
@@ -5077,6 +5215,16 @@ fn apply_watermark_dedup(
     Ok(out)
 }
 
+/// An empty batch of `schema` (foreachBatch output) when `output` has no rows.
+fn with_empty_batch(output: Vec<RecordBatch>, schema: &Option<SchemaRef>) -> Vec<RecordBatch> {
+    match schema {
+        Some(schema) if output.iter().all(|batch| batch.num_rows() == 0) => {
+            vec![RecordBatch::new_empty(Arc::clone(schema))]
+        }
+        _ => output,
+    }
+}
+
 /// Rows an append query's limit has emitted, kept with the dedup state.
 const STREAM_LIMIT_KEY: &str = "\u{0}spark_rust_stream_limit_emitted";
 
@@ -5120,7 +5268,10 @@ fn advance_watermark_ms(
     max_event_time_ms: Option<i64>,
     delay: Duration,
 ) -> Option<i64> {
-    let next = max_event_time_ms.map(|max| max - delay.as_millis() as i64);
+    // Spark's global watermark starts at 0 and only advances.
+    let next = max_event_time_ms
+        .map(|max| max - delay.as_millis() as i64)
+        .filter(|next| *next > 0);
     match (previous_watermark_ms, next) {
         (Some(previous), Some(next)) => Some(previous.max(next)),
         (previous, next) => previous.or(next),
@@ -5201,6 +5352,27 @@ async fn collect_plain_trigger(
         SourceKind::Union(_) => Err(ConnectError::UnsupportedPlan(
             "streaming unions under a stream-stream join are not supported".into(),
         )),
+        SourceKind::RateMicroBatch {
+            rows_per_batch,
+            start_ms,
+            advance_ms,
+            batches,
+        } => {
+            // One batch per trigger; AvailableNow stops after it, as Spark's
+            // latest offset at the start covers one batch.
+            let base = *batches * *rows_per_batch;
+            let time_micros = (*start_ms + *batches as i64 * *advance_ms) * 1000;
+            *batches += 1;
+            let values: Vec<i64> = (base..base + *rows_per_batch).map(|i| i as i64).collect();
+            let batch = RecordBatch::try_new(
+                rate_schema(),
+                vec![
+                    Arc::new(TimestampMicrosecondArray::from(vec![time_micros; values.len()]).with_timezone("UTC")) as ArrayRef,
+                    Arc::new(Int64Array::from(values)) as ArrayRef,
+                ],
+            )?;
+            Ok((vec![batch], true))
+        }
         SourceKind::Rate {
             rows_per_second,
             start,
@@ -5229,7 +5401,7 @@ async fn collect_plain_trigger(
             let batch = RecordBatch::try_new(
                 schema,
                 vec![
-                    Arc::new(TimestampMicrosecondArray::from(timestamps)) as ArrayRef,
+                    Arc::new(TimestampMicrosecondArray::from(timestamps).with_timezone("UTC")) as ArrayRef,
                     Arc::new(Int64Array::from(values)) as ArrayRef,
                 ],
             )
@@ -5242,6 +5414,7 @@ async fn collect_plain_trigger(
             paths,
             schema,
             seen,
+            to_clean,
         } => {
             let mut files = Vec::new();
             for root in paths {
@@ -5252,10 +5425,72 @@ async fn collect_plain_trigger(
                     collect_files(root_path, &mut files);
                 }
             }
-            files.sort();
-            let fresh: Vec<_> = files.into_iter().filter(|f| !seen.contains(f)).collect();
+            // Spark's FileStreamSource options; the reader never sees them.
+            let option = |name: &str| {
+                options
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value.as_str())
+            };
+            let flag = |name: &str| option(name).is_some_and(|value| value.eq_ignore_ascii_case("true"));
+            let max_files = option("maxFilesPerTrigger").and_then(|value| value.trim().parse::<usize>().ok());
+            let (latest_first, file_name_only) = (flag("latestFirst"), flag("fileNameOnly"));
+            let clean = option("cleanSource").unwrap_or("off").to_ascii_lowercase();
+            let archive = option("sourceArchiveDir").map(std::path::PathBuf::from);
+            let reader_options: HashMap<String, String> = options
+                .iter()
+                .filter(|(key, _)| {
+                    !STREAMING_FILE_SOURCE_OPTIONS
+                        .iter()
+                        .any(|name| key.eq_ignore_ascii_case(name))
+                })
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            // Oldest first (newest with latestFirst), as Spark orders by
+            // modification time.
+            let modified = |file: &std::path::PathBuf| {
+                std::fs::metadata(file).and_then(|meta| meta.modified()).ok()
+            };
+            files.sort_by(|left, right| modified(left).cmp(&modified(right)).then(left.cmp(right)));
+            if latest_first {
+                files.reverse();
+            }
+            let seen_names: HashSet<_> = if file_name_only {
+                seen.iter().filter_map(|file| file.file_name().map(|name| name.to_owned())).collect()
+            } else {
+                HashSet::new()
+            };
+            let fresh: Vec<_> = files
+                .into_iter()
+                .filter(|file| {
+                    !seen.contains(file)
+                        && !(file_name_only
+                            && file.file_name().is_some_and(|name| seen_names.contains(name)))
+                })
+                .take(max_files.filter(|max| *max > 0).unwrap_or(usize::MAX))
+                .collect();
             if fresh.is_empty() {
                 return Ok((Vec::new(), true));
+            }
+            // Spark commits (and cleans) a batch's files when the next data
+            // batch starts.
+            for file in to_clean.drain(..) {
+                match (clean.as_str(), &archive) {
+                    ("delete", _) => {
+                        let _ = std::fs::remove_file(&file);
+                    }
+                    ("archive", Some(archive)) => {
+                        let target = archive.join(file.strip_prefix("/").unwrap_or(&file));
+                        if let Some(parent) = target.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        let _ = std::fs::rename(&file, &target);
+                    }
+                    _ => {}
+                }
+            }
+            if clean != "off" {
+                to_clean.extend(fresh.iter().cloned());
             }
             let mut batches = Vec::new();
             for file in &fresh {
@@ -5264,7 +5499,7 @@ async fn collect_plain_trigger(
                     .read_data_source(
                         format,
                         &file.to_string_lossy(),
-                        options,
+                        &reader_options,
                         schema.as_deref().filter(|text| !text.trim().is_empty()),
                     )
                     .await?;
@@ -5319,6 +5554,19 @@ async fn collect_plain_trigger(
         }
     }
 }
+
+/// Options of Spark's streaming file source (not passed to the reader).
+const STREAMING_FILE_SOURCE_OPTIONS: [&str; 9] = [
+    "maxFilesPerTrigger",
+    "maxBytesPerTrigger",
+    "latestFirst",
+    "maxFileAge",
+    "fileNameOnly",
+    "cleanSource",
+    "sourceArchiveDir",
+    "maxCachedFiles",
+    "discardCachedInputRatio",
+];
 
 async fn execute_append_aggregate(
     session: &ConnectSession,
@@ -6302,35 +6550,180 @@ fn write_local_file_batch_commit_marker(
     Ok(())
 }
 
-fn progress_json(handle: &StreamingQueryHandle, batch_id: u64, num_rows: usize) -> String {
+struct StateProgress {
+    name: &'static str,
+    total: usize,
+    updated: usize,
+    removed: usize,
+    memory: usize,
+}
+
+struct BatchProgress {
+    batch_id: u64,
+    duration_ms: u64,
+    input_rows: usize,
+    output_rows: usize,
+    /// (min, max, avg) event time in ms of the batch's input rows.
+    event_time: Option<(i64, i64, i64)>,
+    /// The batch's watermark when the plan has one.
+    watermark_ms: Option<i64>,
+    state: Option<StateProgress>,
+    sources: Vec<String>,
+    /// File-source log offsets (start, end), as Spark numbers data batches.
+    log_offsets: (Option<u64>, u64),
+    sink: String,
+}
+
+fn event_time_stats(
+    batches: &[RecordBatch],
+    column: &str,
+) -> Result<Option<(i64, i64, i64)>, ConnectError> {
+    let (mut min, mut max, mut sum, mut count) = (i64::MAX, i64::MIN, 0i128, 0i128);
+    for batch in batches {
+        let Ok(index) = batch.schema().index_of(column) else {
+            continue;
+        };
+        for row in 0..batch.num_rows() {
+            if let Some(ns) = timestamp_ns(batch.column(index), row)? {
+                let ms = i64::try_from(ns.div_euclid(1_000_000)).unwrap_or(i64::MAX);
+                (min, max, sum, count) = (min.min(ms), max.max(ms), sum + i128::from(ms), count + 1);
+            }
+        }
+    }
+    Ok((count > 0).then(|| (min, max, i64::try_from(sum / count).unwrap_or(0))))
+}
+
+/// Spark's source descriptions in `StreamingQueryProgress.sources`.
+fn source_descriptions(source: &SourceKind) -> Vec<String> {
+    match source {
+        SourceKind::StreamJoin(join) => join
+            .sides
+            .iter()
+            .flat_map(|side| source_descriptions(&side.source))
+            .collect(),
+        SourceKind::Union(union) => union
+            .sides
+            .iter()
+            .flat_map(|side| source_descriptions(&side.source))
+            .collect(),
+        SourceKind::Files { paths, .. } => paths
+            .iter()
+            .map(|path| {
+                let absolute = std::path::absolute(path)
+                    .map(|path| path.to_string_lossy().trim_end_matches('/').to_owned())
+                    .unwrap_or_else(|_| path.clone());
+                format!("FileStreamSource[file:{absolute}]")
+            })
+            .collect(),
+        SourceKind::Rate {
+            rows_per_second, ..
+        } => vec![format!(
+            "RateStreamV2[rowsPerSecond={}, rampUpTimeSeconds=0, numPartitions=default",
+            *rows_per_second as i64
+        )],
+        SourceKind::RateMicroBatch {
+            rows_per_batch,
+            start_ms,
+            advance_ms,
+            ..
+        } => vec![format!(
+            "RatePerMicroBatchStream[rowsPerBatch={rows_per_batch}, numPartitions=default, startTimestamp={start_ms}, advanceMillisPerBatch={advance_ms}]"
+        )],
+        SourceKind::TableSnapshot { .. } => vec!["StreamingTableSource".into()],
+        SourceKind::Cdc { identifier, .. } => vec![format!("ChangeDataFeed[{identifier}]")],
+    }
+}
+
+fn sink_description(sink_format: &str, sink_path: &str, table_name: &Option<String>) -> String {
+    match sink_format {
+        "memory" => "MemorySink".into(),
+        "foreachBatch" => "ForeachBatchSink".into(),
+        "foreach" => "ForeachWriterTable".into(),
+        "console" => "org.apache.spark.sql.execution.streaming.ConsoleTable$".into(),
+        "noop" => "org.apache.spark.sql.execution.datasources.noop.NoopTable$".into(),
+        _ if table_name.is_some() => table_name.clone().unwrap_or_default(),
+        _ => format!("FileSink[{sink_path}]"),
+    }
+}
+
+fn progress_json(handle: &StreamingQueryHandle, batch: &BatchProgress) -> String {
     let now_millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
+    let seconds = (batch.duration_ms.max(1) as f64) / 1000.0;
+    let mut event_time = serde_json::Map::new();
+    if let Some((min, max, avg)) = batch.event_time {
+        event_time.insert("min".into(), format_iso8601_z(min).into());
+        event_time.insert("max".into(), format_iso8601_z(max).into());
+        event_time.insert("avg".into(), format_iso8601_z(avg).into());
+    }
+    if let Some(watermark) = batch.watermark_ms {
+        event_time.insert("watermark".into(), format_iso8601_z(watermark).into());
+    }
+    let state_operators: Vec<serde_json::Value> = batch
+        .state
+        .iter()
+        .map(|state| {
+            serde_json::json!({
+                "operatorName": state.name,
+                "numRowsTotal": state.total,
+                "numRowsUpdated": state.updated,
+                "allUpdatesTimeMs": 0,
+                "numRowsRemoved": state.removed,
+                "allRemovalsTimeMs": 0,
+                "commitTimeMs": 0,
+                "memoryUsedBytes": state.memory,
+                "numRowsDroppedByWatermark": 0,
+                "numShufflePartitions": 1,
+                "numStateStoreInstances": 1,
+                "customMetrics": {}
+            })
+        })
+        .collect();
+    let file_offset = |offset: Option<u64>| {
+        offset.map_or(serde_json::Value::Null, |offset| {
+            serde_json::Value::String(format!("{{\"logOffset\":{offset}}}"))
+        })
+    };
+    let sources: Vec<serde_json::Value> = batch
+        .sources
+        .iter()
+        .enumerate()
+        .map(|(index, description)| {
+            let rows = if index == 0 { batch.input_rows } else { 0 };
+            serde_json::json!({
+                "description": description,
+                "startOffset": file_offset(batch.log_offsets.0),
+                "endOffset": file_offset(Some(batch.log_offsets.1)),
+                "latestOffset": serde_json::Value::Null,
+                "numInputRows": rows,
+                "inputRowsPerSecond": 0.0,
+                "processedRowsPerSecond": rows as f64 / seconds,
+                "metrics": {}
+            })
+        })
+        .collect();
     serde_json::json!({
         "id": handle.id,
         "runId": handle.run_id,
         "name": handle.name,
         "timestamp": format_iso8601_z(now_millis),
-        "batchId": batch_id,
-        "batchDuration": 0,
-        "numInputRows": num_rows,
-        "inputRowsPerSecond": 0.0,
-        "processedRowsPerSecond": 0.0,
-        "durationMs": {"addBatch": 0, "triggerExecution": 0, "getBatch": 0, "queryPlanning": 0, "stateOperator": 0},
-        "eventTime": {"watermark": "1970-01-01T00:00:00.000Z"},
-        "stateOperators": [],
-        "sources": [{
-            "description": "StreamingSource",
-            "startOffset": "0",
-            "endOffset": num_rows.to_string(),
-            "latestOffset": num_rows.to_string(),
-            "numInputRows": num_rows,
-            "inputRowsPerSecond": 0.0,
-            "processedRowsPerSecond": 0.0,
-            "metrics": {}
-        }],
-        "sink": {"description": "Sink", "numOutputRows": num_rows, "metrics": {}},
+        "batchId": batch.batch_id,
+        "batchDuration": batch.duration_ms,
+        "durationMs": {
+            "addBatch": batch.duration_ms,
+            "commitOffsets": 0,
+            "getBatch": 0,
+            "latestOffset": 0,
+            "queryPlanning": 0,
+            "triggerExecution": batch.duration_ms,
+            "walCommit": 0
+        },
+        "eventTime": event_time,
+        "stateOperators": state_operators,
+        "sources": sources,
+        "sink": {"description": batch.sink, "numOutputRows": batch.output_rows, "metrics": {}},
         "observedMetrics": {}
     })
     .to_string()

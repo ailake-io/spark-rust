@@ -10290,7 +10290,7 @@ impl ConnectSession {
                             .schema
                             .as_deref()
                             .filter(|schema| !schema.trim().is_empty());
-                        if read.is_streaming && format == "rate" {
+                        if read.is_streaming && (format == "rate" || format == "rate-micro-batch") {
                             let schema = streaming::rate_schema();
                             return self
                                 .sql

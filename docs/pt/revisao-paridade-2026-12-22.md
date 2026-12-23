@@ -16,7 +16,7 @@ Conferido no código do HEAD `ccee8a5` e com probes contra o Spark 4.3.0 de refe
 
 | Prioridade | Ponto | Estado atual |
 | --- | --- | --- |
-| P3 | Streaming: restos | `session_window` e agregações não decomponíveis (`collect_list`, `first`…) ainda guardam as linhas de entrada até a sessão/janela fechar; `dropDuplicates` acima de agregação em complete; `except` com stream à esquerda; agregação encadeada em append; Scala `foreach`/`foreachBatch`. |
+| P3 | Streaming: restos | `session_window` e agregações não decomponíveis (`collect_list`, `first`…) ainda guardam as linhas de entrada até a sessão/janela fechar; `dropDuplicates` acima de agregação em complete; `except` com stream à esquerda; agregação encadeada em append; Scala `foreach`/`foreachBatch`; `explain()` do streaming mostra só o cabeçalho do plano. `input_file_name()` e a coluna oculta `_metadata` vazios/ausentes em leitura de arquivo (batch e streaming). |
 | P3 | Join USING aninhado | `a.join(b,'k').join(c,'k')` com coluna não-chave repetida (`v` em a, b e c) dá "Ambiguous reference"; `y.*` depois de `join(..., 'k')` não traz a chave. |
 | P3 | Nomes de arquivo em object storage | Saída em S3/GCS/ABFS mantém os nomes do DataFusion (`<id>_<n>.parquet`) e não grava `_SUCCESS`; local já usa `part-NNNNN-<uuid>-c000`. |
 | P2 | Python distribuído | `mapInPandas`/`mapInArrow`/`applyInPandas`/RDD Python rodam em subprocesso no servidor Connect, não nos workers. |
@@ -98,4 +98,13 @@ Conferido com probes contra o Spark 4.3.0:
 - `limit(n)` em append emite no máximo n linhas na query toda (estado no checkpoint).
 - Validações do Spark (AnalysisException, mesma mensagem): sort fora de complete agregado, limit em update, agregação distinta, agregação encadeada fora de append, outer/semi/anti join stream-static não suportados, intersect, except com stream à direita, union stream+batch, `collect`/`count`/`show` de DataFrame de streaming, file sink em update/complete (`STREAMING_OUTPUT_MODE.UNSUPPORTED_DATASOURCE`), file sink sem checkpoint (`checkpointLocation must be specified…`), memory sink fora de complete recusando retomar checkpoint.
 - `spark.sql.streaming.checkpointLocation` da sessão vira `<conf>/<queryName>` quando a query não passa `checkpointLocation`.
+
+## Streaming (2026-12-22, fim da noite)
+
+- File source: `maxFilesPerTrigger`, `latestFirst`, `fileNameOnly`, `cleanSource` (delete/archive com `sourceArchiveDir`, limpando os arquivos do batch anterior quando o próximo batch com dados começa); ordem por data de modificação.
+- Fonte `rate-micro-batch` (`rowsPerBatch`, `startTimestamp`, `advanceMillisPerBatch`); `timestamp` de `rate`/`rate-micro-batch` agora é TimestampType (com fuso), como no Spark.
+- `lastProgress`/`recentProgress` no formato do Spark: batchIds sequenciais, `durationMs` com as mesmas chaves, `eventTime` min/max/avg/watermark, `stateOperators` (`stateStoreSave`, `dedupe`, `dedupeWithinWatermark` com numRowsTotal/Updated/Removed), descrição de fonte (`FileStreamSource[file:…]`, `RateStreamV2[…]`, `RatePerMicroBatchStream[…]`) e sink (`MemorySink`, `ForeachBatchSink`…), offsets `{"logOffset":n}`.
+- Batch sem dados: roda sempre que o watermark avança com operador com estado (agregação fora de complete, dedup), igual ao Spark; watermark nunca negativo. Substitui o replay específico de agregação global em update.
+- `status`: `Initializing sources` → `Processing new data` → `Waiting for data to arrive` / `Stopped`; `explain()` devolve `== Physical Plan ==` (ou `No physical plan. Waiting for data.`).
+- `foreachBatch` recebe também os batches vazios (sem dados), como no Spark.
 
