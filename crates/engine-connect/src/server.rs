@@ -564,7 +564,7 @@ fn spark_error_parts(message: &str) -> (Option<&str>, Option<&str>) {
 fn known_sql_state(class: &str) -> Option<&'static str> {
     Some(match class {
         "TABLE_OR_VIEW_NOT_FOUND" => "42P01",
-        "TABLE_OR_VIEW_ALREADY_EXISTS" => "42P07",
+        "TABLE_OR_VIEW_ALREADY_EXISTS" | "TEMP_TABLE_OR_VIEW_ALREADY_EXISTS" => "42P07",
         "SCHEMA_NOT_FOUND" => "42704",
         "UNRESOLVED_ROUTINE" => "42883",
         "UNRESOLVED_COLUMN" => "42703",
@@ -683,7 +683,7 @@ fn spark_exception_classes(class: Option<&str>, state: Option<&str>) -> &'static
             RUNTIME[1],
             RUNTIME[2],
         ]
-    } else if state.starts_with("XX") || class.is_empty() {
+    } else if state.starts_with("XX") || class.is_empty() || base == "FAILED_READ_FILE" {
         &[
             "org.apache.spark.SparkException",
             "java.lang.Exception",

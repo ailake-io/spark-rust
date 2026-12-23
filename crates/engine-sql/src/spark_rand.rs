@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use datafusion::arrow::array::Float64Array;
+use datafusion::arrow::array::{Array, Float64Array, Int32Array, Int64Array};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{Result, ScalarValue, exec_err, plan_err};
 use datafusion::logical_expr::{
@@ -44,6 +44,10 @@ impl ScalarUDFImpl for SparkRand {
         match arg_types {
             [] => Ok(vec![]),
             [seed] if seed.is_integer() || seed == &DataType::Null => Ok(vec![DataType::Int64]),
+            // Rewritten by `spark_partition_id`: seed, partition, row in partition.
+            [seed, _, _] if seed.is_integer() || seed == &DataType::Null => {
+                Ok(vec![DataType::Int64, DataType::Int32, DataType::Int64])
+            }
             _ => plan_err!("{} expects an optional INT or BIGINT seed", self.name),
         }
     }
@@ -53,6 +57,9 @@ impl ScalarUDFImpl for SparkRand {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        if let [ColumnarValue::Scalar(ScalarValue::Int64(seed)), partition, row] = args.args.as_slice() {
+            return self.per_partition(seed.unwrap_or(0), partition, row, args.number_rows);
+        }
         let seed = match args.args.as_slice() {
             [] => SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -73,5 +80,83 @@ impl ScalarUDFImpl for SparkRand {
             })
             .collect::<Float64Array>();
         Ok(ColumnarValue::Array(Arc::new(values)))
+    }
+}
+
+/// Generators left where a batch ended, keyed by (seed, partition, next
+/// row, gaussian): the next batch of the partition continues the stream
+/// instead of replaying it. Same key, same state, so entries are shared
+/// safely between queries.
+type Streams = std::collections::HashMap<(i64, i32, i64, bool), SparkXorShiftRandom>;
+static STREAMS: std::sync::LazyLock<std::sync::Mutex<Streams>> =
+    std::sync::LazyLock::new(Default::default);
+
+impl SparkRand {
+    /// Spark's `XORShiftRandom(seed + partitionIndex)`, row `row` of the
+    /// partition taking the stream's `row`-th value.
+    fn per_partition(
+        &self,
+        seed: i64,
+        partition: &ColumnarValue,
+        row: &ColumnarValue,
+        rows: usize,
+    ) -> Result<ColumnarValue> {
+        let partition = partition.to_array(rows)?;
+        let row = row.to_array(rows)?;
+        let (Some(partition), Some(row)) = (
+            partition.as_any().downcast_ref::<Int32Array>(),
+            row.as_any().downcast_ref::<Int64Array>(),
+        ) else {
+            return exec_err!("{} partition columns have unexpected types", self.name);
+        };
+        let mut values = Vec::with_capacity(rows);
+        let mut current: Option<(i32, i64, SparkXorShiftRandom)> = None;
+        for index in 0..rows {
+            let (pid, position) = (partition.value(index), row.value(index));
+            let rng = match &mut current {
+                Some((p, next, rng)) if *p == pid && *next == position => rng,
+                _ => {
+                    if let Some((p, next, rng)) = current.take() {
+                        self.park(seed, p, next, rng);
+                    }
+                    let rng = self.resume(seed, pid, position);
+                    &mut current.insert((pid, position, rng)).2
+                }
+            };
+            values.push(if self.gaussian { rng.next_gaussian() } else { rng.next_double() });
+            if let Some((_, next, _)) = &mut current {
+                *next += 1;
+            }
+        }
+        if let Some((p, next, rng)) = current {
+            self.park(seed, p, next, rng);
+        }
+        Ok(ColumnarValue::Array(Arc::new(Float64Array::from(values))))
+    }
+
+    fn resume(&self, seed: i64, partition: i32, position: i64) -> SparkXorShiftRandom {
+        let key = (seed, partition, position, self.gaussian);
+        if let Some(rng) = STREAMS.lock().ok().and_then(|mut streams| streams.remove(&key)) {
+            return rng;
+        }
+        let mut rng = SparkXorShiftRandom::new(seed.wrapping_add(i64::from(partition)));
+        for _ in 0..position {
+            if self.gaussian {
+                rng.next_gaussian();
+            } else {
+                rng.next_double();
+            }
+        }
+        rng
+    }
+
+    fn park(&self, seed: i64, partition: i32, next: i64, rng: SparkXorShiftRandom) {
+        if let Ok(mut streams) = STREAMS.lock() {
+            // ponytail: bounded by clearing; a cleared stream replays from its start.
+            if streams.len() >= 4096 {
+                streams.clear();
+            }
+            streams.insert((seed, partition, next, self.gaussian), rng);
+        }
     }
 }

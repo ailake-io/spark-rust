@@ -33,7 +33,7 @@ try:
     assert sc.range(6, numSlices=5).getNumPartitions() == 5
 
     source = spark.range(6).select("id").filter("id >= 0").rdd
-    assert source.getNumPartitions() == 1
+    assert source.getNumPartitions() == os.cpu_count()  # Spark: range uses defaultParallelism
 
     path = os.path.join(tempfile.mkdtemp(prefix="rdd-partition-metadata-"), "input.txt")
     with open(path, "w") as output:

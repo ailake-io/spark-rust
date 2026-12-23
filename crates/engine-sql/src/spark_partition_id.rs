@@ -2,13 +2,15 @@
 //!
 //! An analyzer rule replaces each call with a column added right below the
 //! node that uses it by [`Node`], whose physical plan appends the partition
-//! index to every batch. Output names stay as Spark prints them.
+//! index (and each row's position in its partition) to every batch. Output
+//! names stay as Spark prints them. Seeded `rand`/`randn` read both columns:
+//! Spark seeds them per partition (`seed + partitionIndex`).
 
 use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::array::{Int32Array, RecordBatch};
+use datafusion::arrow::array::{Int32Array, Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::common::config::ConfigOptions;
@@ -29,10 +31,17 @@ use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 use futures::StreamExt;
 
 const COLUMN: &str = "__spark_partition_id";
+pub(crate) const ROW_COLUMN: &str = "__spark_partition_row";
 
 fn is_call(expr: &Expr) -> bool {
     matches!(expr, Expr::ScalarFunction(call)
         if call.func.name().eq_ignore_ascii_case("spark_partition_id") && call.args.is_empty())
+}
+
+/// `rand(seed)`/`randn(seed)` (one argument), evaluated per partition.
+fn is_seeded_rand(expr: &Expr) -> bool {
+    matches!(expr, Expr::ScalarFunction(call)
+        if matches!(call.func.name(), "rand" | "random" | "randn") && call.args.len() == 1)
 }
 
 #[derive(Debug, Default)]
@@ -53,7 +62,7 @@ fn rewrite(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     let uses = plan
         .expressions()
         .iter()
-        .any(|expr| expr.exists(|e| Ok(is_call(e))).unwrap_or(false));
+        .any(|expr| expr.exists(|e| Ok(is_call(e) || is_seeded_rand(e))).unwrap_or(false));
     if !uses || plan.inputs().len() != 1 || matches!(plan, LogicalPlan::Extension(_)) {
         return Ok(Transformed::no(plan));
     }
@@ -74,6 +83,11 @@ fn rewrite(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
                 .transform_up(|e| {
                     Ok(if is_call(&e) {
                         Transformed::yes(col(COLUMN))
+                    } else if is_seeded_rand(&e) {
+                        let Expr::ScalarFunction(mut call) = e else { unreachable!() };
+                        call.args.push(col(COLUMN));
+                        call.args.push(col(ROW_COLUMN));
+                        Transformed::yes(Expr::ScalarFunction(call))
                     } else {
                         Transformed::no(e)
                     })
@@ -128,7 +142,11 @@ impl PartialOrd for Node {
 impl Node {
     fn into_plan(input: LogicalPlan) -> Result<LogicalPlan> {
         let extra = DFSchema::from_unqualified_fields(
-            vec![Field::new(COLUMN, DataType::Int32, false)].into(),
+            vec![
+                Field::new(COLUMN, DataType::Int32, false),
+                Field::new(ROW_COLUMN, DataType::Int64, false),
+            ]
+            .into(),
             std::collections::HashMap::<String, String>::new(),
         )?;
         let mut schema = input.schema().as_ref().clone();
@@ -232,6 +250,7 @@ impl PartitionIdExec {
     ) -> Self {
         let mut fields = input.schema().fields().to_vec();
         fields.push(Arc::new(Field::new(COLUMN, DataType::Int32, false)));
+        fields.push(Arc::new(Field::new(ROW_COLUMN, DataType::Int64, false)));
         let schema = Arc::new(Schema::new_with_metadata(fields, input.schema().metadata().clone()));
         let input_properties = input.properties();
         let properties = Arc::new(PlanProperties::new(
@@ -314,10 +333,14 @@ impl ExecutionPlan for PartitionIdExec {
         };
         let index = i32::try_from(global)
             .map_err(|_| DataFusionError::Execution("partition index overflows INT".into()))?;
+        let mut next_row = 0_i64;
         let stream = self.input.execute(partition, context)?.map(move |batch| {
             let batch = batch?;
+            let rows = batch.num_rows() as i64;
             let mut columns = batch.columns().to_vec();
             columns.push(Arc::new(Int32Array::from(vec![index; batch.num_rows()])));
+            columns.push(Arc::new(Int64Array::from_iter_values(next_row..next_row + rows)));
+            next_row += rows;
             Ok(RecordBatch::try_new(Arc::clone(&batch_schema), columns)?)
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))

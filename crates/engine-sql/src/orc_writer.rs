@@ -9,6 +9,7 @@ use datafusion::arrow::ipc::writer::StreamWriter as Arrow60StreamWriter;
 use datafusion::arrow::record_batch::RecordBatch as Arrow60RecordBatch;
 use datafusion::common::DataFusionError;
 use orc_rust::arrow_writer::ArrowWriterBuilder;
+use orc_rust::compression::CompressionType;
 use std::fs::File;
 use std::io::Cursor;
 
@@ -126,11 +127,47 @@ fn without_views(data_type: &Arrow60DataType) -> Arrow60DataType {
     }
 }
 
+/// Spark's ORC codec name (`compression` option or
+/// `spark.sql.orc.compression.codec`) as the writer's compression and the
+/// part file extension Spark gives it.
+pub fn orc_codec(name: &str) -> Result<(Option<CompressionType>, &'static str), DataFusionError> {
+    Ok(match name.to_ascii_lowercase().as_str() {
+        "none" | "uncompressed" => (None, ""),
+        "snappy" => (Some(CompressionType::Snappy), ".snappy"),
+        "zlib" => (Some(CompressionType::Zlib), ".zlib"),
+        "zstd" => (Some(CompressionType::Zstd), ".zstd"),
+        "lz4" => (Some(CompressionType::Lz4), ".lz4"),
+        "lzo" | "brotli" => {
+            return Err(DataFusionError::NotImplemented(format!(
+                "ORC compression codec {name} is not available in the native writer"
+            )));
+        }
+        _ => {
+            return Err(DataFusionError::Execution(format!(
+                "[_JVM_EXCEPTION:java.lang.IllegalArgumentException] Codec [{name}] is not available. Available codecs are uncompressed, lzo, brotli, lz4, snappy, zlib, none, zstd."
+            )));
+        }
+    })
+}
+
+/// Spark's default ORC codec (`spark.sql.orc.compression.codec`).
+pub const DEFAULT_ORC_CODEC: &str = "zstd";
+
 pub(crate) fn write_orc_file(
     path: &str,
     schema: Arrow60SchemaRef,
     batches: &[Arrow60RecordBatch],
 ) -> Result<(), DataFusionError> {
+    write_orc_file_with(path, schema, batches, DEFAULT_ORC_CODEC)
+}
+
+pub(crate) fn write_orc_file_with(
+    path: &str,
+    schema: Arrow60SchemaRef,
+    batches: &[Arrow60RecordBatch],
+    codec: &str,
+) -> Result<(), DataFusionError> {
+    let (compression, _) = orc_codec(codec)?;
     let schema: Arrow60SchemaRef = std::sync::Arc::new(datafusion::arrow::datatypes::Schema::new(
         schema
             .fields()
@@ -161,7 +198,11 @@ pub(crate) fn write_orc_file(
     let file = File::create(path).map_err(|error| {
         DataFusionError::Execution(format!("failed to create ORC file {path:?}: {error}"))
     })?;
-    let mut writer = ArrowWriterBuilder::new(file, schema59)
+    let mut builder = ArrowWriterBuilder::new(file, schema59);
+    if let Some(compression) = compression {
+        builder = builder.with_compression(compression);
+    }
+    let mut writer = builder
         .try_build()
         .map_err(|error| {
             DataFusionError::Execution(format!(

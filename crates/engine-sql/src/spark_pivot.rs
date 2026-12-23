@@ -183,11 +183,20 @@ fn derived(factor: &TableFactor, columns: &[String], counter: usize) -> Option<T
                 };
                 name = format!("{name}_{suffix}");
             }
-            select.push(format!(
-                "{} AS {}",
-                conditional_aggregate(&aggregate.expr, &condition)?,
-                quote(&name)
-            ));
+            let cell = conditional_aggregate(&aggregate.expr, &condition)?;
+            // Spark's PivotFirst: a cell without input rows is NULL (count
+            // too) when the result is atomic; collections keep the
+            // conditional aggregate's own empty value.
+            let lowered = aggregate.expr.to_string().to_ascii_lowercase();
+            let collection = ["collect_list(", "collect_set(", "array_agg(", "histogram_numeric(", "map_agg("]
+                .iter()
+                .any(|name| lowered.starts_with(name));
+            let cell = if collection {
+                cell
+            } else {
+                format!("CASE WHEN count(CASE WHEN {condition} THEN 1 END) > 0 THEN {cell} END")
+            };
+            select.push(format!("{cell} AS {}", quote(&name)));
         }
     }
     let group_by = if group.is_empty() {
@@ -233,7 +242,7 @@ mod tests {
         let rewritten = rewrite_pivots(sql, &columns).unwrap();
         assert!(rewritten.contains("GROUP BY `k`"), "{rewritten}");
         assert!(
-            rewritten.contains("count(CASE WHEN g IS NOT DISTINCT FROM 'a' THEN id END) AS `a`"),
+            rewritten.contains("THEN count(CASE WHEN g IS NOT DISTINCT FROM 'a' THEN id END) END AS `a`"),
             "{rewritten}"
         );
         assert!(rewritten.contains("AS `bee`"), "{rewritten}");

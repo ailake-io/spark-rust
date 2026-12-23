@@ -201,6 +201,7 @@ fn scalar_seed(value: &ScalarValue) -> Result<Option<i64>> {
 }
 
 /// Spark's `XORShiftRandom`, with Java Random's signed `nextInt()` result.
+#[derive(Clone)]
 pub(crate) struct SparkXorShiftRandom {
     seed: u64,
     next_gaussian: Option<f64>,

@@ -87,6 +87,7 @@ pub(crate) fn configure_query_planner(builder: SessionStateBuilder) -> SessionSt
         physical: DefaultPhysicalPlanner::with_extension_planners(vec![
             Arc::new(Planner),
             Arc::new(crate::spark_partition_id::Planner),
+            Arc::new(crate::spark_local_scan::Planner),
         ]),
     }))
 }

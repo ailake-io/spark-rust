@@ -25,6 +25,61 @@ mod python_group_map;
 mod python_map_partitions;
 mod file_selection;
 mod binary_file;
+mod commons_poisson;
+
+/// Spark's least common type check for unpivot values: numerics widen,
+/// dates and timestamps widen, NULL fits anything; nothing promotes to string.
+fn unpivot_common_type(schema: &Schema, values: &[String]) -> Result<(), ConnectError> {
+    use ArrowDataType as T;
+    let types: Vec<(&String, &ArrowDataType)> = values
+        .iter()
+        .filter_map(|name| schema.field_with_name(name).ok().map(|field| (name, field.data_type())))
+        .filter(|(_, data_type)| !matches!(data_type, T::Null))
+        .collect();
+    let numeric = |t: &ArrowDataType| t.is_numeric();
+    let datetime = |t: &ArrowDataType| matches!(t, T::Date32 | T::Date64 | T::Timestamp(..));
+    let text = |t: &ArrowDataType| matches!(t, T::Utf8 | T::LargeUtf8 | T::Utf8View);
+    let compatible = types.windows(2).all(|pair| pair[0].1 == pair[1].1)
+        || types.iter().all(|(_, t)| numeric(t))
+        || types.iter().all(|(_, t)| datetime(t))
+        || types.iter().all(|(_, t)| text(t));
+    if compatible {
+        return Ok(());
+    }
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for (name, data_type) in types {
+        let sql = spark_simple_string(data_type)?.to_ascii_uppercase();
+        let column = format!("`{}`", name.replace('`', "``"));
+        match groups.iter_mut().find(|(known, _)| *known == sql) {
+            Some((_, columns)) => columns.push(column),
+            None => groups.push((sql, vec![column])),
+        }
+    }
+    groups.sort();
+    let shown = groups
+        .iter()
+        .map(|(sql, columns)| format!("\"{sql}\" ({})", columns.join(", ")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(ConnectError::UnsupportedPlan(format!(
+        "[UNPIVOT_VALUE_DATA_TYPE_MISMATCH] Unpivot value columns must share a least common type, some types do not: [{shown}]. SQLSTATE: 42K09"
+    )))
+}
+
+/// Spark's `[PATH_ALREADY_EXISTS]` for a save in ErrorIfExists mode.
+fn path_already_exists(path: &str) -> ConnectError {
+    let shown = if engine_sql::is_object_store_path(path) || path.starts_with("file:") {
+        path.to_owned()
+    } else {
+        format!(
+            "file:{}",
+            std::path::absolute(path).map_or_else(|_| path.to_owned(), |p| p.display().to_string())
+        )
+    };
+    ConnectError::UnsupportedPlan(format!(
+        "[PATH_ALREADY_EXISTS] Path {shown} already exists. Set mode as \"overwrite\" to overwrite the existing path. SQLSTATE: 42K04"
+    ))
+}
 
 /// A local directory with a subdirectory not hidden from Spark's listing.
 fn has_visible_subdirectory(path: &str) -> bool {
@@ -1700,7 +1755,9 @@ impl ConnectSession {
         let row_count = i64::try_from(row_count).map_err(|_| {
             ConnectError::UnsupportedPlan("CollectMetrics row count exceeds i64".into())
         })?;
-        let data = encode_batches(schema.as_ref(), &batches)?;
+        // The client reads one Arrow batch per response.
+        let batch = datafusion::arrow::compute::concat_batches(&schema, &batches)?;
+        let data = encode_batches(schema.as_ref(), &[batch])?;
         Ok((data, row_count, observed))
     }
 
@@ -2103,12 +2160,10 @@ impl ConnectSession {
                 let key = view.name.to_ascii_lowercase();
                 let existing_index = registry.plans.iter().position(|(name, _, _)| name == &key);
                 if !view.replace && existing_index.is_some() {
-                    return Err(ConnectError::Sql(
-                        datafusion::common::DataFusionError::Execution(format!(
-                            "temporary table '{}' already exists",
-                            view.name
-                        )),
-                    ));
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "[TEMP_TABLE_OR_VIEW_ALREADY_EXISTS] Cannot create the temporary view {} because it already exists.",
+                        quote_sql_identifier(&view.name)
+                    )));
                 }
                 let old_size = existing_index
                     .and_then(|index| registry.plans.get(index).map(|(_, _, size)| *size))
@@ -3476,7 +3531,7 @@ impl ConnectSession {
         async fn batches_to_rows(
             session: &ConnectSession,
             sql: &str,
-        ) -> Result<(Arc<Schema>, Vec<Vec<serde_json::Value>>), ConnectError> {
+        ) -> Result<(Arc<Schema>, Vec<Vec<serde_json::Value>>, Vec<usize>), ConnectError> {
             // Nested UDTF calls inside TABLE subqueries recurse through the
             // same interception (the subquery text is strictly smaller).
             let query =
@@ -3487,9 +3542,13 @@ impl ConnectSession {
                     })?,
                 };
             let schema = query.arrow_schema();
-            let batches = query.collect().await.map_err(ConnectError::Sql)?;
+            let partitions = query.collect_partitioned().await.map_err(ConnectError::Sql)?;
+            let sizes = partitions
+                .iter()
+                .map(|batches| batches.iter().map(RecordBatch::num_rows).sum())
+                .collect();
             let mut rows = Vec::new();
-            for batch in &batches {
+            for batch in partitions.iter().flatten() {
                 for row in 0..batch.num_rows() {
                     let mut values = Vec::with_capacity(batch.num_columns());
                     for col in 0..batch.num_columns() {
@@ -3500,7 +3559,7 @@ impl ConnectSession {
                     rows.push(values);
                 }
             }
-            Ok((schema, rows))
+            Ok((schema, rows, sizes))
         }
 
         let registered_for =
@@ -3628,11 +3687,13 @@ impl ConnectSession {
                     } else {
                         let mut table_rows: Vec<Vec<Vec<serde_json::Value>>> = Vec::new();
                         let mut table_schemas: Vec<Arc<Schema>> = Vec::new();
+                        let mut table_partition_sizes: Vec<Vec<usize>> = Vec::new();
                         for token in &classified {
                             if let ArgToken::Table { sql, .. } = token {
-                                let (schema, rows) = batches_to_rows(self, sql).await?;
+                                let (schema, rows, sizes) = batches_to_rows(self, sql).await?;
                                 table_schemas.push(schema);
                                 table_rows.push(rows);
+                                table_partition_sizes.push(sizes);
                             }
                         }
                         let row_count = table_rows.first().map(|rows| rows.len()).unwrap_or(0);
@@ -3646,7 +3707,19 @@ impl ConnectSession {
                         let partitions: Option<Vec<(usize, usize)>> = if single_partition {
                             Some(vec![(0, row_count)])
                         } else if partition_cols.is_empty() {
-                            None
+                            // One UDTF instance per input partition, as
+                            // Spark evaluates the TABLE argument's partitions.
+                            let mut groups = Vec::new();
+                            let mut start = 0_usize;
+                            // ponytail: empty partitions skip terminate (Spark 4.3
+                            // fails on them with a NullPointerException).
+                            for size in table_partition_sizes.first().into_iter().flatten() {
+                                if *size > 0 {
+                                    groups.push((start, start + size));
+                                }
+                                start += size;
+                            }
+                            Some(groups)
                         } else {
                             let schema = &table_schemas[0];
                             let rows0 = &table_rows[0];
@@ -3835,7 +3908,7 @@ impl ConnectSession {
             } else {
                 format!("SELECT * FROM {src_text}")
             };
-            let (src_schema, src_rows) = batches_to_rows(self, &src_sql).await?;
+            let (src_schema, src_rows, _) = batches_to_rows(self, &src_sql).await?;
             let mut arg_rows: Vec<Vec<serde_json::Value>> = Vec::with_capacity(src_rows.len());
             for row in &src_rows {
                 let mut values = Vec::with_capacity(classified.len());
@@ -6254,6 +6327,11 @@ impl ConnectSession {
         if paths.is_empty() {
             return Ok(None);
         }
+        // The read is eager (file bytes into memory), before the restricted
+        // analyzer rule could see a file scan.
+        if self.restricted {
+            return Err(restricted_error("reading files"));
+        }
         for path in &paths {
             let read = self.read_data_source("binaryfile", path, &HashMap::new(), None).await?;
             self.sql.register_view(&view_name(path), &read, true)?;
@@ -6302,6 +6380,9 @@ impl ConnectSession {
                     }
                 }
                 TaggedSource::Path(format, path) => {
+                    if self.restricted {
+                        return Err(restricted_error("reading files"));
+                    }
                     let relation = data_source_relation(&format, &path, std::iter::empty(), None);
                     match self.tagged_read(relation, true).await? {
                         Some(read) => read,
@@ -8183,9 +8264,9 @@ impl ConnectSession {
                 return Box::pin(self.execute_save_table(write, table)).await;
             }
             None => {
-                return Err(ConnectError::UnsupportedPlan(
-                    "native DataFrameWriter requires a path destination".into(),
-                ));
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "{JVM_EXCEPTION_PREFIX}java.lang.IllegalArgumentException] 'path' is not specified."
+                )));
             }
         };
         let local_path = path.strip_prefix("file://").unwrap_or(path);
@@ -8322,9 +8403,7 @@ impl ConnectSession {
             };
             match mode {
                 SaveMode::ErrorIfExists if exists => {
-                    return Err(ConnectError::UnsupportedPlan(format!(
-                        "output path already exists: {local_path}"
-                    )));
+                    return Err(path_already_exists(local_path));
                 }
                 SaveMode::Ignore if exists => return Ok(()),
                 _ => {}
@@ -8367,9 +8446,7 @@ impl ConnectSession {
             };
             match mode {
                 SaveMode::ErrorIfExists if exists => {
-                    return Err(ConnectError::UnsupportedPlan(format!(
-                        "output path already exists: {local_path}"
-                    )));
+                    return Err(path_already_exists(local_path));
                 }
                 SaveMode::Ignore if exists => return Ok(()),
                 _ => {}
@@ -8403,9 +8480,7 @@ impl ConnectSession {
         match mode {
             SaveMode::Ignore if exists => return Ok(()),
             SaveMode::ErrorIfExists if exists => {
-                return Err(ConnectError::UnsupportedPlan(format!(
-                    "output path already exists: {local_path}"
-                )));
+                return Err(path_already_exists(local_path));
             }
             SaveMode::Overwrite if exists && remote => {
                 self.sql
@@ -8602,19 +8677,23 @@ impl ConnectSession {
                     "could not create ORC output directory {local_path:?}: {error}"
                 ))
             })?;
+            // `compression` wins over `orc.compress`, then the session codec.
+            let option = |name: &str| {
+                write_options
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value.clone())
+            };
+            let codec = option("compression")
+                .or_else(|| option("orc.compress"))
+                .or_else(|| self.sql.get_spark_config("spark.sql.orc.compression.codec"))
+                .unwrap_or_else(|| engine_sql::orc_writer::DEFAULT_ORC_CODEC.to_owned());
             if !write.partitioning_columns.is_empty() {
                 query
-                    .write_orc_partitioned(path_obj, &write.partitioning_columns)
+                    .write_orc_partitioned(path_obj, &write.partitioning_columns, &codec)
                     .await?;
             } else {
-                let file_name = if mode == SaveMode::Append && exists {
-                    format!("part-{}.orc", uuid::Uuid::new_v4())
-                } else {
-                    "part-00000.orc".to_owned()
-                };
-                query
-                    .write_orc(&path_obj.join(file_name).to_string_lossy())
-                    .await?;
+                query.write_orc_dir(path_obj, &codec).await?;
             }
             let success_marker = path_obj.join("_SUCCESS");
             if !success_marker.exists() {
@@ -8833,6 +8912,7 @@ impl ConnectSession {
         let stratum_index = expressions.len();
         expressions.push(stratum_expression.alias("__spark_sample_by_stratum"));
         let projected = query.select(expressions)?;
+        let stratum_type = projected.arrow_schema().field(stratum_index).data_type().clone();
 
         let mut fraction_by_stratum = HashMap::<ScalarValue, f64>::new();
         for entry in fractions {
@@ -8845,7 +8925,10 @@ impl ConnectSession {
                     entry.fraction
                 )));
             }
-            fraction_by_stratum.insert(connect_literal_scalar(stratum)?, entry.fraction);
+            // Scala's Map[Any, Double] matches numbers across widths (1 == 1L).
+            let key = connect_literal_scalar(stratum)?;
+            let key = key.cast_to(&stratum_type).unwrap_or(key);
+            fraction_by_stratum.insert(key, entry.fraction);
         }
 
         let seed = seed.unwrap_or_else(|| rand::random::<i64>());
@@ -9644,11 +9727,36 @@ impl ConnectSession {
                     )));
                 }
                 let schema = schema.map(parse_spark_schema).transpose()?;
-                match file_selection::select_files(path, &lowered)
+                let query = match file_selection::select_files(path, &lowered)
                     .map_err(ConnectError::UnsupportedPlan)?
                 {
-                    None => Ok(self.sql.read_parquet_with_schema(path, schema).await?),
-                    Some(files) => self.read_selected_files("Parquet", files, schema).await,
+                    None => self.sql.read_parquet_with_schema(path, schema.clone()).await?,
+                    Some(files) => self.read_selected_files("Parquet", files, schema.clone()).await?,
+                };
+                // Spark's first task reads the largest file.
+                let largest = schema.as_ref().and_then(|_| {
+                    file_selection::list_files(path, &lowered)
+                        .ok()?
+                        .into_iter()
+                        .filter_map(|file| {
+                            let path = std::path::PathBuf::from(&file.path);
+                            Some((std::fs::metadata(&path).ok()?.len(), path))
+                        })
+                        .rev()
+                        .max_by_key(|(size, _)| *size)
+                });
+                let mismatch = schema.as_ref().zip(largest).and_then(|(schema, (_, file))| {
+                    engine_sql::parquet_user_schema::mismatch(&file, schema)
+                });
+                match mismatch {
+                    Some(message) => self
+                        .sql
+                        .read_table_provider(Arc::new(engine_sql::parquet_user_schema::FailingScan {
+                            schema: query.arrow_schema(),
+                            message,
+                        }))
+                        .map_err(ConnectError::Sql),
+                    None => Ok(query),
                 }
             }
             "avro" => {
@@ -10660,6 +10768,7 @@ impl ConnectSession {
             if self.restricted {
                 restricted_relation_ok(relation)?;
             }
+            check_dataframe_columns(relation)?;
             let cached = self
                 .cached_relations
                 .read()
@@ -10743,8 +10852,11 @@ impl ConnectSession {
                                 .with_row_count(Some(batch.num_rows())),
                         )
                     }).collect::<Result<Vec<_>, _>>()?;
+                    if schema.fields().is_empty() {
+                        return self.sql.read_batches(schema, vec![batches]).map_err(ConnectError::Sql);
+                    }
                     self.sql
-                        .read_batches(schema, vec![batches])
+                        .read_local_relation(schema, batches)
                         .map_err(ConnectError::Sql)
                 }
                 Some(proto::relation::RelType::CachedRemoteRelation(remote)) => {
@@ -11030,7 +11142,8 @@ impl ConnectSession {
                                 "deterministic Sample requires at least one sortable column".into(),
                             ));
                         }
-                        query.sort(order).map_err(ConnectError::Sql)?
+                        // Spark's randomSplit sorts each partition (a local sort).
+                        query.sort_within_partitions(order).map_err(ConnectError::Sql)?
                     } else {
                         query
                     };
@@ -11152,6 +11265,14 @@ impl ConnectSession {
                         let output_index = output_index.min(output_count.saturating_sub(1));
                         output_partitions[output_index].extend(partition);
                     }
+                    // One batch per partition: writers open a file per batch.
+                    let output_partitions = output_partitions
+                        .into_iter()
+                        .map(|batches| {
+                            datafusion::arrow::compute::concat_batches(&schema, &batches)
+                                .map(|batch| vec![batch])
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
                     self.sql
                         .read_batches(schema, output_partitions)
                         .map_err(ConnectError::Sql)
@@ -11271,6 +11392,7 @@ impl ConnectSession {
                             "Unpivot requires at least one value column".into(),
                         ));
                     }
+                    unpivot_common_type(&schema, &values)?;
                     // O `Expand` do Spark emite, para cada linha, todas as colunas de
                     // valor em ordem: ordena a união por (linha de entrada, coluna).
                     const ROW: &str = "__spark_rust_unpivot_row";
@@ -13018,6 +13140,9 @@ impl ConnectSession {
                             let mut pivot_aggregates = Vec::with_capacity(
                                 pivot_values.len().saturating_mul(aggregates.len()),
                             );
+                            // Spark's PivotFirst (atomic results): a cell with no
+                            // input rows is NULL, even for count.
+                            let mut cells: Vec<(String, Option<String>)> = Vec::new();
                             for value in pivot_values {
                                 let predicate = if value.is_null() {
                                     pivot_expression.clone().is_null()
@@ -13034,18 +13159,51 @@ impl ConnectSession {
                                     } else {
                                         value_name.clone()
                                     };
+                                    let atomic = datafusion::logical_expr::ExprSchemable::get_type(aggregate_expression, query.schema())
+                                        .is_ok_and(|data_type| !data_type.is_nested());
+                                    let index = cells.len();
+                                    let hidden = format!("__spark_pivot_cell_{index}");
                                     pivot_aggregates.push(
                                         add_pivot_filter(
                                             aggregate_expression.clone(),
                                             predicate.clone(),
                                         )?
-                                        .alias(name),
+                                        .alias(&hidden),
                                     );
+                                    let rows = atomic.then(|| format!("__spark_pivot_rows_{index}"));
+                                    if let Some(rows) = &rows {
+                                        pivot_aggregates.push(
+                                            add_pivot_filter(
+                                                datafusion::functions_aggregate::count::count(lit(1)),
+                                                predicate.clone(),
+                                            )?
+                                            .alias(rows),
+                                        );
+                                    }
+                                    cells.push((name, rows));
                                 }
                             }
-                            return query
+                            let group_count = groups.len();
+                            let aggregated = query
                                 .aggregate(groups, pivot_aggregates)
-                                .map_err(ConnectError::Sql);
+                                .map_err(ConnectError::Sql)?;
+                            let schema = aggregated.schema().clone();
+                            let mut projection = (0..group_count)
+                                .map(|index| Expr::Column(datafusion::common::Column::from(schema.qualified_field(index))))
+                                .collect::<Vec<_>>();
+                            for (index, (name, rows)) in cells.into_iter().enumerate() {
+                                let cell = col(format!("__spark_pivot_cell_{index}"));
+                                projection.push(
+                                    match rows {
+                                        Some(rows) => datafusion::logical_expr::when(col(rows).gt(lit(0_i64)), cell)
+                                            .end()
+                                            .map_err(ConnectError::Sql)?,
+                                        None => cell,
+                                    }
+                                    .alias(name),
+                                );
+                            }
+                            return aggregated.select(projection).map_err(ConnectError::Sql);
                         }
                     };
                     // O DataFusion qualifica as colunas antes de nomear (`count(t.age)`);
@@ -14711,6 +14869,108 @@ fn relation_without_outer_projects(mut relation: &proto::Relation) -> &proto::Re
     }
 }
 
+/// Spark resolves a DataFrame column (`df.col`) through its plan id: one
+/// that names no relation under the operator fails analysis.
+fn check_dataframe_columns(relation: &proto::Relation) -> Result<(), ConnectError> {
+    use proto::relation::RelType;
+    let (input, expressions): (_, Vec<&proto::Expression>) = match relation.rel_type.as_ref() {
+        Some(RelType::Project(node)) => (node.input.as_deref(), node.expressions.iter().collect()),
+        Some(RelType::Filter(node)) => (node.input.as_deref(), node.condition.iter().collect()),
+        Some(RelType::Sort(node)) => (
+            node.input.as_deref(),
+            node.order.iter().filter_map(|order| order.child.as_deref()).collect(),
+        ),
+        Some(RelType::Aggregate(node)) => (
+            node.input.as_deref(),
+            node.grouping_expressions.iter().chain(&node.aggregate_expressions).collect(),
+        ),
+        Some(RelType::WithColumns(node)) => (
+            node.input.as_deref(),
+            node.aliases.iter().filter_map(|alias| alias.expr.as_deref()).collect(),
+        ),
+        _ => return Ok(()),
+    };
+    let mut columns = Vec::new();
+    for expression in expressions {
+        dataframe_columns(expression, &mut columns);
+    }
+    if columns.is_empty() {
+        return Ok(());
+    }
+    let mut plan_ids = std::collections::HashSet::new();
+    if !input.is_some_and(|input| relation_plan_ids(input, &mut plan_ids)) {
+        return Ok(());
+    }
+    match columns.into_iter().find(|(plan_id, _)| !plan_ids.contains(plan_id)) {
+        Some((_, name)) => Err(ConnectError::UnsupportedPlan(format!(
+            "[CANNOT_RESOLVE_DATAFRAME_COLUMN] Cannot resolve dataframe column \"{name}\". It's probably because of illegal references like `df1.select(df2.col(\"a\"))`. SQLSTATE: 42704"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Plan-id-carrying attributes, outside subqueries and `outer()` references
+/// (those resolve against an enclosing plan).
+fn dataframe_columns(expression: &proto::Expression, out: &mut Vec<(i64, String)>) {
+    use proto::expression::ExprType;
+    let mut walk = |children: &mut dyn Iterator<Item = &proto::Expression>| {
+        for child in children {
+            dataframe_columns(child, out);
+        }
+    };
+    match expression.expr_type.as_ref() {
+        Some(ExprType::UnresolvedAttribute(attribute)) => {
+            if let Some(plan_id) = attribute.plan_id {
+                out.push((plan_id, attribute.unparsed_identifier.clone()));
+            }
+        }
+        Some(ExprType::UnresolvedFunction(function)) => walk(&mut function.arguments.iter()),
+        Some(ExprType::CallFunction(function)) => walk(&mut function.arguments.iter()),
+        Some(ExprType::Alias(alias)) => walk(&mut alias.expr.as_deref().into_iter()),
+        Some(ExprType::Cast(cast)) => walk(&mut cast.expr.as_deref().into_iter()),
+        Some(ExprType::SortOrder(order)) => walk(&mut order.child.as_deref().into_iter()),
+        Some(ExprType::UnresolvedExtractValue(extract)) => {
+            walk(&mut [extract.child.as_deref(), extract.extraction.as_deref()].into_iter().flatten())
+        }
+        _ => {}
+    }
+}
+
+/// Every plan id in a relation tree; false when it holds a relation kind
+/// this walk does not know (the caller then skips the check).
+fn relation_plan_ids(relation: &proto::Relation, out: &mut std::collections::HashSet<i64>) -> bool {
+    use proto::relation::RelType;
+    if let Some(plan_id) = relation.common.as_ref().and_then(|common| common.plan_id) {
+        out.insert(plan_id);
+    }
+    let inputs: Vec<Option<&proto::Relation>> = match relation.rel_type.as_ref() {
+        Some(RelType::Read(_) | RelType::Range(_) | RelType::LocalRelation(_)) => Vec::new(),
+        Some(RelType::Project(node)) => vec![node.input.as_deref()],
+        Some(RelType::Filter(node)) => vec![node.input.as_deref()],
+        Some(RelType::Sort(node)) => vec![node.input.as_deref()],
+        Some(RelType::Limit(node)) => vec![node.input.as_deref()],
+        Some(RelType::Offset(node)) => vec![node.input.as_deref()],
+        Some(RelType::Aggregate(node)) => vec![node.input.as_deref()],
+        Some(RelType::Sample(node)) => vec![node.input.as_deref()],
+        Some(RelType::Deduplicate(node)) => vec![node.input.as_deref()],
+        Some(RelType::SubqueryAlias(node)) => vec![node.input.as_deref()],
+        Some(RelType::Repartition(node)) => vec![node.input.as_deref()],
+        Some(RelType::RepartitionByExpression(node)) => vec![node.input.as_deref()],
+        Some(RelType::ToDf(node)) => vec![node.input.as_deref()],
+        Some(RelType::WithColumnsRenamed(node)) => vec![node.input.as_deref()],
+        Some(RelType::WithColumns(node)) => vec![node.input.as_deref()],
+        Some(RelType::Drop(node)) => vec![node.input.as_deref()],
+        Some(RelType::Tail(node)) => vec![node.input.as_deref()],
+        Some(RelType::Hint(node)) => vec![node.input.as_deref()],
+        Some(RelType::ToSchema(node)) => vec![node.input.as_deref()],
+        Some(RelType::WithWatermark(node)) => vec![node.input.as_deref()],
+        Some(RelType::Join(node)) => vec![node.left.as_deref(), node.right.as_deref()],
+        Some(RelType::SetOp(node)) => vec![node.left_input.as_deref(), node.right_input.as_deref()],
+        _ => return false,
+    };
+    inputs.into_iter().all(|input| input.is_some_and(|input| relation_plan_ids(input, out)))
+}
+
 fn expression_references_plan_id(expression: &proto::Expression, plan_id: i64) -> bool {
     use proto::expression::ExprType;
     match expression.expr_type.as_ref() {
@@ -15811,105 +16071,96 @@ async fn transpose_query(
         .get_spark_config("spark.sql.transposeMaxValues")
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(500);
-    let distinct_batches = query
-        .clone()
-        .select([col(&index_name)])?
-        .filter(col(&index_name).is_not_null())?
-        .distinct()?
-        .sort(vec![col(&index_name).sort(true, true)])?
-        .collect()
-        .await?;
-    let mut index_values = Vec::new();
-    for batch in distinct_batches {
-        for row in 0..batch.num_rows() {
-            if index_values.len() >= transpose_max_values {
+
+    // Spark's least common type of the value columns, folded left to right
+    // without promoting to string.
+    let mut value_type = ArrowDataType::Null;
+    for (_, _, data_type) in &value_columns {
+        let wider = match (&value_type, data_type) {
+            (ArrowDataType::Null, next) => Some(next.clone()),
+            (_, ArrowDataType::Null) => Some(value_type.clone()),
+            (current, next) if current == next => Some(next.clone()),
+            (current, next)
+                if (current.is_numeric() && next.is_numeric())
+                    || (matches!(current, ArrowDataType::Date32 | ArrowDataType::Timestamp(..))
+                        && matches!(next, ArrowDataType::Date32 | ArrowDataType::Timestamp(..))) =>
+            {
+                datafusion::logical_expr::type_coercion::binary::type_union_resolution(&[
+                    current.clone(),
+                    next.clone(),
+                ])
+            }
+            _ => None,
+        };
+        value_type = match wider {
+            Some(wider) => wider,
+            None => {
                 return Err(ConnectError::UnsupportedPlan(format!(
-                    "Transpose has more than spark.sql.transposeMaxValues={transpose_max_values} distinct index values"
+                    "[TRANSPOSE_NO_LEAST_COMMON_TYPE] Transpose requires non-index columns to share a least common type, but \"{}\" and \"{}\" do not. SQLSTATE: 42K09",
+                    spark_simple_string(&value_type)?.to_ascii_uppercase(),
+                    spark_simple_string(data_type)?.to_ascii_uppercase()
                 )));
             }
-            index_values.push(ScalarValue::try_from_array(batch.column(0), row)?);
-        }
-    }
-
-    let mut output_names = Vec::with_capacity(index_values.len());
-    let mut unique_names = std::collections::HashSet::new();
-    for value in &index_values {
-        let name = match value.cast_to(&ArrowDataType::Utf8)? {
-            ScalarValue::Utf8(Some(name))
-            | ScalarValue::LargeUtf8(Some(name))
-            | ScalarValue::Utf8View(Some(name)) => name,
-            other => other.to_string(),
         };
-        if !unique_names.insert(name.clone()) {
-            return Err(ConnectError::UnsupportedPlan(format!(
-                "Transpose index values produce duplicate output column name {name:?}"
-            )));
-        }
-        output_names.push(name);
     }
 
-    let value_type = if value_columns.is_empty() {
-        ArrowDataType::Null
-    } else {
-        let input_types = value_columns
-            .iter()
-            .map(|(_, _, data_type)| data_type.clone())
-            .collect::<Vec<_>>();
-        datafusion::logical_expr::type_coercion::binary::type_union_resolution(&input_types)
-            .ok_or_else(|| {
-                ConnectError::UnsupportedPlan(format!(
-                    "Transpose value columns have no common type: {:?}",
-                    input_types
-                ))
-            })?
-    };
-
+    // Every row with a non-null index becomes a column, ordered by the
+    // index (stable: equal values keep input order).
     let input_batches = query.collect().await?;
-    let mut value_maps = (0..value_columns.len())
-        .map(|_| HashMap::<ScalarValue, ScalarValue>::new())
-        .collect::<Vec<_>>();
+    let mut rows: Vec<(ScalarValue, Vec<ScalarValue>)> = Vec::new();
     for batch in &input_batches {
         for row in 0..batch.num_rows() {
             let index_value = ScalarValue::try_from_array(batch.column(index_position), row)?;
             if index_value.is_null() {
                 continue;
             }
-            for (value_position, (source_position, _, _)) in value_columns.iter().enumerate() {
-                let value = ScalarValue::try_from_array(batch.column(*source_position), row)?
-                    .cast_to(&value_type)?;
-                value_maps[value_position]
-                    .entry(index_value.clone())
-                    .or_insert(value);
+            if rows.len() >= transpose_max_values {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "[TRANSPOSE_EXCEED_ROW_LIMIT] Number of rows exceeds the allowed limit of {transpose_max_values} for TRANSPOSE. If this was intended, set spark.sql.transposeMaxValues to at least the current row count. SQLSTATE: 54006"
+                )));
             }
+            let values = value_columns
+                .iter()
+                .map(|(source_position, _, _)| {
+                    ScalarValue::try_from_array(batch.column(*source_position), row)?.cast_to(&value_type)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.push((index_value, values));
         }
     }
+    rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
-    let mut fields = Vec::with_capacity(output_names.len() + 1);
-    fields.push(Field::new("key", ArrowDataType::Utf8, false));
-    fields.extend(
-        output_names
-            .iter()
-            .map(|name| Field::new(name, value_type.clone(), true)),
-    );
+    let mut names = vec!["key".to_owned()];
+    for (index_value, _) in &rows {
+        names.push(match index_value.cast_to(&ArrowDataType::Utf8)? {
+            ScalarValue::Utf8(Some(name))
+            | ScalarValue::LargeUtf8(Some(name))
+            | ScalarValue::Utf8View(Some(name)) => name,
+            other => other.to_string(),
+        });
+    }
+    // Repeated index values repeat column names, as in Spark.
+    let fields = unique_names(&names)
+        .into_iter()
+        .enumerate()
+        .map(|(position, name)| match position {
+            0 => Field::new(name, ArrowDataType::Utf8, false),
+            _ => Field::new(name, value_type.clone(), true),
+        })
+        .collect::<Vec<_>>();
     let schema = Arc::new(Schema::new(fields));
-    let null_value = ScalarValue::try_new_null(&value_type)?;
     let mut columns = vec![Arc::new(StringArray::from(
         value_columns
             .iter()
             .map(|(_, name, _)| name.clone())
             .collect::<Vec<_>>(),
     )) as datafusion::arrow::array::ArrayRef];
-    for index_value in &index_values {
-        let values = value_maps
-            .iter()
-            .map(|value_map| {
-                value_map
-                    .get(index_value)
-                    .cloned()
-                    .unwrap_or_else(|| null_value.clone())
-            })
-            .collect::<Vec<_>>();
-        columns.push(ScalarValue::iter_to_array(values)?);
+    for (_, values) in rows {
+        columns.push(if values.is_empty() {
+            datafusion::arrow::array::new_empty_array(&value_type)
+        } else {
+            ScalarValue::iter_to_array(values)?
+        });
     }
     let batch = RecordBatch::try_new(schema.clone(), columns)?;
     sql.read_batch(batch).map_err(ConnectError::Sql)
@@ -17996,6 +18247,11 @@ fn sample_arrow_batches(
         let fraction = upper - lower;
         let mut poisson_gap = (with_replacement && fraction > 0.0 && fraction <= 0.4)
             .then(|| GapSamplingReplacement::new(fraction, &mut rng));
+        // Above the gap fraction Spark's PoissonSampler draws from
+        // commons-math's PoissonDistribution, reseeded per partition.
+        let mut poisson = (with_replacement && poisson_gap.is_none())
+            .then(|| commons_poisson::Poisson::new(fraction, partition_seed))
+            .flatten();
         let mut output_partition = Vec::with_capacity(batches.len());
         for batch in batches {
             let mut indices = Vec::new();
@@ -18003,6 +18259,10 @@ fn sample_arrow_batches(
                 let copies = if with_replacement {
                     if let Some(gap) = poisson_gap.as_mut() {
                         gap.sample(&mut rng)?
+                    } else if let Some(poisson) = poisson.as_mut() {
+                        poisson.sample()
+                    } else if fraction <= 0.0 {
+                        0
                     } else {
                         poisson_sample_count(&mut rng, fraction)?
                     }
@@ -21147,6 +21407,18 @@ mod restricted_sql_tests {
         ] {
             assert!(!restricted_sql_ok(denied), "{denied}");
         }
+    }
+
+    #[tokio::test]
+    async fn restricted_sessions_cannot_read_binary_file_paths() {
+        let dir = std::env::temp_dir().join(format!("spark-rust-restricted-bin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("secret"), "s").unwrap();
+        let session = super::ConnectSession::for_principal(None, true);
+        let query = format!("SELECT * FROM binaryFile.`{}`", dir.display());
+        let error = session.run_sql_unmapped(&query).await.err().expect("denied");
+        assert!(error.to_string().contains("INSUFFICIENT_PERMISSIONS"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

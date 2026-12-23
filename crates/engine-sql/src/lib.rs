@@ -54,7 +54,7 @@ mod mode;
 mod months_between_rule;
 mod null_predicates;
 mod orc_reader;
-mod orc_writer;
+pub mod orc_writer;
 mod overlay;
 mod pad;
 mod parse_url;
@@ -155,6 +155,8 @@ mod spark_interval_arithmetic;
 mod spark_interval_cast;
 mod ordered_limit;
 pub mod spark_partition_id;
+pub mod spark_local_scan;
+pub mod parquet_user_schema;
 mod spark_file_order;
 mod spark_interval_literal_rewrite;
 pub use spark_interval_literal_rewrite::SPARK_INTERVAL_TYPE_METADATA;
@@ -18263,6 +18265,7 @@ impl NativeSession {
                 .with_analyzer_rule(Arc::new(SparkArraysZipNamesRule))
                 .with_analyzer_rule(Arc::new(SparkGroupingIdRule))
                 .with_analyzer_rule(Arc::new(spark_partition_id::SparkPartitionIdRule))
+                .with_analyzer_rule(Arc::new(spark_local_scan::SparkLocalScanRule))
                 .with_analyzer_rule(Arc::new(trunc_null::TruncNullFormatRule))
                 .with_analyzer_rule(Arc::new(first_last_window::SparkFirstLastWindowNullsRule))
                 .with_analyzer_rule(Arc::new(window_rank_types::SparkWindowRankTypesRule))
@@ -20314,6 +20317,13 @@ impl NativeSession {
         partitions: Vec<Vec<RecordBatch>>,
     ) -> Result<NativeQuery> {
         let table = Arc::new(MemTable::try_new(schema, partitions)?);
+        self.context.read_table(table).map(NativeQuery)
+    }
+
+    /// Client-sent rows (a Connect `LocalRelation`), scanned in Spark's
+    /// `LocalTableScan` partitions (see [`spark_local_scan`]).
+    pub fn read_local_relation(&self, schema: SchemaRef, batches: Vec<RecordBatch>) -> Result<NativeQuery> {
+        let table = Arc::new(spark_local_scan::SparkLocalTable(MemTable::try_new(schema, vec![batches])?));
         self.context.read_table(table).map(NativeQuery)
     }
 
@@ -22522,6 +22532,31 @@ impl NativeQuery {
         Ok(batches)
     }
 
+    /// Local ORC write as Spark lays it out: one
+    /// `part-NNNNN-<job>-c000<codec>.orc` per non-empty partition (one file
+    /// when every partition is empty).
+    pub async fn write_orc_dir(&self, root: &std::path::Path, codec: &str) -> Result<()> {
+        let (_, extension) = orc_writer::orc_codec(codec)?;
+        let schema = self.arrow_schema();
+        let partitions = self.0.clone().collect_partitioned().await?;
+        let job = uuid_v4_string();
+        let mut written = false;
+        for (index, batches) in partitions.iter().enumerate() {
+            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            if rows == 0 && (written || index + 1 < partitions.len()) {
+                continue;
+            }
+            let file = root.join(format!("part-{index:05}-{job}-c000{extension}.orc"));
+            orc_writer::write_orc_file_with(&file.to_string_lossy(), schema.clone(), batches, codec)?;
+            written = true;
+        }
+        if !written {
+            let file = root.join(format!("part-00000-{job}-c000{extension}.orc"));
+            orc_writer::write_orc_file_with(&file.to_string_lossy(), schema, &[], codec)?;
+        }
+        Ok(())
+    }
+
     /// Local `partitionBy` ORC write: rows grouped by the partition values
     /// into `col=value/` directories (NULL as `__HIVE_DEFAULT_PARTITION__`),
     /// each holding one file without the partition columns.
@@ -22529,8 +22564,10 @@ impl NativeQuery {
         &self,
         root: &std::path::Path,
         partition_by: &[String],
+        codec: &str,
     ) -> Result<()> {
         use datafusion::arrow::array::{Array, AsArray, UInt32Array};
+        let (_, extension) = orc_writer::orc_codec(codec)?;
         let schema = self.arrow_schema();
         let batches = self.collect().await?;
         let key_indices = partition_by
@@ -22602,8 +22639,8 @@ impl NativeQuery {
             std::fs::create_dir_all(&dir).map_err(|e| {
                 DataFusionError::Execution(format!("cannot create {}: {e}", dir.display()))
             })?;
-            let file = dir.join(format!("part-00000-{job}.c000.orc"));
-            orc_writer::write_orc_file(&file.to_string_lossy(), data_schema.clone(), &batches)?;
+            let file = dir.join(format!("part-00000-{job}.c000{extension}.orc"));
+            orc_writer::write_orc_file_with(&file.to_string_lossy(), data_schema.clone(), &batches, codec)?;
         }
         Ok(())
     }
