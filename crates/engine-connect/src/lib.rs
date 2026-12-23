@@ -5935,6 +5935,9 @@ impl ConnectSession {
             .map(|entry| entry.path())
             .collect::<Vec<_>>();
         files.sort();
+        // Per-file readers each keep their result in memory: same limit
+        // as the DataFrame path's input_file rewrite.
+        input_file::check_total_bytes(files.iter().filter_map(|file| std::fs::metadata(file).ok()).map(|meta| meta.len()).sum())?;
         let mut result: Option<NativeQuery> = None;
         for file in files {
             let read = self.read_data_source(provider, &file.to_string_lossy(), options, schema).await?;
@@ -6006,9 +6009,18 @@ impl ConnectSession {
                 );
             }
         } else {
-            for (leaf, values) in
-                catalog::partition_leaves(&table.location, &table.partition_columns)?
-            {
+            let leaves = catalog::partition_leaves(&table.location, &table.partition_columns)?;
+            if tag {
+                let bytes = leaves
+                    .iter()
+                    .flat_map(|(leaf, _)| std::fs::read_dir(leaf).into_iter().flatten().flatten())
+                    .filter_map(|entry| entry.metadata().ok())
+                    .filter(|meta| meta.is_file())
+                    .map(|meta| meta.len())
+                    .sum();
+                input_file::check_total_bytes(bytes)?;
+            }
+            for (leaf, values) in leaves {
                 if !catalog::has_data_files(&leaf) {
                     continue;
                 }
@@ -6204,8 +6216,6 @@ impl ConnectSession {
         }
         // Local file tables the file-table read cannot take (CSV, options,
         // partitions, buckets) read file by file into a tagged view.
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static TAGGED_TABLE: AtomicUsize = AtomicUsize::new(0);
         let mut views = HashMap::new();
         let referenced = std::sync::Mutex::new(Vec::new());
         let _ = self.catalog_tables_as_files_with(query, &HashMap::new(), |source| {
@@ -6239,7 +6249,14 @@ impl ConnectSession {
                     }
                 }
             };
-            let view = format!("__spark_tagged_table_{}", TAGGED_TABLE.fetch_add(1, Ordering::Relaxed));
+            // One name per table: each query replaces its registration (a
+            // temp view's rewritten body may still read it), none pile up.
+            let view = {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                key.hash(&mut hasher);
+                format!("__spark_tagged_table_{:016x}", hasher.finish())
+            };
             self.sql.register_view(&view, &read, true)?;
             views.insert(key, view);
         }

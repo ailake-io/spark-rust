@@ -342,18 +342,7 @@ pub(crate) async fn rewrite(
             });
         }
     }
-    // Per-file readers each keep their result in memory: hold the whole
-    // read to the native reader's limit.
-    let max_bytes: u64 = std::env::var("SPARK_RUST_NATIVE_CSV_MAX_BYTES")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(2 * 1024 * 1024 * 1024);
-    if total_bytes > max_bytes {
-        return Err(ConnectError::UnsupportedPlan(format!(
-            "input_file_name()/_metadata read more than {max_bytes} bytes of files; \
-             raise SPARK_RUST_NATIVE_CSV_MAX_BYTES to allow it"
-        )));
-    }
+    check_total_bytes(total_bytes)?;
     let Some(mut union) = balanced_union(branches) else {
         return Ok(None);
     };
@@ -487,4 +476,20 @@ mod tests {
         let union = balanced_union(leaves).unwrap();
         assert!(matches!(union.rel_type, Some(RelType::SetOp(_))));
     }
+}
+
+/// Per-file readers each keep their result in memory: hold the whole
+/// read to the native reader's limit.
+pub(crate) fn check_total_bytes(total_bytes: u64) -> Result<(), ConnectError> {
+    let max_bytes: u64 = std::env::var("SPARK_RUST_NATIVE_CSV_MAX_BYTES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(2 * 1024 * 1024 * 1024);
+    if total_bytes > max_bytes {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "input_file_name()/_metadata read more than {max_bytes} bytes of files; \
+             raise SPARK_RUST_NATIVE_CSV_MAX_BYTES to allow it"
+        )));
+    }
+    Ok(())
 }
