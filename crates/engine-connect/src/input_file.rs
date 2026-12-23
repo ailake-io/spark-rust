@@ -15,7 +15,7 @@ use proto::expression::ExprType;
 use proto::relation::RelType;
 
 use engine_sql::spark_input_file::{FILE, LENGTH, METADATA, START, uri_path};
-const FILE_FORMATS: &[&str] = &["json", "csv", "parquet", "orc", "text", "avro", "xml"];
+pub(crate) const FILE_FORMATS: &[&str] = &["json", "csv", "parquet", "orc", "text", "avro", "xml"];
 
 /// The hidden column replacing `expression`, if it is one of ours.
 fn replacement(expression: &proto::Expression) -> Option<String> {
@@ -176,7 +176,7 @@ fn file_read(relation: &mut proto::Relation) -> Option<&mut proto::read::DataSou
                 ..
             }) if source.format.as_deref().is_some_and(|format| {
                 FILE_FORMATS.contains(&format.to_ascii_lowercase().as_str())
-            }) && source.paths.iter().all(|path| !engine_sql::is_object_store_path(path)) =>
+            }) =>
             {
                 Some(source)
             }
@@ -274,38 +274,55 @@ pub(crate) async fn rewrite(
     let mut branches = Vec::new();
     let mut total_bytes = 0u64;
     for path in &source.paths {
-        let files = crate::file_selection::list_files(path, &options)
-            .map_err(ConnectError::UnsupportedPlan)?;
-        let local = path.strip_prefix("file://").or_else(|| path.strip_prefix("file:")).unwrap_or(path);
-        let base = std::path::Path::new(local).is_dir().then(|| local.to_owned());
-        for file in files {
-            let meta = std::fs::metadata(&file.path)
-                .map_err(|error| ConnectError::UnsupportedPlan(format!("{}: {error}", file.path)))?;
-            let absolute = std::path::absolute(&file.path)
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| file.path.clone());
-            let size = meta.len() as i64;
-            total_bytes += meta.len();
-            let modified = meta
-                .modified()
-                .ok()
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |duration| duration.as_micros() as i64);
+        // (path to read, file_path / input_file_name, size, modified µs)
+        let mut files: Vec<(String, String, String, i64, i64)> = Vec::new();
+        let base;
+        if engine_sql::is_object_store_path(path) {
+            for (file, size, modified) in session.sql.object_store_files(path).await? {
+                // Spark shows the object URI as given (`s3a://bucket/key`).
+                files.push((file.clone(), file.clone(), file, size as i64, modified));
+            }
+            // ponytail: partition directories need basePath, which object
+            // storage reads lack; those keep the empty name for now.
+            let root = path.trim_end_matches('/');
+            if files.iter().any(|(file, ..)| file.strip_prefix(root).is_some_and(|rest| rest.contains('='))) {
+                return Ok(None);
+            }
+            base = None;
+        } else {
+            let local = path.strip_prefix("file://").or_else(|| path.strip_prefix("file:")).unwrap_or(path);
+            base = std::path::Path::new(local).is_dir().then(|| local.to_owned());
+            for file in crate::file_selection::list_files(path, &options).map_err(ConnectError::UnsupportedPlan)? {
+                let meta = std::fs::metadata(&file.path)
+                    .map_err(|error| ConnectError::UnsupportedPlan(format!("{}: {error}", file.path)))?;
+                let absolute = std::path::absolute(&file.path)
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| file.path.clone());
+                let uri = uri_path(&absolute);
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |duration| duration.as_micros() as i64);
+                files.push((file.path, format!("file:{uri}"), format!("file://{uri}"), meta.len() as i64, modified));
+            }
+        }
+        for (file, file_path, file_uri, size, modified) in files {
+            total_bytes += size as u64;
             let mut branch = input.clone();
             branch.common = None;
             let Some(read) = file_read(&mut branch) else {
                 return Ok(None);
             };
-            read.paths = vec![file.path.clone()];
+            read.paths = vec![file];
             read.schema = Some(ddl.clone());
             if let Some(base) = &base {
                 read.options.entry("basePath".into()).or_insert_with(|| base.clone());
             }
-            let uri = uri_path(&absolute);
-            let file_name = absolute.rsplit('/').next().unwrap_or_default().to_owned();
+            let file_name = file_path.rsplit('/').next().unwrap_or_default().to_owned();
             let mut fields = Vec::new();
             for (name, value) in [
-                ("file_path", literal(LiteralType::String(format!("file:{uri}")))),
+                ("file_path", literal(LiteralType::String(file_path))),
                 ("file_name", literal(LiteralType::String(file_name))),
                 ("file_size", literal(LiteralType::Long(size))),
                 ("file_block_start", literal(LiteralType::Long(0))),
@@ -333,7 +350,7 @@ pub(crate) async fn rewrite(
                 rel_type: Some(RelType::WithColumns(Box::new(proto::WithColumns {
                     input: Some(Box::new(branch)),
                     aliases: vec![
-                        tag(FILE, literal(LiteralType::String(format!("file://{uri}")))),
+                        tag(FILE, literal(LiteralType::String(file_uri))),
                         tag(START, literal(LiteralType::Long(0))),
                         tag(LENGTH, literal(LiteralType::Long(size))),
                         tag(METADATA, metadata),

@@ -147,8 +147,31 @@ pub(crate) fn rewrite_statements(statements: &mut [Statement], tagged: &[String]
             ControlFlow::Continue(())
         }
     }
+    // `_metadata` and its fields keep Spark's names (`file_size`) once
+    // they read the hidden column.
+    struct Names;
+    impl VisitorMut for Names {
+        type Break = ();
+        fn pre_visit_select(&mut self, select: &mut sqlparser::ast::Select) -> ControlFlow<()> {
+            for item in &mut select.projection {
+                let SelectItem::UnnamedExpr(expr) = item else { continue };
+                let parts: Vec<&Ident> = match &*expr {
+                    Expr::Identifier(ident) => vec![ident],
+                    Expr::CompoundIdentifier(parts) => parts.iter().collect(),
+                    _ => continue,
+                };
+                if !parts.iter().any(|part| part.value.eq_ignore_ascii_case("_metadata")) {
+                    continue;
+                }
+                let alias = Ident::with_quote('`', parts[parts.len() - 1].value.clone());
+                *item = SelectItem::ExprWithAlias { expr: expr.clone(), alias };
+            }
+            ControlFlow::Continue(())
+        }
+    }
     let mut expressions = Expressions(false);
     for statement in statements.iter_mut() {
+        let _ = statement.visit(&mut Names);
         let _ = statement.visit(&mut expressions);
         let _ = statement.visit(&mut Stars(tagged));
     }
@@ -203,7 +226,9 @@ pub fn read_tables_as_files(
                 }
                 if let Some((format, path)) = (self.0)(&parts) {
                     if format.is_empty() {
-                        if alias.is_none() {
+                        // `format.\`path\`` has no name to keep.
+                        let path_read = parts.len() == 2 && parts[1].contains(['/', ':']);
+                        if alias.is_none() && !path_read {
                             *alias = Some(sqlparser::ast::TableAlias {
                                 explicit: true,
                                 name: Ident::new(parts.last().cloned().unwrap_or_default()),

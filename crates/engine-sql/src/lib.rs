@@ -122,7 +122,7 @@ pub use spark_nondeterministic::{
 };
 mod spark_object_store;
 pub use spark_names::{
-    parse_spark_sql, spark_duplicate_name, spark_expression_name, spark_output_name, spark_output_schema,
+    name_select_items as spark_name_select_items, parse_spark_sql, spark_duplicate_name, spark_expression_name, spark_output_name, spark_output_schema,
 };
 pub use spark_object_store::{SparkObjectStoreRegistry, is_object_store_path, spark_runtime_env};
 mod spark_clock_rewrite;
@@ -20110,6 +20110,12 @@ impl NativeSession {
         }
         let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(lines))])?;
         self.read_batches(schema, vec![vec![batch]])
+    }
+
+    /// Visible objects at or below an object-storage `path`, with size and
+    /// last-modified time (µs since the epoch).
+    pub async fn object_store_files(&self, path: &str) -> Result<Vec<(String, u64, i64)>> {
+        spark_object_store::list_file_metas(&self.context.runtime_env(), path).await
     }
 
     /// Visible data files at or below `path` (local directory or object

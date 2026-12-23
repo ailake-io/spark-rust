@@ -6226,15 +6226,37 @@ impl ConnectSession {
         let referenced = referenced.into_inner().unwrap_or_default();
         for source in referenced {
             let key = match &source {
-                Ok(table) => (table.database.clone(), table.name.clone()),
-                Err(view) => (String::new(), view.clone()),
+                TaggedSource::Table(table) => (table.database.clone(), table.name.clone()),
+                TaggedSource::View(view) => (String::new(), view.clone()),
+                TaggedSource::Path(format, path) => (format!("{format}."), path.clone()),
             };
             if views.contains_key(&key) {
                 continue;
             }
             let read = match source {
-                Ok(table) => self.read_catalog_table_with(&table, true).await?,
-                Err(view) => {
+                TaggedSource::Table(table) if catalog::is_remote(&table.location) => {
+                    // Object storage: the DataFrame path's per-file rewrite.
+                    let declared = !table.schema_ddl.trim().is_empty();
+                    let relation = data_source_relation(
+                        &table.provider,
+                        &table.location.to_string_lossy(),
+                        table.options.iter().filter(|(key, _)| !key.eq_ignore_ascii_case("path")),
+                        declared.then(|| table.schema_ddl.clone()),
+                    );
+                    match self.tagged_view_read(relation).await? {
+                        Some(read) => read,
+                        None => continue,
+                    }
+                }
+                TaggedSource::Path(format, path) => {
+                    let relation = data_source_relation(&format, &path, std::iter::empty(), None);
+                    match self.tagged_view_read(relation).await? {
+                        Some(read) => read,
+                        None => continue,
+                    }
+                }
+                TaggedSource::Table(table) => self.read_catalog_table_with(&table, true).await?,
+                TaggedSource::View(view) => {
                     let Some(relation) = self
                         .file_view_relations
                         .lock()
@@ -6319,7 +6341,7 @@ impl ConnectSession {
         &self,
         query: &str,
         views: &HashMap<(String, String), String>,
-        other: impl Fn(Result<catalog::CatalogTable, String>),
+        other: impl Fn(TaggedSource),
     ) -> Result<Option<String>, ConnectError> {
         let Some(current) = self.current_database().ok() else {
             return Ok(None);
@@ -6336,6 +6358,9 @@ impl ConnectSession {
             .lock()
             .map(|views| views.keys().cloned().collect::<std::collections::HashSet<_>>())
             .unwrap_or_default();
+        // Spark's output names from the query as written, before the rewrite.
+        let named = engine_sql::spark_name_select_items(query);
+        let query = named.as_deref().unwrap_or(query);
         engine_sql::spark_input_file::read_tables_as_files(query, |parts| {
             let (database, name) = match parts {
                 [name] if temp_views.contains(&name.to_lowercase()) => {
@@ -6347,11 +6372,24 @@ impl ConnectSession {
                         return Some((String::new(), view.clone()));
                     }
                     if !metadata && relation_views.contains(&key) {
-                        other(Err(key));
+                        other(TaggedSource::View(key));
                     }
                     return None;
                 }
                 [name] => (current.clone(), name),
+                [format, path]
+                    if engine_sql::is_object_store_path(path)
+                        && input_file::FILE_FORMATS.contains(&format.to_ascii_lowercase().as_str()) =>
+                {
+                    let format = format.to_ascii_lowercase();
+                    if let Some(view) = views.get(&(format!("{format}."), path.clone())) {
+                        return Some((String::new(), view.clone()));
+                    }
+                    if !metadata {
+                        other(TaggedSource::Path(format, path.clone()));
+                    }
+                    return None;
+                }
                 [database, name] => (database.clone(), name),
                 [catalog, database, name] if catalog.eq_ignore_ascii_case("spark_catalog") => {
                     (database.clone(), name)
@@ -6375,11 +6413,11 @@ impl ConnectSession {
             if let Some(view) = views.get(&(table.database.clone(), table.name.clone())) {
                 return Some((String::new(), view.clone()));
             }
-            let local_files = matches!(format.as_str(), "json" | "parquet" | "orc" | "text" | "csv" | "avro" | "xml")
-                && !catalog::is_remote(&table.location)
-                && table.location.exists();
-            if local_files {
-                other(Ok(table));
+            let files = matches!(format.as_str(), "json" | "parquet" | "orc" | "text" | "csv" | "avro" | "xml")
+                && (catalog::is_remote(&table.location) || table.location.exists());
+            // A view hides `_metadata`; remote reads take `input_file_*()` only.
+            if files && !(metadata && catalog::is_remote(&table.location)) {
+                other(TaggedSource::Table(table));
             }
             None
         })
@@ -16862,6 +16900,18 @@ fn csv_writer_options(
         "quoteall",
         "compression",
         "codec",
+        // Read-side or table options a write ignores, as Spark does (a
+        // `LOCATION` table keeps `path`).
+        "path",
+        "inferschema",
+        "mode",
+        "multiline",
+        "enforceschema",
+        "samplingratio",
+        "columnnameofcorruptrecord",
+        "pathglobfilter",
+        "recursivefilelookup",
+        "basepath",
     ];
     let mut normalized = HashMap::with_capacity(options.len());
     for (name, value) in options {
@@ -17043,6 +17093,38 @@ fn validate_json_options(options: &HashMap<String, &str>) -> Result<(), ConnectE
         )));
     }
     Ok(())
+}
+
+/// A SQL relation `input_file_*()` reads through a per-file tagged view.
+enum TaggedSource {
+    Table(catalog::CatalogTable),
+    /// A temp view of a file read.
+    View(String),
+    /// `format.\`object-storage path\``.
+    Path(String, String),
+}
+
+/// A batch `DataSource` read of `path`.
+fn data_source_relation<'a>(
+    format: &str,
+    path: &str,
+    options: impl Iterator<Item = (&'a String, &'a String)>,
+    schema: Option<String>,
+) -> proto::Relation {
+    proto::Relation {
+        common: None,
+        rel_type: Some(proto::relation::RelType::Read(proto::Read {
+            is_streaming: false,
+            read_type: Some(proto::read::ReadType::DataSource(proto::read::DataSource {
+                format: Some(format.to_owned()),
+                schema,
+                options: options.map(|(key, value)| (key.clone(), value.clone())).collect(),
+                paths: vec![path.to_owned()],
+                predicates: Vec::new(),
+                ..Default::default()
+            })),
+        })),
+    }
 }
 
 fn escape_regex(value: &str) -> String {

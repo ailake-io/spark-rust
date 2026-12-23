@@ -80,7 +80,7 @@ pub fn spark_output_schema(
     ))
 }
 
-pub(crate) fn name_select_items(sql: &str) -> Option<String> {
+pub fn name_select_items(sql: &str) -> Option<String> {
     let mut statements = Parser::parse_sql(&crate::spark_dialect::SparkDialect, sql).ok()?;
     if !statements
         .iter()

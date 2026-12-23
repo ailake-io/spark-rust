@@ -698,9 +698,20 @@ pub(crate) async fn child_prefixes(runtime: &RuntimeEnv, path: &str) -> Result<V
 /// when it names one object), as full URLs. Names starting with `_` or `.`
 /// at any level below the path are skipped, as Spark does.
 pub(crate) async fn list_files(runtime: &RuntimeEnv, path: &str) -> Result<Vec<String>> {
+    Ok(list_file_metas(runtime, path).await?.into_iter().map(|(file, _, _)| file).collect())
+}
+
+/// [`list_files`] with each object's size and last-modified time (µs).
+pub(crate) async fn list_file_metas(runtime: &RuntimeEnv, path: &str) -> Result<Vec<(String, u64, i64)>> {
     use futures::TryStreamExt;
+    let meta = |meta: &object_store::ObjectMeta| (meta.size as u64, meta.last_modified.timestamp_micros());
     if is_object(runtime, path).await? {
-        return Ok(vec![path.to_string()]);
+        let (store, key) = resolve(runtime, path)?;
+        let object = object_store::ObjectStoreExt::head(store.as_ref(), &key)
+            .await
+            .map_err(store_error)?;
+        let (size, modified) = meta(&object);
+        return Ok(vec![(path.to_string(), size, modified)]);
     }
     let (store, key) = resolve(runtime, path.trim_end_matches('/'))?;
     let url = Url::parse(path)
@@ -712,7 +723,7 @@ pub(crate) async fn list_files(runtime: &RuntimeEnv, path: &str) -> Result<Vec<S
         .try_collect()
         .await
         .map_err(store_error)?;
-    let mut files: Vec<String> = objects
+    let mut files: Vec<(String, u64, i64)> = objects
         .into_iter()
         .filter(|meta| {
             let relative = meta
@@ -724,7 +735,10 @@ pub(crate) async fn list_files(runtime: &RuntimeEnv, path: &str) -> Result<Vec<S
                 .split('/')
                 .any(|part| part.starts_with('_') || part.starts_with('.'))
         })
-        .map(|meta| format!("{root}/{}", meta.location))
+        .map(|object| {
+            let (size, modified) = meta(&object);
+            (format!("{root}/{}", object.location), size, modified)
+        })
         .collect();
     files.sort();
     Ok(files)
