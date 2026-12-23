@@ -21122,12 +21122,20 @@ impl NativeSession {
     }
 
     pub async fn sql(&self, query: &str) -> Result<NativeQuery> {
-        let result = if self.escaped_string_literals.load(Ordering::Relaxed) {
-            let verbatim = escaped_literals::verbatim_string_literals(query);
-            self.sql_text(&verbatim).await
-        } else {
-            self.sql_text(query).await
-        };
+        let verbatim = self
+            .escaped_string_literals
+            .load(Ordering::Relaxed)
+            .then(|| escaped_literals::verbatim_string_literals(query));
+        let query = verbatim.as_deref().unwrap_or(query);
+        // Literals take their final values once, here: every later parse
+        // (and the SQL the LATERAL fallback generates) reads this text.
+        let normalized = spark_string_literals::normalize_string_literals(query);
+        self.sql_normalized_with_lateral(normalized.as_deref().unwrap_or(query)).await
+    }
+
+    /// [`Self::sql`] for text whose literals are already normalized.
+    async fn sql_normalized_with_lateral(&self, query: &str) -> Result<NativeQuery> {
+        let result = self.sql_normalized(query).await;
         if !query.to_ascii_lowercase().contains("lateral") {
             return result;
         }
@@ -21168,7 +21176,7 @@ impl NativeSession {
         let Some(lateral) = spark_lateral::split(query) else {
             return Ok(None);
         };
-        let left = self.sql(&lateral.left_sql).await?;
+        let left = Box::pin(self.sql_normalized_with_lateral(&lateral.left_sql)).await?;
         // Each left column with its relation's alias (an earlier lateral's
         // row ids left out), stored under generated names.
         let mut left_columns: Vec<spark_lateral::LeftColumn> = Vec::new();
@@ -21189,8 +21197,25 @@ impl NativeSession {
             left_columns.push((alias, field.name().clone()));
             kept.push(index);
         }
+        let too_big = || {
+            DataFusionError::Plan(format!(
+                "correlated LATERAL subquery supports at most {MAX_ROWS} rows and {MAX_BYTES} bytes per side"
+            ))
+        };
+        // The caps hold while the left side is read, not after.
         let left_full_schema = left.arrow_schema();
-        let left_batches = left.collect().await?;
+        let mut left_stream = left.0.execute_stream().await?;
+        let mut left_batches = Vec::new();
+        let (mut left_rows, mut left_bytes) = (0_usize, 0_usize);
+        while let Some(batch) = futures::StreamExt::next(&mut left_stream).await {
+            let batch = batch?;
+            left_rows = left_rows.saturating_add(batch.num_rows());
+            left_bytes = left_bytes.saturating_add(batch.get_array_memory_size());
+            if left_rows > MAX_ROWS || left_bytes > MAX_BYTES {
+                return Err(too_big());
+            }
+            left_batches.push(batch);
+        }
         let left_batch =
             datafusion::arrow::compute::concat_batches(&left_full_schema, &left_batches)?;
         let left_batch = RecordBatch::try_new(
@@ -21204,14 +21229,6 @@ impl NativeSession {
             )),
             kept.iter().map(|&index| Arc::clone(left_batch.column(index))).collect(),
         )?;
-        let too_big = || {
-            DataFusionError::Plan(format!(
-                "correlated LATERAL subquery supports at most {MAX_ROWS} rows and {MAX_BYTES} bytes per side"
-            ))
-        };
-        if left_batch.num_rows() > MAX_ROWS {
-            return Err(too_big());
-        }
         let with_row_id = |batch: &RecordBatch, ids: UInt32Array| -> Result<RecordBatch> {
             let mut fields: Vec<_> = batch.schema().fields().iter().cloned().collect();
             fields.push(Arc::new(Field::new(spark_lateral::ROW_ID, DataType::UInt32, false)));
@@ -21249,7 +21266,7 @@ impl NativeSession {
                             "correlated LATERAL subquery supports at most {MAX_BINDINGS} distinct outer values per query"
                         )));
                     }
-                    let planned = Box::pin(self.sql(&bound)).await?;
+                    let planned = Box::pin(self.sql_normalized_with_lateral(&bound)).await?;
                     right_schema.get_or_insert_with(|| planned.arrow_schema());
                     let batches = planned.collect().await?;
                     cache.insert(key.clone(), batches);
@@ -21278,7 +21295,7 @@ impl NativeSession {
                 .register_batch(&right_name, with_row_id(&right_batch, UInt32Array::from(row_ids))?)?;
         let names = |schema: &SchemaRef| schema.fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>();
             match lateral.rewrite(&left_name, &right_name, &left_columns, &names(&right_schema)) {
-                Some(rewritten) => Box::pin(self.sql(&rewritten)).await.map(Some),
+                Some(rewritten) => Box::pin(self.sql_normalized_with_lateral(&rewritten)).await.map(Some),
                 None => Ok(None),
             }
         }
@@ -21290,15 +21307,20 @@ impl NativeSession {
     }
 
     async fn sql_text(&self, query: &str) -> Result<NativeQuery> {
+        let normalized = spark_string_literals::normalize_string_literals(query);
+        self.sql_normalized(normalized.as_deref().unwrap_or(query)).await
+    }
+
+    /// Plans text whose string literals hold their final values (see
+    /// [`spark_string_literals`]); never normalizes again.
+    async fn sql_normalized(&self, query: &str) -> Result<NativeQuery> {
         // Mantém DDL, DML e comandos de sessão habilitados como no uso normal
         // do Spark SQL. O parser/executor DataFusion ainda limita quais
         // comandos Spark específicos estão implementados nativamente.
-        let normalized = spark_string_literals::normalize_string_literals(query);
-        let query = normalized.as_deref().unwrap_or(query);
         if let Some(sources) = spark_pivot::pivot_sources(query) {
             let mut columns = Vec::with_capacity(sources.len());
             for source in sources {
-                let planned = Box::pin(self.sql_text(&format!("SELECT * FROM {source}"))).await?;
+                let planned = Box::pin(self.sql_normalized(&format!("SELECT * FROM {source}"))).await?;
                 columns.push(
                     planned
                         .schema()
@@ -21309,7 +21331,7 @@ impl NativeSession {
                 );
             }
             if let Some(rewritten) = spark_pivot::rewrite_pivots(query, &columns) {
-                return Box::pin(self.sql_text(&rewritten)).await;
+                return Box::pin(self.sql_normalized(&rewritten)).await;
             }
         }
         // Spark's output names, from the query as written.

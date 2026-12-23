@@ -18,15 +18,15 @@ Conferido no código do HEAD `ccee8a5` e com probes contra o Spark 4.3.0 de refe
 | --- | --- | --- |
 | P3 | Streaming: restos | `session_window` e agregações não decomponíveis (`collect_list`, `first`…) ainda guardam as linhas de entrada até a sessão/janela fechar (resultado igual, estado maior); Scala `foreach`/`foreachBatch` (plugin JVM); `explain()` do streaming mostra só o cabeçalho do plano; `exceptAll` stream-static em update; `input_file_name()`/`_metadata` em SQL (`json.`+"`path`"+`, tabelas, views). |
 | P3 | Join USING: `y.*` depois de outra operação | `y.*` de outer join USING traz a chave oculta do lado só quando vem logo após o join (com `filter`/`withColumn` no meio, a chave daquele lado não volta). |
-| P3 | Sink de arquivo do streaming: leitura | O leitor do spark-rust lista todos os arquivos visíveis da pasta; o Spark lê só os listados em `_spark_metadata` (diferença só com arquivos órfãos de uma escrita interrompida, que o spark-rust já sobrescreve no replay). |
+| P3 | Sink de arquivo do streaming: leitura (resto) | json/csv/parquet/xml pelo Connect leem só os arquivos do `_spark_metadata`; text/orc/avro e leituras via SQL `format.\`path\`` ainda listam todos os arquivos visíveis. |
 | P2 | Python distribuído | `mapInPandas`/`mapInArrow`/`applyInPandas`/RDD Python rodam em subprocesso no servidor Connect, não nos workers. |
 | P2 | ML | 40 `collect().await` em `ml_command.rs`: treino e parte dos transforms coletam no driver. 163 registros `partial_native_rust`. |
 | P2 | GraphX | Só execução local. |
 | P2 | RDD | Sem `collectWithJobGroup`, `getResourceProfile`, `withResources`; `barrier` só local; 14 auditorias pendentes e 12 com semântica não verificada (Codex na frente RDD). |
 | P3 | Lateral correlacionado: limites | Até 10 mil valores distintos do lado de fora e 10 milhões de linhas por lado por query (DataFrame e SQL); nome solto que existe em duas relações da esquerda volta ao erro do DataFusion. |
-| P3 | JPEG YCCK | Diferença de pixels com tolerância. |
 | P3 | `input_file_name()` em SQL: fontes restantes | Tabela de catálogo/temp view CSV, particionada, com opções ou em object storage devolve vazio em SQL (pelo DataFrame funciona). |
 | Plugin JVM (fica para o fim) | Hadoop/Scala | `saveAsHadoopFile`/`saveAsHadoopDataset` e demais `saveAsHadoop*`; invocar função de `CREATE FUNCTION ... AS 'classe'` (precisa de bridge e tipo de retorno); `CREATE TEMPORARY FUNCTION` com classe; listeners/callbacks Scala. |
+| Dependente da JVM | JPEG YCCK | O Spark lê pelo ImageIO do JDK, que converte YCCK/CMYK com a gestão de cor do próprio JDK; a decodificação nativa fica a poucos níveis por canal (mediana 1–4) e igualdade exata exigiria reproduzir essa conversão do JDK. |
 
 ## Inventários (`compat/spark-4.3.0/*.csv`)
 
@@ -112,6 +112,8 @@ Conferido com probes contra o Spark 4.3.0:
 - Codecs de texto: CSV/JSON/text leem e gravam `gzip`, `bzip2`, `deflate`, `lz4`, `snappy` (os três últimos no formato de blocos do Hadoop; arquivos cruzados Spark↔spark-rust conferidos), local e S3; `zstd` recusado com a mesma mensagem do Spark. Antes CSV/JSON comprimidos não eram lidos e o text só gravava gzip.
 - `text` grava `part-00000-<uuid>-c000.txt[.codec]` e cria diretórios pais.
 - LATERAL SQL: valores de fora entram como subquery escalar sobre a tabela da esquerda (nada de valor no texto SQL); limites de 10 milhões de linhas e 1 GiB por lado.
+- Literais de string que, depois de resolvidos, têm barra antes de aspa ou duas aspas seguidas (`'\\'''`, `'a''''b'`) e identificadores com crase dupla voltam iguais quando o SQL é reimpresso da AST (patch em `vendor/sqlparser`); antes davam erro de sintaxe ou valor trocado. O fallback de LATERAL lê o texto já normalizado e não normaliza de novo; o lado esquerdo é lido com os limites aplicados durante a leitura.
+- Leitura de pasta escrita pelo sink de arquivo do streaming (json/csv/parquet/xml pelo Connect) lê só os arquivos listados no `_spark_metadata` (última compactação e lotes seguintes), como o Spark: arquivos de um lote interrompido ficam de fora.
 - `LATERAL` encadeado no mesmo FROM (o segundo lendo o primeiro, até três testados) e lado esquerdo com várias tabelas (`t JOIN u ON ..., LATERAL (...)`, `t, u, LATERAL (...)`), com `*`, `A.*` e `X.*`, como o Spark.
 - Join USING outer (`full`/`left`/`right`): `x.*`/`y.*` trazem a chave própria daquele lado (nula quando sem par), como o Spark. `select('*')` de join com nomes repetidos (`v` dos dois lados) e a mesma coluna com e sem qualificador (`select('x.k', 'k')`, `select('y.*', 'k')`) saem como no Spark; referência ambígua em `filter("...")` dá `AMBIGUOUS_REFERENCE` com `line/pos`.
 - `input_file_name()` em SQL sobre temp view criada de `spark.read.json/parquet/orc/text(path)` sem opções; `_metadata` pela view dá erro como no Spark. Pico de RSS do servidor release nos 11 casos do benchmark: 95–591 MB (Spark JVM ~2,5 GB).

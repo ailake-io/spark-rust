@@ -190,6 +190,21 @@ mod tests {
     use super::normalize_string_literals as n;
 
     #[test]
+    fn values_survive_printing_the_ast_again() {
+        // Values with a backslash before a quote, or two quotes in a row,
+        // printed from the AST and parsed again (vendored sqlparser patch).
+        for sql in [r"SELECT '\\'''", r"SELECT 'a''''b'", r"SELECT 'x\\'", r"SELECT `a``b` FROM t"] {
+            let normalized = n(sql).unwrap_or_else(|| sql.to_owned());
+            let parse = |text: &str| {
+                sqlparser::parser::Parser::parse_sql(&crate::spark_dialect::SparkDialect, text).unwrap()
+            };
+            let first = parse(&normalized);
+            let again = parse(&first[0].to_string());
+            assert_eq!(first, again, "{sql}");
+        }
+    }
+
+    #[test]
     fn escapes_follow_spark() {
         assert_eq!(n(r"SELECT '\d'").as_deref(), Some("SELECT 'd'"));
         assert_eq!(n(r"SELECT 'a\nb'").as_deref(), Some("SELECT 'a\nb'"));

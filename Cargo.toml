@@ -46,6 +46,8 @@ ballista-core = { path = "vendor/ballista-core" }
 ballista-scheduler = { path = "vendor/ballista-scheduler" }
 # DECIMAL columns in the ORC writer (search for "spark-rust patch").
 orc-rust = { path = "vendor/orc-rust" }
+# Quote escaping when SQL is printed from the AST (search for "spark-rust patch").
+sqlparser = { path = "vendor/sqlparser" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

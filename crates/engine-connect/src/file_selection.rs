@@ -28,13 +28,61 @@ pub(crate) fn select_files(
     path: &str,
     options: &HashMap<String, &str>,
 ) -> Result<Option<Vec<SelectedFile>>, String> {
+    let local = path.strip_prefix("file://").unwrap_or(path);
     if !FILE_SELECTION_OPTIONS
         .iter()
         .any(|key| options.contains_key(*key))
+        && !Path::new(local).join("_spark_metadata").is_dir()
     {
         return Ok(None);
     }
     list_files(path, options).map(Some)
+}
+
+/// The files a streaming file sink's `_spark_metadata` log lists under
+/// `root` (latest compaction plus later batches), which are all Spark
+/// reads there: files of an interrupted batch stay out. `None` without a
+/// log.
+fn sink_log_files(root: &Path) -> Option<std::collections::HashSet<std::path::PathBuf>> {
+    let log = root.join("_spark_metadata");
+    let mut batches: Vec<(u64, bool)> = std::fs::read_dir(&log)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            match name.strip_suffix(".compact") {
+                Some(id) => id.parse().ok().map(|id| (id, true)),
+                None => name.parse().ok().map(|id| (id, false)),
+            }
+        })
+        .collect();
+    batches.sort();
+    let latest = batches.last()?.0;
+    let start = batches.iter().rev().find(|(_, compact)| *compact).map_or(0, |(id, _)| *id);
+    let mut files = std::collections::HashSet::new();
+    for (id, compact) in batches.into_iter().filter(|(id, _)| (start..=latest).contains(id)) {
+        let name = if compact { format!("{id}.compact") } else { id.to_string() };
+        let text = std::fs::read_to_string(log.join(name)).ok()?;
+        for line in text.lines().skip(1) {
+            let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            let Some(path) = entry.get("path").and_then(|path| path.as_str()) else {
+                continue;
+            };
+            let path = path.strip_prefix("file://").or_else(|| path.strip_prefix("file:")).unwrap_or(path);
+            let path = std::path::PathBuf::from(percent_decode(path));
+            match entry.get("action").and_then(|action| action.as_str()) {
+                Some("delete") => {
+                    files.remove(&path);
+                }
+                _ => {
+                    files.insert(path);
+                }
+            }
+        }
+    }
+    Some(files)
 }
 
 /// Data files under `path` with their partition values, filtered by the
@@ -77,6 +125,11 @@ pub(crate) fn list_files(
     let mut files = Vec::new();
     collect(Path::new(root), recursive, &mut files)?;
     files.sort();
+    if let Some(logged) = sink_log_files(Path::new(root)) {
+        files.retain(|file| {
+            std::path::absolute(file).is_ok_and(|file| logged.contains(&file))
+        });
+    }
     let mut selected = Vec::new();
     for file in files {
         let name = file.rsplit('/').next().unwrap_or(&file);
