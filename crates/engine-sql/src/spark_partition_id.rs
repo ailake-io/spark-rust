@@ -31,7 +31,25 @@ use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 use futures::StreamExt;
 
 const COLUMN: &str = "__spark_partition_id";
-pub(crate) const ROW_COLUMN: &str = "__spark_partition_row";
+const ROW_COLUMN: &str = "__spark_partition_row";
+
+/// Helper column names free in a schema: the plain names, or with the first
+/// `_N` suffix neither name uses (user columns may take the plain names).
+/// Deterministic in the input names, so logical and physical plans (and
+/// plan codecs) derive the same pair.
+fn helper_names(has: impl Fn(&str) -> bool) -> [String; 2] {
+    (0..)
+        .map(|n: usize| {
+            let suffix = if n == 0 {
+                String::new()
+            } else {
+                format!("_{n}")
+            };
+            [format!("{COLUMN}{suffix}"), format!("{ROW_COLUMN}{suffix}")]
+        })
+        .find(|names| names.iter().all(|name| !has(name)))
+        .expect("unbounded suffixes")
+}
 
 fn is_call(expr: &Expr) -> bool {
     matches!(expr, Expr::ScalarFunction(call)
@@ -59,28 +77,23 @@ impl AnalyzerRule for SparkPartitionIdRule {
 }
 
 fn rewrite(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
-    let uses = plan
-        .expressions()
-        .iter()
-        .any(|expr| expr.exists(|e| Ok(is_call(e) || is_seeded_rand(e))).unwrap_or(false));
+    let uses = plan.expressions().iter().any(|expr| {
+        expr.exists(|e| Ok(is_call(e) || is_seeded_rand(e)))
+            .unwrap_or(false)
+    });
     if !uses || plan.inputs().len() != 1 || matches!(plan, LogicalPlan::Extension(_)) {
         return Ok(Transformed::no(plan));
     }
     let input = plan.inputs()[0].clone();
-    // A node right below already carries the column for this partitioning;
-    // a user column with a reserved name must not stand in for it.
+    // A node right below already carries the columns for this partitioning.
     let input = match &input {
         LogicalPlan::Extension(extension) if is_logical_extension(extension) => input,
-        _ if [COLUMN, ROW_COLUMN]
-            .iter()
-            .any(|name| input.schema().has_column_with_unqualified_name(name)) =>
-        {
-            return Err(DataFusionError::Plan(format!(
-                "column names {COLUMN} and {ROW_COLUMN} are reserved"
-            )));
-        }
         _ => Node::into_plan(input)?,
     };
+    // The node appends its two helper columns last.
+    let fields = input.schema().fields();
+    let [id_column, row_column] =
+        [&fields[fields.len() - 2], &fields[fields.len() - 1]].map(|f| f.name().clone());
     let names = NamePreserver::new(&plan);
     let expressions = plan
         .expressions()
@@ -90,12 +103,14 @@ fn rewrite(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
             let replaced = expr
                 .transform_up(|e| {
                     Ok(if is_call(&e) {
-                        Transformed::yes(col(COLUMN))
+                        Transformed::yes(col(&id_column))
                     } else if is_seeded_rand(&e) {
-                        let Expr::ScalarFunction(mut call) = e else { unreachable!() };
+                        let Expr::ScalarFunction(mut call) = e else {
+                            unreachable!()
+                        };
                         call.func = crate::spark_rand::partitioned_udf(call.func.name());
-                        call.args.push(col(COLUMN));
-                        call.args.push(col(ROW_COLUMN));
+                        call.args.push(col(&id_column));
+                        call.args.push(col(&row_column));
                         Transformed::yes(Expr::ScalarFunction(call))
                     } else {
                         Transformed::no(e)
@@ -110,14 +125,15 @@ fn rewrite(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     let original = Arc::clone(plan.schema());
     let rewritten = plan.with_new_exprs(expressions, vec![input])?;
     // Filters and the like pass their input through: drop the helper column.
-    if rewritten.schema().has_column_with_unqualified_name(COLUMN)
-        && !original.has_column_with_unqualified_name(COLUMN)
+    if rewritten
+        .schema()
+        .has_column_with_unqualified_name(&id_column)
+        && !original.has_column_with_unqualified_name(&id_column)
     {
         let columns = original.columns().into_iter().map(Expr::Column).collect();
-        return Ok(Transformed::yes(LogicalPlan::Projection(Projection::try_new(
-            columns,
-            Arc::new(rewritten),
-        )?)));
+        return Ok(Transformed::yes(LogicalPlan::Projection(
+            Projection::try_new(columns, Arc::new(rewritten))?,
+        )));
     }
     Ok(Transformed::yes(rewritten))
 }
@@ -150,10 +166,11 @@ impl PartialOrd for Node {
 
 impl Node {
     fn into_plan(input: LogicalPlan) -> Result<LogicalPlan> {
+        let [id, row] = helper_names(|name| input.schema().has_column_with_unqualified_name(name));
         let extra = DFSchema::from_unqualified_fields(
             vec![
-                Field::new(COLUMN, DataType::Int32, false),
-                Field::new(ROW_COLUMN, DataType::Int64, false),
+                Field::new(id, DataType::Int32, false),
+                Field::new(row, DataType::Int64, false),
             ]
             .into(),
             std::collections::HashMap::<String, String>::new(),
@@ -190,7 +207,11 @@ impl UserDefinedLogicalNodeCore for Node {
         write!(f, "SparkPartitionId")
     }
 
-    fn with_exprs_and_inputs(&self, _exprs: Vec<Expr>, mut inputs: Vec<LogicalPlan>) -> Result<Self> {
+    fn with_exprs_and_inputs(
+        &self,
+        _exprs: Vec<Expr>,
+        mut inputs: Vec<LogicalPlan>,
+    ) -> Result<Self> {
         if inputs.len() != 1 {
             return Err(DataFusionError::Plan(
                 "SparkPartitionId requires exactly one input".into(),
@@ -258,9 +279,13 @@ impl PartitionIdExec {
         partition_ids: Option<Vec<usize>>,
     ) -> Self {
         let mut fields = input.schema().fields().to_vec();
-        fields.push(Arc::new(Field::new(COLUMN, DataType::Int32, false)));
-        fields.push(Arc::new(Field::new(ROW_COLUMN, DataType::Int64, false)));
-        let schema = Arc::new(Schema::new_with_metadata(fields, input.schema().metadata().clone()));
+        let [id, row] = helper_names(|name| fields.iter().any(|f| f.name() == name));
+        fields.push(Arc::new(Field::new(id, DataType::Int32, false)));
+        fields.push(Arc::new(Field::new(row, DataType::Int64, false)));
+        let schema = Arc::new(Schema::new_with_metadata(
+            fields,
+            input.schema().metadata().clone(),
+        ));
         let input_properties = input.properties();
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&schema)),
@@ -336,7 +361,9 @@ impl ExecutionPlan for PartitionIdExec {
         let batch_schema = Arc::clone(&schema);
         let global = match &self.partition_ids {
             Some(ids) => *ids.get(partition).ok_or_else(|| {
-                DataFusionError::Internal(format!("SparkPartitionIdExec has no partition {partition}"))
+                DataFusionError::Internal(format!(
+                    "SparkPartitionIdExec has no partition {partition}"
+                ))
             })?,
             None => partition,
         };
@@ -348,7 +375,9 @@ impl ExecutionPlan for PartitionIdExec {
             let rows = batch.num_rows() as i64;
             let mut columns = batch.columns().to_vec();
             columns.push(Arc::new(Int32Array::from(vec![index; batch.num_rows()])));
-            columns.push(Arc::new(Int64Array::from_iter_values(next_row..next_row + rows)));
+            columns.push(Arc::new(Int64Array::from_iter_values(
+                next_row..next_row + rows,
+            )));
             next_row += rows;
             Ok(RecordBatch::try_new(Arc::clone(&batch_schema), columns)?)
         });

@@ -4,10 +4,11 @@
 //! repeated values in input order; `collect_set` retains the first
 //! occurrence of each value. Grouped aggregation reuses DataFusion's
 //! `array_agg` groups accumulators (stable arrival order), with empty groups
-//! returned as `[]` like Spark. Spark has no item limit, so state is
-//! bounded by bytes instead: `SPARK_RUST_COLLECT_MAX_BYTES` per accumulator
-//! (default 1 GiB, Spark local mode's default driver memory), since the
-//! session runs without a bounded memory pool.
+//! returned as `[]` like Spark. Spark has no item limit; since the session
+//! runs without a bounded memory pool, the live state of all collect_* and
+//! listagg(DISTINCT) accumulators together is bounded by
+//! `SPARK_RUST_COLLECT_MAX_BYTES` (default 1 GiB, Spark local mode's default
+//! driver memory).
 
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, ListArray};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
@@ -18,11 +19,11 @@ use datafusion::logical_expr::{
     Accumulator, AggregateUDFImpl, EmitTo, GroupsAccumulator, Signature, TypeSignature, Volatility,
 };
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
-/// Byte budget of one collect/listagg accumulator (all groups of a grouped
-/// accumulator together).
-pub(crate) fn max_state_bytes() -> usize {
+/// Byte budget shared by every live collect/listagg accumulator.
+fn max_state_bytes() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     *LIMIT.get_or_init(|| {
         std::env::var("SPARK_RUST_COLLECT_MAX_BYTES")
@@ -32,11 +33,36 @@ pub(crate) fn max_state_bytes() -> usize {
     })
 }
 
-pub(crate) fn state_limit_error(name: &str) -> DataFusionError {
-    DataFusionError::ResourcesExhausted(format!(
-        "{name} state exceeds {} bytes (SPARK_RUST_COLLECT_MAX_BYTES)",
-        max_state_bytes()
-    ))
+static STATE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// One accumulator's share of the shared state budget, released on drop.
+#[derive(Debug, Default)]
+pub(crate) struct Budget(usize);
+
+impl Budget {
+    /// Records that the accumulator now holds `bytes`.
+    pub(crate) fn set(&mut self, bytes: usize, name: &str) -> Result<()> {
+        if bytes > self.0 {
+            let delta = bytes - self.0;
+            if STATE_BYTES.fetch_add(delta, Ordering::Relaxed) + delta > max_state_bytes() {
+                STATE_BYTES.fetch_sub(delta, Ordering::Relaxed);
+                return Err(DataFusionError::ResourcesExhausted(format!(
+                    "{name} state exceeds {} bytes (SPARK_RUST_COLLECT_MAX_BYTES)",
+                    max_state_bytes()
+                )));
+            }
+        } else {
+            STATE_BYTES.fetch_sub(self.0 - bytes, Ordering::Relaxed);
+        }
+        self.0 = bytes;
+        Ok(())
+    }
+}
+
+impl Drop for Budget {
+    fn drop(&mut self) {
+        STATE_BYTES.fetch_sub(self.0, Ordering::Relaxed);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -141,10 +167,13 @@ impl AggregateUDFImpl for CollectAggregateFunction {
             is_distinct: self.kind == CollectKind::Set,
             ..args
         };
-        Ok(Box::new(EmptyAsEmptyList(
-            ArrayAgg::default().create_groups_accumulator(args)?,
-            self.name_for(),
-        )))
+        Ok(Box::new(EmptyAsEmptyList {
+            inner: ArrayAgg::default().create_groups_accumulator(args)?,
+            name: self.name_for(),
+            bytes: 0,
+            groups: 0,
+            budget: Budget::default(),
+        }))
     }
 
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
@@ -160,6 +189,7 @@ impl AggregateUDFImpl for CollectAggregateFunction {
             start: 0,
             seen: (self.kind == CollectKind::Set).then(HashMap::new),
             bytes: 0,
+            budget: Budget::default(),
         }))
     }
 }
@@ -173,6 +203,7 @@ struct CollectAccumulator {
     /// collect_set: occurrences of each value in the frame.
     seen: Option<HashMap<ScalarValue, usize>>,
     bytes: usize,
+    budget: Budget,
 }
 
 impl CollectAccumulator {
@@ -187,11 +218,12 @@ impl CollectAccumulator {
                 return Ok(());
             }
         }
-        let next = self.bytes.saturating_add(value.size());
-        if next > max_state_bytes() || self.values.len() >= i32::MAX as usize {
-            return Err(state_limit_error("collect aggregate"));
+        if self.values.len() >= i32::MAX as usize {
+            return Err(DataFusionError::Execution(
+                "collect aggregate exceeds the array length limit".into(),
+            ));
         }
-        self.bytes = next;
+        self.bytes = self.bytes.saturating_add(value.size());
         self.values.push(value);
         Ok(())
     }
@@ -202,6 +234,11 @@ impl CollectAccumulator {
             &self.element_type,
             true,
         ))
+    }
+
+    fn charge(&mut self) -> Result<()> {
+        let bytes = self.size();
+        self.budget.set(bytes, "collect aggregate")
     }
 }
 
@@ -216,7 +253,7 @@ impl Accumulator for CollectAccumulator {
         for row in 0..values.len() {
             self.add(ScalarValue::try_from_array(values, row)?)?;
         }
-        Ok(())
+        self.charge()
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
@@ -254,7 +291,9 @@ impl Accumulator for CollectAccumulator {
                 }
                 continue;
             }
-            if let Some(value) = self.values.get(self.start) {
+            if let Some(slot) = self.values.get_mut(self.start) {
+                // Free the payload now; the slot goes with the next drain.
+                let value = std::mem::replace(slot, ScalarValue::Null);
                 self.bytes = self.bytes.saturating_sub(value.size());
                 self.start += 1;
             }
@@ -264,7 +303,7 @@ impl Accumulator for CollectAccumulator {
             self.values.drain(..self.start);
             self.start = 0;
         }
-        Ok(())
+        self.charge()
     }
 
     fn size(&self) -> usize {
@@ -300,21 +339,46 @@ impl Accumulator for CollectAccumulator {
                 self.add(ScalarValue::try_from_array(&values, index)?)?;
             }
         }
-        Ok(())
+        self.charge()
     }
 }
 
 /// array_agg yields NULL for a group with no values; Spark's collect_* yield
 /// `[]`. Empty groups have equal offsets, so dropping the null buffer is
 /// enough. State keeps its nulls (convert_to_state marks skipped rows null).
-struct EmptyAsEmptyList(Box<dyn GroupsAccumulator>, &'static str);
+///
+/// The inner accumulator keeps each input array alive, so the budget charges
+/// whole arrays (`get_array_memory_size` counts view data buffers, which the
+/// inner `size()` misses) plus an (group, row) entry per row.
+struct EmptyAsEmptyList {
+    inner: Box<dyn GroupsAccumulator>,
+    name: &'static str,
+    bytes: usize,
+    groups: usize,
+    budget: Budget,
+}
 
 impl EmptyAsEmptyList {
-    fn check(&self) -> Result<()> {
-        if self.0.size() > max_state_bytes() {
-            return Err(state_limit_error(self.1));
+    fn charge(&mut self, array: &ArrayRef, total_num_groups: usize) -> Result<()> {
+        self.groups = self.groups.max(total_num_groups);
+        self.bytes = self
+            .bytes
+            .saturating_add(array.get_array_memory_size())
+            .saturating_add(array.len() * 8);
+        self.budget.set(self.bytes, self.name)
+    }
+
+    fn emitted(&mut self, emit_to: EmitTo) -> Result<()> {
+        match emit_to {
+            EmitTo::All => (self.bytes, self.groups) = (0, 0),
+            EmitTo::First(n) => {
+                let left = self.groups.saturating_sub(n);
+                self.bytes =
+                    (self.bytes as u128 * left as u128 / self.groups.max(1) as u128) as usize;
+                self.groups = left;
+            }
         }
-        Ok(())
+        self.budget.set(self.bytes, self.name)
     }
 }
 
@@ -326,23 +390,26 @@ impl GroupsAccumulator for EmptyAsEmptyList {
         opt_filter: Option<&BooleanArray>,
         total_num_groups: usize,
     ) -> Result<()> {
-        self.0
-            .update_batch(values, group_indices, opt_filter, total_num_groups)?;
-        self.check()
+        self.charge(&values[0], total_num_groups)?;
+        self.inner
+            .update_batch(values, group_indices, opt_filter, total_num_groups)
     }
 
     fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
         let (field, offsets, values, _) = self
-            .0
+            .inner
             .evaluate(emit_to)?
             .as_list::<i32>()
             .clone()
             .into_parts();
+        self.emitted(emit_to)?;
         Ok(Arc::new(ListArray::new(field, offsets, values, None)))
     }
 
     fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
-        self.0.state(emit_to)
+        let state = self.inner.state(emit_to)?;
+        self.emitted(emit_to)?;
+        Ok(state)
     }
 
     fn merge_batch(
@@ -351,9 +418,9 @@ impl GroupsAccumulator for EmptyAsEmptyList {
         group_indices: &[usize],
         total_num_groups: usize,
     ) -> Result<()> {
-        self.0
-            .merge_batch(values, group_indices, total_num_groups)?;
-        self.check()
+        self.charge(&values[0], total_num_groups)?;
+        self.inner
+            .merge_batch(values, group_indices, total_num_groups)
     }
 
     fn convert_to_state(
@@ -361,10 +428,10 @@ impl GroupsAccumulator for EmptyAsEmptyList {
         values: &[ArrayRef],
         opt_filter: Option<&BooleanArray>,
     ) -> Result<Vec<ArrayRef>> {
-        self.0.convert_to_state(values, opt_filter)
+        self.inner.convert_to_state(values, opt_filter)
     }
 
     fn size(&self) -> usize {
-        self.0.size()
+        self.inner.size()
     }
 }

@@ -158,6 +158,9 @@ async fn collect_state_is_bounded_by_bytes() {
         "SELECT id % 10, collect_list(id) FROM range(100000) GROUP BY 1",
         "SELECT collect_list(id) FROM range(100000)",
         "SELECT listagg(DISTINCT cast(id AS string)) FROM range(100000)",
+        // The budget is shared: many small groups add up.
+        "SELECT id % 1000, listagg(DISTINCT cast(id AS string)) FROM range(100000) GROUP BY 1",
+        "SELECT id % 1000, collect_list(arrow_cast(cast(id AS string), 'Utf8View')) FROM range(100000) GROUP BY 1",
     ] {
         let err = match session.sql(sql).await {
             Ok(frame) => frame.collect().await.expect_err(sql),

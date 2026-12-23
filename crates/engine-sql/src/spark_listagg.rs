@@ -20,7 +20,7 @@ use datafusion::logical_expr::{
     Accumulator, AggregateUDFImpl, Signature, TypeSignature, Volatility,
 };
 
-use crate::collect_aggregates::{max_state_bytes, state_limit_error};
+use crate::collect_aggregates::Budget;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(crate) struct SparkListaggFunction {
@@ -94,6 +94,7 @@ impl AggregateUDFImpl for SparkListaggFunction {
         Ok(Box::new(ListaggAccumulator {
             entries: Vec::new(),
             bytes: 0,
+            budget: Budget::default(),
             delimiter: None,
             delimiter_null: false,
             order_bys,
@@ -106,6 +107,7 @@ impl AggregateUDFImpl for SparkListaggFunction {
 struct ListaggAccumulator {
     entries: Vec<(String, Vec<ScalarValue>)>,
     bytes: usize,
+    budget: Budget,
     delimiter: Option<String>,
     delimiter_null: bool,
     order_bys: Vec<(bool, bool)>,
@@ -115,15 +117,11 @@ struct ListaggAccumulator {
 impl ListaggAccumulator {
     fn add(&mut self, value: String, keys: Vec<ScalarValue>) -> Result<()> {
         // Charge the entry and its ORDER BY keys, not just the text.
-        let next_bytes = self
+        self.bytes = self
             .bytes
             .saturating_add(value.len())
             .saturating_add(std::mem::size_of::<(String, Vec<ScalarValue>)>())
             .saturating_add(keys.iter().map(ScalarValue::size).sum::<usize>());
-        if next_bytes > max_state_bytes() {
-            return Err(state_limit_error("listagg"));
-        }
-        self.bytes = next_bytes;
         self.entries.push((value, keys));
         Ok(())
     }
@@ -209,7 +207,7 @@ impl Accumulator for ListaggAccumulator {
                 self.add(values.value(row).to_owned(), keys)?;
             }
         }
-        Ok(())
+        self.budget.set(self.bytes, "listagg")
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
@@ -222,6 +220,7 @@ impl Accumulator for ListaggAccumulator {
                 let probe = ListaggAccumulator {
                     entries: Vec::new(),
                     bytes: 0,
+                    budget: Budget::default(),
                     delimiter: None,
                     delimiter_null: false,
                     order_bys: order_bys.clone(),
@@ -341,6 +340,6 @@ impl Accumulator for ListaggAccumulator {
                 self.add(list.as_string::<i32>().value(index).to_owned(), keys)?;
             }
         }
-        Ok(())
+        self.budget.set(self.bytes, "listagg")
     }
 }
