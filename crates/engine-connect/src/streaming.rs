@@ -1089,7 +1089,7 @@ fn append_aggregate_watermark(
         "with the memory sink; other aggregate plans are unsupported",
     ).into())
     };
-    let Some(RelType::Aggregate(aggregate)) = aggregate_below(input).and_then(|r| r.rel_type.as_ref())
+    let Some(RelType::Aggregate(aggregate)) = innermost_aggregate(input).and_then(|r| r.rel_type.as_ref())
     else {
         return Err(unsupported());
     };
@@ -1235,6 +1235,51 @@ fn append_aggregate_watermark(
         }),
         _ => None,
     };
+    // Chained aggregation: each outer aggregate must group by the inner
+    // event-time key (window or raw column), which carries the watermark.
+    let key = match &window {
+        Some(spec) => match &aggregate.grouping_expressions[spec.grouping_index].expr_type {
+            Some(proto::expression::ExprType::Alias(alias)) => alias.name.first().cloned(),
+            _ => None,
+        }
+        .unwrap_or_else(|| match spec.kind {
+            WindowKind::Time { .. } => "window".into(),
+            WindowKind::Session { .. } => "session_window".into(),
+        }),
+        None => event_time.clone(),
+    };
+    fn outer_aggregates<'a>(rel: &'a proto::Relation, inner: &proto::Relation, out: &mut Vec<&'a proto::Aggregate>) {
+        if std::ptr::eq(rel, inner) {
+            return;
+        }
+        if let Some(RelType::Aggregate(aggregate)) = &rel.rel_type {
+            out.push(aggregate);
+        }
+        for child in relation_children(rel) {
+            outer_aggregates(child, inner, out);
+        }
+    }
+    let mut outer = Vec::new();
+    if let Some(inner) = innermost_aggregate(input) {
+        outer_aggregates(input, inner, &mut outer);
+    }
+    let groups_by_key = |expression: &proto::Expression| {
+        let expression = match &expression.expr_type {
+            Some(proto::expression::ExprType::Alias(alias)) => alias.expr.as_deref().unwrap_or(expression),
+            _ => expression,
+        };
+        matches!(&expression.expr_type,
+            Some(proto::expression::ExprType::UnresolvedAttribute(attribute))
+            if attribute.unparsed_identifier.trim_matches('`').eq_ignore_ascii_case(&key))
+    };
+    if outer
+        .iter()
+        .any(|aggregate| !aggregate.grouping_expressions.iter().any(groups_by_key))
+    {
+        return Err(ConnectError::UnsupportedPlan(
+            "[STREAMING_OUTPUT_MODE.UNSUPPORTED_OPERATION] Invalid streaming output mode: append. This output mode is not supported for streaming aggregations without watermark on streaming DataFrames/DataSets. SQLSTATE: 42KDE".into(),
+        ));
+    }
     Ok(Some(AppendAggregateSpec {
         event_time_col: event_time,
         window,
@@ -2184,7 +2229,7 @@ fn validate_update_mode(input: &proto::Relation) -> Result<(), ConnectError> {
             "[STREAMING_OUTPUT_MODE.UNSUPPORTED_OPERATION] Invalid streaming output mode: update. This output mode is not supported for session window streaming aggregations on streaming DataFrames/DataSets. SQLSTATE: 42KDE".into(),
         ));
     }
-    if aggregate_below(input).is_some_and(supports_update_aggregate) || !contains_aggregate(input) {
+    if innermost_aggregate(input).is_some_and(supports_update_aggregate) || !contains_aggregate(input) {
         Ok(())
     } else {
         Err(ConnectError::UnsupportedPlan(
@@ -2501,29 +2546,61 @@ fn aggregate_below_mut(rel: &mut proto::Relation) -> Option<&mut proto::Relation
     stateless_input_mut(rel).and_then(aggregate_below_mut)
 }
 
-/// [`aggregate_below`] also through a sort or limit (complete mode).
-fn aggregate_under(rel: &proto::Relation) -> Option<&proto::Relation> {
+/// The streaming aggregate first fed by the source: through stateless
+/// operators, sorts, limits, outer aggregates (chained append aggregation)
+/// and the streaming side of a stream-static join.
+fn innermost_aggregate(rel: &proto::Relation) -> Option<&proto::Relation> {
+    use proto::relation::RelType;
     match &rel.rel_type {
-        Some(proto::relation::RelType::Aggregate(_)) => Some(rel),
-        Some(proto::relation::RelType::Sort(x)) => x.input.as_deref().and_then(aggregate_under),
-        Some(proto::relation::RelType::Limit(x)) => x.input.as_deref().and_then(aggregate_under),
-        _ => stateless_input(rel).and_then(aggregate_under),
+        Some(RelType::Aggregate(x)) => match x.input.as_deref() {
+            Some(input) if contains_aggregate(input) => innermost_aggregate(input),
+            _ => Some(rel),
+        },
+        Some(RelType::Sort(x)) => x.input.as_deref().and_then(innermost_aggregate),
+        Some(RelType::Limit(x)) => x.input.as_deref().and_then(innermost_aggregate),
+        Some(RelType::Deduplicate(x)) => x.input.as_deref().and_then(innermost_aggregate),
+        Some(RelType::Join(x)) => [&x.left, &x.right]
+            .into_iter()
+            .filter_map(|side| side.as_deref())
+            .find(|side| contains_streaming(side))
+            .and_then(innermost_aggregate),
+        _ => stateless_input(rel).and_then(innermost_aggregate),
     }
 }
 
-fn aggregate_under_mut(rel: &mut proto::Relation) -> Option<&mut proto::Relation> {
+fn innermost_aggregate_mut(rel: &mut proto::Relation) -> Option<&mut proto::Relation> {
     use proto::relation::RelType;
-    if matches!(rel.rel_type, Some(RelType::Aggregate(_))) {
+    let descend = match &rel.rel_type {
+        Some(RelType::Aggregate(x)) => x.input.as_deref().is_some_and(contains_aggregate),
+        _ => true,
+    };
+    if !descend {
         return Some(rel);
     }
-    if matches!(rel.rel_type, Some(RelType::Sort(_) | RelType::Limit(_))) {
-        return match &mut rel.rel_type {
-            Some(RelType::Sort(x)) => x.input.as_deref_mut().and_then(aggregate_under_mut),
-            Some(RelType::Limit(x)) => x.input.as_deref_mut().and_then(aggregate_under_mut),
-            _ => None,
-        };
+    if !matches!(
+        rel.rel_type,
+        Some(
+            RelType::Aggregate(_)
+                | RelType::Sort(_)
+                | RelType::Limit(_)
+                | RelType::Join(_)
+                | RelType::Deduplicate(_)
+        )
+    ) {
+        return stateless_input_mut(rel).and_then(innermost_aggregate_mut);
     }
-    stateless_input_mut(rel).and_then(aggregate_under_mut)
+    match &mut rel.rel_type {
+        Some(RelType::Aggregate(x)) => x.input.as_deref_mut().and_then(innermost_aggregate_mut),
+        Some(RelType::Sort(x)) => x.input.as_deref_mut().and_then(innermost_aggregate_mut),
+        Some(RelType::Limit(x)) => x.input.as_deref_mut().and_then(innermost_aggregate_mut),
+        Some(RelType::Deduplicate(x)) => x.input.as_deref_mut().and_then(innermost_aggregate_mut),
+        Some(RelType::Join(x)) => {
+            let left_streams = x.left.as_deref().is_some_and(contains_streaming);
+            let side = if left_streams { &mut x.left } else { &mut x.right };
+            side.as_deref_mut().and_then(innermost_aggregate_mut)
+        }
+        _ => None,
+    }
 }
 
 /// Runs the operators above the query's aggregate over aggregated `rows`.
@@ -2532,7 +2609,7 @@ async fn execute_above_aggregate(
     relation: &proto::Relation,
     rows: Vec<RecordBatch>,
 ) -> Result<Vec<RecordBatch>, ConnectError> {
-    if matches!(relation.rel_type, Some(proto::relation::RelType::Aggregate(_))) {
+    if innermost_aggregate(relation).is_some_and(|inner| std::ptr::eq(inner, relation)) {
         return Ok(rows);
     }
     let Some(first) = rows.first() else {
@@ -2540,7 +2617,7 @@ async fn execute_above_aggregate(
     };
     let local = local_relation(&first.schema(), &rows, None)?;
     let mut rewritten = relation.clone();
-    if let Some(aggregate) = aggregate_under_mut(&mut rewritten) {
+    if let Some(aggregate) = innermost_aggregate_mut(&mut rewritten) {
         *aggregate = keep_plan_id(aggregate, local);
     }
     session
@@ -4018,6 +4095,12 @@ impl ConnectSession {
                 "[STREAMING_OUTPUT_MODE.UNSUPPORTED_OPERATION] Invalid streaming output mode: complete. This output mode is not supported for no streaming aggregations on streaming DataFrames/DataSets. SQLSTATE: 42KDE".into(),
             ));
         }
+        // Spark plans a stream-static except as a join plus an
+        // aggregation over every column.
+        let set_op_input = self.rewrite_stream_set_op(input, mode_text == "append").await?;
+        let from_set_op = set_op_input.is_some();
+        let owned_input = set_op_input.unwrap_or_else(|| input.clone());
+        let input = &owned_input;
         check_streaming_operators(input, &mode_text)?;
         let stream_join = has_stream_stream_join(input);
         if stream_join {
@@ -4101,8 +4184,19 @@ impl ConnectSession {
         if output_mode.eq_ignore_ascii_case("update") {
             validate_update_mode(input)?;
         }
+        // Spark fails that aggregation in append mode once the query runs.
+        let mut deferred_error = None;
         if output_mode.eq_ignore_ascii_case("append") {
-            append_aggregate_watermark(input, &sink_format)?;
+            match append_aggregate_watermark(input, &sink_format) {
+                Err(_) if from_set_op => {
+                    deferred_error = Some(
+                        "[UNSUPPORTED_STREAMING_OPERATOR_WITHOUT_WATERMARK] Append output mode not supported for aggregations on streaming DataFrames/DataSets without watermark. SQLSTATE: 0A000".to_owned(),
+                    );
+                }
+                other => {
+                    other?;
+                }
+            }
         }
         let mut options = start.options.clone();
         let checkpoint_keys: Vec<_> = options
@@ -4189,6 +4283,18 @@ impl ConnectSession {
         let input_relation = input.clone();
         let loop_handle = handle.clone();
         let result_instance_id = handle.instance_id();
+        if let Some(message) = deferred_error {
+            if let Ok(mut slot) = handle.exception.write() {
+                *slot = Some(message);
+            }
+            handle.set_status("TERMINATED");
+            handle.terminated.notify_waiters();
+            return Ok(proto::WriteStreamOperationStartResult {
+                query_id: Some(result_instance_id),
+                name: name.clone().unwrap_or_default(),
+                query_started_event_json: None,
+            });
+        }
         tokio::spawn(async move {
             run_streaming_loop(
                 session,
@@ -4218,6 +4324,112 @@ impl ConnectSession {
             name: name.clone().unwrap_or_default(),
             query_started_event_json: None,
         })
+    }
+
+    /// A stream-static `except` (distinct) at the root or below stateless
+    /// operators, as Spark plans it: an anti join on every column
+    /// (null-safe) under a group-by of every column.
+    async fn rewrite_stream_set_op(
+        &self,
+        input: &proto::Relation,
+        append: bool,
+    ) -> Result<Option<proto::Relation>, ConnectError> {
+        use proto::set_operation::SetOpType;
+        let mut rewritten = input.clone();
+        let mut node = &mut rewritten;
+        loop {
+            if matches!(node.rel_type, Some(proto::relation::RelType::SetOp(_))) {
+                break;
+            }
+            match stateless_input_mut(node) {
+                Some(next) => node = next,
+                None => return Ok(None),
+            }
+        }
+        let Some(proto::relation::RelType::SetOp(set)) = &node.rel_type else {
+            return Ok(None);
+        };
+        let op = SetOpType::try_from(set.set_op_type).unwrap_or(SetOpType::Unspecified);
+        let (Some(left), Some(right)) = (set.left_input.as_deref(), set.right_input.as_deref()) else {
+            return Ok(None);
+        };
+        let join_type = match op {
+            SetOpType::Except if contains_streaming(left) && !contains_streaming(right) => {
+                proto::join::JoinType::LeftAnti
+            }
+            _ => return Ok(None),
+        };
+        // exceptAll is only rewritten for append mode's failure.
+        if set.is_all == Some(true) && !append {
+            return Ok(None);
+        }
+        let (left_plan, right_plan) = (
+            left.common.as_ref().map(|common| common.plan_id),
+            right.common.as_ref().map(|common| common.plan_id),
+        );
+        let (Some(left_plan), Some(right_plan)) = (left_plan.flatten(), right_plan.flatten()) else {
+            return Ok(None);
+        };
+        let schema = self
+            .analyze_plan_schema(&proto::Plan {
+                op_type: Some(proto::plan::OpType::Root(left.clone())),
+            })
+            .await?;
+        let column = |name: &str, plan_id: Option<i64>| proto::Expression {
+            common: None,
+            expr_type: Some(proto::expression::ExprType::UnresolvedAttribute(
+                proto::expression::UnresolvedAttribute {
+                    unparsed_identifier: crate::quote_sql_identifier(name),
+                    plan_id,
+                    is_metadata_column: None,
+                },
+            )),
+        };
+        let call = |name: &str, arguments: Vec<proto::Expression>| proto::Expression {
+            common: None,
+            expr_type: Some(proto::expression::ExprType::UnresolvedFunction(
+                proto::expression::UnresolvedFunction {
+                    function_name: name.into(),
+                    arguments,
+                    ..Default::default()
+                },
+            )),
+        };
+        let condition = schema
+            .fields()
+            .iter()
+            .map(|field| {
+                call(
+                    "<=>",
+                    vec![column(field.name(), Some(left_plan)), column(field.name(), Some(right_plan))],
+                )
+            })
+            .reduce(|left, right| call("and", vec![left, right]));
+        let join = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Join(Box::new(proto::Join {
+                left: Some(Box::new(left.clone())),
+                right: Some(Box::new(right.clone())),
+                join_condition: condition,
+                join_type: join_type as i32,
+                ..Default::default()
+            }))),
+        };
+        let common = node.common.clone();
+        *node = proto::Relation {
+            common,
+            rel_type: Some(proto::relation::RelType::Aggregate(Box::new(proto::Aggregate {
+                input: Some(Box::new(join)),
+                group_type: proto::aggregate::GroupType::Groupby as i32,
+                grouping_expressions: schema
+                    .fields()
+                    .iter()
+                    .map(|field| column(field.name(), Some(left_plan)))
+                    .collect(),
+                ..Default::default()
+            }))),
+        };
+        Ok(Some(rewritten))
     }
 
     pub(crate) async fn execute_streaming_query_command(
@@ -4533,14 +4745,14 @@ async fn run_streaming_loop(
     // Update mode tracks the aggregate's rows; operators above it run on the
     // updated rows.
     let update_relation = if update_snapshot_mode {
-        aggregate_below(&input_relation)
+        innermost_aggregate(&input_relation)
             .cloned()
             .unwrap_or_else(|| input_relation.clone())
     } else {
         input_relation.clone()
     };
     let above_aggregate = update_snapshot_mode
-        && !matches!(input_relation.rel_type, Some(proto::relation::RelType::Aggregate(_)));
+        && !innermost_aggregate(&input_relation).is_some_and(|inner| std::ptr::eq(inner, &input_relation));
     let interval = trigger_interval.unwrap_or(Duration::from_millis(500));
     let result: Result<(), ConnectError> = async {
         let append_watermark = if output_mode.eq_ignore_ascii_case("append") {
@@ -4557,15 +4769,16 @@ async fn run_streaming_loop(
         } else {
             None
         };
-        // Spark calls foreachBatch for every micro-batch, empty ones included.
-        let foreach_schema = match &foreach_batch {
-            Some(_) => session
+        // Spark calls foreachBatch for every micro-batch, empty ones included,
+        // and a complete-mode batch without rows empties the sink.
+        let mut foreach_schema = match &foreach_batch {
+            _ if foreach_batch.is_some() || complete_mode => session
                 .analyze_plan_schema(&proto::Plan {
                     op_type: Some(proto::plan::OpType::Root(input_relation.clone())),
                 })
                 .await
                 .ok(),
-            None => None,
+            _ => None,
         };
         let (plan_watermark, plan_dedup) = extract_plan_specs(&input_relation);
         let stateful_watermark = plan_watermark.is_some()
@@ -4573,7 +4786,7 @@ async fn run_streaming_loop(
         let mut batch_watermark_ms = checkpoint_watermark_ms;
         let mut data_batches: u64 = 0;
         let mut partial = if complete_mode || update_snapshot_mode || append_watermark.is_some() {
-            aggregate_under(&input_relation).and_then(|aggregate| {
+            innermost_aggregate(&input_relation).and_then(|aggregate| {
                 PartialAggregate::new(
                     aggregate,
                     append_watermark.as_ref().or(update_watermark.as_ref()),
@@ -4767,8 +4980,12 @@ async fn run_streaming_loop(
                                 .await?
                         }
                     };
+                    let output = apply_output_dedup(&input_relation, &mut dedup_state, output)?;
                     let output = apply_streaming_limit(&input_relation, &mut dedup_state, output)?;
                     output_rows = output.iter().map(RecordBatch::num_rows).sum();
+                    if foreach_schema.is_none() && (foreach_batch.is_some() || complete_mode) {
+                        foreach_schema = output.first().map(RecordBatch::schema);
+                    }
                     let output = with_empty_batch(output, &foreach_schema);
                     write_sink(
                         &session,
@@ -4889,7 +5106,11 @@ async fn run_streaming_loop(
                     } else {
                         output
                     };
+                    let output = apply_output_dedup(&input_relation, &mut dedup_state, output)?;
                     output_rows = output.iter().map(RecordBatch::num_rows).sum();
+                    if foreach_schema.is_none() && (foreach_batch.is_some() || complete_mode) {
+                        foreach_schema = output.first().map(RecordBatch::schema);
+                    }
                     let output = with_empty_batch(output, &foreach_schema);
                     write_sink(
                         &session,
@@ -4920,8 +5141,12 @@ async fn run_streaming_loop(
                     }
                     if !append_batch_committed {
                         let output = execute_remainder(&session, &input_relation, filtered).await?;
+                        let output = apply_output_dedup(&input_relation, &mut dedup_state, output)?;
                         let output = apply_streaming_limit(&input_relation, &mut dedup_state, output)?;
                         output_rows = output.iter().map(RecordBatch::num_rows).sum();
+                    if foreach_schema.is_none() && (foreach_batch.is_some() || complete_mode) {
+                        foreach_schema = output.first().map(RecordBatch::schema);
+                    }
                     let output = with_empty_batch(output, &foreach_schema);
                         write_sink(
                             &session,
@@ -5079,7 +5304,9 @@ fn extract_plan_specs(rel: &proto::Relation) -> (Option<WatermarkSpec>, Option<D
                 }
             }
             Some(proto::relation::RelType::Deduplicate(d)) => {
-                if dedup.is_none() {
+                // Above an aggregate it dedups the aggregate's output instead
+                // (see `apply_output_dedup`).
+                if dedup.is_none() && !d.input.as_deref().is_some_and(contains_aggregate) {
                     *dedup = Some(DedupSpec {
                         columns: d.column_names.clone(),
                         all_columns: d.all_columns_as_keys.unwrap_or(false),
@@ -5267,6 +5494,34 @@ const STREAM_LIMIT_KEY: &str = "\u{0}spark_rust_stream_limit_emitted";
 
 /// Spark's streaming global limit: `limit(n)` in append mode emits at most
 /// `n` rows over the whole query. Only a limit under projections counts.
+/// `dropDuplicates` above an aggregate: Spark keeps its keys across
+/// batches, so an aggregate row whose key was emitted before is dropped.
+fn apply_output_dedup(
+    relation: &proto::Relation,
+    state: &mut HashMap<String, i64>,
+    batches: Vec<RecordBatch>,
+) -> Result<Vec<RecordBatch>, ConnectError> {
+    let mut current = relation;
+    let spec = loop {
+        match &current.rel_type {
+            Some(proto::relation::RelType::Deduplicate(d))
+                if d.input.as_deref().is_some_and(contains_aggregate) =>
+            {
+                break DedupSpec {
+                    columns: d.column_names.clone(),
+                    all_columns: d.all_columns_as_keys.unwrap_or(false) || d.column_names.is_empty(),
+                    within_watermark: false,
+                };
+            }
+            _ => match stateless_input(current) {
+                Some(input) => current = input,
+                None => return Ok(batches),
+            },
+        }
+    };
+    apply_watermark_dedup(batches, None, Some(&spec), state, None, None)
+}
+
 fn apply_streaming_limit(
     relation: &proto::Relation,
     state: &mut HashMap<String, i64>,
@@ -5632,7 +5887,7 @@ async fn execute_append_aggregate(
     let materialized = batches;
     let mut rewritten = input_relation.clone();
     let Some(proto::relation::RelType::Aggregate(aggregate)) =
-        aggregate_below_mut(&mut rewritten).and_then(|r| r.rel_type.as_mut())
+        innermost_aggregate_mut(&mut rewritten).and_then(|r| r.rel_type.as_mut())
     else {
         return Err(ConnectError::UnsupportedPlan(
             "window requires a direct aggregate".into(),
@@ -7778,7 +8033,8 @@ mod checkpoint_tests {
                 ..Default::default()
             }))),
         };
-        assert!(validate_update_mode(&nested).is_err());
+        // Chained aggregation outside append: Spark's operator check refuses it.
+        assert!(check_streaming_operators(&nested, "update").is_err());
         let filtered_aggregate = proto::Relation {
             common: None,
             rel_type: Some(proto::relation::RelType::Filter(Box::new(proto::Filter {
