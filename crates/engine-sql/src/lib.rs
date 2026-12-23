@@ -17945,6 +17945,20 @@ impl NativeSession {
             .cloned()
     }
 
+    /// The redirected keys of `side` (lowercase names) and their targets.
+    pub fn join_key_redirects_of(&self, side: &str) -> Vec<(String, Option<String>)> {
+        self.join_key_redirects
+            .lock()
+            .map(|redirects| {
+                redirects
+                    .iter()
+                    .filter(|((alias, _), _)| alias == side)
+                    .map(|((_, name), target)| (name.clone(), target.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Forget the redirects of `side` (a new join of that side replans them).
     pub fn clear_join_key_redirects(&self, side: &str) {
         if let Ok(mut redirects) = self.join_key_redirects.lock() {

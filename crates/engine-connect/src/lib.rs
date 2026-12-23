@@ -11130,8 +11130,26 @@ impl ConnectSession {
                                 if star.unparsed_target.is_some() =>
                             {
                                 let target = star.unparsed_target.as_deref().unwrap_or_default();
-                                expressions
-                                    .extend(input.expand_star(target).map_err(ConnectError::Sql)?);
+                                let expanded = input.expand_star(target).map_err(ConnectError::Sql)?;
+                                // `y.*` of an inner USING join keeps y's key,
+                                // which reads the output key.
+                                let side = target.strip_suffix(".*").unwrap_or(target).replace('`', "");
+                                for (key, redirect) in self.sql.join_key_redirects_of(&side) {
+                                    let Some(alias) = redirect else { continue };
+                                    let found = input.schema().iter().find(|(qualifier, field)| {
+                                        qualifier.is_some_and(|q| q.table() == alias)
+                                            && field.name().eq_ignore_ascii_case(&key)
+                                    });
+                                    if let Some((qualifier, field)) = found {
+                                        if !expanded.iter().any(|e| e.schema_name().to_string().eq_ignore_ascii_case(field.name())) {
+                                            expressions.push(
+                                                Expr::Column(datafusion::common::Column::from((qualifier, field)))
+                                                    .alias(field.name()),
+                                            );
+                                        }
+                                    }
+                                }
+                                expressions.extend(expanded);
                             }
                             Some(proto::expression::ExprType::UnresolvedStar(_)) => {
                                 expressions.extend(input_field_names.iter().map(|name| col(name)));
@@ -11195,7 +11213,7 @@ impl ConnectSession {
                     }
                     input
                         .select(unique_output_names(expressions))
-                        .map_err(ConnectError::Sql)
+                        .map_err(|error| spark_ambiguous_reference(error, input.schema()))
                 }
                 Some(proto::relation::RelType::WithColumns(with_columns)) => {
                     // A generator adds rows: plan it as `select('*', gen)`.
@@ -12617,13 +12635,51 @@ impl ConnectSession {
                             candidate
                         })
                         .collect::<Vec<_>>();
-                    let left_join_projection = left_names
+                    // A side that is itself a join can repeat a name (`v` of
+                    // both its inputs): those columns travel under unique
+                    // names and come back with their own qualifiers.
+                    let side_columns = |query: &NativeQuery, keys: &[String], side: &str| {
+                        let fields: Vec<_> = query
+                            .schema()
+                            .iter()
+                            .map(|(qualifier, field)| (qualifier.cloned(), field.name().clone()))
+                            .collect();
+                        fields
+                            .iter()
+                            .enumerate()
+                            .map(|(index, (qualifier, name))| {
+                                let repeated = !keys.contains(name)
+                                    && fields.iter().filter(|(_, other)| other == name).count() > 1;
+                                if repeated {
+                                    (
+                                        Expr::Column(datafusion::common::Column::new(
+                                            qualifier.clone(),
+                                            name.clone(),
+                                        )),
+                                        format!("__spark_using_{side}_{index}"),
+                                        name.clone(),
+                                        qualifier.clone(),
+                                    )
+                                } else {
+                                    (
+                                        Expr::Column(datafusion::common::Column::new_unqualified(
+                                            name.clone(),
+                                        )),
+                                        name.clone(),
+                                        name.clone(),
+                                        None,
+                                    )
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    let left_columns = side_columns(&left, &left_keys, "l");
+                    let right_columns = side_columns(&right, &right_keys, "r");
+                    let left_join_projection = left_columns
                         .iter()
-                        .map(|name| {
+                        .map(|(source, inner, name, _)| {
                             let key_index = left_keys.iter().position(|key| key == name);
-                            let mut expression = Expr::Column(
-                                datafusion::common::Column::new_unqualified(name.clone()),
-                            );
+                            let mut expression = source.clone();
                             if let Some(index) = key_index {
                                 if let Some(data_type) = &key_common_types[index] {
                                     expression = datafusion::logical_expr::expr_fn::cast(
@@ -12633,17 +12689,15 @@ impl ConnectSession {
                                 }
                                 expression.alias(join_key_names[index].clone())
                             } else {
-                                expression.alias(name.clone())
+                                expression.alias(inner.clone())
                             }
                         })
                         .collect::<Vec<_>>();
-                    let right_join_projection = right_names
+                    let right_join_projection = right_columns
                         .iter()
-                        .map(|name| {
+                        .map(|(source, inner, name, _)| {
                             let key_index = right_keys.iter().position(|key| key == name);
-                            let mut expression = Expr::Column(
-                                datafusion::common::Column::new_unqualified(name.clone()),
-                            );
+                            let mut expression = source.clone();
                             if let Some(index) = key_index {
                                 if let Some(data_type) = &key_common_types[index] {
                                     expression = datafusion::logical_expr::expr_fn::cast(
@@ -12653,7 +12707,7 @@ impl ConnectSession {
                                 }
                                 expression.alias(join_key_names[index].clone())
                             } else {
-                                expression.alias(name.clone())
+                                expression.alias(inner.clone())
                             }
                         })
                         .collect::<Vec<_>>();
@@ -12760,19 +12814,26 @@ impl ConnectSession {
                             None => output_key.alias(output_name),
                         });
                     }
-                    projection.extend(
-                        left_names
+                    let side_output = |columns: &[(Expr, String, String, Option<datafusion::common::TableReference>)],
+                                       using: &std::collections::HashSet<&str>,
+                                       alias: &str| {
+                        columns
                             .iter()
-                            .filter(|name| !left_using_names.contains(name.as_str()))
-                            .map(|name| qualified_column(left_join_alias, name)),
-                    );
+                            .filter(|(_, _, name, _)| !using.contains(name.as_str()))
+                            .map(|(_, inner, name, qualifier)| match qualifier {
+                                Some(qualifier) => qualified_column(alias, inner)
+                                    .alias_qualified(Some(qualifier.clone()), name.clone()),
+                                None => qualified_column(alias, name),
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    projection.extend(side_output(&left_columns, &left_using_names, left_join_alias));
                     if !left_only_join {
-                        projection.extend(
-                            right_names
-                                .iter()
-                                .filter(|name| !right_using_names.contains(name.as_str()))
-                                .map(|name| qualified_column(right_join_alias, name)),
-                        );
+                        projection.extend(side_output(
+                            &right_columns,
+                            &right_using_names,
+                            right_join_alias,
+                        ));
                     }
                     joined.select(projection).map_err(ConnectError::Sql)
                 }
@@ -16607,6 +16668,38 @@ fn schema_fields_to_ddl(
         })
         .collect::<Result<Vec<_>, ConnectError>>()
         .map(|definitions| definitions.join(", "))
+}
+
+/// Spark's `AMBIGUOUS_REFERENCE` for DataFusion's ambiguous column error,
+/// listing the input columns of that name (internal qualifiers hidden).
+fn spark_ambiguous_reference(
+    error: datafusion::error::DataFusionError,
+    schema: &datafusion::common::DFSchema,
+) -> ConnectError {
+    let field = match error.find_root() {
+        datafusion::error::DataFusionError::SchemaError(schema_error, _) => match schema_error.as_ref() {
+            datafusion::common::SchemaError::AmbiguousReference { field } => Some(field.name.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(name) = field else {
+        return ConnectError::Sql(error);
+    };
+    let candidates: Vec<String> = schema
+        .iter()
+        .filter(|(_, candidate)| candidate.name().eq_ignore_ascii_case(&name))
+        .map(|(qualifier, candidate)| match qualifier {
+            Some(qualifier) if !qualifier.table().starts_with("__") => {
+                format!("`{}`.`{}`", qualifier.table(), candidate.name())
+            }
+            _ => format!("`{}`", candidate.name()),
+        })
+        .collect();
+    ConnectError::UnsupportedPlan(format!(
+        "[AMBIGUOUS_REFERENCE] Reference `{name}` is ambiguous, could be: [{}]. SQLSTATE: 42704",
+        candidates.join(", ")
+    ))
 }
 
 fn quote_ddl_identifier(identifier: &str) -> String {

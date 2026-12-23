@@ -17,7 +17,7 @@ Conferido no código do HEAD `ccee8a5` e com probes contra o Spark 4.3.0 de refe
 | Prioridade | Ponto | Estado atual |
 | --- | --- | --- |
 | P3 | Streaming: restos | `session_window` e agregações não decomponíveis (`collect_list`, `first`…) ainda guardam as linhas de entrada até a sessão/janela fechar (resultado igual, estado maior); Scala `foreach`/`foreachBatch` (plugin JVM); `explain()` do streaming mostra só o cabeçalho do plano; `exceptAll` stream-static em update; `input_file_name()`/`_metadata` em SQL (`json.`+"`path`"+`, tabelas, views). |
-| P3 | Join USING aninhado | `a.join(b,'k').join(c,'k')` com coluna não-chave repetida (`v` em a, b e c) dá "Ambiguous reference"; `y.*` depois de `join(..., 'k')` não traz a chave. |
+| P3 | Join USING: `y.*` em outer join | `a.alias(x).join(b.alias(y),"k","full"/"right")` com `y.*`/`x.*` do lado sem a chave na saída não traz a chave daquele lado (o Spark guarda a chave de cada lado oculta). Encadeado com coluna repetida e `y.*` em inner já batem. |
 | P3 | Nomes de arquivo em object storage | Saída em S3/GCS/ABFS mantém os nomes do DataFusion (`<id>_<n>.parquet`) e não grava `_SUCCESS`; local já usa `part-NNNNN-<uuid>-c000`. |
 | P2 | Python distribuído | `mapInPandas`/`mapInArrow`/`applyInPandas`/RDD Python rodam em subprocesso no servidor Connect, não nos workers. |
 | P2 | ML | 40 `collect().await` em `ml_command.rs`: treino e parte dos transforms coletam no driver. 163 registros `partial_native_rust`. |
@@ -109,6 +109,7 @@ Conferido com probes contra o Spark 4.3.0:
 - `foreachBatch` recebe também os batches vazios (sem dados), como no Spark.
 - `input_file_name()`, `input_file_block_start()`/`_length()` e a coluna oculta `_metadata` (file_path, file_name, file_size, file_block_start, file_block_length, file_modification_time) em leitura de arquivo pela DataFrame API (select, withColumn, filter, groupBy, sort); acima de join com mais de uma fonte, `MULTI_SOURCES_UNSUPPORTED_FOR_EXPRESSION` como no Spark.
 - `input_file_name()`/`_metadata` também em streaming (file source).
+- Join USING encadeado (`a.join(b,"k").join(c,"k")` com `v` nos três) e `y.*` depois de inner join USING iguais ao Spark; referência ambígua dá `AMBIGUOUS_REFERENCE`.
 - Agregação encadeada em append (agregação externa agrupando pela janela/event time da interna, como no Spark; sem isso, `STREAMING_OUTPUT_MODE.UNSUPPORTED_OPERATION`) e join stream-static acima de agregação com watermark.
 - `subtract`/`except` stream-static vira anti join + agregação como no Spark (update funciona; append falha em runtime com `UNSUPPORTED_STREAMING_OPERATOR_WITHOUT_WATERMARK`, também para `exceptAll`).
 - `dropDuplicates` acima de agregação em complete/update/append deduplica a saída da agregação entre batches; batch complete sem linhas esvazia o memory sink.
