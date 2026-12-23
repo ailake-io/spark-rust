@@ -17,12 +17,11 @@ Conferido no código do HEAD `ccee8a5` e com probes contra o Spark 4.3.0 de refe
 | Prioridade | Ponto | Estado atual |
 | --- | --- | --- |
 | Desempenho (resultado igual) | Estado do streaming | `session_window` e agregações não decomponíveis (`collect_list`, `first`…) guardam as linhas de entrada até a sessão/janela fechar em vez de parciais por grupo: mesmo resultado do Spark, mais memória em janelas longas. |
-| P3 | Sink de arquivo do streaming: leitura (resto) | Saída particionada (`partitionBy`) lida por SQL `format.\`dir\`` ainda lista todos os arquivos visíveis. |
 | P2 | Python distribuído | `mapInPandas`/`mapInArrow`/`applyInPandas`/RDD Python rodam em subprocesso no servidor Connect, não nos workers. |
 | P2 | ML | 40 `collect().await` em `ml_command.rs`: treino e parte dos transforms coletam no driver. 163 registros `partial_native_rust`. |
 | P2 | GraphX | Só execução local. |
 | P2 | RDD | Sem `collectWithJobGroup`, `getResourceProfile`, `withResources`; `barrier` só local; 14 auditorias pendentes e 12 com semântica não verificada (Codex na frente RDD). |
-| P3 | Lateral correlacionado: limites | Até 10 mil valores distintos do lado de fora e 10 milhões de linhas por lado por query (DataFrame e SQL); nome solto que existe em duas relações da esquerda volta ao erro do DataFusion. |
+| P3 | Lateral correlacionado: limites | Fallback por valor de fora: padrão 10 mil valores distintos e 10 milhões de linhas por lado (DataFrame e SQL), ajustáveis por `SPARK_RUST_LATERAL_MAX_BINDINGS`/`_ROWS`/`_BYTES`/`_ARROW_BYTES`; acima disso erro (Spark não tem limite). Decorrelar em join tira o limite. |
 | P3 | `input_file_name()` em SQL: object storage | Tabela/temp view em s3a/gs/abfs devolve vazio em SQL (local fechado; pelo DataFrame funciona). |
 | Plugin JVM (fica para o fim) | Hadoop/Scala | `saveAsHadoopFile`/`saveAsHadoopDataset` e demais `saveAsHadoop*`; invocar função de `CREATE FUNCTION ... AS 'classe'` (precisa de bridge e tipo de retorno); `CREATE TEMPORARY FUNCTION` com classe; Scala `foreach`/`foreachBatch` do streaming; listeners/callbacks Scala. |
 | Dependente da JVM | JPEG YCCK | O Spark lê pelo ImageIO do JDK, que converte YCCK/CMYK com a gestão de cor do próprio JDK; a decodificação nativa fica a poucos níveis por canal (mediana 1–4) e igualdade exata exigiria reproduzir essa conversão do JDK. |

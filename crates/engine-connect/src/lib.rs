@@ -14652,12 +14652,6 @@ fn lateral_right_is_independent_leaf(relation: &proto::Relation) -> bool {
     }
 }
 
-/// ponytail: one plan per distinct outer binding; decorrelating into a join
-/// would lift this.
-const MAX_CORRELATED_LATERAL_BINDINGS: usize = 10_000;
-/// Left rows and output rows materialized by a correlated lateral join.
-const MAX_CORRELATED_LATERAL_ROWS: usize = 10_000_000;
-const MAX_CORRELATED_LATERAL_ARROW_BYTES: usize = 256 * 1024 * 1024;
 
 /// Execute the bounded local fallback for Spark Connect LateralJoin plans
 /// whose right side is correlated or is not an independent leaf.
@@ -14672,6 +14666,12 @@ async fn execute_correlated_lateral_join(
     session: &ConnectSession,
     join: &proto::LateralJoin,
 ) -> Result<NativeQuery, ConnectError> {
+    // ponytail: one plan per distinct outer binding; decorrelating into a
+    // join would lift these (env `SPARK_RUST_LATERAL_MAX_*` raises them).
+    let max_bindings = engine_sql::spark_lateral_limit("BINDINGS", 10_000);
+    // Left rows and output rows materialized by a correlated lateral join.
+    let max_rows = engine_sql::spark_lateral_limit("ROWS", 10_000_000);
+    let max_bytes = engine_sql::spark_lateral_limit("ARROW_BYTES", 256 * 1024 * 1024);
     let left_relation = join
         .left
         .as_deref()
@@ -14707,9 +14707,9 @@ async fn execute_correlated_lateral_join(
         right_names,
     };
     let left_batches = left_query.collect().await.map_err(ConnectError::Sql)?;
-    if left_batches.iter().map(RecordBatch::num_rows).sum::<usize>() > MAX_CORRELATED_LATERAL_ROWS {
+    if left_batches.iter().map(RecordBatch::num_rows).sum::<usize>() > max_rows {
         return Err(ConnectError::UnsupportedPlan(format!(
-            "correlated LateralJoin currently supports at most {MAX_CORRELATED_LATERAL_ROWS} left rows"
+            "correlated LateralJoin currently supports at most {max_rows} left rows"
         )));
     }
     let left_batch = if left_batches.is_empty() {
@@ -14759,9 +14759,9 @@ async fn execute_correlated_lateral_join(
             let batches = match bound_results.get(&binding) {
                 Some(batches) => batches.clone(),
                 None => {
-                    if bound_results.len() >= MAX_CORRELATED_LATERAL_BINDINGS {
+                    if bound_results.len() >= max_bindings {
                         return Err(ConnectError::UnsupportedPlan(format!(
-                            "correlated LateralJoin currently supports at most {MAX_CORRELATED_LATERAL_BINDINGS} distinct outer values per query"
+                            "correlated LateralJoin currently supports at most {max_bindings} distinct outer values per query"
                         )));
                     }
                     let query = session.plan_relation(&right).await?;
@@ -14782,9 +14782,9 @@ async fn execute_correlated_lateral_join(
             };
             let matched_rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
             let added_rows = matched_rows.max(usize::from(is_left_join));
-            if left_indices.len().saturating_add(added_rows) > MAX_CORRELATED_LATERAL_ROWS {
+            if left_indices.len().saturating_add(added_rows) > max_rows {
                 return Err(ConnectError::UnsupportedPlan(format!(
-                    "correlated LateralJoin currently supports at most {MAX_CORRELATED_LATERAL_ROWS} output rows"
+                    "correlated LateralJoin currently supports at most {max_rows} output rows"
                 )));
             }
             output_bytes = output_bytes.saturating_add(added_rows * std::mem::size_of::<u32>());
@@ -14796,9 +14796,9 @@ async fn execute_correlated_lateral_join(
                             "correlated LateralJoin output byte count overflow".into(),
                         )
                     })?;
-                if output_bytes > MAX_CORRELATED_LATERAL_ARROW_BYTES {
+                if output_bytes > max_bytes {
                     return Err(ConnectError::UnsupportedPlan(format!(
-                        "correlated LateralJoin output exceeds {MAX_CORRELATED_LATERAL_ARROW_BYTES} Arrow bytes"
+                        "correlated LateralJoin output exceeds {max_bytes} Arrow bytes"
                     )));
                 }
                 if batch.num_rows() == 0 {

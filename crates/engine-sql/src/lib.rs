@@ -11460,6 +11460,15 @@ fn spark_input_files(root: &std::path::Path) -> std::collections::HashSet<std::p
     files
 }
 
+/// Guard of the per-outer-value LATERAL fallback (SQL and DataFrame):
+/// `SPARK_RUST_LATERAL_MAX_{BINDINGS,ROWS,BYTES}` raises it.
+pub fn spark_lateral_limit(name: &str, default: usize) -> usize {
+    std::env::var(format!("SPARK_RUST_LATERAL_MAX_{name}"))
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
 fn spark_percent_decode(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -21252,9 +21261,9 @@ impl NativeSession {
         use datafusion::arrow::datatypes::{Field, Schema};
         use std::collections::HashMap;
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        const MAX_BINDINGS: usize = 10_000;
-        const MAX_ROWS: usize = 10_000_000;
-        const MAX_BYTES: usize = 1024 * 1024 * 1024;
+        let max_bindings = spark_lateral_limit("BINDINGS", 10_000);
+        let max_rows = spark_lateral_limit("ROWS", 10_000_000);
+        let max_bytes = spark_lateral_limit("BYTES", 1024 * 1024 * 1024);
         let Some(lateral) = spark_lateral::split(query) else {
             return Ok(None);
         };
@@ -21281,7 +21290,7 @@ impl NativeSession {
         }
         let too_big = || {
             DataFusionError::Plan(format!(
-                "correlated LATERAL subquery supports at most {MAX_ROWS} rows and {MAX_BYTES} bytes per side"
+                "correlated LATERAL subquery supports at most {max_rows} rows and {max_bytes} bytes per side"
             ))
         };
         // The caps hold while the left side is read, not after.
@@ -21293,7 +21302,7 @@ impl NativeSession {
             let batch = batch?;
             left_rows = left_rows.saturating_add(batch.num_rows());
             left_bytes = left_bytes.saturating_add(batch.get_array_memory_size());
-            if left_rows > MAX_ROWS || left_bytes > MAX_BYTES {
+            if left_rows > max_rows || left_bytes > max_bytes {
                 return Err(too_big());
             }
             left_batches.push(batch);
@@ -21343,9 +21352,9 @@ impl NativeSession {
                         .collect::<Result<Vec<_>>>()?
                 };
                 if !cache.contains_key(&key) {
-                    if cache.len() >= MAX_BINDINGS {
+                    if cache.len() >= max_bindings {
                         return Err(DataFusionError::Plan(format!(
-                            "correlated LATERAL subquery supports at most {MAX_BINDINGS} distinct outer values per query"
+                            "correlated LATERAL subquery supports at most {max_bindings} distinct outer values per query"
                         )));
                     }
                     let planned = Box::pin(self.sql_normalized_with_lateral(&bound)).await?;
@@ -21363,7 +21372,7 @@ impl NativeSession {
                     bytes = bytes
                         .saturating_add(batch.get_array_memory_size())
                         .saturating_add(batch.num_rows() * std::mem::size_of::<u32>());
-                    if row_ids.len() + batch.num_rows() > MAX_ROWS || bytes > MAX_BYTES {
+                    if row_ids.len() + batch.num_rows() > max_rows || bytes > max_bytes {
                         return Err(too_big());
                     }
                     row_ids.extend(std::iter::repeat_n(row as u32, batch.num_rows()));
