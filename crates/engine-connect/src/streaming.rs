@@ -162,6 +162,8 @@ enum SourceKind {
         seen: HashSet<std::path::PathBuf>,
         /// Files of the last trigger, cleaned (`cleanSource`) once committed.
         to_clean: Vec<std::path::PathBuf>,
+        /// Add the file tags `input_file_name()`/`_metadata` read.
+        tag_files: bool,
     },
     TableSnapshot {
         relation: proto::Relation,
@@ -2391,6 +2393,7 @@ fn detect_source(rel: &proto::Relation) -> Option<SourceKind> {
                         schema: source.schema.clone(),
                         seen: HashSet::new(),
                         to_clean: Vec::new(),
+                        tag_files: false,
                     })
                 }
             }
@@ -4100,6 +4103,10 @@ impl ConnectSession {
         let set_op_input = self.rewrite_stream_set_op(input, mode_text == "append").await?;
         let from_set_op = set_op_input.is_some();
         let owned_input = set_op_input.unwrap_or_else(|| input.clone());
+        // input_file_name()/_metadata read tags the file source adds.
+        let file_tagged = crate::input_file::rewrite_streaming(&owned_input);
+        let tag_files = file_tagged.is_some();
+        let owned_input = file_tagged.unwrap_or(owned_input);
         let input = &owned_input;
         check_streaming_operators(input, &mode_text)?;
         let stream_join = has_stream_stream_join(input);
@@ -4119,6 +4126,9 @@ impl ConnectSession {
                     .into(),
             )
         })?;
+        if let SourceKind::Files { tag_files: tag, .. } = &mut source {
+            *tag = tag_files;
+        }
         let (sink_path_text, sink_table_name) = match &start.sink_destination {
             Some(proto::write_stream_operation_start::SinkDestination::Path(path)) => {
                 (path.clone(), None)
@@ -5714,6 +5724,7 @@ async fn collect_plain_trigger(
             schema,
             seen,
             to_clean,
+            tag_files,
         } => {
             let mut files = Vec::new();
             for root in paths {
@@ -5806,6 +5817,11 @@ async fn collect_plain_trigger(
                         schema.as_deref().filter(|text| !text.trim().is_empty()),
                     )
                     .await?;
+                let query = if *tag_files {
+                    crate::input_file::tag_file(query, file)?
+                } else {
+                    query
+                };
                 batches.extend(query.collect().await.map_err(ConnectError::Sql)?);
             }
             Ok((batches, false))

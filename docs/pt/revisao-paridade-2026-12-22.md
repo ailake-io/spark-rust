@@ -16,7 +16,7 @@ Conferido no código do HEAD `ccee8a5` e com probes contra o Spark 4.3.0 de refe
 
 | Prioridade | Ponto | Estado atual |
 | --- | --- | --- |
-| P3 | Streaming: restos | `session_window` e agregações não decomponíveis (`collect_list`, `first`…) ainda guardam as linhas de entrada até a sessão/janela fechar (resultado igual, estado maior); Scala `foreach`/`foreachBatch` (plugin JVM); `explain()` do streaming mostra só o cabeçalho do plano; `exceptAll` stream-static em update; `input_file_name()`/`_metadata` em SQL (`json.`+"`path`"+`, tabelas, views) e em streaming. |
+| P3 | Streaming: restos | `session_window` e agregações não decomponíveis (`collect_list`, `first`…) ainda guardam as linhas de entrada até a sessão/janela fechar (resultado igual, estado maior); Scala `foreach`/`foreachBatch` (plugin JVM); `explain()` do streaming mostra só o cabeçalho do plano; `exceptAll` stream-static em update; `input_file_name()`/`_metadata` em SQL (`json.`+"`path`"+`, tabelas, views). |
 | P3 | Join USING aninhado | `a.join(b,'k').join(c,'k')` com coluna não-chave repetida (`v` em a, b e c) dá "Ambiguous reference"; `y.*` depois de `join(..., 'k')` não traz a chave. |
 | P3 | Nomes de arquivo em object storage | Saída em S3/GCS/ABFS mantém os nomes do DataFusion (`<id>_<n>.parquet`) e não grava `_SUCCESS`; local já usa `part-NNNNN-<uuid>-c000`. |
 | P2 | Python distribuído | `mapInPandas`/`mapInArrow`/`applyInPandas`/RDD Python rodam em subprocesso no servidor Connect, não nos workers. |
@@ -108,6 +108,7 @@ Conferido com probes contra o Spark 4.3.0:
 - `status`: `Initializing sources` → `Processing new data` → `Waiting for data to arrive` / `Stopped`; `explain()` devolve `== Physical Plan ==` (ou `No physical plan. Waiting for data.`).
 - `foreachBatch` recebe também os batches vazios (sem dados), como no Spark.
 - `input_file_name()`, `input_file_block_start()`/`_length()` e a coluna oculta `_metadata` (file_path, file_name, file_size, file_block_start, file_block_length, file_modification_time) em leitura de arquivo pela DataFrame API (select, withColumn, filter, groupBy, sort); acima de join com mais de uma fonte, `MULTI_SOURCES_UNSUPPORTED_FOR_EXPRESSION` como no Spark.
+- `input_file_name()`/`_metadata` também em streaming (file source).
 - Agregação encadeada em append (agregação externa agrupando pela janela/event time da interna, como no Spark; sem isso, `STREAMING_OUTPUT_MODE.UNSUPPORTED_OPERATION`) e join stream-static acima de agregação com watermark.
 - `subtract`/`except` stream-static vira anti join + agregação como no Spark (update funciona; append falha em runtime com `UNSUPPORTED_STREAMING_OPERATOR_WITHOUT_WATERMARK`, também para `exceptAll`).
 - `dropDuplicates` acima de agregação em complete/update/append deduplica a saída da agregação entre batches; batch complete sem linhas esvazia o memory sink.

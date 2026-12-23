@@ -398,6 +398,111 @@ pub(crate) async fn rewrite(
     }))
 }
 
+/// A streaming plan with our expressions replaced by the tag columns the
+/// file source adds to each file's rows (`tag_file`), the tags dropped at
+/// the root.
+pub(crate) fn rewrite_streaming(relation: &proto::Relation) -> Option<proto::Relation> {
+    fn walk(relation: &mut proto::Relation) -> usize {
+        let mut count = 0;
+        if let Some((expressions, named)) = own_expressions(relation) {
+            for expression in expressions {
+                let name = named.then(|| output_name(expression)).flatten();
+                let replaced = replace(expression);
+                if replaced > 0 {
+                    count += replaced;
+                    if let Some(name) = name {
+                        let inner = std::mem::take(expression);
+                        expression.expr_type = Some(ExprType::Alias(Box::new(proto::expression::Alias {
+                            expr: Some(Box::new(inner)),
+                            name: vec![name],
+                            metadata: None,
+                        })));
+                    }
+                }
+            }
+        }
+        for child in children_mut(relation) {
+            count += walk(child);
+        }
+        count
+    }
+    let mut rewritten = relation.clone();
+    if walk(&mut rewritten) == 0 {
+        return None;
+    }
+    Some(proto::Relation {
+        common: None,
+        rel_type: Some(RelType::Drop(Box::new(proto::Drop {
+            input: Some(Box::new(rewritten)),
+            columns: Vec::new(),
+            column_names: [FILE, START, LENGTH, METADATA].map(String::from).to_vec(),
+        }))),
+    })
+}
+
+fn children_mut(relation: &mut proto::Relation) -> Vec<&mut proto::Relation> {
+    let inputs: Vec<&mut Option<Box<proto::Relation>>> = match relation.rel_type.as_mut() {
+        Some(RelType::Project(r)) => vec![&mut r.input],
+        Some(RelType::Filter(r)) => vec![&mut r.input],
+        Some(RelType::WithColumns(r)) => vec![&mut r.input],
+        Some(RelType::WithColumnsRenamed(r)) => vec![&mut r.input],
+        Some(RelType::Drop(r)) => vec![&mut r.input],
+        Some(RelType::ToDf(r)) => vec![&mut r.input],
+        Some(RelType::SubqueryAlias(r)) => vec![&mut r.input],
+        Some(RelType::Hint(r)) => vec![&mut r.input],
+        Some(RelType::Aggregate(r)) => vec![&mut r.input],
+        Some(RelType::Sort(r)) => vec![&mut r.input],
+        Some(RelType::Limit(r)) => vec![&mut r.input],
+        Some(RelType::Deduplicate(r)) => vec![&mut r.input],
+        Some(RelType::WithWatermark(r)) => vec![&mut r.input],
+        _ => Vec::new(),
+    };
+    inputs.into_iter().filter_map(|input| input.as_deref_mut()).collect()
+}
+
+/// `query` (one file's rows) with the tag columns for `path`.
+pub(crate) fn tag_file(
+    query: engine_sql::NativeQuery,
+    path: &std::path::Path,
+) -> Result<engine_sql::NativeQuery, ConnectError> {
+    use datafusion::prelude::lit;
+    use datafusion::scalar::ScalarValue;
+    let meta = std::fs::metadata(path)
+        .map_err(|error| ConnectError::UnsupportedPlan(format!("{}: {error}", path.display())))?;
+    let absolute = std::path::absolute(path)
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_string_lossy().into_owned());
+    let uri = uri_path(&absolute);
+    let size = meta.len() as i64;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |duration| duration.as_micros() as i64);
+    let metadata = datafusion::functions::core::expr_fn::named_struct(vec![
+        lit("file_path"),
+        lit(format!("file:{uri}")),
+        lit("file_name"),
+        lit(absolute.rsplit('/').next().unwrap_or_default().to_owned()),
+        lit("file_size"),
+        lit(size),
+        lit("file_block_start"),
+        lit(0i64),
+        lit("file_block_length"),
+        lit(size),
+        lit("file_modification_time"),
+        lit(ScalarValue::TimestampMicrosecond(Some(modified), Some("UTC".into()))),
+    ]);
+    query
+        .with_columns(vec![
+            (FILE.into(), lit(format!("file://{uri}"))),
+            (START.into(), lit(0i64)),
+            (LENGTH.into(), lit(size)),
+            (METADATA.into(), metadata),
+        ])
+        .map_err(ConnectError::Sql)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
