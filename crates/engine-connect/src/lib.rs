@@ -6071,9 +6071,10 @@ impl ConnectSession {
         }
     }
 
-    /// `input` (a USING join's output projection) also carrying `side`'s
-    /// own key `inner` from inside the join, and the column reading it as
-    /// `key`. `None` when `input` is not that join's output any more.
+    /// `input` (a USING join's output, possibly under filters, sorts,
+    /// limits and projections) also carrying `side`'s own key `inner` from
+    /// inside the join, and the column reading it as `key`. `None` when the
+    /// join is not reached through those nodes.
     fn with_hidden_join_key(
         &self,
         input: &NativeQuery,
@@ -6081,29 +6082,65 @@ impl ConnectSession {
         inner: &str,
         key: &str,
     ) -> Result<Option<(NativeQuery, Expr)>, ConnectError> {
+        use datafusion::common::{Column, TableReference};
         use datafusion::logical_expr::{LogicalPlan, Projection};
-        let LogicalPlan::Projection(projection) = input.logical_plan() else {
-            return Ok(None);
-        };
-        let Some((qualifier, field)) = projection.input.schema().iter().find(|(qualifier, field)| {
-            qualifier.is_some_and(|q| q.table() == side) && field.name() == inner
-        }) else {
-            return Ok(None);
-        };
         let hidden = format!("__spark_using_{side}_{inner}");
-        let mut expressions = projection.expr.clone();
-        if !projection.schema.has_column_with_unqualified_name(&hidden) {
-            expressions.push(
-                Expr::Column(datafusion::common::Column::from((qualifier, field)))
-                    .alias_qualified(qualifier.cloned(), hidden.clone()),
-            );
+        // The plan with the hidden column added, and its qualifier.
+        fn carry(
+            plan: &LogicalPlan,
+            side: &str,
+            inner: &str,
+            hidden: &str,
+        ) -> datafusion::common::Result<Option<(LogicalPlan, Option<TableReference>)>> {
+            match plan {
+                LogicalPlan::Projection(projection) => {
+                    if let Some(qualifier) = plan.schema().iter().find_map(|(qualifier, field)| {
+                        (field.name() == hidden).then(|| qualifier.cloned())
+                    }) {
+                        return Ok(Some((plan.clone(), qualifier)));
+                    }
+                    let joined = projection.input.schema().iter().find(|(qualifier, field)| {
+                        qualifier.is_some_and(|q| q.table() == side) && field.name() == inner
+                    });
+                    let (new_input, extra, qualifier) = match joined {
+                        // The join's own output projection.
+                        Some((qualifier, field)) => (
+                            Arc::clone(&projection.input),
+                            Expr::Column(Column::from((qualifier, field)))
+                                .alias_qualified(qualifier.cloned(), hidden),
+                            qualifier.cloned(),
+                        ),
+                        None => {
+                            let Some((input, qualifier)) = carry(&projection.input, side, inner, hidden)? else {
+                                return Ok(None);
+                            };
+                            let column = Expr::Column(Column::new(qualifier.clone(), hidden));
+                            (Arc::new(input), column, qualifier)
+                        }
+                    };
+                    let mut expressions = projection.expr.clone();
+                    expressions.push(extra);
+                    let plan = LogicalPlan::Projection(Projection::try_new(expressions, new_input)?);
+                    Ok(Some((plan, qualifier)))
+                }
+                LogicalPlan::Filter(_)
+                | LogicalPlan::Sort(_)
+                | LogicalPlan::Limit(_)
+                | LogicalPlan::Repartition(_) => {
+                    let Some((input, qualifier)) = carry(plan.inputs()[0], side, inner, hidden)? else {
+                        return Ok(None);
+                    };
+                    Ok(Some((plan.with_new_exprs(plan.expressions(), vec![input])?, qualifier)))
+                }
+                _ => Ok(None),
+            }
         }
-        let plan = LogicalPlan::Projection(
-            Projection::try_new(expressions, Arc::clone(&projection.input))
-                .map_err(ConnectError::Sql)?,
-        );
-        let column = Expr::Column(datafusion::common::Column::new(qualifier.cloned(), hidden))
-            .alias(key);
+        let Some((plan, qualifier)) =
+            carry(input.logical_plan(), side, inner, &hidden).map_err(ConnectError::Sql)?
+        else {
+            return Ok(None);
+        };
+        let column = Expr::Column(Column::new(qualifier, hidden)).alias(key);
         Ok(Some((self.sql.query_from_plan(plan), column)))
     }
 
