@@ -719,3 +719,73 @@ impl datafusion::logical_expr::planner::ExprPlanner for StringArithmeticPlanner 
         Ok(PlannerResult::Original(expr))
     }
 }
+
+/// DataFrame expressions: the operand coercion of [`StringArithmeticPlanner`]
+/// applied to built `BinaryExpr`s, whose types DataFusion would refuse.
+pub(crate) fn coerce_operands(
+    expr: Expr,
+    schema: &datafusion::common::DFSchema,
+    ansi: bool,
+) -> Result<Transformed<Expr>> {
+    expr.transform_up(|expr| {
+        let Expr::BinaryExpr(BinaryExpr { left, op, right }) = &expr else {
+            return Ok(Transformed::no(expr));
+        };
+        let (Ok(lt), Ok(rt)) = (left.get_type(schema), right.get_type(schema)) else {
+            return Ok(Transformed::no(expr));
+        };
+        let cast = |e: &Expr, data_type: DataType| {
+            Box::new(Expr::Cast(datafusion::logical_expr::Cast::new(
+                Box::new(e.clone()),
+                data_type,
+            )))
+        };
+        let (kind, symbol) = match op {
+            Operator::Plus => (OpKind::Arithmetic, "+"),
+            Operator::Minus => (OpKind::Arithmetic, "-"),
+            Operator::Multiply => (OpKind::Arithmetic, "*"),
+            Operator::Divide => (OpKind::Arithmetic, "/"),
+            Operator::Modulo => (OpKind::Arithmetic, "%"),
+            Operator::BitwiseAnd => (OpKind::Bitwise, "&"),
+            Operator::BitwiseOr => (OpKind::Bitwise, "|"),
+            Operator::BitwiseXor => (OpKind::Bitwise, "^"),
+            Operator::Eq
+            | Operator::NotEq
+            | Operator::Lt
+            | Operator::LtEq
+            | Operator::Gt
+            | Operator::GtEq
+            | Operator::IsNotDistinctFrom
+                if ansi =>
+            {
+                // ANSI compares a string with an integral value as BIGINT.
+                let (left, right) = if is_text(&lt) && rt.is_integer() {
+                    (cast(left, DataType::Int64), right.clone())
+                } else if is_text(&rt) && lt.is_integer() {
+                    (left.clone(), cast(right, DataType::Int64))
+                } else {
+                    return Ok(Transformed::no(expr));
+                };
+                return Ok(Transformed::yes(Expr::BinaryExpr(BinaryExpr::new(
+                    left, *op, right,
+                ))));
+            }
+            _ => return Ok(Transformed::no(expr)),
+        };
+        date_arithmetic(symbol, left, &lt, right, &rt)?;
+        let text = || format!("({} {symbol} {})", spark_text(left), spark_text(right));
+        let (left_cast, right_cast) = operand_types(kind, symbol, ansi, &lt, &rt, &text)?;
+        if left_cast.is_none() && right_cast.is_none() {
+            return Ok(Transformed::no(expr));
+        }
+        let side = |e: &Box<Expr>, to: Option<DataType>| match to {
+            Some(data_type) => cast(e, data_type),
+            None => e.clone(),
+        };
+        Ok(Transformed::yes(Expr::BinaryExpr(BinaryExpr::new(
+            side(left, left_cast),
+            *op,
+            side(right, right_cast),
+        ))))
+    })
+}

@@ -21695,7 +21695,7 @@ impl NativeQuery {
                     alias.name = name;
                     Ok(Expr::Alias(alias))
                 }
-                _ => self.resolve_nested_columns(expression),
+                _ => self.resolve_named(expression),
             })
             .collect::<Result<Vec<_>>>()?;
         let expressions = spark_names::tag_cast_only_window_clashes(expressions)?;
@@ -21803,7 +21803,30 @@ impl NativeQuery {
     /// struct fields; DataFusion only knows qualifiers. Rewrites column
     /// references this schema lacks into field extraction when a prefix of
     /// the name is a struct column.
+    /// Columns resolved the Spark way, and operands coerced as Spark does.
     fn resolve_nested_columns(&self, expression: Expr) -> Result<Expr> {
+        Ok(self.resolve_coerced(expression)?.0)
+    }
+
+    /// Like `resolve_nested_columns`; a top-level expression whose operands
+    /// were cast keeps its name.
+    fn resolve_named(&self, expression: Expr) -> Result<Expr> {
+        let (expression, name) = self.resolve_coerced(expression)?;
+        Ok(match name {
+            Some(name) if !matches!(expression, Expr::Alias(_)) => expression.alias(name),
+            _ => expression,
+        })
+    }
+
+    fn resolve_coerced(&self, expression: Expr) -> Result<(Expr, Option<String>)> {
+        let resolved = self.resolve_columns(expression)?;
+        let name = resolved.schema_name().to_string();
+        let ansi = self.0.task_ctx().session_config().options().execution.enable_ansi_mode;
+        let coerced = spark_overflow::coerce_operands(resolved, self.0.schema(), ansi)?;
+        Ok((coerced.data, coerced.transformed.then_some(name)))
+    }
+
+    fn resolve_columns(&self, expression: Expr) -> Result<Expr> {
         use datafusion::common::tree_node::{Transformed, TreeNode};
         use datafusion::common::{Column, TableReference};
         let schema = self.0.schema();
@@ -22121,7 +22144,7 @@ impl NativeQuery {
                         _ => resolved,
                     })
                 }
-                _ => self.resolve_nested_columns(expression),
+                _ => self.resolve_named(expression),
             })
             .collect::<Result<Vec<_>>>()?;
         let aggregates = resolve(aggregates)?;

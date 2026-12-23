@@ -372,3 +372,26 @@ async fn string_operands_coerce_like_spark_ansi() {
         assert!(error.contains(class), "{sql}: {error}");
     }
 }
+
+/// DataFrame `col("s") + col("i")` coerces like SQL.
+#[tokio::test]
+async fn dataframe_string_operands_coerce_like_spark() {
+    use datafusion::prelude::col;
+    let session = NativeSession::new();
+    let frame = session
+        .sql("SELECT '2' AS s, 3 AS i, true AS b")
+        .await
+        .unwrap();
+    let batches = frame
+        .select(vec![col("s") + col("i")])
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let field = batches[0].schema().field(0).clone();
+    assert_eq!(field.name(), "s + i");
+    assert_eq!(field.data_type(), &datafusion::arrow::datatypes::DataType::Int64);
+    assert_eq!(array_value_to_string(batches[0].column(0), 0).unwrap(), "5");
+    let error = frame.select(vec![col("b") + col("i")]).err().unwrap().to_string();
+    assert!(error.contains("BINARY_OP_DIFF_TYPES"), "{error}");
+}
