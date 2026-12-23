@@ -234,9 +234,15 @@ impl Sketch {
     }
 
     fn encode(&self) -> Vec<u8> {
-        if self.family == Family::Theta {
-            return self.encode_ds_theta();
+        match self.family {
+            Family::Theta => self.encode_ds_theta(),
+            Family::TupleDouble | Family::TupleInteger => self.encode_ds_tuple(),
+            Family::Hll => self.encode_internal(),
         }
+    }
+
+    /// Our own layout, which keeps lgK and the summary mode.
+    fn encode_internal(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(16 + self.entries.len() * 16);
         bytes.extend_from_slice(&[b'K', self.family.tag(), self.lgk, self.mode.code()]);
         bytes.extend_from_slice(&self.theta.to_le_bytes());
@@ -248,32 +254,80 @@ impl Sketch {
         bytes
     }
 
-    /// DataSketches theta sketch binary format (preamble v3):
-    /// [preambleLongs=3, serVer=3, family=3, lgNomLongs, lgArrLongs,
-    /// flags, seedHash i16 LE, retainedEntries i32 LE, p f32 LE,
-    /// thetaLong u64 LE] followed by sorted retained hash longs.
+    /// DataSketches `CompactSketch.toByteArrayCompressed()`, as Spark
+    /// serializes theta sketches: empty → v3 8-byte preamble; one hash in
+    /// exact mode → v3 single-item; otherwise v4: [preLongs (1, or 2 with
+    /// theta), serVer=4, family=3, entryBits, numEntriesBytes, flags 0x1A,
+    /// seedHash i16 LE, (thetaLong u64 LE), numEntries LE in
+    /// numEntriesBytes] then the deltas between sorted hashes (from 0)
+    /// bit-packed MSB first, `entryBits` each.
     fn encode_ds_theta(&self) -> Vec<u8> {
-        // Mirrors DataSketches compact serialization exactly:
-        // empty sketch -> 1-long preamble (8 bytes, flags 30);
-        // exact sketch -> 2-long preamble (thetaLong omitted, implied 1.0);
-        // trimmed sketch -> 3-long preamble with thetaLong at offset 16.
         if self.entries.is_empty() {
-            return vec![1, 3, 3, 0, 0, 30, 0, 0];
+            return vec![1, 3, 3, 0, 0, 0x1E, 0, 0];
         }
         let trimmed = self.theta != u64::MAX;
-        let mut bytes = Vec::with_capacity(if trimmed { 24 } else { 16 } + self.entries.len() * 8);
-        bytes.push(if trimmed { 3 } else { 2 }); // preamble longs
-        bytes.push(3); // serialization version
-        bytes.push(3); // family QUICKSELECT
-        bytes.push(0); // lgNomLongs (unused for compact sketches)
-        bytes.push(0); // lgArrLongs
-        bytes.push(26); // compact | ordered | seeded flags
-        bytes.extend_from_slice(&ds_seed_hash().to_le_bytes());
-        bytes.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&1.0_f32.to_le_bytes());
+        let seed_hash = ds_seed_hash().to_le_bytes();
+        if self.entries.len() == 1 && !trimmed {
+            let mut bytes = vec![1, 3, 3, 0, 0, 0x3A, seed_hash[0], seed_hash[1]];
+            bytes.extend_from_slice(&self.entries.keys().next().unwrap().to_le_bytes());
+            return bytes;
+        }
+        let count = self.entries.len();
+        let mut previous = 0u64;
+        let deltas: Vec<u64> = self
+            .entries
+            .keys()
+            .map(|&hash| {
+                let delta = hash - previous;
+                previous = hash;
+                delta
+            })
+            .collect();
+        let entry_bits = 64
+            - deltas
+                .iter()
+                .fold(0, |ored, delta| ored | delta)
+                .leading_zeros();
+        let count_bytes = (32 - (count as u32).leading_zeros()).div_ceil(8) as usize;
+        let mut bytes = vec![
+            if trimmed { 2 } else { 1 },
+            4,
+            3,
+            entry_bits as u8,
+            count_bytes as u8,
+            0x1A,
+            seed_hash[0],
+            seed_hash[1],
+        ];
         if trimmed {
             bytes.extend_from_slice(&self.theta.to_le_bytes());
         }
+        bytes.extend_from_slice(&(count as u32).to_le_bytes()[..count_bytes]);
+        let start = bytes.len();
+        bytes.resize(start + (entry_bits as usize * count).div_ceil(8), 0);
+        let mut bit = start * 8;
+        for delta in deltas {
+            for shift in (0..entry_bits).rev() {
+                if (delta >> shift) & 1 == 1 {
+                    bytes[bit / 8] |= 0x80 >> (bit % 8);
+                }
+                bit += 1;
+            }
+        }
+        bytes
+    }
+
+    /// Partial-aggregate state: like [`Self::encode`], but a theta sketch
+    /// uses the uncompressed v3 layout with lgNomLongs set, so lgK survives.
+    fn encode_state(&self) -> Vec<u8> {
+        if self.family != Family::Theta {
+            return self.encode_internal();
+        }
+        let seed_hash = ds_seed_hash().to_le_bytes();
+        let mut bytes = vec![3, 3, 3, self.lgk, 0, 0x1A, seed_hash[0], seed_hash[1]];
+        bytes.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&1.0_f32.to_le_bytes());
+        bytes.extend_from_slice(&self.theta.to_le_bytes());
         for hash in self.entries.keys() {
             bytes.extend_from_slice(&hash.to_le_bytes());
         }
@@ -292,8 +346,11 @@ impl Sketch {
         if bytes.len() < preamble_bytes {
             return Err(corrupt());
         }
+        // A 1-long preamble is empty, or one hash when the single-item flag is set.
         let retained = if preamble_longs >= 2 {
             u32::from_le_bytes(bytes[8..12].try_into().map_err(|_| corrupt())?) as usize
+        } else if bytes[5] & 0x20 != 0 {
+            1
         } else {
             0
         };
@@ -307,13 +364,7 @@ impl Sketch {
         } else {
             u64::MAX
         };
-        let lgk = if bytes[3] >= 4 {
-            bytes[3]
-        } else {
-            let needed = retained.next_power_of_two().max(16);
-            needed.trailing_zeros().clamp(4, 26) as u8
-        };
-        let mut sketch = Self::new(Family::Theta, lgk, Mode::AlwaysOne)?;
+        let mut sketch = Self::new(Family::Theta, ds_lgk(bytes[3], retained), Mode::AlwaysOne)?;
         sketch.theta = theta;
         for chunk in bytes[preamble_bytes..].chunks_exact(8) {
             let hash = u64::from_le_bytes(chunk.try_into().map_err(|_| corrupt())?);
@@ -322,9 +373,166 @@ impl Sketch {
         Ok(sketch)
     }
 
+    /// DataSketches tuple `CompactSketch.toByteArray()` as Spark writes it:
+    /// [preLongs (1 empty or one exact entry, 2 exact, 3 with theta),
+    /// serVer=3, family=9, type=1 (compact), 0, flags (0x0A, 0x0E empty),
+    /// seedHash i16 LE, (count i32 LE, 0 i32, (thetaLong u64 LE))], then
+    /// per entry its hash u64 LE and summary (f64 or i32 LE, then the mode
+    /// byte), in the slot order of the Union's hash table.
+    fn encode_ds_tuple(&self) -> Vec<u8> {
+        let seed_hash = ds_seed_hash().to_le_bytes();
+        if self.entries.is_empty() {
+            return vec![1, 3, 9, 1, 0, 0x0E, seed_hash[0], seed_hash[1]];
+        }
+        let trimmed = self.theta != u64::MAX;
+        let preamble = if trimmed {
+            3
+        } else if self.entries.len() == 1 {
+            1
+        } else {
+            2
+        };
+        let mut bytes = vec![preamble, 3, 9, 1, 0, 0x0A, seed_hash[0], seed_hash[1]];
+        if preamble >= 2 {
+            bytes.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&[0; 4]);
+        }
+        if trimmed {
+            bytes.extend_from_slice(&self.theta.to_le_bytes());
+        }
+        let hashes: Vec<u64> = self.entries.keys().copied().collect();
+        for hash in ds_table_order(&hashes, self.lgk) {
+            bytes.extend_from_slice(&hash.to_le_bytes());
+            let summary = self.entries[&hash];
+            if self.family == Family::TupleInteger {
+                bytes.extend_from_slice(&(summary as i32).to_le_bytes());
+            } else {
+                bytes.extend_from_slice(&summary.to_le_bytes());
+            }
+            bytes.push(self.mode.code());
+        }
+        bytes
+    }
+
+    fn decode_ds_tuple(bytes: &[u8]) -> Result<Self> {
+        let header = bytes.get(..8).ok_or_else(corrupt)?;
+        let preamble = usize::from(header[0]);
+        if !(1..=3).contains(&preamble) || header[3] != 1 {
+            return Err(corrupt());
+        }
+        let empty = header[5] & 0x04 != 0;
+        let count = match preamble {
+            _ if empty => 0,
+            1 => 1,
+            _ => u32::from_le_bytes(
+                bytes
+                    .get(8..12)
+                    .ok_or_else(corrupt)?
+                    .try_into()
+                    .map_err(|_| corrupt())?,
+            ) as usize,
+        };
+        let theta = if preamble == 3 {
+            u64::from_le_bytes(
+                bytes
+                    .get(16..24)
+                    .ok_or_else(corrupt)?
+                    .try_into()
+                    .map_err(|_| corrupt())?,
+            )
+        } else {
+            u64::MAX
+        };
+        let body = bytes.get(preamble * 8..).ok_or_else(corrupt)?;
+        let (family, width) = match (count, body.len().checked_div(count)) {
+            (0, _) => (Family::TupleDouble, 0),
+            (_, Some(17)) if body.len() == 17 * count => (Family::TupleDouble, 17),
+            (_, Some(13)) if body.len() == 13 * count => (Family::TupleInteger, 13),
+            _ => return Err(corrupt()),
+        };
+        let mode = match body.get(width - 1) {
+            Some(&code) if width > 0 => Mode::from_code(code)?,
+            _ => Mode::Sum,
+        };
+        let mut sketch = Self::new(family, ds_lgk(0, count), mode)?;
+        sketch.theta = theta;
+        for entry in body.chunks_exact(width.max(1)).take(count) {
+            let hash = u64::from_le_bytes(entry[..8].try_into().map_err(|_| corrupt())?);
+            let summary = if family == Family::TupleInteger {
+                f64::from(i32::from_le_bytes(
+                    entry[8..12].try_into().map_err(|_| corrupt())?,
+                ))
+            } else {
+                f64::from_le_bytes(entry[8..16].try_into().map_err(|_| corrupt())?)
+            };
+            sketch.entries.insert(hash, summary);
+        }
+        Ok(sketch)
+    }
+
+    /// The compressed (serial version 4) compact theta sketch.
+    fn decode_ds_theta_v4(bytes: &[u8]) -> Result<Self> {
+        let header = bytes.get(..8).ok_or_else(corrupt)?;
+        let (preamble_longs, entry_bits, count_bytes) = (
+            usize::from(header[0]),
+            u32::from(header[3]),
+            usize::from(header[4]),
+        );
+        if !(1..=2).contains(&preamble_longs)
+            || !(1..=64).contains(&entry_bits)
+            || !(1..=4).contains(&count_bytes)
+        {
+            return Err(corrupt());
+        }
+        let mut at = preamble_longs * 8;
+        let theta = if preamble_longs == 2 {
+            u64::from_le_bytes(
+                bytes
+                    .get(8..16)
+                    .ok_or_else(corrupt)?
+                    .try_into()
+                    .map_err(|_| corrupt())?,
+            )
+        } else {
+            u64::MAX
+        };
+        let mut count = 0usize;
+        for (i, byte) in bytes
+            .get(at..at + count_bytes)
+            .ok_or_else(corrupt)?
+            .iter()
+            .enumerate()
+        {
+            count |= usize::from(*byte) << (8 * i);
+        }
+        at += count_bytes;
+        if bytes.len() != at + (entry_bits as usize * count).div_ceil(8) {
+            return Err(corrupt());
+        }
+        let mut sketch = Self::new(Family::Theta, ds_lgk(0, count), Mode::AlwaysOne)?;
+        sketch.theta = theta;
+        let (mut bit, mut previous) = (at * 8, 0u64);
+        for _ in 0..count {
+            let mut delta = 0u64;
+            for _ in 0..entry_bits {
+                delta = (delta << 1) | u64::from((bytes[bit / 8] >> (7 - bit % 8)) & 1);
+                bit += 1;
+            }
+            previous = previous.checked_add(delta).ok_or_else(corrupt)?;
+            sketch.entries.insert(previous, 1.0);
+        }
+        Ok(sketch)
+    }
+
     fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() >= 8 && bytes[1] == 3 && bytes[2] == 3 && (1..=8).contains(&bytes[0]) {
             return Self::decode_ds_theta(bytes);
+        }
+        if bytes.len() >= 8 && bytes[1] == 4 && bytes[2] == 3 {
+            return Self::decode_ds_theta_v4(bytes);
+        }
+        if bytes.len() >= 8 && bytes[1] == 3 && bytes[2] == 9 {
+            return Self::decode_ds_tuple(bytes);
         }
         let header = bytes.get(..16).ok_or_else(corrupt)?;
         let family = match header[1] {
@@ -362,6 +570,10 @@ impl Sketch {
                 .values_mut()
                 .for_each(|summary| *summary = f64::NAN);
             return Ok(sketch);
+        }
+        // An empty DataSketches tuple sketch does not say its summary type.
+        if is_tuple(sketch.family) && is_tuple(family) && sketch.entries.is_empty() {
+            sketch.family = family;
         }
         if sketch.family != family {
             return exec_err!("[SKETCH_INVALID] expected a {} sketch", family.label());
@@ -485,6 +697,46 @@ fn ds_hash64(data: &[u8]) -> u64 {
 
 /// DataSketches seed hash for the default theta seed (9001):
 /// `(short)(MurmurHash3.hash(new long[]{seed}, 0)[0] & 0xFFFF)`.
+/// `hashes` in the slot order of a DataSketches QuickSelect hash table of
+/// nominal size 2^`lg_nominal` that received them in ascending order: the
+/// table starts at 2^((lgNom + 1 - 5) % 3 + 5) slots and grows 8x (up to
+/// 2^(lgNom + 1)) past half full; slot = hash & mask, probing by
+/// 2 * ((hash >> lg) & 127) + 1.
+fn ds_table_order(hashes: &[u64], lg_nominal: u8) -> Vec<u64> {
+    let max_lg = u32::from(lg_nominal) + 1;
+    let mut lg = if max_lg <= 5 { 5 } else { (max_lg - 5) % 3 + 5 };
+    while lg < max_lg && hashes.len() > (1usize << lg) / 2 {
+        lg = (lg + 3).min(max_lg);
+    }
+    let mask = (1usize << lg) - 1;
+    let mut table = vec![0u64; mask + 1];
+    if hashes.len() > mask {
+        return hashes.to_vec();
+    }
+    for &hash in hashes {
+        let stride = 2 * ((hash >> lg) as usize & 127) + 1;
+        let mut slot = hash as usize & mask;
+        while table[slot] != 0 {
+            slot = (slot + stride) & mask;
+        }
+        table[slot] = hash;
+    }
+    table.into_iter().filter(|&hash| hash != 0).collect()
+}
+
+/// lgK for a decoded compact sketch: its lgNomLongs, else enough for `retained`.
+fn ds_lgk(lg_nominal: u8, retained: usize) -> u8 {
+    if lg_nominal >= 4 {
+        lg_nominal
+    } else {
+        retained
+            .next_power_of_two()
+            .max(16)
+            .trailing_zeros()
+            .clamp(4, 26) as u8
+    }
+}
+
 fn ds_seed_hash() -> u16 {
     (murmur3_x64_128(&9001_i64.to_le_bytes(), 0).0 & 0xFFFF) as u16
 }
@@ -523,9 +775,12 @@ fn ds_row_hashes(array: &ArrayRef) -> Result<Vec<Option<u64>>> {
             .iter()
             .map(|value| {
                 value.map(|value| {
-                    // Java Double.doubleToLongBits canonicalizes NaN.
+                    // DataSketches canonicalizes -0.0 to 0.0, and
+                    // Double.doubleToLongBits canonicalizes NaN.
                     let bits = if value.is_nan() {
                         0x7ff8_0000_0000_0000_u64
+                    } else if value == 0.0 {
+                        0
                     } else {
                         value.to_bits()
                     };
@@ -766,8 +1021,9 @@ impl SketchAccumulator {
                             other.lgk
                         );
                     }
-                    // Union keeps the smaller k, as DataSketches does.
-                    if other.lgk < sketch.lgk {
+                    // Union keeps the smaller k, as DataSketches does; a
+                    // theta union is sized by theta_union_agg's argument.
+                    if other.lgk < sketch.lgk && self.family != Family::Theta {
                         sketch.lgk = other.lgk;
                     }
                     sketch.union(&other);
@@ -807,8 +1063,15 @@ impl Accumulator for SketchAccumulator {
             }
             AggKind::Union | AggKind::Intersection => {
                 let allow = self.family == Family::Hll && constant_bool(values, 1, false)?;
+                let theta_lgk = (self.family == Family::Theta && self.kind == AggKind::Union)
+                    .then(|| lgk_arg(values, 1, Family::Theta))
+                    .transpose()?;
                 for bytes in binary_rows(&values[0])?.into_iter().flatten() {
-                    let sketch = Sketch::decode_as(&bytes, self.family, false)?;
+                    let mut sketch = Sketch::decode_as(&bytes, self.family, false)?;
+                    if let Some(lgk) = theta_lgk {
+                        sketch.lgk = lgk;
+                        sketch.trim();
+                    }
                     self.absorb(sketch, allow)?;
                 }
                 Ok(())
@@ -834,15 +1097,19 @@ impl Accumulator for SketchAccumulator {
 
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
         Ok(vec![ScalarValue::Binary(
-            self.sketch.as_ref().map(Sketch::encode),
+            self.sketch.as_ref().map(Sketch::encode_state),
         )])
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        let sketch = match &self.sketch {
+        let mut sketch = match &self.sketch {
             Some(sketch) => sketch.clone(),
             None => Sketch::new(self.family, self.family.default_lgk(), Mode::Sum)?,
         };
+        // Spark returns the theta Union's result: the k smallest hashes.
+        if sketch.family == Family::Theta {
+            sketch.trim();
+        }
         Ok(ScalarValue::Binary(Some(sketch.encode())))
     }
 
@@ -979,7 +1246,13 @@ impl ScalarUDFImpl for SketchScalarFunction {
                 }
                 match self.kind {
                     ScalarKind::Union | ScalarKind::UnionTheta => {
-                        sketch.lgk = sketch.lgk.min(other.lgk);
+                        // Spark's theta_union(a, b, lgNomEntries = 12) sizes
+                        // the union by its argument, not by the inputs.
+                        sketch.lgk = if self.family == Family::Theta {
+                            lgk_arg(&arrays, 2, Family::Theta)?
+                        } else {
+                            sketch.lgk.min(other.lgk)
+                        };
                         // A theta summary is NaN: union adds the tuple
                         // default summary (0 for sum) instead.
                         let mut other = other;

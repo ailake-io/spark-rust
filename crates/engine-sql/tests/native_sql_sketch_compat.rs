@@ -77,19 +77,29 @@ async fn quantile_frequency_and_bitmap_sketches_match_spark() {
 }
 
 #[tokio::test]
-async fn theta_sketch_trim_matches_datasketches_retention() {
-    // DS6 UpdateSketch (nominal=16) over longs 0..100 retains 23 entries
-    // with estimate 136.1583366568041 (probed from datasketches-java);
-    // our DS-exact trim must reproduce the retained set size and estimate.
-    let sketch = value("SELECT hex(theta_sketch_agg(col, 4)) FROM range(100) tab(col)").await;
-    // First bytes: preamble 03 03 03 00 00 1a cc93, retained=23 (0x17).
-    assert!(sketch.starts_with("03030300001ACC9317000000"), "{sketch}");
-    // Full byte-identical serialization vs datasketches-java (probe2.out).
-    let ds_hex = "03030300001ACC93170000000000803FCA0361AAE7339F150A22DBB71C875F01FB38798913248F010F5D1190DC88B103E8A7BD68FE0B8604E2DACF9FCDEABE04ED0B4D6D52BA060515F97DCBBD86A105F7CE79D2837FC9056AA9CADE240AED0563319A572B2DE60740DE2EE1C9DB3D08698BB991B8685708B21E8B1C4525480B614ECD35427F6F0BB26F45601710360C83B932CCF95B7F0D6A918B0B0BE72C0F435B5536EEF09B0FFE162113FB98BC106F2BBCE0F96B5D11919DF55CF66FBA11F328775E8C381F13BD3273724691CC14";
-    assert_eq!(sketch, ds_hex);
-    // Spark SQL theta_sketch_estimate returns BIGINT (truncated estimate).
-    let estimate =
-        value("SELECT theta_sketch_estimate(theta_sketch_agg(col, 4)) FROM range(100) tab(col)")
-            .await;
-    assert_eq!(estimate, "136");
+async fn theta_sketches_serialize_like_spark() {
+    // Spark 4.3 writes CompactSketch.toByteArrayCompressed(): serial
+    // version 4 (bit-packed hash deltas), or version 3 when empty or holding
+    // one hash. Expected bytes come from Spark 4.3.
+    let cases = [
+        ("SELECT hex(theta_sketch_agg(col, 4)) FROM range(100) tab(col)", "0204033A011ACC936A918B0B0BE72C0F1057E1C72DF6C88282F9CF6D19E16F188993241A609050D48321D8AC4AD90E37B3CDC48CBE847CF84CD7D310B26B31AD78C3B4A027F8C606FBD5E208E2A84314369CDF9230678CF87F915EBA7A2652B374198CEEB08AAD29BC2F2322B464D242759FD19422FAF31A4354A9E08545494BE26BED49D1"),
+        ("SELECT hex(theta_sketch_agg(col)) FROM range(5) tab(col)", "0104033E011ACC930516861AF72DF7E45429C550C15B0E52B597E52DCC736E60C1A71047DB64D422F49218474D475354"),
+        ("SELECT hex(theta_sketch_agg(col)) FROM range(1) tab(col)", "01030300003ACC93E56B61EEC8804420"),
+        ("SELECT hex(theta_sketch_agg(col)) FROM range(0) tab(col)", "01030300001E0000"),
+    ];
+    for (sql, expected) in cases {
+        assert_eq!(value(sql).await, expected, "{sql}");
+        // Spark's bytes read back with the same estimate.
+        let estimate = sql.replace("hex(theta_sketch_agg", "theta_sketch_estimate(theta_sketch_agg");
+        let read = format!("SELECT theta_sketch_estimate(unhex('{expected}'))");
+        assert_eq!(value(&read).await, value(&estimate).await, "{sql}");
+    }
+    assert_eq!(
+        value("SELECT theta_sketch_estimate(theta_sketch_agg(col, 4)) FROM range(100) tab(col)").await,
+        "135"
+    );
+    // 100000 values at lgK 12: Spark's sketch is 25618 bytes.
+    let large = value("SELECT hex(theta_sketch_agg(col, 12)) FROM range(100000) tab(col)").await;
+    assert_eq!(large.len(), 2 * 25618);
+    assert!(large.starts_with("02040332021ACC934CB24F6C66ED580500100E01700DE2A4857F7E57BE8B7163E9EBDD68F80CC761"), "{large}");
 }
