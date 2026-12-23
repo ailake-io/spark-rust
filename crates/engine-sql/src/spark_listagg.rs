@@ -20,8 +20,9 @@ use datafusion::logical_expr::{
     Accumulator, AggregateUDFImpl, Signature, TypeSignature, Volatility,
 };
 
-const MAX_ITEMS: usize = 1_000_000;
-const MAX_BYTES: usize = 128 * 1024 * 1024;
+/// Arrow's Utf8 offsets cap one string at i32::MAX bytes; Spark has no
+/// item limit.
+const MAX_BYTES: usize = i32::MAX as usize;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(crate) struct SparkListaggFunction {
@@ -115,11 +116,6 @@ struct ListaggAccumulator {
 
 impl ListaggAccumulator {
     fn add(&mut self, value: String, keys: Vec<ScalarValue>) -> Result<()> {
-        if self.entries.len() >= MAX_ITEMS {
-            return Err(DataFusionError::Execution(format!(
-                "listagg exceeds the local item limit of {MAX_ITEMS}"
-            )));
-        }
         let next_bytes = self
             .bytes
             .checked_add(value.len())

@@ -1,22 +1,22 @@
 //! Bounded native Spark SQL `collect_list` and `collect_set` aggregates.
 //!
 //! Both aggregates ignore top-level NULL values. `collect_list` preserves
-//! repeated values in local input order; `collect_set` retains the first local
-//! occurrence of each value. Spark does not guarantee element order after a
-//! shuffle, so distributed merge order is intentionally not promised here.
+//! repeated values in input order; `collect_set` retains the first
+//! occurrence of each value. Grouped aggregation reuses DataFusion's
+//! `array_agg` groups accumulators (stable arrival order), with empty groups
+//! returned as `[]` like Spark. Like Spark, there is no item limit below the
+//! array length limit.
 
-use datafusion::arrow::array::{Array, ListArray};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, ListArray};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
+use datafusion::functions_aggregate::array_agg::ArrayAgg;
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{
-    Accumulator, AggregateUDFImpl, Signature, TypeSignature, Volatility,
+    Accumulator, AggregateUDFImpl, EmitTo, GroupsAccumulator, Signature, TypeSignature, Volatility,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
-
-const MAX_COLLECT_ITEMS: usize = 1_000_000;
-const MAX_COLLECT_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum CollectKind {
@@ -103,8 +103,26 @@ impl AggregateUDFImpl for CollectAggregateFunction {
         Ok(vec![Arc::new(Field::new(
             format!("{}_state", args.name),
             DataType::List(Arc::clone(item_field)),
-            false,
+            true,
         ))])
+    }
+
+    fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
+        args.order_bys.is_empty() && !(self.kind == CollectKind::List && args.is_distinct)
+    }
+
+    fn create_groups_accumulator(
+        &self,
+        args: AccumulatorArgs,
+    ) -> Result<Box<dyn GroupsAccumulator>> {
+        let args = AccumulatorArgs {
+            ignore_nulls: true,
+            is_distinct: self.kind == CollectKind::Set,
+            ..args
+        };
+        Ok(Box::new(EmptyAsEmptyList(
+            ArrayAgg::default().create_groups_accumulator(args)?,
+        )))
     }
 
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
@@ -147,21 +165,7 @@ impl CollectAccumulator {
                 return Ok(());
             }
         }
-        if self.values.len() - self.start >= MAX_COLLECT_ITEMS {
-            return Err(DataFusionError::Execution(format!(
-                "collect aggregate exceeds the local item limit of {MAX_COLLECT_ITEMS}"
-            )));
-        }
-        let value_bytes = value.size();
-        let next_bytes = self.bytes.checked_add(value_bytes).ok_or_else(|| {
-            DataFusionError::Execution("collect aggregate byte count overflow".into())
-        })?;
-        if next_bytes > MAX_COLLECT_BYTES {
-            return Err(DataFusionError::Execution(format!(
-                "collect aggregate exceeds the local value-size limit of {MAX_COLLECT_BYTES} bytes"
-            )));
-        }
-        self.bytes = next_bytes;
+        self.bytes = self.bytes.saturating_add(value.size());
         self.values.push(value);
         Ok(())
     }
@@ -272,5 +276,58 @@ impl Accumulator for CollectAccumulator {
             }
         }
         Ok(())
+    }
+}
+
+/// array_agg yields NULL for a group with no values; Spark's collect_* yield
+/// `[]`. Empty groups have equal offsets, so dropping the null buffer is
+/// enough. State keeps its nulls (convert_to_state marks skipped rows null).
+struct EmptyAsEmptyList(Box<dyn GroupsAccumulator>);
+
+impl GroupsAccumulator for EmptyAsEmptyList {
+    fn update_batch(
+        &mut self,
+        values: &[ArrayRef],
+        group_indices: &[usize],
+        opt_filter: Option<&BooleanArray>,
+        total_num_groups: usize,
+    ) -> Result<()> {
+        self.0
+            .update_batch(values, group_indices, opt_filter, total_num_groups)
+    }
+
+    fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
+        let (field, offsets, values, _) = self
+            .0
+            .evaluate(emit_to)?
+            .as_list::<i32>()
+            .clone()
+            .into_parts();
+        Ok(Arc::new(ListArray::new(field, offsets, values, None)))
+    }
+
+    fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
+        self.0.state(emit_to)
+    }
+
+    fn merge_batch(
+        &mut self,
+        values: &[ArrayRef],
+        group_indices: &[usize],
+        total_num_groups: usize,
+    ) -> Result<()> {
+        self.0.merge_batch(values, group_indices, total_num_groups)
+    }
+
+    fn convert_to_state(
+        &self,
+        values: &[ArrayRef],
+        opt_filter: Option<&BooleanArray>,
+    ) -> Result<Vec<ArrayRef>> {
+        self.0.convert_to_state(values, opt_filter)
+    }
+
+    fn size(&self) -> usize {
+        self.0.size()
     }
 }

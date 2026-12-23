@@ -105,3 +105,37 @@ async fn collect_set_deduplicates_nested_array_values() {
         .expect("collect_set output");
     assert_eq!(result.value(0).len(), 2);
 }
+
+#[tokio::test]
+async fn grouped_collect_keeps_order_returns_empty_lists_and_has_no_item_cap() {
+    let session = NativeSession::new();
+    let batches = session
+        .sql(
+            "SELECT k, collect_list(v) AS l, collect_set(v) AS s FROM VALUES \
+             (1, NULL), (2, 4), (2, 3), (2, 4), (3, 5) AS t(k, v) \
+             GROUP BY k ORDER BY k",
+        )
+        .await
+        .expect("grouped collect should plan")
+        .collect()
+        .await
+        .expect("grouped collect should execute");
+    let text = datafusion::arrow::util::pretty::pretty_format_batches(&batches)
+        .expect("format")
+        .to_string();
+    assert!(text.contains("| 1 | []        | []     |"), "{text}");
+    assert!(text.contains("| 2 | [4, 3, 4] | [4, 3] |"), "{text}");
+
+    // Spark has no 1M item cap on one collected array.
+    let batches = session
+        .sql("SELECT size(collect_list(id)), size(collect_set(id)) FROM range(1500000)")
+        .await
+        .expect("large collect should plan")
+        .collect()
+        .await
+        .expect("large collect should execute");
+    let text = datafusion::arrow::util::pretty::pretty_format_batches(&batches)
+        .expect("format")
+        .to_string();
+    assert_eq!(text.matches("1500000").count(), 2, "{text}");
+}
