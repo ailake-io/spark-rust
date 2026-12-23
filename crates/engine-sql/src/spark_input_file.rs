@@ -201,6 +201,15 @@ pub fn read_tables_as_files(
     if !mentions(sql) {
         return Ok(None);
     }
+    rewrite_tables(sql, resolve)
+}
+
+/// [`read_tables_as_files`] for any query: each table `resolve` maps to
+/// `("", name)` reads `name`, to `(format, path)` reads `` format.`path` ``.
+pub fn rewrite_tables(
+    sql: &str,
+    resolve: impl Fn(&[String]) -> Option<(String, String)>,
+) -> Result<Option<String>> {
     // CTE names shadow tables.
     struct Tables<F>(F, usize, Vec<String>, Vec<String>);
     impl<F: Fn(&[String]) -> Option<(String, String)>> VisitorMut for Tables<F> {

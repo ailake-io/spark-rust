@@ -17,7 +17,7 @@ pub(crate) const FILE_SELECTION_OPTIONS: &[&str] = &[
 ];
 
 /// One selected file and its `k=v` directory values below the base path.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct SelectedFile {
     pub path: String,
     pub partitions: Vec<(String, Option<String>)>,
@@ -282,6 +282,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn partition_directories_conflict_like_spark() {
+        let root = std::env::temp_dir().join(format!("spark-rust-dirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (dir, file) in [("t/k=1", "a"), ("t/_hidden", "h"), ("plain/sub", "b")] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join(file), "x").unwrap();
+        }
+        std::fs::write(root.join("t/top"), "x").unwrap();
+        let path = |dir: &str| root.join(dir).to_string_lossy().into_owned();
+        // Top-level files and `k=v` directories share one base; plain
+        // subdirectories without partitions are no conflict.
+        assert!(check_directory_structure(&path("t")).is_ok());
+        assert!(check_directory_structure(&path("plain")).is_ok());
+        std::fs::create_dir_all(root.join("t/sub")).unwrap();
+        std::fs::write(root.join("t/sub/c"), "x").unwrap();
+        let error = check_directory_structure(&path("t")).unwrap_err();
+        assert!(error.contains(&format!("\tfile:{}/sub\n\tfile:{}\n", path("t"), path("t"))), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn globs_and_timestamps() {
         assert!(glob_matches("*.parquet", "part-0.snappy.parquet"));
         assert!(!glob_matches("*.parquet", "part-0.crc"));
@@ -317,5 +338,64 @@ pub(crate) fn partition_type(
         DataType::Float64
     } else {
         DataType::Utf8
+    }
+}
+
+/// Spark's partition discovery over a table directory: each directory
+/// holding data files has a base path (its trailing `k=v` segments
+/// removed); once any has partition values, all must share one base.
+pub(crate) fn check_directory_structure(path: &str) -> Result<(), String> {
+    let local = path.strip_prefix("file://").or_else(|| path.strip_prefix("file:")).unwrap_or(path);
+    let root = Path::new(local.trim_end_matches('/'));
+    if !root.is_dir() {
+        return Ok(());
+    }
+    let mut leaves = Vec::new();
+    leaf_dirs(root, &mut leaves);
+    let mut partitioned = false;
+    let mut bases: Vec<std::path::PathBuf> = Vec::new();
+    for leaf in &leaves {
+        let mut base = leaf.as_path();
+        while base != root && base.file_name().is_some_and(|name| name.to_string_lossy().contains('=')) {
+            partitioned = true;
+            base = base.parent().unwrap_or(root);
+        }
+        if !bases.iter().any(|known| known == base) {
+            bases.push(base.to_path_buf());
+        }
+    }
+    if !partitioned || bases.len() < 2 {
+        return Ok(());
+    }
+    // Spark lists the deeper paths first.
+    bases.sort_by(|a, b| b.cmp(a));
+    let shown = bases
+        .iter()
+        .map(|base| format!("\tfile:{}", base.display()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Err(format!(
+        "[CONFLICTING_DIRECTORY_STRUCTURES] Conflicting directory structures detected.\nSuspicious paths:\n\n{shown}\n\nIf provided paths are partition directories, please set \"basePath\" in the options of the data source to specify the root directory of the table.\nIf there are multiple root directories, please load them separately and then union them. SQLSTATE: KD009"
+    ))
+}
+
+/// Directories under `dir` (itself included) directly holding a visible file.
+fn leaf_dirs(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut has_file = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('_') || name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            leaf_dirs(&path, out);
+        } else {
+            has_file = true;
+        }
+    }
+    if has_file {
+        out.push(dir.to_path_buf());
     }
 }

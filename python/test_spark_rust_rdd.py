@@ -18,7 +18,7 @@ assert r.coalesce(2).getNumPartitions() == 2
 assert r.coalesce(4, shuffle=True).getNumPartitions() == 4
 known_partitions = spark.range(4).select("id").rdd
 known_count = known_partitions.getNumPartitions()
-assert known_count == 1
+assert known_count == os.cpu_count(), known_count  # local[*]: range() uses the cores
 assert sorted(known_partitions.mapPartitionsWithIndex(lambda i, _: [i]).collect()) == list(range(known_count))
 known_zip = known_partitions.zipWithIndex()
 assert known_zip.getNumPartitions() == known_count
@@ -78,13 +78,12 @@ for level in [StorageLevel.MEMORY_AND_DISK, StorageLevel.DISK_ONLY]:
     once = cached_rdd.collect()
     assert cached_rdd.collect() == once
     cached_rdd.unpersist()
-for level in [StorageLevel.MEMORY_ONLY_2, StorageLevel.OFF_HEAP]:
-    try:
-        cached_rdd.persist(level)
-    except NotImplementedError:
-        pass
-    else:
-        raise AssertionError("replicated and off-heap levels must be rejected")
+# Spark local mode accepts replicated/off-heap levels and keeps one local copy.
+for level in [StorageLevel.OFF_HEAP, StorageLevel.MEMORY_ONLY_2]:
+    replicated = sc.parallelize([0], 1).map(lambda _: os.urandom(16)).persist(level)
+    assert replicated.getStorageLevel() == level
+    assert replicated.collect() == replicated.collect()
+    replicated.unpersist()
 persisted_rdd = sc.parallelize([0], 1).map(lambda _: os.urandom(16)).persist(StorageLevel.MEMORY_ONLY)
 assert persisted_rdd.getStorageLevel() == StorageLevel.MEMORY_ONLY
 assert persisted_rdd.collect() == persisted_rdd.collect(), "persist should reuse materialized RDD results"

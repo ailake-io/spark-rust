@@ -24,6 +24,18 @@ mod python_cogroup_map;
 mod python_group_map;
 mod python_map_partitions;
 mod file_selection;
+mod binary_file;
+
+/// A local directory with a subdirectory not hidden from Spark's listing.
+fn has_visible_subdirectory(path: &str) -> bool {
+    let local = path.strip_prefix("file://").or_else(|| path.strip_prefix("file:")).unwrap_or(path);
+    std::fs::read_dir(local).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            !name.starts_with('_') && !name.starts_with('.') && entry.path().is_dir()
+        })
+    })
+}
 mod input_file;
 mod xml_source;
 mod json_source;
@@ -301,6 +313,9 @@ async fn write_durable_checkpoint(
 /// Prefix of messages Spark raises as an `AnalysisException` without an
 /// error class (the prefix is not shown to clients).
 pub(crate) const UNCLASSIFIED_ANALYSIS_ERROR: &str = "[_UNCLASSIFIED_ANALYSIS] ";
+/// Prefix naming the JVM exception classes Spark throws for a message:
+/// `[_JVM_EXCEPTION:java.lang.IllegalArgumentException] requirement failed`.
+pub(crate) const JVM_EXCEPTION_PREFIX: &str = "[_JVM_EXCEPTION:";
 
 /// Erros de adaptação entre a sessão Rust e o protocolo Connect.
 #[derive(Debug)]
@@ -4083,6 +4098,8 @@ impl ConnectSession {
         }
         let file_tables = self.catalog_tables_as_files(query).await?;
         let query = file_tables.as_deref().unwrap_or(query);
+        let binary_tables = self.binary_file_tables(query).await?;
+        let query = binary_tables.as_deref().unwrap_or(query);
         if let Some(view) = parse_temp_view_sql(query) {
             if view.if_not_exists
                 && self.sql.table(&view.name.to_lowercase()).await.is_ok()
@@ -6210,6 +6227,42 @@ impl ConnectSession {
     /// `input_file_name()` / `_metadata` over a catalog table or temp view
     /// of local files read with default options: read as its file table
     /// (engine-sql tags each file).
+    /// `` binaryFile.`path` `` in SQL reads through the binaryFile source,
+    /// registered under one view name per path.
+    async fn binary_file_tables(&self, query: &str) -> Result<Option<String>, ConnectError> {
+        if !query.to_ascii_lowercase().contains("binaryfile") {
+            return Ok(None);
+        }
+        let binary_path = |parts: &[String]| match parts {
+            [format, path] if format.eq_ignore_ascii_case("binaryfile") => Some(path.clone()),
+            _ => None,
+        };
+        let view_name = |path: &str| {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            path.hash(&mut hasher);
+            format!("__spark_binary_file_{:016x}", hasher.finish())
+        };
+        let paths = std::sync::Mutex::new(Vec::new());
+        engine_sql::spark_input_file::rewrite_tables(query, |parts| {
+            if let (Some(path), Ok(mut paths)) = (binary_path(parts), paths.lock()) {
+                paths.push(path);
+            }
+            None
+        })?;
+        let paths = paths.into_inner().unwrap_or_default();
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        for path in &paths {
+            let read = self.read_data_source("binaryfile", path, &HashMap::new(), None).await?;
+            self.sql.register_view(&view_name(path), &read, true)?;
+        }
+        Ok(engine_sql::spark_input_file::rewrite_tables(query, |parts| {
+            binary_path(parts).map(|path| (String::new(), view_name(&path)))
+        })?)
+    }
+
     async fn catalog_tables_as_files(&self, query: &str) -> Result<Option<String>, ConnectError> {
         if !engine_sql::spark_input_file::mentions_file_expressions(query) {
             return Ok(None);
@@ -8155,6 +8208,11 @@ impl ConnectSession {
         }
         let format = write.source.as_deref().unwrap_or("parquet");
         let format = format.to_ascii_lowercase();
+        if format == "binaryfile" {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "{JVM_EXCEPTION_PREFIX}org.apache.spark.SparkUnsupportedOperationException,java.lang.UnsupportedOperationException] [UNSUPPORTED_FEATURE.WRITE_FOR_BINARY_SOURCE] The feature is not supported: Write for the binary file data source. SQLSTATE: 0A000"
+            )));
+        }
         if !["parquet", "csv", "json", "text", "orc", "delta", "iceberg", "xml"]
             .iter()
             .any(|supported| format == *supported)
@@ -9327,6 +9385,19 @@ impl ConnectSession {
             if !std::path::Path::new(local.unwrap_or(path)).exists() {
                 return Err(not_found());
             }
+            let structured = !options.keys().any(|key| {
+                key.eq_ignore_ascii_case("basePath")
+                    || key.eq_ignore_ascii_case("recursiveFileLookup")
+            });
+            if structured
+                && matches!(
+                    format.to_ascii_lowercase().as_str(),
+                    "parquet" | "csv" | "json" | "text" | "orc" | "avro" | "binaryfile" | "xml"
+                )
+            {
+                file_selection::check_directory_structure(path)
+                    .map_err(ConnectError::UnsupportedPlan)?;
+            }
         }
         if !glob && matches!(format.to_ascii_lowercase().as_str(), "csv" | "json" | "text") {
             let standard = format.eq_ignore_ascii_case("text");
@@ -9752,6 +9823,10 @@ impl ConnectSession {
                 let whole = wholetext || line_sep.is_some();
                 let sink = if engine_sql::is_object_store_path(path) {
                     None
+                } else if has_visible_subdirectory(path) {
+                    // Spark reads the top-level files and `k=v` directories,
+                    // not other subdirectories.
+                    Some(file_selection::list_files(path, &HashMap::new()).map_err(ConnectError::UnsupportedPlan)?)
                 } else {
                     file_selection::sink_files(path).map_err(ConnectError::UnsupportedPlan)?
                 };
@@ -9814,6 +9889,17 @@ impl ConnectSession {
                 let (schema, batch) = xml_source::read_xml(&files, &xml_options, schema, &time_zone)
                     .map_err(ConnectError::UnsupportedPlan)?;
                 Ok(self.sql.read_batches(schema, vec![vec![batch]])?)
+            }
+            "binaryfile" => {
+                if let Some(schema) = schema {
+                    binary_file::check_user_schema(parse_spark_schema(schema)?.as_ref())?;
+                }
+                let options = options
+                    .iter()
+                    .map(|(key, value)| (key.to_ascii_lowercase(), value.as_str()))
+                    .collect::<HashMap<_, _>>();
+                let (schema, partitions) = binary_file::read(path, &options)?;
+                Ok(self.sql.read_batches(schema, partitions)?)
             }
             _ => Err(ConnectError::UnsupportedPlan(format!(
                 "native data source format {format} is not supported"

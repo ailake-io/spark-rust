@@ -222,8 +222,14 @@ pub(super) async fn execute(
     let mut total_output_rows = 0_usize;
     let mut total_output_bytes = 0_usize;
     let mut total_output_batches = 0_usize;
-    for (partition_id, partition) in input_partitions.into_iter().enumerate() {
-        let (input_ipc, rows, arrow_bytes) = encode_partition(&input_schema, &partition)?;
+    if python.command.len() > MAX_COMMAND_BYTES {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "MapPartitions command exceeds local limit of {MAX_COMMAND_BYTES} bytes"
+        )));
+    }
+    let mut inputs = Vec::with_capacity(input_partitions.len());
+    for partition in &input_partitions {
+        let (input_ipc, rows, arrow_bytes) = encode_partition(&input_schema, partition)?;
         total_input_rows = total_input_rows.saturating_add(rows);
         total_input_bytes = total_input_bytes.saturating_add(arrow_bytes);
         total_input_batches = total_input_batches.saturating_add(partition.len());
@@ -235,22 +241,26 @@ pub(super) async fn execute(
                 "MapPartitions input relation exceeds local limit ({MAX_RELATION_ROWS} rows, {MAX_RELATION_BATCHES} batches, {MAX_RELATION_ARROW_BYTES} Arrow bytes)"
             )));
         }
-        if python.command.len() > MAX_COMMAND_BYTES {
-            return Err(ConnectError::UnsupportedPlan(format!(
-                "MapPartitions command exceeds local limit of {MAX_COMMAND_BYTES} bytes"
-            )));
-        }
-        let schema_ipc = encode_schema(&output_schema)?;
-        let (output_ipc, controls) = run_worker(
+        inputs.push(input_ipc);
+    }
+    drop(input_partitions);
+    let schema_ipc = encode_schema(&output_schema)?;
+    // Partitions run on a bounded pool of worker processes, as Spark's local
+    // executor runs tasks on its cores (a barrier stage needs them together).
+    let results = run_workers_concurrently(inputs.len(), |partition_id| {
+        run_worker(
             &function.function_name,
             &python.command,
             &python.python_ver,
             python.eval_type,
             partition_id,
-            &input_ipc,
+            &inputs[partition_id],
             &schema_ipc,
             &scalar_args,
-        )?;
+        )
+    });
+    for result in results {
+        let (output_ipc, controls) = result?;
         let output_partition =
             decode_partition(&function.function_name, &output_schema, &output_ipc)?;
         for batch in &output_partition {
@@ -369,6 +379,52 @@ fn decode_partition(
         batches.push(batch);
     }
     Ok(batches)
+}
+
+/// Python worker processes running at once (`SPARK_RUST_PYTHON_WORKERS`,
+/// default the cores, at most 4, at least 2).
+pub(crate) fn python_worker_concurrency() -> usize {
+    std::env::var("SPARK_RUST_PYTHON_WORKERS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, 4)
+        })
+}
+
+/// `run(i)` for i in 0..count on up to [`python_worker_concurrency`]
+/// threads; results in index order.
+fn run_workers_concurrently<T: Send>(
+    count: usize,
+    run: impl Fn(usize) -> Result<T, ConnectError> + Sync,
+) -> Vec<Result<T, ConnectError>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<Result<T, ConnectError>>>> =
+        (0..count).map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..python_worker_concurrency().min(count) {
+            scope.spawn(|| loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                if index >= count {
+                    break;
+                }
+                let result = run(index);
+                if let Ok(mut slot) = slots[index].lock() {
+                    *slot = Some(result);
+                }
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner().ok().flatten().unwrap_or_else(|| {
+                Err(ConnectError::UnsupportedPlan("Python worker thread panicked".into()))
+            })
+        })
+        .collect()
 }
 
 fn run_worker(

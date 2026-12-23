@@ -432,6 +432,11 @@ sys.stdout.buffer.write(output_bytes)
 /// real Spark Connect server launcher).
 pub(crate) fn worker_command(executable: &std::ffi::OsStr) -> Command {
     let mut command = Command::new(executable);
+    // PySpark runs its Python workers with PYTHONHASHSEED=0 unless the driver
+    // sets one, so `hash(str)` (portable_hash, partitionBy) agrees across workers.
+    if std::env::var_os("PYTHONHASHSEED").is_none() {
+        command.env("PYTHONHASHSEED", "0");
+    }
     if let Some(spark_home) = std::env::var_os("SPARK_HOME") {
         let spark_python = std::path::Path::new(&spark_home).join("python");
         if spark_python.is_dir() {

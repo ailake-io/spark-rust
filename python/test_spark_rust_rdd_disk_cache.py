@@ -46,13 +46,12 @@ try:
         assert all(not directory.exists() for directory in created), "unpersist must clean backing files after readers finish"
         assert sorted(rdd.collect()) != first
         assert len(marker.read_text().splitlines()) == 6
+    # Spark local mode accepts replicated/off-heap levels and keeps one local copy.
     for level in [StorageLevel.OFF_HEAP, StorageLevel.MEMORY_ONLY_2]:
-        try:
-            sc.parallelize([1], 1).persist(level)
-        except NotImplementedError:
-            pass
-        else:
-            raise AssertionError("off-heap/replicated levels must be refused")
+        replicated = sc.parallelize([0], 1).map(lambda _: os.urandom(16)).persist(level)
+        assert replicated.getStorageLevel() == level
+        assert replicated.collect() == replicated.collect()
+        replicated.unpersist()
     # This native DataFrame crosses the cache row budget without the separate
     # Python-worker input cap. The cache must spill, not re-run rand().
     before_dirs = set(Path('/tmp').glob('spark-rust-arrow-cache-*'))

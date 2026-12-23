@@ -702,6 +702,12 @@ fn spark_exception_classes(class: Option<&str>, state: Option<&str>) -> &'static
 /// gRPC status carrying a `google.rpc.ErrorInfo` like Spark Connect's, so
 /// clients raise AnalysisException/ParseException/... with errorClass and SQLSTATE.
 fn spark_status(code: tonic::Code, message: String) -> Status {
+    // `[_JVM_EXCEPTION:a.B,c.D] rest`: Spark throws a.B (a subclass of c.D).
+    let jvm = message
+        .strip_prefix(crate::JVM_EXCEPTION_PREFIX)
+        .and_then(|rest| rest.split_once("] "))
+        .map(|(classes, rest)| (classes.to_owned(), rest.to_owned()));
+    let message = jvm.as_ref().map_or(message, |(_, rest)| rest.clone());
     let unclassified = message
         .strip_prefix(crate::UNCLASSIFIED_ANALYSIS_ERROR)
         .map(str::to_owned);
@@ -723,10 +729,17 @@ fn spark_status(code: tonic::Code, message: String) -> Status {
     } else {
         spark_exception_classes(class, state)
     };
+    let classes: Vec<&str> = match &jvm {
+        Some((named, _)) => named
+            .split(',')
+            .chain(["java.lang.RuntimeException", "java.lang.Exception", "java.lang.Throwable"])
+            .collect(),
+        None => classes.to_vec(),
+    };
     let mut metadata = HashMap::new();
     metadata.insert(
         "classes".to_owned(),
-        serde_json::to_string(classes).unwrap_or_default(),
+        serde_json::to_string(&classes).unwrap_or_default(),
     );
     if let Some(class) = class {
         metadata.insert("errorClass".to_owned(), class.to_owned());
