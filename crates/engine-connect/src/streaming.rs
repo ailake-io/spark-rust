@@ -2542,13 +2542,6 @@ fn aggregate_below(rel: &proto::Relation) -> Option<&proto::Relation> {
     stateless_input(rel).and_then(aggregate_below)
 }
 
-fn aggregate_below_mut(rel: &mut proto::Relation) -> Option<&mut proto::Relation> {
-    if matches!(rel.rel_type, Some(proto::relation::RelType::Aggregate(_))) {
-        return Some(rel);
-    }
-    stateless_input_mut(rel).and_then(aggregate_below_mut)
-}
-
 /// The streaming aggregate first fed by the source: through stateless
 /// operators, sorts, limits, outer aggregates (chained append aggregation)
 /// and the streaming side of a stream-static join.

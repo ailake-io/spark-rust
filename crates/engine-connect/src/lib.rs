@@ -14234,8 +14234,9 @@ fn lateral_right_is_independent_leaf(relation: &proto::Relation) -> bool {
     }
 }
 
-const MAX_CORRELATED_LATERAL_INPUT_ROWS: usize = 10_000;
-const MAX_CORRELATED_LATERAL_OUTPUT_ROWS: usize = 250_000;
+/// ponytail: one plan per distinct outer binding; decorrelating into a join
+/// would lift this.
+const MAX_CORRELATED_LATERAL_BINDINGS: usize = 10_000;
 const MAX_CORRELATED_LATERAL_ARROW_BYTES: usize = 256 * 1024 * 1024;
 
 /// Execute the bounded local fallback for Spark Connect LateralJoin plans
@@ -14292,11 +14293,6 @@ async fn execute_correlated_lateral_join(
         datafusion::arrow::compute::concat_batches(&left_schema, &left_batches)
             .map_err(|error| ConnectError::Sql(datafusion::error::DataFusionError::from(error)))?
     };
-    if left_batch.num_rows() > MAX_CORRELATED_LATERAL_INPUT_ROWS {
-        return Err(ConnectError::UnsupportedPlan(format!(
-            "correlated LateralJoin currently supports at most {MAX_CORRELATED_LATERAL_INPUT_ROWS} left rows per query"
-        )));
-    }
 
     let mut base_right = right_relation.clone();
     if let Some(condition) = &join.join_condition {
@@ -14312,7 +14308,6 @@ async fn execute_correlated_lateral_join(
     let mut right_schema: Option<Arc<Schema>> = None;
     let mut left_indices = Vec::<u32>::new();
     let mut right_rows = Vec::<RecordBatch>::new();
-    let mut output_rows = 0_usize;
     let mut output_bytes = 0_usize;
     let is_left_join = join.join_type == 3;
 
@@ -14329,21 +14324,37 @@ async fn execute_correlated_lateral_join(
         bind_lateral_outer_references(&mut right, &outer, &null_left, 0)?;
         right_schema = Some(session.plan_relation(&right).await?.arrow_schema());
     } else {
+        // Left rows with the same outer values bind the same right plan: run
+        // each distinct binding once.
+        let mut bound_results: HashMap<Vec<u8>, Vec<RecordBatch>> = HashMap::new();
         for left_row in 0..left_batch.num_rows() {
             let mut right = base_right.clone();
             bind_lateral_outer_references(&mut right, &outer, &left_batch, left_row)?;
-            let query = session.plan_relation(&right).await?;
-            let schema = query.arrow_schema();
-            if let Some(expected) = &right_schema {
-                if expected.as_ref() != schema.as_ref() {
-                    return Err(ConnectError::UnsupportedPlan(
-                        "correlated LateralJoin right-side schema changed between left rows".into(),
-                    ));
+            let binding = prost::Message::encode_to_vec(&right);
+            let batches = match bound_results.get(&binding) {
+                Some(batches) => batches.clone(),
+                None => {
+                    if bound_results.len() >= MAX_CORRELATED_LATERAL_BINDINGS {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "correlated LateralJoin currently supports at most {MAX_CORRELATED_LATERAL_BINDINGS} distinct outer values per query"
+                        )));
+                    }
+                    let query = session.plan_relation(&right).await?;
+                    let schema = query.arrow_schema();
+                    if let Some(expected) = &right_schema {
+                        if expected.as_ref() != schema.as_ref() {
+                            return Err(ConnectError::UnsupportedPlan(
+                                "correlated LateralJoin right-side schema changed between left rows".into(),
+                            ));
+                        }
+                    } else {
+                        right_schema = Some(Arc::clone(&schema));
+                    }
+                    let batches = query.collect().await.map_err(ConnectError::Sql)?;
+                    bound_results.insert(binding, batches.clone());
+                    batches
                 }
-            } else {
-                right_schema = Some(Arc::clone(&schema));
-            }
-            let batches = query.collect().await.map_err(ConnectError::Sql)?;
+            };
             let matched_rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
             for batch in &batches {
                 output_bytes = output_bytes
@@ -14358,25 +14369,16 @@ async fn execute_correlated_lateral_join(
                         "correlated LateralJoin output exceeds {MAX_CORRELATED_LATERAL_ARROW_BYTES} Arrow bytes"
                     )));
                 }
-                for row in 0..batch.num_rows() {
-                    output_rows = output_rows.checked_add(1).ok_or_else(|| {
-                        ConnectError::UnsupportedPlan(
-                            "correlated LateralJoin output row count overflow".into(),
-                        )
-                    })?;
-                    if output_rows > MAX_CORRELATED_LATERAL_OUTPUT_ROWS {
-                        return Err(ConnectError::UnsupportedPlan(format!(
-                            "correlated LateralJoin currently supports at most {MAX_CORRELATED_LATERAL_OUTPUT_ROWS} output rows"
-                        )));
-                    }
-                    left_indices.push(u32::try_from(left_row).map_err(|_| {
-                        ConnectError::UnsupportedPlan(
-                            "correlated LateralJoin left row index exceeds Arrow UInt32 range"
-                                .into(),
-                        )
-                    })?);
-                    right_rows.push(batch.slice(row, 1));
+                if batch.num_rows() == 0 {
+                    continue;
                 }
+                let index = u32::try_from(left_row).map_err(|_| {
+                    ConnectError::UnsupportedPlan(
+                        "correlated LateralJoin left row index exceeds Arrow UInt32 range".into(),
+                    )
+                })?;
+                left_indices.extend(std::iter::repeat_n(index, batch.num_rows()));
+                right_rows.push(batch.clone());
             }
             if is_left_join && matched_rows == 0 {
                 left_indices.push(u32::try_from(left_row).map_err(|_| {

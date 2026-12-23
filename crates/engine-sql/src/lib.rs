@@ -84,6 +84,7 @@ mod escaped_literals;
 mod sliding_fallback;
 mod spark_decimal_arith;
 mod spark_pivot;
+mod spark_lateral;
 mod spark_overflow;
 mod spark_protobuf;
 
@@ -20978,11 +20979,141 @@ impl NativeSession {
     }
 
     pub async fn sql(&self, query: &str) -> Result<NativeQuery> {
-        if self.escaped_string_literals.load(Ordering::Relaxed) {
+        let result = if self.escaped_string_literals.load(Ordering::Relaxed) {
             let verbatim = escaped_literals::verbatim_string_literals(query);
-            return self.sql_text(&verbatim).await;
+            self.sql_text(&verbatim).await
+        } else {
+            self.sql_text(query).await
+        };
+        if !query.to_ascii_lowercase().contains("lateral") {
+            return result;
         }
-        self.sql_text(query).await
+        // Correlated LATERAL subqueries DataFusion cannot decorrelate fail
+        // at physical planning: run them per outer binding instead.
+        let undecorrelated = |error: &DataFusionError| {
+            let text = error.to_string();
+            text.contains("OuterReferenceColumn")
+                || text.contains("join condition should not be empty")
+                || text.contains("No field named")
+                || text.contains("UNRESOLVED_COLUMN")
+        };
+        let fallback = match &result {
+            Ok(planned) => match planned.0.clone().create_physical_plan().await {
+                Err(error) => undecorrelated(&error),
+                Ok(_) => false,
+            },
+            Err(error) => undecorrelated(error),
+        };
+        if fallback {
+            if let Some(query) = Box::pin(self.lateral_by_binding(query)).await? {
+                return Ok(query);
+            }
+        }
+        result
+    }
+
+    /// See [`spark_lateral`]: the subquery runs once per distinct outer
+    /// binding and the query joins the materialized sides on a row id.
+    async fn lateral_by_binding(&self, query: &str) -> Result<Option<NativeQuery>> {
+        use datafusion::arrow::array::{ArrayRef, UInt32Array};
+        use datafusion::arrow::datatypes::{Field, Schema};
+        use std::collections::HashMap;
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        const MAX_BINDINGS: usize = 10_000;
+        let Some(lateral) = spark_lateral::split(query) else {
+            return Ok(None);
+        };
+        let left = self.sql(&lateral.left_sql).await?;
+        let left_schema = left.arrow_schema();
+        let left_batches = left.collect().await?;
+        let left_batch = datafusion::arrow::compute::concat_batches(&left_schema, &left_batches)?;
+        let literal = |array: &ArrayRef, row: usize| -> Result<String> {
+            let value = ScalarValue::try_from_array(array, row)?;
+            let data_type = array.data_type();
+            Ok(if value.is_null() {
+                format!("arrow_cast(NULL, '{data_type}')")
+            } else {
+                match &value {
+                    ScalarValue::Utf8(Some(text)) | ScalarValue::LargeUtf8(Some(text)) | ScalarValue::Utf8View(Some(text)) => {
+                        format!("'{}'", text.replace('\'', "''"))
+                    }
+                    other => format!(
+                        "arrow_cast('{}', '{data_type}')",
+                        other.to_string().replace('\'', "''")
+                    ),
+                }
+            })
+        };
+        let bindings = |row: Option<usize>| -> Result<HashMap<String, String>> {
+            left_schema
+                .fields()
+                .iter()
+                .enumerate()
+                .map(|(index, field)| {
+                    let text = match row {
+                        Some(row) => literal(left_batch.column(index), row)?,
+                        None => format!("arrow_cast(NULL, '{}')", field.data_type()),
+                    };
+                    Ok((field.name().to_ascii_lowercase(), text))
+                })
+                .collect()
+        };
+        let mut cache: HashMap<String, Vec<RecordBatch>> = HashMap::new();
+        let mut right_schema = None;
+        let mut right_batches = Vec::new();
+        let mut row_ids = Vec::new();
+        let rows: Vec<Option<usize>> = if left_batch.num_rows() == 0 {
+            vec![None]
+        } else {
+            (0..left_batch.num_rows()).map(Some).collect()
+        };
+        for row in rows {
+            let Some(bound) = lateral.bind(&bindings(row)?) else {
+                return Ok(None);
+            };
+            if !cache.contains_key(&bound) {
+                if cache.len() >= MAX_BINDINGS {
+                    return Err(DataFusionError::Plan(format!(
+                        "correlated LATERAL subquery supports at most {MAX_BINDINGS} distinct outer values per query"
+                    )));
+                }
+                let planned = Box::pin(self.sql(&bound)).await?;
+                right_schema.get_or_insert_with(|| planned.arrow_schema());
+                let batches = planned.collect().await?;
+                cache.insert(bound.clone(), batches);
+            }
+            let Some(row) = row else { continue };
+            for batch in &cache[&bound] {
+                if batch.num_rows() > 0 {
+                    row_ids.extend(std::iter::repeat_n(row as u32, batch.num_rows()));
+                    right_batches.push(batch.clone());
+                }
+            }
+        }
+        let right_schema = right_schema.expect("at least one binding ran");
+        let right_batch = datafusion::arrow::compute::concat_batches(&right_schema, &right_batches)?;
+        let with_row_id = |batch: &RecordBatch, ids: UInt32Array| -> Result<RecordBatch> {
+            let mut fields: Vec<_> = batch.schema().fields().iter().cloned().collect();
+            fields.push(Arc::new(Field::new(spark_lateral::ROW_ID, DataType::UInt32, false)));
+            let mut columns = batch.columns().to_vec();
+            columns.push(Arc::new(ids));
+            Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
+        };
+        let left_ids = UInt32Array::from_iter_values(0..left_batch.num_rows() as u32);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let (left_name, right_name) = (format!("__spark_lateral_l{id}"), format!("__spark_lateral_r{id}"));
+        self.context.register_batch(&left_name, with_row_id(&left_batch, left_ids)?)?;
+        self.context
+            .register_batch(&right_name, with_row_id(&right_batch, UInt32Array::from(row_ids))?)?;
+        let names = |schema: &SchemaRef| schema.fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>();
+        let result = match lateral.rewrite(&left_name, &right_name, &names(&left_schema), &names(&right_schema)) {
+            Some(rewritten) => Box::pin(self.sql(&rewritten)).await.map(Some),
+            None => Ok(None),
+        };
+        // The planned query keeps its scans; the names can go.
+        let _ = self.context.deregister_table(&left_name);
+        let _ = self.context.deregister_table(&right_name);
+        result
     }
 
     async fn sql_text(&self, query: &str) -> Result<NativeQuery> {
