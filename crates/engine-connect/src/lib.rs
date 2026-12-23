@@ -6250,7 +6250,7 @@ impl ConnectSession {
                 }
                 TaggedSource::Path(format, path) => {
                     let relation = data_source_relation(&format, &path, std::iter::empty(), None);
-                    match self.tagged_view_read(relation).await? {
+                    match self.tagged_read(relation, true).await? {
                         Some(read) => read,
                         None => continue,
                     }
@@ -6288,6 +6288,16 @@ impl ConnectSession {
     /// A temp view's relation read file by file with the input-file
     /// columns (a view hides `_metadata`, so only `input_file_*()`).
     async fn tagged_view_read(&self, relation: proto::Relation) -> Result<Option<NativeQuery>, ConnectError> {
+        self.tagged_read(relation, false).await
+    }
+
+    /// [`Self::tagged_view_read`]; `metadata` also carries `_metadata` (a
+    /// `format.\`path\`` read shows it, a view does not).
+    async fn tagged_read(
+        &self,
+        relation: proto::Relation,
+        metadata: bool,
+    ) -> Result<Option<NativeQuery>, ConnectError> {
         use proto::expression::ExprType;
         let expression = |expr_type| proto::Expression { common: None, expr_type: Some(expr_type) };
         let call = |name: &str, column: &str| {
@@ -6311,7 +6321,21 @@ impl ConnectSession {
                     call("input_file_name", "__spark_view_file"),
                     call("input_file_block_start", "__spark_view_start"),
                     call("input_file_block_length", "__spark_view_length"),
-                ],
+                ]
+                .into_iter()
+                .chain(metadata.then(|| {
+                    expression(ExprType::Alias(Box::new(proto::expression::Alias {
+                        expr: Some(Box::new(expression(ExprType::UnresolvedAttribute(
+                            proto::expression::UnresolvedAttribute {
+                                unparsed_identifier: "_metadata".into(),
+                                ..Default::default()
+                            },
+                        )))),
+                        name: vec!["__spark_view_metadata".into()],
+                        metadata: None,
+                    })))
+                }))
+                .collect(),
             }))),
         };
         let Some(rewritten) = input_file::rewrite(self, &projected).await? else {
@@ -6328,10 +6352,13 @@ impl ConnectSession {
             read = read.with_column_renamed(from, to)?;
         }
         // A view hides `_metadata`; `*` still leaves its column out.
-        let read = read.with_column(
-            engine_sql::spark_input_file::METADATA,
-            datafusion::prelude::lit(datafusion::common::ScalarValue::Null),
-        )?;
+        let read = match metadata {
+            true => read.with_column_renamed("__spark_view_metadata", engine_sql::spark_input_file::METADATA)?,
+            false => read.with_column(
+                engine_sql::spark_input_file::METADATA,
+                datafusion::prelude::lit(datafusion::common::ScalarValue::Null),
+            )?,
+        };
         Ok(Some(read))
     }
 
@@ -6385,9 +6412,7 @@ impl ConnectSession {
                     if let Some(view) = views.get(&(format!("{format}."), path.clone())) {
                         return Some((String::new(), view.clone()));
                     }
-                    if !metadata {
-                        other(TaggedSource::Path(format, path.clone()));
-                    }
+                    other(TaggedSource::Path(format, path.clone()));
                     return None;
                 }
                 [database, name] => (database.clone(), name),

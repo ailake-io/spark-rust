@@ -238,7 +238,13 @@ pub fn spark_expression_name(sql: &str) -> Option<String> {
 pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
     Some(match expr {
         Expr::Identifier(ident) => ident.value.clone(),
-        Expr::CompoundIdentifier(parts) => parts.last()?.value.clone(),
+        // `_metadata` is a struct: Spark shows its field path in full.
+        Expr::CompoundIdentifier(parts) => match parts.iter().position(|part| part.value.eq_ignore_ascii_case("_metadata")) {
+            Some(at) if at + 1 < parts.len() => {
+                parts[at..].iter().map(|part| part.value.as_str()).collect::<Vec<_>>().join(".")
+            }
+            _ => parts.last()?.value.clone(),
+        },
         Expr::Nested(inner) => spark_name(inner)?,
         Expr::Value(value) => literal(&value.value)?,
         Expr::TypedString(typed) => {

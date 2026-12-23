@@ -11469,7 +11469,7 @@ pub fn spark_lateral_limit(name: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
-fn spark_percent_decode(value: &str) -> String {
+pub fn spark_percent_decode(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;

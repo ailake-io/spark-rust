@@ -167,6 +167,17 @@ fn chain_input(relation: &mut proto::Relation) -> Option<&mut proto::Relation> {
     input.as_deref_mut()
 }
 
+/// The relation holding [`file_read`]'s source.
+fn file_read_relation(relation: &mut proto::Relation) -> Option<&mut proto::Relation> {
+    if file_read(relation).is_none() {
+        return None;
+    }
+    if matches!(relation.rel_type, Some(RelType::Read(_))) {
+        return Some(relation);
+    }
+    file_read_relation(chain_input(relation)?)
+}
+
 fn file_read(relation: &mut proto::Relation) -> Option<&mut proto::read::DataSource> {
     if matches!(relation.rel_type, Some(RelType::Read(_))) {
         return match relation.rel_type.as_mut()? {
@@ -282,12 +293,7 @@ pub(crate) async fn rewrite(
                 // Spark shows the object URI as given (`s3a://bucket/key`).
                 files.push((file.clone(), file.clone(), file, size as i64, modified));
             }
-            // ponytail: partition directories need basePath, which object
-            // storage reads lack; those keep the empty name for now.
-            let root = path.trim_end_matches('/');
-            if files.iter().any(|(file, ..)| file.strip_prefix(root).is_some_and(|rest| rest.contains('='))) {
-                return Ok(None);
-            }
+            // Object storage has no basePath: `k=v` values join per file.
             base = None;
         } else {
             let local = path.strip_prefix("file://").or_else(|| path.strip_prefix("file:")).unwrap_or(path);
@@ -307,15 +313,79 @@ pub(crate) async fn rewrite(
                 files.push((file.path, format!("file:{uri}"), format!("file://{uri}"), meta.len() as i64, modified));
             }
         }
+        let object_root = engine_sql::is_object_store_path(path).then(|| path.trim_end_matches('/').to_owned());
         for (file, file_path, file_uri, size, modified) in files {
             total_bytes += size as u64;
             let mut branch = input.clone();
             branch.common = None;
+            // `k=v` directories below an object-storage root.
+            let partitions: Vec<(String, String)> = object_root
+                .as_deref()
+                .and_then(|root| file.strip_prefix(root))
+                .map(|rest| {
+                    let mut parts: Vec<&str> = rest.trim_start_matches('/').split('/').collect();
+                    parts.pop();
+                    parts
+                        .into_iter()
+                        .filter_map(|part| part.split_once('='))
+                        .map(|(key, value)| (key.to_owned(), engine_sql::spark_percent_decode(value)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let file_ddl = match partitions.is_empty() {
+                true => ddl.clone(),
+                false => crate::schema_fields_to_ddl(
+                    &schema
+                        .fields()
+                        .iter()
+                        .filter(|field| !partitions.iter().any(|(key, _)| key.eq_ignore_ascii_case(field.name())))
+                        .cloned()
+                        .collect(),
+                )?,
+            };
+            if !partitions.is_empty() {
+                let Some(read_relation) = file_read_relation(&mut branch) else {
+                    return Ok(None);
+                };
+                let aliases = partitions
+                    .iter()
+                    .filter_map(|(key, value)| {
+                        let field = schema.fields().iter().find(|field| field.name().eq_ignore_ascii_case(key))?;
+                        let value = match value.as_str() {
+                            "__HIVE_DEFAULT_PARTITION__" => LiteralType::Null(proto::DataType::default()),
+                            value => LiteralType::String(value.to_owned()),
+                        };
+                        let cast = proto::Expression {
+                            common: None,
+                            expr_type: Some(ExprType::Cast(Box::new(proto::expression::Cast {
+                                expr: Some(Box::new(literal(value))),
+                                cast_to_type: Some(proto::expression::cast::CastToType::TypeStr(
+                                    crate::arrow_type_to_spark_ddl(field.data_type()).ok()?,
+                                )),
+                                ..Default::default()
+                            }))),
+                        };
+                        Some(proto::expression::Alias {
+                            expr: Some(Box::new(cast)),
+                            name: vec![field.name().clone()],
+                            metadata: None,
+                        })
+                    })
+                    .collect();
+                let original = std::mem::take(read_relation);
+                *read_relation = proto::Relation {
+                    common: None,
+                    rel_type: Some(RelType::WithColumns(Box::new(proto::WithColumns {
+                        input: Some(Box::new(original)),
+                        aliases,
+                    }))),
+                };
+            }
             let Some(read) = file_read(&mut branch) else {
                 return Ok(None);
             };
             read.paths = vec![file];
-            read.schema = Some(ddl.clone());
+            read.schema = Some(file_ddl);
             if let Some(base) = &base {
                 read.options.entry("basePath".into()).or_insert_with(|| base.clone());
             }
