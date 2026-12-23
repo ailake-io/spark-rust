@@ -85,6 +85,7 @@ mod sliding_fallback;
 mod spark_decimal_arith;
 mod spark_pivot;
 mod spark_lateral;
+mod hadoop_codec;
 mod spark_overflow;
 mod spark_protobuf;
 
@@ -11380,6 +11381,22 @@ fn promote_staged_output(staged: &std::path::Path, root: &std::path::Path) -> st
     Ok(())
 }
 
+/// Whether a text data file is compressed, by suffix (as Hadoop picks the
+/// codec): `.gz`, `.bz2`, `.xz`, `.zst`.
+pub fn compressed_text_file(path: &str) -> bool {
+    text_compression_of(path).is_some()
+}
+
+fn text_compression_of(
+    path: &str,
+) -> Option<datafusion::datasource::file_format::file_compression_type::FileCompressionType> {
+    use datafusion::datasource::file_format::file_compression_type::FileCompressionType as C;
+    let lower = path.to_ascii_lowercase();
+    [(".gz", C::GZIP), (".bz2", C::BZIP2), (".xz", C::XZ), (".zst", C::ZSTD)]
+        .into_iter()
+        .find_map(|(suffix, codec)| lower.ends_with(suffix).then_some(codec))
+}
+
 fn spark_output_files(root: &std::path::Path) -> std::collections::HashSet<std::path::PathBuf> {
     let mut files = std::collections::HashSet::new();
     let mut pending = vec![root.to_path_buf()];
@@ -20556,6 +20573,110 @@ impl NativeSession {
         .await
     }
 
+    /// When a text read holds files in a Hadoop codec DataFusion cannot read
+    /// (`.deflate`, `.lz4`, `.snappy`), a temporary copy of its files with
+    /// those decompressed (same layout, codec suffix dropped). The caller
+    /// reads the copy and removes it.
+    /// ponytail: whole copy on local disk, at most 2 GiB per file.
+    /// `standard` adds gzip and bzip2 (for the `text` reader).
+    pub async fn decompress_hadoop_input(
+        &self,
+        path: &str,
+        standard: bool,
+    ) -> Result<Option<std::path::PathBuf>> {
+        const MAX_FILE_BYTES: usize = 2 * 1024 * 1024 * 1024;
+        let remote = spark_object_store::is_object_store_path(path);
+        let runtime = self.context.runtime_env();
+        let root = path.strip_prefix("file://").unwrap_or(path).trim_end_matches('/').to_owned();
+        let files: Vec<String> = if remote {
+            spark_object_store::list_files(&runtime, path).await?
+        } else {
+            let local = std::path::Path::new(&root);
+            if local.is_file() {
+                vec![root.clone()]
+            } else {
+                spark_output_files(local).into_iter().map(|p| p.display().to_string()).collect()
+            }
+        };
+        if !files.iter().any(|file| hadoop_codec::Codec::of_path(file, standard).is_some()) {
+            return Ok(None);
+        }
+        let io = |error: std::io::Error| DataFusionError::Execution(format!("{path}: {error}"));
+        let copy = std::env::temp_dir().join(format!("spark-rust-codec-{}", uuid_v4_string()));
+        std::fs::create_dir_all(&copy).map_err(io)?;
+        let result = async {
+            for file in &files {
+                let relative = file
+                    .strip_prefix(&root)
+                    .map(|rest| rest.trim_start_matches('/'))
+                    .filter(|rest| !rest.is_empty())
+                    .unwrap_or_else(|| file.rsplit('/').next().unwrap_or(file));
+                if relative.split('/').any(|part| part == "..") {
+                    continue;
+                }
+                let data = if remote {
+                    spark_object_store::get_bytes(&runtime, file, MAX_FILE_BYTES as u64).await?.to_vec()
+                } else {
+                    std::fs::read(file).map_err(io)?
+                };
+                let (relative, data) = match hadoop_codec::Codec::of_path(file, standard) {
+                    Some(codec) => (
+                        &relative[..relative.len() - codec.suffix().len()],
+                        codec.decompress(&data, MAX_FILE_BYTES).map_err(io)?,
+                    ),
+                    None => (relative, data),
+                };
+                let target = copy.join(relative);
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent).map_err(io)?;
+                }
+                std::fs::write(target, data).map_err(io)?;
+            }
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => Ok(Some(copy)),
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&copy);
+                Err(error)
+            }
+        }
+    }
+
+    /// Codec of the text files of a read (by the first data file's suffix)
+    /// and the file extension to list them with.
+    /// ponytail: one codec per read; Spark picks it per file.
+    async fn text_read_codec(
+        &self,
+        path: &str,
+        files: Option<&[String]>,
+        extension: &str,
+    ) -> Result<
+        Option<(datafusion::datasource::file_format::file_compression_type::FileCompressionType, String)>,
+    > {
+        let first = match files {
+            Some(files) => files.first().cloned(),
+            None if spark_object_store::is_object_store_path(path) => {
+                let runtime = self.context.runtime_env();
+                spark_object_store::list_files(&runtime, path).await?.into_iter().min()
+            }
+            None => {
+                let local = std::path::Path::new(path.strip_prefix("file://").unwrap_or(path));
+                if local.is_file() {
+                    Some(local.display().to_string())
+                } else {
+                    spark_output_files(local).into_iter().min().map(|p| p.display().to_string())
+                }
+            }
+        };
+        Ok(first.as_deref().and_then(text_compression_of).map(|codec| {
+            let suffix = first.as_deref().and_then(|f| f.rsplit_once('.')).map_or("", |(_, s)| s);
+            let extension = if files.is_some() { String::new() } else { format!("{extension}.{suffix}") };
+            (codec, extension)
+        }))
+    }
+
     /// `read_csv_with_settings` over the given `files` (any extension, no
     /// partition discovery) when set, else over `path`.
     #[allow(clippy::too_many_arguments)]
@@ -20600,6 +20721,13 @@ impl NativeSession {
         let narrow_integers = infer_schema && schema.is_none();
         if let Some(schema) = schema.as_ref() {
             options = options.schema(schema);
+        }
+        let codec = self.text_read_codec(&path, files.as_deref(), ".csv").await?;
+        if let Some((codec, extension)) = &codec {
+            options = options.file_compression_type(*codec);
+            if files.is_none() {
+                options = options.file_extension(extension);
+            }
         }
         let mut frame = match files {
             Some(files) => self.context.read_csv(files, options.file_extension("")).await?,
@@ -20720,6 +20848,10 @@ impl NativeSession {
             .schema_infer_max_records(if infer_schema { usize::MAX } else { 0 });
         if let Some(schema) = schema.as_ref() {
             options = options.schema(schema);
+        }
+        let codec = self.text_read_codec(&path, None, ".json").await?;
+        if let Some((codec, extension)) = &codec {
+            options = options.file_compression_type(*codec).file_extension(extension);
         }
         let frame = self.context.read_json(&path, options).await?;
         if !inferred {
@@ -21015,11 +21147,13 @@ impl NativeSession {
     /// See [`spark_lateral`]: the subquery runs once per distinct outer
     /// binding and the query joins the materialized sides on a row id.
     async fn lateral_by_binding(&self, query: &str) -> Result<Option<NativeQuery>> {
-        use datafusion::arrow::array::{ArrayRef, UInt32Array};
+        use datafusion::arrow::array::UInt32Array;
         use datafusion::arrow::datatypes::{Field, Schema};
         use std::collections::HashMap;
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         const MAX_BINDINGS: usize = 10_000;
+        const MAX_ROWS: usize = 10_000_000;
+        const MAX_BYTES: usize = 1024 * 1024 * 1024;
         let Some(lateral) = spark_lateral::split(query) else {
             return Ok(None);
         };
@@ -21027,71 +21161,14 @@ impl NativeSession {
         let left_schema = left.arrow_schema();
         let left_batches = left.collect().await?;
         let left_batch = datafusion::arrow::compute::concat_batches(&left_schema, &left_batches)?;
-        let literal = |array: &ArrayRef, row: usize| -> Result<String> {
-            let value = ScalarValue::try_from_array(array, row)?;
-            let data_type = array.data_type();
-            Ok(if value.is_null() {
-                format!("arrow_cast(NULL, '{data_type}')")
-            } else {
-                match &value {
-                    ScalarValue::Utf8(Some(text)) | ScalarValue::LargeUtf8(Some(text)) | ScalarValue::Utf8View(Some(text)) => {
-                        format!("'{}'", text.replace('\'', "''"))
-                    }
-                    other => format!(
-                        "arrow_cast('{}', '{data_type}')",
-                        other.to_string().replace('\'', "''")
-                    ),
-                }
-            })
+        let too_big = || {
+            DataFusionError::Plan(format!(
+                "correlated LATERAL subquery supports at most {MAX_ROWS} rows and {MAX_BYTES} bytes per side"
+            ))
         };
-        let bindings = |row: Option<usize>| -> Result<HashMap<String, String>> {
-            left_schema
-                .fields()
-                .iter()
-                .enumerate()
-                .map(|(index, field)| {
-                    let text = match row {
-                        Some(row) => literal(left_batch.column(index), row)?,
-                        None => format!("arrow_cast(NULL, '{}')", field.data_type()),
-                    };
-                    Ok((field.name().to_ascii_lowercase(), text))
-                })
-                .collect()
-        };
-        let mut cache: HashMap<String, Vec<RecordBatch>> = HashMap::new();
-        let mut right_schema = None;
-        let mut right_batches = Vec::new();
-        let mut row_ids = Vec::new();
-        let rows: Vec<Option<usize>> = if left_batch.num_rows() == 0 {
-            vec![None]
-        } else {
-            (0..left_batch.num_rows()).map(Some).collect()
-        };
-        for row in rows {
-            let Some(bound) = lateral.bind(&bindings(row)?) else {
-                return Ok(None);
-            };
-            if !cache.contains_key(&bound) {
-                if cache.len() >= MAX_BINDINGS {
-                    return Err(DataFusionError::Plan(format!(
-                        "correlated LATERAL subquery supports at most {MAX_BINDINGS} distinct outer values per query"
-                    )));
-                }
-                let planned = Box::pin(self.sql(&bound)).await?;
-                right_schema.get_or_insert_with(|| planned.arrow_schema());
-                let batches = planned.collect().await?;
-                cache.insert(bound.clone(), batches);
-            }
-            let Some(row) = row else { continue };
-            for batch in &cache[&bound] {
-                if batch.num_rows() > 0 {
-                    row_ids.extend(std::iter::repeat_n(row as u32, batch.num_rows()));
-                    right_batches.push(batch.clone());
-                }
-            }
+        if left_batch.num_rows() > MAX_ROWS {
+            return Err(too_big());
         }
-        let right_schema = right_schema.expect("at least one binding ran");
-        let right_batch = datafusion::arrow::compute::concat_batches(&right_schema, &right_batches)?;
         let with_row_id = |batch: &RecordBatch, ids: UInt32Array| -> Result<RecordBatch> {
             let mut fields: Vec<_> = batch.schema().fields().iter().cloned().collect();
             fields.push(Arc::new(Field::new(spark_lateral::ROW_ID, DataType::UInt32, false)));
@@ -21099,17 +21176,72 @@ impl NativeSession {
             columns.push(Arc::new(ids));
             Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
         };
-        let left_ids = UInt32Array::from_iter_values(0..left_batch.num_rows() as u32);
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         let (left_name, right_name) = (format!("__spark_lateral_l{id}"), format!("__spark_lateral_r{id}"));
+        let left_ids = UInt32Array::from_iter_values(0..left_batch.num_rows() as u32);
+        // The bound subqueries read the outer values from this table.
         self.context.register_batch(&left_name, with_row_id(&left_batch, left_ids)?)?;
-        self.context
-            .register_batch(&right_name, with_row_id(&right_batch, UInt32Array::from(row_ids))?)?;
+        let result = async {
+            let left_columns: Vec<String> =
+                left_schema.fields().iter().map(|f| f.name().clone()).collect();
+            let mut cache: HashMap<Vec<ScalarValue>, Vec<RecordBatch>> = HashMap::new();
+            let mut right_schema = None;
+            let mut right_batches = Vec::new();
+            let mut row_ids = Vec::new();
+            let mut bytes = 0_usize;
+            // An empty left side still runs the subquery once (on NULLs, the
+            // missing row id) for the output schema.
+            for row in 0..left_batch.num_rows().max(1) {
+                let Some((bound, used)) = lateral.bind(&left_columns, &left_name, row) else {
+                    return Ok(None);
+                };
+                let key = if left_batch.num_rows() == 0 {
+                    Vec::new()
+                } else {
+                    used.iter()
+                        .map(|&index| ScalarValue::try_from_array(left_batch.column(index), row))
+                        .collect::<Result<Vec<_>>>()?
+                };
+                if !cache.contains_key(&key) {
+                    if cache.len() >= MAX_BINDINGS {
+                        return Err(DataFusionError::Plan(format!(
+                            "correlated LATERAL subquery supports at most {MAX_BINDINGS} distinct outer values per query"
+                        )));
+                    }
+                    let planned = Box::pin(self.sql(&bound)).await?;
+                    right_schema.get_or_insert_with(|| planned.arrow_schema());
+                    let batches = planned.collect().await?;
+                    cache.insert(key.clone(), batches);
+                }
+                if left_batch.num_rows() == 0 {
+                    continue;
+                }
+                for batch in &cache[&key] {
+                    if batch.num_rows() == 0 {
+                        continue;
+                    }
+                    bytes = bytes
+                        .saturating_add(batch.get_array_memory_size())
+                        .saturating_add(batch.num_rows() * std::mem::size_of::<u32>());
+                    if row_ids.len() + batch.num_rows() > MAX_ROWS || bytes > MAX_BYTES {
+                        return Err(too_big());
+                    }
+                    row_ids.extend(std::iter::repeat_n(row as u32, batch.num_rows()));
+                    right_batches.push(batch.clone());
+                }
+            }
+            let right_schema = right_schema.expect("at least one binding ran");
+            let right_batch =
+                datafusion::arrow::compute::concat_batches(&right_schema, &right_batches)?;
+            self.context
+                .register_batch(&right_name, with_row_id(&right_batch, UInt32Array::from(row_ids))?)?;
         let names = |schema: &SchemaRef| schema.fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>();
-        let result = match lateral.rewrite(&left_name, &right_name, &names(&left_schema), &names(&right_schema)) {
-            Some(rewritten) => Box::pin(self.sql(&rewritten)).await.map(Some),
-            None => Ok(None),
-        };
+            match lateral.rewrite(&left_name, &right_name, &names(&left_schema), &names(&right_schema)) {
+                Some(rewritten) => Box::pin(self.sql(&rewritten)).await.map(Some),
+                None => Ok(None),
+            }
+        }
+        .await;
         // The planned query keeps its scans; the names can go.
         let _ = self.context.deregister_table(&left_name);
         let _ = self.context.deregister_table(&right_name);
@@ -22338,15 +22470,15 @@ impl NativeQuery {
         self.write_text_with_options(path, line_sep, None).await
     }
 
-    /// Grava texto local com o separador de linha e codec selecionados.
-    /// Atualmente o codec Rust disponível é `gzip`.
+    /// Grava texto local com o separador de linha e codec selecionados
+    /// (`gzip`, `bzip2`, `deflate`, `lz4`, `snappy`), em
+    /// `part-00000-<uuid>-c000.txt[.codec]`.
     pub async fn write_text_with_options(
         &self,
         path: &str,
         line_sep: &str,
         compression: Option<&str>,
     ) -> Result<Vec<RecordBatch>> {
-        use std::io::Write;
 
         if line_sep.is_empty() {
             return Err(DataFusionError::Plan(
@@ -22354,16 +22486,14 @@ impl NativeQuery {
             ));
         }
         let compression = compression
-            .filter(|codec| !codec.eq_ignore_ascii_case("none"))
-            .map(str::to_ascii_lowercase);
-        if compression
-            .as_deref()
-            .is_some_and(|codec| !matches!(codec, "gzip" | "gzipcodec"))
-        {
-            return Err(DataFusionError::Plan(format!(
-                "native text writer does not support compression codec {:?}",
-                compression.as_deref().unwrap_or_default()
-            )));
+            .map(str::to_ascii_lowercase)
+            .filter(|codec| !matches!(codec.as_str(), "none" | "uncompressed"));
+        if let Some(codec) = compression.as_deref() {
+            if !matches!(codec, "gzip" | "gzipcodec" | "bzip2" | "deflate" | "lz4" | "snappy") {
+                return Err(DataFusionError::Plan(format!(
+                    "[CODEC_NOT_AVAILABLE.WITH_AVAILABLE_CODECS_SUGGESTION] The codec {codec} is not available. Available codecs are bzip2, deflate, uncompressed, snappy, none, lz4, gzip. SQLSTATE: 56038"
+                )));
+            }
         }
         let remote = spark_object_store::is_object_store_path(path);
         let local_path = path.strip_prefix("file://").unwrap_or(path);
@@ -22386,26 +22516,28 @@ impl NativeQuery {
 
         let batches = self.collect().await?;
         if remote {
-            let (extension, content) = text_file_content(&batches, line_sep, compression.is_some())
-                .map_err(|error| DataFusionError::Execution(error.to_string()))?;
+            let (extension, content) =
+                text_file_content(&batches, line_sep, compression.as_deref())
+                    .map_err(|error| DataFusionError::Execution(error.to_string()))?;
             // Unique name, so appends add a file next to the existing ones.
             let base = path.trim_end_matches('/');
             let runtime = self.0.task_ctx().runtime_env();
-            let file = format!("{base}/part-00000-{}.{extension}", spark_delta::new_uuid());
+            let file = format!("{base}/part-00000-{}-c000.{extension}", spark_delta::new_uuid());
             spark_object_store::put(&runtime, &file, content).await?;
             spark_object_store::put(&runtime, &format!("{base}/_SUCCESS"), Vec::new()).await?;
             return Ok(batches);
         }
         let output_dir = std::path::Path::new(local_path);
-        std::fs::create_dir(output_dir).map_err(|error| {
+        std::fs::create_dir_all(output_dir).map_err(|error| {
             DataFusionError::Execution(format!(
                 "could not create text output directory {local_path:?}: {error}"
             ))
         })?;
         let result = (|| -> std::io::Result<()> {
             let (extension, content) =
-                text_file_content(&batches, line_sep, compression.is_some())?;
-            std::fs::write(output_dir.join(format!("part-00000.{extension}")), content)?;
+                text_file_content(&batches, line_sep, compression.as_deref())?;
+            let name = format!("part-00000-{}-c000.{extension}", uuid_v4_string());
+            std::fs::write(output_dir.join(name), content)?;
             std::fs::File::create(output_dir.join("_SUCCESS"))?;
             Ok(())
         })();
@@ -22471,16 +22603,23 @@ impl NativeQuery {
                 "none" | "uncompressed" => Some((C::UNCOMPRESSED, "")),
                 "gzip" => Some((C::GZIP, ".gz")),
                 "bzip2" => Some((C::BZIP2, ".bz2")),
-                "zstd" => Some((C::ZSTD, ".zst")),
+                // Compressed after the write (see `hadoop_codec`).
+                "deflate" => Some((C::UNCOMPRESSED, ".deflate")),
+                "lz4" => Some((C::UNCOMPRESSED, ".lz4")),
+                "snappy" => Some((C::UNCOMPRESSED, ".snappy")),
                 other => {
                     return Err(DataFusionError::Plan(format!(
-                        "[CODEC_NOT_AVAILABLE.WITH_AVAILABLE_CODECS_SUGGESTION] The codec {other} is not available. Available codecs are bzip2, deflate, uncompressed, lz4, gzip, snappy, none, zstd. SQLSTATE: 56038"
+                        "[CODEC_NOT_AVAILABLE.WITH_AVAILABLE_CODECS_SUGGESTION] The codec {other} is not available. Available codecs are bzip2, deflate, uncompressed, snappy, none, lz4, gzip. SQLSTATE: 56038"
                     )));
                 }
             }
         } else {
             None
         };
+        let hadoop = text_codec
+            .is_some()
+            .then(|| compression.and_then(hadoop_codec::Codec::from_name))
+            .flatten();
         let compression = if text_codec.is_some() { None } else { compression };
         let (parquet_codec, codec_suffix) = match compression
             .unwrap_or("snappy")
@@ -22502,6 +22641,12 @@ impl NativeQuery {
         };
         let text_compression = text_codec.map(|(codec, _)| codec);
         let codec_suffix = text_codec.map_or(codec_suffix, |(_, suffix)| suffix);
+        let extension = match lower_format.as_str() {
+            "parquet" => Some(format!("{codec_suffix}.parquet")),
+            "csv" => Some(format!(".csv{codec_suffix}")),
+            "json" => Some(format!(".json{codec_suffix}")),
+            _ => None,
+        };
         let written = self
             .write_to_path_inner(
                 format,
@@ -22511,14 +22656,13 @@ impl NativeQuery {
                 csv_options,
                 parquet_codec,
                 text_compression,
+                extension.as_deref(),
+                hadoop,
             )
             .await?;
         if let Some(root) = local_root.filter(|root| root.is_dir()) {
-            let extension = match lower_format.as_str() {
-                "parquet" => format!("{codec_suffix}.parquet"),
-                "csv" => format!(".csv{codec_suffix}"),
-                "json" => format!(".json{codec_suffix}"),
-                _ => return Ok(written),
+            let Some(extension) = extension else {
+                return Ok(written);
             };
             let job = uuid_v4_string();
             let mut fresh = spark_output_files(&root)
@@ -22532,7 +22676,14 @@ impl NativeQuery {
                 let target = file.with_file_name(format!(
                     "part-{index:05}-{job}{separator}c000{extension}"
                 ));
-                std::fs::rename(file, &target).map_err(|error| {
+                let moved = match hadoop {
+                    Some(codec) => std::fs::read(file)
+                        .and_then(|data| codec.compress(&data))
+                        .and_then(|packed| std::fs::write(&target, packed))
+                        .and_then(|()| std::fs::remove_file(file)),
+                    None => std::fs::rename(file, &target),
+                };
+                moved.map_err(|error| {
                     DataFusionError::Execution(format!(
                         "could not name output file {}: {error}",
                         file.display()
@@ -22557,6 +22708,8 @@ impl NativeQuery {
         csv_options: Option<CsvOptions>,
         parquet_codec: &str,
         text_compression: Option<datafusion::common::parsers::CompressionTypeVariant>,
+        remote_extension: Option<&str>,
+        remote_codec: Option<hadoop_codec::Codec>,
     ) -> Result<Vec<RecordBatch>> {
         let text_layout_supported = partition_by.is_empty() && sort_by.is_empty();
         let all_partitioned = !partition_by.is_empty()
@@ -22675,7 +22828,17 @@ impl NativeQuery {
             };
             let result = match (result, &staged) {
                 (Ok(written), Some(dir)) if remote => {
-                    spark_object_store::promote(&runtime, dir, path).await.map(|()| written)
+                    match spark_object_store::promote(&runtime, dir, path, remote_extension, remote_codec).await {
+                        // Spark marks a completed job output with an empty `_SUCCESS`.
+                        Ok(()) if remote_extension.is_some() => spark_object_store::put(
+                            &runtime,
+                            &format!("{}/_SUCCESS", path.trim_end_matches('/')),
+                            Vec::new(),
+                        )
+                        .await
+                        .map(|()| written),
+                        other => other.map(|()| written),
+                    }
                 }
                 (Ok(written), Some(dir)) => {
                     promote_staged_output(std::path::Path::new(dir), &local_root)
@@ -22858,7 +23021,7 @@ impl NativeQuery {
 fn text_file_content(
     batches: &[RecordBatch],
     line_sep: &str,
-    gzip: bool,
+    codec: Option<&str>,
 ) -> std::io::Result<(&'static str, Vec<u8>)> {
     use std::io::Write;
     let mut content = Vec::new();
@@ -22880,13 +23043,41 @@ fn text_file_content(
             content.write_all(line_sep.as_bytes())?;
         }
     }
-    if gzip {
-        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        encoder.write_all(&content)?;
-        Ok(("txt.gz", encoder.finish()?))
-    } else {
-        Ok(("txt", content))
+    match codec {
+        Some("gzip" | "gzipcodec") => {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(&content)?;
+            Ok(("txt.gz", encoder.finish()?))
+        }
+        Some("bzip2") => {
+            let mut encoder =
+                bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+            encoder.write_all(&content)?;
+            Ok(("txt.bz2", encoder.finish()?))
+        }
+        Some(name) => match hadoop_codec::Codec::from_name(name) {
+            Some(codec) => {
+                let extension = match codec {
+                    hadoop_codec::Codec::Lz4 => "txt.lz4",
+                    hadoop_codec::Codec::Snappy => "txt.snappy",
+                    _ => "txt.deflate",
+                };
+                Ok((extension, codec.compress(&content)?))
+            }
+            None => Err(std::io::Error::other(format!("unknown text codec {name}"))),
+        },
+        None => Ok(("txt", content)),
     }
+}
+
+/// The data file a single-file text write left in `dir`.
+pub fn text_part_file(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("part-")))
 }
 
 /// Plano de agregação por grupos, equivalente à etapa `groupBy(...).agg(...)`.

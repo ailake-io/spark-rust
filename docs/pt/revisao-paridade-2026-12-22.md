@@ -18,7 +18,7 @@ Conferido no código do HEAD `ccee8a5` e com probes contra o Spark 4.3.0 de refe
 | --- | --- | --- |
 | P3 | Streaming: restos | `session_window` e agregações não decomponíveis (`collect_list`, `first`…) ainda guardam as linhas de entrada até a sessão/janela fechar (resultado igual, estado maior); Scala `foreach`/`foreachBatch` (plugin JVM); `explain()` do streaming mostra só o cabeçalho do plano; `exceptAll` stream-static em update; `input_file_name()`/`_metadata` em SQL (`json.`+"`path`"+`, tabelas, views). |
 | P3 | Join USING: `y.*` em outer join | `a.alias(x).join(b.alias(y),"k","full"/"right")` com `y.*`/`x.*` do lado sem a chave na saída não traz a chave daquele lado (o Spark guarda a chave de cada lado oculta). Encadeado com coluna repetida e `y.*` em inner já batem. |
-| P3 | Nomes de arquivo em object storage | Saída em S3/GCS/ABFS mantém os nomes do DataFusion (`<id>_<n>.parquet`) e não grava `_SUCCESS`; local já usa `part-NNNNN-<uuid>-c000`. |
+| P3 | Nomes no sink de arquivo do streaming | `part-spark-rust-<hash>-<batch>.ext` em vez de `part-00000-<uuid>-c000.ext` (conteúdo e `_spark_metadata` iguais). |
 | P2 | Python distribuído | `mapInPandas`/`mapInArrow`/`applyInPandas`/RDD Python rodam em subprocesso no servidor Connect, não nos workers. |
 | P2 | ML | 40 `collect().await` em `ml_command.rs`: treino e parte dos transforms coletam no driver. 163 registros `partial_native_rust`. |
 | P2 | GraphX | Só execução local. |
@@ -108,6 +108,10 @@ Conferido com probes contra o Spark 4.3.0:
 - `foreachBatch` recebe também os batches vazios (sem dados), como no Spark.
 - `input_file_name()`, `input_file_block_start()`/`_length()` e a coluna oculta `_metadata` (file_path, file_name, file_size, file_block_start, file_block_length, file_modification_time) em leitura de arquivo pela DataFrame API (select, withColumn, filter, groupBy, sort); acima de join com mais de uma fonte, `MULTI_SOURCES_UNSUPPORTED_FOR_EXPRESSION` como no Spark.
 - `input_file_name()`/`_metadata` também em streaming (file source).
+- Saída em object storage (S3/GCS/ABFS): `part-NNNNN-<uuid>-c000<ext>` (`.c000` dentro de partições) e `_SUCCESS`, como no local.
+- Codecs de texto: CSV/JSON/text leem e gravam `gzip`, `bzip2`, `deflate`, `lz4`, `snappy` (os três últimos no formato de blocos do Hadoop; arquivos cruzados Spark↔spark-rust conferidos), local e S3; `zstd` recusado com a mesma mensagem do Spark. Antes CSV/JSON comprimidos não eram lidos e o text só gravava gzip.
+- `text` grava `part-00000-<uuid>-c000.txt[.codec]` e cria diretórios pais.
+- LATERAL SQL: valores de fora entram como subquery escalar sobre a tabela da esquerda (nada de valor no texto SQL); limites de 10 milhões de linhas e 1 GiB por lado.
 - LATERAL correlacionado: `lateralJoin` (DataFrame) sem limite de linhas (cache por valor de fora, só limite de 10 mil valores distintos); SQL `LATERAL (subquery)` que o DataFusion não decorrela (LIMIT, agregação não-equi, coluna de fora no select, LEFT JOIN sem ON, referência sem qualificador, CTE) roda por valor de fora e bate com o Spark.
 - `from_avro`: `enableStableIdentifiersForUnionType`/`stableIdentifierPrefixForUnionType` (membros `member_int`, `member_<record>`…) e demais opções ignoradas como no Spark (antes recusadas).
 - Join USING encadeado (`a.join(b,"k").join(c,"k")` com `v` nos três) e `y.*` depois de inner join USING iguais ao Spark; referência ambígua dá `AMBIGUOUS_REFERENCE`.

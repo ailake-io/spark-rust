@@ -6655,7 +6655,8 @@ async fn write_checkpointed_local_file_batch(
             } else {
                 "txt"
             };
-            let staged_file = staging_dir.join(format!("part-00000.{extension}"));
+            let staged_file = engine_sql::text_part_file(&staging_dir)
+                .unwrap_or_else(|| staging_dir.join(format!("part-00000.{extension}")));
             if !staged_file.is_file() {
                 return Err(ConnectError::UnsupportedPlan(format!(
                     "streaming text writer did not create {}",

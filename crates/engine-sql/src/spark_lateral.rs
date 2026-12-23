@@ -151,10 +151,17 @@ pub(crate) fn split(sql: &str) -> Option<Lateral> {
 }
 
 impl Lateral {
-    /// The subquery with `left_alias.column` bound to `values` (SQL literal
-    /// text per left column, by lowercase name); `None` when the subquery
-    /// itself names a relation like the left alias.
-    pub(crate) fn bind(&self, values: &std::collections::HashMap<String, String>) -> Option<String> {
+    /// The subquery with each `left_alias.column` replaced by
+    /// `(SELECT column FROM left_table WHERE row_id = row)`, and the indexes
+    /// (into `columns`) of the left columns it reads. No data value enters
+    /// the SQL text. `None` when the subquery itself names a relation like
+    /// the left alias or reads a column the left side lacks.
+    pub(crate) fn bind(
+        &self,
+        columns: &[String],
+        left_table: &str,
+        row: usize,
+    ) -> Option<(String, Vec<usize>)> {
         struct Shadow<'a>(&'a str, bool);
         impl sqlparser::ast::Visitor for Shadow<'_> {
             type Break = ();
@@ -170,68 +177,87 @@ impl Lateral {
         if shadow.1 {
             return None;
         }
+        // `left_table` and `row` are generated here, never user text.
+        let template = format!("(SELECT c FROM {left_table} WHERE {ROW_ID} = {row})");
+        let template = Parser::new(&SparkDialect)
+            .try_with_sql(&template)
+            .and_then(|mut parser| parser.parse_expr())
+            .ok()?;
         struct Binder<'a> {
-            alias: &'a str,
-            values: &'a std::collections::HashMap<String, String>,
+            alias: Option<&'a str>,
+            columns: &'a [String],
+            template: &'a Expr,
+            used: Vec<usize>,
             failed: bool,
+        }
+        impl Binder<'_> {
+            fn value(&mut self, column: &Ident) -> Option<Expr> {
+                let Some(index) = self
+                    .columns
+                    .iter()
+                    .position(|name| name.eq_ignore_ascii_case(&column.value))
+                else {
+                    return None;
+                };
+                if !self.used.contains(&index) {
+                    self.used.push(index);
+                }
+                let mut value = self.template.clone();
+                if let Expr::Subquery(query) = &mut value {
+                    if let SetExpr::Select(select) = query.body.as_mut() {
+                        select.projection = vec![SelectItem::UnnamedExpr(Expr::Identifier(
+                            Ident::with_quote('`', &self.columns[index]),
+                        ))];
+                    }
+                }
+                Some(value)
+            }
         }
         impl VisitorMut for Binder<'_> {
             type Break = ();
             fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<()> {
-                if let Expr::CompoundIdentifier(parts) = expression {
-                    if let [table, column] = parts.as_slice() {
-                        if table.value.eq_ignore_ascii_case(self.alias) {
-                            match self.values.get(&column.value.to_ascii_lowercase()) {
-                                Some(text) => match Parser::new(&SparkDialect)
-                                    .try_with_sql(text)
-                                    .and_then(|mut parser| parser.parse_expr())
-                                {
-                                    Ok(literal) => *expression = Expr::Nested(Box::new(literal)),
-                                    Err(_) => self.failed = true,
-                                },
-                                None => self.failed = true,
+                match (expression.clone(), self.alias) {
+                    (Expr::CompoundIdentifier(parts), Some(alias)) => {
+                        if let [table, column] = parts.as_slice() {
+                            if table.value.eq_ignore_ascii_case(alias) {
+                                match self.value(column) {
+                                    Some(value) => *expression = value,
+                                    None => self.failed = true,
+                                }
                             }
                         }
                     }
+                    (Expr::Identifier(name), None) => {
+                        if let Some(value) = self.value(&name) {
+                            *expression = value;
+                        }
+                    }
+                    _ => {}
                 }
                 ControlFlow::Continue(())
             }
         }
         let mut subquery = self.subquery.clone();
         let mut binder = Binder {
-            alias: &self.left_alias,
-            values,
+            alias: Some(&self.left_alias),
+            columns,
+            template: &template,
+            used: Vec::new(),
             failed: false,
         };
         let _ = subquery.visit(&mut binder);
         // Without a FROM of its own, a bare name can only be an outer column.
         if let SetExpr::Select(select) = subquery.body.as_mut() {
             if select.from.is_empty() {
-                struct Bare<'a>(&'a std::collections::HashMap<String, String>);
-                impl VisitorMut for Bare<'_> {
-                    type Break = ();
-                    fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<()> {
-                        if let Expr::Identifier(name) = expression {
-                            if let Some(text) = self.0.get(&name.value.to_ascii_lowercase()) {
-                                if let Ok(literal) = Parser::new(&SparkDialect)
-                                    .try_with_sql(text)
-                                    .and_then(|mut parser| parser.parse_expr())
-                                {
-                                    *expression = Expr::Nested(Box::new(literal));
-                                }
-                            }
-                        }
-                        ControlFlow::Continue(())
-                    }
-                }
-                let _ = select.visit(&mut Bare(values));
+                binder.alias = None;
+                let _ = select.visit(&mut binder);
             }
         }
         if binder.failed {
             return None;
         }
         let with = if subquery.with.is_some() { "" } else { self.with.as_str() };
-        Some(format!("{with}{subquery}"))
+        Some((format!("{with}{subquery}"), binder.used))
     }
 
     /// The query reading `left_table` and `right_table` (each with the row
@@ -283,8 +309,11 @@ impl Lateral {
             select.from[self.from_index] = replacement;
         }
         // `*` and `A.*`/`X.*` list the columns, leaving the row ids out.
-        let quoted = |table: &str, column: &str| {
-            format!("{}.{}", Ident::with_quote('`', table), Ident::with_quote('`', column))
+        let item = |table: &str, column: &str| {
+            SelectItem::UnnamedExpr(Expr::CompoundIdentifier(vec![
+                Ident::with_quote('`', table),
+                Ident::with_quote('`', column),
+            ]))
         };
         let right_columns: Vec<String> = match &self.right_alias {
             Some(alias) if !alias.columns.is_empty() => {
@@ -292,9 +321,13 @@ impl Lateral {
             }
             _ => right_columns.to_vec(),
         };
-        let left_items: Vec<String> = left_columns.iter().map(|c| quoted(&self.left_alias, c)).collect();
-        let right_items: Vec<String> = right_columns.iter().map(|c| quoted(&right_name, c)).collect();
-        let others: Vec<String> = select
+        let right_table = self
+            .right_alias
+            .as_ref()
+            .map_or_else(|| "__spark_lateral_right".to_owned(), |alias| alias.name.value.clone());
+        let left_items: Vec<SelectItem> = left_columns.iter().map(|c| item(&self.left_alias, c)).collect();
+        let right_items: Vec<SelectItem> = right_columns.iter().map(|c| item(&right_table, c)).collect();
+        let others: Vec<SelectItem> = select
             .from
             .iter()
             .enumerate()
@@ -304,34 +337,32 @@ impl Lateral {
                     .filter(move |_| !own)
                     .chain(from.joins.iter().skip(if own { 2 } else { 0 }).map(|join| &join.relation))
                     .filter_map(factor_alias)
-                    .map(|alias| format!("{}.*", Ident::with_quote('`', &alias)))
+                    .map(|alias| {
+                        SelectItem::QualifiedWildcard(
+                            sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(
+                                sqlparser::ast::ObjectName::from(vec![Ident::with_quote('`', alias)]),
+                            ),
+                            Default::default(),
+                        )
+                    })
                     .collect::<Vec<_>>()
             })
             .collect();
-        let parse_items = |items: Vec<String>| -> Option<Vec<SelectItem>> {
-            if items.is_empty() {
-                return Some(Vec::new());
-            }
-            let sql = format!("SELECT {}", items.join(", "));
-            let mut statement = Parser::parse_sql(&SparkDialect, &sql).ok()?.remove(0);
-            Some(std::mem::take(&mut top_select(&mut statement)?.projection))
-        };
         let mut projection = Vec::new();
         for item in std::mem::take(&mut select.projection) {
             match &item {
                 SelectItem::Wildcard(_) => {
-                    let mut all = left_items.clone();
-                    all.extend(right_items.clone());
-                    all.extend(others.clone());
-                    projection.extend(parse_items(all)?);
+                    projection.extend(left_items.iter().cloned());
+                    projection.extend(right_items.iter().cloned());
+                    projection.extend(others.iter().cloned());
                 }
                 SelectItem::QualifiedWildcard(kind, _) => {
                     let target = kind.to_string().replace('`', "");
                     let target = target.trim_end_matches(".*");
                     if target.eq_ignore_ascii_case(&self.left_alias) {
-                        projection.extend(parse_items(left_items.clone())?);
-                    } else if target.eq_ignore_ascii_case(&right_name.replace('`', "")) {
-                        projection.extend(parse_items(right_items.clone())?);
+                        projection.extend(left_items.iter().cloned());
+                    } else if target.eq_ignore_ascii_case(&right_table) {
+                        projection.extend(right_items.iter().cloned());
                     } else {
                         projection.push(item);
                     }
@@ -355,11 +386,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(lateral.left_sql, "SELECT * FROM t");
-        let values = [("k".to_owned(), "1".to_owned())].into_iter().collect();
+        let (bound, used) = lateral.bind(&["v".into(), "K".into()], "l0", 3).unwrap();
         assert_eq!(
-            lateral.bind(&values).unwrap(),
-            "SELECT s FROM u WHERE u.k = (1) LIMIT 1"
+            bound,
+            "SELECT s FROM u WHERE u.k = (SELECT `K` FROM l0 WHERE __spark_lateral_rid = 3) LIMIT 1"
         );
+        assert_eq!(used, vec![1]);
         let rewritten = lateral.rewrite("l0", "r0", &["k".into()], &["s".into()]).unwrap();
         assert!(rewritten.contains("FROM l0 AS `t` LEFT JOIN r0 AS x ON `t`.__spark_lateral_rid = x.__spark_lateral_rid"), "{rewritten}");
         let comma = split("SELECT * FROM t, LATERAL (SELECT t.v * 2 AS y)").unwrap();

@@ -8072,17 +8072,13 @@ impl ConnectSession {
                         text_compression,
                     )
                     .await?;
-                let extension = if text_compression.is_some_and(|codec| {
-                    codec.eq_ignore_ascii_case("gzip") || codec.eq_ignore_ascii_case("gzipcodec")
-                }) {
-                    "txt.gz"
-                } else {
-                    "txt"
-                };
-                let temporary_file = temporary_path.join(format!("part-00000.{extension}"));
-                let output_file =
-                    path_obj.join(format!("part-{}.{extension}", uuid::Uuid::new_v4()));
-                if let Err(error) = std::fs::rename(&temporary_file, &output_file) {
+                // The part file name is unique (job uuid): it moves as is.
+                let moved = engine_sql::text_part_file(&temporary_path)
+                    .ok_or_else(|| std::io::Error::other("no text part file written"))
+                    .and_then(|file| {
+                        std::fs::rename(&file, path_obj.join(file.file_name().expect("part file")))
+                    });
+                if let Err(error) = moved {
                     let _ = std::fs::remove_dir_all(&temporary_path);
                     return Err(ConnectError::UnsupportedPlan(format!(
                         "could not append native text output to {local_path:?}: {error}"
@@ -8935,6 +8931,21 @@ impl ConnectSession {
                 return Err(not_found());
             }
         }
+        if !glob && matches!(format.to_ascii_lowercase().as_str(), "csv" | "json" | "text") {
+            let standard = format.eq_ignore_ascii_case("text");
+            if let Some(copy) = self.sql.decompress_hadoop_input(path, standard).await? {
+                let read = async {
+                    let copy_path = copy.display().to_string();
+                    let query = Box::pin(self.read_data_source(format, &copy_path, options, schema)).await?;
+                    let schema = query.arrow_schema();
+                    let batches = query.collect().await?;
+                    Ok::<_, ConnectError>(self.sql.read_batches(schema, vec![batches])?)
+                }
+                .await;
+                let _ = std::fs::remove_dir_all(&copy);
+                return read;
+            }
+        }
         match self.read_data_source_unchecked(format, path, options, schema).await {
             // An existing directory without data files: Spark cannot infer a schema.
             Err(error)
@@ -9015,7 +9026,9 @@ impl ConnectSession {
                         .filter_map(|file| std::fs::metadata(&file.path).ok())
                         .map(|meta| meta.len())
                         .sum();
-                    if bytes <= native_csv_max_bytes {
+                    let compressed =
+                        listed.iter().any(|file| engine_sql::compressed_text_file(&file.path));
+                    if bytes <= native_csv_max_bytes && !compressed {
                         let csv_options = csv_source::CsvOptions {
                             header,
                             infer_schema,
@@ -9107,7 +9120,9 @@ impl ConnectSession {
                         .filter_map(|file| std::fs::metadata(&file.path).ok())
                         .map(|meta| meta.len())
                         .sum();
-                    if bytes <= NATIVE_JSON_MAX_BYTES {
+                    let compressed =
+                        files.iter().any(|file| engine_sql::compressed_text_file(&file.path));
+                    if bytes <= NATIVE_JSON_MAX_BYTES && !compressed {
                         let json_options = json_source::JsonOptions::parse(&options)
                             .map_err(ConnectError::UnsupportedPlan)?;
                         let schema = schema.map(parse_spark_schema).transpose()?;
@@ -14237,6 +14252,8 @@ fn lateral_right_is_independent_leaf(relation: &proto::Relation) -> bool {
 /// ponytail: one plan per distinct outer binding; decorrelating into a join
 /// would lift this.
 const MAX_CORRELATED_LATERAL_BINDINGS: usize = 10_000;
+/// Left rows and output rows materialized by a correlated lateral join.
+const MAX_CORRELATED_LATERAL_ROWS: usize = 10_000_000;
 const MAX_CORRELATED_LATERAL_ARROW_BYTES: usize = 256 * 1024 * 1024;
 
 /// Execute the bounded local fallback for Spark Connect LateralJoin plans
@@ -14287,6 +14304,11 @@ async fn execute_correlated_lateral_join(
         right_names,
     };
     let left_batches = left_query.collect().await.map_err(ConnectError::Sql)?;
+    if left_batches.iter().map(RecordBatch::num_rows).sum::<usize>() > MAX_CORRELATED_LATERAL_ROWS {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "correlated LateralJoin currently supports at most {MAX_CORRELATED_LATERAL_ROWS} left rows"
+        )));
+    }
     let left_batch = if left_batches.is_empty() {
         RecordBatch::new_empty(Arc::clone(&left_schema))
     } else {
@@ -14356,6 +14378,13 @@ async fn execute_correlated_lateral_join(
                 }
             };
             let matched_rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+            let added_rows = matched_rows.max(usize::from(is_left_join));
+            if left_indices.len().saturating_add(added_rows) > MAX_CORRELATED_LATERAL_ROWS {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "correlated LateralJoin currently supports at most {MAX_CORRELATED_LATERAL_ROWS} output rows"
+                )));
+            }
+            output_bytes = output_bytes.saturating_add(added_rows * std::mem::size_of::<u32>());
             for batch in &batches {
                 output_bytes = output_bytes
                     .checked_add(batch.get_array_memory_size())

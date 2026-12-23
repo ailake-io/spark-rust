@@ -563,21 +563,56 @@ pub(crate) async fn delete_all(runtime: &RuntimeEnv, path: &str) -> Result<()> {
 }
 
 /// Moves every object below `staged` to the same relative key below `root`.
-pub(crate) async fn promote(runtime: &RuntimeEnv, staged: &str, root: &str) -> Result<()> {
+/// With `extension`, files get Spark's names: `part-NNNNN-<job>-c000<ext>`
+/// (`<job>.c000` inside partition directories).
+pub(crate) async fn promote(
+    runtime: &RuntimeEnv,
+    staged: &str,
+    root: &str,
+    extension: Option<&str>,
+    codec: Option<crate::hadoop_codec::Codec>,
+) -> Result<()> {
     use futures::TryStreamExt;
     let (store, staged_key) = resolve(runtime, staged.trim_end_matches('/'))?;
     let (_, root_key) = resolve(runtime, root.trim_end_matches('/'))?;
     let prefix = format!("{staged_key}/");
-    let objects: Vec<object_store::ObjectMeta> = store
+    let mut objects: Vec<object_store::ObjectMeta> = store
         .list(Some(&staged_key))
         .try_collect()
         .await
         .map_err(store_error)?;
-    for meta in objects {
+    objects.sort_by(|a, b| a.location.cmp(&b.location));
+    let job = crate::spark_delta::new_uuid();
+    for (index, meta) in objects.into_iter().enumerate() {
         let Some(relative) = meta.location.as_ref().strip_prefix(&prefix) else {
             continue;
         };
+        let relative = match extension {
+            Some(extension) => match relative.rsplit_once('/') {
+                Some((dir, _)) => format!("{dir}/part-{index:05}-{job}.c000{extension}"),
+                None => format!("part-{index:05}-{job}-c000{extension}"),
+            },
+            None => relative.to_owned(),
+        };
         let target = object_store::path::Path::from(format!("{root_key}/{relative}"));
+        if let Some(codec) = codec {
+            let data = object_store::ObjectStoreExt::get(store.as_ref(), &meta.location)
+                .await
+                .map_err(store_error)?
+                .bytes()
+                .await
+                .map_err(store_error)?;
+            let packed = codec
+                .compress(&data)
+                .map_err(|error| DataFusionError::Execution(error.to_string()))?;
+            object_store::ObjectStoreExt::put(store.as_ref(), &target, packed.into())
+                .await
+                .map_err(store_error)?;
+            object_store::ObjectStoreExt::delete(store.as_ref(), &meta.location)
+                .await
+                .map_err(store_error)?;
+            continue;
+        }
         object_store::ObjectStoreExt::rename(store.as_ref(), &meta.location, &target)
             .await
             .map_err(store_error)?;
