@@ -24,6 +24,7 @@ mod python_cogroup_map;
 mod python_group_map;
 mod python_map_partitions;
 mod file_selection;
+mod input_file;
 mod xml_source;
 mod json_source;
 mod csv_source;
@@ -10150,6 +10151,9 @@ impl ConnectSession {
                 .map(|(_, cached)| cached.clone());
             if let Some(cached) = cached {
                 return self.query_from_cache(cached).await;
+            }
+            if let Some(rewritten) = input_file::rewrite(self, relation).await? {
+                return self.plan_relation(&rewritten).await;
             }
             match relation.rel_type.as_ref() {
                 Some(proto::relation::RelType::Sql(sql)) => {

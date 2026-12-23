@@ -2025,7 +2025,7 @@ fn unsupported_streaming(message: &str) -> ConnectError {
     ConnectError::UnsupportedPlan(format!("{}{message};", super::UNCLASSIFIED_ANALYSIS_ERROR))
 }
 
-fn relation_children(rel: &proto::Relation) -> Vec<&proto::Relation> {
+pub(crate) fn relation_children(rel: &proto::Relation) -> Vec<&proto::Relation> {
     use proto::relation::RelType as R;
     let children = match &rel.rel_type {
         Some(R::Join(x)) => vec![&x.left, &x.right],
