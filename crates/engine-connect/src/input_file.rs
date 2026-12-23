@@ -205,6 +205,26 @@ fn file_reads(relation: &proto::Relation) -> usize {
             .sum::<usize>()
 }
 
+/// UNION ALL of `branches` as a balanced tree, so planning recursion stays
+/// logarithmic in the file count.
+fn balanced_union(mut branches: Vec<proto::Relation>) -> Option<proto::Relation> {
+    if branches.len() <= 1 {
+        return branches.pop();
+    }
+    let right = branches.split_off(branches.len() / 2);
+    Some(proto::Relation {
+        common: None,
+        rel_type: Some(RelType::SetOp(Box::new(proto::SetOperation {
+            left_input: Some(Box::new(balanced_union(branches)?)),
+            right_input: Some(Box::new(balanced_union(right)?)),
+            set_op_type: proto::set_operation::SetOpType::Union as i32,
+            is_all: Some(true),
+            by_name: Some(false),
+            allow_missing_columns: Some(false),
+        }))),
+    })
+}
+
 /// Spark's percent-encoded file URI path.
 fn uri_path(path: &str) -> String {
     let mut encoded = String::with_capacity(path.len());
@@ -265,6 +285,7 @@ pub(crate) async fn rewrite(
         .map(|(key, value)| (key.to_ascii_lowercase(), value.as_str()))
         .collect();
     let mut branches = Vec::new();
+    let mut total_bytes = 0u64;
     for path in &source.paths {
         let files = crate::file_selection::list_files(path, &options)
             .map_err(ConnectError::UnsupportedPlan)?;
@@ -277,6 +298,7 @@ pub(crate) async fn rewrite(
                 .map(|path| path.to_string_lossy().into_owned())
                 .unwrap_or_else(|_| file.path.clone());
             let size = meta.len() as i64;
+            total_bytes += meta.len();
             let modified = meta
                 .modified()
                 .ok()
@@ -333,22 +355,21 @@ pub(crate) async fn rewrite(
             });
         }
     }
-    let Some(mut union) = branches.pop() else {
+    // Per-file readers each keep their result in memory: hold the whole
+    // read to the native reader's limit.
+    let max_bytes: u64 = std::env::var("SPARK_RUST_NATIVE_CSV_MAX_BYTES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(2 * 1024 * 1024 * 1024);
+    if total_bytes > max_bytes {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "input_file_name()/_metadata read more than {max_bytes} bytes of files; \
+             raise SPARK_RUST_NATIVE_CSV_MAX_BYTES to allow it"
+        )));
+    }
+    let Some(mut union) = balanced_union(branches) else {
         return Ok(None);
     };
-    while let Some(left) = branches.pop() {
-        union = proto::Relation {
-            common: None,
-            rel_type: Some(RelType::SetOp(Box::new(proto::SetOperation {
-                left_input: Some(Box::new(left)),
-                right_input: Some(Box::new(union)),
-                set_op_type: proto::set_operation::SetOpType::Union as i32,
-                is_all: Some(true),
-                by_name: Some(false),
-                allow_missing_columns: Some(false),
-            }))),
-        };
-    }
     union.common = input.common.clone();
     *input = union;
     let (expressions, named) = own_expressions(&mut rewritten).expect("checked above");
@@ -405,5 +426,8 @@ mod tests {
         let text = format!("{upper:?}");
         assert!(text.contains(FILE) && text.contains(&format!("{METADATA}.file_name")));
         assert_eq!(uri_path("/a b/c#d"), "/a%20b/c%23d");
+        let leaves = (0..5).map(|_| proto::Relation::default()).collect();
+        let union = balanced_union(leaves).unwrap();
+        assert!(matches!(union.rel_type, Some(RelType::SetOp(_))));
     }
 }
