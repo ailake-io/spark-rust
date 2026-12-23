@@ -2,8 +2,9 @@
 //!
 //! Spark names an unaliased expression with `toPrettySQL` of the resolved
 //! expression: binary operators in parentheses, literals without quotes,
-//! columns without qualifiers, `count(*)` as `count(1)`, `CAST(col AS T)` as
-//! `col`, default arguments filled in and window frames spelled out. This
+//! columns without qualifiers, `count(*)` as `count(1)`, a top-level
+//! `CAST(col AS T)` as `col` (nested ones keep the CAST), default arguments
+//! filled in and window frames spelled out. This
 //! pass gives each unaliased SELECT item that name as an explicit alias, on
 //! the query as written (before the other rewrites change its text).
 //! Expressions it cannot name keep DataFusion's name.
@@ -157,7 +158,7 @@ impl VisitorMut for Namer {
                     continue;
                 }
             }
-            let Some(name) = spark_name(expr) else {
+            let Some(name) = top_level_name(expr) else {
                 continue;
             };
             // Spark allows duplicate output names; DataFusion does not. A
@@ -173,7 +174,144 @@ impl VisitorMut for Namer {
             };
             self.changed = true;
         }
+        self.changed |= tag_cast_only_differences(select);
         ControlFlow::Continue(())
+    }
+}
+
+/// Internal name of the identity function [`tag_cast_only_differences`] wraps
+/// casts in.
+pub const CAST_TAG: &str = "spark_cast_tag";
+
+/// DataFusion leaves a cast's type out of an expression's internal name, so
+/// `max(CAST(id AS SMALLINT))` and `max(CAST(id AS TINYINT))` both become
+/// `max(id)` and the aggregate rejects the pair; Spark allows it. Calls of one
+/// SELECT that differ only in cast types get their casts wrapped in
+/// `spark_cast_tag(CAST(x AS T), 'T')`, an identity carrying the type into the
+/// name. Runs after naming, so output names are unchanged.
+fn tag_cast_only_differences(select: &mut Select) -> bool {
+    fn without_casts(expr: &Expr) -> String {
+        let mut expr = expr.clone();
+        let _ = sqlparser::ast::visit_expressions_mut(&mut expr, |e| {
+            while let Expr::Cast { expr: inner, .. } = e {
+                *e = (**inner).clone();
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        expr.to_string()
+    }
+    let mut calls: std::collections::HashMap<String, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
+    for item in &select.projection {
+        let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) = item else {
+            continue;
+        };
+        let _ = sqlparser::ast::visit_expressions(expr, |e| {
+            if let Expr::Function(_) = e {
+                let text = e.to_string();
+                if text.to_ascii_uppercase().contains("CAST(") {
+                    calls.entry(without_casts(e)).or_default().insert(text);
+                }
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    }
+    let clashing: std::collections::HashSet<String> = calls
+        .into_iter()
+        .filter(|(_, texts)| texts.len() > 1)
+        .map(|(key, _)| key)
+        .collect();
+    if clashing.is_empty() {
+        return false;
+    }
+    for item in &mut select.projection {
+        let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) = item else {
+            continue;
+        };
+        let _ = sqlparser::ast::visit_expressions_mut(expr, |e| {
+            if let Expr::Function(function) = e {
+                if clashing.contains(&without_casts(&Expr::Function(function.clone()))) {
+                    if let FunctionArguments::List(list) = &mut function.args {
+                        for arg in &mut list.args {
+                            if let FunctionArg::Unnamed(FunctionArgExpr::Expr(arg)) = arg {
+                                tag_casts(arg);
+                            }
+                        }
+                    }
+                }
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    }
+    true
+}
+
+fn tag_casts(expr: &mut Expr) {
+    let _ = sqlparser::ast::visit_expressions_mut(expr, |e| {
+        if let Expr::Cast { data_type, .. } = e {
+            let tag = Expr::value(Value::SingleQuotedString(data_type.to_string()));
+            let cast = e.clone();
+            *e = Expr::Function(sqlparser::ast::Function {
+                name: sqlparser::ast::ObjectName::from(vec![Ident::new(CAST_TAG)]),
+                uses_odbc_syntax: false,
+                parameters: FunctionArguments::None,
+                args: FunctionArguments::List(sqlparser::ast::FunctionArgumentList {
+                    duplicate_treatment: None,
+                    args: vec![
+                        FunctionArg::Unnamed(FunctionArgExpr::Expr(cast)),
+                        FunctionArg::Unnamed(FunctionArgExpr::Expr(tag)),
+                    ],
+                    clauses: Vec::new(),
+                }),
+                filter: None,
+                null_treatment: None,
+                over: None,
+                within_group: Vec::new(),
+            });
+            return ControlFlow::Break(());
+        }
+        ControlFlow::<()>::Continue(())
+    });
+}
+
+/// `spark_cast_tag(value, type_name)`: `value` unchanged.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CastTag {
+    signature: datafusion::logical_expr::Signature,
+}
+
+impl CastTag {
+    pub(crate) fn new() -> Self {
+        Self {
+            signature: datafusion::logical_expr::Signature::any(
+                2,
+                datafusion::logical_expr::Volatility::Immutable,
+            ),
+        }
+    }
+}
+
+impl datafusion::logical_expr::ScalarUDFImpl for CastTag {
+    fn name(&self) -> &str {
+        CAST_TAG
+    }
+
+    fn signature(&self) -> &datafusion::logical_expr::Signature {
+        &self.signature
+    }
+
+    fn return_type(
+        &self,
+        arg_types: &[datafusion::arrow::datatypes::DataType],
+    ) -> datafusion::common::Result<datafusion::arrow::datatypes::DataType> {
+        Ok(arg_types[0].clone())
+    }
+
+    fn invoke_with_args(
+        &self,
+        args: datafusion::logical_expr::ScalarFunctionArgs,
+    ) -> datafusion::common::Result<datafusion::logical_expr::ColumnarValue> {
+        Ok(args.args[0].clone())
     }
 }
 
@@ -194,15 +332,19 @@ pub(crate) fn rewrite_assert_true(sql: &str) -> Option<String> {
     let mut changed = false;
     let _ = sqlparser::ast::visit_expressions_mut(&mut statements, |expr| {
         if let Expr::Function(function) = expr {
-            let is_assert = function.name.to_string().eq_ignore_ascii_case("assert_true");
+            let is_assert = function
+                .name
+                .to_string()
+                .eq_ignore_ascii_case("assert_true");
             if let (true, FunctionArguments::List(list)) = (is_assert, &mut function.args) {
                 if let [FunctionArg::Unnamed(FunctionArgExpr::Expr(condition))] =
                     list.args.as_slice()
                 {
                     if let Some(name) = spark_name(condition) {
-                        list.args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::value(
-                            Value::SingleQuotedString(format!("'{name}' is not true!")),
-                        ))));
+                        list.args
+                            .push(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::value(
+                                Value::SingleQuotedString(format!("'{name}' is not true!")),
+                            ))));
                         changed = true;
                     }
                 }
@@ -231,7 +373,7 @@ pub fn spark_expression_name(sql: &str) -> Option<String> {
     if matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
         return None;
     }
-    spark_name(&expr)
+    top_level_name(&expr)
 }
 
 /// Spark's pretty SQL for `expr`, or `None` when not covered.
@@ -239,10 +381,15 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
     Some(match expr {
         Expr::Identifier(ident) => ident.value.clone(),
         // `_metadata` is a struct: Spark shows its field path in full.
-        Expr::CompoundIdentifier(parts) => match parts.iter().position(|part| part.value.eq_ignore_ascii_case("_metadata")) {
-            Some(at) if at + 1 < parts.len() => {
-                parts[at..].iter().map(|part| part.value.as_str()).collect::<Vec<_>>().join(".")
-            }
+        Expr::CompoundIdentifier(parts) => match parts
+            .iter()
+            .position(|part| part.value.eq_ignore_ascii_case("_metadata"))
+        {
+            Some(at) if at + 1 < parts.len() => parts[at..]
+                .iter()
+                .map(|part| part.value.as_str())
+                .collect::<Vec<_>>()
+                .join("."),
             _ => parts.last()?.value.clone(),
         },
         Expr::Nested(inner) => spark_name(inner)?,
@@ -301,7 +448,10 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
             let mut body = lambda.body.as_ref().clone();
             let _ = sqlparser::ast::visit_expressions_mut(&mut body, |e| {
                 if let Expr::Identifier(ident) = e {
-                    if params.iter().any(|p| p.value.eq_ignore_ascii_case(&ident.value)) {
+                    if params
+                        .iter()
+                        .any(|p| p.value.eq_ignore_ascii_case(&ident.value))
+                    {
                         *ident = Ident::new("namedlambdavariable()");
                     }
                 }
@@ -406,15 +556,11 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
             expr,
             data_type,
             format: None,
-        } => match expr.as_ref() {
-            // Spark keeps the column's name for a cast column.
-            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => spark_name(expr)?,
-            _ => format!(
-                "CAST({} AS {})",
-                spark_name(expr)?,
-                spark_cast_type_name(data_type)
-            ),
-        },
+        } => format!(
+            "CAST({} AS {})",
+            spark_name(expr)?,
+            spark_cast_type_name(data_type)
+        ),
         Expr::Cast {
             kind: CastKind::TryCast | CastKind::SafeCast,
             expr,
@@ -470,7 +616,7 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
                     let mut args = Vec::with_capacity(list.args.len());
                     for arg in &list.args {
                         args.push(match arg {
-                            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => argument_name(e)?,
+                            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => spark_name(e)?,
                             FunctionArg::Unnamed(FunctionArgExpr::Wildcard) if name == "count" => {
                                 "1".to_string()
                             }
@@ -478,7 +624,7 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
                                 name: arg_name,
                                 arg: FunctionArgExpr::Expr(e),
                                 ..
-                            } => format!("{} => {}", arg_name.value, argument_name(e)?),
+                            } => format!("{} => {}", arg_name.value, spark_name(e)?),
                             _ => return None,
                         });
                     }
@@ -602,7 +748,11 @@ fn interval_name(interval: &sqlparser::ast::Interval) -> Option<String> {
             let mut text = String::new();
             for (index, part) in value.split([' ', ':']).enumerate() {
                 if index > 0 {
-                    text.push(if index == 1 && leading == "DAY" { ' ' } else { ':' });
+                    text.push(if index == 1 && leading == "DAY" {
+                        ' '
+                    } else {
+                        ':'
+                    });
                 }
                 let (whole, fraction) = part.split_once('.').unwrap_or((part, ""));
                 if index == 0 && leading == "DAY" {
@@ -674,25 +824,22 @@ fn datetime_interval_name(
     (std::ptr::eq(d, l)).then(|| format!("{d} {symbol} {i}"))
 }
 
-/// A function argument's name: a cast column keeps its CAST, unlike a
-/// top-level cast column (named after the column).
-fn argument_name(expr: &Expr) -> Option<String> {
+/// A select item's name: a top-level cast column is named after the column
+/// (nested, it keeps its CAST).
+fn top_level_name(expr: &Expr) -> Option<String> {
     match expr {
+        Expr::Nested(inner) => top_level_name(inner),
         Expr::Cast {
             kind: CastKind::Cast | CastKind::DoubleColon,
             expr: inner,
-            data_type,
             format: None,
+            ..
         } if matches!(
             inner.as_ref(),
             Expr::Identifier(_) | Expr::CompoundIdentifier(_)
         ) =>
         {
-            Some(format!(
-                "CAST({} AS {})",
-                spark_name(inner)?,
-                spark_cast_type_name(data_type)
-            ))
+            spark_name(inner)
         }
         _ => spark_name(expr),
     }
@@ -828,7 +975,13 @@ fn function_call(name: &str, mut args: Vec<String>, distinct: bool) -> Option<St
         "acos" | "asin" | "atan" | "cbrt" | "cos" | "cosh" | "acosh" | "exp" | "expm1"
         | "log10" | "log1p" | "log2" | "signum" | "sin" | "sinh" | "tan" | "cot" | "tanh"
         | "degrees" | "radians" | "asinh" | "atanh" | "sec" | "csc" | "e" | "pi" | "atan2"
-        | "hypot" | "power" => return Some(format!("{}({})", name.to_ascii_uppercase(), args.join(", "))),
+        | "hypot" | "power" => {
+            return Some(format!(
+                "{}({})",
+                name.to_ascii_uppercase(),
+                args.join(", ")
+            ));
+        }
         "log" if args.len() == 2 => "LOG",
         "rank" => "RANK",
         "spark_partition_id" => "SPARK_PARTITION_ID",
@@ -939,4 +1092,65 @@ fn spark_cast_type_name(data_type: &sqlparser::ast::DataType) -> String {
         },
         other => other.to_string().to_ascii_uppercase(),
     }
+}
+
+/// [`tag_cast_only_differences`] for DataFrame expressions: window
+/// functions (planned by their internal name) that differ only in cast
+/// types get their casts wrapped in `spark_cast_tag`.
+pub(crate) fn tag_cast_only_window_clashes(
+    expressions: Vec<datafusion::logical_expr::Expr>,
+) -> datafusion::common::Result<Vec<datafusion::logical_expr::Expr>> {
+    use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+    use datafusion::logical_expr::Expr as E;
+    let mut names: std::collections::HashMap<String, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
+    for expression in &expressions {
+        expression.apply(|e| {
+            if let E::WindowFunction(_) = e {
+                names
+                    .entry(e.schema_name().to_string())
+                    .or_default()
+                    .insert(format!("{e}"));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+    }
+    let clashing: std::collections::HashSet<String> = names
+        .into_iter()
+        .filter(|(_, texts)| texts.len() > 1)
+        .map(|(name, _)| name)
+        .collect();
+    if clashing.is_empty() {
+        return Ok(expressions);
+    }
+    let tag = std::sync::Arc::new(datafusion::logical_expr::ScalarUDF::new_from_impl(
+        CastTag::new(),
+    ));
+    expressions
+        .into_iter()
+        .map(|expression| {
+            expression
+                .transform_down(|e| {
+                    if !matches!(&e, E::WindowFunction(_))
+                        || !clashing.contains(&e.schema_name().to_string())
+                    {
+                        return Ok(Transformed::no(e));
+                    }
+                    let tagged = e
+                        .transform_up(|inner| match inner {
+                            E::Cast(cast) => {
+                                let type_name = cast.field.data_type().to_string();
+                                Ok(Transformed::yes(tag.call(vec![
+                                    E::Cast(cast),
+                                    datafusion::prelude::lit(type_name),
+                                ])))
+                            }
+                            other => Ok(Transformed::no(other)),
+                        })?
+                        .data;
+                    Ok(Transformed::new(tagged, true, TreeNodeRecursion::Jump))
+                })
+                .map(|t| t.data)
+        })
+        .collect()
 }

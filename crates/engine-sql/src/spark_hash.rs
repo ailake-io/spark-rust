@@ -48,7 +48,7 @@ fn hash_long(input: i64, seed: u32) -> u32 {
     fmix(mix_h1(h1, mix_k1(high)), 8)
 }
 
-fn hash_bytes(bytes: &[u8], seed: u32) -> u32 {
+pub(crate) fn hash_bytes(bytes: &[u8], seed: u32) -> u32 {
     let aligned = bytes.len() - bytes.len() % 4;
     let mut h1 = seed;
     for chunk in bytes[..aligned].chunks_exact(4) {

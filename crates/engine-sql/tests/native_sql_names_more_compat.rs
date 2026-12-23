@@ -19,6 +19,9 @@ fn names_match_spark() {
             "sum(CAST(id AS DECIMAL(10,2)))",
         ),
         ("typeof(1L)", "typeof(1)"),
+        ("CAST(id AS DOUBLE) / 3", "(CAST(id AS DOUBLE) / 3)"),
+        ("max(CAST(id AS INT) + 1)", "max((CAST(id AS INT) + 1))"),
+        ("CAST(id AS INT)", "id"),
         ("typeof(1e0)", "typeof(1.0)"),
         ("2.5e10 + 1", "(2.5E10 + 1)"),
         (
@@ -79,4 +82,25 @@ async fn duplicate_output_names() {
     assert_eq!(names, ["typeof(1)", "typeof(1)", "id", "id"]);
     let batches = query.collect().await.unwrap();
     assert_eq!(batches[0].num_columns(), 4);
+}
+
+// DataFusion drops cast types from internal names; Spark plans these.
+#[tokio::test]
+async fn aggregates_differing_only_in_cast_types() {
+    let session = engine_sql::NativeSession::new();
+    let batches = session
+        .sql("SELECT max(CAST(id AS SMALLINT)), max(CAST(id AS TINYINT)), sum(CAST(id AS INT)), sum(CAST(id AS DOUBLE)) FROM range(3)")
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect("execute");
+    let schema = batches[0].schema();
+    let names: Vec<_> = schema.fields().iter().map(|f| engine_sql::spark_output_name(f.name()).to_string()).collect();
+    assert_eq!(
+        names,
+        ["max(CAST(id AS SMALLINT))", "max(CAST(id AS TINYINT))", "sum(CAST(id AS INT))", "sum(CAST(id AS DOUBLE))"]
+    );
+    let text = datafusion::arrow::util::pretty::pretty_format_batches(&batches).unwrap().to_string();
+    assert!(text.contains("| 2                         | 2                        | 3                    | 3.0"), "{text}");
 }

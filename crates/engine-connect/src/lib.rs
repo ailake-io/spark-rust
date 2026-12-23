@@ -14926,12 +14926,19 @@ fn check_dataframe_columns(relation: &proto::Relation) -> Result<(), ConnectErro
     if columns.is_empty() {
         return Ok(());
     }
+    // `df.metadataColumn(name)`: file sources expose only `_metadata`.
+    let bad_metadata = columns
+        .iter()
+        .find(|(_, name, metadata)| *metadata && !name.eq_ignore_ascii_case("_metadata"));
     let mut plan_ids = std::collections::HashSet::new();
-    if !input.is_some_and(|input| relation_plan_ids(input, &mut plan_ids)) {
-        return Ok(());
-    }
-    match columns.into_iter().find(|(plan_id, _)| !plan_ids.contains(plan_id)) {
-        Some((_, name)) => Err(ConnectError::UnsupportedPlan(format!(
+    let unresolved = bad_metadata.or_else(|| {
+        input
+            .is_some_and(|input| relation_plan_ids(input, &mut plan_ids))
+            .then(|| columns.iter().find(|(plan_id, ..)| !plan_ids.contains(plan_id)))
+            .flatten()
+    });
+    match unresolved {
+        Some((_, name, _)) => Err(ConnectError::UnsupportedPlan(format!(
             "[CANNOT_RESOLVE_DATAFRAME_COLUMN] Cannot resolve dataframe column \"{name}\". It's probably because of illegal references like `df1.select(df2.col(\"a\"))`. SQLSTATE: 42704"
         ))),
         None => Ok(()),
@@ -14940,7 +14947,7 @@ fn check_dataframe_columns(relation: &proto::Relation) -> Result<(), ConnectErro
 
 /// Plan-id-carrying attributes, outside subqueries and `outer()` references
 /// (those resolve against an enclosing plan).
-fn dataframe_columns(expression: &proto::Expression, out: &mut Vec<(i64, String)>) {
+fn dataframe_columns(expression: &proto::Expression, out: &mut Vec<(i64, String, bool)>) {
     use proto::expression::ExprType;
     let mut walk = |children: &mut dyn Iterator<Item = &proto::Expression>| {
         for child in children {
@@ -14950,7 +14957,11 @@ fn dataframe_columns(expression: &proto::Expression, out: &mut Vec<(i64, String)
     match expression.expr_type.as_ref() {
         Some(ExprType::UnresolvedAttribute(attribute)) => {
             if let Some(plan_id) = attribute.plan_id {
-                out.push((plan_id, attribute.unparsed_identifier.clone()));
+                out.push((
+                    plan_id,
+                    attribute.unparsed_identifier.clone(),
+                    attribute.is_metadata_column == Some(true),
+                ));
             }
         }
         Some(ExprType::UnresolvedFunction(function)) => walk(&mut function.arguments.iter()),

@@ -17983,6 +17983,7 @@ fn register_charset_functions(
     legacy_coding_error_action: bool,
 ) {
     context.deregister_udf("encode");
+    context.register_udf(ScalarUDF::new_from_impl(spark_names::CastTag::new()));
     context.register_udf(ScalarUDF::new_from_impl(encode::SparkEncodeFunction::new(
         legacy_java_charsets,
         legacy_coding_error_action,
@@ -21608,6 +21609,7 @@ impl NativeQuery {
                 _ => self.resolve_nested_columns(expression),
             })
             .collect::<Result<Vec<_>>>()?;
+        let expressions = spark_names::tag_cast_only_window_clashes(expressions)?;
         self.0.clone().select(expressions).map(Self)
     }
 
@@ -21655,17 +21657,19 @@ impl NativeQuery {
         let Expr::ScalarFunction(function) = expression else {
             return name.to_owned();
         };
+        // A later duplicate carries an internal suffix after the `]`.
+        let (name, suffix) = name.split_at(spark_output_name(name).len());
         let (Some(open), true) = (name.rfind('['), name.ends_with(']')) else {
-            return name.to_owned();
+            return format!("{name}{suffix}");
         };
         let is_struct = function.func.name() == "spark_extract_value"
             && function.args.first().is_some_and(|base| {
                 matches!(base.get_type(self.0.schema()), Ok(DataType::Struct(_)))
             });
         if !is_struct {
-            return name.to_owned();
+            return format!("{name}{suffix}");
         }
-        format!("{}.{}", &name[..open], &name[open + 1..name.len() - 1])
+        format!("{}.{}{suffix}", &name[..open], &name[open + 1..name.len() - 1])
     }
 
     fn has_column(&self, column: &datafusion::common::Column) -> bool {

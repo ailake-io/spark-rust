@@ -10,15 +10,16 @@
 //! `SPARK_RUST_COLLECT_MAX_BYTES` (default 1 GiB, Spark local mode's default
 //! driver memory).
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, ListArray};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, ListArray, UInt32Array};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion::arrow::row::{RowConverter, SortField};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
+use datafusion::common::{HashMap, HashSet};
 use datafusion::functions_aggregate::array_agg::ArrayAgg;
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{
     Accumulator, AggregateUDFImpl, EmitTo, GroupsAccumulator, Signature, TypeSignature, Volatility,
 };
-use datafusion::common::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -182,10 +183,40 @@ impl AggregateUDFImpl for CollectAggregateFunction {
             bytes: 0,
             groups: 0,
             budget: Budget::default(),
+            partials: Vec::new(),
         }))
     }
 
+    /// Whole-input aggregates and growing window frames: keep input arrays
+    /// (collect_set: only first occurrences, found by Arrow row bytes).
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        let DataType::List(item_field) = args.return_field.data_type() else {
+            return Err(DataFusionError::Internal(format!(
+                "{} return type was not a list",
+                self.name()
+            )));
+        };
+        let element_type = item_field.data_type().clone();
+        let seen = match self.kind {
+            CollectKind::List => None,
+            CollectKind::Set => match RowConverter::new(vec![SortField::new(element_type.clone())])
+            {
+                Ok(converter) => Some((converter, HashSet::new())),
+                Err(_) => return self.create_sliding_accumulator(args),
+            },
+        };
+        Ok(Box::new(ArrayCollect {
+            element_type,
+            arrays: Vec::new(),
+            seen,
+            bytes: 0,
+            budget: Budget::default(),
+            partial: 0,
+        }))
+    }
+
+    /// Sliding window frames retract from the front.
+    fn create_sliding_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         let DataType::List(item_field) = args.return_field.data_type() else {
             return Err(DataFusionError::Internal(format!(
                 "{} return type was not a list",
@@ -199,6 +230,7 @@ impl AggregateUDFImpl for CollectAggregateFunction {
             seen: (self.kind == CollectKind::Set).then(HashMap::new),
             bytes: 0,
             budget: Budget::default(),
+            partial: 0,
         }))
     }
 }
@@ -213,6 +245,8 @@ struct CollectAccumulator {
     seen: Option<HashMap<ScalarValue, usize>>,
     bytes: usize,
     budget: Budget,
+    /// Largest partial set merged (0: none).
+    partial: usize,
 }
 
 impl CollectAccumulator {
@@ -220,6 +254,15 @@ impl CollectAccumulator {
         if value.is_null() {
             return Ok(());
         }
+        let value = match (&self.seen, value) {
+            (Some(_), ScalarValue::Float64(Some(v))) => {
+                ScalarValue::Float64(Some(f64::from_bits(double_bits(v) as u64)))
+            }
+            (Some(_), ScalarValue::Float32(Some(v))) => {
+                ScalarValue::Float32(Some(f32::from_bits(float_bits(v) as u32)))
+            }
+            (_, value) => value,
+        };
         if let Some(seen) = &mut self.seen {
             let count = seen.entry(value.clone()).or_insert(0);
             *count += 1;
@@ -267,7 +310,12 @@ impl Accumulator for CollectAccumulator {
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        Ok(self.output())
+        match self.output() {
+            ScalarValue::List(list) if self.seen.is_some() => Ok(ScalarValue::List(Arc::new(
+                spark_set_lists(list.as_ref().clone(), &[self.partial])?,
+            ))),
+            output => Ok(output),
+        }
     }
 
     fn supports_retract_batch(&self) -> bool {
@@ -345,11 +393,146 @@ impl Accumulator for CollectAccumulator {
                 continue;
             }
             let values = states.value(row);
+            self.partial = self.partial.max(values.len());
             for index in 0..values.len() {
                 self.add(ScalarValue::try_from_array(&values, index)?)?;
             }
         }
         self.charge()
+    }
+}
+
+struct ArrayCollect {
+    element_type: DataType,
+    /// Kept values, in arrival order, without NULLs.
+    arrays: Vec<ArrayRef>,
+    /// collect_set: row encoder and the encoded values kept so far.
+    seen: Option<(RowConverter, HashSet<Box<[u8]>>)>,
+    bytes: usize,
+    budget: Budget,
+    /// Largest partial set merged (0: none).
+    partial: usize,
+}
+
+impl std::fmt::Debug for ArrayCollect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArrayCollect")
+            .field("element_type", &self.element_type)
+            .finish()
+    }
+}
+
+impl ArrayCollect {
+    fn add(&mut self, values: &ArrayRef) -> Result<()> {
+        let mut keep: Option<Vec<u32>> = None;
+        let normalized;
+        let values = if self.seen.is_some() {
+            normalized = normalize_floats(values);
+            &normalized
+        } else {
+            values
+        };
+        if let Some((converter, seen)) = &mut self.seen {
+            let rows = converter.convert_columns(std::slice::from_ref(values))?;
+            let mut kept = Vec::new();
+            for index in 0..values.len() {
+                if values.is_valid(index) {
+                    let row = rows.row(index);
+                    if !seen.contains(row.as_ref()) {
+                        seen.insert(row.as_ref().into());
+                        self.bytes = self.bytes.saturating_add(row.as_ref().len() + 16);
+                        kept.push(index as u32);
+                    }
+                }
+            }
+            keep = Some(kept);
+        } else if values.null_count() > 0 {
+            keep = Some(
+                (0..values.len() as u32)
+                    .filter(|&i| values.is_valid(i as usize))
+                    .collect(),
+            );
+        }
+        let kept = match keep {
+            Some(indices) if indices.len() < values.len() => datafusion::arrow::compute::take(
+                values.as_ref(),
+                &UInt32Array::from(indices),
+                None,
+            )?,
+            _ => Arc::clone(values),
+        };
+        if kept.is_empty() {
+            return Ok(());
+        }
+        self.bytes = self.bytes.saturating_add(kept.get_array_memory_size());
+        self.arrays.push(kept);
+        self.budget.set(self.bytes, "collect aggregate")
+    }
+
+    fn output(&self) -> Result<ScalarValue> {
+        let values = if self.arrays.is_empty() {
+            datafusion::arrow::array::new_empty_array(&self.element_type)
+        } else {
+            let arrays: Vec<&dyn Array> = self.arrays.iter().map(|a| a.as_ref()).collect();
+            datafusion::arrow::compute::concat(&arrays)?
+        };
+        if values.len() > i32::MAX as usize {
+            return Err(DataFusionError::Execution(
+                "collect aggregate exceeds the array length limit".into(),
+            ));
+        }
+        let field = Arc::new(Field::new("item", self.element_type.clone(), true));
+        let offsets = datafusion::arrow::buffer::OffsetBuffer::from_lengths([values.len()]);
+        Ok(ScalarValue::List(Arc::new(ListArray::new(
+            field, offsets, values, None,
+        ))))
+    }
+}
+
+impl Accumulator for ArrayCollect {
+    fn update_batch(&mut self, arrays: &[ArrayRef]) -> Result<()> {
+        let [values] = arrays else {
+            return Err(DataFusionError::Internal(format!(
+                "collect aggregate expects one input array, got {}",
+                arrays.len()
+            )));
+        };
+        self.add(values)
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        match self.output()? {
+            ScalarValue::List(list) if self.seen.is_some() => Ok(ScalarValue::List(Arc::new(
+                spark_set_lists(list.as_ref().clone(), &[self.partial])?,
+            ))),
+            output => Ok(output),
+        }
+    }
+
+    fn size(&self) -> usize {
+        std::mem::size_of_val(self) + self.bytes
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        Ok(vec![self.output()?])
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        let [states] = states else {
+            return Err(DataFusionError::Internal(format!(
+                "collect aggregate merge expects one state array, got {}",
+                states.len()
+            )));
+        };
+        let states = states.as_list::<i32>();
+        for row in 0..states.len() {
+            if states.is_valid(row) {
+                let values = states.value(row);
+                self.partial = self.partial.max(values.len());
+                self.add(&values)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -366,6 +549,8 @@ struct EmptyAsEmptyList {
     bytes: usize,
     groups: usize,
     budget: Budget,
+    /// collect_set: per group, the largest partial set merged (0: none).
+    partials: Vec<usize>,
 }
 
 impl EmptyAsEmptyList {
@@ -380,8 +565,12 @@ impl EmptyAsEmptyList {
 
     fn emitted(&mut self, emit_to: EmitTo) -> Result<()> {
         match emit_to {
-            EmitTo::All => (self.bytes, self.groups) = (0, 0),
+            EmitTo::All => {
+                (self.bytes, self.groups) = (0, 0);
+                self.partials = Vec::new();
+            }
             EmitTo::First(n) => {
+                self.partials.drain(..n.min(self.partials.len()));
                 let left = self.groups.saturating_sub(n);
                 self.bytes =
                     (self.bytes as u128 * left as u128 / self.groups.max(1) as u128) as usize;
@@ -401,6 +590,12 @@ impl GroupsAccumulator for EmptyAsEmptyList {
         total_num_groups: usize,
     ) -> Result<()> {
         self.charge(&values[0], total_num_groups)?;
+        if self.name == "collect_set" {
+            let values = [normalize_floats(&values[0])];
+            return self
+                .inner
+                .update_batch(&values, group_indices, opt_filter, total_num_groups);
+        }
         self.inner
             .update_batch(values, group_indices, opt_filter, total_num_groups)
     }
@@ -412,8 +607,14 @@ impl GroupsAccumulator for EmptyAsEmptyList {
             .as_list::<i32>()
             .clone()
             .into_parts();
+        let lists = ListArray::new(field, offsets, values, None);
+        let lists = if self.name == "collect_set" {
+            spark_set_lists(lists, &self.partials)?
+        } else {
+            lists
+        };
         self.emitted(emit_to)?;
-        Ok(Arc::new(ListArray::new(field, offsets, values, None)))
+        Ok(Arc::new(lists))
     }
 
     fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
@@ -429,6 +630,17 @@ impl GroupsAccumulator for EmptyAsEmptyList {
         total_num_groups: usize,
     ) -> Result<()> {
         self.charge(&values[0], total_num_groups)?;
+        if self.name == "collect_set" {
+            self.partials
+                .resize(self.partials.len().max(total_num_groups), 0);
+            let lists = values[0].as_list::<i32>();
+            for (row, &group) in group_indices.iter().enumerate() {
+                if lists.is_valid(row) {
+                    let size = lists.value_length(row) as usize;
+                    self.partials[group] = self.partials[group].max(size);
+                }
+            }
+        }
         self.inner
             .merge_batch(values, group_indices, total_num_groups)
     }
@@ -438,10 +650,265 @@ impl GroupsAccumulator for EmptyAsEmptyList {
         values: &[ArrayRef],
         opt_filter: Option<&BooleanArray>,
     ) -> Result<Vec<ArrayRef>> {
+        if self.name == "collect_set" {
+            let values = [normalize_floats(&values[0])];
+            return self.inner.convert_to_state(&values, opt_filter);
+        }
         self.inner.convert_to_state(values, opt_filter)
     }
 
     fn size(&self) -> usize {
         self.inner.size()
+    }
+}
+
+/// Spark's collect_set buffer is a Scala 2.13 `mutable.HashSet`: elements
+/// come out by bucket (`improveHash(x.##) & (capacity - 1)`), then by hash
+/// within a bucket (signed), then insertion order. Capacity starts at 16 and
+/// doubles once the size reaches 0.75 of it. Doubles/floats are normalized
+/// (-0.0 → 0.0, one NaN) and stored as their bits. `None`: an element type
+/// whose JVM hash this does not reproduce (structs, arrays, decimals…);
+/// those keep first-occurrence order.
+fn spark_set_hashes(values: &dyn Array) -> Option<Vec<i32>> {
+    use datafusion::arrow::datatypes as T;
+    fn from_long(v: i64) -> i32 {
+        // BoxesRunTime.hashFromLong
+        if v as i32 as i64 == v {
+            v as i32
+        } else {
+            (v ^ ((v as u64) >> 32) as i64) as i32
+        }
+    }
+    let n = values.len();
+    let hashes: Vec<i32> = match values.data_type() {
+        DataType::Int8 => values
+            .as_primitive::<T::Int8Type>()
+            .values()
+            .iter()
+            .map(|&v| v as i32)
+            .collect(),
+        DataType::Int16 => values
+            .as_primitive::<T::Int16Type>()
+            .values()
+            .iter()
+            .map(|&v| v as i32)
+            .collect(),
+        DataType::Int32 => values.as_primitive::<T::Int32Type>().values().to_vec(),
+        DataType::Date32 => values.as_primitive::<T::Date32Type>().values().to_vec(),
+        DataType::Int64 => values
+            .as_primitive::<T::Int64Type>()
+            .values()
+            .iter()
+            .map(|&v| from_long(v))
+            .collect(),
+        DataType::Timestamp(T::TimeUnit::Microsecond, _) => values
+            .as_primitive::<T::TimestampMicrosecondType>()
+            .values()
+            .iter()
+            .map(|&v| from_long(v))
+            .collect(),
+        DataType::Float64 => values
+            .as_primitive::<T::Float64Type>()
+            .values()
+            .iter()
+            .map(|&v| from_long(double_bits(v)))
+            .collect(),
+        DataType::Float32 => values
+            .as_primitive::<T::Float32Type>()
+            .values()
+            .iter()
+            .map(|&v| float_bits(v))
+            .collect(),
+        DataType::Boolean => {
+            let b = values.as_boolean();
+            (0..n)
+                .map(|i| if b.value(i) { 1231 } else { 1237 })
+                .collect()
+        }
+        DataType::Utf8 => values
+            .as_string::<i32>()
+            .iter()
+            .map(|v| murmur(v?.as_bytes()))
+            .collect::<Option<_>>()?,
+        DataType::LargeUtf8 => values
+            .as_string::<i64>()
+            .iter()
+            .map(|v| murmur(v?.as_bytes()))
+            .collect::<Option<_>>()?,
+        DataType::Utf8View => values
+            .as_string_view()
+            .iter()
+            .map(|v| murmur(v?.as_bytes()))
+            .collect::<Option<_>>()?,
+        DataType::Binary => values
+            .as_binary::<i32>()
+            .iter()
+            .map(|v| Some(byte_array_hash(v?)))
+            .collect::<Option<_>>()?,
+        DataType::LargeBinary => values
+            .as_binary::<i64>()
+            .iter()
+            .map(|v| Some(byte_array_hash(v?)))
+            .collect::<Option<_>>()?,
+        DataType::BinaryView => values
+            .as_binary_view()
+            .iter()
+            .map(|v| Some(byte_array_hash(v?)))
+            .collect::<Option<_>>()?,
+        _ => return None,
+    };
+    Some(hashes)
+}
+
+fn murmur(bytes: &[u8]) -> Option<i32> {
+    Some(crate::spark_hash::hash_bytes(bytes, 42) as i32)
+}
+
+/// `UnsafeArrayData.fromPrimitiveArray(bytes).hashCode`: Murmur3 over
+/// [numElements: i64][null bits][bytes padded to 8].
+fn byte_array_hash(bytes: &[u8]) -> i32 {
+    let n = bytes.len();
+    let mut data = Vec::with_capacity(16 + n.div_ceil(64) * 8 + n.div_ceil(8) * 8);
+    data.extend_from_slice(&(n as i64).to_le_bytes());
+    data.resize(8 + n.div_ceil(64) * 8, 0);
+    data.extend_from_slice(bytes);
+    data.resize(data.len() + (8 - n % 8) % 8, 0);
+    crate::spark_hash::hash_bytes(&data, 42) as i32
+}
+
+fn double_bits(v: f64) -> i64 {
+    // NormalizeFloatingNumbers, then doubleToLongBits (one NaN).
+    if v.is_nan() {
+        0x7ff8_0000_0000_0000
+    } else if v == 0.0 {
+        0
+    } else {
+        v.to_bits() as i64
+    }
+}
+
+fn float_bits(v: f32) -> i32 {
+    if v.is_nan() {
+        0x7fc0_0000
+    } else if v == 0.0 {
+        0
+    } else {
+        v.to_bits() as i32
+    }
+}
+
+/// Spark's normalized value for collect_set input (-0.0 → 0.0, one NaN).
+fn normalize_floats(values: &ArrayRef) -> ArrayRef {
+    use datafusion::arrow::datatypes as T;
+    match values.data_type() {
+        DataType::Float64 => Arc::new(
+            values
+                .as_primitive::<T::Float64Type>()
+                .unary::<_, T::Float64Type>(|v| f64::from_bits(double_bits(v) as u64)),
+        ),
+        DataType::Float32 => Arc::new(
+            values
+                .as_primitive::<T::Float32Type>()
+                .unary::<_, T::Float32Type>(|v| f32::from_bits(float_bits(v) as u32)),
+        ),
+        _ => Arc::clone(values),
+    }
+}
+
+/// Table size of Spark's final collect_set buffer. Merging a partial set
+/// only calls `sizeHint(partial.size)` (`addAll` inserts without growing),
+/// so the largest partial decides; a set built row by row (one partial, a
+/// window frame) grows to the same size for its own count.
+fn spark_set_capacity(largest_partial: usize) -> usize {
+    // tableSizeFor(((size + 1) / loadFactor).toInt), at least the initial 16.
+    let wanted = ((largest_partial + 1) as f64 / 0.75) as usize;
+    let size_for = (wanted.saturating_sub(1).max(4).ilog2() + 1).min(30);
+    (1usize << size_for).max(16)
+}
+
+/// Positions of `hashes` in Spark's HashSet iteration order.
+fn spark_set_order(hashes: &[i32], capacity: usize) -> Vec<u32> {
+    let improved: Vec<i32> = hashes
+        .iter()
+        .map(|&h| h ^ ((h as u32) >> 16) as i32)
+        .collect();
+    let mut order: Vec<u32> = (0..hashes.len() as u32).collect();
+    order.sort_by_key(|&i| {
+        let h = improved[i as usize];
+        (h as u32 as usize & (capacity - 1), h)
+    });
+    order
+}
+
+/// Each list of `lists` in Spark's collect_set order; `partials[i]`: the
+/// largest partial set merged into list `i` (0: none, use its own size).
+fn spark_set_lists(lists: ListArray, partials: &[usize]) -> Result<ListArray> {
+    let values = lists.values();
+    let Some(hashes) = spark_set_hashes(values.as_ref()) else {
+        return Ok(lists);
+    };
+    let offsets = lists.offsets();
+    let mut indices = Vec::with_capacity(values.len());
+    for (list, window) in offsets.windows(2).enumerate() {
+        let (start, end) = (window[0] as usize, window[1] as usize);
+        let largest = match partials.get(list) {
+            Some(&m) if m > 0 => m,
+            _ => end - start,
+        };
+        let order = spark_set_order(&hashes[start..end], spark_set_capacity(largest));
+        indices.extend(order.into_iter().map(|i| start as u32 + i));
+    }
+    if indices
+        .iter()
+        .enumerate()
+        .all(|(position, &i)| position == i as usize)
+    {
+        return Ok(lists);
+    }
+    let (field, offsets, values, nulls) = lists.into_parts();
+    let first = offsets[0] as usize;
+    let values = if first == 0 && indices.len() == values.len() {
+        datafusion::arrow::compute::take(values.as_ref(), &UInt32Array::from(indices), None)?
+    } else {
+        // Sliced input: rebuild offsets from zero.
+        let taken =
+            datafusion::arrow::compute::take(values.as_ref(), &UInt32Array::from(indices), None)?;
+        let lengths: Vec<usize> = offsets.windows(2).map(|w| (w[1] - w[0]) as usize).collect();
+        return Ok(ListArray::new(
+            field,
+            datafusion::arrow::buffer::OffsetBuffer::from_lengths(lengths),
+            taken,
+            nulls,
+        ));
+    };
+    Ok(ListArray::new(field, offsets, values, nulls))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn follows_scala_hash_set_order() {
+        // Spark 4.3: collect_set over (0.0), (-0.0), (NaN), (NaN), (1.5).
+        let values: ArrayRef = Arc::new(datafusion::arrow::array::Float64Array::from(vec![
+            0.0,
+            1.5,
+            f64::NAN,
+        ]));
+        let hashes = spark_set_hashes(values.as_ref()).unwrap();
+        assert_eq!(spark_set_order(&hashes, 16), vec![0, 1, 2]);
+        // Spark 4.3: collect_set over ('a'), ('a'), ('b'), ('c') gives [a, c, b].
+        let values: ArrayRef = Arc::new(datafusion::arrow::array::StringArray::from(vec![
+            "a", "b", "c",
+        ]));
+        let hashes = spark_set_hashes(values.as_ref()).unwrap();
+        assert_eq!(spark_set_order(&hashes, 16), vec![0, 2, 1]);
+        // Spark: range(12) → 16; 8 partials of 13 → 32; of 125 → 256.
+        assert_eq!(spark_set_capacity(11), 16);
+        assert_eq!(spark_set_capacity(12), 32);
+        assert_eq!(spark_set_capacity(2), 16);
+        assert_eq!(spark_set_capacity(13), 32);
+        assert_eq!(spark_set_capacity(125), 256);
     }
 }
