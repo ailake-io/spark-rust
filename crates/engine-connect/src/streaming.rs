@@ -4914,8 +4914,9 @@ async fn run_streaming_loop(
                 } else {
                     deduplicated
                 };
-                let append_batch_committed = checkpoint.as_ref().is_some_and(|checkpoint| {
-                    if let Some(output_root) = local_partitioned_file_batch_output_root(
+                let append_batch_committed = match checkpoint.as_ref() {
+                    None => false,
+                    Some(checkpoint) => if let Some(output_root) = local_partitioned_file_batch_output_root(
                         Some(&checkpoint.fingerprint),
                         &output_mode,
                         &sink_format,
@@ -4929,7 +4930,7 @@ async fn run_streaming_loop(
                             &checkpoint.fingerprint,
                             &output_root,
                             batch_id,
-                        )
+                        )?
                     } else {
                         local_file_batch_output_path(
                             Some(&checkpoint.fingerprint),
@@ -4942,11 +4943,13 @@ async fn run_streaming_loop(
                             &options,
                             batch_id,
                         )
-                        .is_some_and(|path| {
+                        .map(|path| {
                             local_file_batch_is_committed(&checkpoint.fingerprint, &path, batch_id)
                         })
-                    }
-                });
+                        .transpose()?
+                        .unwrap_or(false)
+                    },
+                };
                 if let Some(spec) = &append_watermark {
                     let finalization_watermark = if idle {
                         checkpoint_watermark_ms
@@ -5978,6 +5981,45 @@ async fn write_sink(
     batch_id: u64,
     checkpoint_fingerprint: Option<&str>,
 ) -> Result<(), ConnectError> {
+    let partitioned_root = local_partitioned_file_batch_output_root(
+        checkpoint_fingerprint,
+        _output_mode,
+        sink_format,
+        sink_path,
+        table_name,
+        partitioning,
+        clustering,
+        options,
+    );
+    // Spark's file sink logs a batch without rows too (no file).
+    if batches.iter().all(|batch| batch.num_rows() == 0) {
+        let file = local_file_batch_output_path(
+            checkpoint_fingerprint,
+            _output_mode,
+            sink_format,
+            sink_path,
+            table_name,
+            partitioning,
+            clustering,
+            options,
+            batch_id,
+        );
+        let root = partitioned_root
+            .clone()
+            .or_else(|| file.and_then(|file| file.parent().map(std::path::Path::to_path_buf)));
+        if let (Some(root), Some(fingerprint)) = (root, checkpoint_fingerprint) {
+            if !sink_log_has_batch(&root, batch_id, fingerprint)? {
+                std::fs::create_dir_all(&root).map_err(|error| {
+                    ConnectError::UnsupportedPlan(format!(
+                        "cannot create streaming sink directory {}: {error}",
+                        root.display()
+                    ))
+                })?;
+                write_sink_log(&root, batch_id, &[])?;
+            }
+            return Ok(());
+        }
+    }
     if batches.is_empty() {
         return Ok(());
     }
@@ -5987,16 +6029,7 @@ async fn write_sink(
     if let Some((command, python_ver)) = foreach_writer {
         return run_foreach_worker(command, python_ver, false, batch_id, &batches).await;
     }
-    if let Some(output_root) = local_partitioned_file_batch_output_root(
-        checkpoint_fingerprint,
-        _output_mode,
-        sink_format,
-        sink_path,
-        table_name,
-        partitioning,
-        clustering,
-        options,
-    ) {
+    if let Some(output_root) = partitioned_root {
         return write_checkpointed_local_partitioned_file_batch(
             session,
             sink_format,
@@ -6207,17 +6240,57 @@ fn sink_batch_uuid(fingerprint: &str, batch_id: u64) -> String {
 /// is `<batch>.compact` and lists every file so far, as Spark reads it.
 const SINK_LOG_COMPACT_INTERVAL: u64 = 10;
 
-fn sink_log_has_batch(root: &std::path::Path, batch_id: u64) -> bool {
-    let dir = root.join("_spark_metadata");
-    dir.join(batch_id.to_string()).is_file() || dir.join(format!("{batch_id}.compact")).is_file()
+/// Whether the log records `batch_id` as written by this query (its files
+/// carry the batch uuid, or it wrote none). A plain entry for the batch
+/// listing only other files is an error: the sink directory is shared.
+/// ponytail: a `.compact` entry also lists earlier batches, so it is taken
+/// as ours; per-batch ownership would need a marker Spark does not write.
+fn sink_log_has_batch(
+    root: &std::path::Path,
+    batch_id: u64,
+    fingerprint: &str,
+) -> Result<bool, ConnectError> {
+    let Some(entries) = sink_log_entries(root, batch_id)? else {
+        return Ok(false);
+    };
+    let job = format!("-{}", sink_batch_uuid(fingerprint, batch_id));
+    let compact = (batch_id + 1) % SINK_LOG_COMPACT_INTERVAL == 0;
+    if compact || entries.is_empty() || entries.iter().any(|line| line.contains(&job)) {
+        return Ok(true);
+    }
+    Err(ConnectError::UnsupportedPlan(format!(
+        "streaming sink log {} already holds batch {batch_id} of another query",
+        root.join("_spark_metadata").display()
+    )))
 }
 
-fn sink_log_entries(root: &std::path::Path, batch_id: u64) -> Vec<String> {
+/// The entries of a logged batch; `None` when the batch has no log file.
+fn sink_log_entries(
+    root: &std::path::Path,
+    batch_id: u64,
+) -> Result<Option<Vec<String>>, ConnectError> {
     let dir = root.join("_spark_metadata");
-    let text = std::fs::read_to_string(dir.join(format!("{batch_id}.compact")))
-        .or_else(|_| std::fs::read_to_string(dir.join(batch_id.to_string())))
-        .unwrap_or_default();
-    text.lines().skip(1).filter(|line| !line.is_empty()).map(str::to_owned).collect()
+    let name = if (batch_id + 1) % SINK_LOG_COMPACT_INTERVAL == 0 {
+        format!("{batch_id}.compact")
+    } else {
+        batch_id.to_string()
+    };
+    let text = match std::fs::read_to_string(dir.join(&name)) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "cannot read streaming sink log {name}: {error}"
+            )));
+        }
+    };
+    let mut lines = text.lines();
+    if lines.next() != Some("v1") {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "streaming sink log {name} is not a v1 log"
+        )));
+    }
+    Ok(Some(lines.filter(|line| !line.is_empty()).map(str::to_owned).collect()))
 }
 
 fn write_sink_log(
@@ -6232,11 +6305,22 @@ fn write_sink_log(
     let compact = (batch_id + 1) % SINK_LOG_COMPACT_INTERVAL == 0;
     if compact {
         let first = batch_id + 1 - SINK_LOG_COMPACT_INTERVAL;
-        if first > 0 {
-            lines.extend(sink_log_entries(root, first - 1));
+        // From the latest compaction point present (normally the previous
+        // one; batches the query never ran leave gaps), then every batch.
+        let mut start = 0;
+        let mut point = first;
+        while point >= SINK_LOG_COMPACT_INTERVAL {
+            point -= SINK_LOG_COMPACT_INTERVAL;
+            if let Some(previous) = sink_log_entries(root, point + SINK_LOG_COMPACT_INTERVAL - 1)? {
+                lines.extend(previous);
+                start = point + SINK_LOG_COMPACT_INTERVAL;
+                break;
+            }
         }
-        for batch in first..batch_id {
-            lines.extend(sink_log_entries(root, batch));
+        for batch in start..batch_id {
+            if (batch + 1) % SINK_LOG_COMPACT_INTERVAL != 0 {
+                lines.extend(sink_log_entries(root, batch)?.unwrap_or_default());
+            }
         }
     }
     for file in files {
@@ -6267,7 +6351,9 @@ fn write_sink_log(
         let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
-        std::fs::rename(&temporary, dir.join(&name))?;
+        // No clobber: an entry already there (another query) stays.
+        std::fs::hard_link(&temporary, dir.join(&name))?;
+        std::fs::remove_file(&temporary)?;
         std::fs::File::open(&dir)?.sync_all()
     })();
     if let Err(e) = result {
@@ -6321,11 +6407,11 @@ fn local_partitioned_file_batch_output_root(
 }
 
 fn local_partitioned_file_batch_is_committed(
-    _checkpoint_fingerprint: &str,
+    checkpoint_fingerprint: &str,
     output_root: &std::path::Path,
     batch_id: u64,
-) -> bool {
-    sink_log_has_batch(output_root, batch_id)
+) -> Result<bool, ConnectError> {
+    sink_log_has_batch(output_root, batch_id, checkpoint_fingerprint)
 }
 
 async fn write_checkpointed_local_partitioned_file_batch(
@@ -6338,7 +6424,7 @@ async fn write_checkpointed_local_partitioned_file_batch(
     batch_id: u64,
     checkpoint_fingerprint: &str,
 ) -> Result<(), ConnectError> {
-    if local_partitioned_file_batch_is_committed(checkpoint_fingerprint, output_root, batch_id) {
+    if local_partitioned_file_batch_is_committed(checkpoint_fingerprint, output_root, batch_id)? {
         return Ok(());
     }
     let parent = output_root
@@ -6574,7 +6660,7 @@ async fn write_checkpointed_local_file_batch(
     batch_id: u64,
     checkpoint_fingerprint: &str,
 ) -> Result<(), ConnectError> {
-    if local_file_batch_is_committed(checkpoint_fingerprint, output_path, batch_id) {
+    if local_file_batch_is_committed(checkpoint_fingerprint, output_path, batch_id)? {
         return Ok(());
     }
     let output_dir = output_path.parent().ok_or_else(|| {
@@ -6696,7 +6782,7 @@ async fn write_checkpointed_local_file_batch(
             return Err(error);
         }
     };
-    if local_file_batch_is_committed(checkpoint_fingerprint, output_path, batch_id) {
+    if local_file_batch_is_committed(checkpoint_fingerprint, output_path, batch_id)? {
         let _ = std::fs::remove_file(&staged_file);
         let _ = std::fs::remove_dir_all(output_dir.join(&stem));
         return Ok(());
@@ -6738,12 +6824,14 @@ async fn write_checkpointed_local_file_batch(
 }
 
 fn local_file_batch_is_committed(
-    _checkpoint_fingerprint: &str,
+    checkpoint_fingerprint: &str,
     output_path: &std::path::Path,
     batch_id: u64,
-) -> bool {
-    output_path.is_file()
-        && output_path.parent().is_some_and(|dir| sink_log_has_batch(dir, batch_id))
+) -> Result<bool, ConnectError> {
+    match output_path.parent() {
+        Some(dir) => sink_log_has_batch(dir, batch_id, checkpoint_fingerprint),
+        None => Ok(false),
+    }
 }
 
 struct StateProgress {
@@ -8562,11 +8650,7 @@ mod checkpoint_tests {
             .await
             .expect("first partitioned batch commit");
 
-            assert!(local_partitioned_file_batch_is_committed(
-                &fingerprint,
-                &output,
-                3
-            ));
+            assert!(local_partitioned_file_batch_is_committed(&fingerprint, &output, 3).unwrap());
             let mut files = Vec::new();
             collect_partitioned_stream_files(&output, &output, &mut files)
                 .expect("list partitioned output files");
@@ -8637,11 +8721,7 @@ mod checkpoint_tests {
             )
             .await
             .expect("replayed partitioned batch commit");
-            assert!(local_partitioned_file_batch_is_committed(
-                &fingerprint,
-                &output,
-                3
-            ));
+            assert!(local_partitioned_file_batch_is_committed(&fingerprint, &output, 3).unwrap());
             assert!(!stale.exists(), "stale partial file must be removed");
             let mut replayed_files = Vec::new();
             collect_partitioned_stream_files(&output, &output, &mut replayed_files)
