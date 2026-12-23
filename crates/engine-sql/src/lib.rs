@@ -22918,7 +22918,12 @@ impl NativeQuery {
     ) -> Result<Vec<RecordBatch>> {
         let options = DataFrameWriteOptions::new().with_single_file_output(true);
         match format.to_ascii_lowercase().as_str() {
-            "parquet" => self.0.clone().write_parquet(path, options, None).await,
+            "parquet" => {
+                // Spark's default codec (DataFusion's is zstd).
+                let mut parquet = datafusion::config::TableParquetOptions::default();
+                parquet.global.compression = Some("snappy".parse()?);
+                self.0.clone().write_parquet(path, options, Some(parquet)).await
+            }
             "csv" => {
                 let csv_options =
                     csv_options.unwrap_or_else(|| CsvOptions::default().with_has_header(false));

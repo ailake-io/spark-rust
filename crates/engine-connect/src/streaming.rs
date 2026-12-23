@@ -6159,7 +6159,7 @@ fn local_file_batch_output_path(
     }
     let format = sink_format.to_ascii_lowercase();
     let extension = match format.as_str() {
-        "parquet" if options.is_empty() => "parquet",
+        "parquet" if options.is_empty() => "snappy.parquet",
         "csv" => "csv",
         "json" if options.is_empty() => "json",
         "orc" if options.is_empty() => "orc",
@@ -6190,10 +6190,91 @@ fn local_file_batch_output_path(
     if local_path.is_empty() || local_path.contains("://") {
         return None;
     }
-    let stream_key = URL_SAFE_NO_PAD.encode(Sha256::digest(fingerprint.as_bytes()));
-    Some(std::path::Path::new(local_path).join(format!(
-        "part-spark-rust-{stream_key}-{batch_id:020}.{extension}"
-    )))
+    // Spark's name; the uuid comes from the batch, so a replay overwrites.
+    let job = sink_batch_uuid(fingerprint, batch_id);
+    Some(std::path::Path::new(local_path).join(format!("part-00000-{job}-c000.{extension}")))
+}
+
+/// A uuid-shaped id fixed by the query and batch.
+fn sink_batch_uuid(fingerprint: &str, batch_id: u64) -> String {
+    let digest = Sha256::digest(format!("{fingerprint}\0{batch_id}").as_bytes());
+    let hex: String = digest[..16].iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
+}
+
+/// Spark's file sink log, `<sink>/_spark_metadata/<batch>`: `v1`, then one
+/// JSON entry per file written by the batch. Every tenth batch (9, 19, ...)
+/// is `<batch>.compact` and lists every file so far, as Spark reads it.
+const SINK_LOG_COMPACT_INTERVAL: u64 = 10;
+
+fn sink_log_has_batch(root: &std::path::Path, batch_id: u64) -> bool {
+    let dir = root.join("_spark_metadata");
+    dir.join(batch_id.to_string()).is_file() || dir.join(format!("{batch_id}.compact")).is_file()
+}
+
+fn sink_log_entries(root: &std::path::Path, batch_id: u64) -> Vec<String> {
+    let dir = root.join("_spark_metadata");
+    let text = std::fs::read_to_string(dir.join(format!("{batch_id}.compact")))
+        .or_else(|_| std::fs::read_to_string(dir.join(batch_id.to_string())))
+        .unwrap_or_default();
+    text.lines().skip(1).filter(|line| !line.is_empty()).map(str::to_owned).collect()
+}
+
+fn write_sink_log(
+    root: &std::path::Path,
+    batch_id: u64,
+    files: &[std::path::PathBuf],
+) -> Result<(), ConnectError> {
+    let error = |what: &str, error: std::io::Error| {
+        ConnectError::UnsupportedPlan(format!("cannot {what} streaming sink log: {error}"))
+    };
+    let mut lines = Vec::new();
+    let compact = (batch_id + 1) % SINK_LOG_COMPACT_INTERVAL == 0;
+    if compact {
+        let first = batch_id + 1 - SINK_LOG_COMPACT_INTERVAL;
+        if first > 0 {
+            lines.extend(sink_log_entries(root, first - 1));
+        }
+        for batch in first..batch_id {
+            lines.extend(sink_log_entries(root, batch));
+        }
+    }
+    for file in files {
+        let path = std::fs::canonicalize(file).map_err(|e| error("resolve", e))?;
+        let meta = std::fs::metadata(&path).map_err(|e| error("stat", e))?;
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |time| time.as_millis());
+        let url = serde_json::Value::String(format!("file://{}", path.display()));
+        lines.push(format!(
+            r#"{{"path":{url},"size":{},"isDir":false,"modificationTime":{modified},"blockReplication":1,"blockSize":33554432,"action":"add"}}"#,
+            meta.len()
+        ));
+    }
+    let dir = root.join("_spark_metadata");
+    std::fs::create_dir_all(&dir).map_err(|e| error("create", e))?;
+    let name = if compact { format!("{batch_id}.compact") } else { batch_id.to_string() };
+    let temporary = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
+    let mut text = String::from("v1");
+    for line in &lines {
+        text.push('\n');
+        text.push_str(line);
+    }
+    let result = (|| -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temporary, dir.join(&name))?;
+        std::fs::File::open(&dir)?.sync_all()
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error("write", e));
+    }
+    Ok(())
 }
 
 fn local_partitioned_file_batch_output_root(
@@ -6239,57 +6320,12 @@ fn local_partitioned_file_batch_output_root(
     Some(std::path::PathBuf::from(local_path))
 }
 
-fn partitioned_file_batch_commit_marker(
-    checkpoint_fingerprint: &str,
-    output_root: &std::path::Path,
-    batch_id: u64,
-) -> std::path::PathBuf {
-    let stream_key = URL_SAFE_NO_PAD.encode(Sha256::digest(checkpoint_fingerprint.as_bytes()));
-    output_root
-        .join("_spark_rust_stream_commits")
-        .join(stream_key)
-        .join(format!("{batch_id:020}.json"))
-}
-
 fn local_partitioned_file_batch_is_committed(
-    checkpoint_fingerprint: &str,
+    _checkpoint_fingerprint: &str,
     output_root: &std::path::Path,
     batch_id: u64,
 ) -> bool {
-    let marker =
-        partitioned_file_batch_commit_marker(checkpoint_fingerprint, output_root, batch_id);
-    let Ok(bytes) = std::fs::read(marker) else {
-        return false;
-    };
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return false;
-    };
-    if value.get("version").and_then(serde_json::Value::as_u64) != Some(1)
-        || value.get("fingerprint").and_then(serde_json::Value::as_str)
-            != Some(checkpoint_fingerprint)
-        || value.get("batch_id").and_then(serde_json::Value::as_u64) != Some(batch_id)
-    {
-        return false;
-    }
-    value
-        .get("outputs")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|outputs| {
-            outputs.iter().all(|output| {
-                let Some(relative) = output.as_str() else {
-                    return false;
-                };
-                let relative = std::path::Path::new(relative);
-                if relative.is_absolute()
-                    || relative
-                        .components()
-                        .any(|component| matches!(component, std::path::Component::ParentDir))
-                {
-                    return false;
-                }
-                output_root.join(relative).is_file()
-            })
-        })
+    sink_log_has_batch(output_root, batch_id)
 }
 
 async fn write_checkpointed_local_partitioned_file_batch(
@@ -6321,6 +6357,7 @@ async fn write_checkpointed_local_partitioned_file_batch(
         ))
     })?;
     let stream_key = URL_SAFE_NO_PAD.encode(Sha256::digest(checkpoint_fingerprint.as_bytes()));
+    let job = sink_batch_uuid(checkpoint_fingerprint, batch_id);
     let staging_root = parent.join(format!(
         ".spark-rust-stream-{stream_key}-{batch_id:020}.partitioned.staging"
     ));
@@ -6379,13 +6416,17 @@ async fn write_checkpointed_local_partitioned_file_batch(
         let relative_parent = relative
             .parent()
             .unwrap_or_else(|| std::path::Path::new(""));
+        // The batch writer's `...c000.<codec>.<format>` suffix, kept.
         let extension = staged_file
             .file_name()
             .and_then(|name| name.to_str())
-            .and_then(|name| name.rsplit_once('.').map(|(_, extension)| extension))
+            .and_then(|name| {
+                name.split_once("c000.")
+                    .or_else(|| name.rsplit_once('.'))
+                    .map(|(_, extension)| extension)
+            })
             .unwrap_or("data");
-        let filename =
-            format!("part-spark-rust-{stream_key}-{batch_id:020}-{index:05}.{extension}");
+        let filename = format!("part-{index:05}-{job}.c000.{extension}");
         let output_relative = relative_parent.join(filename);
         let destination = output_root.join(&output_relative);
         if let Some(directory) = destination.parent() {
@@ -6422,21 +6463,7 @@ async fn write_checkpointed_local_partitioned_file_batch(
         }
         published_relatives.push(output_relative.to_string_lossy().into_owned());
     }
-    remove_stale_partitioned_batch_files(
-        output_root,
-        &format!("part-spark-rust-{stream_key}-{batch_id:020}-"),
-        &published_relatives,
-    )?;
-    let success_marker = output_root.join("_SUCCESS");
-    if !success_marker.exists() {
-        std::fs::File::create(&success_marker)
-            .and_then(|file| file.sync_all())
-            .map_err(|error| {
-                ConnectError::UnsupportedPlan(format!(
-                    "cannot create partitioned streaming success marker: {error}"
-                ))
-            })?;
-    }
+    remove_stale_partitioned_batch_files(output_root, &format!("-{job}."), &published_relatives)?;
     std::fs::File::open(output_root)
         .and_then(|directory| directory.sync_all())
         .map_err(|error| {
@@ -6445,12 +6472,8 @@ async fn write_checkpointed_local_partitioned_file_batch(
                 output_root.display()
             ))
         })?;
-    write_partitioned_file_batch_commit_marker(
-        checkpoint_fingerprint,
-        output_root,
-        batch_id,
-        &published_relatives,
-    )?;
+    let published: Vec<_> = published_relatives.iter().map(|relative| output_root.join(relative)).collect();
+    write_sink_log(output_root, batch_id, &published)?;
     let _ = std::fs::remove_dir_all(&staging_root);
     Ok(())
 }
@@ -6507,9 +6530,11 @@ fn collect_partitioned_stream_files(
     Ok(())
 }
 
+/// Removes files of this batch (`marker` in the name) left by an earlier
+/// attempt and not in `keep`.
 fn remove_stale_partitioned_batch_files(
     output_root: &std::path::Path,
-    prefix: &str,
+    marker: &str,
     keep: &[String],
 ) -> Result<(), ConnectError> {
     let mut files = Vec::new();
@@ -6518,7 +6543,7 @@ fn remove_stale_partitioned_batch_files(
         let Some(name) = file.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        if name.starts_with(prefix) {
+        if name.starts_with("part-") && name.contains(marker) {
             let relative = file.strip_prefix(output_root).map_err(|error| {
                 ConnectError::UnsupportedPlan(format!(
                     "cannot resolve partition output path: {error}"
@@ -6536,55 +6561,6 @@ fn remove_stale_partitioned_batch_files(
                 })?;
             }
         }
-    }
-    Ok(())
-}
-
-fn write_partitioned_file_batch_commit_marker(
-    checkpoint_fingerprint: &str,
-    output_root: &std::path::Path,
-    batch_id: u64,
-    outputs: &[String],
-) -> Result<(), ConnectError> {
-    let marker =
-        partitioned_file_batch_commit_marker(checkpoint_fingerprint, output_root, batch_id);
-    let marker_dir = marker.parent().expect("marker path includes parent");
-    std::fs::create_dir_all(marker_dir).map_err(|error| {
-        ConnectError::UnsupportedPlan(format!(
-            "cannot create partitioned streaming commit directory {}: {error}",
-            marker_dir.display()
-        ))
-    })?;
-    let bytes = serde_json::to_vec(&serde_json::json!({
-        "version": 1,
-        "fingerprint": checkpoint_fingerprint,
-        "batch_id": batch_id,
-        "outputs": outputs,
-    }))
-    .map_err(|error| {
-        ConnectError::UnsupportedPlan(format!(
-            "cannot encode partitioned streaming commit marker: {error}"
-        ))
-    })?;
-    let temporary = marker_dir.join(format!(".batch-{}.{}.tmp", batch_id, uuid::Uuid::new_v4()));
-    let result = (|| -> std::io::Result<()> {
-        use std::io::Write as _;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, &marker)?;
-        std::fs::File::open(marker_dir)?.sync_all()?;
-        Ok(())
-    })();
-    if let Err(error) = result {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(ConnectError::UnsupportedPlan(format!(
-            "cannot persist partitioned streaming commit marker {}: {error}",
-            marker.display()
-        )));
     }
     Ok(())
 }
@@ -6748,17 +6724,6 @@ async fn write_checkpointed_local_file_batch(
             output_path.display()
         ))
     })?;
-    let success_marker = output_dir.join("_SUCCESS");
-    if !success_marker.exists() {
-        std::fs::File::create(&success_marker)
-            .and_then(|file| file.sync_all())
-            .map_err(|error| {
-                ConnectError::UnsupportedPlan(format!(
-                    "cannot create streaming success marker in {}: {error}",
-                    output_dir.display()
-                ))
-            })?;
-    }
     std::fs::File::open(output_dir)
         .and_then(|directory| directory.sync_all())
         .map_err(|error| {
@@ -6767,100 +6732,18 @@ async fn write_checkpointed_local_file_batch(
                 output_dir.display()
             ))
         })?;
-    write_local_file_batch_commit_marker(checkpoint_fingerprint, output_path, batch_id)?;
+    write_sink_log(output_dir, batch_id, &[output_path.to_path_buf()])?;
     let _ = std::fs::remove_dir_all(output_dir.join(&stem));
     Ok(())
 }
 
-fn local_file_batch_commit_marker(
-    checkpoint_fingerprint: &str,
-    output_path: &std::path::Path,
-    batch_id: u64,
-) -> Option<std::path::PathBuf> {
-    let output_dir = output_path.parent()?;
-    let stream_key = URL_SAFE_NO_PAD.encode(Sha256::digest(checkpoint_fingerprint.as_bytes()));
-    Some(
-        output_dir
-            .join("_spark_rust_stream_commits")
-            .join(stream_key)
-            .join(format!("{batch_id:020}.json")),
-    )
-}
-
 fn local_file_batch_is_committed(
-    checkpoint_fingerprint: &str,
+    _checkpoint_fingerprint: &str,
     output_path: &std::path::Path,
     batch_id: u64,
 ) -> bool {
-    if !output_path.is_file() {
-        return false;
-    }
-    let Some(marker) =
-        local_file_batch_commit_marker(checkpoint_fingerprint, output_path, batch_id)
-    else {
-        return false;
-    };
-    let Ok(bytes) = std::fs::read(marker) else {
-        return false;
-    };
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return false;
-    };
-    value.get("version").and_then(serde_json::Value::as_u64) == Some(1)
-        && value.get("fingerprint").and_then(serde_json::Value::as_str)
-            == Some(checkpoint_fingerprint)
-        && value.get("batch_id").and_then(serde_json::Value::as_u64) == Some(batch_id)
-        && value.get("output").and_then(serde_json::Value::as_str)
-            == output_path.file_name().and_then(|value| value.to_str())
-}
-
-fn write_local_file_batch_commit_marker(
-    checkpoint_fingerprint: &str,
-    output_path: &std::path::Path,
-    batch_id: u64,
-) -> Result<(), ConnectError> {
-    let marker = local_file_batch_commit_marker(checkpoint_fingerprint, output_path, batch_id)
-        .ok_or_else(|| ConnectError::UnsupportedPlan("streaming sink path has no parent".into()))?;
-    let marker_dir = marker.parent().expect("marker path includes parent");
-    std::fs::create_dir_all(marker_dir).map_err(|error| {
-        ConnectError::UnsupportedPlan(format!(
-            "cannot create streaming commit directory {}: {error}",
-            marker_dir.display()
-        ))
-    })?;
-    let bytes = serde_json::to_vec(&serde_json::json!({
-        "version": 1,
-        "fingerprint": checkpoint_fingerprint,
-        "batch_id": batch_id,
-        "output": output_path.file_name().and_then(|value| value.to_str()),
-    }))
-    .map_err(|error| {
-        ConnectError::UnsupportedPlan(format!("cannot encode commit marker: {error}"))
-    })?;
-    let temporary = marker_dir.join(format!(".{batch_id:020}.{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| -> std::io::Result<()> {
-        use std::io::Write as _;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, &marker)?;
-        if let Err(error) = std::fs::File::open(marker_dir).and_then(|dir| dir.sync_all()) {
-            let _ = std::fs::remove_file(&marker);
-            let _ = std::fs::File::open(marker_dir).and_then(|dir| dir.sync_all());
-            return Err(error);
-        }
-        Ok(())
-    })();
-    if let Err(error) = result {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(ConnectError::UnsupportedPlan(format!(
-            "cannot durably record streaming batch {batch_id}: {error}"
-        )));
-    }
-    Ok(())
+    output_path.is_file()
+        && output_path.parent().is_some_and(|dir| sink_log_has_batch(dir, batch_id))
 }
 
 struct StateProgress {
@@ -8583,7 +8466,7 @@ mod checkpoint_tests {
                     .filter(|path| {
                         path.file_name()
                             .and_then(|name| name.to_str())
-                            .is_some_and(|name| name.starts_with("part-spark-rust-"))
+                            .is_some_and(|name| name.starts_with("part-00000-"))
                     })
                     .collect::<Vec<_>>()
             };
@@ -8633,14 +8516,9 @@ mod checkpoint_tests {
                 1,
                 "replaying committed {format} batch must not add another file"
             );
-            let marker = first_output[0]
-                .parent()
-                .unwrap()
-                .join("_spark_rust_stream_commits");
-            assert!(
-                marker.is_dir(),
-                "{format} batch needs a durable commit marker"
-            );
+            let log = first_output[0].parent().unwrap().join("_spark_metadata").join("0");
+            let log = std::fs::read_to_string(&log).expect("{format} batch needs a sink log entry");
+            assert!(log.starts_with("v1\n{\"path\":\"file://"), "{log}");
             std::fs::remove_dir_all(root).expect("remove streaming commit test files");
         }
     }
@@ -8740,18 +8618,13 @@ mod checkpoint_tests {
             // Simulate a crash after publishing partition files but before
             // writing the commit marker. Replay replaces deterministic names
             // and removes stale partial files from the same batch.
-            let stream_key = URL_SAFE_NO_PAD.encode(Sha256::digest(fingerprint.as_bytes()));
-            let stale = output.join("region=east").join(format!(
-                "part-spark-rust-{stream_key}-{:020}-99999.{format}",
-                3
-            ));
+            let job = sink_batch_uuid(&fingerprint, 3);
+            let stale = output
+                .join("region=east")
+                .join(format!("part-99999-{job}.c000.{format}"));
             std::fs::write(&stale, b"partial stale file").expect("create simulated partial file");
-            std::fs::remove_file(partitioned_file_batch_commit_marker(
-                &fingerprint,
-                &output,
-                3,
-            ))
-            .expect("remove commit marker to simulate crash window");
+            std::fs::remove_file(output.join("_spark_metadata").join("3"))
+                .expect("remove sink log entry to simulate crash window");
             write_checkpointed_local_partitioned_file_batch(
                 &session,
                 format,

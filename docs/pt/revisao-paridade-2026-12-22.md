@@ -18,7 +18,7 @@ Conferido no código do HEAD `ccee8a5` e com probes contra o Spark 4.3.0 de refe
 | --- | --- | --- |
 | P3 | Streaming: restos | `session_window` e agregações não decomponíveis (`collect_list`, `first`…) ainda guardam as linhas de entrada até a sessão/janela fechar (resultado igual, estado maior); Scala `foreach`/`foreachBatch` (plugin JVM); `explain()` do streaming mostra só o cabeçalho do plano; `exceptAll` stream-static em update; `input_file_name()`/`_metadata` em SQL (`json.`+"`path`"+`, tabelas, views). |
 | P3 | Join USING: `y.*` em outer join | `a.alias(x).join(b.alias(y),"k","full"/"right")` com `y.*`/`x.*` do lado sem a chave na saída não traz a chave daquele lado (o Spark guarda a chave de cada lado oculta). Encadeado com coluna repetida e `y.*` em inner já batem. |
-| P3 | Nomes no sink de arquivo do streaming | `part-spark-rust-<hash>-<batch>.ext` em vez de `part-00000-<uuid>-c000.ext` (conteúdo e `_spark_metadata` iguais). |
+| P3 | Sink de arquivo do streaming: leitura | O leitor do spark-rust lista todos os arquivos visíveis da pasta; o Spark lê só os listados em `_spark_metadata` (diferença só com arquivos órfãos de uma escrita interrompida, que o spark-rust já sobrescreve no replay). |
 | P2 | Python distribuído | `mapInPandas`/`mapInArrow`/`applyInPandas`/RDD Python rodam em subprocesso no servidor Connect, não nos workers. |
 | P2 | ML | 40 `collect().await` em `ml_command.rs`: treino e parte dos transforms coletam no driver. 163 registros `partial_native_rust`. |
 | P2 | GraphX | Só execução local. |
@@ -112,6 +112,7 @@ Conferido com probes contra o Spark 4.3.0:
 - Codecs de texto: CSV/JSON/text leem e gravam `gzip`, `bzip2`, `deflate`, `lz4`, `snappy` (os três últimos no formato de blocos do Hadoop; arquivos cruzados Spark↔spark-rust conferidos), local e S3; `zstd` recusado com a mesma mensagem do Spark. Antes CSV/JSON comprimidos não eram lidos e o text só gravava gzip.
 - `text` grava `part-00000-<uuid>-c000.txt[.codec]` e cria diretórios pais.
 - LATERAL SQL: valores de fora entram como subquery escalar sobre a tabela da esquerda (nada de valor no texto SQL); limites de 10 milhões de linhas e 1 GiB por lado.
+- Sink de arquivo do streaming como o Spark: `part-00000-<uuid>-c000.snappy.parquet` (`.c000` em partições; uuid fixo por lote, então o replay sobrescreve), log `_spark_metadata/<lote>` (`v1` + uma entrada JSON por arquivo, `<lote>.compact` a cada 10 lotes) no lugar do marcador próprio, sem `_SUCCESS`; parquet do sink em snappy. O Spark lê a saída do spark-rust e vice-versa.
 - Nomes: `count(*)` sai `count(1)` também em `selectExpr`/`F.expr` e em janela (`count(1) OVER (...)`); `FILTER (WHERE ...)` com o nome do Spark; SQL com `count(*)` e `count(1)` juntos não falha mais com nome duplicado.
 - Subquery escalar correlacionada não-equi com `count(1)` devolvia 1 (em vez de 0) para linha sem correspondência; corrigido.
 - Leitura de codecs Hadoop: cópia temporária privada (removida ao fim, também em erro) e limite total de 4 GiB descomprimidos.
