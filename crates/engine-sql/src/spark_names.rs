@@ -106,6 +106,24 @@ struct Namer {
 impl VisitorMut for Namer {
     type Break = ();
 
+    // `count(*)` is `count(1)` in Spark (name included); DataFusion plans
+    // both to the same aggregate and then rejects the two together.
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if let Expr::Function(function) = expr {
+            if function.name.to_string().eq_ignore_ascii_case("count") {
+                if let FunctionArguments::List(list) = &mut function.args {
+                    if let [FunctionArg::Unnamed(arg @ FunctionArgExpr::Wildcard)] =
+                        list.args.as_mut_slice()
+                    {
+                        *arg = FunctionArgExpr::Expr(Expr::value(Value::Number("1".into(), false)));
+                        self.changed = true;
+                    }
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
     fn post_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
         let mut used = std::collections::HashSet::new();
         for item in &select.projection {
@@ -202,11 +220,14 @@ pub(crate) fn rewrite_assert_true(sql: &str) -> Option<String> {
 }
 
 pub fn spark_expression_name(sql: &str) -> Option<String> {
-    let expr = Parser::new(&crate::spark_dialect::SparkDialect)
+    let mut parser = Parser::new(&crate::spark_dialect::SparkDialect)
         .try_with_sql(sql)
-        .ok()?
-        .parse_expr()
         .ok()?;
+    let expr = parser.parse_expr().ok()?;
+    // Text left over (`x AS name`): not one expression to name.
+    if parser.peek_token().token != sqlparser::tokenizer::Token::EOF {
+        return None;
+    }
     if matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
         return None;
     }
@@ -479,9 +500,13 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
                 }
                 FunctionArguments::Subquery(_) => return None,
             };
-            if function.filter.is_some() || !function.within_group.is_empty() {
+            if !function.within_group.is_empty() {
                 return None;
             }
+            let filter = match &function.filter {
+                Some(condition) => format!(" FILTER (WHERE {})", spark_name(condition)?),
+                None => String::new(),
+            };
             // Spark's assert_true(c) is assert_true(c, "'<c>' is not true!").
             let args = match args.as_slice() {
                 [condition] if name == "assert_true" => {
@@ -489,7 +514,7 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
                 }
                 _ => args,
             };
-            let call = function_call(&name, args, distinct)?;
+            let call = function_call(&name, args, distinct)? + &filter;
             match &function.over {
                 None => call,
                 Some(WindowType::WindowSpec(spec)) => {

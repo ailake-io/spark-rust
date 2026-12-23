@@ -112,6 +112,9 @@ Conferido com probes contra o Spark 4.3.0:
 - Codecs de texto: CSV/JSON/text leem e gravam `gzip`, `bzip2`, `deflate`, `lz4`, `snappy` (os três últimos no formato de blocos do Hadoop; arquivos cruzados Spark↔spark-rust conferidos), local e S3; `zstd` recusado com a mesma mensagem do Spark. Antes CSV/JSON comprimidos não eram lidos e o text só gravava gzip.
 - `text` grava `part-00000-<uuid>-c000.txt[.codec]` e cria diretórios pais.
 - LATERAL SQL: valores de fora entram como subquery escalar sobre a tabela da esquerda (nada de valor no texto SQL); limites de 10 milhões de linhas e 1 GiB por lado.
+- Nomes: `count(*)` sai `count(1)` também em `selectExpr`/`F.expr` e em janela (`count(1) OVER (...)`); `FILTER (WHERE ...)` com o nome do Spark; SQL com `count(*)` e `count(1)` juntos não falha mais com nome duplicado.
+- Subquery escalar correlacionada não-equi com `count(1)` devolvia 1 (em vez de 0) para linha sem correspondência; corrigido.
+- Leitura de codecs Hadoop: cópia temporária privada (removida ao fim, também em erro) e limite total de 4 GiB descomprimidos.
 - LATERAL correlacionado: `lateralJoin` (DataFrame) sem limite de linhas (cache por valor de fora, só limite de 10 mil valores distintos); SQL `LATERAL (subquery)` que o DataFusion não decorrela (LIMIT, agregação não-equi, coluna de fora no select, LEFT JOIN sem ON, referência sem qualificador, CTE) roda por valor de fora e bate com o Spark.
 - `from_avro`: `enableStableIdentifiersForUnionType`/`stableIdentifierPrefixForUnionType` (membros `member_int`, `member_<record>`…) e demais opções ignoradas como no Spark (antes recusadas).
 - Join USING encadeado (`a.join(b,"k").join(c,"k")` com `v` nos três) e `y.*` depois de inner join USING iguais ao Spark; referência ambígua dá `AMBIGUOUS_REFERENCE`.

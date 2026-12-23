@@ -39,6 +39,10 @@ pub(crate) struct Lateral {
     as_join: bool,
 }
 
+fn unsafe_name(name: &str) -> bool {
+    name.contains(['`', '\\'])
+}
+
 fn parse(sql: &str) -> Option<Statement> {
     if !sql.to_ascii_lowercase().contains("lateral") {
         return None;
@@ -172,6 +176,11 @@ impl Lateral {
                 ControlFlow::Continue(())
             }
         }
+        // Names go back into SQL text quoted: refuse the ones whose quoting
+        // another reader could take differently.
+        if columns.iter().any(|name| unsafe_name(name)) {
+            return None;
+        }
         let mut shadow = Shadow(&self.left_alias, false);
         let _ = sqlparser::ast::Visit::visit(&self.subquery, &mut shadow);
         if shadow.1 {
@@ -269,6 +278,9 @@ impl Lateral {
         left_columns: &[String],
         right_columns: &[String],
     ) -> Option<String> {
+        if left_columns.iter().chain(right_columns).any(|name| unsafe_name(name)) {
+            return None;
+        }
         let right_alias = match &self.right_alias {
             Some(alias) if !alias.columns.is_empty() => {
                 let columns: Vec<String> = alias

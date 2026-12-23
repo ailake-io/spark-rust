@@ -20576,15 +20576,15 @@ impl NativeSession {
     /// When a text read holds files in a Hadoop codec DataFusion cannot read
     /// (`.deflate`, `.lz4`, `.snappy`), a temporary copy of its files with
     /// those decompressed (same layout, codec suffix dropped). The caller
-    /// reads the copy and removes it.
-    /// ponytail: whole copy on local disk, at most 2 GiB per file.
+    /// reads the copy; dropping the guard removes it.
+    /// ponytail: whole copy on local disk, at most 4 GiB in all.
     /// `standard` adds gzip and bzip2 (for the `text` reader).
     pub async fn decompress_hadoop_input(
         &self,
         path: &str,
         standard: bool,
-    ) -> Result<Option<std::path::PathBuf>> {
-        const MAX_FILE_BYTES: usize = 2 * 1024 * 1024 * 1024;
+    ) -> Result<Option<tempfile::TempDir>> {
+        const MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024 * 1024;
         let remote = spark_object_store::is_object_store_path(path);
         let runtime = self.context.runtime_env();
         let root = path.strip_prefix("file://").unwrap_or(path).trim_end_matches('/').to_owned();
@@ -20602,8 +20602,15 @@ impl NativeSession {
             return Ok(None);
         }
         let io = |error: std::io::Error| DataFusionError::Execution(format!("{path}: {error}"));
-        let copy = std::env::temp_dir().join(format!("spark-rust-codec-{}", uuid_v4_string()));
-        std::fs::create_dir_all(&copy).map_err(io)?;
+        // Private (0700) and removed on drop, also on error or cancellation.
+        let guard = tempfile::Builder::new().prefix("spark-rust-codec-").tempdir().map_err(io)?;
+        let copy = guard.path().to_path_buf();
+        let mut budget = MAX_TOTAL_BYTES;
+        let too_big = || {
+            DataFusionError::Execution(format!(
+                "{path}: decompressed input over {MAX_TOTAL_BYTES} bytes"
+            ))
+        };
         let result = async {
             for file in &files {
                 let relative = file
@@ -20615,17 +20622,21 @@ impl NativeSession {
                     continue;
                 }
                 let data = if remote {
-                    spark_object_store::get_bytes(&runtime, file, MAX_FILE_BYTES as u64).await?.to_vec()
+                    spark_object_store::get_bytes(&runtime, file, budget as u64).await?.to_vec()
                 } else {
+                    if std::fs::metadata(file).map_err(io)?.len() > budget as u64 {
+                        return Err(too_big());
+                    }
                     std::fs::read(file).map_err(io)?
                 };
                 let (relative, data) = match hadoop_codec::Codec::of_path(file, standard) {
                     Some(codec) => (
                         &relative[..relative.len() - codec.suffix().len()],
-                        codec.decompress(&data, MAX_FILE_BYTES).map_err(io)?,
+                        codec.decompress(&data, budget).map_err(io)?,
                     ),
                     None => (relative, data),
                 };
+                budget = budget.checked_sub(data.len()).ok_or_else(too_big)?;
                 let target = copy.join(relative);
                 if let Some(parent) = target.parent() {
                     std::fs::create_dir_all(parent).map_err(io)?;
@@ -20635,13 +20646,7 @@ impl NativeSession {
             Ok(())
         }
         .await;
-        match result {
-            Ok(()) => Ok(Some(copy)),
-            Err(error) => {
-                let _ = std::fs::remove_dir_all(&copy);
-                Err(error)
-            }
-        }
+        result.map(|()| Some(guard))
     }
 
     /// Codec of the text files of a read (by the first data file's suffix)

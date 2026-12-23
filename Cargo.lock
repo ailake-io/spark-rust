@@ -2591,6 +2591,7 @@ dependencies = [
  "strsim",
  "sxd-document",
  "sxd-xpath",
+ "tempfile",
  "tokio",
  "unicode-general-category",
  "url",

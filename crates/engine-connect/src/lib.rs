@@ -8935,14 +8935,14 @@ impl ConnectSession {
             let standard = format.eq_ignore_ascii_case("text");
             if let Some(copy) = self.sql.decompress_hadoop_input(path, standard).await? {
                 let read = async {
-                    let copy_path = copy.display().to_string();
+                    let copy_path = copy.path().display().to_string();
                     let query = Box::pin(self.read_data_source(format, &copy_path, options, schema)).await?;
                     let schema = query.arrow_schema();
                     let batches = query.collect().await?;
                     Ok::<_, ConnectError>(self.sql.read_batches(schema, vec![batches])?)
                 }
                 .await;
-                let _ = std::fs::remove_dir_all(&copy);
+                drop(copy);
                 return read;
             }
         }
@@ -15365,6 +15365,15 @@ async fn transpose_query(
 
 /// Give an unaliased expression Spark's output name.
 fn spark_named(value: Expr, expression: &proto::Expression) -> Expr {
+    // A SQL string without an `AS` of its own may come back aliased by
+    // DataFusion (`count(*)`, window calls): Spark's name wins.
+    if let (Expr::Alias(alias), Some(proto::expression::ExprType::ExpressionString(text))) =
+        (&value, expression.expr_type.as_ref())
+    {
+        if let Some(name) = engine_sql::spark_expression_name(&text.expression) {
+            return alias.expr.as_ref().clone().alias(name);
+        }
+    }
     if matches!(value, Expr::Alias(_) | Expr::Column(_)) {
         return value;
     }

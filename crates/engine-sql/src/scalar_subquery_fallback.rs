@@ -224,7 +224,8 @@ fn per_row_aggregate(
                 .transform_up(|e| match &e {
                     Expr::AggregateFunction(AggregateFunction { func, params })
                         if func.name() == "count"
-                            && params.args.iter().all(|a| matches!(a, Expr::Literal(..))) =>
+                            // `count(1)`, also as `CAST(1 AS INT)`.
+                            && params.args.iter().all(|a| a.column_refs().is_empty()) =>
                     {
                         Ok(Transformed::yes(count(col(MATCHED))))
                     }
