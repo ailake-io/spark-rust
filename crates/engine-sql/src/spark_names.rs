@@ -999,8 +999,38 @@ fn binary_operator(op: &BinaryOperator) -> Option<&'static str> {
     })
 }
 
+/// Sketch functions: required argument count and the defaults Spark shows
+/// for the optional ones.
+fn sketch_defaults(name: &str) -> Option<(usize, &'static [&'static str])> {
+    let base = name
+        .strip_suffix("_double")
+        .or_else(|| name.strip_suffix("_integer"))
+        .unwrap_or(name);
+    Some(match base {
+        "hll_sketch_agg" | "theta_sketch_agg" | "theta_union_agg" => (1, &["12"]),
+        "hll_union_agg" => (1, &["false"]),
+        "hll_union" => (2, &["false"]),
+        "theta_union" => (2, &["12"]),
+        "tuple_sketch_agg" => (2, &["12", "sum"]),
+        "tuple_union_agg" => (1, &["12", "sum"]),
+        "tuple_intersection_agg" | "tuple_sketch_summary" => (1, &["sum"]),
+        "tuple_union" | "tuple_union_theta" => (2, &["12", "sum"]),
+        "tuple_intersection" | "tuple_intersection_theta" => (2, &["sum"]),
+        "approx_top_k_accumulate" => (1, &["10000"]),
+        "approx_top_k" => (1, &["5", "10000"]),
+        "approx_top_k_estimate" => (1, &["5"]),
+        "approx_top_k_combine" => (1, &["-1"]),
+        _ => return None,
+    })
+}
+
 /// `name(args)` with Spark's display name and filled-in defaults.
 fn function_call(name: &str, mut args: Vec<String>, distinct: bool) -> Option<String> {
+    if let Some((required, defaults)) = sketch_defaults(name) {
+        for index in args.len().max(required)..required + defaults.len() {
+            args.push(defaults[index - required].into());
+        }
+    }
     match (name, args.len()) {
         ("percentile_approx" | "approx_percentile", 2) => args.push("10000".into()),
         ("regexp_replace", 3) => args.push("1".into()),

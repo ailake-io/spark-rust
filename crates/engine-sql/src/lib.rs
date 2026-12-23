@@ -168,6 +168,7 @@ mod spark_rand;
 mod spark_reflect;
 mod spark_round_scale;
 mod spark_sentences;
+mod spark_sketch_hll;
 mod spark_sketch_kll;
 mod spark_sketch_kmv;
 mod spark_string_literals;
@@ -18648,6 +18649,12 @@ impl NativeSession {
             context.register_udaf(AggregateUDF::new_from_impl(function));
         }
         for function in spark_sketch_kll::scalar_functions() {
+            context.register_udf(ScalarUDF::new_from_impl(function));
+        }
+        for function in spark_sketch_hll::aggregate_functions() {
+            context.register_udaf(AggregateUDF::new_from_impl(function));
+        }
+        for function in spark_sketch_hll::scalar_functions() {
             context.register_udf(ScalarUDF::new_from_impl(function));
         }
         for function in spark_sketch_kmv::aggregate_functions() {

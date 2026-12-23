@@ -29,8 +29,9 @@ use futures::StreamExt;
 
 /// Aggregates whose result depends on the order rows reach them.
 const ORDER_SENSITIVE: &[&str] = &[
-    "any_value", "array_agg", "collect_list", "collect_set", "first", "first_value", "last",
-    "last_value", "listagg", "max_by", "min_by", "mode", "string_agg",
+    "any_value", "array_agg", "collect_list", "collect_set", "first", "first_value",
+    "hll_sketch_agg", "hll_union_agg", "last", "last_value", "listagg", "max_by", "min_by", "mode",
+    "string_agg",
 ];
 
 fn order_sensitive(aggregate: &AggregateExec) -> bool {

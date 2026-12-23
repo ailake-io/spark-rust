@@ -103,3 +103,42 @@ async fn theta_sketches_serialize_like_spark() {
     assert_eq!(large.len(), 2 * 25618);
     assert!(large.starts_with("02040332021ACC934CB24F6C66ED580500100E01700DE2A4857F7E57BE8B7163E9EBDD68F80CC761"), "{large}");
 }
+
+#[tokio::test]
+async fn hll_sketches_serialize_like_spark() {
+    // Spark writes Apache DataSketches HLL_8 updatable sketches.
+    let cases = [
+        (
+            "SELECT hex(hll_sketch_agg(id)) FROM range(5)",
+            "0201070C03000508CBD7C2042BF2FB06862FF90D7581660781BC5D06000000000000000000000000",
+        ),
+        (
+            "SELECT hex(hll_sketch_agg(id, 10)) FROM range(0)",
+            "0201070A030400080000000000000000000000000000000000000000000000000000000000000000",
+        ),
+        (
+            "SELECT hex(hll_union(hll_sketch_agg(id), hll_sketch_agg(id + 3))) FROM range(5)",
+            "0301070C05000009080000000000000081BC5D0600000000000000000000000000000000862FF90D00000000000000000000000000000000CBD7C20400000000000000000000000000000000C1E91705000000000000000000000000000000007581660700000000000000000000000000000000FC2D420A7B65E6082BF2FB06000000000000000000000000",
+        ),
+        (
+            "SELECT hex(hll_sketch_agg(s)) FROM VALUES ('a'), (''), (NULL) t(s)",
+            "0201070C030001082F823B0400000000000000000000000000000000000000000000000000000000",
+        ),
+        (
+            "SELECT hll_sketch_estimate(X'0201070C03000508CBD7C2042BF2FB06862FF90D7581660781BC5D06000000000000000000000000')",
+            "5",
+        ),
+    ];
+    for (sql, expected) in cases {
+        assert_eq!(value(sql).await, expected, "{sql}");
+    }
+    let error = NativeSession::new()
+        .sql("SELECT hll_sketch_estimate(X'0102')")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("[HLL_INVALID_INPUT_SKETCH_BUFFER]"), "{error}");
+}

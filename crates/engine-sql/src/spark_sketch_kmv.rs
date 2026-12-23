@@ -1,11 +1,10 @@
-//! Spark's HLL, Theta and Tuple sketch functions on one engine-local sketch.
+//! Spark's Theta and Tuple sketch functions on one engine-local sketch
+//! (HLL lives in `spark_sketch_hll`).
 //!
 //! Every sketch is a KMV ("k minimum values") sketch: the `k = 2^lgConfigK`
 //! smallest 64-bit hashes of the distinct inputs, plus `theta` (the sampling
-//! threshold) and, for tuple sketches, one summary per hash. Below `k`
-//! distinct values results are exact and match Spark; above it estimates are
-//! approximate. ponytail: the binary is NOT Apache DataSketches' format, so
-//! sketches do not interoperate with sketches written by real Spark.
+//! threshold) and, for tuple sketches, one summary per hash. Results and
+//! binaries follow Apache DataSketches' compact theta and tuple formats.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -26,7 +25,6 @@ use datafusion::logical_expr::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Family {
-    Hll,
     Theta,
     TupleDouble,
     TupleInteger,
@@ -35,7 +33,6 @@ pub(crate) enum Family {
 impl Family {
     fn tag(self) -> u8 {
         match self {
-            Self::Hll => b'H',
             Self::Theta => b'T',
             Self::TupleDouble => b'D',
             Self::TupleInteger => b'I',
@@ -44,7 +41,6 @@ impl Family {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Hll => "HLL",
             Self::Theta => "Theta",
             Self::TupleDouble | Self::TupleInteger => "Tuple",
         }
@@ -55,10 +51,7 @@ impl Family {
     }
 
     fn lgk_range(self) -> (u8, u8) {
-        match self {
-            Self::Hll => (4, 21),
-            _ => (4, 26),
-        }
+        (4, 26)
     }
 }
 
@@ -237,7 +230,6 @@ impl Sketch {
         match self.family {
             Family::Theta => self.encode_ds_theta(),
             Family::TupleDouble | Family::TupleInteger => self.encode_ds_tuple(),
-            Family::Hll => self.encode_internal(),
         }
     }
 
@@ -541,7 +533,6 @@ impl Sketch {
         }
         let header = bytes.get(..16).ok_or_else(corrupt)?;
         let family = match header[1] {
-            b'H' => Family::Hll,
             b'T' => Family::Theta,
             b'D' => Family::TupleDouble,
             b'I' => Family::TupleInteger,
@@ -594,7 +585,7 @@ impl Sketch {
 /// Stable 64-bit hash (FNV-1a + splitmix64 finaliser) of a type-tagged value.
 /// DataSketches MurmurHash3 x64-128 (seed 9001) first long, matching
 /// `org.apache.datasketches.hash.MurmurHash3` exactly.
-fn murmur3_x64_128(data: &[u8], seed: u64) -> (u64, u64) {
+pub(crate) fn murmur3_x64_128(data: &[u8], seed: u64) -> (u64, u64) {
     const C1: u64 = 0x87c3_7b91_1142_53d5;
     const C2: u64 = 0x4cf5_ad43_2745_937f;
     let mut h1 = seed;
@@ -840,13 +831,6 @@ fn constant_i64(args: &[ArrayRef], index: usize, default: i64) -> Result<i64> {
     }
 }
 
-fn constant_bool(args: &[ArrayRef], index: usize, default: bool) -> Result<bool> {
-    match constant(args, index) {
-        Some(ScalarValue::Boolean(Some(value))) => Ok(value),
-        _ => Ok(default),
-    }
-}
-
 fn constant_mode(args: &[ArrayRef], index: usize) -> Result<Mode> {
     match constant(args, index) {
         Some(ScalarValue::Utf8(Some(text)) | ScalarValue::Utf8View(Some(text))) => {
@@ -928,8 +912,6 @@ pub(crate) fn aggregate_functions() -> Vec<SketchAggFunction> {
     use AggKind::*;
     use Family::*;
     vec![
-        SketchAggFunction::new("hll_sketch_agg", Hll, Build),
-        SketchAggFunction::new("hll_union_agg", Hll, Union),
         SketchAggFunction::new("theta_sketch_agg", Theta, Build),
         SketchAggFunction::new("theta_union_agg", Theta, Union),
         SketchAggFunction::new("theta_intersection_agg", Theta, Intersection),
@@ -1015,7 +997,7 @@ impl SketchAccumulator {
         Ok(self.sketch.as_mut().expect("initialised above"))
     }
 
-    fn absorb(&mut self, other: Sketch, allow_different_lgk: bool) -> Result<()> {
+    fn absorb(&mut self, other: Sketch) -> Result<()> {
         match self.kind {
             AggKind::Intersection => {
                 if self.empty_intersection {
@@ -1027,14 +1009,6 @@ impl SketchAccumulator {
             }
             _ => {
                 if let Some(sketch) = self.sketch.as_mut() {
-                    if self.family == Family::Hll && !allow_different_lgk && sketch.lgk != other.lgk
-                    {
-                        return exec_err!(
-                            "[HLL_UNION_DIFFERENT_LG_K] Sketches have different lgConfigK values: {} and {}. Set the allowDifferentLgConfigK parameter to true to call hll_union_agg with different lgConfigK values.",
-                            sketch.lgk,
-                            other.lgk
-                        );
-                    }
                     // Union keeps the smaller k, as DataSketches does; a
                     // theta union is sized by theta_union_agg's argument.
                     if other.lgk < sketch.lgk && self.family != Family::Theta {
@@ -1076,7 +1050,6 @@ impl Accumulator for SketchAccumulator {
                 Ok(())
             }
             AggKind::Union | AggKind::Intersection => {
-                let allow = self.family == Family::Hll && constant_bool(values, 1, false)?;
                 let theta_lgk = (self.family == Family::Theta && self.kind == AggKind::Union)
                     .then(|| lgk_arg(values, 1, Family::Theta))
                     .transpose()?;
@@ -1086,7 +1059,7 @@ impl Accumulator for SketchAccumulator {
                         sketch.lgk = lgk;
                         sketch.trim();
                     }
-                    self.absorb(sketch, allow)?;
+                    self.absorb(sketch)?;
                 }
                 Ok(())
             }
@@ -1103,7 +1076,7 @@ impl Accumulator for SketchAccumulator {
                     None => self.sketch = Some(sketch),
                 }
             } else {
-                self.absorb(sketch, true)?;
+                self.absorb(sketch)?;
             }
         }
         Ok(())
@@ -1162,11 +1135,9 @@ pub(crate) struct SketchScalarFunction {
 }
 
 pub(crate) fn scalar_functions() -> Vec<SketchScalarFunction> {
-    use Family::{Hll, TupleDouble, TupleInteger};
+    use Family::{TupleDouble, TupleInteger};
     use ScalarKind::*;
     let mut functions = vec![
-        ("hll_sketch_estimate", Hll, Estimate),
-        ("hll_union", Hll, Union),
         ("theta_sketch_estimate", Family::Theta, Estimate),
         ("theta_union", Family::Theta, Union),
         ("theta_intersection", Family::Theta, Intersection),
@@ -1210,7 +1181,7 @@ impl ScalarUDFImpl for SketchScalarFunction {
 
     fn return_type(&self, _args: &[DataType]) -> Result<DataType> {
         Ok(match (self.kind, self.family) {
-            (ScalarKind::Estimate, Family::Hll | Family::Theta) => DataType::Int64,
+            (ScalarKind::Estimate, Family::Theta) => DataType::Int64,
             (ScalarKind::Estimate | ScalarKind::Theta, _) => DataType::Float64,
             (ScalarKind::Summary, Family::TupleInteger) => DataType::Int64,
             (ScalarKind::Summary, _) => DataType::Float64,
@@ -1247,16 +1218,6 @@ impl ScalarUDFImpl for SketchScalarFunction {
                 let other = Sketch::decode_as(right, self.family, theta)?;
                 if theta && other.family != Family::Theta {
                     return exec_err!("[SKETCH_INVALID] {} expects a Theta sketch", self.name);
-                }
-                if self.family == Family::Hll
-                    && !constant_bool(&arrays, 2, false)?
-                    && sketch.lgk != other.lgk
-                {
-                    return exec_err!(
-                        "[HLL_UNION_DIFFERENT_LG_K] Sketches have different lgConfigK values: {} and {}. Set the allowDifferentLgConfigK parameter to true to call hll_union with different lgConfigK values.",
-                        sketch.lgk,
-                        other.lgk
-                    );
                 }
                 match self.kind {
                     ScalarKind::Union | ScalarKind::UnionTheta => {
@@ -1378,7 +1339,7 @@ mod tests {
 
     #[test]
     fn estimates_above_k_stay_close() {
-        let mut sketch = Sketch::new(Family::Hll, 10, Mode::Sum).unwrap();
+        let mut sketch = Sketch::new(Family::Theta, 10, Mode::Sum).unwrap();
         for value in 0..100_000_i64 {
             sketch.insert(ds_hash64(&value.to_le_bytes()), 0.0);
         }
