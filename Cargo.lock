@@ -2469,6 +2469,7 @@ dependencies = [
  "quick-xml",
  "rand 0.9.5",
  "rustls",
+ "serde",
  "serde_json",
  "sha2",
  "subtle",

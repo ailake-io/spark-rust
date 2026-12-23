@@ -21,6 +21,7 @@ arrow-json.workspace = true
 prost = "0.14.6"
 prost-types = "0.14.6"
 rand = "0.9.5"
+serde = "1.0"
 serde_json = "1.0"
 csv = "1"
 zstd = "0.13"

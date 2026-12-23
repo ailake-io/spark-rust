@@ -113,7 +113,8 @@ fn for_each_record(
 /// may span lines.
 pub(crate) fn line_ranges(path: &str, split: bool) -> Result<Vec<(u64, u64)>, String> {
     use std::io::{Read, Seek, SeekFrom};
-    const SPLIT_BYTES: u64 = 16 << 20;
+    // One task per thread from 4 MiB files on.
+    const SPLIT_BYTES: u64 = 4 << 20;
     let length = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?.len();
     if !split || length <= SPLIT_BYTES {
         return Ok(vec![(0, length)]);

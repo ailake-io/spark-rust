@@ -177,6 +177,154 @@ fn infer(value: &Value, options: &JsonOptions) -> T {
     }
 }
 
+/// Types the fast arrow-json decode reads as Spark does.
+fn plain(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Null
+        | DataType::Boolean
+        | DataType::Int64
+        | DataType::Float64
+        | DataType::Utf8 => true,
+        DataType::List(field) => plain(field.data_type()),
+        DataType::Struct(fields) => fields.iter().all(|f| plain(f.data_type())),
+        _ => false,
+    }
+}
+
+/// [`infer`] straight from JSON text, without building a `Value`.
+/// The second field receives a key repeated in one object (ignoring case),
+/// which Spark's inference refuses.
+struct InferSeed<'a>(&'a JsonOptions, &'a std::cell::Cell<Option<String>>);
+
+impl<'de> serde::de::DeserializeSeed<'de> for InferSeed<'_> {
+    type Value = T;
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for InferSeed<'_> {
+    type Value = T;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("JSON")
+    }
+    fn visit_unit<E>(self) -> Result<T, E> {
+        Ok(T::Null)
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<T, E> {
+        Ok(if self.0.primitives_as_string { T::Str } else { T::Bool })
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<T, E> {
+        Ok(if self.0.primitives_as_string { T::Str } else { T::Long })
+    }
+    fn visit_u64<E>(self, value: u64) -> Result<T, E> {
+        Ok(match self.0.primitives_as_string {
+            true => T::Str,
+            false => infer_number(&value.to_string(), self.0),
+        })
+    }
+    fn visit_f64<E>(self, value: f64) -> Result<T, E> {
+        // As `Value::Number(n).to_string()` spells it.
+        Ok(match (self.0.primitives_as_string, serde_json::Number::from_f64(value)) {
+            (true, _) => T::Str,
+            (false, Some(number)) => infer_number(&number.to_string(), self.0),
+            (false, None) => T::Null,
+        })
+    }
+    fn visit_str<E>(self, _: &str) -> Result<T, E> {
+        Ok(T::Str)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<T, A::Error> {
+        let mut item = T::Null;
+        while let Some(next) = seq.next_element_seed(InferSeed(self.0, self.1))? {
+            item = merge(item, next);
+        }
+        Ok(T::Arr(Box::new(item)))
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<T, A::Error> {
+        let mut fields = BTreeMap::new();
+        let mut repeated = None;
+        while let Some(key) = map.next_key::<String>()? {
+            if fields.is_empty() && key == "$serde_json::private::Number" {
+                let text: String = map.next_value()?;
+                return Ok(match self.0.primitives_as_string {
+                    true => T::Str,
+                    false => infer_number(&text, self.0),
+                });
+            }
+            // A repeated key keeps its last value, as `Value` does.
+            if repeated.is_none() && fields.contains_key(&key) {
+                repeated = Some(key.to_lowercase());
+            }
+            fields.insert(key, map.next_value_seed(InferSeed(self.0, self.1))?);
+        }
+        if repeated.is_none() && fields.keys().any(|k| k.chars().any(char::is_uppercase)) {
+            let mut lowered: Vec<String> = fields.keys().map(|k| k.to_lowercase()).collect();
+            lowered.sort();
+            repeated = lowered.windows(2).find(|w| w[0] == w[1]).map(|w| w[0].clone());
+        }
+        if let Some(name) = repeated {
+            // The first one found wins.
+            let first = self.1.take().unwrap_or(name);
+            self.1.set(Some(first));
+        }
+        Ok(T::Obj(fields))
+    }
+}
+
+/// Inferred type of JSON Lines `text` and whether a line was corrupt (not
+/// one object, or one array of objects).
+fn infer_lines(text: &str, options: &JsonOptions) -> (T, bool, Option<String>) {
+    use serde::de::DeserializeSeed;
+    let mut inferred = T::Obj(BTreeMap::new());
+    let mut corrupt = false;
+    let repeated = std::cell::Cell::new(None);
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !trimmed.starts_with('{') {
+            // Arrays and the rest: the record path decides.
+            for record in records(line, false) {
+                match record {
+                    Record::Row(row) => inferred = merge(inferred, infer_object(&row, options)),
+                    Record::Corrupt(_) => corrupt = true,
+                }
+            }
+            continue;
+        }
+        let mut deserializer = serde_json::Deserializer::from_str(line);
+        match InferSeed(options, &repeated)
+            .deserialize(&mut deserializer)
+            .and_then(|t| deserializer.end().map(|()| t))
+        {
+            Ok(t @ T::Obj(_)) => inferred = merge(inferred, t),
+            _ => corrupt = true,
+        }
+    }
+    (inferred, corrupt, repeated.take())
+}
+
+/// Whether arrow-json decodes values of inferred type `t` into `data_type`
+/// as Spark converts them (else the record path applies Spark's rules).
+fn fits(t: &T, data_type: &DataType) -> bool {
+    match (t, data_type) {
+        (T::Null, _) => true,
+        (T::Str, DataType::Utf8) | (T::Bool, DataType::Boolean) | (T::Long, DataType::Int64) => {
+            true
+        }
+        (T::Long | T::Double, DataType::Float64) => true,
+        (T::Arr(item), DataType::List(field)) => fits(item, field.data_type()),
+        (T::Obj(fields), DataType::Struct(targets)) => fields.iter().all(|(name, t)| {
+            // Fields outside the schema are skipped by both.
+            targets.iter().find(|f| f.name() == name).is_none_or(|f| fits(t, f.data_type()))
+        }),
+        _ => false,
+    }
+}
+
 fn widen(a: (u8, i8), b: (u8, i8)) -> T {
     let scale = a.1.max(b.1);
     let integral = (a.0 as i16 - a.1 as i16).max(b.0 as i16 - b.1 as i16);
@@ -339,10 +487,15 @@ pub(crate) fn read_json(
     }
     // Files are read, parsed and (without a schema) inferred in parallel;
     // rows keep file order.
-    let infer_types = schema.is_none();
+    let infer_types = schema.is_none()
+        || (!options.multi_line
+            && schema.as_ref().is_some_and(|schema| {
+                schema.fields().iter().all(|f| plain(f.data_type()))
+                    && !schema.fields().iter().any(|f| f.name() == &options.corrupt_column)
+            }));
     // Per task: its text, inferred type and whether it held corrupt records
     // (records are parsed again only when the fast decode below refuses).
-    let read_file = |&(file_index, (start, end)): &(usize, (u64, u64))| -> Result<(String, T, bool), String> {
+    let read_file = |&(file_index, (start, end)): &(usize, (u64, u64))| -> Result<(String, T, bool, Option<String>), String> {
         use std::io::{Read, Seek, SeekFrom};
         let path = &files[file_index].path;
         let mut file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
@@ -352,7 +505,11 @@ pub(crate) fn read_json(
             .read_to_string(&mut text)
             .map_err(|e| format!("{path}: {e}"))?;
         if !infer_types {
-            return Ok((text, T::Obj(BTreeMap::new()), false));
+            return Ok((text, T::Obj(BTreeMap::new()), false, None));
+        }
+        if !options.multi_line {
+            let (inferred, any_corrupt, repeated) = infer_lines(&text, options);
+            return Ok((text, inferred, any_corrupt, repeated));
         }
         let records = records(&text, options.multi_line);
         let any_corrupt = records.iter().any(|r| matches!(r, Record::Corrupt(_)));
@@ -363,12 +520,13 @@ pub(crate) fn read_json(
                 Record::Corrupt(_) => None,
             })
             .fold(T::Obj(BTreeMap::new()), merge);
-        Ok((text, inferred, any_corrupt))
+        Ok((text, inferred, any_corrupt, None))
     };
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     // Text per (file, range) task, in order.
     let mut rows: Vec<(usize, String)> = Vec::new();
     let mut any_corrupt = false;
+    let mut first_repeated = None;
     let mut file_types = T::Obj(BTreeMap::new());
     let mut tasks: Vec<(usize, (u64, u64))> = Vec::new();
     for (index, file) in files.iter().enumerate() {
@@ -388,7 +546,8 @@ pub(crate) fn read_json(
                 .collect::<Vec<_>>()
         });
         for (result, &(index, _)) in results.into_iter().zip(chunk) {
-            let (text, inferred, corrupt) = result?;
+            let (text, inferred, corrupt, repeated) = result?;
+            first_repeated = first_repeated.or(repeated);
             rows.push((index, text));
             any_corrupt |= corrupt;
             file_types = merge(file_types, inferred);
@@ -408,7 +567,13 @@ pub(crate) fn read_json(
             if any_corrupt && options.mode == Mode::FailFast {
                 return Err(malformed_inference_error());
             }
-            let mut inferred = file_types;
+            // A key repeated in one object (ignoring case).
+            if let Some(name) = first_repeated {
+                return Err(format!(
+                    "[COLUMN_ALREADY_EXISTS] The column `{name}` already exists. Choose another name or rename the existing column. SQLSTATE: 42711"
+                ));
+            }
+            let mut inferred = file_types.clone();
             if any_corrupt && options.mode == Mode::Permissive {
                 if let T::Obj(fields) = &mut inferred {
                     fields.insert(options.corrupt_column.clone(), T::Str);
@@ -437,22 +602,14 @@ pub(crate) fn read_json(
     // mix widens or becomes a string, which arrow-json refuses), so any
     // refusal (corrupt line, number in a string field) falls back to the
     // record-by-record path with Spark's conversion rules.
-    fn plain(data_type: &DataType) -> bool {
-        match data_type {
-            DataType::Null
-            | DataType::Boolean
-            | DataType::Int64
-            | DataType::Float64
-            | DataType::Utf8 => true,
-            DataType::List(field) => plain(field.data_type()),
-            DataType::Struct(fields) => fields.iter().all(|f| plain(f.data_type())),
-            _ => false,
-        }
-    }
-    let fast = !user_schema
-        && !options.multi_line
+    // A user schema takes it too when every value inferred fits its field.
+    let fast = !options.multi_line
         && corrupt_index.is_none()
-        && data_schema.fields().iter().all(|f| plain(f.data_type()));
+        && data_schema.fields().iter().all(|f| plain(f.data_type()))
+        && (!user_schema
+            || (infer_types
+                && !any_corrupt
+                && fits(&file_types, &DataType::Struct(data_schema.fields().clone()))));
     // Conform and decode each task's records in parallel, keeping order.
     let convert = |file: usize, text: &str| -> Result<Option<RecordBatch>, String> {
         if fast {
@@ -577,6 +734,24 @@ pub(crate) fn append_partitions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn infers_lines_like_the_value_path() {
+        let text = "{\"a\":1,\"b\":1.50,\"c\":[1,2.5],\"d\":{\"e\":null}}\n\n[{\"a\":2}]\nnope\n{\"x\":1,\"X\":2}\n";
+        let options = options(&[]);
+        let (inferred, corrupt, repeated) = infer_lines(text, &options);
+        let by_value = records(text, false)
+            .iter()
+            .filter_map(|r| match r {
+                Record::Row(row) => Some(infer_object(row, &options)),
+                Record::Corrupt(_) => None,
+            })
+            .fold(T::Obj(BTreeMap::new()), merge);
+        assert!(inferred == by_value);
+        assert!(corrupt);
+        assert_eq!(repeated.as_deref(), Some("x"));
+        assert!(fits(&inferred, &arrow_type(&inferred, false).unwrap()));
+    }
 
     fn options(pairs: &[(&str, &'static str)]) -> JsonOptions {
         let map = pairs
