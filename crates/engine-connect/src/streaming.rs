@@ -44,6 +44,8 @@ pub(crate) struct StreamingQueryHandle {
     exception: std::sync::RwLock<Option<String>>,
     progress: std::sync::RwLock<Vec<String>>,
     cycles_completed: AtomicU64,
+    /// The query's input relation, which `explain()` plans as a batch.
+    input: std::sync::RwLock<Option<proto::Relation>>,
     /// processAllAvailable requests, and the latest request a cycle that
     /// started after it found nothing left to run for.
     drain_requested: AtomicU64,
@@ -66,6 +68,7 @@ impl StreamingQueryHandle {
             exception: std::sync::RwLock::new(None),
             progress: std::sync::RwLock::new(Vec::new()),
             cycles_completed: AtomicU64::new(0),
+            input: std::sync::RwLock::new(None),
             drain_requested: AtomicU64::new(0),
             drained: AtomicU64::new(0),
             wake: Arc::new(Notify::new()),
@@ -178,6 +181,9 @@ enum SourceKind {
     },
     StreamJoin(Box<StreamJoinSource>),
     Union(Box<UnionSource>),
+    /// A batch side of a streaming union (only the one an `exceptAll`
+    /// rewrite builds): read whole in every micro-batch.
+    Static,
 }
 
 const STREAMING_CHECKPOINT_VERSION: u64 = 1;
@@ -506,6 +512,7 @@ pub(crate) fn local_checkpoint_path(location: &str) -> Result<std::path::PathBuf
 
 fn source_offset(source: &SourceKind) -> Result<serde_json::Value, ConnectError> {
     Ok(match source {
+        SourceKind::Static => serde_json::json!({"kind": "static"}),
         SourceKind::StreamJoin(join) => {
             let mut sides = Vec::new();
             for side in &join.sides {
@@ -702,6 +709,7 @@ fn restore_source_offset(
                 }
             };
         }
+        (SourceKind::Static, "static") => {}
         (SourceKind::Cdc { last_version, .. }, "cdc") => {
             *last_version = value
                 .get("last_version")
@@ -765,6 +773,7 @@ fn checkpoint_fingerprint(
         entries
     };
     let source_identity = match source {
+        SourceKind::Static => serde_json::json!({"kind": "static"}),
         SourceKind::StreamJoin(_) => serde_json::json!({"kind": "stream_join"}),
         SourceKind::Union(_) => serde_json::json!({"kind": "union"}),
         SourceKind::Rate {
@@ -2140,6 +2149,9 @@ fn check_rate_micro_batch_options(rel: &proto::Relation) -> Result<(), ConnectEr
     Ok(())
 }
 
+/// Plan id of the stream-static union an `exceptAll` rewrite builds.
+const EXCEPT_ALL_UNION: i64 = -0x5ea7_e7ce_a11;
+
 fn check_streaming_operators(rel: &proto::Relation, output_mode: &str) -> Result<(), ConnectError> {
     use proto::relation::RelType as R;
     for child in relation_children(rel) {
@@ -2200,9 +2212,14 @@ fn check_streaming_operators(rel: &proto::Relation, output_mode: &str) -> Result
                 Ok(SetOpType::Except) if right => Err(unsupported_streaming(
                     "Except on a streaming DataFrame/Dataset on the right is not supported",
                 )),
-                Ok(SetOpType::Union) if left != right => Err(unsupported_streaming(
+                Ok(SetOpType::Union)
+                    if left != right
+                        && rel.common.as_ref().and_then(|common| common.plan_id) != Some(EXCEPT_ALL_UNION) =>
+                {
+                    Err(unsupported_streaming(
                     "Union between streaming and batch DataFrames/Datasets is not supported",
-                )),
+                    ))
+                }
                 _ => Ok(()),
             }
         }
@@ -2761,6 +2778,7 @@ impl UnionSource {
                 })?;
                 let source = match stream_union_below(&relation) {
                     Some(inner) => SourceKind::Union(Box::new(UnionSource::new(session, inner).await?)),
+                    None if !contains_streaming(&relation) => SourceKind::Static,
                     None if has_stream_stream_join(&relation) => {
                         return Err(ConnectError::UnsupportedPlan(
                             "stream-stream joins under a streaming union are not supported".into(),
@@ -2802,6 +2820,10 @@ impl UnionSource {
             let mut exhausted = true;
             let mut inputs = Vec::new();
             for side in &mut self.sides {
+                if matches!(side.source, SourceKind::Static) {
+                    inputs.push(Vec::new());
+                    continue;
+                }
                 let (rows, done) = collect_trigger(session, &mut side.source).await?;
                 exhausted &= done;
                 if let Some(spec) = &side.watermark {
@@ -2828,6 +2850,22 @@ impl UnionSource {
             }
             if inputs.iter().all(Vec::is_empty) {
                 return Ok((Vec::new(), exhausted));
+            }
+            // A batch side joins every micro-batch that has streaming rows.
+            for (side, input) in self.sides.iter().zip(inputs.iter_mut()) {
+                if matches!(side.source, SourceKind::Static) {
+                    *input = session
+                        .execute_plan_batches(&proto::ExecutePlanRequest {
+                            plan: Some(proto::Plan {
+                                op_type: Some(proto::plan::OpType::Root(side.relation.clone())),
+                            }),
+                            ..Default::default()
+                        })
+                        .await?
+                        .into_iter()
+                        .filter(|batch| batch.num_rows() > 0)
+                        .collect();
+                }
             }
             let mut set = self.set.clone();
             let Some(proto::relation::RelType::SetOp(op)) = &mut set.rel_type else {
@@ -4274,6 +4312,9 @@ impl ConnectSession {
             run_id.clone(),
             name.clone(),
         ));
+        if let Ok(mut slot) = handle.input.write() {
+            *slot = Some(input.clone());
+        }
         self.streaming_queries
             .write()
             .map_err(|_| {
@@ -4362,10 +4403,7 @@ impl ConnectSession {
             }
             _ => return Ok(None),
         };
-        // exceptAll is only rewritten for append mode's failure.
-        if set.is_all == Some(true) && !append {
-            return Ok(None);
-        }
+        let except_all = set.is_all == Some(true);
         let (left_plan, right_plan) = (
             left.common.as_ref().map(|common| common.plan_id),
             right.common.as_ref().map(|common| common.plan_id),
@@ -4398,6 +4436,89 @@ impl ConnectSession {
                 },
             )),
         };
+        if except_all && !append {
+            // Spark's RewriteExceptAll: each left row counts +1 and each
+            // right row -1 (the static side again in every micro-batch),
+            // summed per row value in state; a positive count comes out
+            // that many times.
+            const COUNT: &str = "__spark_except_all_n";
+            const SIGN: &str = "__spark_except_all_v";
+            let literal = |value: i32| proto::Expression {
+                common: None,
+                expr_type: Some(proto::expression::ExprType::Literal(proto::expression::Literal {
+                    literal_type: Some(proto::expression::literal::LiteralType::Integer(value)),
+                    data_type: None,
+                })),
+            };
+            let alias = |expr: proto::Expression, name: &str| proto::Expression {
+                common: None,
+                expr_type: Some(proto::expression::ExprType::Alias(Box::new(
+                    proto::expression::Alias {
+                        expr: Some(Box::new(expr)),
+                        name: vec![name.to_owned()],
+                        metadata: None,
+                    },
+                ))),
+            };
+            let names = schema.fields().iter().map(|field| field.name().clone()).collect::<Vec<_>>();
+            let project = |input: proto::Relation, expressions: Vec<proto::Expression>| proto::Relation {
+                common: None,
+                rel_type: Some(proto::relation::RelType::Project(Box::new(proto::Project {
+                    input: Some(Box::new(input)),
+                    expressions,
+                }))),
+            };
+            let signed = |input: &proto::Relation, sign: i32, plan: i64| {
+                let mut expressions = names.iter().map(|name| column(name, Some(plan))).collect::<Vec<_>>();
+                expressions.push(alias(literal(sign), SIGN));
+                project(input.clone(), expressions)
+            };
+            let union = proto::Relation {
+                common: Some(proto::RelationCommon { plan_id: Some(EXCEPT_ALL_UNION), ..Default::default() }),
+                rel_type: Some(proto::relation::RelType::SetOp(Box::new(proto::SetOperation {
+                    left_input: Some(Box::new(signed(left, 1, left_plan))),
+                    right_input: Some(Box::new(signed(right, -1, right_plan))),
+                    set_op_type: SetOpType::Union as i32,
+                    is_all: Some(true),
+                    ..Default::default()
+                }))),
+            };
+            let aggregate = proto::Relation {
+                common: None,
+                rel_type: Some(proto::relation::RelType::Aggregate(Box::new(proto::Aggregate {
+                    input: Some(Box::new(union)),
+                    group_type: proto::aggregate::GroupType::Groupby as i32,
+                    grouping_expressions: names.iter().map(|name| column(name, None)).collect(),
+                    aggregate_expressions: vec![alias(call("sum", vec![column(SIGN, None)]), COUNT)],
+                    ..Default::default()
+                }))),
+            };
+            let positive = proto::Relation {
+                common: None,
+                rel_type: Some(proto::relation::RelType::Filter(Box::new(proto::Filter {
+                    input: Some(Box::new(aggregate)),
+                    condition: Some(call(">", vec![column(COUNT, None), literal(0)])),
+                }))),
+            };
+            let mut expressions = names.iter().map(|name| column(name, None)).collect::<Vec<_>>();
+            expressions.push(alias(
+                call("explode", vec![call("array_repeat", vec![literal(0), proto::Expression {
+                    common: None,
+                    expr_type: Some(proto::expression::ExprType::Cast(Box::new(proto::expression::Cast {
+                        expr: Some(Box::new(column(COUNT, None))),
+                        eval_mode: 0,
+                        cast_to_type: Some(proto::expression::cast::CastToType::TypeStr("int".into())),
+                    }))),
+                }])]),
+                "__spark_except_all_r",
+            ));
+            let replicated = project(positive, expressions);
+            let common = node.common.clone();
+            let mut output = project(replicated, names.iter().map(|name| column(name, None)).collect());
+            output.common = common;
+            *node = output;
+            return Ok(Some(rewritten));
+        }
         let condition = schema
             .fields()
             .iter()
@@ -4537,19 +4658,32 @@ impl ConnectSession {
                 None
             }
             Some(proto::streaming_query_command::Command::Explain(explain)) => {
-                let _ = explain;
                 let batches = handle.cycles_completed.load(Ordering::SeqCst);
-                Some(proto::streaming_query_command_result::ResultType::Explain(
-                    proto::streaming_query_command_result::ExplainResult {
-                        result: if batches == 0 {
-                            "No physical plan. Waiting for data.".into()
-                        } else {
-                            format!(
-                                "== Physical Plan ==\nWriteToDataSourceV2 MicroBatchWrite[epoch: {}]\n",
-                                batches - 1
-                            )
+                let result = if batches == 0 {
+                    "No physical plan. Waiting for data.".to_string()
+                } else {
+                    let header = format!("WriteToDataSourceV2 MicroBatchWrite[epoch: {}]", batches - 1);
+                    // The query's plan as a batch over its sources (the plan
+                    // bodies are DataFusion's, as in batch explain), under the
+                    // micro-batch write.
+                    let input = handle.input.read().ok().and_then(|input| input.clone());
+                    let planned = match input {
+                        Some(input) => match self.plan_relation(&input).await {
+                            Ok(query) => query
+                                .spark_explain_string(if explain.extended { 2 } else { 1 })
+                                .await
+                                .ok(),
+                            Err(_) => None,
                         },
-                    },
+                        None => None,
+                    };
+                    match planned {
+                        Some(text) => under_write(&text, &header),
+                        None => format!("== Physical Plan ==\n{header}\n"),
+                    }
+                };
+                Some(proto::streaming_query_command_result::ResultType::Explain(
+                    proto::streaming_query_command_result::ExplainResult { result },
                 ))
             }
             Some(proto::streaming_query_command::Command::Exception(_)) => {
@@ -5644,6 +5778,7 @@ async fn collect_plain_trigger(
     source: &mut SourceKind,
 ) -> Result<(Vec<RecordBatch>, bool), ConnectError> {
     match source {
+        SourceKind::Static => Ok((Vec::new(), true)),
         SourceKind::StreamJoin(_) => Err(ConnectError::UnsupportedPlan(
             "nested stream-stream joins are not supported".into(),
         )),
@@ -6880,6 +7015,7 @@ fn event_time_stats(
 /// Spark's source descriptions in `StreamingQueryProgress.sources`.
 fn source_descriptions(source: &SourceKind) -> Vec<String> {
     match source {
+        SourceKind::Static => Vec::new(),
         SourceKind::StreamJoin(join) => join
             .sides
             .iter()
@@ -8803,4 +8939,26 @@ mod checkpoint_tests {
         assert_eq!(plan_identity(&filter(7, "k")), plan_identity(&filter(42, "k")));
         assert_ne!(plan_identity(&filter(7, "k")), plan_identity(&filter(7, "v")));
     }
+}
+
+/// Batch `explain` text with its physical plan nested under the
+/// micro-batch write node `header`.
+fn under_write(text: &str, header: &str) -> String {
+    let mut out = String::with_capacity(text.len() + header.len() + 64);
+    let mut physical = false;
+    for line in text.lines() {
+        if physical && !line.is_empty() {
+            out.push_str("  ");
+        }
+        out.push_str(line);
+        out.push('\n');
+        if line == "== Physical Plan ==" {
+            physical = true;
+            out.push_str(header);
+            out.push('\n');
+        } else if line.is_empty() {
+            physical = false;
+        }
+    }
+    out
 }

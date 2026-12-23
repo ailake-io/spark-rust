@@ -372,14 +372,17 @@ async fn read_format(
     })
 }
 
-/// The read of `path` file by file, each tagged with its input-file columns
-/// (see [`crate::spark_input_file`]); `None` for sources read otherwise
-/// (tables, object storage, globs, partition directories).
+/// The read of `path` file by file (only the files a streaming sink's
+/// `_spark_metadata` log lists, when there is one), each tagged with its
+/// input-file columns when `tag` (see [`crate::spark_input_file`]); `None`
+/// for sources read otherwise (tables, object storage, globs, partition
+/// directories).
 async fn read_tagged(
     session: &NativeSession,
     format: &str,
     path: &str,
     whole: &crate::NativeQuery,
+    tag: bool,
 ) -> Result<Option<crate::NativeQuery>> {
     if crate::is_object_store_path(path) || path.contains(['*', '?', '[', '{']) {
         return Ok(None);
@@ -389,7 +392,7 @@ async fn read_tagged(
     let mut files: Vec<std::path::PathBuf> = if root.is_file() {
         vec![root.to_path_buf()]
     } else {
-        crate::spark_output_files(root).into_iter().collect()
+        crate::spark_input_files(root).into_iter().collect()
     };
     if files.is_empty()
         || files.iter().any(|file| {
@@ -420,7 +423,7 @@ async fn read_tagged(
             "avro" => session.read_avro(&name).await?,
             _ => return Ok(None),
         };
-        reads.push(crate::spark_input_file::tag_input_file(read, file)?);
+        reads.push(if tag { crate::spark_input_file::tag_input_file(read, file)? } else { read });
     }
     // Balanced UNION ALL: no deep plan for many files.
     while reads.len() > 1 {
@@ -483,10 +486,14 @@ pub(crate) async fn register_file_tables(
                 error
             }
         })?;
-        let query = match file_expressions {
-            true => match read_tagged(session, format, path, &query).await? {
+        let sink = !crate::is_object_store_path(path)
+            && std::path::Path::new(local).join("_spark_metadata").is_dir();
+        let query = match file_expressions || sink {
+            true => match read_tagged(session, format, path, &query, file_expressions).await? {
                 Some(read) => {
-                    tagged.push(generated.clone());
+                    if file_expressions {
+                        tagged.push(generated.clone());
+                    }
                     read
                 }
                 None => query,

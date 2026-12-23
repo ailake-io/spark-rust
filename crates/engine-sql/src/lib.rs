@@ -115,6 +115,11 @@ mod spark_ml_regex_tokenizer;
 mod spark_ml_stop_words_remover;
 mod spark_ml_string_indexer;
 mod spark_names;
+mod spark_nondeterministic;
+pub use spark_nondeterministic::{
+    spark_check_nondeterministic_expression, spark_expression_is_nondeterministic,
+    spark_is_aggregate_function, spark_is_nondeterministic_function,
+};
 mod spark_object_store;
 pub use spark_names::{
     parse_spark_sql, spark_duplicate_name, spark_expression_name, spark_output_name, spark_output_schema,
@@ -11398,6 +11403,81 @@ fn text_compression_of(
         .find_map(|(suffix, codec)| lower.ends_with(suffix).then_some(codec))
 }
 
+/// The files a streaming file sink's `_spark_metadata` log lists under
+/// `root` (latest compaction plus later batches), which are all Spark
+/// reads there: files of an interrupted batch stay out. `None` without a
+/// log.
+pub fn spark_sink_log_files(root: &std::path::Path) -> Option<std::collections::HashSet<std::path::PathBuf>> {
+    let log = root.join("_spark_metadata");
+    let mut batches: Vec<(u64, bool)> = std::fs::read_dir(&log)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            match name.strip_suffix(".compact") {
+                Some(id) => id.parse().ok().map(|id| (id, true)),
+                None => name.parse().ok().map(|id| (id, false)),
+            }
+        })
+        .collect();
+    batches.sort();
+    let latest = batches.last()?.0;
+    let start = batches.iter().rev().find(|(_, compact)| *compact).map_or(0, |(id, _)| *id);
+    let mut files = std::collections::HashSet::new();
+    for (id, compact) in batches.into_iter().filter(|(id, _)| (start..=latest).contains(id)) {
+        let name = if compact { format!("{id}.compact") } else { id.to_string() };
+        let text = std::fs::read_to_string(log.join(name)).ok()?;
+        for line in text.lines().skip(1) {
+            let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            let Some(path) = entry.get("path").and_then(|path| path.as_str()) else {
+                continue;
+            };
+            let path = path.strip_prefix("file://").or_else(|| path.strip_prefix("file:")).unwrap_or(path);
+            let path = std::path::PathBuf::from(spark_percent_decode(path));
+            match entry.get("action").and_then(|action| action.as_str()) {
+                Some("delete") => {
+                    files.remove(&path);
+                }
+                _ => {
+                    files.insert(path);
+                }
+            }
+        }
+    }
+    Some(files)
+}
+
+/// The data files a read of directory `root` takes: those
+/// [`spark_output_files`] finds, limited to the ones a streaming file
+/// sink's `_spark_metadata` log lists when there is one.
+fn spark_input_files(root: &std::path::Path) -> std::collections::HashSet<std::path::PathBuf> {
+    let mut files = spark_output_files(root);
+    if let Some(logged) = spark_sink_log_files(root) {
+        files.retain(|file| logged.contains(file));
+    }
+    files
+}
+
+fn spark_percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let Ok(byte) = u8::from_str_radix(&value[index + 1..index + 3], 16) {
+                out.push(byte);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn spark_output_files(root: &std::path::Path) -> std::collections::HashSet<std::path::PathBuf> {
     let mut files = std::collections::HashSet::new();
     let mut pending = vec![root.to_path_buf()];
@@ -20601,7 +20681,7 @@ impl NativeSession {
             if local.is_file() {
                 vec![root.clone()]
             } else {
-                spark_output_files(local).into_iter().map(|p| p.display().to_string()).collect()
+                spark_input_files(local).into_iter().map(|p| p.display().to_string()).collect()
             }
         };
         if !files.iter().any(|file| hadoop_codec::Codec::of_path(file, standard).is_some()) {
@@ -20677,7 +20757,7 @@ impl NativeSession {
                 if local.is_file() {
                     Some(local.display().to_string())
                 } else {
-                    spark_output_files(local).into_iter().min().map(|p| p.display().to_string())
+                    spark_input_files(local).into_iter().min().map(|p| p.display().to_string())
                 }
             }
         };
@@ -21130,7 +21210,9 @@ impl NativeSession {
         // Literals take their final values once, here: every later parse
         // (and the SQL the LATERAL fallback generates) reads this text.
         let normalized = spark_string_literals::normalize_string_literals(query);
-        self.sql_normalized_with_lateral(normalized.as_deref().unwrap_or(query)).await
+        let query = normalized.as_deref().unwrap_or(query);
+        spark_nondeterministic::check_sql(query)?;
+        self.sql_normalized_with_lateral(query).await
     }
 
     /// [`Self::sql`] for text whose literals are already normalized.

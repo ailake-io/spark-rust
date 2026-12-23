@@ -9006,6 +9006,12 @@ impl ConnectSession {
         for file in files {
             let mut query = if format_name == "ORC" {
                 self.sql.read_orc(&file.path)?
+            } else if format_name == "Avro" {
+                self.sql.read_avro_with_schema(&file.path, file_schema.clone()).await?
+            } else if let Some(whole) = format_name.strip_prefix("Text") {
+                self.sql
+                    .read_text_with_wholetext(&file.path, whole == "Whole")
+                    .map_err(ConnectError::Sql)?
             } else {
                 self.sql
                     .read_parquet_with_schema(&file.path, file_schema.clone())
@@ -9310,7 +9316,10 @@ impl ConnectSession {
                     ));
                 }
                 let schema = schema.map(parse_spark_schema).transpose()?;
-                Ok(self.sql.read_avro_with_schema(path, schema).await?)
+                match file_selection::sink_files(path).map_err(ConnectError::UnsupportedPlan)? {
+                    Some(files) => self.read_selected_files("Avro", files, schema).await,
+                    None => Ok(self.sql.read_avro_with_schema(path, schema).await?),
+                }
             }
             "delta" => {
                 if !options.is_empty() {
@@ -9391,7 +9400,11 @@ impl ConnectSession {
                     let selecting = file_selection::FILE_SELECTION_OPTIONS
                         .iter()
                         .any(|key| options.contains_key(*key));
+                    let sink = std::path::Path::new(path.strip_prefix("file://").unwrap_or(path))
+                        .join("_spark_metadata")
+                        .is_dir();
                     (selecting
+                        || sink
                         || files.is_empty()
                         || files.iter().any(|file| !file.partitions.is_empty()))
                     .then_some(files)
@@ -9466,7 +9479,16 @@ impl ConnectSession {
                     )));
                 }
                 let whole = wholetext || line_sep.is_some();
-                let mut query = if engine_sql::is_object_store_path(path) {
+                let sink = if engine_sql::is_object_store_path(path) {
+                    None
+                } else {
+                    file_selection::sink_files(path).map_err(ConnectError::UnsupportedPlan)?
+                };
+                let mut query = if let Some(files) = sink {
+                    let format = if whole { "TextWhole" } else { "Text" };
+                    let schema = Arc::new(Schema::new(vec![Field::new("value", ArrowDataType::Utf8, true)]));
+                    self.read_selected_files(format, files, Some(schema)).await?
+                } else if engine_sql::is_object_store_path(path) {
                     self.sql.read_text_remote(path, whole).await?
                 } else {
                     self.sql
@@ -11030,6 +11052,7 @@ impl ConnectSession {
                         )
                     })?;
                     let mut input = self.plan_relation(input).await?;
+                    check_nondeterministic_aggregates(&project.expressions)?;
                     let input_field_names = input.column_names();
                     // `*`: each column with its qualifier (a join repeats names).
                     let input_columns = input.schema().columns();
@@ -12457,6 +12480,7 @@ impl ConnectSession {
                         ConnectError::UnsupportedPlan("Aggregate has no input".into())
                     })?;
                     let mut query = self.plan_relation(input).await?;
+                    check_nondeterministic_aggregates(&aggregate.aggregate_expressions)?;
                     // Spark drops rows whose time window is NULL (NULL timestamp).
                     for expression in &aggregate.grouping_expressions {
                         if let Some(proto::expression::ExprType::UnresolvedFunction(function)) =
@@ -15535,6 +15559,58 @@ async fn transpose_query(
 }
 
 /// Give an unaliased expression Spark's output name.
+/// Spark's analysis error for an aggregate (outside a window) with a
+/// non-deterministic input among DataFrame `expressions`.
+fn check_nondeterministic_aggregates(expressions: &[proto::Expression]) -> Result<(), ConnectError> {
+    use proto::expression::ExprType;
+    fn nondeterministic(expression: &proto::Expression) -> bool {
+        match expression.expr_type.as_ref() {
+            Some(ExprType::UnresolvedFunction(function)) => {
+                engine_sql::spark_is_nondeterministic_function(&function.function_name)
+                    || function.arguments.iter().any(nondeterministic)
+            }
+            Some(ExprType::ExpressionString(text)) => {
+                engine_sql::spark_expression_is_nondeterministic(&text.expression)
+            }
+            Some(ExprType::Alias(alias)) => alias.expr.as_deref().is_some_and(nondeterministic),
+            Some(ExprType::Cast(cast)) => cast.expr.as_deref().is_some_and(nondeterministic),
+            _ => false,
+        }
+    }
+    fn find(expression: &proto::Expression) -> Result<(), ConnectError> {
+        match expression.expr_type.as_ref() {
+            Some(ExprType::ExpressionString(text)) => {
+                engine_sql::spark_check_nondeterministic_expression(&text.expression)
+                    .map_err(ConnectError::Sql)
+            }
+            Some(ExprType::UnresolvedFunction(function)) => {
+                if engine_sql::spark_is_aggregate_function(&function.function_name) {
+                    if let Some(argument) = function.arguments.iter().find(|argument| nondeterministic(argument)) {
+                        // A SQL string argument carries its position.
+                        let origin = match argument.expr_type.as_ref() {
+                            Some(ExprType::ExpressionString(text)) => format!(
+                                " line 1 pos {};",
+                                text.expression.len() - text.expression.trim_start().len()
+                            ),
+                            _ => String::new(),
+                        };
+                        let name = spark_auto_name(expression)
+                            .unwrap_or_else(|| function.function_name.clone());
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "[AGGREGATE_FUNCTION_WITH_NONDETERMINISTIC_EXPRESSION] Non-deterministic expression \"{name}\" should not appear in the arguments of an aggregate function. SQLSTATE: 42845;{origin}"
+                        )));
+                    }
+                }
+                function.arguments.iter().try_for_each(find)
+            }
+            Some(ExprType::Alias(alias)) => alias.expr.as_deref().map_or(Ok(()), find),
+            Some(ExprType::Cast(cast)) => cast.expr.as_deref().map_or(Ok(()), find),
+            _ => Ok(()),
+        }
+    }
+    expressions.iter().try_for_each(find)
+}
+
 fn spark_named(value: Expr, expression: &proto::Expression) -> Expr {
     // A SQL string without an `AS` of its own may come back aliased by
     // DataFusion (`count(*)`, window calls): Spark's name wins.

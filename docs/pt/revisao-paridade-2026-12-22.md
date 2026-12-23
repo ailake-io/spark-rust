@@ -16,8 +16,8 @@ Conferido no código do HEAD `ccee8a5` e com probes contra o Spark 4.3.0 de refe
 
 | Prioridade | Ponto | Estado atual |
 | --- | --- | --- |
-| P3 | Streaming: restos | `session_window` e agregações não decomponíveis (`collect_list`, `first`…) ainda guardam as linhas de entrada até a sessão/janela fechar (resultado igual, estado maior); Scala `foreach`/`foreachBatch` (plugin JVM); `explain()` do streaming mostra só o cabeçalho do plano; `exceptAll` stream-static em update; `input_file_name()`/`_metadata` em SQL (`json.`+"`path`"+`, tabelas, views). |
-| P3 | Sink de arquivo do streaming: leitura (resto) | json/csv/parquet/xml pelo Connect leem só os arquivos do `_spark_metadata`; text/orc/avro e leituras via SQL `format.\`path\`` ainda listam todos os arquivos visíveis. |
+| P3 | Streaming: restos | `session_window` e agregações não decomponíveis (`collect_list`, `first`…) ainda guardam as linhas de entrada até a sessão/janela fechar (resultado igual, estado maior); Scala `foreach`/`foreachBatch` (plugin JVM). |
+| P3 | Sink de arquivo do streaming: leitura (resto) | Saída particionada (`partitionBy`) lida por SQL `format.\`dir\`` ainda lista todos os arquivos visíveis. |
 | P2 | Python distribuído | `mapInPandas`/`mapInArrow`/`applyInPandas`/RDD Python rodam em subprocesso no servidor Connect, não nos workers. |
 | P2 | ML | 40 `collect().await` em `ml_command.rs`: treino e parte dos transforms coletam no driver. 163 registros `partial_native_rust`. |
 | P2 | GraphX | Só execução local. |
@@ -111,6 +111,10 @@ Conferido com probes contra o Spark 4.3.0:
 - Codecs de texto: CSV/JSON/text leem e gravam `gzip`, `bzip2`, `deflate`, `lz4`, `snappy` (os três últimos no formato de blocos do Hadoop; arquivos cruzados Spark↔spark-rust conferidos), local e S3; `zstd` recusado com a mesma mensagem do Spark. Antes CSV/JSON comprimidos não eram lidos e o text só gravava gzip.
 - `text` grava `part-00000-<uuid>-c000.txt[.codec]` e cria diretórios pais.
 - LATERAL SQL: valores de fora entram como subquery escalar sobre a tabela da esquerda (nada de valor no texto SQL); limites de 10 milhões de linhas e 1 GiB por lado.
+- Leitura de pasta do sink de arquivo do streaming também em ORC/text/avro pelo Connect e em SQL `parquet.\`dir\`` (json/csv/parquet/orc/text/avro): só os arquivos do `_spark_metadata`.
+- `exceptAll` stream-estático em modo update como o Spark (RewriteExceptAll): +1/−1 por linha com o lado estático em todo micro-batch, contagem em estado, linha repetida pela contagem; checkpoint restaura o estado.
+- `explain()`/`explain(True)` de query streaming mostram o plano da query sob `WriteToDataSourceV2 MicroBatchWrite[epoch: N]` (corpo do DataFusion, como o `explain` de batch; ids/codegen do Catalyst não se reproduzem).
+- `AGGREGATE_FUNCTION_WITH_NONDETERMINISTIC_EXPRESSION` (com linha/posição em SQL, `selectExpr` e `F.expr`) e `INVALID_AGGREGATE_FILTER.NON_DETERMINISTIC`: agregação (fora de janela) com `rand`/`uuid`/`input_file_name`/`shuffle`/… no argumento ou no FILTER; antes executava (e `count(DISTINCT rand(1))` dava 1). Nome de coluna de `random(...)` é `rand(...)` como no Spark.
 - `x.*`/`y.*` de outer join USING trazem a chave do próprio lado também com `filter`/`where`/`withColumn`/`orderBy`/`limit`/`select` entre o join e o `select`, como no Spark.
 - Literais de string que, depois de resolvidos, têm barra antes de aspa ou duas aspas seguidas (`'\\'''`, `'a''''b'`) e identificadores com crase dupla voltam iguais quando o SQL é reimpresso da AST (patch em `vendor/sqlparser`); antes davam erro de sintaxe ou valor trocado. O fallback de LATERAL lê o texto já normalizado e não normaliza de novo; o lado esquerdo é lido com os limites aplicados durante a leitura.
 - Leitura de pasta escrita pelo sink de arquivo do streaming (json/csv/parquet/xml pelo Connect) lê só os arquivos listados no `_spark_metadata` (última compactação e lotes seguintes), como o Spark: arquivos de um lote interrompido ficam de fora.

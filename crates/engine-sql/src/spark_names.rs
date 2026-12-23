@@ -836,7 +836,8 @@ fn function_call(name: &str, mut args: Vec<String>, distinct: bool) -> Option<St
         // Spark folds these to other expressions with names of their own.
         // uuid(seed) is named uuid() by Spark.
         "uuid" => return Some("uuid()".into()),
-        "rand" | "randn" if args.is_empty() => return None,
+        "rand" | "randn" | "random" if args.is_empty() => return None,
+        "random" => "rand",
         "lag" | "lead" | "nth_value" => return None,
         other => other,
     };
