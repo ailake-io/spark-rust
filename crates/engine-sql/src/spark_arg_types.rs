@@ -107,6 +107,49 @@ fn rewrite(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
             let target = remainder_type(type_of(left), type_of(right));
             cast_result(expr, target, schema)
         }
+        // Spark casts NaN and ±Infinity to DECIMAL as NULL, ANSI or not;
+        // Arrow's cast fails on them.
+        Expr::Cast(ref cast)
+            if matches!(cast.field.data_type(), DataType::Decimal128(..))
+                && matches!(
+                    type_of(&cast.expr),
+                    Some(DataType::Float64 | DataType::Float32)
+                )
+                && !matches!(&*cast.expr, Expr::ScalarFunction(f) if f.func.name() == "spark_finite") =>
+        {
+            let finite = Expr::ScalarFunction(ScalarFunction {
+                func: Arc::new(datafusion::logical_expr::ScalarUDF::new_from_impl(
+                    Finite::new(),
+                )),
+                args: vec![(*cast.expr).clone()],
+            });
+            Ok(Transformed::yes(Expr::Cast(
+                datafusion::logical_expr::Cast {
+                    expr: Box::new(finite),
+                    field: Arc::clone(&cast.field),
+                },
+            )))
+        }
+        // Spark rounds doubles through BigDecimal: -0.0 comes out 0.0.
+        Expr::ScalarFunction(ScalarFunction { ref func, ref args })
+            if func.name() == "round"
+                && args.len() == 2
+                && matches!(
+                    type_of(&args[0]),
+                    Some(DataType::Float64 | DataType::Float32)
+                ) =>
+        {
+            Ok(Transformed::yes(Expr::ScalarFunction(ScalarFunction {
+                func: Arc::new(datafusion::logical_expr::ScalarUDF::new_from_impl(
+                    FloatRound::new(),
+                )),
+                // DataFusion's round takes INT places; type coercion runs later.
+                args: vec![
+                    args[0].clone(),
+                    args[1].clone().cast_to(&DataType::Int32, schema)?,
+                ],
+            })))
+        }
         Expr::ScalarFunction(ref function)
             if matches!(function.name(), "round" | "bround") && function.args.len() == 2 =>
         {
@@ -165,5 +208,139 @@ fn cast_result(
             Ok(Transformed::yes(expr.cast_to(&target, schema)?))
         }
         _ => Ok(Transformed::no(expr)),
+    }
+}
+
+/// `round(double, scale)` with a -0.0 result turned into 0.0, as Spark's
+/// BigDecimal rounding gives.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct FloatRound {
+    signature: datafusion::logical_expr::Signature,
+}
+
+impl FloatRound {
+    pub(crate) fn new() -> Self {
+        Self {
+            signature: datafusion::logical_expr::Signature::any(
+                2,
+                datafusion::logical_expr::Volatility::Immutable,
+            ),
+        }
+    }
+}
+
+impl datafusion::logical_expr::ScalarUDFImpl for FloatRound {
+    fn name(&self) -> &str {
+        "spark_float_round"
+    }
+
+    fn signature(&self) -> &datafusion::logical_expr::Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        Ok(arg_types[0].clone())
+    }
+
+    fn invoke_with_args(
+        &self,
+        args: datafusion::logical_expr::ScalarFunctionArgs,
+    ) -> Result<datafusion::logical_expr::ColumnarValue> {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::{Float32Type, Float64Type};
+        use datafusion::common::ScalarValue;
+        use datafusion::logical_expr::ColumnarValue;
+        // `+ 0.0` maps -0.0 to 0.0 and leaves every other value alone.
+        Ok(
+            match datafusion::functions::math::round().invoke_with_args(args)? {
+                ColumnarValue::Array(array) => ColumnarValue::Array(match array.data_type() {
+                    DataType::Float64 => Arc::new(
+                        array
+                            .as_primitive::<Float64Type>()
+                            .unary::<_, Float64Type>(|v| v + 0.0),
+                    ),
+                    DataType::Float32 => Arc::new(
+                        array
+                            .as_primitive::<Float32Type>()
+                            .unary::<_, Float32Type>(|v| v + 0.0),
+                    ),
+                    _ => array,
+                }),
+                ColumnarValue::Scalar(ScalarValue::Float64(Some(v))) => {
+                    ColumnarValue::Scalar(ScalarValue::Float64(Some(v + 0.0)))
+                }
+                ColumnarValue::Scalar(ScalarValue::Float32(Some(v))) => {
+                    ColumnarValue::Scalar(ScalarValue::Float32(Some(v + 0.0)))
+                }
+                other => other,
+            },
+        )
+    }
+}
+
+/// `spark_finite(x)`: x, or NULL for NaN and ±Infinity.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Finite {
+    signature: datafusion::logical_expr::Signature,
+}
+
+impl Finite {
+    pub(crate) fn new() -> Self {
+        Self {
+            signature: datafusion::logical_expr::Signature::any(
+                1,
+                datafusion::logical_expr::Volatility::Immutable,
+            ),
+        }
+    }
+}
+
+impl datafusion::logical_expr::ScalarUDFImpl for Finite {
+    fn name(&self) -> &str {
+        "spark_finite"
+    }
+
+    fn signature(&self) -> &datafusion::logical_expr::Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        Ok(arg_types[0].clone())
+    }
+
+    fn invoke_with_args(
+        &self,
+        args: datafusion::logical_expr::ScalarFunctionArgs,
+    ) -> Result<datafusion::logical_expr::ColumnarValue> {
+        use datafusion::arrow::array::{Array, AsArray};
+        use datafusion::arrow::datatypes::{Float32Type, Float64Type};
+        use datafusion::common::ScalarValue;
+        use datafusion::logical_expr::ColumnarValue;
+        Ok(match &args.args[0] {
+            ColumnarValue::Array(array) => ColumnarValue::Array(match array.data_type() {
+                DataType::Float64 => Arc::new(
+                    array
+                        .as_primitive::<Float64Type>()
+                        .iter()
+                        .map(|v| v.filter(|v| v.is_finite()))
+                        .collect::<datafusion::arrow::array::Float64Array>(),
+                ),
+                DataType::Float32 => Arc::new(
+                    array
+                        .as_primitive::<Float32Type>()
+                        .iter()
+                        .map(|v| v.filter(|v| v.is_finite()))
+                        .collect::<datafusion::arrow::array::Float32Array>(),
+                ),
+                _ => Arc::clone(array),
+            }),
+            ColumnarValue::Scalar(ScalarValue::Float64(v)) => {
+                ColumnarValue::Scalar(ScalarValue::Float64(v.filter(|v| v.is_finite())))
+            }
+            ColumnarValue::Scalar(ScalarValue::Float32(v)) => {
+                ColumnarValue::Scalar(ScalarValue::Float32(v.filter(|v| v.is_finite())))
+            }
+            other => other.clone(),
+        })
     }
 }

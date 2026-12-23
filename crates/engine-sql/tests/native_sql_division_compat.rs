@@ -13,7 +13,7 @@ async fn division_matches_spark() {
         ("7.5 div 2", "3"),
         ("CAST(1 AS TINYINT) / CAST(2 AS SMALLINT)", "0.5"),
         ("typeof(1 / NULL)", "double"),
-        ("typeof(3.0 / 2)", "decimal(6,5)"),
+        ("typeof(3.0 / 2)", "decimal(7,6)"),
     ];
     let session = NativeSession::new();
     for (expression, expected) in cases {

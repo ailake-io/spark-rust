@@ -124,7 +124,8 @@ async fn grouped_collect_keeps_order_returns_empty_lists_and_has_no_item_cap() {
         .expect("format")
         .to_string();
     assert!(text.contains("| 1 | []        | []     |"), "{text}");
-    assert!(text.contains("| 2 | [4, 3, 4] | [4, 3] |"), "{text}");
+    // collect_set in the order of Spark's HashSet (Spark 4.3: [3, 4]).
+    assert!(text.contains("| 2 | [4, 3, 4] | [3, 4] |"), "{text}");
 
     // Spark has no 1M item cap on one collected array.
     let batches = session

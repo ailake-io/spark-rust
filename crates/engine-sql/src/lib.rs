@@ -11669,6 +11669,10 @@ pub fn user_error_message(error: &DataFusionError) -> String {
     if text.starts_with('[') {
         return text;
     }
+    // A Spark error raised under another wrapper (e.g. inside an aggregate).
+    if let Some(start) = text.find("Execution error: [") {
+        return text[start + "Execution error: ".len()..].to_owned();
+    }
     // Cluster job failures embed the task error as `...Execution("[CLASS] ...")...`.
     if let Some(start) = text.find("(\"[") {
         let inner = &text[start + 2..];
@@ -11763,6 +11767,73 @@ pub fn user_error_message(error: &DataFusionError) -> String {
     }
     if text.contains("invalid date fields") {
         return "[DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION] Invalid value for date fields: the year, month or day is out of range. SQLSTATE: 22023".to_owned();
+    }
+    // DataFusion lists what the SELECT may use: only aggregate calls means
+    // there is no GROUP BY.
+    if let Some(column) = between(&text, "column \"", "\" must appear in the GROUP BY clause") {
+        let allowed = between(&text, "currently only \"", "\" appears").unwrap_or_default();
+        let aggregate = |item: &str| {
+            let Some((name, _)) = item.split_once('(') else {
+                return false;
+            };
+            let name = name.to_ascii_lowercase();
+            const SPARK_AGGREGATES: &[&str] = &[
+                "collect_list", "collect_set", "first", "last", "any_value", "count_if",
+                "bool_and", "bool_or", "every", "some", "any", "max_by", "min_by", "percentile",
+                "percentile_approx", "approx_percentile", "mode", "try_sum", "try_avg",
+                "kurtosis", "skewness", "listagg", "approx_count_distinct", "histogram_numeric",
+                "variance", "stddev",
+            ];
+            SPARK_AGGREGATES.contains(&name.as_str())
+                || datafusion::functions_aggregate::all_default_aggregate_functions()
+                    .iter()
+                    .any(|udaf| {
+                        udaf.name() == name || udaf.aliases().iter().any(|alias| *alias == name)
+                    })
+        };
+        if allowed.split(", ").all(aggregate) {
+            return "[MISSING_GROUP_BY] The query does not include a GROUP BY clause. Add GROUP BY or turn it into the window functions using OVER clauses. SQLSTATE: 42803".to_owned();
+        }
+        let column = column.rsplit('.').next().unwrap_or(&column);
+        return format!(
+            "[MISSING_AGGREGATION] The non-aggregating expression \"{column}\" is based on columns which are not participating in the GROUP BY clause.\nAdd the columns or the expression to the GROUP BY, aggregate the expression, or use \"any_value({column})\" if you do not care which of the values within a group is returned. SQLSTATE: 42803"
+        );
+    }
+    // A value out of a DECIMAL's range. Arrow shows it rounded to the target
+    // scale; Spark shows the input. Trailing zeros are dropped, which gives
+    // Spark's text for whole numbers (the common case).
+    let out_of_decimal_range = |value: &str, precision: &str, scale: &str| {
+        let value = match value.split_once('.') {
+            Some((whole, fraction)) if fraction.bytes().all(|b| b == b'0') => whole,
+            _ => value,
+        };
+        format!(
+            "[NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION]  {value} cannot be represented as Decimal({precision}, {scale}). If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error, and return NULL instead. SQLSTATE: 22003"
+        )
+    };
+    for (word, bound) in [("large", "Max"), ("small", "Min")] {
+        let marker = format!(" is too {word} to store in a Decimal128 of precision ");
+        if let Some((head, rest)) = text.split_once(&marker) {
+            let value = head.rsplit(' ').next().unwrap_or(head);
+            if let Some((precision, limit)) = rest.split_once(&format!(". {bound} is ")) {
+                let limit = limit.split_whitespace().next().unwrap_or(limit);
+                let scale = limit.split_once('.').map_or(0, |(_, f)| f.len());
+                return out_of_decimal_range(value, precision, &scale.to_string());
+            }
+        }
+    }
+    if let Some(value) = between(&text, "Cannot cast string '", "' to value of Decimal128(") {
+        if value.trim().parse::<f64>().is_ok() {
+            if let Some(args) = between(
+                &text,
+                &format!("Cannot cast string '{value}' to value of Decimal128("),
+                ")",
+            ) {
+                if let Some((precision, scale)) = args.split_once(',') {
+                    return out_of_decimal_range(value.trim(), precision.trim(), scale.trim());
+                }
+            }
+        }
     }
     for prefix in ["Cannot cast value '", "Cannot cast string '"] {
         if let Some(value) = between(&text, prefix, "' to value of ") {
@@ -17984,6 +18055,8 @@ fn register_charset_functions(
 ) {
     context.deregister_udf("encode");
     context.register_udf(ScalarUDF::new_from_impl(spark_names::CastTag::new()));
+    context.register_udf(ScalarUDF::new_from_impl(spark_arg_types::FloatRound::new()));
+    context.register_udf(ScalarUDF::new_from_impl(spark_arg_types::Finite::new()));
     context.register_udf(ScalarUDF::new_from_impl(encode::SparkEncodeFunction::new(
         legacy_java_charsets,
         legacy_coding_error_action,
@@ -21653,23 +21726,57 @@ impl NativeQuery {
 
     /// Spark names a struct field access `s.f`, an array/map one `a[k]`;
     /// Connect naming cannot tell them apart without the input schema.
+    /// Spark writes struct field access as `s.f` (map/array access as
+    /// `m[k]`); the Connect name text spells every access `x[k]`. Fixes the
+    /// accesses whose base is a struct column (or a field chain of one),
+    /// anywhere in the name: `st[a] LIKE x%` → `st.a LIKE x%`.
     fn struct_field_name(&self, expression: &Expr, name: &str) -> String {
-        let Expr::ScalarFunction(function) = expression else {
-            return name.to_owned();
-        };
-        // A later duplicate carries an internal suffix after the `]`.
+        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+        // A later duplicate carries an internal suffix after the name.
         let (name, suffix) = name.split_at(spark_output_name(name).len());
-        let (Some(open), true) = (name.rfind('['), name.ends_with(']')) else {
-            return format!("{name}{suffix}");
-        };
-        let is_struct = function.func.name() == "spark_extract_value"
-            && function.args.first().is_some_and(|base| {
-                matches!(base.get_type(self.0.schema()), Ok(DataType::Struct(_)))
-            });
-        if !is_struct {
+        if !name.contains('[') {
             return format!("{name}{suffix}");
         }
-        format!("{}.{}{suffix}", &name[..open], &name[open + 1..name.len() - 1])
+        let schema = self.0.schema();
+        fn path(expression: &Expr, schema: &datafusion::common::DFSchema) -> Option<String> {
+            match expression {
+                // The hidden `_metadata` column, as the user wrote it.
+                Expr::Column(column) if column.name == spark_input_file::METADATA => {
+                    Some("_metadata".into())
+                }
+                Expr::Column(column) => Some(column.name.clone()),
+                Expr::ScalarFunction(function) if function.func.name() == "spark_extract_value" => {
+                    let [base, Expr::Literal(ScalarValue::Utf8(Some(key)), _)] = function.args.as_slice() else {
+                        return None;
+                    };
+                    matches!(base.get_type(schema), Ok(DataType::Struct(_)))
+                        .then(|| path(base, schema).map(|base| format!("{base}.{key}")))
+                        .flatten()
+                }
+                _ => None,
+            }
+        }
+        let mut accesses = Vec::new();
+        let _ = expression.apply(|e| {
+            if let Expr::ScalarFunction(function) = e {
+                if function.func.name() == "spark_extract_value" {
+                    if let [base, Expr::Literal(ScalarValue::Utf8(Some(key)), _)] = function.args.as_slice() {
+                        if matches!(base.get_type(schema), Ok(DataType::Struct(_))) {
+                            if let Some(base) = path(base, schema) {
+                                accesses.push((base, key.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        // Inner accesses first, so chains read `s.a.b`.
+        let mut name = name.to_owned();
+        for (base, key) in accesses.into_iter().rev() {
+            name = name.replace(&format!("{base}[{key}]"), &format!("{base}.{key}"));
+        }
+        format!("{name}{suffix}")
     }
 
     fn has_column(&self, column: &datafusion::common::Column) -> bool {

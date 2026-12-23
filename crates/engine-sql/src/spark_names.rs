@@ -424,6 +424,7 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
             };
             match (type_name.as_str(), text.parse::<f64>()) {
                 ("DOUBLE", Ok(value)) => java_double(value),
+                ("REAL", Ok(_)) => java_number(text.parse::<f32>().ok()?),
                 ("TIME", _) => format!("TIME '{}'", micros(&text)),
                 (name, _) if name == "TIMESTAMP_NTZ" || name.contains("WITHOUT TIME ZONE") => {
                     format!("TIMESTAMP_NTZ '{}'", timestamp(&text))
@@ -520,9 +521,9 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
             low,
             high,
         } => {
-            let value = spark_name(expr)?;
             let inner = format!(
-                "(({value} >= {}) AND ({value} <= {}))",
+                "between({}, {}, {})",
+                spark_name(expr)?,
                 spark_name(low)?,
                 spark_name(high)?
             );
@@ -666,6 +667,83 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
                 }
                 _ => args,
             };
+            // `double(x)`, `int(x)`…: casts Spark names by their input.
+            const CAST_ALIASES: &[&str] = &[
+                "boolean",
+                "tinyint",
+                "smallint",
+                "int",
+                "bigint",
+                "float",
+                "double",
+                "decimal",
+                "date",
+                "timestamp",
+                "binary",
+                "string",
+            ];
+            if CAST_ALIASES.contains(&name.as_str())
+                && args.len() == 1
+                && function.over.is_none()
+                && function.filter.is_none()
+                && !distinct
+            {
+                return args.into_iter().next();
+            }
+            // lag/lead: Spark fills in the defaults and names the offset frame.
+            if let ("lag" | "lead", Some(WindowType::WindowSpec(spec))) =
+                (name.as_str(), &function.over)
+            {
+                if spec.window_frame.is_some()
+                    || !filter.is_empty()
+                    || !(1..=3).contains(&args.len())
+                {
+                    return None;
+                }
+                let offset = args.get(1).map_or("1", String::as_str);
+                let step: i64 = offset.parse().ok()?;
+                let step = if name == "lag" { -step } else { step };
+                let bound = if step < 0 {
+                    WindowFrameBound::Preceding(Some(Box::new(Expr::value(Value::Number(
+                        (-step).to_string(),
+                        false,
+                    )))))
+                } else {
+                    WindowFrameBound::Following(Some(Box::new(Expr::value(Value::Number(
+                        step.to_string(),
+                        false,
+                    )))))
+                };
+                let mut spec = spec.clone();
+                spec.window_frame = Some(sqlparser::ast::WindowFrame {
+                    units: WindowFrameUnits::Rows,
+                    start_bound: bound.clone(),
+                    end_bound: Some(bound),
+                });
+                let default = args.get(2).map_or("NULL", String::as_str);
+                return Some(format!(
+                    "{name}({}, {offset}, {default}) OVER ({})",
+                    args[0],
+                    window_spec(&name, &spec)?
+                ));
+            }
+            if name == "nth_value" {
+                let Some(WindowType::WindowSpec(spec)) = &function.over else {
+                    return None;
+                };
+                if args.len() != 2 || !filter.is_empty() {
+                    return None;
+                }
+                let ignore = match function.null_treatment {
+                    Some(sqlparser::ast::NullTreatment::IgnoreNulls) => " ignore nulls",
+                    _ => "",
+                };
+                return Some(format!(
+                    "nth_value({}){ignore} OVER ({})",
+                    args.join(", "),
+                    window_spec(&name, spec)?
+                ));
+            }
             let call = function_call(&name, args, distinct)? + &filter;
             match &function.over {
                 None => call,
@@ -847,7 +925,12 @@ fn top_level_name(expr: &Expr) -> Option<String> {
 
 /// Java's `Double.toString` for ordinary magnitudes (`1.0`, `0.5`, `1.0E10`).
 fn java_double(value: f64) -> String {
-    let magnitude = value.abs();
+    java_number(value)
+}
+
+/// Java's `Double.toString`/`Float.toString` text (shortest digits of `T`).
+fn java_number<T: Copy + Into<f64> + std::fmt::Debug + std::fmt::UpperExp>(value: T) -> String {
+    let magnitude = value.into().abs();
     if magnitude != 0.0 && !(1e-3..1e7).contains(&magnitude) {
         let text = format!("{value:E}");
         let (mantissa, exponent) = text.split_once('E').unwrap_or((&text, "0"));

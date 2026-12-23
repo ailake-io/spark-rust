@@ -25,7 +25,8 @@ use datafusion::optimizer::AnalyzerRule;
 fn divide_by_zero() -> DataFusionError {
     DataFusionError::Execution(
         "[DIVIDE_BY_ZERO] Division by zero. Use `try_divide` to tolerate divisor being 0 and \
-         return NULL instead."
+         return NULL instead. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to \
+         bypass this error. SQLSTATE: 22012"
             .into(),
     )
 }

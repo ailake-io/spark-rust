@@ -197,17 +197,23 @@ impl AggregateUDFImpl for CollectAggregateFunction {
             )));
         };
         let element_type = item_field.data_type().clone();
+        let set = self.kind == CollectKind::Set;
+        let empty = datafusion::arrow::array::new_empty_array(&element_type);
+        let fixed = set && fixed_width_key(empty.as_ref()).is_some();
         let seen = match self.kind {
-            CollectKind::List => None,
-            CollectKind::Set => match RowConverter::new(vec![SortField::new(element_type.clone())])
-            {
-                Ok(converter) => Some((converter, HashSet::new())),
-                Err(_) => return self.create_sliding_accumulator(args),
-            },
+            CollectKind::Set if !fixed => {
+                match RowConverter::new(vec![SortField::new(element_type.clone())]) {
+                    Ok(converter) => Some((converter, HashSet::new())),
+                    Err(_) => return self.create_sliding_accumulator(args),
+                }
+            }
+            _ => None,
         };
         Ok(Box::new(ArrayCollect {
             element_type,
             arrays: Vec::new(),
+            set,
+            fixed: fixed.then(HashSet::new),
             seen,
             bytes: 0,
             budget: Budget::default(),
@@ -406,7 +412,10 @@ struct ArrayCollect {
     element_type: DataType,
     /// Kept values, in arrival order, without NULLs.
     arrays: Vec<ArrayRef>,
-    /// collect_set: row encoder and the encoded values kept so far.
+    set: bool,
+    /// collect_set of a fixed-width type: the values kept so far, as bits.
+    fixed: Option<HashSet<i64>>,
+    /// collect_set of other types: row encoder and the encoded values.
     seen: Option<(RowConverter, HashSet<Box<[u8]>>)>,
     bytes: usize,
     budget: Budget,
@@ -426,13 +435,24 @@ impl ArrayCollect {
     fn add(&mut self, values: &ArrayRef) -> Result<()> {
         let mut keep: Option<Vec<u32>> = None;
         let normalized;
-        let values = if self.seen.is_some() {
+        let values = if self.set {
             normalized = normalize_floats(values);
             &normalized
         } else {
             values
         };
-        if let Some((converter, seen)) = &mut self.seen {
+        if let Some(seen) = &mut self.fixed {
+            let keys = fixed_width_key(values.as_ref()).expect("fixed-width collect_set input");
+            seen.reserve(keys.len());
+            let mut kept = Vec::new();
+            for (index, key) in keys.into_iter().enumerate() {
+                if values.is_valid(index) && seen.insert(key) {
+                    kept.push(index as u32);
+                }
+            }
+            self.bytes = self.bytes.saturating_add(kept.len() * 16);
+            keep = Some(kept);
+        } else if let Some((converter, seen)) = &mut self.seen {
             let rows = converter.convert_columns(std::slice::from_ref(values))?;
             let mut kept = Vec::new();
             for index in 0..values.len() {
@@ -502,7 +522,7 @@ impl Accumulator for ArrayCollect {
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
         match self.output()? {
-            ScalarValue::List(list) if self.seen.is_some() => Ok(ScalarValue::List(Arc::new(
+            ScalarValue::List(list) if self.set => Ok(ScalarValue::List(Arc::new(
                 spark_set_lists(list.as_ref().clone(), &[self.partial])?,
             ))),
             output => Ok(output),
@@ -667,7 +687,7 @@ impl GroupsAccumulator for EmptyAsEmptyList {
 /// within a bucket (signed), then insertion order. Capacity starts at 16 and
 /// doubles once the size reaches 0.75 of it. Doubles/floats are normalized
 /// (-0.0 → 0.0, one NaN) and stored as their bits. `None`: an element type
-/// whose JVM hash this does not reproduce (structs, arrays, decimals…);
+/// whose JVM hash this does not reproduce (structs, arrays, intervals…);
 /// those keep first-occurrence order.
 fn spark_set_hashes(values: &dyn Array) -> Option<Vec<i32>> {
     use datafusion::arrow::datatypes as T;
@@ -725,6 +745,12 @@ fn spark_set_hashes(values: &dyn Array) -> Option<Vec<i32>> {
                 .map(|i| if b.value(i) { 1231 } else { 1237 })
                 .collect()
         }
+        DataType::Decimal128(_, scale) => values
+            .as_primitive::<T::Decimal128Type>()
+            .values()
+            .iter()
+            .map(|&v| decimal_hash(v, *scale))
+            .collect(),
         DataType::Utf8 => values
             .as_string::<i32>()
             .iter()
@@ -758,6 +784,137 @@ fn spark_set_hashes(values: &dyn Array) -> Option<Vec<i32>> {
         _ => return None,
     };
     Some(hashes)
+}
+
+/// Fixed-width values as 64-bit keys (floats by their bits, already
+/// normalized); `None` for other types.
+fn fixed_width_key(values: &dyn Array) -> Option<Vec<i64>> {
+    use datafusion::arrow::datatypes as T;
+    Some(match values.data_type() {
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::Date32
+        | DataType::Date64
+        | DataType::Timestamp(..) => {
+            let cast = datafusion::arrow::compute::cast(values, &DataType::Int64).ok()?;
+            cast.as_primitive::<T::Int64Type>().values().to_vec()
+        }
+        DataType::Float64 => values
+            .as_primitive::<T::Float64Type>()
+            .values()
+            .iter()
+            .map(|v| v.to_bits() as i64)
+            .collect(),
+        DataType::Float32 => values
+            .as_primitive::<T::Float32Type>()
+            .values()
+            .iter()
+            .map(|v| v.to_bits() as i64)
+            .collect(),
+        DataType::Boolean => {
+            let b = values.as_boolean();
+            (0..values.len()).map(|i| b.value(i) as i64).collect()
+        }
+        _ => return None,
+    })
+}
+
+/// `BoxesRunTime.hashFromLong`.
+fn long_hash(v: i64) -> i32 {
+    if v as i32 as i64 == v {
+        v as i32
+    } else {
+        (v ^ ((v as u64) >> 32) as i64) as i32
+    }
+}
+
+/// Scala `BigInt.hashCode`: the long hash when it fits, else Java's
+/// `BigInteger.hashCode` (31-polynomial over big-endian 32-bit words).
+fn big_int_hash(v: i128) -> i32 {
+    if let Ok(v) = i64::try_from(v) {
+        return long_hash(v);
+    }
+    let magnitude = v.unsigned_abs();
+    let mut hash = 0i32;
+    let mut started = false;
+    for shift in [96, 64, 32, 0] {
+        let word = (magnitude >> shift) as u32;
+        started |= word != 0;
+        if started {
+            hash = hash.wrapping_mul(31).wrapping_add(word as i32);
+        }
+    }
+    if v < 0 { hash.wrapping_neg() } else { hash }
+}
+
+/// `BoxesRunTime.hashFromDouble` (Scala's `##` on a Double).
+fn double_hash(d: f64) -> i32 {
+    let int = d as i32;
+    if f64::from(int) == d {
+        return int;
+    }
+    let long = d as i64;
+    if long as f64 == d {
+        return long_hash(long);
+    }
+    let float = d as f32;
+    if f64::from(float) == d {
+        return float.to_bits() as i32;
+    }
+    let bits = d.to_bits();
+    (bits ^ (bits >> 32)) as i32
+}
+
+/// Spark `Decimal.hashCode`, i.e. Scala `BigDecimal.hashCode`: whole
+/// values hash as BigInt; values a double holds exactly (by its shortest
+/// text) hash as that double; others mix the stripped unscaled value's hash
+/// with the scale.
+fn decimal_hash(value: i128, scale: i8) -> i32 {
+    if value == 0 {
+        return 0;
+    }
+    let (mut unscaled, mut scale) = (value, i32::from(scale));
+    while unscaled % 10 == 0 {
+        unscaled /= 10;
+        scale -= 1;
+    }
+    if scale <= 0 {
+        let whole = 10i128
+            .checked_pow((-scale) as u32)
+            .and_then(|power| unscaled.checked_mul(power));
+        return whole.map_or(0, big_int_hash);
+    }
+    let Ok(d) = format!("{unscaled}e-{scale}").parse::<f64>() else {
+        return 0;
+    };
+    // Shortest digits of d, as (unscaled, scale) with trailing zeros stripped.
+    let shortest = || -> Option<(i128, i32)> {
+        let text = format!("{d:e}");
+        let (mantissa, exponent) = text.split_once('e')?;
+        let exponent: i32 = exponent.parse().ok()?;
+        let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let mut digits: i128 = format!("{whole}{fraction}").parse().ok()?;
+        let mut scale = fraction.len() as i32 - exponent;
+        while digits != 0 && digits % 10 == 0 {
+            digits /= 10;
+            scale -= 1;
+        }
+        Some((digits, scale))
+    };
+    if d.is_finite() && shortest() == Some((unscaled, scale)) {
+        return double_hash(d);
+    }
+    // MurmurHash3.mixLast(unscaled.hashCode, scale)
+    let k = scale
+        .wrapping_mul(0xcc9e2d51u32 as i32)
+        .rotate_left(15)
+        .wrapping_mul(0x1b873593);
+    big_int_hash(unscaled) ^ k
 }
 
 fn murmur(bytes: &[u8]) -> Option<i32> {
@@ -828,16 +985,19 @@ fn spark_set_capacity(largest_partial: usize) -> usize {
 
 /// Positions of `hashes` in Spark's HashSet iteration order.
 fn spark_set_order(hashes: &[i32], capacity: usize) -> Vec<u32> {
-    let improved: Vec<i32> = hashes
+    // One key per element: bucket, then signed hash (sign bit flipped),
+    // then position for insertion order.
+    let mut keyed: Vec<(u64, u32)> = hashes
         .iter()
-        .map(|&h| h ^ ((h as u32) >> 16) as i32)
+        .enumerate()
+        .map(|(i, &h)| {
+            let h = h ^ ((h as u32) >> 16) as i32;
+            let bucket = (h as u32 as u64) & (capacity as u64 - 1);
+            ((bucket << 32) | (h as u32 ^ 0x8000_0000) as u64, i as u32)
+        })
         .collect();
-    let mut order: Vec<u32> = (0..hashes.len() as u32).collect();
-    order.sort_by_key(|&i| {
-        let h = improved[i as usize];
-        (h as u32 as usize & (capacity - 1), h)
-    });
-    order
+    keyed.sort_unstable();
+    keyed.into_iter().map(|(_, i)| i).collect()
 }
 
 /// Each list of `lists` in Spark's collect_set order; `partials[i]`: the
@@ -910,5 +1070,32 @@ mod tests {
         assert_eq!(spark_set_capacity(2), 16);
         assert_eq!(spark_set_capacity(13), 32);
         assert_eq!(spark_set_capacity(125), 256);
+    }
+
+    #[test]
+    fn decimals_follow_scala_big_decimal_hash() {
+        // Spark 4.3: collect_set over DECIMAL(10,2) 2.25, -2.50, 1.00, 100.99,
+        // 2.00 gives [-2.50, 2.25, 1.00, 2.00, 100.99].
+        let values: ArrayRef = Arc::new(
+            datafusion::arrow::array::Decimal128Array::from(vec![225, -250, 100, 10099, 200])
+                .with_precision_and_scale(10, 2)
+                .unwrap(),
+        );
+        let hashes = spark_set_hashes(values.as_ref()).unwrap();
+        assert_eq!(spark_set_order(&hashes, 16), vec![1, 0, 2, 4, 3]);
+        // DECIMAL(38,1) 123456789012345678901234.5, -7.0, 0.1,
+        // 99999999999999999999.0 → [0.1, 99999999999999999999.0, -7.0, 1234…].
+        let values: ArrayRef = Arc::new(
+            datafusion::arrow::array::Decimal128Array::from(vec![
+                1234567890123456789012345,
+                -70,
+                1,
+                999999999999999999990,
+            ])
+            .with_precision_and_scale(38, 1)
+            .unwrap(),
+        );
+        let hashes = spark_set_hashes(values.as_ref()).unwrap();
+        assert_eq!(spark_set_order(&hashes, 16), vec![2, 3, 1, 0]);
     }
 }

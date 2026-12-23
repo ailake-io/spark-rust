@@ -59,7 +59,7 @@ const CASES: &[(&str, &[&str])] = &[
             r#"(id IS NULL)"#,
             r#"(id IS NOT NULL)"#,
             r#"(id IN (1, 2))"#,
-            r#"((id >= 1) AND (id <= 2))"#,
+            r#"between(id, 1, 2)"#,
         ],
     ),
     (

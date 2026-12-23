@@ -22,6 +22,18 @@ fn names_match_spark() {
         ("CAST(id AS DOUBLE) / 3", "(CAST(id AS DOUBLE) / 3)"),
         ("max(CAST(id AS INT) + 1)", "max((CAST(id AS INT) + 1))"),
         ("CAST(id AS INT)", "id"),
+        ("id NOT BETWEEN 1 AND 2", "(NOT between(id, 1, 2))"),
+        (
+            "lag(id) OVER (ORDER BY id)",
+            "lag(id, 1, NULL) OVER (ORDER BY id ASC NULLS FIRST ROWS BETWEEN -1 FOLLOWING AND -1 FOLLOWING)",
+        ),
+        (
+            "lead(id, 2, 0) OVER (PARTITION BY k ORDER BY id DESC)",
+            "lead(id, 2, 0) OVER (PARTITION BY k ORDER BY id DESC NULLS LAST ROWS BETWEEN 2 FOLLOWING AND 2 FOLLOWING)",
+        ),
+        ("double('1.5')", "1.5"),
+        ("CAST(double('NaN') AS DECIMAL(5,1))", "CAST(NaN AS DECIMAL(5,1))"),
+        ("1.5f + 2f", "(1.5 + 2.0)"),
         ("typeof(1e0)", "typeof(1.0)"),
         ("2.5e10 + 1", "(2.5E10 + 1)"),
         (
@@ -103,4 +115,29 @@ async fn aggregates_differing_only_in_cast_types() {
     );
     let text = datafusion::arrow::util::pretty::pretty_format_batches(&batches).unwrap().to_string();
     assert!(text.contains("| 2                         | 2                        | 3                    | 3.0"), "{text}");
+}
+
+// Spark: round(-0.0d, 1) is 0.0; NaN/Infinity cast to DECIMAL is NULL; a
+// column outside an aggregate without GROUP BY is MISSING_GROUP_BY.
+#[tokio::test]
+async fn round_zero_nan_decimal_and_missing_group_by() {
+    let session = engine_sql::NativeSession::new();
+    let batches = session
+        .sql("SELECT round(-0.0d, 1), round(-0.04d, 1), CAST(double('NaN') AS DECIMAL(5,1)), CAST(double('-Infinity') AS DECIMAL(5,1))")
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect("execute");
+    let text = datafusion::arrow::util::pretty::pretty_format_batches(&batches).unwrap().to_string();
+    let row = text.lines().nth(3).unwrap().replace(' ', "");
+    assert_eq!(row, "|0.0|0.0|||", "{text}");
+    let error = match session.sql("SELECT max(id), id + 1 FROM range(3)").await {
+        Ok(frame) => frame.collect().await.err().expect("should fail"),
+        Err(error) => error,
+    };
+    assert!(
+        engine_sql::user_error_message(&error).starts_with("[MISSING_GROUP_BY]"),
+        "{error}"
+    );
 }
