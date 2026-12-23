@@ -6071,6 +6071,42 @@ impl ConnectSession {
         }
     }
 
+    /// `input` (a USING join's output projection) also carrying `side`'s
+    /// own key `inner` from inside the join, and the column reading it as
+    /// `key`. `None` when `input` is not that join's output any more.
+    fn with_hidden_join_key(
+        &self,
+        input: &NativeQuery,
+        side: &str,
+        inner: &str,
+        key: &str,
+    ) -> Result<Option<(NativeQuery, Expr)>, ConnectError> {
+        use datafusion::logical_expr::{LogicalPlan, Projection};
+        let LogicalPlan::Projection(projection) = input.logical_plan() else {
+            return Ok(None);
+        };
+        let Some((qualifier, field)) = projection.input.schema().iter().find(|(qualifier, field)| {
+            qualifier.is_some_and(|q| q.table() == side) && field.name() == inner
+        }) else {
+            return Ok(None);
+        };
+        let hidden = format!("__spark_using_{side}_{inner}");
+        let mut expressions = projection.expr.clone();
+        if !projection.schema.has_column_with_unqualified_name(&hidden) {
+            expressions.push(
+                Expr::Column(datafusion::common::Column::from((qualifier, field)))
+                    .alias_qualified(qualifier.cloned(), hidden.clone()),
+            );
+        }
+        let plan = LogicalPlan::Projection(
+            Projection::try_new(expressions, Arc::clone(&projection.input))
+                .map_err(ConnectError::Sql)?,
+        );
+        let column = Expr::Column(datafusion::common::Column::new(qualifier.cloned(), hidden))
+            .alias(key);
+        Ok(Some((self.sql.query_from_plan(plan), column)))
+    }
+
     /// `input_file_name()` / `_metadata` over a catalog table or temp view
     /// of local files read with default options: read as its file table
     /// (engine-sql tags each file).
@@ -10958,6 +10994,8 @@ impl ConnectSession {
                     })?;
                     let mut input = self.plan_relation(input).await?;
                     let input_field_names = input.column_names();
+                    // `*`: each column with its qualifier (a join repeats names).
+                    let input_columns = input.schema().columns();
                     // `struct('*')`, `array('*')`...: a star argument stands for
                     // every input column.
                     let expanded;
@@ -11202,6 +11240,15 @@ impl ConnectSession {
                                 let side = target.strip_suffix(".*").unwrap_or(target).replace('`', "");
                                 for (key, redirect) in self.sql.join_key_redirects_of(&side) {
                                     let Some(alias) = redirect else { continue };
+                                    if alias.starts_with("__spark_connect_join_key_") {
+                                        if let Some((with_key, column)) =
+                                            self.with_hidden_join_key(&input, &side, &alias, &key)?
+                                        {
+                                            input = with_key;
+                                            expressions.push(column);
+                                        }
+                                        continue;
+                                    }
                                     let found = input.schema().iter().find(|(qualifier, field)| {
                                         qualifier.is_some_and(|q| q.table() == alias)
                                             && field.name().eq_ignore_ascii_case(&key)
@@ -11218,7 +11265,7 @@ impl ConnectSession {
                                 expressions.extend(expanded);
                             }
                             Some(proto::expression::ExprType::UnresolvedStar(_)) => {
-                                expressions.extend(input_field_names.iter().map(|name| col(name)));
+                                expressions.extend(input_columns.iter().cloned().map(Expr::Column));
                             }
                             Some(proto::expression::ExprType::UnresolvedRegex(regex)) => {
                                 let raw_pattern = regex
@@ -11278,7 +11325,7 @@ impl ConnectSession {
                         }
                     }
                     input
-                        .select(unique_output_names(expressions))
+                        .select(unique_output_names(expressions, input.schema()))
                         .map_err(|error| spark_ambiguous_reference(error, input.schema()))
                 }
                 Some(proto::relation::RelType::WithColumns(with_columns)) => {
@@ -11891,15 +11938,39 @@ impl ConnectSession {
                     })?;
                     let input = self.plan_relation(input).await?;
                     // where("a = 2") arrives as SQL text.
-                    let condition = match condition.expr_type.as_ref() {
+                    let text = match condition.expr_type.as_ref() {
                         Some(proto::expression::ExprType::ExpressionString(text)) => {
-                            input.parse_sql_expr(&text.expression).map_err(|e| {
-                                ConnectError::Sql(datafusion::error::DataFusionError::from(e))
-                            })?
+                            Some(text.expression.as_str())
                         }
-                        _ => connect_expression(condition, &self.sql)?,
+                        _ => None,
                     };
-                    input.filter(condition).map_err(ConnectError::Sql)
+                    let condition = match text {
+                        Some(text) => input.parse_sql_expr(text).map_err(|e| {
+                            ConnectError::Sql(datafusion::error::DataFusionError::from(e))
+                        })?,
+                        None => connect_expression(condition, &self.sql)?,
+                    };
+                    let schema = input.schema().clone();
+                    input.filter(condition).map_err(|error| {
+                        match (spark_ambiguous_reference(error, &schema), text) {
+                            // Spark places a SQL text error in that text.
+                            (ConnectError::UnsupportedPlan(message), Some(text))
+                                if message.starts_with("[AMBIGUOUS_REFERENCE]") =>
+                            {
+                                let name = message
+                                    .split('`')
+                                    .nth(1)
+                                    .unwrap_or_default()
+                                    .to_ascii_lowercase();
+                                let pos = text.to_ascii_lowercase().find(&name).unwrap_or(0);
+                                ConnectError::UnsupportedPlan(format!(
+                                    "{message}; line 1 pos {}",
+                                    text[..pos].chars().count()
+                                ))
+                            }
+                            (error, _) => error,
+                        }
+                    })
                 }
                 Some(proto::relation::RelType::AsOfJoin(join)) => {
                     let candidates = as_of_join_candidates(join)?;
@@ -12378,7 +12449,7 @@ impl ConnectSession {
                                 .map(|value| spark_named(value, expression))
                         })
                         .collect::<Result<Vec<_>, _>>()?;
-                    let named = unique_output_names(groups.into_iter().chain(aggregates).collect());
+                    let named = unique_output_names(groups.into_iter().chain(aggregates).collect(), query.schema());
                     let aggregates = named[aggregate.grouping_expressions.len()..].to_vec();
                     let mut groups = named;
                     groups.truncate(aggregate.grouping_expressions.len());
@@ -12874,6 +12945,18 @@ impl ConnectSession {
                                 hidden_name,
                                 Some(left_join_alias.to_owned()),
                             );
+                        }
+                        // An outer join hides a side's own key (`y.*` of
+                        // a full join reads y's key, null when unmatched):
+                        // the redirect names that key inside the join.
+                        let hidden_sides: &[(&str, &String)] = match join.join_type {
+                            2 => &[(left_join_alias, left_name), (right_join_alias, &right_keys[index])],
+                            3 => &[(right_join_alias, &right_keys[index])],
+                            4 => &[(left_join_alias, left_name)],
+                            _ => &[],
+                        };
+                        for (side, name) in hidden_sides {
+                            self.sql.register_join_key_redirect(side, name, Some(join_key_name.clone()));
                         }
                         projection.push(match key_side {
                             Some(side) => output_key.alias_qualified(Some(side), output_name),
@@ -15473,19 +15556,43 @@ fn unique_schema_names(schema: SchemaRef) -> SchemaRef {
 
 /// Spark allows duplicate output names, DataFusion does not: later
 /// duplicates get an internal suffix that result encoding removes.
-fn unique_output_names(expressions: Vec<Expr>) -> Vec<Expr> {
-    let mut seen = std::collections::HashSet::new();
+fn unique_output_names(expressions: Vec<Expr>, schema: &datafusion::common::DFSchema) -> Vec<Expr> {
+    // Columns count as the qualified field they resolve to (`k` and `x.k`
+    // are one column; `x.v` and `y.v` two); other expressions by name.
+    let mut columns = std::collections::HashSet::new();
+    let mut column_names = std::collections::HashSet::new();
+    let mut names = std::collections::HashSet::new();
     expressions
         .into_iter()
         .map(|expression| {
-            let name = expression.schema_name().to_string();
-            if seen.insert(name.clone()) {
-                return expression;
-            }
+            let name = match &expression {
+                Expr::Column(column) => {
+                    let qualifier = column.relation.clone().or_else(|| {
+                        schema
+                            .qualified_field_with_unqualified_name(&column.name)
+                            .ok()
+                            .and_then(|(qualifier, _)| qualifier.cloned())
+                    });
+                    let key = (qualifier, column.name.clone());
+                    if columns.insert(key) && !names.contains(&column.name) {
+                        column_names.insert(column.name.clone());
+                        return expression;
+                    }
+                    column.name.clone()
+                }
+                other => {
+                    let name = other.schema_name().to_string();
+                    if !names.contains(&name) && !column_names.contains(&name) {
+                        names.insert(name);
+                        return expression;
+                    }
+                    name
+                }
+            };
             let mut n = 2;
             let alias = loop {
                 let alias = engine_sql::spark_duplicate_name(&name, n);
-                if seen.insert(alias.clone()) {
+                if !column_names.contains(&alias) && names.insert(alias.clone()) {
                     break alias;
                 }
                 n += 1;

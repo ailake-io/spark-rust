@@ -18085,6 +18085,11 @@ impl NativeSession {
         self.context.state()
     }
 
+    /// A query over `plan` in this session.
+    pub fn query_from_plan(&self, plan: datafusion::logical_expr::LogicalPlan) -> NativeQuery {
+        NativeQuery(datafusion::dataframe::DataFrame::new(self.context.state(), plan))
+    }
+
     /// Swap the planning/execution state, e.g. for one that submits plans
     /// to a cluster scheduler. Registered tables and functions must already
     /// be part of `state`.
