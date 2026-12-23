@@ -23,7 +23,7 @@ Conferido no código do HEAD `ccee8a5` e com probes contra o Spark 4.3.0 de refe
 | P2 | ML | 40 `collect().await` em `ml_command.rs`: treino e parte dos transforms coletam no driver. 163 registros `partial_native_rust`. |
 | P2 | GraphX | Só execução local. |
 | P2 | RDD | Sem `collectWithJobGroup`, `getResourceProfile`, `withResources`; `barrier` só local; 14 auditorias pendentes e 12 com semântica não verificada (Codex na frente RDD). |
-| P3 | Lateral correlacionado | Vários `LATERAL` encadeados no mesmo FROM (o segundo lendo o primeiro) e lado esquerdo com mais de uma tabela; até 10 mil valores distintos do lado de fora por query (DataFrame e SQL). |
+| P3 | Lateral correlacionado: limites | Até 10 mil valores distintos do lado de fora e 10 milhões de linhas por lado por query (DataFrame e SQL); nome solto que existe em duas relações da esquerda volta ao erro do DataFusion. |
 | P3 | JPEG YCCK | Diferença de pixels com tolerância. |
 | P3 | `input_file_name()` em SQL: fontes restantes | Tabela de catálogo/temp view CSV, particionada, com opções ou em object storage devolve vazio em SQL (pelo DataFrame funciona). |
 | Plugin JVM (fica para o fim) | Hadoop/Scala | `saveAsHadoopFile`/`saveAsHadoopDataset` e demais `saveAsHadoop*`; invocar função de `CREATE FUNCTION ... AS 'classe'` (precisa de bridge e tipo de retorno); `CREATE TEMPORARY FUNCTION` com classe; listeners/callbacks Scala. |
@@ -112,6 +112,7 @@ Conferido com probes contra o Spark 4.3.0:
 - Codecs de texto: CSV/JSON/text leem e gravam `gzip`, `bzip2`, `deflate`, `lz4`, `snappy` (os três últimos no formato de blocos do Hadoop; arquivos cruzados Spark↔spark-rust conferidos), local e S3; `zstd` recusado com a mesma mensagem do Spark. Antes CSV/JSON comprimidos não eram lidos e o text só gravava gzip.
 - `text` grava `part-00000-<uuid>-c000.txt[.codec]` e cria diretórios pais.
 - LATERAL SQL: valores de fora entram como subquery escalar sobre a tabela da esquerda (nada de valor no texto SQL); limites de 10 milhões de linhas e 1 GiB por lado.
+- `LATERAL` encadeado no mesmo FROM (o segundo lendo o primeiro, até três testados) e lado esquerdo com várias tabelas (`t JOIN u ON ..., LATERAL (...)`, `t, u, LATERAL (...)`), com `*`, `A.*` e `X.*`, como o Spark.
 - Join USING outer (`full`/`left`/`right`): `x.*`/`y.*` trazem a chave própria daquele lado (nula quando sem par), como o Spark. `select('*')` de join com nomes repetidos (`v` dos dois lados) e a mesma coluna com e sem qualificador (`select('x.k', 'k')`, `select('y.*', 'k')`) saem como no Spark; referência ambígua em `filter("...")` dá `AMBIGUOUS_REFERENCE` com `line/pos`.
 - `input_file_name()` em SQL sobre temp view criada de `spark.read.json/parquet/orc/text(path)` sem opções; `_metadata` pela view dá erro como no Spark. Pico de RSS do servidor release nos 11 casos do benchmark: 95–591 MB (Spark JVM ~2,5 GB).
 - Leitor JSON local (release, 47 MB, 1,2M linhas): leitura+agregação 0,63 s contra 1,93 s do Spark (antes 2,97 s); com schema do usuário 0,63 s contra 1,38 s (antes 5,0 s); só schema 0,33 s contra 0,56 s. CSV leitura+agregação 1,34 s contra 3,73 s. Inferência direto do texto, caminho rápido do arrow-json também com schema do usuário quando todo valor cabe no tipo, uma tarefa por thread a partir de 4 MB. Chave repetida num objeto (sem diferenciar maiúsculas) dá `COLUMN_ALREADY_EXISTS` como o Spark.

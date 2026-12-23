@@ -21169,9 +21169,41 @@ impl NativeSession {
             return Ok(None);
         };
         let left = self.sql(&lateral.left_sql).await?;
-        let left_schema = left.arrow_schema();
+        // Each left column with its relation's alias (an earlier lateral's
+        // row ids left out), stored under generated names.
+        let mut left_columns: Vec<spark_lateral::LeftColumn> = Vec::new();
+        let mut kept = Vec::new();
+        for (index, (qualifier, field)) in left.schema().iter().enumerate() {
+            if field.name() == spark_lateral::ROW_ID {
+                continue;
+            }
+            let Some(alias) = qualifier.and_then(|qualifier| {
+                lateral
+                    .left_aliases
+                    .iter()
+                    .find(|alias| alias.eq_ignore_ascii_case(qualifier.table()))
+                    .cloned()
+            }) else {
+                return Ok(None);
+            };
+            left_columns.push((alias, field.name().clone()));
+            kept.push(index);
+        }
+        let left_full_schema = left.arrow_schema();
         let left_batches = left.collect().await?;
-        let left_batch = datafusion::arrow::compute::concat_batches(&left_schema, &left_batches)?;
+        let left_batch =
+            datafusion::arrow::compute::concat_batches(&left_full_schema, &left_batches)?;
+        let left_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(
+                kept.iter()
+                    .enumerate()
+                    .map(|(stored, &index)| {
+                        left_full_schema.field(index).as_ref().clone().with_name(spark_lateral::left_storage(stored))
+                    })
+                    .collect::<Vec<_>>(),
+            )),
+            kept.iter().map(|&index| Arc::clone(left_batch.column(index))).collect(),
+        )?;
         let too_big = || {
             DataFusionError::Plan(format!(
                 "correlated LATERAL subquery supports at most {MAX_ROWS} rows and {MAX_BYTES} bytes per side"
@@ -21193,8 +21225,6 @@ impl NativeSession {
         // The bound subqueries read the outer values from this table.
         self.context.register_batch(&left_name, with_row_id(&left_batch, left_ids)?)?;
         let result = async {
-            let left_columns: Vec<String> =
-                left_schema.fields().iter().map(|f| f.name().clone()).collect();
             let mut cache: HashMap<Vec<ScalarValue>, Vec<RecordBatch>> = HashMap::new();
             let mut right_schema = None;
             let mut right_batches = Vec::new();
@@ -21247,7 +21277,7 @@ impl NativeSession {
             self.context
                 .register_batch(&right_name, with_row_id(&right_batch, UInt32Array::from(row_ids))?)?;
         let names = |schema: &SchemaRef| schema.fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>();
-            match lateral.rewrite(&left_name, &right_name, &names(&left_schema), &names(&right_schema)) {
+            match lateral.rewrite(&left_name, &right_name, &left_columns, &names(&right_schema)) {
                 Some(rewritten) => Box::pin(self.sql(&rewritten)).await.map(Some),
                 None => Ok(None),
             }
