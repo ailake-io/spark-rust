@@ -58,32 +58,7 @@ impl AnalyzerRule for SparkPartitionIdRule {
     }
 }
 
-/// The three-argument `rand` form is this rule's own (seed, partition id,
-/// row in partition); a user-written one would let the row argument drive
-/// the generator's skip loop.
-fn reject_user_rand_arguments(plan: &LogicalPlan) -> Result<()> {
-    for expr in plan.expressions() {
-        expr.apply(|e| {
-            if let Expr::ScalarFunction(call) = e {
-                let name = call.func.name();
-                let internal = call.args.len() == 3
-                    && call.args[1] == col(COLUMN)
-                    && call.args[2] == col(ROW_COLUMN);
-                if matches!(name, "rand" | "random" | "randn") && call.args.len() > 1 && !internal {
-                    return Err(datafusion::common::DataFusionError::Plan(format!(
-                        "[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `{name}` requires [0, 1] parameters but the actual number is {}. Please, refer to 'https://spark.apache.org/docs/latest/sql-ref-functions.html' for a fix. SQLSTATE: 42605",
-                        call.args.len()
-                    )));
-                }
-            }
-            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
-        })?;
-    }
-    Ok(())
-}
-
 fn rewrite(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
-    reject_user_rand_arguments(&plan)?;
     let uses = plan
         .expressions()
         .iter()
@@ -92,11 +67,19 @@ fn rewrite(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
         return Ok(Transformed::no(plan));
     }
     let input = plan.inputs()[0].clone();
-    // A node right below already carries the column for this partitioning.
-    let input = if input.schema().has_column_with_unqualified_name(COLUMN) {
-        input
-    } else {
-        Node::into_plan(input)?
+    // A node right below already carries the column for this partitioning;
+    // a user column with a reserved name must not stand in for it.
+    let input = match &input {
+        LogicalPlan::Extension(extension) if is_logical_extension(extension) => input,
+        _ if [COLUMN, ROW_COLUMN]
+            .iter()
+            .any(|name| input.schema().has_column_with_unqualified_name(name)) =>
+        {
+            return Err(DataFusionError::Plan(format!(
+                "column names {COLUMN} and {ROW_COLUMN} are reserved"
+            )));
+        }
+        _ => Node::into_plan(input)?,
     };
     let names = NamePreserver::new(&plan);
     let expressions = plan
@@ -110,6 +93,7 @@ fn rewrite(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
                         Transformed::yes(col(COLUMN))
                     } else if is_seeded_rand(&e) {
                         let Expr::ScalarFunction(mut call) = e else { unreachable!() };
+                        call.func = crate::spark_rand::partitioned_udf(call.func.name());
                         call.args.push(col(COLUMN));
                         call.args.push(col(ROW_COLUMN));
                         Transformed::yes(Expr::ScalarFunction(call))

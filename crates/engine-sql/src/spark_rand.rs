@@ -18,7 +18,23 @@ use crate::randstr::SparkXorShiftRandom;
 pub(crate) struct SparkRand {
     name: &'static str,
     gaussian: bool,
+    /// The `spark_partition_id` rewrite's own form (seed, partition id, row
+    /// in partition); never registered, so SQL cannot call it.
+    partitioned: bool,
     signature: Signature,
+}
+
+/// The per-partition form of `rand`/`random`/`randn` for the
+/// `spark_partition_id` rewrite.
+pub(crate) fn partitioned_udf(name: &str) -> Arc<datafusion::logical_expr::ScalarUDF> {
+    let name = match name {
+        "randn" => "randn",
+        "random" => "random",
+        _ => "rand",
+    };
+    let mut udf = SparkRand::new(name);
+    udf.partitioned = true;
+    Arc::new(datafusion::logical_expr::ScalarUDF::new_from_impl(udf))
 }
 
 impl SparkRand {
@@ -26,6 +42,7 @@ impl SparkRand {
         Self {
             name,
             gaussian: name == "randn",
+            partitioned: false,
             signature: Signature::user_defined(Volatility::Volatile),
         }
     }
@@ -42,12 +59,18 @@ impl ScalarUDFImpl for SparkRand {
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
         match arg_types {
-            [] => Ok(vec![]),
-            [seed] if seed.is_integer() || seed == &DataType::Null => Ok(vec![DataType::Int64]),
-            // Rewritten by `spark_partition_id`: seed, partition, row in partition.
-            [seed, _, _] if seed.is_integer() || seed == &DataType::Null => {
+            [] if !self.partitioned => Ok(vec![]),
+            [seed] if !self.partitioned && (seed.is_integer() || seed == &DataType::Null) => {
+                Ok(vec![DataType::Int64])
+            }
+            [seed, _, _] if self.partitioned && (seed.is_integer() || seed == &DataType::Null) => {
                 Ok(vec![DataType::Int64, DataType::Int32, DataType::Int64])
             }
+            [_, _, ..] if !self.partitioned => plan_err!(
+                "[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `{}` requires [0, 1] parameters but the actual number is {}. Please, refer to 'https://spark.apache.org/docs/latest/sql-ref-functions.html' for a fix. SQLSTATE: 42605",
+                self.name,
+                arg_types.len()
+            ),
             _ => plan_err!("{} expects an optional INT or BIGINT seed", self.name),
         }
     }
@@ -57,7 +80,11 @@ impl ScalarUDFImpl for SparkRand {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        if let [ColumnarValue::Scalar(ScalarValue::Int64(seed)), partition, row] = args.args.as_slice() {
+        if self.partitioned {
+            let [ColumnarValue::Scalar(ScalarValue::Int64(seed)), partition, row] = args.args.as_slice()
+            else {
+                return exec_err!("{} seed must be a constant", self.name);
+            };
             return self.per_partition(seed.unwrap_or(0), partition, row, args.number_rows);
         }
         let seed = match args.args.as_slice() {
