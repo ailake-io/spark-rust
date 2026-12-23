@@ -18,7 +18,7 @@ use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{
     Accumulator, AggregateUDFImpl, EmitTo, GroupsAccumulator, Signature, TypeSignature, Volatility,
 };
-use std::collections::HashMap;
+use datafusion::common::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -55,6 +55,15 @@ impl Budget {
             STATE_BYTES.fetch_sub(self.0 - bytes, Ordering::Relaxed);
         }
         self.0 = bytes;
+        Ok(())
+    }
+
+    /// `set` once `bytes` outgrew the charge by 64 KiB: lets per-value loops
+    /// stop early without an atomic per value.
+    pub(crate) fn grow(&mut self, bytes: usize, name: &str) -> Result<()> {
+        if bytes > self.0.saturating_add(64 << 10) {
+            self.set(bytes, name)?;
+        }
         Ok(())
     }
 }
@@ -224,6 +233,7 @@ impl CollectAccumulator {
             ));
         }
         self.bytes = self.bytes.saturating_add(value.size());
+        self.budget.grow(self.bytes, "collect aggregate")?;
         self.values.push(value);
         Ok(())
     }

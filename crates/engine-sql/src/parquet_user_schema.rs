@@ -151,6 +151,168 @@ impl TableProvider for FailingScan {
     }
 }
 
+/// User-schema columns Spark reads by reinterpreting the stored value where
+/// a cast would convert it (`ParquetVectorUpdaterFactory`): narrower ints
+/// wrap, ints and dates swap as day counts, INT32/INT64 decimals give their
+/// unscaled value, FIXED_LEN_BYTE_ARRAY/BYTE_ARRAY decimals their bytes.
+/// Returns, per user field index, the file's Arrow type to read the column as
+/// and the expression input for [`reinterpret_udf`].
+pub fn reinterpretations(file: &std::path::Path, schema: &Schema) -> Vec<(usize, DataType, i32)> {
+    use DataType as D;
+    let Some(reader) = std::fs::File::open(file)
+        .ok()
+        .and_then(|file| SerializedFileReader::new(file).ok())
+    else {
+        return Vec::new();
+    };
+    let metadata = reader.metadata().file_metadata();
+    let descriptor = metadata.schema_descr_ptr();
+    let Ok(arrow) =
+        parquet::arrow::parquet_to_arrow_schema(&descriptor, metadata.key_value_metadata())
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (index, field) in schema.fields().iter().enumerate() {
+        let Some(column) = descriptor.columns().iter().find(|column| {
+            column.path().parts().len() == 1 && column.name().eq_ignore_ascii_case(field.name())
+        }) else {
+            continue;
+        };
+        let Some(file_field) = arrow.fields().iter().find(|f| f.name() == column.name()) else {
+            continue;
+        };
+        if !readable(column, field.data_type()) {
+            continue;
+        }
+        let source = file_field.data_type();
+        let target = field.data_type();
+        let width = |t: &DataType| match t {
+            D::Int8 => 1,
+            D::Int16 => 2,
+            D::Int32 | D::Date32 => 4,
+            _ => 8,
+        };
+        let numeric_target = matches!(target, D::Int8 | D::Int16 | D::Int32 | D::Int64 | D::Float64 | D::Date32);
+        let route = match (column.physical_type(), source) {
+            (PhysicalType::INT32, D::Int8 | D::Int16 | D::Int32) => {
+                matches!(target, D::Date32) || matches!(target, D::Int8 | D::Int16) && width(target) < width(source)
+            }
+            (PhysicalType::INT32, D::Date32) => matches!(target, D::Int8 | D::Int16 | D::Float64),
+            (PhysicalType::INT32 | PhysicalType::INT64, D::Decimal128(..)) => numeric_target,
+            (PhysicalType::FIXED_LEN_BYTE_ARRAY | PhysicalType::BYTE_ARRAY, D::Decimal128(..)) => {
+                matches!(target, D::Binary)
+            }
+            _ => false,
+        };
+        if route {
+            let bytes = if column.physical_type() == PhysicalType::FIXED_LEN_BYTE_ARRAY {
+                column.type_length()
+            } else {
+                0
+            };
+            out.push((index, source.clone(), bytes));
+        }
+    }
+    out
+}
+
+/// `spark_parquet_reinterpret(column)` as `target`; `bytes` is the
+/// FIXED_LEN_BYTE_ARRAY width of a decimal column (0: minimal bytes).
+pub fn reinterpret_udf(target: DataType, bytes: i32) -> datafusion::logical_expr::ScalarUDF {
+    datafusion::logical_expr::ScalarUDF::new_from_impl(Reinterpret {
+        target,
+        bytes,
+        signature: datafusion::logical_expr::Signature::any(1, datafusion::logical_expr::Volatility::Immutable),
+    })
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Reinterpret {
+    target: DataType,
+    bytes: i32,
+    signature: datafusion::logical_expr::Signature,
+}
+
+impl datafusion::logical_expr::ScalarUDFImpl for Reinterpret {
+    fn name(&self) -> &str {
+        "spark_parquet_reinterpret"
+    }
+
+    fn signature(&self) -> &datafusion::logical_expr::Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(self.target.clone())
+    }
+
+    fn invoke_with_args(
+        &self,
+        args: datafusion::logical_expr::ScalarFunctionArgs,
+    ) -> Result<datafusion::logical_expr::ColumnarValue> {
+        let array = args.args[0].to_array(args.number_rows)?;
+        reinterpret(&array, &self.target, self.bytes).map(datafusion::logical_expr::ColumnarValue::Array)
+    }
+}
+
+fn reinterpret(
+    array: &datafusion::arrow::array::ArrayRef,
+    target: &DataType,
+    bytes: i32,
+) -> Result<datafusion::arrow::array::ArrayRef> {
+    use datafusion::arrow::array::{AsArray, BinaryArray, PrimitiveArray};
+    use datafusion::arrow::datatypes as T;
+    let ints: PrimitiveArray<T::Int64Type> = match array.data_type() {
+        DataType::Decimal128(..) => {
+            let decimals = array.as_primitive::<T::Decimal128Type>();
+            if matches!(target, DataType::Binary) {
+                let binary: BinaryArray = decimals
+                    .iter()
+                    .map(|value| value.map(|value| unscaled_bytes(value, bytes)))
+                    .collect();
+                return Ok(Arc::new(binary));
+            }
+            decimals.unary(|value| value as i64)
+        }
+        _ => datafusion::arrow::compute::cast(array, &DataType::Int64)?
+            .as_primitive::<T::Int64Type>()
+            .clone(),
+    };
+    Ok(match target {
+        DataType::Int8 => Arc::new(ints.unary::<_, T::Int8Type>(|v| v as i8)),
+        DataType::Int16 => Arc::new(ints.unary::<_, T::Int16Type>(|v| v as i16)),
+        DataType::Int32 => Arc::new(ints.unary::<_, T::Int32Type>(|v| v as i32)),
+        DataType::Date32 => Arc::new(ints.unary::<_, T::Date32Type>(|v| v as i32)),
+        DataType::Float64 => Arc::new(ints.unary::<_, T::Float64Type>(|v| v as f64)),
+        DataType::Int64 => Arc::new(ints),
+        other => {
+            return Err(DataFusionError::Internal(format!(
+                "spark_parquet_reinterpret cannot produce {other}"
+            )))
+        }
+    })
+}
+
+/// Big-endian two's complement of `value`: `width` bytes, or the fewest that
+/// keep the sign when `width` is 0 (Parquet BYTE_ARRAY decimals).
+fn unscaled_bytes(value: i128, width: i32) -> Vec<u8> {
+    let all = value.to_be_bytes();
+    let start = if width > 0 {
+        16 - (width as usize).min(16)
+    } else {
+        let mut start = 0;
+        while start < 15
+            && ((all[start] == 0 && all[start + 1] & 0x80 == 0)
+                || (all[start] == 0xff && all[start + 1] & 0x80 != 0))
+        {
+            start += 1;
+        }
+        start
+    };
+    all[start..].to_vec()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,6 +352,25 @@ mod tests {
         assert!(check("d", DataType::Float32).is_some());
         assert_eq!(check("s", DataType::Binary), None);
         assert!(check("s", DataType::Int32).is_some());
+        let routes = |name: &str, data_type: DataType| {
+            reinterpretations(&file, &Schema::new(vec![Field::new(name, data_type, true)]))
+        };
+        assert_eq!(routes("i", DataType::Int16), vec![(0, DataType::Int32, 0)]);
+        assert_eq!(routes("i", DataType::Date32), vec![(0, DataType::Int32, 0)]);
+        assert!(routes("i", DataType::Int64).is_empty());
+        let wrapped = reinterpret(
+            &(Arc::new(datafusion::arrow::array::Int32Array::from(vec![300, 19000])) as _),
+            &DataType::Int8,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            wrapped.as_any().downcast_ref::<datafusion::arrow::array::Int8Array>().unwrap().values(),
+            &[44, 56]
+        );
+        assert_eq!(unscaled_bytes(1234567890125, 9), vec![0, 0, 0, 1, 0x1f, 0x71, 0xfb, 0x04, 0xcd]);
+        assert_eq!(unscaled_bytes(-1, 0), vec![0xff]);
+        assert_eq!(unscaled_bytes(128, 0), vec![0, 0x80]);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

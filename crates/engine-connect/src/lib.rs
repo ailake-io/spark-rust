@@ -9729,12 +9729,6 @@ impl ConnectSession {
                     )));
                 }
                 let schema = schema.map(parse_spark_schema).transpose()?;
-                let query = match file_selection::select_files(path, &lowered)
-                    .map_err(ConnectError::UnsupportedPlan)?
-                {
-                    None => self.sql.read_parquet_with_schema(path, schema.clone()).await?,
-                    Some(files) => self.read_selected_files("Parquet", files, schema.clone()).await?,
-                };
                 // Spark's first task reads the largest file.
                 let largest = schema.as_ref().and_then(|_| {
                     file_selection::list_files(path, &lowered)
@@ -9747,9 +9741,42 @@ impl ConnectSession {
                         .rev()
                         .max_by_key(|(size, _)| *size)
                 });
-                let mismatch = schema.as_ref().zip(largest).and_then(|(schema, (_, file))| {
-                    engine_sql::parquet_user_schema::mismatch(&file, schema)
+                let mismatch = schema.as_ref().zip(largest.as_ref()).and_then(|(schema, (_, file))| {
+                    engine_sql::parquet_user_schema::mismatch(file, schema)
                 });
+                // Columns Spark reinterprets are read as the file stores them.
+                // ponytail: decided on the largest file; per-file types would
+                // need a per-file scan.
+                let reinterpret = match (&schema, &largest, &mismatch) {
+                    (Some(schema), Some((_, file)), None) => {
+                        engine_sql::parquet_user_schema::reinterpretations(file, schema)
+                    }
+                    _ => Vec::new(),
+                };
+                let read_schema = schema.as_ref().map(|schema| {
+                    let mut fields = schema.fields().to_vec();
+                    for (index, file_type, _) in &reinterpret {
+                        fields[*index] = Arc::new(fields[*index].as_ref().clone().with_data_type(file_type.clone()));
+                    }
+                    Arc::new(datafusion::arrow::datatypes::Schema::new_with_metadata(fields, schema.metadata().clone()))
+                });
+                let mut query = match file_selection::select_files(path, &lowered)
+                    .map_err(ConnectError::UnsupportedPlan)?
+                {
+                    None => self.sql.read_parquet_with_schema(path, read_schema).await?,
+                    Some(files) => self.read_selected_files("Parquet", files, read_schema).await?,
+                };
+                if let (Some(schema), false) = (&schema, reinterpret.is_empty()) {
+                    let columns = reinterpret
+                        .iter()
+                        .map(|(index, _, bytes)| {
+                            let field = schema.field(*index);
+                            let udf = engine_sql::parquet_user_schema::reinterpret_udf(field.data_type().clone(), *bytes);
+                            (field.name().clone(), udf.call(vec![datafusion::prelude::ident(field.name())]))
+                        })
+                        .collect();
+                    query = query.with_columns(columns)?;
+                }
                 match mismatch {
                     Some(message) => self
                         .sql

@@ -122,6 +122,7 @@ impl ListaggAccumulator {
             .saturating_add(value.len())
             .saturating_add(std::mem::size_of::<(String, Vec<ScalarValue>)>())
             .saturating_add(keys.iter().map(ScalarValue::size).sum::<usize>());
+        self.budget.grow(self.bytes, "listagg")?;
         self.entries.push((value, keys));
         Ok(())
     }
