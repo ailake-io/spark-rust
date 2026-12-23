@@ -362,6 +362,9 @@ pub struct ConnectSession {
     /// Temp views over a plain local file read: `(format, path)`, so SQL's
     /// `input_file_name()` reads their files (see `catalog_tables_as_files`).
     file_views: Arc<std::sync::Mutex<HashMap<String, (String, String)>>>,
+    /// Other temp views over a local file read (options, CSV, …): their
+    /// relation, read file by file when SQL uses `input_file_name()`.
+    file_view_relations: Arc<std::sync::Mutex<HashMap<String, proto::Relation>>>,
     /// `CREATE TEMPORARY FUNCTION`: lower-case name → class name.
     temp_functions: Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
     /// Python UDTFs registered by name through Spark Connect.
@@ -776,6 +779,7 @@ impl ConnectSession {
             current_database: Arc::new(std::sync::Mutex::new(catalog::DEFAULT_DATABASE.to_owned())),
             temp_views: Arc::default(),
             file_views: Arc::default(),
+            file_view_relations: Arc::default(),
             temp_functions: Arc::default(),
             registered_udtf: Arc::default(),
             python_udf_names: Arc::default(),
@@ -803,6 +807,7 @@ impl ConnectSession {
             current_database: Arc::new(std::sync::Mutex::new(catalog::DEFAULT_DATABASE.to_owned())),
             temp_views: Arc::default(),
             file_views: Arc::default(),
+            file_view_relations: Arc::default(),
             temp_functions: Arc::default(),
             registered_udtf: Arc::default(),
             python_udf_names: Arc::default(),
@@ -2050,8 +2055,15 @@ impl ConnectSession {
                     self.sql
                         .register_view(&view.name, &query, view.replace)
                         .map_err(ConnectError::Sql)?;
+                    let plain = plain_file_read(input);
+                    if let Ok(mut views) = self.file_view_relations.lock() {
+                        match plain.is_none() && input_file::reads_files(input) {
+                            true => views.insert(key.clone(), input.clone()),
+                            false => views.remove(&key),
+                        };
+                    }
                     if let Ok(mut views) = self.file_views.lock() {
-                        match plain_file_read(input) {
+                        match plain {
                             Some(source) => views.insert(key.clone(), source),
                             None => views.remove(&key),
                         };
@@ -4069,7 +4081,7 @@ impl ConnectSession {
         if self.restricted && !restricted_sql_ok(query) {
             return Err(restricted_error("this SQL statement"));
         }
-        let file_tables = self.catalog_tables_as_files(query);
+        let file_tables = self.catalog_tables_as_files(query).await?;
         let query = file_tables.as_deref().unwrap_or(query);
         if let Some(view) = parse_temp_view_sql(query) {
             if view.if_not_exists
@@ -5894,6 +5906,52 @@ impl ConnectSession {
         &self,
         table: &catalog::CatalogTable,
     ) -> Result<NativeQuery, ConnectError> {
+        self.read_catalog_table_with(table, false).await
+    }
+
+    /// One local directory of a catalog table: read whole, or (`tag`)
+    /// file by file with the input-file columns `input_file_name()` reads.
+    async fn read_table_directory(
+        &self,
+        provider: &str,
+        directory: &std::path::Path,
+        options: &HashMap<String, String>,
+        schema: Option<&str>,
+        tag: bool,
+    ) -> Result<Option<NativeQuery>, ConnectError> {
+        if !tag {
+            return Ok(Some(
+                self.read_data_source(provider, &directory.to_string_lossy(), options, schema).await?,
+            ));
+        }
+        let mut files = std::fs::read_dir(directory)
+            .map_err(|error| ConnectError::UnsupportedPlan(format!("{}: {error}", directory.display())))?
+            .flatten()
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                !name.starts_with('_') && !name.starts_with('.') && entry.path().is_file()
+            })
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>();
+        files.sort();
+        let mut result: Option<NativeQuery> = None;
+        for file in files {
+            let read = self.read_data_source(provider, &file.to_string_lossy(), options, schema).await?;
+            let read = engine_sql::spark_input_file::tag_input_file(read, &file)?;
+            result = Some(match result {
+                None => read,
+                Some(previous) => previous.union(&read)?,
+            });
+        }
+        Ok(result)
+    }
+
+    async fn read_catalog_table_with(
+        &self,
+        table: &catalog::CatalogTable,
+        tag: bool,
+    ) -> Result<NativeQuery, ConnectError> {
         use datafusion::arrow::datatypes::Fields;
         use datafusion::common::ScalarValue;
         use datafusion::prelude::{cast, lit};
@@ -5942,14 +6000,9 @@ impl ConnectSession {
             }
         } else if table.partition_columns.is_empty() {
             if catalog::has_data_files(&table.location) {
-                parts.push(
-                    self.read_data_source(
-                        &table.provider,
-                        &table.location.to_string_lossy(),
-                        &options,
-                        explicit_schema,
-                    )
-                    .await?,
+                parts.extend(
+                    self.read_table_directory(&table.provider, &table.location, &options, explicit_schema, tag)
+                        .await?,
                 );
             }
         } else {
@@ -5959,14 +6012,12 @@ impl ConnectSession {
                 if !catalog::has_data_files(&leaf) {
                     continue;
                 }
-                let query = self
-                    .read_data_source(
-                        &table.provider,
-                        &leaf.to_string_lossy(),
-                        &options,
-                        explicit_schema,
-                    )
-                    .await?;
+                let Some(query) = self
+                    .read_table_directory(&table.provider, &leaf, &options, explicit_schema, tag)
+                    .await?
+                else {
+                    continue;
+                };
                 let mut columns = Vec::new();
                 for (column, value) in table.partition_columns.iter().zip(values) {
                     let field = schema.field_with_name(column)?;
@@ -6147,18 +6198,141 @@ impl ConnectSession {
     /// `input_file_name()` / `_metadata` over a catalog table or temp view
     /// of local files read with default options: read as its file table
     /// (engine-sql tags each file).
-    fn catalog_tables_as_files(&self, query: &str) -> Option<String> {
-        let current = self.current_database().ok()?;
-        let temp_views = self.temp_views.lock().ok()?.clone();
-        // A view hides `_metadata` in Spark; only `input_file_*()` reads through.
-        let file_views = match query.to_ascii_lowercase().contains("_metadata") {
-            true => HashMap::new(),
-            false => self.file_views.lock().ok()?.clone(),
+    async fn catalog_tables_as_files(&self, query: &str) -> Result<Option<String>, ConnectError> {
+        if !engine_sql::spark_input_file::mentions_file_expressions(query) {
+            return Ok(None);
+        }
+        // Local file tables the file-table read cannot take (CSV, options,
+        // partitions, buckets) read file by file into a tagged view.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static TAGGED_TABLE: AtomicUsize = AtomicUsize::new(0);
+        let mut views = HashMap::new();
+        let referenced = std::sync::Mutex::new(Vec::new());
+        let _ = self.catalog_tables_as_files_with(query, &HashMap::new(), |source| {
+            if let Ok(mut referenced) = referenced.lock() {
+                referenced.push(source);
+            }
+        });
+        let referenced = referenced.into_inner().unwrap_or_default();
+        for source in referenced {
+            let key = match &source {
+                Ok(table) => (table.database.clone(), table.name.clone()),
+                Err(view) => (String::new(), view.clone()),
+            };
+            if views.contains_key(&key) {
+                continue;
+            }
+            let read = match source {
+                Ok(table) => self.read_catalog_table_with(&table, true).await?,
+                Err(view) => {
+                    let Some(relation) = self
+                        .file_view_relations
+                        .lock()
+                        .ok()
+                        .and_then(|views| views.get(&view).cloned())
+                    else {
+                        continue;
+                    };
+                    match self.tagged_view_read(relation).await? {
+                        Some(read) => read,
+                        None => continue,
+                    }
+                }
+            };
+            let view = format!("__spark_tagged_table_{}", TAGGED_TABLE.fetch_add(1, Ordering::Relaxed));
+            self.sql.register_view(&view, &read, true)?;
+            views.insert(key, view);
+        }
+        self.catalog_tables_as_files_with(query, &views, |_| {})
+    }
+
+    /// A temp view's relation read file by file with the input-file
+    /// columns (a view hides `_metadata`, so only `input_file_*()`).
+    async fn tagged_view_read(&self, relation: proto::Relation) -> Result<Option<NativeQuery>, ConnectError> {
+        use proto::expression::ExprType;
+        let expression = |expr_type| proto::Expression { common: None, expr_type: Some(expr_type) };
+        let call = |name: &str, column: &str| {
+            expression(ExprType::Alias(Box::new(proto::expression::Alias {
+                expr: Some(Box::new(expression(ExprType::UnresolvedFunction(
+                    proto::expression::UnresolvedFunction { function_name: name.into(), ..Default::default() },
+                )))),
+                name: vec![column.into()],
+                metadata: None,
+            })))
         };
+        let projected = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Project(Box::new(proto::Project {
+                input: Some(Box::new(relation)),
+                expressions: vec![
+                    expression(ExprType::UnresolvedStar(proto::expression::UnresolvedStar {
+                        unparsed_target: None,
+                        plan_id: None,
+                    })),
+                    call("input_file_name", "__spark_view_file"),
+                    call("input_file_block_start", "__spark_view_start"),
+                    call("input_file_block_length", "__spark_view_length"),
+                ],
+            }))),
+        };
+        let Some(rewritten) = input_file::rewrite(self, &projected).await? else {
+            return Ok(None);
+        };
+        // The rewrite keeps its own tag columns out of the output: the
+        // view's carry the names SQL's rewrite reads.
+        let mut read = Box::pin(self.plan_relation(&rewritten)).await?;
+        for (from, to) in [
+            ("__spark_view_file", engine_sql::spark_input_file::FILE),
+            ("__spark_view_start", engine_sql::spark_input_file::START),
+            ("__spark_view_length", engine_sql::spark_input_file::LENGTH),
+        ] {
+            read = read.with_column_renamed(from, to)?;
+        }
+        // A view hides `_metadata`; `*` still leaves its column out.
+        let read = read.with_column(
+            engine_sql::spark_input_file::METADATA,
+            datafusion::prelude::lit(datafusion::common::ScalarValue::Null),
+        )?;
+        Ok(Some(read))
+    }
+
+    /// [`Self::catalog_tables_as_files`] with the tagged `views` built so
+    /// far; `other` sees each local file table that needs one.
+    fn catalog_tables_as_files_with(
+        &self,
+        query: &str,
+        views: &HashMap<(String, String), String>,
+        other: impl Fn(Result<catalog::CatalogTable, String>),
+    ) -> Result<Option<String>, ConnectError> {
+        let Some(current) = self.current_database().ok() else {
+            return Ok(None);
+        };
+        let temp_views = self.temp_views.lock().map(|views| views.clone()).unwrap_or_default();
+        // A view hides `_metadata` in Spark; only `input_file_*()` reads through.
+        let metadata = query.to_ascii_lowercase().contains("_metadata");
+        let file_views = match metadata {
+            true => HashMap::new(),
+            false => self.file_views.lock().map(|views| views.clone()).unwrap_or_default(),
+        };
+        let relation_views = self
+            .file_view_relations
+            .lock()
+            .map(|views| views.keys().cloned().collect::<std::collections::HashSet<_>>())
+            .unwrap_or_default();
         engine_sql::spark_input_file::read_tables_as_files(query, |parts| {
             let (database, name) = match parts {
                 [name] if temp_views.contains(&name.to_lowercase()) => {
-                    return file_views.get(&name.to_lowercase()).cloned();
+                    let key = name.to_lowercase();
+                    if let Some(plain) = file_views.get(&key) {
+                        return Some(plain.clone());
+                    }
+                    if let Some(view) = views.get(&(String::new(), key.clone())) {
+                        return Some((String::new(), view.clone()));
+                    }
+                    if !metadata && relation_views.contains(&key) {
+                        other(Err(key));
+                    }
+                    return None;
                 }
                 [name] => (current.clone(), name),
                 [database, name] => (database.clone(), name),
@@ -6178,8 +6352,21 @@ impl ConnectSession {
                 && table.options.keys().all(|key| key.eq_ignore_ascii_case("path"))
                 && !catalog::is_remote(&table.location)
                 && table.location.exists();
-            plain.then(|| (format, table.location.to_string_lossy().into_owned()))
+            if plain {
+                return Some((format, table.location.to_string_lossy().into_owned()));
+            }
+            if let Some(view) = views.get(&(table.database.clone(), table.name.clone())) {
+                return Some((String::new(), view.clone()));
+            }
+            let local_files = matches!(format.as_str(), "json" | "parquet" | "orc" | "text" | "csv" | "avro" | "xml")
+                && !catalog::is_remote(&table.location)
+                && table.location.exists();
+            if local_files {
+                other(Ok(table));
+            }
+            None
         })
+        .map_err(ConnectError::Sql)
     }
 
     fn catalog_table(
@@ -9253,8 +9440,12 @@ impl ConnectSession {
                     let compressed =
                         files.iter().any(|file| engine_sql::compressed_text_file(&file.path));
                     if bytes <= NATIVE_JSON_MAX_BYTES && !compressed {
-                        let json_options = json_source::JsonOptions::parse(&options)
+                        let mut json_options = json_source::JsonOptions::parse(&options)
                             .map_err(ConnectError::UnsupportedPlan)?;
+                        json_options.case_sensitive = self
+                            .sql
+                            .get_spark_config("spark.sql.caseSensitive")
+                            .is_some_and(|value| value.eq_ignore_ascii_case("true"));
                         let schema = schema.map(parse_spark_schema).transpose()?;
                         let time_zone = self
                             .sql
@@ -9380,7 +9571,7 @@ impl ConnectSession {
                 let unsupported = options
                     .keys()
                     .filter(|key| {
-                        key.as_str() != "mergeschema"
+                        !matches!(key.as_str(), "mergeschema" | "compression" | "codec")
                             && !file_selection::FILE_SELECTION_OPTIONS.contains(&key.as_str())
                     })
                     .cloned()
@@ -9469,7 +9660,7 @@ impl ConnectSession {
                 let line_sep = options.get("linesep").copied().filter(|_| !wholetext);
                 let unsupported = options
                     .keys()
-                    .filter(|key| !matches!(key.as_str(), "wholetext" | "linesep"))
+                    .filter(|key| !matches!(key.as_str(), "wholetext" | "linesep" | "compression" | "codec"))
                     .cloned()
                     .collect::<Vec<_>>();
                 if !unsupported.is_empty() {
@@ -16777,6 +16968,8 @@ fn without_foreign_options<'a>(
     };
     options
         .iter()
+        // Write-only options (a table keeps its writer's) do nothing on read.
+        .filter(|(key, _)| !matches!(key.to_ascii_lowercase().as_str(), "compression" | "codec"))
         .filter(|(key, _)| {
             (format == "json" && key.as_str() == "inferschema")
                 || !foreign

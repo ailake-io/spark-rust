@@ -3521,7 +3521,10 @@ fn with_error_position(status: Status, sql: Option<&str>) -> Status {
             lower
                 .match_indices(&needle)
                 .find(|(at, _)| {
-                    boundary(lower[..*at].chars().next_back())
+                    let previous = lower[..*at].chars().next_back();
+                    // A bare name is not the field of a qualified one (`t.k`).
+                    boundary(previous)
+                        && (needle.contains('.') || previous != Some('.'))
                         && boundary(lower[at + needle.len()..].chars().next())
                 })
                 .map(|(at, _)| {

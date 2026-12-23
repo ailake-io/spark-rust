@@ -11715,7 +11715,7 @@ pub fn user_error_message(error: &DataFusionError) -> String {
         }
         if candidates.is_empty() {
             return format!(
-                "[UNRESOLVED_COLUMN.WITHOUT_SUGGESTION] A column, variable, or function parameter with name {shown} cannot be resolved. SQLSTATE: 42703"
+                "[UNRESOLVED_COLUMN.WITHOUT_SUGGESTION] A column, variable, or function parameter with name {shown} cannot be resolved.  SQLSTATE: 42703"
             );
         }
         let plain = |s: &str| s.replace('`', "");
@@ -11734,7 +11734,7 @@ pub fn user_error_message(error: &DataFusionError) -> String {
     if let Some(name) = between(&text, "No field named ", ".") {
         let name = name.trim_matches('"');
         return format!(
-            "[UNRESOLVED_COLUMN.WITHOUT_SUGGESTION] A column, variable, or function parameter with name `{name}` cannot be resolved. SQLSTATE: 42703"
+            "[UNRESOLVED_COLUMN.WITHOUT_SUGGESTION] A column, variable, or function parameter with name `{name}` cannot be resolved.  SQLSTATE: 42703"
         );
     }
     // `/` and `div` raise DIVIDE_BY_ZERO themselves; Arrow's error is `%`/pmod.

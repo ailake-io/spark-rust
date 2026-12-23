@@ -186,6 +186,11 @@ fn file_read(relation: &mut proto::Relation) -> Option<&mut proto::read::DataSou
     file_read(chain_input(relation)?)
 }
 
+/// Whether `relation` reads local files (a `DataSource` read) anywhere.
+pub(crate) fn reads_files(relation: &proto::Relation) -> bool {
+    file_reads(relation) > 0
+}
+
 fn file_reads(relation: &proto::Relation) -> usize {
     let own = matches!(
         &relation.rel_type,

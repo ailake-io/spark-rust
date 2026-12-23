@@ -28,6 +28,9 @@ pub(crate) struct JsonOptions {
     primitives_as_string: bool,
     prefers_decimal: bool,
     drop_all_null: bool,
+    /// `spark.sql.caseSensitive`: off, names differing only in case across
+    /// records are one field.
+    pub(crate) case_sensitive: bool,
 }
 
 fn flag(options: &HashMap<String, &str>, key: &str) -> Result<bool, String> {
@@ -73,6 +76,7 @@ impl JsonOptions {
             primitives_as_string: flag(options, "primitivesasstring")?,
             prefers_decimal: flag(options, "prefersdecimal")?,
             drop_all_null: flag(options, "dropfieldifallnull")?,
+            case_sensitive: false,
         })
     }
 }
@@ -289,7 +293,7 @@ fn infer_lines(text: &str, options: &JsonOptions) -> (T, bool, Option<String>) {
             // Arrays and the rest: the record path decides.
             for record in records(line, false) {
                 match record {
-                    Record::Row(row) => inferred = merge(inferred, infer_object(&row, options)),
+                    Record::Row(row) => inferred = merge_records(inferred, infer_object(&row, options), options),
                     Record::Corrupt(_) => corrupt = true,
                 }
             }
@@ -300,7 +304,7 @@ fn infer_lines(text: &str, options: &JsonOptions) -> (T, bool, Option<String>) {
             .deserialize(&mut deserializer)
             .and_then(|t| deserializer.end().map(|()| t))
         {
-            Ok(t @ T::Obj(_)) => inferred = merge(inferred, t),
+            Ok(t @ T::Obj(_)) => inferred = merge_records(inferred, t, options),
             _ => corrupt = true,
         }
     }
@@ -352,6 +356,75 @@ fn merge(a: T, b: T) -> T {
             T::Obj(a)
         }
         _ => T::Str,
+    }
+}
+
+/// The types of two records merged; case-insensitively (Spark's default)
+/// a name spelled otherwise joins the field seen first when the types
+/// combine without falling back to string, else both stay and
+/// [`case_duplicate`] fails the read.
+fn merge_records(a: T, b: T, options: &JsonOptions) -> T {
+    if options.case_sensitive {
+        return merge(a, b);
+    }
+    fn tight(a: &T, b: &T) -> Option<T> {
+        Some(match (a, b) {
+            (a, b) if a == b => a.clone(),
+            (T::Null, other) | (other, T::Null) => other.clone(),
+            (T::Long | T::Double | T::Decimal(..), T::Long | T::Double | T::Decimal(..)) => {
+                merge(a.clone(), b.clone())
+            }
+            (T::Arr(a), T::Arr(b)) => T::Arr(Box::new(tight(a, b)?)),
+            (T::Obj(a), T::Obj(b)) if a.len() == b.len() => {
+                let mut merged = a.clone();
+                for (key, value) in b {
+                    let (name, existing) = a.iter().find(|(name, _)| name.eq_ignore_ascii_case(key))?;
+                    merged.insert(name.clone(), tight(existing, value)?);
+                }
+                T::Obj(merged)
+            }
+            _ => return None,
+        })
+    }
+    fn fold(a: T, b: T) -> T {
+        match (a, b) {
+            (T::Obj(mut a), T::Obj(b)) => {
+                for (key, value) in b {
+                    if let Some(existing) = a.remove(&key) {
+                        a.insert(key, fold(existing, value));
+                        continue;
+                    }
+                    let other = a.keys().find(|name| name.eq_ignore_ascii_case(&key)).cloned();
+                    match other.and_then(|name| tight(&a[&name], &value).map(|t| (name, t))) {
+                        Some((name, t)) => {
+                            a.insert(name, t);
+                        }
+                        None => {
+                            a.insert(key, value);
+                        }
+                    }
+                }
+                T::Obj(a)
+            }
+            (T::Arr(a), T::Arr(b)) => T::Arr(Box::new(fold(*a, *b))),
+            (a, b) => merge(a, b),
+        }
+    }
+    fold(a, b)
+}
+
+/// A field name (lower-case) kept twice in `t` only by its case.
+fn case_duplicate(t: &T) -> Option<String> {
+    match t {
+        T::Obj(fields) => {
+            let mut seen = std::collections::HashSet::new();
+            fields
+                .keys()
+                .find_map(|name| (!seen.insert(name.to_lowercase())).then(|| name.to_lowercase()))
+                .or_else(|| fields.values().find_map(case_duplicate))
+        }
+        T::Arr(item) => case_duplicate(item),
+        _ => None,
     }
 }
 
@@ -550,7 +623,7 @@ pub(crate) fn read_json(
             first_repeated = first_repeated.or(repeated);
             rows.push((index, text));
             any_corrupt |= corrupt;
-            file_types = merge(file_types, inferred);
+            file_types = merge_records(file_types, inferred, options);
         }
     }
     let user_schema = schema.is_some();
@@ -567,7 +640,10 @@ pub(crate) fn read_json(
             if any_corrupt && options.mode == Mode::FailFast {
                 return Err(malformed_inference_error());
             }
-            // A key repeated in one object (ignoring case).
+            // A key repeated in one object (ignoring case), or across
+            // records with types that do not combine.
+            let first_repeated = first_repeated
+                .or_else(|| (!options.case_sensitive).then(|| case_duplicate(&file_types)).flatten());
             if let Some(name) = first_repeated {
                 return Err(format!(
                     "[COLUMN_ALREADY_EXISTS] The column `{name}` already exists. Choose another name or rename the existing column. SQLSTATE: 42711"
@@ -746,11 +822,24 @@ mod tests {
                 Record::Row(row) => Some(infer_object(row, &options)),
                 Record::Corrupt(_) => None,
             })
-            .fold(T::Obj(BTreeMap::new()), merge);
+            .fold(T::Obj(BTreeMap::new()), |a, b| merge_records(a, b, &options));
         assert!(inferred == by_value);
         assert!(corrupt);
         assert_eq!(repeated.as_deref(), Some("x"));
         assert!(fits(&inferred, &arrow_type(&inferred, false).unwrap()));
+    }
+
+    #[test]
+    fn merges_names_differing_in_case_like_spark() {
+        let options = options(&[]);
+        let infer = |text: &str| infer_lines(text, &options).0;
+        // The name seen first wins when the types combine tightly.
+        let T::Obj(fields) = infer("{\"Ab\":1}\n{\"aB\":2.5}\n") else { panic!() };
+        assert_eq!(fields.keys().collect::<Vec<_>>(), ["Ab"]);
+        assert!(fields["Ab"] == T::Double);
+        // A string or a different struct keeps both: the read fails.
+        assert_eq!(case_duplicate(&infer("{\"a\":1}\n{\"A\":\"s\"}\n")).as_deref(), Some("a"));
+        assert_eq!(case_duplicate(&infer("{\"b\":{\"x\":1}}\n{\"B\":{\"y\":1}}\n")).as_deref(), Some("b"));
     }
 
     fn options(pairs: &[(&str, &'static str)]) -> JsonOptions {

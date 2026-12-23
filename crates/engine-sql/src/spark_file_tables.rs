@@ -394,25 +394,50 @@ async fn read_tagged(
     } else {
         crate::spark_input_files(root).into_iter().collect()
     };
-    if files.is_empty()
-        || files.iter().any(|file| {
-            file.strip_prefix(root)
-                .is_ok_and(|relative| relative.to_string_lossy().contains('='))
-        })
-    {
+    if files.is_empty() {
         return Ok(None);
     }
     files.sort();
     let schema = std::sync::Arc::new(whole.arrow_schema().as_ref().clone());
+    // `k=v` directories: the whole read's partition columns, per file.
+    let partitions = |file: &std::path::Path| -> Option<Vec<(String, Option<String>)>> {
+        let relative = file.strip_prefix(root).ok()?.parent()?;
+        relative
+            .components()
+            .map(|part| {
+                let part = part.as_os_str().to_string_lossy();
+                let (key, value) = part.split_once('=')?;
+                let value = crate::spark_percent_decode(value);
+                Some((key.to_owned(), (value != "__HIVE_DEFAULT_PARTITION__").then_some(value)))
+            })
+            .collect()
+    };
+    if files.iter().any(|file| partitions(file).is_none()) {
+        return Ok(None);
+    }
+    // Partition values come from the path, not the file.
+    let file_schema = std::sync::Arc::new(datafusion::arrow::datatypes::Schema::new(
+        schema
+            .fields()
+            .iter()
+            .filter(|field| {
+                !partitions(&files[0])
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|(key, _)| key.eq_ignore_ascii_case(field.name()))
+            })
+            .cloned()
+            .collect::<Vec<_>>(),
+    ));
     let mut reads = Vec::with_capacity(files.len());
     for file in &files {
         let name = file.to_string_lossy();
         let read = match format {
-            "json" => session.read_json_with_settings(&name, Some(schema.clone()), false, false).await?,
+            "json" => session.read_json_with_settings(&name, Some(file_schema.clone()), false, false).await?,
             "csv" => {
                 session
                     .read_csv_with_settings(
-                        &name, Some(schema.clone()), false, b',', b'"', Some(b'\\'), None, None, false,
+                        &name, Some(file_schema.clone()), false, b',', b'"', Some(b'\\'), None, None, false,
                         false, None,
                     )
                     .await?
@@ -423,6 +448,19 @@ async fn read_tagged(
             "avro" => session.read_avro(&name).await?,
             _ => return Ok(None),
         };
+        let mut read = read;
+        for (key, value) in partitions(file).unwrap_or_default() {
+            let Some(field) = schema.fields().iter().find(|field| field.name().eq_ignore_ascii_case(&key)) else {
+                continue;
+            };
+            let value = datafusion::prelude::cast(
+                datafusion::prelude::lit(datafusion::common::ScalarValue::Utf8(value)),
+                field.data_type().clone(),
+            );
+            read = read.with_column(field.name(), value)?;
+        }
+        let names = schema.fields().iter().map(|field| field.name().as_str()).collect::<Vec<_>>();
+        let read = crate::NativeQuery(read.0.select_columns(&names)?);
         reads.push(if tag { crate::spark_input_file::tag_input_file(read, file)? } else { read });
     }
     // Balanced UNION ALL: no deep plan for many files.

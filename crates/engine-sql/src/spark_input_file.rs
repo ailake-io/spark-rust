@@ -72,6 +72,12 @@ pub fn tag_input_file(query: NativeQuery, path: &std::path::Path) -> Result<Nati
 }
 
 /// Whether SQL text may use the file expressions.
+/// Whether SQL text may use the file expressions (`input_file_*()`,
+/// `_metadata`).
+pub fn mentions_file_expressions(sql: &str) -> bool {
+    mentions(sql)
+}
+
 pub(crate) fn mentions(sql: &str) -> bool {
     let lower = sql.to_ascii_lowercase();
     lower.contains("input_file_") || lower.contains("_metadata")
@@ -162,17 +168,18 @@ fn hide(options: &mut WildcardAdditionalOptions) {
 
 /// A query that uses the file expressions with each table `resolve` maps to
 /// `(format, path)` read as the file table `format.\`path\`` (keeping the
-/// table name as alias), so the expressions see its files. `None` when
-/// nothing changes.
+/// table name as alias), so the expressions see its files; an empty format
+/// names a view that already carries the input-file columns (see
+/// [`tag_input_file`]). `None` when nothing changes.
 pub fn read_tables_as_files(
     sql: &str,
     resolve: impl Fn(&[String]) -> Option<(String, String)>,
-) -> Option<String> {
+) -> Result<Option<String>> {
     if !mentions(sql) {
-        return None;
+        return Ok(None);
     }
     // CTE names shadow tables.
-    struct Tables<F>(F, bool, Vec<String>);
+    struct Tables<F>(F, usize, Vec<String>, Vec<String>);
     impl<F: Fn(&[String]) -> Option<(String, String)>> VisitorMut for Tables<F> {
         type Break = ();
         fn pre_visit_query(&mut self, query: &mut sqlparser::ast::Query) -> ControlFlow<()> {
@@ -195,6 +202,20 @@ pub fn read_tables_as_files(
                     return ControlFlow::Continue(());
                 }
                 if let Some((format, path)) = (self.0)(&parts) {
+                    if format.is_empty() {
+                        if alias.is_none() {
+                            *alias = Some(sqlparser::ast::TableAlias {
+                                explicit: true,
+                                name: Ident::new(parts.last().cloned().unwrap_or_default()),
+                                columns: Vec::new(),
+                                at: None,
+                            });
+                        }
+                        *name = sqlparser::ast::ObjectName::from(vec![Ident::new(path.clone())]);
+                        self.3.push(path);
+                        self.1 += 1;
+                        return ControlFlow::Continue(());
+                    }
                     if alias.is_none() {
                         *alias = Some(sqlparser::ast::TableAlias {
                             explicit: true,
@@ -207,20 +228,26 @@ pub fn read_tables_as_files(
                         Ident::new(format),
                         Ident::with_quote('`', path),
                     ]);
-                    self.1 = true;
+                    self.1 += 1;
                 }
             }
             ControlFlow::Continue(())
         }
     }
-    let mut statements =
-        sqlparser::parser::Parser::parse_sql(&crate::spark_dialect::SparkDialect, sql).ok()?;
+    let Ok(mut statements) =
+        sqlparser::parser::Parser::parse_sql(&crate::spark_dialect::SparkDialect, sql)
+    else {
+        return Ok(None);
+    };
     if statements.len() != 1 || !matches!(statements[0], Statement::Query(_)) {
-        return None;
+        return Ok(None);
     }
-    let mut tables = Tables(resolve, false, Vec::new());
+    let mut tables = Tables(resolve, 0, Vec::new(), Vec::new());
     let _ = statements[0].visit(&mut tables);
-    tables.1.then(|| statements[0].to_string())
+    if !tables.3.is_empty() && rewrite_statements(&mut statements, &tables.3) && tables.1 > 1 {
+        return Err(multi_sources_error(sql));
+    }
+    Ok((tables.1 > 0).then(|| statements[0].to_string()))
 }
 
 /// Spark's error for `input_file_name()` over more than one source.
@@ -247,10 +274,10 @@ mod tests {
     #[test]
     fn reads_tables_as_files_except_ctes() {
         let resolve = |parts: &[String]| (parts == ["t"]).then(|| ("json".into(), "/d/a`b".into()));
-        let sql = read_tables_as_files("SELECT input_file_name() FROM t", resolve).unwrap();
+        let sql = read_tables_as_files("SELECT input_file_name() FROM t", resolve).unwrap().unwrap();
         assert_eq!(sql, "SELECT input_file_name() FROM json.`/d/a``b` AS t");
-        assert!(read_tables_as_files("WITH t AS (SELECT 1) SELECT input_file_name() FROM t", resolve).is_none());
-        assert!(read_tables_as_files("SELECT * FROM t", resolve).is_none());
+        assert!(read_tables_as_files("WITH t AS (SELECT 1) SELECT input_file_name() FROM t", resolve).unwrap().is_none());
+        assert!(read_tables_as_files("SELECT * FROM t", resolve).unwrap().is_none());
     }
 
     #[test]
