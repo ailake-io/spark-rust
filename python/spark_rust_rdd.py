@@ -1040,6 +1040,36 @@ class RDD:
                 out.append(value)
         return out
 
+    def collectWithJobGroup(self, groupId, description, interruptOnCancel=False):
+        import warnings
+
+        warnings.warn(
+            "Deprecated in 3.1, Use pyspark.InheritableThread with the pinned thread mode enabled.",
+            FutureWarning,
+        )
+        self.context.setJobGroup(groupId, description, interruptOnCancel)
+        return self.collect()
+
+    def getResourceProfile(self):
+        return getattr(self, "_resource_profile", None)
+
+    def withResources(self, profile):
+        # Spark records the profile, then its local scheduler refuses
+        # stage-level scheduling; this server runs as Spark local mode.
+        self.has_resource_profile = True
+        self._resource_profile = profile
+        if profile.executorResources:
+            message = (
+                "ResourceProfiles are only supported on YARN and Kubernetes and Standalone "
+                "with dynamic allocation enabled."
+            )
+        else:
+            message = (
+                "TaskResourceProfiles are only supported for Standalone, Yarn and Kubernetes "
+                "cluster for now when dynamic allocation is disabled."
+            )
+        raise RuntimeError(f"org.apache.spark.SparkException: {message}")
+
     def toLocalIterator(self, prefetchPartitions=False):
         return iter(self.collect())
 
