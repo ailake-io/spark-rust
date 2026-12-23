@@ -14,10 +14,7 @@ use proto::expression::literal::LiteralType;
 use proto::expression::ExprType;
 use proto::relation::RelType;
 
-const FILE: &str = "__spark_rust_input_file";
-const START: &str = "__spark_rust_input_block_start";
-const LENGTH: &str = "__spark_rust_input_block_length";
-const METADATA: &str = "__spark_rust_file_metadata";
+use engine_sql::spark_input_file::{FILE, LENGTH, METADATA, START, uri_path};
 const FILE_FORMATS: &[&str] = &["json", "csv", "parquet", "orc", "text", "avro", "xml"];
 
 /// The hidden column replacing `expression`, if it is one of ours.
@@ -223,21 +220,6 @@ fn balanced_union(mut branches: Vec<proto::Relation>) -> Option<proto::Relation>
             allow_missing_columns: Some(false),
         }))),
     })
-}
-
-/// Spark's percent-encoded file URI path.
-fn uri_path(path: &str) -> String {
-    let mut encoded = String::with_capacity(path.len());
-    for character in path.chars() {
-        match character {
-            ' ' => encoded.push_str("%20"),
-            '%' => encoded.push_str("%25"),
-            '#' => encoded.push_str("%23"),
-            '?' => encoded.push_str("%3F"),
-            other => encoded.push(other),
-        }
-    }
-    encoded
 }
 
 /// The relation rewritten to read file by file, when it uses our
@@ -465,42 +447,7 @@ pub(crate) fn tag_file(
     query: engine_sql::NativeQuery,
     path: &std::path::Path,
 ) -> Result<engine_sql::NativeQuery, ConnectError> {
-    use datafusion::prelude::lit;
-    use datafusion::scalar::ScalarValue;
-    let meta = std::fs::metadata(path)
-        .map_err(|error| ConnectError::UnsupportedPlan(format!("{}: {error}", path.display())))?;
-    let absolute = std::path::absolute(path)
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| path.to_string_lossy().into_owned());
-    let uri = uri_path(&absolute);
-    let size = meta.len() as i64;
-    let modified = meta
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |duration| duration.as_micros() as i64);
-    let metadata = datafusion::functions::core::expr_fn::named_struct(vec![
-        lit("file_path"),
-        lit(format!("file:{uri}")),
-        lit("file_name"),
-        lit(absolute.rsplit('/').next().unwrap_or_default().to_owned()),
-        lit("file_size"),
-        lit(size),
-        lit("file_block_start"),
-        lit(0i64),
-        lit("file_block_length"),
-        lit(size),
-        lit("file_modification_time"),
-        lit(ScalarValue::TimestampMicrosecond(Some(modified), Some("UTC".into()))),
-    ]);
-    query
-        .with_columns(vec![
-            (FILE.into(), lit(format!("file://{uri}"))),
-            (START.into(), lit(0i64)),
-            (LENGTH.into(), lit(size)),
-            (METADATA.into(), metadata),
-        ])
-        .map_err(ConnectError::Sql)
+    engine_sql::spark_input_file::tag_input_file(query, path).map_err(ConnectError::Sql)
 }
 
 #[cfg(test)]

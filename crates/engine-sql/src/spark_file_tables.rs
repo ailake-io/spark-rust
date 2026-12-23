@@ -372,6 +372,71 @@ async fn read_format(
     })
 }
 
+/// The read of `path` file by file, each tagged with its input-file columns
+/// (see [`crate::spark_input_file`]); `None` for sources read otherwise
+/// (tables, object storage, globs, partition directories).
+async fn read_tagged(
+    session: &NativeSession,
+    format: &str,
+    path: &str,
+    whole: &crate::NativeQuery,
+) -> Result<Option<crate::NativeQuery>> {
+    if crate::is_object_store_path(path) || path.contains(['*', '?', '[', '{']) {
+        return Ok(None);
+    }
+    let local = path.strip_prefix("file://").or_else(|| path.strip_prefix("file:")).unwrap_or(path);
+    let root = std::path::Path::new(local);
+    let mut files: Vec<std::path::PathBuf> = if root.is_file() {
+        vec![root.to_path_buf()]
+    } else {
+        crate::spark_output_files(root).into_iter().collect()
+    };
+    if files.is_empty()
+        || files.iter().any(|file| {
+            file.strip_prefix(root)
+                .is_ok_and(|relative| relative.to_string_lossy().contains('='))
+        })
+    {
+        return Ok(None);
+    }
+    files.sort();
+    let schema = std::sync::Arc::new(whole.arrow_schema().as_ref().clone());
+    let mut reads = Vec::with_capacity(files.len());
+    for file in &files {
+        let name = file.to_string_lossy();
+        let read = match format {
+            "json" => session.read_json_with_settings(&name, Some(schema.clone()), false, false).await?,
+            "csv" => {
+                session
+                    .read_csv_with_settings(
+                        &name, Some(schema.clone()), false, b',', b'"', Some(b'\\'), None, None, false,
+                        false, None,
+                    )
+                    .await?
+            }
+            "parquet" => session.read_parquet(&name).await?,
+            "orc" => session.read_orc(&name)?,
+            "text" => session.read_text_with_wholetext(&name, false)?,
+            "avro" => session.read_avro(&name).await?,
+            _ => return Ok(None),
+        };
+        reads.push(crate::spark_input_file::tag_input_file(read, file)?);
+    }
+    // Balanced UNION ALL: no deep plan for many files.
+    while reads.len() > 1 {
+        let mut next = Vec::with_capacity(reads.len().div_ceil(2));
+        let mut pending = reads.into_iter();
+        while let Some(first) = pending.next() {
+            next.push(match pending.next() {
+                Some(second) => crate::NativeQuery(first.0.union(second.0)?),
+                None => first,
+            });
+        }
+        reads = next;
+    }
+    Ok(reads.pop())
+}
+
 /// Detect file-table references in `sql`, register each as a generated
 /// view on the session, and return the rewritten SQL when any were found.
 pub(crate) async fn register_file_tables(
@@ -392,6 +457,8 @@ pub(crate) async fn register_file_tables(
     if collector.found.is_empty() {
         return Ok(None);
     }
+    let file_expressions = crate::spark_input_file::mentions(sql);
+    let mut tagged = Vec::new();
     let mut names: HashMap<(String, String), String> = HashMap::new();
     for (index, (format, path)) in collector.found.iter().enumerate() {
         let generated = format!("__spark_file_table_{index}");
@@ -416,11 +483,27 @@ pub(crate) async fn register_file_tables(
                 error
             }
         })?;
+        let query = match file_expressions {
+            true => match read_tagged(session, format, path, &query).await? {
+                Some(read) => {
+                    tagged.push(generated.clone());
+                    read
+                }
+                None => query,
+            },
+            false => query,
+        };
         session.register_view(&generated, &query, true)?;
         names.insert((format.clone(), path.clone()), generated);
     }
     let mut rewriter = Rewriter { names };
     let _ = statements.visit(&mut rewriter);
+    if !tagged.is_empty() {
+        let uses_file_name = crate::spark_input_file::rewrite_statements(&mut statements, &tagged);
+        if uses_file_name && collector.found.len() > 1 {
+            return Err(crate::spark_input_file::multi_sources_error(sql));
+        }
+    }
     Ok(Some(
         statements
             .iter()

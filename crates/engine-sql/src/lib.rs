@@ -86,6 +86,7 @@ mod spark_decimal_arith;
 mod spark_pivot;
 mod spark_lateral;
 mod hadoop_codec;
+pub mod spark_input_file;
 mod spark_overflow;
 mod spark_protobuf;
 

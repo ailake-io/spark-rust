@@ -4058,6 +4058,8 @@ impl ConnectSession {
         if self.restricted && !restricted_sql_ok(query) {
             return Err(restricted_error("this SQL statement"));
         }
+        let file_tables = self.catalog_tables_as_files(query);
+        let query = file_tables.as_deref().unwrap_or(query);
         if let Some(view) = parse_temp_view_sql(query) {
             if view.if_not_exists
                 && self.sql.table(&view.name.to_lowercase()).await.is_ok()
@@ -6056,6 +6058,36 @@ impl ConnectSession {
                 "table save method must be specified".into(),
             )),
         }
+    }
+
+    /// `input_file_name()` / `_metadata` over a catalog table of local files
+    /// read with default options: read as its file table (engine-sql tags
+    /// each file). Temp views keep the DataFrame path only.
+    fn catalog_tables_as_files(&self, query: &str) -> Option<String> {
+        let current = self.current_database().ok()?;
+        let temp_views = self.temp_views.lock().ok()?.clone();
+        engine_sql::spark_input_file::read_tables_as_files(query, |parts| {
+            let (database, name) = match parts {
+                [name] if !temp_views.contains(&name.to_lowercase()) => (current.clone(), name),
+                [database, name] => (database.clone(), name),
+                [catalog, database, name] if catalog.eq_ignore_ascii_case("spark_catalog") => {
+                    (database.clone(), name)
+                }
+                _ => return None,
+            };
+            let table = self.catalog_table(&database.to_lowercase(), &name.to_lowercase()).ok()??;
+            let format = table.provider.to_ascii_lowercase();
+            // ponytail: the file read infers its schema; a json table declared
+            // with other types reads inferred ones here. CSV (named `_c0`...
+            // unless declared) stays on the table read.
+            let plain = matches!(format.as_str(), "json" | "parquet" | "orc" | "text")
+                && table.partition_columns.is_empty()
+                && table.bucket_spec.is_none()
+                && table.options.keys().all(|key| key.eq_ignore_ascii_case("path"))
+                && !catalog::is_remote(&table.location)
+                && table.location.exists();
+            plain.then(|| (format, table.location.to_string_lossy().into_owned()))
+        })
     }
 
     fn catalog_table(
