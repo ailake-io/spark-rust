@@ -50,6 +50,33 @@ impl AnalyzerRule for SparkTemporalStringRule {
             plan.map_expressions(|expr| {
                 let name = names.save(&expr);
                 let rewritten = expr.transform_up(|expr| {
+                    if let Expr::ScalarFunction(function) = &expr {
+                        if function.func.name().eq_ignore_ascii_case("to_timestamp_ntz")
+                            && function.args.len() == 1
+                            && matches!(
+                                function.args[0].get_type(&schema),
+                                Ok(DataType::Timestamp(_, Some(_)))
+                            )
+                        {
+                            let local = local_time(function.args[0].clone());
+                            return Ok(Transformed::yes(local.cast_to(
+                                &DataType::Timestamp(TimeUnit::Microsecond, None),
+                                &schema,
+                            )?));
+                        }
+                    }
+                    // TIMESTAMP -> TIMESTAMP_NTZ keeps the session's wall clock
+                    // (Arrow's cast keeps the UTC one).
+                    if let Expr::Cast(Cast { expr: inner, field })
+                    | Expr::TryCast(TryCast { expr: inner, field }) = &expr
+                    {
+                        if matches!(field.data_type(), DataType::Timestamp(_, None))
+                            && matches!(inner.get_type(&schema), Ok(DataType::Timestamp(_, Some(_))))
+                        {
+                            let local = local_time(inner.as_ref().clone());
+                            return Ok(Transformed::yes(local.cast_to(field.data_type(), &schema)?));
+                        }
+                    }
                     // String concatenation casts its operands to text as
                     // Spark's CAST(... AS STRING) does.
                     let text = |arg: Expr| -> Expr {
@@ -378,6 +405,23 @@ impl ScalarUDFImpl for SparkTemporalToString {
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
         Ok(DataType::Utf8)
+    }
+
+    // Spark's CAST(<datetime> AS STRING) is NULL only for NULL.
+    fn return_field_from_args(
+        &self,
+        args: datafusion::logical_expr::ReturnFieldArgs,
+    ) -> Result<datafusion::arrow::datatypes::FieldRef> {
+        let types: Vec<_> = args
+            .arg_fields
+            .iter()
+            .map(|f| f.data_type().clone())
+            .collect();
+        Ok(Arc::new(datafusion::arrow::datatypes::Field::new(
+            self.name(),
+            self.return_type(&types)?,
+            args.arg_fields.iter().any(|f| f.is_nullable()),
+        )))
     }
 
     fn with_updated_config(&self, config: &ConfigOptions) -> Option<ScalarUDF> {
@@ -1000,4 +1044,57 @@ mod tests {
             Some("2024-03-05 13:07:09")
         );
     }
+}
+
+/// `to_local_time` keeping its argument's nullability (Spark's
+/// TIMESTAMP -> TIMESTAMP_NTZ cast is NULL only for NULL).
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct SparkLocalTime {
+    inner: datafusion::functions::datetime::to_local_time::ToLocalTimeFunc,
+}
+
+impl ScalarUDFImpl for SparkLocalTime {
+    fn name(&self) -> &str {
+        "spark_local_time"
+    }
+
+    fn signature(&self) -> &Signature {
+        self.inner.signature()
+    }
+
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        self.inner.return_type(types)
+    }
+
+    fn return_field_from_args(
+        &self,
+        args: datafusion::logical_expr::ReturnFieldArgs,
+    ) -> Result<datafusion::arrow::datatypes::FieldRef> {
+        let types: Vec<_> = args
+            .arg_fields
+            .iter()
+            .map(|f| f.data_type().clone())
+            .collect();
+        Ok(Arc::new(datafusion::arrow::datatypes::Field::new(
+            self.name(),
+            self.return_type(&types)?,
+            args.arg_fields.iter().any(|f| f.is_nullable()),
+        )))
+    }
+
+    fn invoke_with_args(
+        &self,
+        args: datafusion::logical_expr::ScalarFunctionArgs,
+    ) -> Result<datafusion::logical_expr::ColumnarValue> {
+        self.inner.invoke_with_args(args)
+    }
+}
+
+pub(crate) fn local_time(arg: Expr) -> Expr {
+    Expr::ScalarFunction(ScalarFunction::new_udf(
+        Arc::new(ScalarUDF::new_from_impl(SparkLocalTime {
+            inner: datafusion::functions::datetime::to_local_time::ToLocalTimeFunc::new(),
+        })),
+        vec![arg],
+    ))
 }

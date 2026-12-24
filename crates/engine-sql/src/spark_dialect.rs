@@ -743,6 +743,25 @@ impl ScalarUDFImpl for NegateFunction {
         Ok(argument_types.first().cloned().unwrap_or(DataType::Null))
     }
 
+    // ANSI: overflow raises, NULL only from a NULL operand.
+    fn return_field_from_args(
+        &self,
+        args: datafusion::logical_expr::ReturnFieldArgs,
+    ) -> Result<datafusion::arrow::datatypes::FieldRef> {
+        let types: Vec<_> = args
+            .arg_fields
+            .iter()
+            .map(|f| f.data_type().clone())
+            .collect();
+        Ok(std::sync::Arc::new(
+            datafusion::arrow::datatypes::Field::new(
+                self.name(),
+                self.return_type(&types)?,
+                args.arg_fields.iter().any(|f| f.is_nullable()),
+            ),
+        ))
+    }
+
     fn simplify(
         &self,
         mut args: Vec<datafusion::logical_expr::Expr>,

@@ -236,6 +236,26 @@ impl ScalarUDFImpl for SparkDecimalArithmetic {
         &self.signature
     }
 
+    // ANSI: overflow raises; division is always nullable, as Spark's `Divide`.
+    fn return_field_from_args(
+        &self,
+        args: datafusion::logical_expr::ReturnFieldArgs,
+    ) -> Result<datafusion::arrow::datatypes::FieldRef> {
+        let types: Vec<_> = args
+            .arg_fields
+            .iter()
+            .map(|f| f.data_type().clone())
+            .collect();
+        Ok(std::sync::Arc::new(
+            datafusion::arrow::datatypes::Field::new(
+                self.name(),
+                self.return_type(&types)?,
+                self.name == "spark_decimal_divide"
+                    || args.arg_fields.iter().any(|f| f.is_nullable()),
+            ),
+        ))
+    }
+
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
         // Must not fail: an Err here breaks planning of unrelated calls.
         let (p, s) = match (

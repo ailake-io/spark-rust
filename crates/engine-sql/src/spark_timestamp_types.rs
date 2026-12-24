@@ -56,20 +56,44 @@ impl VisitorMut for TimestampTypeRewriter {
             Expr::TypedString(value) => &mut value.data_type,
             _ => return ControlFlow::Continue(()),
         };
-        let replacement = match data_type {
-            DataType::TimestampNtz(precision) => {
-                standard_timestamp_type("timestamp_ntz", *precision)
-            }
-            DataType::Custom(name, modifiers) if modifiers.len() <= 1 => {
-                let precision = modifiers.first().and_then(|value| value.parse().ok());
-                standard_timestamp_type(&name.to_string(), precision)
-            }
-            _ => None,
-        };
-        if let Some(replacement) = replacement {
-            *data_type = replacement;
+        if replace_timestamp_types(data_type) {
             self.changed = true;
         }
         ControlFlow::Continue(())
+    }
+}
+
+/// Rewrites Spark timestamp names in `data_type` and the element, key,
+/// value and field types it nests (`ARRAY<TIMESTAMP_NTZ>`).
+fn replace_timestamp_types(data_type: &mut DataType) -> bool {
+    use sqlparser::ast::ArrayElemTypeDef;
+    let replacement = match data_type {
+        DataType::TimestampNtz(precision) => standard_timestamp_type("timestamp_ntz", *precision),
+        DataType::Custom(name, modifiers) if modifiers.len() <= 1 => {
+            let precision = modifiers.first().and_then(|value| value.parse().ok());
+            standard_timestamp_type(&name.to_string(), precision)
+        }
+        DataType::Array(
+            ArrayElemTypeDef::AngleBracket(inner)
+            | ArrayElemTypeDef::SquareBracket(inner, _)
+            | ArrayElemTypeDef::Parenthesis(inner),
+        ) => return replace_timestamp_types(inner),
+        DataType::Map(key, value, _) => {
+            let key = replace_timestamp_types(key);
+            return replace_timestamp_types(value) | key;
+        }
+        DataType::Struct(fields, _) => {
+            return fields.iter_mut().fold(false, |changed, field| {
+                replace_timestamp_types(&mut field.field_type) | changed
+            });
+        }
+        _ => None,
+    };
+    match replacement {
+        Some(replacement) => {
+            *data_type = replacement;
+            true
+        }
+        None => false,
     }
 }

@@ -209,6 +209,19 @@ async fn group_by_output_follows_spark_hash_aggregate() {
             "0 3", "3 3", "6 3", "1 3", "4 3", "7 3", "2 3", "5 3", "8 3"
         ]
     );
+    // Windows over other partitionings: ties follow the window beneath.
+    assert_eq!(
+        column_strings(
+            &session,
+            "SELECT id, count(*) OVER (PARTITION BY id % 3) a, \
+             count(*) OVER (PARTITION BY id % 2) b FROM range(12)"
+        )
+        .await,
+        [
+            "0 4 6", "6 4 6", "4 4 6", "10 4 6", "2 4 6", "8 4 6", "3 4 6", "9 4 6", "1 4 6",
+            "7 4 6", "5 4 6", "11 4 6"
+        ]
+    );
     // Spark runs it as two aggregates; the inner one is the outer's map.
     assert_eq!(
         column_strings(

@@ -1,5 +1,4 @@
 use engine_connect::{ConnectSession, proto};
-use std::collections::HashMap;
 
 fn sql_relation(query: &str) -> proto::Relation {
     proto::Relation {
@@ -28,11 +27,13 @@ async fn dataframe_writer_csv_options_apply_header_separator_and_null_value() {
                     path.to_string_lossy().into_owned(),
                 )),
                 mode: proto::write_operation::SaveMode::ErrorIfExists as i32,
-                options: HashMap::from([
-                    ("HeAdEr".into(), "true".into()),
-                    ("SEP".into(), ";".into()),
-                    ("nullVALUE".into(), "N/A".into()),
-                ]),
+                options: [("HeAdEr", "true"), ("SEP", ";"), ("nullVALUE", "N/A")]
+                    .into_iter()
+                    .map(|(key, value)| proto::OrderedOption {
+                        key: key.into(),
+                        value: value.into(),
+                    })
+                    .collect(),
                 ..Default::default()
             },
         )),

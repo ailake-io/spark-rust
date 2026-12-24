@@ -8845,6 +8845,24 @@ impl ScalarUDFImpl for EpochTimestampFunction {
         )))
     }
 
+    // Spark: NULL from a NULL integer only; fractional inputs may overflow
+    // to NULL.
+    fn return_field_from_args(
+        &self,
+        args: datafusion::logical_expr::ReturnFieldArgs,
+    ) -> datafusion::common::Result<datafusion::arrow::datatypes::FieldRef> {
+        let types: Vec<_> = args.arg_fields.iter().map(|f| f.data_type().clone()).collect();
+        let nullable = args
+            .arg_fields
+            .iter()
+            .any(|f| f.is_nullable() || !f.data_type().is_integer());
+        Ok(Arc::new(datafusion::arrow::datatypes::Field::new(
+            self.name(),
+            self.return_type(&types)?,
+            nullable,
+        )))
+    }
+
     fn invoke_with_args(
         &self,
         args: ScalarFunctionArgs,

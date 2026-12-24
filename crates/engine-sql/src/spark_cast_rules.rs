@@ -29,10 +29,18 @@ impl AnalyzerRule for SparkCastRule {
         plan.transform_up_with_subqueries(|plan| {
             let schema = merge_schema(&plan.inputs());
             let names = NamePreserver::new(&plan);
+            // Only output columns carry the nullability; grouping and join
+            // keys are matched by their expression.
+            let projection = matches!(plan, LogicalPlan::Projection(_));
             plan.map_expressions(|expr| {
                 let name = names.save(&expr);
-                let rewritten = expr.transform_up(|expr| rewrite(expr, &schema, ansi))?;
-                Ok(rewritten.update_data(|expr| name.restore(expr)))
+                let rewritten = expr.transform_up(|expr| rewrite(expr, &schema, ansi))?.data;
+                let marked = if projection {
+                    mark_nullable_casts(rewritten, &schema, false)?
+                } else {
+                    rewritten
+                };
+                Ok(Transformed::yes(name.restore(marked)))
             })
         })
         .map(|transformed| transformed.data)
@@ -724,5 +732,148 @@ mod decimal_text_tests {
         assert_eq!(super::decimal_text(123456, 3), "123.456");
         assert_eq!(super::decimal_text(-5, 2), "-0.05");
         assert_eq!(super::decimal_text(12, 0), "12");
+    }
+}
+
+/// Spark's `Cast.forceNullable`: casts that may produce NULL (or fail) on a
+/// non-NULL input are nullable whatever their input.
+fn force_nullable(from: &DataType, to: &DataType) -> bool {
+    use DataType as T;
+    let text = |t: &DataType| matches!(t, T::Utf8 | T::LargeUtf8 | T::Utf8View);
+    let binary = |t: &DataType| matches!(t, T::Binary | T::LargeBinary | T::BinaryView);
+    let ltz = |t: &DataType| matches!(t, T::Timestamp(_, Some(_)));
+    let fractional = |t: &DataType| {
+        matches!(
+            t,
+            T::Float16 | T::Float32 | T::Float64 | T::Decimal128(..) | T::Decimal256(..)
+        )
+    };
+    // Integer digits a decimal must hold for a null-safe cast.
+    let digits = |t: &DataType| -> Option<(i16, i16)> {
+        Some(match t {
+            T::Boolean => (1, 0),
+            T::Int8 | T::UInt8 => (3, 0),
+            T::Int16 | T::UInt16 => (5, 0),
+            T::Int32 | T::UInt32 => (10, 0),
+            T::Int64 | T::UInt64 => (20, 0),
+            T::Decimal128(p, s) | T::Decimal256(p, s) => {
+                (i16::from(*p) - i16::from(*s), i16::from(*s))
+            }
+            _ => return None,
+        })
+    };
+    match (from, to) {
+        (T::Null, _) => false,
+        (f, t) if f == t || (text(f) && text(t)) || (binary(f) && binary(t)) => false,
+        (f, t) if text(f) && binary(t) => false,
+        (f, _) if text(f) => true,
+        (_, t) if text(t) => false,
+        (T::Float32 | T::Float64, t) if ltz(t) => true,
+        (f, T::Date32) if ltz(f) => false,
+        (_, T::Date32) => true,
+        (T::Date32, T::Time32(_) | T::Time64(_)) => false,
+        (T::Date32, t) if ltz(t) => false,
+        (T::Date32, _) => true,
+        (_, T::Interval(datafusion::arrow::datatypes::IntervalUnit::MonthDayNano)) => true,
+        (f, T::Decimal128(p, s) | T::Decimal256(p, s)) => match digits(f) {
+            Some((whole, scale)) => whole > i16::from(*p) - i16::from(*s) || scale > i16::from(*s),
+            None => true,
+        },
+        (f, t) if fractional(f) && t.is_integer() => true,
+        _ => false,
+    }
+}
+
+/// Wraps the casts Spark types as nullable in [`SparkNullable`]. A cast
+/// directly under another is an engine rewrite step (e.g. a date through a
+/// local timestamp) and stays as the outer cast types it.
+pub(crate) fn mark_nullable_casts(expr: Expr, schema: &DFSchema, under_cast: bool) -> Result<Expr> {
+    let is_cast = matches!(expr, Expr::Cast(_));
+    let expr = expr
+        .map_children(|child| mark_nullable_casts(child, schema, is_cast).map(Transformed::yes))?
+        .data;
+    // Spark's `Remainder` is always nullable.
+    if matches!(&expr, Expr::BinaryExpr(binary) if binary.op == datafusion::logical_expr::Operator::Modulo)
+    {
+        return Ok(spark_nullable(expr));
+    }
+    let Expr::Cast(Cast { expr: inner, field }) = &expr else {
+        return Ok(expr);
+    };
+    if under_cast {
+        return Ok(expr);
+    }
+    // `DATE '...'`/`TIMESTAMP '...'` literals are planned as casts of text.
+    // ponytail: an explicit `CAST('...' AS DATE)` of a literal also stays
+    // non-nullable (Spark: nullable); telling them apart needs the SQL.
+    if matches!(inner.as_ref(), Expr::Literal(..))
+        && matches!(
+            field.data_type(),
+            DataType::Date32
+                | DataType::Timestamp(..)
+                | DataType::Time64(_)
+                | DataType::Interval(_)
+        )
+    {
+        return Ok(expr);
+    }
+    let Ok((from, nullable)) = inner.data_type_and_nullable(schema) else {
+        return Ok(expr);
+    };
+    if nullable || !force_nullable(&from, field.data_type()) {
+        return Ok(expr);
+    }
+    Ok(spark_nullable(expr))
+}
+
+fn spark_nullable(expr: Expr) -> Expr {
+    Expr::ScalarFunction(ScalarFunction::new_udf(
+        std::sync::Arc::new(datafusion::logical_expr::ScalarUDF::new_from_impl(
+            SparkNullable {
+                signature: datafusion::logical_expr::Signature::any(
+                    1,
+                    datafusion::logical_expr::Volatility::Immutable,
+                ),
+            },
+        )),
+        vec![expr],
+    ))
+}
+
+/// Pass-through whose result is nullable.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct SparkNullable {
+    signature: datafusion::logical_expr::Signature,
+}
+
+impl datafusion::logical_expr::ScalarUDFImpl for SparkNullable {
+    fn name(&self) -> &str {
+        "spark_nullable"
+    }
+
+    fn signature(&self) -> &datafusion::logical_expr::Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        Ok(types.first().cloned().unwrap_or(DataType::Null))
+    }
+
+    fn return_field_from_args(
+        &self,
+        args: datafusion::logical_expr::ReturnFieldArgs,
+    ) -> Result<datafusion::arrow::datatypes::FieldRef> {
+        let field = args.arg_fields.first().cloned();
+        Ok(std::sync::Arc::new(match field {
+            Some(field) => field.as_ref().clone().with_nullable(true),
+            None => datafusion::arrow::datatypes::Field::new(self.name(), DataType::Null, true),
+        }))
+    }
+
+    fn invoke_with_args(
+        &self,
+        args: datafusion::logical_expr::ScalarFunctionArgs,
+    ) -> Result<datafusion::logical_expr::ColumnarValue> {
+        Ok(args.args.into_iter().next().expect("one argument"))
     }
 }

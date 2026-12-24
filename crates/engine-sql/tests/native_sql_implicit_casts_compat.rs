@@ -506,6 +506,13 @@ async fn date_arithmetic_and_decimal_casts_follow_spark() {
             .unwrap(),
         "x2024-01-02 10:00:00INTERVAL '03' HOUR"
     );
+    // `timestamp - date` is an INTERVAL DAY TO SECOND (the date at midnight).
+    assert_eq!(
+        value("SELECT CAST(TIMESTAMP_NTZ'2024-01-02 03:00:00' - DATE'2024-01-01' AS STRING)")
+            .await
+            .unwrap(),
+        "INTERVAL '1 03:00:00' DAY TO SECOND"
+    );
     // ANSI: interval and cast overflows raise Spark's errors.
     for (sql, expected) in [
         (

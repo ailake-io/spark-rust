@@ -714,11 +714,24 @@ fn spark_window_order(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Ex
     use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
     use datafusion::physical_plan::sorts::sort::SortExec;
     use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
-    let (keys, exprs) = if let Some(window) = plan.downcast_ref::<BoundedWindowAggExec>() {
-        (window.partition_keys(), window.window_expr())
-    } else if let Some(window) = plan.downcast_ref::<WindowAggExec>() {
-        (window.partition_keys(), window.window_expr())
-    } else {
+    let window_spec = |plan: &Arc<dyn ExecutionPlan>| {
+        if let Some(window) = plan.downcast_ref::<BoundedWindowAggExec>() {
+            Some((
+                window.partition_keys(),
+                window.window_expr().to_vec(),
+                Arc::clone(window.input()),
+            ))
+        } else if let Some(window) = plan.downcast_ref::<WindowAggExec>() {
+            Some((
+                window.partition_keys(),
+                window.window_expr().to_vec(),
+                Arc::clone(window.input()),
+            ))
+        } else {
+            None
+        }
+    };
+    let Some((keys, exprs, mut input)) = window_spec(plan) else {
         return Ok(None);
     };
     if keys.is_empty() {
@@ -733,6 +746,30 @@ fn spark_window_order(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Ex
         .map(|key| PhysicalSortExpr::new(key, first))
         .collect();
     ordering.extend(exprs[0].order_by().iter().cloned());
+    // Each window below sorted its single coalesced partition the same
+    // way, and the exchanges above it keep that order: ties of a window
+    // follow the window beneath (columns keep their indexes: a window only
+    // appends its results).
+    loop {
+        if input.downcast_ref::<SortExec>().is_some()
+            || input.downcast_ref::<RepartitionExec>().is_some()
+            || input.downcast_ref::<CoalesceBatchesExec>().is_some()
+            || input.downcast_ref::<CoalescePartitionsExec>().is_some()
+            || input.name() == "CooperativeExec"
+        {
+            input = Arc::clone(input.children()[0]);
+            continue;
+        }
+        let Some((keys, exprs, below)) = window_spec(&input) else {
+            break;
+        };
+        ordering.extend(
+            keys.into_iter()
+                .map(|key| PhysicalSortExpr::new(key, first)),
+        );
+        ordering.extend(exprs[0].order_by().iter().cloned());
+        input = below;
+    }
     let Some(ordering) = LexOrdering::new(ordering) else {
         return Ok(None);
     };

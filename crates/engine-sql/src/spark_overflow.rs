@@ -136,6 +136,20 @@ impl ScalarUDFImpl for CheckedArithmetic {
         Ok(arg_types[0].clone())
     }
 
+    // Overflow raises: NULL only from a NULL operand.
+    fn return_field_from_args(
+        &self,
+        args: datafusion::logical_expr::ReturnFieldArgs,
+    ) -> Result<datafusion::arrow::datatypes::FieldRef> {
+        Ok(std::sync::Arc::new(
+            datafusion::arrow::datatypes::Field::new(
+                self.name(),
+                args.arg_fields[0].data_type().clone(),
+                args.arg_fields.iter().any(|f| f.is_nullable()),
+            ),
+        ))
+    }
+
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let scalar = args
             .args
@@ -712,11 +726,15 @@ impl datafusion::logical_expr::planner::ExprPlanner for StringArithmeticPlanner 
             return Ok(PlannerResult::Planned(planned));
         }
         // Spark's `SubtractDates` is an `INTERVAL DAY`, not a day count.
+        // (Through UTC timestamps: Spark types those casts as non-nullable.)
         if symbol == "-" && lt == DataType::Date32 && rt == DataType::Date32 {
             let timestamp = |e: Expr| {
                 Expr::Cast(datafusion::logical_expr::Cast::new(
                     Box::new(e),
-                    DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None),
+                    DataType::Timestamp(
+                        datafusion::arrow::datatypes::TimeUnit::Microsecond,
+                        Some("UTC".into()),
+                    ),
                 ))
             };
             return Ok(PlannerResult::Planned(day_interval(Expr::BinaryExpr(
@@ -727,6 +745,56 @@ impl datafusion::logical_expr::planner::ExprPlanner for StringArithmeticPlanner 
                 ),
             ))));
         }
+        // `timestamp - date`: the date is a timestamp at its midnight (local
+        // for TIMESTAMP), so the result is an INTERVAL DAY TO SECOND in
+        // microseconds, as Spark's `SubtractTimestamps`.
+        if symbol == "-" {
+            let midnight = |date: Expr, target: &DataType| {
+                let naive = cast(
+                    date,
+                    DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None),
+                );
+                match target {
+                    DataType::Timestamp(_, Some(zone)) => cast(
+                        naive,
+                        DataType::Timestamp(
+                            datafusion::arrow::datatypes::TimeUnit::Microsecond,
+                            Some(zone.clone()),
+                        ),
+                    ),
+                    _ => naive,
+                }
+            };
+            let micros = |e: Expr, data_type: &DataType| match data_type {
+                DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, _) => e,
+                DataType::Timestamp(_, zone) => cast(
+                    e,
+                    DataType::Timestamp(
+                        datafusion::arrow::datatypes::TimeUnit::Microsecond,
+                        zone.clone(),
+                    ),
+                ),
+                _ => e,
+            };
+            let planned = match (&lt, &rt) {
+                (DataType::Timestamp(..), DataType::Date32) => Some((
+                    micros(expr.left.clone(), &lt),
+                    midnight(expr.right.clone(), &lt),
+                )),
+                (DataType::Date32, DataType::Timestamp(..)) => Some((
+                    midnight(expr.left.clone(), &rt),
+                    micros(expr.right.clone(), &rt),
+                )),
+                _ => None,
+            };
+            if let Some((left, right)) = planned {
+                return Ok(PlannerResult::Planned(Expr::BinaryExpr(BinaryExpr::new(
+                    Box::new(left),
+                    Operator::Minus,
+                    Box::new(right),
+                ))));
+            }
+        }
         // `date + INTERVAL DAY` is Spark's `date_add(d, days)`: a date.
         if symbol == "+" && (day_typed(&expr.left, schema) || day_typed(&expr.right, schema)) {
             let (date, days) = match (&lt, &rt) {
@@ -736,7 +804,10 @@ impl datafusion::logical_expr::planner::ExprPlanner for StringArithmeticPlanner 
             };
             let timestamp = Expr::Cast(datafusion::logical_expr::Cast::new(
                 Box::new(date),
-                DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None),
+                DataType::Timestamp(
+                    datafusion::arrow::datatypes::TimeUnit::Microsecond,
+                    Some("UTC".into()),
+                ),
             ));
             return Ok(PlannerResult::Planned(cast(
                 Expr::BinaryExpr(BinaryExpr::new(

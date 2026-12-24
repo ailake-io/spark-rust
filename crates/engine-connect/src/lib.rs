@@ -18842,6 +18842,10 @@ fn client_safe_batches(
             ArrowDataType::Dictionary(index, value) => {
                 ArrowDataType::Dictionary(index.clone(), Box::new(normalize(value)))
             }
+            ArrowDataType::Map(entries, sorted) => ArrowDataType::Map(
+                std::sync::Arc::new((**entries).clone().with_data_type(normalize(entries.data_type()))),
+                *sorted,
+            ),
             other => other.clone(),
         }
     }
