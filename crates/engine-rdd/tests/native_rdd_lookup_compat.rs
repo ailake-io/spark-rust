@@ -21,7 +21,7 @@ fn lookup_returns_all_duplicate_values_and_empty_for_missing_keys() {
 }
 
 #[test]
-fn lookup_values_match_spark_but_local_executor_scans_all_partitioned_rows() {
+fn lookup_uses_partitioner_after_map_values_and_preserves_spark_results() {
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_by_value = Arc::clone(&calls);
     let pairs = Rdd::parallelize(vec![(1, "a"), (2, "b"), (1, "c"), (3, "d"), (2, "e")], 3)
@@ -38,14 +38,14 @@ fn lookup_values_match_spark_but_local_executor_scans_all_partitioned_rows() {
         values.lookup(&2).expect("partitioned lookup"),
         vec!["b", "e"]
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert!(
         values
             .lookup(&9)
             .expect("missing partitioned key")
             .is_empty()
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 10);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
 }
 
 #[test]

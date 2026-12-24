@@ -15,3 +15,7 @@ O método Rust estava num `impl` que exigia `Eq + Hash`, embora mapear só os va
 - Teste focal: `CARGO_TARGET_DIR=target/graph-parity71 cargo test --offline -j 2 -p engine-rdd --test native_rdd_map_values_compat` — 3/3.
 - Suíte: `CARGO_TARGET_DIR=target/graph-parity71 cargo test --offline -j 2 -p engine-rdd` — 116/116 testes em 42 grupos, sem falhas ou ignorados. Log: `target/project_audit/2026-12-22-rdd-map-values/cargo-test.log`.
 - `cargo fmt -p engine-rdd -- --check` e `git diff --check` passaram.
+
+## Atualização 2026-12-24
+
+`mapValues` agora preserva o partitioner da origem. Após `partitionBy(4)`, `lookup(2)` visita dois valores e `lookup(9)` acrescenta só os dois valores da partição correspondente. O novo teste diferencial cobre também o encadeamento com `flatMapValues` e `filter`; veja `docs/pt/rdd-partitioner-metadata-2026-12-24.md`.

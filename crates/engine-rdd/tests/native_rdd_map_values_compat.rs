@@ -52,7 +52,7 @@ fn map_values_accepts_non_hashable_keys_and_preserves_empty_partitions() {
 }
 
 #[test]
-fn map_values_keeps_lookup_results_but_lacks_spark_partition_pruning() {
+fn map_values_preserves_spark_partition_pruning_for_lookup() {
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_by_value = Arc::clone(&calls);
     let pairs = Rdd::parallelize(vec![(1, "a"), (2, "b"), (1, "c"), (3, "d"), (2, "e")], 3)
@@ -65,5 +65,7 @@ fn map_values_keeps_lookup_results_but_lacks_spark_partition_pruning() {
 
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(mapped.lookup(&2).expect("mapped lookup"), vec!["b", "e"]);
-    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(mapped.lookup(&9).expect("missing mapped lookup").is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
 }

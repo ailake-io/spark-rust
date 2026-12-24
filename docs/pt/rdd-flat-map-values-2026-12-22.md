@@ -16,3 +16,7 @@ PySpark também preservou o `HashPartitioner(4)` de uma origem particionada. A A
 - Target permaneceu em **130 GB**, abaixo do teto de 150 GB.
 
 O teste compara callbacks locais e partições locais. Não certifica callbacks Python, retries, scheduling distribuído, limites de memória ou todos os tipos/overloads de chave.
+
+## Atualização 2026-12-24
+
+`flatMapValues` agora carrega o partitioner da origem. O diferencial Spark confirmou `lookup(2)` na partição da chave e `lookup(9)` só na partição da chave ausente; a cadeia com `mapValues` e `filter` também manteve o metadado. As limitações locais acima continuam válidas.

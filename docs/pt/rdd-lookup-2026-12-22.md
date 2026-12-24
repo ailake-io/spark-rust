@@ -15,3 +15,7 @@ No RDD com `partitionBy(4, key % 4)` seguido de `mapValues`, Spark preservou o p
 - `cargo fmt -p engine-rdd -- --check` e `git diff --check` passaram.
 
 Não houve mudança de produção. Para reproduzir o caminho seletivo de Spark em RDDs particionados, o motor Rust precisaria modelar e propagar partitioner metadata. Execução, erros de tarefa e retries continuam locais.
+
+## Atualização 2026-12-24
+
+O gap de partitioner metadata foi fechado para o motor RDD local. `partitionBy`, `combineByKey` e `repartitionAndSortWithinPartitions` agora registram o particionador; `mapValues`, `flatMapValues`, `filter` e cache o preservam. `lookup` após `partitionBy(4).mapValues(...)` visita dois callbacks para a chave `2` e chega a quatro após a chave ausente `9`, igual ao Spark. Veja `docs/pt/rdd-partitioner-metadata-2026-12-24.md` e `native_rdd_partitioner_metadata_compat.rs`.

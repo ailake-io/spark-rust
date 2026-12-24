@@ -313,6 +313,7 @@ static CHECKPOINT_DIRECTORY: OnceLock<Mutex<Option<std::path::PathBuf>>> = OnceL
 struct RddMetadata {
     id: u64,
     name: Arc<Mutex<Option<String>>>,
+    partitioner: Option<Arc<dyn Any + Send + Sync>>,
     persisted: Arc<AtomicBool>,
     cached_partitions: Arc<Mutex<Option<Arc<dyn Any + Send + Sync>>>>,
     lineage_parents: Vec<RddLineageParent>,
@@ -326,6 +327,8 @@ struct RddLineageParent {
     metadata: Arc<RddMetadata>,
     partition_count: usize,
 }
+
+struct TypedRddPartitioner<K>(Arc<dyn RddPartitioner<K>>);
 
 /// Entrada local para uma etapa RDD que exige que todas as partições executem
 /// juntas. O executor Rust coordena threads do mesmo processo; não representa
@@ -601,6 +604,33 @@ impl RddMetadata {
         Self::derived_from(vec![(Arc::clone(&parent.metadata), parent.partition_count)])
     }
 
+    fn derived_preserving_partitioner<T>(parent: &Rdd<T>) -> Arc<Self> {
+        let mut metadata = Self::derived(parent);
+        Arc::get_mut(&mut metadata)
+            .expect("new RDD metadata has no aliases")
+            .partitioner = parent.metadata.partitioner.clone();
+        metadata
+    }
+
+    fn derived_with_partitioner<T, K: 'static>(
+        parent: &Rdd<T>,
+        partitioner: Arc<dyn RddPartitioner<K>>,
+    ) -> Arc<Self> {
+        let mut metadata = Self::derived(parent);
+        Arc::get_mut(&mut metadata)
+            .expect("new RDD metadata has no aliases")
+            .partitioner = Some(Arc::new(TypedRddPartitioner(partitioner)));
+        metadata
+    }
+
+    fn partitioner<K: 'static>(&self) -> Option<&dyn RddPartitioner<K>> {
+        self.partitioner
+            .as_ref()?
+            .as_ref()
+            .downcast_ref::<TypedRddPartitioner<K>>()
+            .map(|partitioner| partitioner.0.as_ref())
+    }
+
     fn derived_from(parents: Vec<(Arc<Self>, usize)>) -> Arc<Self> {
         Self::with_lineage_parents(
             parents
@@ -617,6 +647,7 @@ impl RddMetadata {
         Arc::new(Self {
             id: NEXT_RDD_ID.fetch_add(1, Ordering::Relaxed),
             name: Arc::new(Mutex::new(None)),
+            partitioner: None,
             persisted: Arc::new(AtomicBool::new(false)),
             cached_partitions: Arc::new(Mutex::new(None)),
             lineage_parents,
@@ -630,6 +661,7 @@ impl RddMetadata {
         Arc::new(Self {
             id: self.id,
             name: Arc::clone(&self.name),
+            partitioner: self.partitioner.clone(),
             persisted: Arc::clone(&self.persisted),
             cached_partitions: Arc::clone(&self.cached_partitions),
             lineage_parents: self.lineage_parents.clone(),
@@ -643,6 +675,7 @@ impl RddMetadata {
         Arc::new(Self {
             id: self.id,
             name: Arc::clone(&self.name),
+            partitioner: self.partitioner.clone(),
             persisted: Arc::new(AtomicBool::new(true)),
             cached_partitions: Arc::new(Mutex::new(None)),
             lineage_parents: self.lineage_parents.clone(),
@@ -656,6 +689,7 @@ impl RddMetadata {
         Arc::new(Self {
             id: self.id,
             name: Arc::clone(&self.name),
+            partitioner: self.partitioner.clone(),
             persisted: Arc::new(AtomicBool::new(false)),
             cached_partitions: Arc::new(Mutex::new(None)),
             lineage_parents: self.lineage_parents.clone(),
@@ -1454,7 +1488,7 @@ where
         Self {
             partition_count: self.partition_count,
             cache_clear: None,
-            metadata: RddMetadata::derived(&parent),
+            metadata: RddMetadata::derived_preserving_partitioner(&parent),
             compute: Arc::new(move |partition| {
                 Ok(parent
                     .compute_partition(partition)?
@@ -2880,7 +2914,19 @@ where
         U: Clone + Send + Sync + 'static,
         F: Fn(V) -> U + Send + Sync + 'static,
     {
-        self.map(move |(key, value)| (key, function(value)))
+        let parent = self.clone();
+        Rdd {
+            partition_count: self.partition_count,
+            cache_clear: None,
+            metadata: RddMetadata::derived_preserving_partitioner(&parent),
+            compute: Arc::new(move |partition| {
+                Ok(parent
+                    .compute_partition(partition)?
+                    .into_iter()
+                    .map(|(key, value)| (key, function(value)))
+                    .collect())
+            }),
+        }
     }
 }
 
@@ -2896,12 +2942,23 @@ where
         I::IntoIter: Send,
         F: Fn(V) -> I + Send + Sync + 'static,
     {
-        self.flat_map(move |(key, value)| {
-            let key = key.clone();
-            function(value)
-                .into_iter()
-                .map(move |value| (key.clone(), value))
-        })
+        let parent = self.clone();
+        Rdd {
+            partition_count: self.partition_count,
+            cache_clear: None,
+            metadata: RddMetadata::derived_preserving_partitioner(&parent),
+            compute: Arc::new(move |partition| {
+                let mut output = Vec::new();
+                for (key, value) in parent.compute_partition(partition)? {
+                    output.extend(
+                        function(value)
+                            .into_iter()
+                            .map(|value| (key.clone(), value)),
+                    );
+                }
+                Ok(output)
+            }),
+        }
     }
 
     /// Amostragem estratificada de pares usando a fração definida para cada chave.
@@ -3024,12 +3081,12 @@ where
         if partitions == 0 {
             return Err(RddError::InvalidPartitionCount);
         }
-        let partitioner = Arc::new(partitioner);
+        let partitioner: Arc<dyn RddPartitioner<K>> = Arc::new(partitioner);
         let parent = self.clone();
         Ok(Self {
             partition_count: partitions,
             cache_clear: None,
-            metadata: RddMetadata::derived(&parent),
+            metadata: RddMetadata::derived_with_partitioner(&parent, Arc::clone(&partitioner)),
             compute: Arc::new(move |requested| {
                 let mut output = Vec::new();
                 for partition in 0..parent.partition_count {
@@ -3068,19 +3125,17 @@ where
     where
         K: Ord,
     {
-        if partitions == 0 {
-            return Err(RddError::InvalidPartitionCount);
-        }
+        let partitioner: Arc<dyn RddPartitioner<K>> = Arc::new(HashPartitioner::new(partitions)?);
         let parent = self.clone();
         Ok(Self {
             partition_count: partitions,
             cache_clear: None,
-            metadata: RddMetadata::derived(&parent),
+            metadata: RddMetadata::derived_with_partitioner(&parent, Arc::clone(&partitioner)),
             compute: Arc::new(move |requested| {
                 let mut output = Vec::new();
                 for partition in 0..parent.partition_count {
                     for pair in parent.compute_partition(partition)? {
-                        if partition_index(&pair.0, partitions) == requested {
+                        if partitioner.get_partition(&pair.0) == requested {
                             output.push(pair);
                         }
                     }
@@ -3363,7 +3418,7 @@ where
         Rdd {
             partition_count: output_partitions,
             cache_clear: None,
-            metadata: RddMetadata::derived(&parent),
+            metadata: RddMetadata::derived_with_partitioner(&parent, Arc::clone(&partitioner)),
             compute: Arc::new(move |requested| {
                 let mut cache = materialized.lock().map_err(|_| RddError::CachePoisoned)?;
                 if cache.is_none() {
@@ -3757,6 +3812,24 @@ where
 
     /// Busca todos os valores associados à chave no driver Rust local.
     pub fn lookup(&self, key: &K) -> Result<Vec<V>, RddError> {
+        if self.partition_count == 0 {
+            return Ok(Vec::new());
+        }
+        if let Some(partitioner) = self.metadata.partitioner::<K>() {
+            let partition = partitioner.get_partition(key);
+            if partition >= self.partition_count {
+                return Err(RddError::InvalidPartitionIndex {
+                    partition,
+                    partition_count: self.partition_count,
+                });
+            }
+            return Ok(self
+                .compute_partition(partition)?
+                .into_iter()
+                .filter_map(|(candidate, value)| (candidate == *key).then_some(value))
+                .collect());
+        }
+
         let mut output = Vec::new();
         for partition in 0..self.partition_count {
             output.extend(
