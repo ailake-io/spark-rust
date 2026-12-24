@@ -244,6 +244,7 @@ impl PhysicalOptimizerRule for SparkOrderedMergeRule {
             ))
         })
         .map(|transformed| transformed.data)
+        .and_then(output_aggregate)
     }
 
     fn name(&self) -> &str {
@@ -286,6 +287,7 @@ fn ordered_exchange(
             input,
             partitioning.clone(),
             sort_key,
+            None,
         )));
     }
     if let Some(coalesce) = plan.downcast_ref::<CoalescePartitionsExec>() {
@@ -294,6 +296,7 @@ fn ordered_exchange(
             input,
             Partitioning::UnknownPartitioning(1),
             sort_key,
+            None,
         )));
     }
     None
@@ -309,6 +312,10 @@ pub struct OrderedMergeExec {
     /// Group column the partials are re-sorted by, as Spark's final
     /// `SortAggregate` does over one coalesced reduce partition.
     sort_key: Option<usize>,
+    /// Group columns of a final aggregate whose output is the query's: its
+    /// groups come out in Spark's `HashAggregate` order (see
+    /// [`spark_output_order`]).
+    spark_order: Option<usize>,
     properties: Arc<PlanProperties>,
     output: Arc<tokio::sync::OnceCell<Vec<Vec<RecordBatch>>>>,
 }
@@ -318,6 +325,7 @@ impl OrderedMergeExec {
         input: Arc<dyn ExecutionPlan>,
         partitioning: Partitioning,
         sort_key: Option<usize>,
+        spark_order: Option<usize>,
     ) -> Self {
         let properties = PlanProperties::new(
             datafusion::physical_expr::EquivalenceProperties::new(input.schema()),
@@ -329,6 +337,7 @@ impl OrderedMergeExec {
             input,
             partitioning,
             sort_key,
+            spark_order,
             properties: Arc::new(properties),
             output: Arc::default(),
         }
@@ -377,6 +386,7 @@ impl ExecutionPlan for OrderedMergeExec {
             children.remove(0),
             self.partitioning.clone(),
             self.sort_key,
+            self.spark_order,
         )))
     }
 
@@ -390,18 +400,27 @@ impl ExecutionPlan for OrderedMergeExec {
         let output = Arc::clone(&self.output);
         let schema = self.input.schema();
         let sort_key = self.sort_key;
+        let spark_order = self.spark_order;
         let batches = futures::stream::once(async move {
             let buckets = output
                 .get_or_try_init(|| async move {
                     let mut partitions =
                         datafusion::physical_plan::collect_partitioned(input, context).await?;
+                    let rows: usize = partitions.iter().flatten().map(|b| b.num_rows()).sum();
+                    // ponytail: past this many partials the final merge
+                    // stays parallel and the group order is DataFusion's.
+                    let spark_order = spark_order.filter(|_| rows <= 1 << 20);
                     if let Some(key) = sort_key {
                         partitions = vec![sort_partials(partitions, key)?];
+                    } else if let Some(columns) = spark_order {
+                        partitions = vec![spark_output_order(partitions, columns)?];
                     }
                     let count = partitions.len();
                     let mut buckets = vec![Vec::new(); partitioning.partition_count()];
                     for (index, batches) in partitions.into_iter().enumerate() {
-                        if buckets.len() == 1 {
+                        // Nothing above relies on the partitioning: one
+                        // partition keeps Spark's order.
+                        if buckets.len() == 1 || spark_order.is_some() {
                             buckets[0].extend(batches);
                             continue;
                         }
@@ -495,4 +514,133 @@ fn sort_partials(partitions: Vec<Vec<RecordBatch>>, key: usize) -> Result<Vec<Re
         None,
     )?;
     Ok(vec![take_record_batch(&batch, &indices)?])
+}
+
+/// The final aggregate whose rows are the query's output (only projections,
+/// filters, limits and coalesces above it) gets Spark's group order.
+fn output_aggregate(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    use datafusion::physical_plan::filter::FilterExec;
+    use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
+    use datafusion::physical_plan::projection::ProjectionExec;
+    let passes = plan.downcast_ref::<ProjectionExec>().is_some()
+        || plan.downcast_ref::<FilterExec>().is_some()
+        || plan.downcast_ref::<GlobalLimitExec>().is_some()
+        || plan.downcast_ref::<LocalLimitExec>().is_some()
+        || plan.downcast_ref::<CoalescePartitionsExec>().is_some()
+        || plan.downcast_ref::<CoalesceBatchesExec>().is_some();
+    if passes && plan.children().len() == 1 {
+        let child = output_aggregate(Arc::clone(plan.children()[0]))?;
+        return plan.with_new_children(vec![child]);
+    }
+    let Some(aggregate) = plan.downcast_ref::<AggregateExec>() else {
+        return Ok(plan);
+    };
+    let columns = aggregate.group_expr().expr().len();
+    if columns == 0
+        || !matches!(
+            aggregate.mode(),
+            AggregateMode::Final | AggregateMode::FinalPartitioned
+        )
+    {
+        return Ok(plan);
+    }
+    let Some(input) = spark_ordered(aggregate.input(), columns) else {
+        return Ok(plan);
+    };
+    plan.with_new_children(vec![input])
+}
+
+/// The exchange under an output aggregate as an [`OrderedMergeExec`] in
+/// Spark order; `None` when its maps are not Spark's (a shuffle below).
+fn spark_ordered(plan: &Arc<dyn ExecutionPlan>, columns: usize) -> Option<Arc<dyn ExecutionPlan>> {
+    if let Some(coalesce) = plan.downcast_ref::<CoalesceBatchesExec>() {
+        let input = spark_ordered(coalesce.input(), columns)?;
+        return Some(Arc::new(CoalesceBatchesExec::new(
+            input,
+            coalesce.target_batch_size(),
+        )));
+    }
+    let leaf_maps = |partial: &Arc<dyn ExecutionPlan>| {
+        let Some(aggregate) = partial.downcast_ref::<AggregateExec>() else {
+            return false;
+        };
+        !aggregate
+            .input()
+            .exists(|p| {
+                Ok(p.downcast_ref::<RepartitionExec>()
+                    .is_some_and(|r| !matches!(r.partitioning(), Partitioning::RoundRobinBatch(_)))
+                    || p.downcast_ref::<AggregateExec>().is_some()
+                    || p.downcast_ref::<OrderedMergeExec>().is_some())
+            })
+            .unwrap_or(true)
+    };
+    if let Some(merge) = plan.downcast_ref::<OrderedMergeExec>() {
+        if merge.spark_order.is_some() || !leaf_maps(&merge.input) {
+            return None;
+        }
+        return Some(Arc::new(OrderedMergeExec::new(
+            Arc::clone(&merge.input),
+            merge.partitioning.clone(),
+            merge.sort_key,
+            Some(columns),
+        )));
+    }
+    let (input, partitioning) = if let Some(r) = plan.downcast_ref::<RepartitionExec>() {
+        if !matches!(r.partitioning(), Partitioning::Hash(..)) || r.preserve_order() {
+            return None;
+        }
+        (r.input(), r.partitioning().clone())
+    } else if let Some(c) = plan.downcast_ref::<CoalescePartitionsExec>() {
+        (c.input(), Partitioning::UnknownPartitioning(1))
+    } else {
+        return None;
+    };
+    let input = ordered_partial(input, false).unwrap_or_else(|| Arc::clone(input));
+    if !leaf_maps(&input) {
+        return None;
+    }
+    Some(Arc::new(OrderedMergeExec::new(
+        input,
+        partitioning,
+        None,
+        Some(columns),
+    )))
+}
+
+/// Spark's `HashAggregate` output order over one coalesced reduce
+/// partition: each map's partials stably sorted by shuffle partition
+/// (`pmod(murmur3(keys, 42), 200)`), maps one after another; the final
+/// aggregate then emits groups first-seen, as `BytesToBytesMap` iterates.
+fn spark_output_order(
+    partitions: Vec<Vec<RecordBatch>>,
+    columns: usize,
+) -> Result<Vec<RecordBatch>> {
+    use datafusion::arrow::array::UInt64Array;
+    use datafusion::arrow::compute::{
+        SortColumn, concat_batches, lexsort_to_indices, take_record_batch,
+    };
+    let mut maps = Vec::new();
+    for batches in partitions {
+        let Some(first) = batches.first() else {
+            continue;
+        };
+        let batch = concat_batches(&first.schema(), &batches)?;
+        let hashes = crate::spark_hash::hash_rows(&batch.columns()[..columns])?;
+        let shuffle = hashes.iter().map(|&h| (h as i32).rem_euclid(200) as u64);
+        let order = lexsort_to_indices(
+            &[
+                SortColumn {
+                    values: Arc::new(UInt64Array::from_iter_values(shuffle)),
+                    options: None,
+                },
+                SortColumn {
+                    values: Arc::new(UInt64Array::from_iter_values(0..batch.num_rows() as u64)),
+                    options: None,
+                },
+            ],
+            None,
+        )?;
+        maps.push(take_record_batch(&batch, &order)?);
+    }
+    Ok(maps)
 }

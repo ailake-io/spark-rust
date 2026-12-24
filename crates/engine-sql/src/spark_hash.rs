@@ -129,6 +129,59 @@ pub(crate) fn hash_value(value: &ScalarValue, seed: u32) -> Result<u32> {
     })
 }
 
+/// Spark's `Murmur3Hash(columns, 42)` per row (NULLs keep the seed), as
+/// `HashPartitioning` uses. Unsigned integers (DataFusion's grouping id)
+/// hash as Spark's BIGINT `spark_grouping_id`.
+pub(crate) fn hash_rows(columns: &[datafusion::arrow::array::ArrayRef]) -> Result<Vec<u32>> {
+    use datafusion::arrow::array::AsArray;
+    use datafusion::arrow::datatypes as T;
+    let rows = columns.first().map_or(0, |c| c.len());
+    let mut hashes = vec![42_u32; rows];
+    for column in columns {
+        let each = |hashes: &mut [u32], f: &dyn Fn(usize, u32) -> u32| {
+            for (row, hash) in hashes.iter_mut().enumerate() {
+                if column.is_valid(row) {
+                    *hash = f(row, *hash);
+                }
+            }
+        };
+        match column.data_type() {
+            DataType::Int64 => {
+                let a = column.as_primitive::<T::Int64Type>();
+                each(&mut hashes, &|row, seed| hash_long(a.value(row), seed));
+            }
+            DataType::Int32 | DataType::Date32 => {
+                let a = datafusion::arrow::compute::cast(column, &DataType::Int32)?;
+                let a = a.as_primitive::<T::Int32Type>();
+                each(&mut hashes, &|row, seed| hash_int(a.value(row), seed));
+            }
+            DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
+                let a = datafusion::arrow::compute::cast(column, &DataType::Int64)?;
+                let a = a.as_primitive::<T::Int64Type>();
+                each(&mut hashes, &|row, seed| hash_long(a.value(row), seed));
+            }
+            DataType::Utf8 => {
+                let a = column.as_string::<i32>();
+                each(&mut hashes, &|row, seed| {
+                    hash_bytes(a.value(row).as_bytes(), seed)
+                });
+            }
+            DataType::Utf8View => {
+                let a = column.as_string_view();
+                each(&mut hashes, &|row, seed| {
+                    hash_bytes(a.value(row).as_bytes(), seed)
+                });
+            }
+            _ => {
+                for (row, hash) in hashes.iter_mut().enumerate() {
+                    *hash = hash_value(&ScalarValue::try_from_array(column, row)?, *hash)?;
+                }
+            }
+        }
+    }
+    Ok(hashes)
+}
+
 fn hash_array(array: Arc<dyn Array>, seed: u32) -> Result<u32> {
     let mut hash = seed;
     for index in 0..array.len() {
