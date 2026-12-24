@@ -116,6 +116,7 @@ mod spark_ml_stop_words_remover;
 mod spark_ml_string_indexer;
 mod spark_names;
 mod spark_nondeterministic;
+mod spark_nullability;
 pub use spark_nondeterministic::{
     spark_check_nondeterministic_expression, spark_expression_is_nondeterministic,
     spark_is_aggregate_function, spark_is_nondeterministic_function,
@@ -19478,6 +19479,7 @@ impl NativeSession {
         );
         // Last: wraps the final definition of each function it covers.
         spark_implicit_casts::wrap_registered(&context);
+        spark_nullability::wrap_registered(&context, &ansi_enabled);
         drop_shadowed_aliases(&context);
         Self {
             join_side_aliases: Default::default(),

@@ -76,6 +76,13 @@ impl AnalyzerRule for SparkTemporalStringRule {
                             let local = local_time(inner.as_ref().clone());
                             return Ok(Transformed::yes(local.cast_to(field.data_type(), &schema)?));
                         }
+                        // Same for timestamps nested in arrays, maps and structs.
+                        if nests_plain_timestamp(field.data_type())
+                            && inner.get_type(&schema).is_ok_and(|t| nests_timezone(&t))
+                        {
+                            let local = local_nested(inner.as_ref().clone());
+                            return Ok(Transformed::yes(local.cast_to(field.data_type(), &schema)?));
+                        }
                     }
                     // String concatenation casts its operands to text as
                     // Spark's CAST(... AS STRING) does.
@@ -1094,6 +1101,201 @@ pub(crate) fn local_time(arg: Expr) -> Expr {
     Expr::ScalarFunction(ScalarFunction::new_udf(
         Arc::new(ScalarUDF::new_from_impl(SparkLocalTime {
             inner: datafusion::functions::datetime::to_local_time::ToLocalTimeFunc::new(),
+        })),
+        vec![arg],
+    ))
+}
+
+/// Session-local wall clock for timestamps nested in arrays, maps and
+/// structs (Arrow's cast keeps the UTC one), as `to_local_time` does for a
+/// top-level value. Nested timestamps come out as `Timestamp(µs)`.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct SparkLocalNested {
+    signature: Signature,
+}
+
+fn without_timezones(data_type: &DataType) -> DataType {
+    use datafusion::arrow::datatypes::Field;
+    let field = |f: &Field| Arc::new(f.clone().with_data_type(without_timezones(f.data_type())));
+    match data_type {
+        DataType::Timestamp(_, Some(_)) => DataType::Timestamp(TimeUnit::Microsecond, None),
+        DataType::List(f) => DataType::List(field(f)),
+        DataType::LargeList(f) => DataType::LargeList(field(f)),
+        DataType::Struct(fields) => DataType::Struct(fields.iter().map(|f| field(f)).collect()),
+        DataType::Map(f, sorted) => DataType::Map(field(f), *sorted),
+        other => other.clone(),
+    }
+}
+
+fn localize(
+    array: &datafusion::arrow::array::ArrayRef,
+) -> Result<datafusion::arrow::array::ArrayRef> {
+    use datafusion::arrow::array::{
+        LargeListArray, ListArray, MapArray, StructArray, TimestampMicrosecondArray,
+        as_large_list_array, as_list_array, as_map_array, as_struct_array,
+    };
+    use datafusion::arrow::datatypes::TimestampMicrosecondType;
+    let target = without_timezones(array.data_type());
+    let field = |t: &DataType| match t {
+        DataType::List(f) | DataType::LargeList(f) | DataType::Map(f, _) => f.clone(),
+        _ => unreachable!(),
+    };
+    Ok(match array.data_type() {
+        DataType::Timestamp(_, Some(tz)) => {
+            let tz: datafusion::arrow::array::timezone::Tz = tz.parse()?;
+            let micros = datafusion::arrow::compute::cast(
+                array,
+                &DataType::Timestamp(TimeUnit::Microsecond, Some(tz.to_string().into())),
+            )?;
+            let micros = micros
+                .as_any()
+                .downcast_ref::<TimestampMicrosecondArray>()
+                .expect("cast to µs");
+            let local: TimestampMicrosecondArray = micros
+                .iter()
+                .map(|value| {
+                    value.and_then(|v| {
+                        datafusion::arrow::array::temporal_conversions::as_datetime_with_timezone::<
+                            TimestampMicrosecondType,
+                        >(v, tz)
+                        .map(|d| d.naive_local().and_utc().timestamp_micros())
+                    })
+                })
+                .collect();
+            Arc::new(local)
+        }
+        DataType::List(_) => {
+            let list = as_list_array(array);
+            Arc::new(ListArray::try_new(
+                field(&target),
+                list.offsets().clone(),
+                localize(list.values())?,
+                list.nulls().cloned(),
+            )?)
+        }
+        DataType::LargeList(_) => {
+            let list = as_large_list_array(array);
+            Arc::new(LargeListArray::try_new(
+                field(&target),
+                list.offsets().clone(),
+                localize(list.values())?,
+                list.nulls().cloned(),
+            )?)
+        }
+        DataType::Struct(_) => {
+            let structs = as_struct_array(array);
+            let DataType::Struct(fields) = target else {
+                unreachable!()
+            };
+            Arc::new(StructArray::try_new(
+                fields,
+                structs
+                    .columns()
+                    .iter()
+                    .map(localize)
+                    .collect::<Result<_>>()?,
+                structs.nulls().cloned(),
+            )?)
+        }
+        DataType::Map(_, sorted) => {
+            let map = as_map_array(array);
+            let entries: datafusion::arrow::array::ArrayRef = Arc::new(map.entries().clone());
+            let entries = localize(&entries)?;
+            Arc::new(MapArray::try_new(
+                field(&target),
+                map.offsets().clone(),
+                as_struct_array(&entries).clone(),
+                map.nulls().cloned(),
+                *sorted,
+            )?)
+        }
+        _ => array.clone(),
+    })
+}
+
+impl ScalarUDFImpl for SparkLocalNested {
+    fn name(&self) -> &str {
+        "spark_local_nested"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        Ok(types
+            .first()
+            .map(without_timezones)
+            .unwrap_or(DataType::Null))
+    }
+
+    fn return_field_from_args(
+        &self,
+        args: datafusion::logical_expr::ReturnFieldArgs,
+    ) -> Result<datafusion::arrow::datatypes::FieldRef> {
+        let types: Vec<_> = args
+            .arg_fields
+            .iter()
+            .map(|f| f.data_type().clone())
+            .collect();
+        Ok(Arc::new(datafusion::arrow::datatypes::Field::new(
+            self.name(),
+            self.return_type(&types)?,
+            args.arg_fields.iter().any(|f| f.is_nullable()),
+        )))
+    }
+
+    fn invoke_with_args(
+        &self,
+        args: datafusion::logical_expr::ScalarFunctionArgs,
+    ) -> Result<datafusion::logical_expr::ColumnarValue> {
+        use datafusion::logical_expr::ColumnarValue;
+        match &args.args[0] {
+            ColumnarValue::Array(array) => Ok(ColumnarValue::Array(localize(array)?)),
+            ColumnarValue::Scalar(scalar) => {
+                let array = localize(&scalar.to_array()?)?;
+                Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
+                    &array, 0,
+                )?))
+            }
+        }
+    }
+}
+
+/// Whether `data_type` nests a timestamp with a time zone.
+fn nests_timezone(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::List(f) | DataType::LargeList(f) | DataType::Map(f, _) => {
+            matches!(f.data_type(), DataType::Timestamp(_, Some(_)))
+                || nests_timezone(f.data_type())
+        }
+        DataType::Struct(fields) => fields.iter().any(|f| {
+            matches!(f.data_type(), DataType::Timestamp(_, Some(_)))
+                || nests_timezone(f.data_type())
+        }),
+        _ => false,
+    }
+}
+
+/// Whether `data_type` nests a timestamp without a time zone.
+fn nests_plain_timestamp(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::List(f) | DataType::LargeList(f) | DataType::Map(f, _) => {
+            matches!(f.data_type(), DataType::Timestamp(_, None))
+                || nests_plain_timestamp(f.data_type())
+        }
+        DataType::Struct(fields) => fields.iter().any(|f| {
+            matches!(f.data_type(), DataType::Timestamp(_, None))
+                || nests_plain_timestamp(f.data_type())
+        }),
+        _ => false,
+    }
+}
+
+fn local_nested(arg: Expr) -> Expr {
+    Expr::ScalarFunction(ScalarFunction::new_udf(
+        Arc::new(ScalarUDF::new_from_impl(SparkLocalNested {
+            signature: Signature::any(1, datafusion::logical_expr::Volatility::Immutable),
         })),
         vec![arg],
     ))
