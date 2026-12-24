@@ -2813,6 +2813,10 @@ where
         self.map(|(key, _)| key)
     }
 
+    pub fn values(&self) -> Rdd<V> {
+        self.map(|(_, value)| value)
+    }
+
     pub fn map_values<U, F>(&self, function: F) -> Rdd<(K, U)>
     where
         U: Clone + Send + Sync + 'static,
@@ -2827,10 +2831,6 @@ where
     K: Clone + Eq + std::hash::Hash + Send + Sync + 'static,
     V: Clone + Send + Sync + 'static,
 {
-    pub fn values(&self) -> Rdd<V> {
-        self.map(|(_, value)| value)
-    }
-
     pub fn flat_map_values<U, I, F>(&self, function: F) -> Rdd<(K, U)>
     where
         U: Clone + Send + Sync + 'static,
@@ -5419,10 +5419,6 @@ impl Rdd<f64> {
         Ok(stats)
     }
 
-    pub fn sum(&self) -> Result<f64, RddError> {
-        Ok(self.stats()?.sum)
-    }
-
     pub fn mean(&self) -> Result<f64, RddError> {
         Ok(self.stats()?.mean)
     }
@@ -5572,6 +5568,86 @@ impl Rdd<f64> {
                 high: observed.mean + margin,
             })
         }
+    }
+}
+
+/// Values supported by the generic RDD `sum` action.
+///
+/// Integer implementations report overflow for fixed-width Rust types. Use
+/// `num_bigint::BigInt` when the unbounded integer behavior of Python's `int`
+/// is required. Floating-point values are added in partition order, matching
+/// PySpark 4.3.0 with the Python 3.10.12 runtime used by the Spark Docker oracle.
+/// Python 3.14 changed built-in float `sum` to compensated summation, so its
+/// result can differ for cancellation-sensitive inputs.
+pub trait RddSumValue: Clone + Send + Sync + 'static {
+    fn zero() -> Self;
+
+    fn add(left: Self, right: Self) -> Result<Self, RddError>;
+
+    fn sum_partition(values: Vec<Self>) -> Result<Self, RddError> {
+        values.into_iter().try_fold(Self::zero(), Self::add)
+    }
+}
+
+macro_rules! impl_rdd_sum_checked_integer {
+    ($($value_type:ty),+ $(,)?) => {
+        $(
+            impl RddSumValue for $value_type {
+                fn zero() -> Self {
+                    0
+                }
+
+                fn add(left: Self, right: Self) -> Result<Self, RddError> {
+                    left.checked_add(right).ok_or(RddError::NumericOverflow)
+                }
+            }
+        )+
+    };
+}
+
+impl_rdd_sum_checked_integer!(
+    i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize
+);
+
+impl RddSumValue for num_bigint::BigInt {
+    fn zero() -> Self {
+        Self::from(0_u8)
+    }
+
+    fn add(left: Self, right: Self) -> Result<Self, RddError> {
+        Ok(left + right)
+    }
+}
+
+impl RddSumValue for f32 {
+    fn zero() -> Self {
+        0.0
+    }
+
+    fn add(left: Self, right: Self) -> Result<Self, RddError> {
+        Ok(left + right)
+    }
+}
+
+impl RddSumValue for f64 {
+    fn zero() -> Self {
+        0.0
+    }
+
+    fn add(left: Self, right: Self) -> Result<Self, RddError> {
+        Ok(left + right)
+    }
+}
+
+impl<T: RddSumValue> Rdd<T> {
+    /// Sums each partition and combines the partition totals in order.
+    pub fn sum(&self) -> Result<T, RddError> {
+        let mut total = T::zero();
+        for partition in 0..self.partition_count {
+            let partition_total = T::sum_partition(self.compute_partition(partition)?)?;
+            total = T::add(total, partition_total)?;
+        }
+        Ok(total)
     }
 }
 
@@ -5757,6 +5833,7 @@ pub enum RddError {
     EmptyReduce,
     InvalidTreeDepth,
     CountOverflow,
+    NumericOverflow,
     SampleSizeOverflow,
     CachePoisoned,
     CheckpointDataUnavailable,
@@ -5819,6 +5896,7 @@ impl fmt::Display for RddError {
             Self::EmptyReduce => write!(formatter, "cannot reduce an empty RDD"),
             Self::InvalidTreeDepth => write!(formatter, "tree aggregation depth must be positive"),
             Self::CountOverflow => write!(formatter, "RDD element count overflow"),
+            Self::NumericOverflow => write!(formatter, "RDD numeric sum overflow"),
             Self::SampleSizeOverflow => write!(
                 formatter,
                 "RDD sample size overflowed the local address space"
