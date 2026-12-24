@@ -158,6 +158,7 @@ pub mod spark_partition_id;
 pub mod spark_local_scan;
 mod spark_broadcast_join;
 mod spark_ordered_merge;
+mod spark_parquet_write;
 pub mod parquet_user_schema;
 mod spark_file_order;
 mod spark_interval_literal_rewrite;
@@ -7673,6 +7674,20 @@ impl ScalarUDFImpl for MakeYearMonthIntervalFunction {
         "make_ym_interval"
     }
 
+    // Null-intolerant: NULL only from a NULL argument (overflow errors).
+    fn return_field_from_args(
+        &self,
+        args: datafusion::logical_expr::ReturnFieldArgs,
+    ) -> Result<datafusion::arrow::datatypes::FieldRef> {
+        let types: Vec<_> = args.arg_fields.iter().map(|f| f.data_type().clone()).collect();
+        let nullable = args.arg_fields.iter().any(|f| f.is_nullable());
+        Ok(Arc::new(datafusion::arrow::datatypes::Field::new(
+            self.name(),
+            self.return_type(&types)?,
+            nullable,
+        )))
+    }
+
     fn signature(&self) -> &Signature {
         &self.signature
     }
@@ -7742,7 +7757,7 @@ impl ScalarUDFImpl for MakeYearMonthIntervalFunction {
             else {
                 if ansi_enabled {
                     return Err(DataFusionError::Execution(
-                        "[ARITHMETIC_OVERFLOW] make_ym_interval result exceeds interval range"
+                        "[INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION] Integer overflow while operating with intervals. Try devising appropriate values for the interval parameters. SQLSTATE: 22015"
                             .into(),
                     ));
                 }
@@ -11886,12 +11901,15 @@ pub fn user_error_message(error: &DataFusionError) -> String {
             other => other,
         };
         let (literal, source) = if value.contains(['.', 'e', 'E']) {
-            (format!("{value}D"), "DOUBLE")
+            let text = value
+                .parse::<f64>()
+                .map_or(value.clone(), spark_complex_string::java_double_string);
+            (format!("{text}D"), "DOUBLE")
         } else {
             (format!("{value}L"), "BIGINT")
         };
         return format!(
-            "[CAST_OVERFLOW] The value {literal} of the type \"{source}\" cannot be cast to \"{spark_target}\" due to an overflow. Use `try_cast` to tolerate overflow and return NULL instead. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error. SQLSTATE: 22003"
+            "[CAST_OVERFLOW] The value {literal} of the type \"{source}\" cannot be cast to \"{spark_target}\" due to an overflow. Use `try_cast` to tolerate overflow and return NULL instead. SQLSTATE: 22003"
         );
     }
     if let Some(rest) = text
@@ -18949,6 +18967,9 @@ impl NativeSession {
             spark_interval_arithmetic::SparkIntervalAbsFunction::new(),
         ));
         context.register_udf(ScalarUDF::new_from_impl(TryMakeIntervalFunction::new()));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_interval_arithmetic::SparkMakeIntervalFunction::new(),
+        ));
         context.register_udf(ScalarUDF::new_from_impl(TimeBucketFunction::new()));
         context.register_udf(ScalarUDF::new_from_impl(
             spark_time_window::SparkWindowArrayFunction::new(session_timezone.clone()),
@@ -23075,6 +23096,7 @@ impl NativeQuery {
                 .collect::<Vec<_>>();
             fresh.sort();
             for (index, file) in fresh.iter().enumerate() {
+                let index = spark_parquet_write::partition_of(file).unwrap_or(index);
                 // Spark writes `<uuid>.c000` inside partition directories.
                 let separator = if file.parent() == Some(root.as_path()) { '-' } else { '.' };
                 let target = file.with_file_name(format!(
@@ -23201,6 +23223,10 @@ impl NativeQuery {
                 .with_sort_by(sort_by.clone());
             let frame = frame.clone();
             let result = match format.to_ascii_lowercase().as_str() {
+                // Spark's layout: a file per partition, named by its id.
+                "parquet" if local && partition_by.is_empty() && sort_by.is_empty() => {
+                    spark_parquet_write::write_partitions(frame, &target, parquet_codec).await
+                }
                 "parquet" => {
                     let mut parquet = datafusion::config::TableParquetOptions::default();
                     parquet.global.compression = Some(parquet_codec.parse()?);

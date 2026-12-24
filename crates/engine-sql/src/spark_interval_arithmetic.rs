@@ -117,3 +117,81 @@ fn abs_interval(value: ScalarValue) -> Result<ScalarValue> {
         ))),
     }
 }
+
+/// Spark's ANSI `make_interval`: an overflow raises instead of DataFusion's
+/// NULL, so the result is NULL only for a NULL argument.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SparkMakeIntervalFunction {
+    inner: datafusion_spark::function::datetime::make_interval::SparkMakeInterval,
+}
+
+impl SparkMakeIntervalFunction {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: datafusion_spark::function::datetime::make_interval::SparkMakeInterval::new(),
+        }
+    }
+}
+
+impl ScalarUDFImpl for SparkMakeIntervalFunction {
+    fn name(&self) -> &str {
+        "make_interval"
+    }
+
+    fn signature(&self) -> &Signature {
+        self.inner.signature()
+    }
+
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        self.inner.return_type(types)
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<Arc<Field>> {
+        let types: Vec<_> = args
+            .arg_fields
+            .iter()
+            .map(|f| f.data_type().clone())
+            .collect();
+        Ok(Arc::new(Field::new(
+            self.name(),
+            self.return_type(&types)?,
+            args.arg_fields.iter().any(|f| f.is_nullable()),
+        )))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let ansi = args.config_options.execution.enable_ansi_mode;
+        let rows = args.number_rows;
+        let inputs = args
+            .args
+            .iter()
+            .map(|value| value.to_array(rows))
+            .collect::<Result<Vec<_>>>()?;
+        let result = self.inner.invoke_with_args(args)?;
+        if !ansi {
+            return Ok(result);
+        }
+        let output = result.to_array(rows)?;
+        for row in 0..rows {
+            if !output.is_null(row) || inputs.iter().any(|input| input.is_null(row)) {
+                continue;
+            }
+            // Spark casts the seconds to DECIMAL(18, 6) first.
+            let seconds = inputs
+                .get(6)
+                .and_then(|secs| ScalarValue::try_from_array(secs, row).ok())
+                .and_then(|secs| secs.cast_to(&DataType::Float64).ok());
+            if let Some(ScalarValue::Float64(Some(secs))) = seconds {
+                if !(secs.abs() < 1e12) {
+                    return Err(DataFusionError::Execution(format!(
+                        "[NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION]  {secs} cannot be represented as Decimal(18, 6). If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error, and return NULL instead. SQLSTATE: 22003"
+                    )));
+                }
+            }
+            return Err(DataFusionError::Execution(
+                "[ARITHMETIC_OVERFLOW] overflow. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error. SQLSTATE: 22003".into(),
+            ));
+        }
+        Ok(result)
+    }
+}

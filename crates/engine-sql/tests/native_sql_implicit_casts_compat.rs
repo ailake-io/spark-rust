@@ -506,6 +506,20 @@ async fn date_arithmetic_and_decimal_casts_follow_spark() {
             .unwrap(),
         "x2024-01-02 10:00:00INTERVAL '03' HOUR"
     );
+    // ANSI: interval and cast overflows raise Spark's errors.
+    for (sql, expected) in [
+        (
+            "SELECT CAST(make_interval(178956970, 12) AS STRING)",
+            "[ARITHMETIC_OVERFLOW] overflow.",
+        ),
+        (
+            "SELECT CAST(make_ym_interval(2147483647, 12) AS STRING)",
+            "[INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION]",
+        ),
+    ] {
+        let error = value(sql).await.expect_err(sql);
+        assert!(error.contains(expected), "{sql}: {error}");
+    }
     let error = value("SELECT CAST(99.999 AS DECIMAL(4,2))")
         .await
         .expect_err("overflow");
