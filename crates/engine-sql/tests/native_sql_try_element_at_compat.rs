@@ -57,6 +57,9 @@ async fn try_element_at_still_rejects_zero_index_in_both_ansi_modes() {
             .collect()
             .await
             .expect_err("Spark rejects index zero even in try_element_at");
-        assert!(error.to_string().contains("must not be 0"));
+        assert!(
+            error.to_string().contains("INVALID_INDEX_OF_ZERO"),
+            "{error}"
+        );
     }
 }

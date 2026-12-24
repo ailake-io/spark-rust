@@ -12,6 +12,9 @@ async fn nvl_short_circuits_fallback_and_coerces_to_common_type() {
         .collect()
         .await
         .expect("nvl should skip the invalid fallback when the first argument is non-null");
+    // VALUES arrive in Spark's slices: one batch each.
+    let batches =
+        vec![datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap()];
 
     let batch = &batches[0];
     assert_eq!(batch.num_rows(), 2);

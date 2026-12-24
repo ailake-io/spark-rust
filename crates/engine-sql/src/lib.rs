@@ -169,6 +169,7 @@ mod spark_reflect;
 mod spark_round_scale;
 mod spark_sentences;
 mod spark_sketch_hll;
+mod spark_variance;
 mod spark_sketch_kll;
 mod spark_sketch_kmv;
 mod spark_string_literals;
@@ -17787,6 +17788,21 @@ impl AggregateUDFImpl for SparkVectorAggregateFunction {
         )))
     }
 
+    fn state_fields(
+        &self,
+        args: datafusion::logical_expr::function::StateFieldsArgs,
+    ) -> Result<Vec<datafusion::arrow::datatypes::FieldRef>> {
+        use datafusion::arrow::datatypes::Field;
+        Ok(vec![
+            Arc::new(Field::new(
+                format!("{}[vector]", args.name),
+                DataType::List(Arc::new(Field::new_list_field(DataType::Float32, false))),
+                true,
+            )),
+            Arc::new(Field::new(format!("{}[count]", args.name), DataType::Int64, true)),
+        ])
+    }
+
     fn accumulator(
         &self,
         _acc_args: datafusion::logical_expr::function::AccumulatorArgs,
@@ -18391,21 +18407,13 @@ impl NativeSession {
             context.register_udaf(function);
         }
         context.register_udaf(spark_histogram_numeric::histogram_numeric());
-        // Spark exposes `variance` as an alias of sample variance. DataFusion
-        // registers `var`/`var_samp` but omits this Spark SQL name.
-        context.deregister_udaf("var");
-        context.register_udaf(
-            AggregateUDF::new_from_impl(
-                datafusion::functions_aggregate::variance::VarianceSample::new(),
-            )
-            .with_aliases(["variance"]),
-        );
-        // Spark also exposes `std` as a sample-standard-deviation alias.
-        context.deregister_udaf("stddev");
-        context.register_udaf(
-            AggregateUDF::new_from_impl(datafusion::functions_aggregate::stddev::Stddev::new())
-                .with_aliases(["std"]),
-        );
+        // Spark's CentralMomentAgg arithmetic (last digit equal to Spark).
+        for name in ["var", "var_samp", "var_pop", "stddev", "stddev_samp", "stddev_pop"] {
+            context.deregister_udaf(name);
+        }
+        for function in spark_variance::functions() {
+            context.register_udaf(function);
+        }
         context.register_udf(ScalarUDF::new_from_impl(like::LikeFunction::new()));
         // Spark concat supports string/numeric, binary and array inputs; the
         // backend's generic concat coercion rewrites ARRAY values to STRING.

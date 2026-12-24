@@ -66,7 +66,7 @@ impl AggregateUDFImpl for SparkListaggFunction {
 
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
         let mut fields = vec![list_field("values", &DataType::Utf8)];
-        for ordering in args.input_fields.iter().skip(2) {
+        for ordering in args.ordering_fields {
             fields.push(list_field("ordering", ordering.data_type()));
         }
         fields.push(Arc::new(Field::new("delimiter", DataType::Utf8, true)));
@@ -85,12 +85,10 @@ impl AggregateUDFImpl for SparkListaggFunction {
             .map(|sort| (sort.options.descending, sort.options.nulls_first))
             .collect::<Vec<_>>();
         let key_types = args
-            .expr_fields
+            .order_bys
             .iter()
-            .skip(2)
-            .take(order_bys.len())
-            .map(|field| field.data_type().clone())
-            .collect::<Vec<_>>();
+            .map(|sort| sort.expr.data_type(args.schema))
+            .collect::<Result<Vec<_>>>()?;
         Ok(Box::new(ListaggAccumulator {
             entries: Vec::new(),
             bytes: 0,
@@ -287,7 +285,7 @@ impl Accumulator for ListaggAccumulator {
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
-        let expected = 2 + self.order_bys.len();
+        let expected = 3 + self.order_bys.len();
         if states.len() != expected {
             return Err(DataFusionError::Internal(format!(
                 "spark_listagg merge expects {expected} state arrays, got {}",

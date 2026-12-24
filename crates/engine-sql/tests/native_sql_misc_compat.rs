@@ -61,7 +61,7 @@ async fn sql_keywords_table_matches_spark_catalog() {
         .collect();
     assert_eq!(first, ["ADD", "AFTER"]);
     assert_eq!(second, ["false", "false"]);
-    assert_eq!(value("SELECT count(*) FROM sql_keywords()").await, "326");
+    assert_eq!(value("SELECT count(*) FROM sql_keywords()").await, "444");
 }
 
 #[tokio::test]
@@ -109,8 +109,11 @@ async fn monotonically_increasing_id_numbers_rows() {
         .collect()
         .await
         .unwrap();
-    let rendered: Vec<String> = (0..3)
-        .map(|row| array_value_to_string(batches[0].column(0), row).unwrap())
+    let rendered: Vec<String> = batches
+        .iter()
+        .flat_map(|batch| {
+            (0..batch.num_rows()).map(|row| array_value_to_string(batch.column(0), row).unwrap())
+        })
         .collect();
     assert_eq!(rendered, ["0", "1", "2"]);
 }

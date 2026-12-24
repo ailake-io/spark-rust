@@ -20,6 +20,9 @@ async fn from_json_parses_constant_struct_schema_with_nested_values_permissively
         .collect()
         .await
         .expect("from_json should materialize nested Arrow values");
+    // VALUES arrive in Spark's slices: one batch each.
+    let batches =
+        vec![datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap()];
 
     let batch = &batches[0];
     assert_eq!(batch.num_rows(), 4);
@@ -95,6 +98,9 @@ async fn from_json_parses_iso_dates_into_date32_fields() {
         .collect()
         .await
         .expect("ISO date text should parse into a Spark DATE");
+    // VALUES arrive in Spark's slices: one batch each.
+    let batches =
+        vec![datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap()];
     let parsed = batches[0]
         .column(0)
         .as_any()
@@ -122,6 +128,9 @@ async fn from_json_applies_spark_date_format_option() {
         .collect()
         .await
         .expect("dateFormat should parse matching date strings");
+    // VALUES arrive in Spark's slices: one batch each.
+    let batches =
+        vec![datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap()];
     let parsed = batches[0]
         .column(0)
         .as_any()
@@ -144,6 +153,9 @@ async fn from_json_parses_decimal_fields_without_binary_float_loss() {
         .collect()
         .await
         .expect("JSON decimal tokens should materialize natively");
+    // VALUES arrive in Spark's slices: one batch each.
+    let batches =
+        vec![datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap()];
     let parsed = batches[0]
         .column(0)
         .as_any()
@@ -168,6 +180,9 @@ async fn from_json_parses_timestamp_ntz_fields_to_microsecond_precision() {
         .collect()
         .await
         .expect("local timestamp text should materialize natively");
+    // VALUES arrive in Spark's slices: one batch each.
+    let batches =
+        vec![datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap()];
     let parsed = batches[0]
         .column(0)
         .as_any()
@@ -197,6 +212,9 @@ async fn from_json_applies_spark_timestamp_ntz_format_option() {
         .collect()
         .await
         .expect("timestampNTZFormat should parse matching local timestamp strings");
+    // VALUES arrive in Spark's slices: one batch each.
+    let batches =
+        vec![datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap()];
     let parsed = batches[0]
         .column(0)
         .as_any()
@@ -223,6 +241,9 @@ async fn from_json_timestamp_schema_matches_spark_ltz_type_and_text() {
         .collect()
         .await
         .expect("Spark timestampFormat should parse the local timestamp");
+    // VALUES arrive in Spark's slices: one batch each.
+    let batches =
+        vec![datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap()];
     assert_eq!(
         array_value_to_string(batches[0].column(0), 0).unwrap(),
         "struct<time:timestamp>"
@@ -242,6 +263,9 @@ async fn from_json_decodes_binary_fields_from_base64() {
         .collect()
         .await
         .expect("Base64 JSON fields should materialize natively");
+    // VALUES arrive in Spark's slices: one batch each.
+    let batches =
+        vec![datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap()];
     let parsed = batches[0]
         .column(0)
         .as_any()
@@ -258,13 +282,20 @@ async fn from_json_decodes_binary_fields_from_base64() {
 
 #[tokio::test]
 async fn from_json_parses_time_fields_at_declared_precision() {
-    let batches = NativeSession::new()
+    let batches = {
+        let session = NativeSession::new();
+        session.set_spark_config("spark.sql.timeType.enabled", "true").unwrap();
+        session
+    }
         .sql("SELECT from_json('{\"default_precision\":\"12:34:56.123456789\",\"nanosecond_precision\":\"12:34:56.123456789\"}', 'struct<default_precision:time,nanosecond_precision:time(9)>') AS parsed")
         .await
         .expect("TIME DDL schemas should plan")
         .collect()
         .await
         .expect("JSON time values should materialize natively");
+    // VALUES arrive in Spark's slices: one batch each.
+    let batches =
+        vec![datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap()];
     let parsed = batches[0]
         .column(0)
         .as_any()
@@ -286,13 +317,20 @@ async fn from_json_parses_time_fields_at_declared_precision() {
 
 #[tokio::test]
 async fn from_json_applies_spark_time_format_option() {
-    let batches = NativeSession::new()
+    let batches = {
+        let session = NativeSession::new();
+        session.set_spark_config("spark.sql.timeType.enabled", "true").unwrap();
+        session
+    }
         .sql("SELECT from_json('{\"clock\":\"12.34.56\"}', 'struct<clock:time>', map('timeFormat', 'HH.mm.ss')) AS parsed")
         .await
         .expect("timeFormat option should plan")
         .collect()
         .await
         .expect("timeFormat should parse matching local time strings");
+    // VALUES arrive in Spark's slices: one batch each.
+    let batches =
+        vec![datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap()];
     let parsed = batches[0]
         .column(0)
         .as_any()
@@ -315,6 +353,9 @@ async fn from_json_supports_permissive_and_failfast_modes() {
         .collect()
         .await
         .expect("top-level NULL JSON should execute");
+    // VALUES arrive in Spark's slices: one batch each.
+    let batches =
+        vec![datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap()];
     assert!(batches[0].column(0).is_null(0));
 
     let permissive = NativeSession::new()
@@ -338,7 +379,12 @@ async fn from_json_supports_permissive_and_failfast_modes() {
         .collect()
         .await
         .expect("each row should use its own Spark parse mode");
-    let parsed = per_row_modes[0]
+    let per_row_modes = datafusion::arrow::compute::concat_batches(
+        &per_row_modes[0].schema(),
+        &per_row_modes,
+    )
+    .unwrap();
+    let parsed = per_row_modes
         .column(0)
         .as_any()
         .downcast_ref::<StructArray>()

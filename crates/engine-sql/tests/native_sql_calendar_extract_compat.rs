@@ -45,6 +45,9 @@ async fn calendar_extractors_match_spark_date_boundaries_and_nulls() {
         .collect()
         .await
         .expect("calendar extraction should execute");
+    // VALUES arrive in Spark's slices: one batch each.
+    let batches =
+        vec![datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap()];
 
     let batch = &batches[0];
     assert_eq!(batch.num_rows(), 5);
@@ -95,6 +98,9 @@ async fn calendar_extractors_use_session_timezone_for_ltz_values() {
         .collect()
         .await
         .expect("timezone calendar extraction should execute");
+    // VALUES arrive in Spark's slices: one batch each.
+    let batches =
+        vec![datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap()];
 
     let batch = &batches[0];
     assert_int_column(batch, 0, &[Some(2020)]);
@@ -123,6 +129,9 @@ async fn weekday_uses_monday_zero_and_dayname_returns_spark_abbreviations() {
         .collect()
         .await
         .expect("weekday/dayname query should execute");
+    // VALUES arrive in Spark's slices: one batch each.
+    let batches =
+        vec![datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap()];
     let batch = &batches[0];
     assert_int_column(batch, 0, &[Some(0)]);
     assert_int_column(batch, 1, &[Some(6)]);

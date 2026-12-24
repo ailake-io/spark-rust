@@ -33,9 +33,14 @@ pub struct SparkRange {
     pub partitions: usize,
 }
 
-/// Spark's `defaultParallelism` under `local[*]`: the number of cores.
+/// Spark's `defaultParallelism` under `local[*]`: the number of cores, or
+/// `SPARK_RUST_DEFAULT_PARALLELISM` (as `local[N]`).
 pub fn default_parallelism() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get())
+    std::env::var("SPARK_RUST_DEFAULT_PARALLELISM")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|&n: &usize| n > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
 }
 
 /// Upper bound on `range` partitions: each one becomes a task.

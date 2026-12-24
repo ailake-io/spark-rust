@@ -19,6 +19,9 @@ async fn greatest_and_least_skip_nulls_and_return_null_when_all_inputs_are_null(
         .collect()
         .await
         .expect("greatest/least should skip individual NULL arguments");
+    // VALUES arrive in Spark's slices: one batch each.
+    let batches =
+        vec![datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap()];
 
     let batch = &batches[0];
     assert_eq!(batch.num_rows(), 3);
@@ -57,6 +60,9 @@ async fn greatest_and_least_apply_spark_numeric_coercion() {
         .collect()
         .await
         .expect("mixed numeric greatest/least should execute");
+    // VALUES arrive in Spark's slices: one batch each.
+    let batches =
+        vec![datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap()];
 
     let batch = &batches[0];
     assert_eq!(batch.column(0).data_type(), &DataType::Float64);
@@ -90,6 +96,9 @@ async fn greatest_and_least_compare_strings_lexicographically() {
         .collect()
         .await
         .expect("string greatest/least should execute");
+    // VALUES arrive in Spark's slices: one batch each.
+    let batches =
+        vec![datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap()];
 
     let batch = &batches[0];
     assert_eq!(batch.column(0).data_type(), &DataType::Utf8);

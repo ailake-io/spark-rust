@@ -14,6 +14,9 @@ async fn seeded_random_functions_match_spark() {
         .collect()
         .await
         .expect("query should execute");
+    // VALUES arrive in Spark's slices: one batch each.
+    let batches =
+        vec![datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap()];
     let expected = [
         "0.7604953758285915",
         "0.7604953758285915",
@@ -37,6 +40,9 @@ async fn seeded_rand_continues_the_stream_across_rows() {
         .collect()
         .await
         .expect("query should execute");
+    // VALUES arrive in Spark's slices: one batch each.
+    let batches =
+        vec![datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap()];
     let values = (0..3)
         .map(|row| array_value_to_string(batches[0].column(0), row).unwrap())
         .collect::<Vec<_>>();

@@ -9,9 +9,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::Result;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::Result;
 use datafusion::execution::TaskContext;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
@@ -29,9 +29,35 @@ use futures::StreamExt;
 
 /// Aggregates whose result depends on the order rows reach them.
 const ORDER_SENSITIVE: &[&str] = &[
-    "any_value", "array_agg", "collect_list", "collect_set", "first", "first_value",
-    "hll_sketch_agg", "hll_union_agg", "last", "last_value", "listagg", "max_by", "min_by", "mode",
+    "any_value",
+    "array_agg",
+    "collect_list",
+    "collect_set",
+    "first",
+    "first_value",
+    "hll_sketch_agg",
+    "hll_union_agg",
+    "last",
+    "last_value",
+    "listagg",
+    "max_by",
+    "min_by",
+    "mode",
     "string_agg",
+    // Floating-point partials: the merge order changes the last digit.
+    "corr",
+    "regr_r2",
+    "regr_sxx",
+    "regr_sxy",
+    "regr_syy",
+    "std",
+    "stddev",
+    "stddev_pop",
+    "stddev_samp",
+    "var",
+    "var_pop",
+    "var_samp",
+    "variance",
 ];
 
 fn order_sensitive(aggregate: &AggregateExec) -> bool {
@@ -39,6 +65,21 @@ fn order_sensitive(aggregate: &AggregateExec) -> bool {
         let name = expr.fun().name().to_ascii_lowercase();
         ORDER_SENSITIVE.contains(&name.as_str())
     })
+}
+
+/// Partials over in-memory rows (Spark's `LocalTableScan` slices): small,
+/// and any floating-point merge must follow slice order to match Spark.
+fn reads_local_rows(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::datasource::source::DataSourceExec;
+    plan.exists(|plan| {
+        Ok(plan.downcast_ref::<DataSourceExec>().is_some_and(|scan| {
+            scan.data_source()
+                .downcast_ref::<MemorySourceConfig>()
+                .is_some()
+        }))
+    })
+    .unwrap_or(false)
 }
 
 #[derive(Debug, Default)]
@@ -54,15 +95,19 @@ impl PhysicalOptimizerRule for SparkOrderedMergeRule {
             let Some(aggregate) = plan.downcast_ref::<AggregateExec>() else {
                 return Ok(Transformed::no(plan));
             };
-            if !matches!(aggregate.mode(), AggregateMode::Final | AggregateMode::FinalPartitioned)
-                || !order_sensitive(aggregate)
+            if !matches!(
+                aggregate.mode(),
+                AggregateMode::Final | AggregateMode::FinalPartitioned
+            ) || !(order_sensitive(aggregate) || reads_local_rows(aggregate.input()))
             {
                 return Ok(Transformed::no(plan));
             }
             let Some(input) = ordered_exchange(aggregate.input()) else {
                 return Ok(Transformed::no(plan));
             };
-            Ok(Transformed::yes(Arc::clone(&plan).with_new_children(vec![input])?))
+            Ok(Transformed::yes(
+                Arc::clone(&plan).with_new_children(vec![input])?,
+            ))
         })
         .map(|transformed| transformed.data)
     }
@@ -80,7 +125,10 @@ impl PhysicalOptimizerRule for SparkOrderedMergeRule {
 fn ordered_exchange(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
     if let Some(coalesce) = plan.downcast_ref::<CoalesceBatchesExec>() {
         let input = ordered_exchange(coalesce.input())?;
-        return Some(Arc::new(CoalesceBatchesExec::new(input, coalesce.target_batch_size())));
+        return Some(Arc::new(CoalesceBatchesExec::new(
+            input,
+            coalesce.target_batch_size(),
+        )));
     }
     if let Some(repartition) = plan.downcast_ref::<RepartitionExec>() {
         let partitioning = repartition.partitioning();
@@ -156,7 +204,9 @@ impl ExecutionPlan for OrderedMergeExec {
 
     fn apply_expressions(
         &self,
-        _f: &mut dyn FnMut(&Arc<dyn datafusion::physical_plan::PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        _f: &mut dyn FnMut(
+            &Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+        ) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
         Ok(TreeNodeRecursion::Continue)
     }
@@ -165,10 +215,17 @@ impl ExecutionPlan for OrderedMergeExec {
         self: Arc<Self>,
         mut children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(Self::new(children.remove(0), self.partitioning.clone())))
+        Ok(Arc::new(Self::new(
+            children.remove(0),
+            self.partitioning.clone(),
+        )))
     }
 
-    fn execute(&self, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
         let input = Arc::clone(&self.input);
         let partitioning = self.partitioning.clone();
         let output = Arc::clone(&self.output);
@@ -176,7 +233,8 @@ impl ExecutionPlan for OrderedMergeExec {
         let batches = futures::stream::once(async move {
             let buckets = output
                 .get_or_try_init(|| async move {
-                    let partitions = datafusion::physical_plan::collect_partitioned(input, context).await?;
+                    let partitions =
+                        datafusion::physical_plan::collect_partitioned(input, context).await?;
                     let count = partitions.len();
                     let mut buckets = vec![Vec::new(); partitioning.partition_count()];
                     for (index, batches) in partitions.into_iter().enumerate() {
@@ -184,8 +242,12 @@ impl ExecutionPlan for OrderedMergeExec {
                             buckets[0].extend(batches);
                             continue;
                         }
-                        let mut partitioner =
-                            BatchPartitioner::try_new(partitioning.clone(), Time::new(), index, count)?;
+                        let mut partitioner = BatchPartitioner::try_new(
+                            partitioning.clone(),
+                            Time::new(),
+                            index,
+                            count,
+                        )?;
                         for batch in batches {
                             partitioner.partition(batch, |target, batch| {
                                 buckets[target].push(batch);

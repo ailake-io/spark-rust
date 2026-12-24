@@ -100,10 +100,8 @@ impl AnalyzerRule for SparkLocalScanRule {
 
 /// Wraps each foldable chain over client rows. `split` holds while every
 /// operator above keeps partitions apart (Spark's slices are only observable
-/// there); under an aggregate, join, sort or window the rows stay in one
-/// partition so merges keep the rows' order, as Spark's do.
-// ponytail: aggregates over multi-partition inputs (range, files) still
-// merge partials in arrival order; this only keeps local rows ordered.
+/// there) or an aggregate merges them in order; under a join, sort or window
+/// the rows stay in one partition so merges keep the rows' order.
 fn wrap(plan: LogicalPlan, split: bool) -> Result<Transformed<LogicalPlan>> {
     if let LogicalPlan::Extension(extension) = &plan {
         if extension.node.as_any().downcast_ref::<Node>().is_some() {
@@ -115,6 +113,11 @@ fn wrap(plan: LogicalPlan, split: bool) -> Result<Transformed<LogicalPlan>> {
         return Ok(Transformed::yes(LogicalPlan::Extension(Extension {
             node: Arc::new(Node { input: plan, schema, split }),
         })));
+    }
+    // Spark's partial aggregates run per slice; the final merge reads
+    // them in slice order (`spark_ordered_merge`), whatever is above.
+    if matches!(plan, LogicalPlan::Aggregate(_)) {
+        return plan.map_children(|child| wrap(child, true));
     }
     let keeps = split
         && matches!(

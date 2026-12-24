@@ -38,13 +38,17 @@ async fn corr_and_regr_r2_match_spark() {
             None,
         ),
     ] {
-        let batches = NativeSession::new()
-            .sql(sql)
-            .await
-            .expect("query should plan")
-            .collect()
-            .await
-            .expect("query should execute");
+        let batches = {
+            // Values from `local[1]`: one slice per VALUES.
+            std::env::set_var("SPARK_RUST_DEFAULT_PARALLELISM", "1");
+            NativeSession::new()
+        }
+        .sql(sql)
+        .await
+        .expect("query should plan")
+        .collect()
+        .await
+        .expect("query should execute");
         let column = batches[0].column(0);
         match expected {
             Some(expected) => {

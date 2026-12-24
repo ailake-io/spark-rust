@@ -5,13 +5,17 @@ use engine_sql::NativeSession;
 /// more cores Spark splits VALUES rows across partitions and the merge order
 /// changes the last digits.
 async fn rows(sql: &str) -> Vec<Vec<String>> {
-    let batches = NativeSession::new()
-        .sql(sql)
-        .await
-        .expect("query should plan")
-        .collect()
-        .await
-        .expect("query should execute");
+    let batches = {
+        // Values from `local[1]`: one slice per VALUES.
+        std::env::set_var("SPARK_RUST_DEFAULT_PARALLELISM", "1");
+        NativeSession::new()
+    }
+    .sql(sql)
+    .await
+    .expect("query should plan")
+    .collect()
+    .await
+    .expect("query should execute");
     batches
         .iter()
         .flat_map(|batch| {

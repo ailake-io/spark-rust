@@ -654,8 +654,16 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
                 }
                 FunctionArguments::Subquery(_) => return None,
             };
-            if !function.within_group.is_empty() {
-                return None;
+            let listagg = matches!(name.as_str(), "listagg" | "string_agg");
+            let within_group = match function.within_group.as_slice() {
+                [] => String::new(),
+                keys if listagg => format!(" WITHIN GROUP (ORDER BY {})", sort_keys(keys)?),
+                _ => return None,
+            };
+            // Spark fills in the default (NULL) delimiter.
+            let mut args = args;
+            if listagg && args.len() == 1 {
+                args.push("NULL".into());
             }
             let filter = match &function.filter {
                 Some(condition) => format!(" FILTER (WHERE {})", spark_name(condition)?),
@@ -745,7 +753,7 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
                     window_spec(&name, spec)?
                 ));
             }
-            let call = function_call(&name, args, distinct)? + &filter;
+            let call = function_call(&name, args, distinct)? + &within_group + &filter;
             match &function.over {
                 None => call,
                 Some(WindowType::WindowSpec(spec)) => {
@@ -1127,6 +1135,26 @@ const RANKING: &[&str] = &[
     "ntile",
 ];
 
+/// `x ASC NULLS FIRST, y DESC NULLS LAST`, Spark's sort-order text.
+fn sort_keys(order_by: &[sqlparser::ast::OrderByExpr]) -> Option<String> {
+    let mut keys = Vec::with_capacity(order_by.len());
+    for key in order_by {
+        let ascending = match key.options.sort {
+            None | Some(sqlparser::ast::OrderBySort::Asc) => true,
+            Some(sqlparser::ast::OrderBySort::Desc) => false,
+            Some(_) => return None,
+        };
+        let nulls_first = key.options.nulls_first.unwrap_or(ascending);
+        keys.push(format!(
+            "{} {} NULLS {}",
+            spark_name(&key.expr)?,
+            if ascending { "ASC" } else { "DESC" },
+            if nulls_first { "FIRST" } else { "LAST" }
+        ));
+    }
+    Some(keys.join(", "))
+}
+
 fn window_spec(function: &str, spec: &sqlparser::ast::WindowSpec) -> Option<String> {
     if spec.window_name.is_some() {
         return None;
@@ -1136,22 +1164,7 @@ fn window_spec(function: &str, spec: &sqlparser::ast::WindowSpec) -> Option<Stri
         parts.push(format!("PARTITION BY {}", names(&spec.partition_by)?));
     }
     if !spec.order_by.is_empty() {
-        let mut keys = Vec::with_capacity(spec.order_by.len());
-        for key in &spec.order_by {
-            let ascending = match key.options.sort {
-                None | Some(sqlparser::ast::OrderBySort::Asc) => true,
-                Some(sqlparser::ast::OrderBySort::Desc) => false,
-                Some(_) => return None,
-            };
-            let nulls_first = key.options.nulls_first.unwrap_or(ascending);
-            keys.push(format!(
-                "{} {} NULLS {}",
-                spark_name(&key.expr)?,
-                if ascending { "ASC" } else { "DESC" },
-                if nulls_first { "FIRST" } else { "LAST" }
-            ));
-        }
-        parts.push(format!("ORDER BY {}", keys.join(", ")));
+        parts.push(format!("ORDER BY {}", sort_keys(&spec.order_by)?));
     }
     parts.push(match &spec.window_frame {
         Some(frame) => {

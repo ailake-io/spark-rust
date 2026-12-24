@@ -292,11 +292,27 @@ impl AggregateUDFImpl for TopKAggFunction {
 
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         let item = self.item_type(args.expr_fields[0].data_type())?;
+        // The final merge never sees the arguments: take `k` from the plan.
+        let k = match self.kind {
+            TopKAgg::TopK => args
+                .exprs
+                .get(1)
+                .and_then(|expr| {
+                    expr.downcast_ref::<datafusion::physical_expr::expressions::Literal>()
+                })
+                .and_then(|literal| literal.value().cast_to(&DataType::Int64).ok())
+                .and_then(|value| match value {
+                    ScalarValue::Int64(Some(k)) => Some(k),
+                    _ => None,
+                })
+                .unwrap_or(DEFAULT_K),
+            _ => DEFAULT_K,
+        };
         Ok(Box::new(TopKAccumulator {
             kind: self.kind,
             item,
             counter: None,
-            k: DEFAULT_K,
+            k,
         }))
     }
 }
