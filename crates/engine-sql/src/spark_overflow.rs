@@ -433,6 +433,16 @@ pub(crate) fn spark_text(expr: &Expr) -> String {
         {
             format!("DATE '{}'", spark_text(&cast.expr))
         }
+        Expr::Cast(cast)
+            if matches!(cast.expr.as_ref(), Expr::Literal(value, _) if is_text(&value.data_type()))
+                && matches!(cast.field.data_type(), DataType::Timestamp(..)) =>
+        {
+            format!(
+                "{} '{}'",
+                spark_type(cast.field.data_type()),
+                spark_text(&cast.expr)
+            )
+        }
         Expr::Cast(cast) => format!(
             "CAST({} AS {})",
             spark_text(&cast.expr),

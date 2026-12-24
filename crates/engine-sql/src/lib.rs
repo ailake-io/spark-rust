@@ -11672,6 +11672,10 @@ pub fn user_error_message(error: &DataFusionError) -> String {
     if text.starts_with('[') {
         return text;
     }
+    // Arrow's negation of the minimum integer, Spark's `UnaryMinus` overflow.
+    if text.contains("Overflow happened on: - ") {
+        return "[ARITHMETIC_OVERFLOW] overflow. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error. SQLSTATE: 22003".to_owned();
+    }
     // A Spark error raised under another wrapper (e.g. inside an aggregate).
     for wrapper in ["Execution error: [", "Error during planning: ["] {
         if let Some(start) = text.find(wrapper) {
@@ -18354,6 +18358,7 @@ impl NativeSession {
                     Arc::new(spark_arg_types::SparkArgTypesRule),
                     Arc::new(spark_cast_rules::SparkCastRule),
                     Arc::new(datafusion::optimizer::analyzer::type_coercion::TypeCoercion::new()),
+                    Arc::new(spark_cast_rules::SparkLegacyCoercionCastRule),
                 ])
                 .with_analyzer_rule(Arc::new(any_value::AnyValueConstantOptionRule))
                 .with_analyzer_rule(Arc::new(NormalizeDistinctMapsRule))
@@ -18730,6 +18735,8 @@ impl NativeSession {
         context.register_udf(ScalarUDF::new_from_impl(
             spark_dialect::BitwiseNotFunction::new(),
         ));
+        context.register_udf(ScalarUDF::new_from_impl(spark_dialect::NegateFunction::new(true)));
+        context.register_udf(ScalarUDF::new_from_impl(spark_dialect::NegateFunction::new(false)));
         context.deregister_udf("not");
         context.register_udf(ScalarUDF::new_from_impl(
             spark_dialect::SparkNotFunction::new(),
@@ -21524,6 +21531,10 @@ impl NativeSession {
     /// Plans text whose string literals hold their final values (see
     /// [`spark_string_literals`]); never normalizes again.
     async fn sql_normalized(&self, query: &str) -> Result<NativeQuery> {
+        // Before any rewrite reprints the query: sqlparser prints `- -x` as
+        // the comment `--x`.
+        let unary = spark_dialect::rewrite_unary_minus(query);
+        let query = unary.as_deref().unwrap_or(query);
         // Mantém DDL, DML e comandos de sessão habilitados como no uso normal
         // do Spark SQL. O parser/executor DataFusion ainda limita quais
         // comandos Spark específicos estão implementados nativamente.

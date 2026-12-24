@@ -624,3 +624,154 @@ pub(crate) fn to_standard_sql(sql: &str) -> Option<String> {
             .join("; "),
     )
 }
+
+/// Spark's unary minus casts a string operand to DOUBLE (`-'2'` is -2.0);
+/// DataFusion's SQL planner rejects it before any coercion runs. Runs after
+/// output names are taken, and turns `-expr` into `spark_negate(expr)`,
+/// which coerces like `abs` and simplifies back to `Expr::Negative`.
+pub(crate) fn rewrite_unary_minus(sql: &str) -> Option<String> {
+    use sqlparser::ast::{VisitMut, VisitorMut};
+    use std::ops::ControlFlow;
+    /// Whether it changed, and how many `INTERVAL`s it is inside (their
+    /// `-'1'` value is the interval's sign).
+    struct Rewriter(bool, usize);
+    impl VisitorMut for Rewriter {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<()> {
+            if matches!(expression, Expr::Interval(_)) {
+                self.1 += 1;
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<()> {
+            if matches!(expression, Expr::Interval(_)) {
+                self.1 -= 1;
+                return ControlFlow::Continue(());
+            }
+            if self.1 > 0 {
+                return ControlFlow::Continue(());
+            }
+            // DataFusion plans `SUBSTRING`/`substr` syntax with its own UDF,
+            // past Spark's implicit casts (`substring(s, '2')`).
+            if let Expr::Substring {
+                expr,
+                substring_from: Some(from),
+                substring_for,
+                shorthand,
+                ..
+            } = expression
+            {
+                let mut args = vec![(**expr).clone(), (**from).clone()];
+                args.extend(substring_for.as_deref().cloned());
+                let name = if *shorthand { "substr" } else { "substring" };
+                *expression = call(name, args);
+                self.0 = true;
+                return ControlFlow::Continue(());
+            }
+            if let Expr::UnaryOp {
+                op: op @ (UnaryOperator::Minus | UnaryOperator::Plus),
+                expr,
+            } = expression
+            {
+                let name = if *op == UnaryOperator::Minus {
+                    "spark_negate"
+                } else {
+                    "spark_positive"
+                };
+                if !matches!(
+                    **expr,
+                    Expr::Value(sqlparser::ast::ValueWithSpan {
+                        value: Value::Number(..),
+                        ..
+                    }) | Expr::Interval(_)
+                ) {
+                    *expression = call(name, vec![(**expr).clone()]);
+                    self.0 = true;
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let lower = sql.to_ascii_lowercase();
+    if !sql.contains(['-', '+']) && !lower.contains("substr") {
+        return None;
+    }
+    let mut statements = Parser::parse_sql(&SparkDialect, sql).ok()?;
+    let mut rewriter = Rewriter(false, 0);
+    let _ = statements.visit(&mut rewriter);
+    rewriter.0.then(|| {
+        statements
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ")
+    })
+}
+
+/// `spark_negate(x)`: `-x` after Spark's operand coercion.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct NegateFunction {
+    negate: bool,
+    signature: Signature,
+}
+
+impl NegateFunction {
+    /// `spark_negate` (`-x`), or `spark_positive` (`+x`) without `negate`.
+    pub(crate) fn new(negate: bool) -> Self {
+        Self {
+            negate,
+            signature: Signature::any(1, Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for NegateFunction {
+    fn name(&self) -> &str {
+        if self.negate {
+            "spark_negate"
+        } else {
+            "spark_positive"
+        }
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, argument_types: &[DataType]) -> Result<DataType> {
+        Ok(argument_types.first().cloned().unwrap_or(DataType::Null))
+    }
+
+    fn simplify(
+        &self,
+        mut args: Vec<datafusion::logical_expr::Expr>,
+        _info: &datafusion::logical_expr::simplify::SimplifyContext,
+    ) -> Result<datafusion::logical_expr::simplify::ExprSimplifyResult> {
+        let Some(arg) = args.pop() else {
+            return Err(DataFusionError::Plan("- expects one argument".into()));
+        };
+        Ok(
+            datafusion::logical_expr::simplify::ExprSimplifyResult::Simplified(if self.negate {
+                datafusion::logical_expr::Expr::Negative(Box::new(arg))
+            } else {
+                arg
+            }),
+        )
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let [value] = args.args.as_slice() else {
+            return Err(DataFusionError::Plan("- expects one argument".into()));
+        };
+        if !self.negate {
+            return Ok(value.clone());
+        }
+        match value {
+            ColumnarValue::Scalar(scalar) => Ok(ColumnarValue::Scalar(scalar.arithmetic_negate()?)),
+            ColumnarValue::Array(array) => Ok(ColumnarValue::Array(
+                datafusion::arrow::compute::kernels::numeric::neg(array)?,
+            )),
+        }
+    }
+}

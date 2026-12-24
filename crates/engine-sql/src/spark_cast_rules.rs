@@ -39,6 +39,47 @@ impl AnalyzerRule for SparkCastRule {
     }
 }
 
+/// Without ANSI, Spark's implicit string casts (`-'x'`, `abs('x')`,
+/// `'1.5' = 1`) are legacy casts: malformed input gives NULL and integral
+/// targets truncate. Runs after `TypeCoercion`, which inserts them.
+#[derive(Debug, Default)]
+pub(crate) struct SparkLegacyCoercionCastRule;
+
+impl AnalyzerRule for SparkLegacyCoercionCastRule {
+    fn name(&self) -> &str {
+        "spark_legacy_coercion_casts"
+    }
+
+    fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
+        if config.execution.enable_ansi_mode {
+            return Ok(plan);
+        }
+        plan.transform_up_with_subqueries(|plan| {
+            let schema = merge_schema(&plan.inputs());
+            let names = NamePreserver::new(&plan);
+            plan.map_expressions(|expr| {
+                let name = names.save(&expr);
+                let rewritten = expr.transform_up(|expr| match expr {
+                    Expr::Cast(Cast { expr: inner, field }) => {
+                        let legacy = inner
+                            .get_type(&schema)
+                            .ok()
+                            .filter(is_string)
+                            .and_then(|source| legacy_cast(&inner, &source, field.data_type()));
+                        Ok(match legacy {
+                            Some(legacy) => Transformed::yes(legacy),
+                            None => Transformed::no(Expr::Cast(Cast { expr: inner, field })),
+                        })
+                    }
+                    other => Ok(Transformed::no(other)),
+                })?;
+                Ok(rewritten.update_data(|expr| name.restore(expr)))
+            })
+        })
+        .map(|transformed| transformed.data)
+    }
+}
+
 fn is_string(data_type: &DataType) -> bool {
     matches!(
         data_type,
@@ -72,7 +113,7 @@ fn rewrite(expr: Expr, schema: &DFSchema, ansi: bool) -> Result<Transformed<Expr
             rewrite_cast(*inner, field.data_type().clone(), true, schema, ansi)
         }
         Expr::Case(case) => rewrite_case(case, schema),
-        Expr::ScalarFunction(function) => rewrite_branch_function(function, schema),
+        Expr::ScalarFunction(function) => rewrite_branch_function(function, schema, ansi),
         other => Ok(Transformed::no(other)),
     }
 }
@@ -171,8 +212,9 @@ fn rewrite_case(mut case: Case, schema: &DFSchema) -> Result<Transformed<Expr>> 
 fn rewrite_branch_function(
     mut function: ScalarFunction,
     schema: &DFSchema,
+    ansi: bool,
 ) -> Result<Transformed<Expr>> {
-    check_input_types(&function, schema)?;
+    check_input_types(&function, schema, ansi)?;
     if function.func.name() == "stack" {
         check_stack_types(&function.args, schema)?;
         return Ok(Transformed::no(Expr::ScalarFunction(function)));
@@ -362,7 +404,7 @@ const INPUT_TYPES: &[(&str, &[usize], Accepts)] = &[
     ("to_base32", &[0], Accepts::TextOrBinary),
 ];
 
-fn check_input_types(function: &ScalarFunction, schema: &DFSchema) -> Result<()> {
+fn check_input_types(function: &ScalarFunction, schema: &DFSchema, ansi: bool) -> Result<()> {
     let name = function.func.name();
     // The one-argument form converts a DATE; Spark rejects other inputs.
     if name == "try_make_timestamp"
@@ -376,6 +418,38 @@ fn check_input_types(function: &ScalarFunction, schema: &DFSchema) -> Result<()>
             "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"make_timestamp\": \
              the single argument must be a DATE"
         );
+    }
+    // ANSI casts the text and fails with CAST_INVALID_INPUT instead.
+    if !ansi && matches!(name, "date_add" | "date_sub") {
+        if let Some(Expr::Literal(value, _)) = function.args.get(1) {
+            if let Some(Some(text)) = value.try_as_str() {
+                if text.trim().parse::<i32>().is_err() {
+                    return plan_err!(
+                        "[SECOND_FUNCTION_ARGUMENT_NOT_INTEGER] The second argument of {name} function needs to be an integer. SQLSTATE: 22023"
+                    );
+                }
+            }
+        }
+    }
+    if name == "spark_negate" || name == "spark_positive" {
+        let data_type = function.args[0].get_type(schema)?;
+        let accepted = data_type.is_numeric()
+            || matches!(
+                data_type,
+                DataType::Null | DataType::Interval(_) | DataType::Duration(_)
+            )
+            || matches!(
+                data_type,
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            );
+        if !accepted {
+            let text = crate::spark_overflow::spark_text(&function.args[0]);
+            let sign = if name == "spark_negate" { '-' } else { '+' };
+            return plan_err!(
+                "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"({sign} {text})\" due to data type mismatch: The first parameter requires the (\"NUMERIC\" or \"INTERVAL DAY TO SECOND\" or \"INTERVAL YEAR TO MONTH\" or \"INTERVAL\") type, however \"{text}\" has the type \"{}\". SQLSTATE: 42K09",
+                crate::spark_overflow::spark_type(&data_type)
+            );
+        }
     }
     if name == "~" {
         let data_type = function.args[0].get_type(schema)?;

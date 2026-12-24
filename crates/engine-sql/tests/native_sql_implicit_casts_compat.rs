@@ -365,8 +365,14 @@ async fn string_operands_coerce_like_spark_ansi() {
         ("SELECT 2 & 3.0D", "BINARY_OP_DIFF_TYPES"),
         ("SELECT true + 1", "BINARY_OP_DIFF_TYPES"),
         ("SELECT ~1.5D", "requires the \"INTEGRAL\" type"),
-        ("SELECT DATE'2020-01-01' - 1.5D", "date_sub(DATE '2020-01-01', 1.5)"),
-        ("SELECT 2L + DATE'2020-01-01'", "date_add(DATE '2020-01-01', 2)"),
+        (
+            "SELECT DATE'2020-01-01' - 1.5D",
+            "date_sub(DATE '2020-01-01', 1.5)",
+        ),
+        (
+            "SELECT 2L + DATE'2020-01-01'",
+            "date_add(DATE '2020-01-01', 2)",
+        ),
     ] {
         let error = value(sql).await.expect_err(sql);
         assert!(error.contains(class), "{sql}: {error}");
@@ -390,8 +396,72 @@ async fn dataframe_string_operands_coerce_like_spark() {
         .unwrap();
     let field = batches[0].schema().field(0).clone();
     assert_eq!(field.name(), "s + i");
-    assert_eq!(field.data_type(), &datafusion::arrow::datatypes::DataType::Int64);
+    assert_eq!(
+        field.data_type(),
+        &datafusion::arrow::datatypes::DataType::Int64
+    );
     assert_eq!(array_value_to_string(batches[0].column(0), 0).unwrap(), "5");
-    let error = frame.select(vec![col("b") + col("i")]).err().unwrap().to_string();
+    let error = frame
+        .select(vec![col("b") + col("i")])
+        .err()
+        .unwrap()
+        .to_string();
     assert!(error.contains("BINARY_OP_DIFF_TYPES"), "{error}");
+}
+
+/// Spark's unary `-`/`+` cast a string to DOUBLE; without ANSI, implicit
+/// string casts are legacy casts (NULL when malformed, integral truncates).
+#[tokio::test]
+async fn unary_signs_and_legacy_implicit_casts_follow_spark() {
+    for (sql, expected) in [
+        ("SELECT -'2'", "-2.0"),
+        ("SELECT +'3'", "3.0"),
+        ("SELECT - -s FROM VALUES ('7') AS t(s)", "7.0"),
+        ("SELECT +i FROM VALUES (1) AS t(i)", "1"),
+        ("SELECT typeof(-'1')", "double"),
+        ("SELECT substring('hello', '2', '2')", "el"),
+        ("SELECT date_add('2024-01-01', '1')", "2024-01-02"),
+        ("SELECT sign(INTERVAL -'100' YEAR)", "-1.0"),
+    ] {
+        assert_eq!(value(sql).await.as_deref(), Ok(expected), "{sql}");
+    }
+    assert_eq!(
+        columns("SELECT -'2', - -s, +'3', -NULL FROM VALUES ('7') AS t(s)").await,
+        ["(- 2)", "(- (- s))", "(+ 3)", "(- NULL)"]
+    );
+    let error = value("SELECT -true").await.expect_err("-true");
+    assert!(error.contains("UNEXPECTED_INPUT_TYPE"), "{error}");
+    let overflow = NativeSession::new()
+        .sql("SELECT -CAST(-128 AS TINYINT)")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap_err();
+    let message = engine_sql::user_error_message(&overflow);
+    assert!(message.starts_with("[ARITHMETIC_OVERFLOW]"), "{message}");
+    let session = NativeSession::new();
+    session
+        .set_spark_config("spark.sql.ansi.enabled", "false")
+        .unwrap();
+    let batches = session
+        .sql("SELECT -'x', abs('x'), '1.5' = 1, '2.7' > 2")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let row = (0..4)
+        .map(|column| array_value_to_string(batches[0].column(column), 0).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(row, ["", "", "true", "false"]);
+    let error = match session.sql("SELECT date_add('2024-01-01', 'x')").await {
+        Ok(query) => query.collect().await.err().map(|error| error.to_string()),
+        Err(error) => Some(error.to_string()),
+    }
+    .unwrap_or_default();
+    assert!(
+        error.contains("SECOND_FUNCTION_ARGUMENT_NOT_INTEGER"),
+        "{error}"
+    );
 }

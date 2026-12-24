@@ -609,6 +609,15 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
                 .to_string()
                 .to_ascii_lowercase()
                 .replace('`', "");
+            // `-x`/`+x` rewritten by `spark_dialect::rewrite_unary_minus`.
+            if let ("spark_negate" | "spark_positive", FunctionArguments::List(list)) =
+                (name.as_str(), &function.args)
+            {
+                if let [FunctionArg::Unnamed(FunctionArgExpr::Expr(e))] = list.args.as_slice() {
+                    let sign = if name == "spark_negate" { '-' } else { '+' };
+                    return Some(format!("({sign} {})", spark_name(e)?));
+                }
+            }
             let (distinct, args) = match &function.args {
                 FunctionArguments::None => (false, Vec::new()),
                 FunctionArguments::List(list) => {
