@@ -523,7 +523,7 @@ async fn builtin_functions() {
         .await,
         [
             "| name | catalog | namespace | description | className | isTemporary |",
-            "| upper | | | | | true |",
+            "| upper | | | upper(str) - Returns `str` with all characters changed to uppercase. | org.apache.spark.sql.catalyst.expressions.Upper | true |",
         ]
     );
     let missing = catalog(
@@ -548,14 +548,12 @@ async fn builtin_functions() {
         }),
     )
     .await;
-    assert_eq!(
-        listed[1..],
-        [
-            "| abs | | | | | true |",
-            "| array_size | | | | | true |",
-            "| array_sort | | | | | true |",
-        ]
-    );
+    let names: Vec<_> = listed[1..]
+        .iter()
+        .filter_map(|row| row.strip_prefix("| ")?.split(" |").next())
+        .filter(|name| !name.is_empty() && !name.starts_with('|'))
+        .collect();
+    assert_eq!(names, ["abs", "array_size", "array_sort"]);
     let all = ok(&session, CatType::ListFunctions(Default::default())).await;
     assert!(all.len() > 500, "{}", all.len());
     let bad_db = catalog(

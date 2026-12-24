@@ -11673,7 +11673,10 @@ pub fn user_error_message(error: &DataFusionError) -> String {
         _ => None,
     };
     if let Some(name) = missing_table {
-        let name = name.strip_prefix("datafusion.public.").unwrap_or(name);
+        let name = name
+            .strip_prefix("datafusion.public.")
+            .or_else(|| name.strip_prefix("datafusion."))
+            .unwrap_or(name);
         let quoted: Vec<String> = name.split('.').map(|part| format!("`{part}`")).collect();
         return format!(
             "[TABLE_OR_VIEW_NOT_FOUND] The table or view {} cannot be found. Verify the spelling and correctness of the schema and catalog.",
@@ -11717,7 +11720,10 @@ pub fn user_error_message(error: &DataFusionError) -> String {
         }
         if let Some(token) = between(&text, "found: ", " at Line") {
             // sqlparser's `at Line: L, Column: C` (1-based), Spark's `pos` 0-based.
-            let at = between(&format!("{text})"), " at Line: ", ")")
+            // The last `at Line:` is sqlparser's (a token may contain one).
+            let at = text
+                .rsplit_once(" at Line: ")
+                .map(|(_, place)| place.to_owned())
                 .and_then(|place| {
                     let (line, column) = place.split_once(", Column: ")?;
                     let column: usize = column
@@ -11725,7 +11731,8 @@ pub fn user_error_message(error: &DataFusionError) -> String {
                         .trim()
                         .parse()
                         .ok()?;
-                    Some(format!(" (line {}, pos {})", line.trim(), column.saturating_sub(1)))
+                    let line: usize = line.trim().parse().ok()?;
+                    Some(format!(" (line {line}, pos {})", column.saturating_sub(1)))
                 })
                 .unwrap_or_default();
             return format!(

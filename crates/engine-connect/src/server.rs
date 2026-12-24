@@ -1614,6 +1614,18 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                 },
             );
         }
+        let database_of = |key: &(SessionOwner, String)| {
+            self.sessions
+                .read()
+                .ok()
+                .and_then(|sessions| {
+                    sessions
+                        .get(key)
+                        .and_then(|s| s.connect.current_database().ok())
+                })
+                .unwrap_or_else(|| "default".to_owned())
+        };
+        let session_key = key.clone();
         let _guard = RunningGuard {
             running: Arc::clone(&self.running),
             key,
@@ -1622,7 +1634,9 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         let sql_text = plan_sql_text(request.get_ref());
         let (response, updates) = tokio::select! {
             result = crate::rdd_accumulator_updates::capture(self.execute_plan_inner(request)) => {
-                result.map_err(|status| with_error_position(status, sql_text.as_deref()))?
+                result.map_err(|status| {
+                    with_error_position(status, sql_text.as_deref(), &database_of(&session_key))
+                })?
             }
             _ = cancel.notified() => {
                 return Err(spark_status(
@@ -3588,7 +3602,10 @@ fn parse_error_text(message: &str, sql: &str) -> Option<String> {
         }
         _ => return None,
     };
-    let (above, below) = lines.split_at(line.min(lines.len()));
+    // The marker stays inside the query whatever the message claims.
+    let line = line.clamp(1, lines.len());
+    let pos = pos.min(lines[line - 1].chars().count());
+    let (above, below) = lines.split_at(line);
     let mut text = format!("\n{message} (line {line}, pos {pos})\n\n== SQL ==\n");
     for part in above {
         text.push_str(part);
@@ -3624,8 +3641,68 @@ fn datatype_error_text(message: &str, sql: &str) -> Option<String> {
     ))
 }
 
-fn with_error_position(status: Status, sql: Option<&str>) -> Status {
+/// Spark's full `TABLE_OR_VIEW_NOT_FOUND`: the search path, the hints and
+/// the query position (`;` for DataFrame plans; none for DROP, which names
+/// the table in the current schema).
+fn missing_table_text(message: &str, sql: Option<&str>, database: &str) -> Option<String> {
+    let name = between_text(message, "The table or view ", " cannot be found")?;
+    let drop = sql.is_some_and(|sql| {
+        sql.trim_start()
+            .get(..5)
+            .is_some_and(|word| word.eq_ignore_ascii_case("drop "))
+    });
+    let current = format!("`spark_catalog`.`{database}`");
+    let (shown, search, suffix) = if drop {
+        let shown = match name.matches("`.`").count() {
+            0 => format!("{current}.{name}"),
+            1 => format!("`spark_catalog`.{name}"),
+            _ => name.to_owned(),
+        };
+        (shown, current, String::new())
+    } else {
+        let plain = name.replace('`', "").to_ascii_lowercase();
+        // Spark names the table as the query spells it.
+        let found = sql.and_then(|sql| {
+            let lower = sql.to_ascii_lowercase();
+            let boundary = |c: Option<char>| {
+                c.is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '.' || c == '`'))
+            };
+            let (at, _) = lower.match_indices(&plain).find(|(at, _)| {
+                boundary(lower[..*at].chars().next_back())
+                    && boundary(lower[at + plain.len()..].chars().next())
+            })?;
+            let before = &sql[..at];
+            let line = before.matches('\n').count() + 1;
+            let pos = before.rsplit('\n').next().unwrap_or(before).chars().count();
+            let written = sql[at..at + plain.len()]
+                .split('.')
+                .map(|part| format!("`{part}`"))
+                .collect::<Vec<_>>()
+                .join(".");
+            Some((format!("; line {line} pos {pos};"), written))
+        });
+        let (suffix, shown) = found.unwrap_or_else(|| (";".to_owned(), name.to_owned()));
+        (
+            shown,
+            format!("`system`.`builtin`, `system`.`session`, {current}"),
+            suffix,
+        )
+    };
+    Some(format!(
+        "[TABLE_OR_VIEW_NOT_FOUND] The table or view {shown} cannot be found. Verify the spelling and correctness of the schema and catalog.\nSearch path: [{search}].\nIf you did not qualify the name with a schema, verify the current_schema() output, or qualify the name with the correct schema and catalog.\nTo tolerate the error on drop use DROP VIEW IF EXISTS or DROP TABLE IF EXISTS. SQLSTATE: 42P01{suffix}"
+    ))
+}
+
+fn with_error_position(status: Status, sql: Option<&str>, database: &str) -> Status {
     let message = status.message();
+    if message.starts_with("[TABLE_OR_VIEW_NOT_FOUND]")
+        && message.ends_with("correctness of the schema and catalog.")
+    {
+        if let Some(text) = missing_table_text(message, sql, database) {
+            return spark_status(status.code(), text);
+        }
+        return status;
+    }
     if message.starts_with("[PARSE_SYNTAX_ERROR]") {
         if let Some(text) = sql.and_then(|sql| parse_error_text(message, sql)) {
             return spark_status(status.code(), text);

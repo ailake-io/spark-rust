@@ -94,7 +94,10 @@ fn command(
                 options: settings
                     .options
                     .iter()
-                    .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                    .map(|(key, value)| proto::OrderedOption {
+                        key: (*key).to_owned(),
+                        value: (*value).to_owned(),
+                    })
                     .collect(),
                 ..Default::default()
             },
