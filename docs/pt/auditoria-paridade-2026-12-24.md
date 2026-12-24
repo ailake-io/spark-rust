@@ -40,11 +40,15 @@ inventário; não significa equivalência geral com Spark.
    adicionais no working tree. Um `cargo build -p spark-rust --bins` do Claude
    está ativo. Este relatório não declara esse lote adicional validado nem
    certificado por suíte geral.
-4. A auditoria RDD seguinte reproduziu divergência de layout para chaves
-   string em `reduceByKey`/`combineByKey`/`aggregateByKey`: o Rust usava hash
-   Java e PySpark 3.10 usa `portable_hash`. O caminho nativo padrão foi
-   corrigido e o teste focal passou; `partitionBy`, joins e `subtractByKey`
-   continuam pendentes para strings.
+4. A auditoria RDD reproduziu divergência de layout para chaves string em
+   `reduceByKey`/`combineByKey`/`aggregateByKey` e `partitionBy`: Rust usava
+   hash Java enquanto PySpark 3.10 usa `portable_hash`. Os caminhos padrão de
+   agregação foram corrigidos e passaram a suíte registrada; `partitionBy` foi
+   corrigido para inteiros, strings, valores `Some`, tuplas e floats finitos;
+   os focais passaram 21/21 e `engine-rdd` passou 228/228 em 71 alvos. NaN e
+   `None` continuam explicitamente sem hash portátil porque CPython depende da
+   identidade do objeto para esses valores. Joins e `subtractByKey` permanecem
+   na próxima auditoria.
 
 ## Casos recentes sem diferença reproduzida
 
@@ -87,10 +91,10 @@ inventário; não significa equivalência geral com Spark.
    alvos focais alterados e revisar as regressões antes de incorporar mudanças
    adicionais. Preservar a separação entre alterações já commitadas e o
    working tree ainda ativo.
-2. **Fechar hash de chaves RDD PySpark**: floats e par de agregação string
-   passaram seus diferenciais focais. Auditar agora `partitionBy`, joins e
-   `subtractByKey` para portable_hash, documentando as diferenças de contexto e
-   os tipos que não admitem hash portátil.
+2. **Fechar hash de chaves RDD PySpark**: floats, agregações e `partitionBy`
+   passaram os focais registrados e a suíte `engine-rdd` (228/228). Joins e
+   `subtractByKey` são a próxima auditoria para `portable_hash`; NaN e `None`
+   seguem sem hash estável entre processos Python.
 3. **Sincronizar inventários e relatórios**: corrigir os agregados de
    `SOURCES.md`, ligar cada estado parcial a um teste reproduzível e remover ou
    rotular referências antigas sem código correspondente.

@@ -41,8 +41,8 @@ pub trait RddPartitioner<K>: Send + Sync + 'static {
 /// PySpark-compatible hash for values used by `countByValue`, `distinct`,
 /// `intersection` and default pair-key shuffles. Implement this trait for
 /// custom Rust values that have a stable Python-compatible portable hash.
-/// Floating NaN is intentionally unsupported because CPython 3.10 hashes it
-/// from object identity.
+/// Floating NaN and `None` are intentionally unsupported because CPython 3.10
+/// hashes them from object identity.
 pub trait RddSparkValueKey: Clone + PartialEq + Send + Sync + 'static {
     fn spark_portable_hash(&self) -> Option<i64>;
 }
@@ -93,7 +93,7 @@ where
     fn spark_portable_hash(&self) -> Option<i64> {
         match self {
             Some(value) => value.spark_portable_hash(),
-            None => Some(0),
+            None => None,
         }
     }
 }
@@ -3567,6 +3567,17 @@ where
         self.map(|(_, value)| value)
     }
 
+    /// Redistribui pares com o `portable_hash` padrão do PySpark.
+    pub fn partition_by(&self, partitions: usize) -> Result<Self, RddError>
+    where
+        K: RddSparkValueKey,
+    {
+        if partitions == 0 || partitions > i32::MAX as usize {
+            return Err(RddError::InvalidPartitionCount);
+        }
+        partition_pairs_with_partitioner(self, PySparkHashPartitioner { partitions })
+    }
+
     pub fn map_values<U, F>(&self, function: F) -> Rdd<(K, U)>
     where
         U: Clone + Send + Sync + 'static,
@@ -3724,45 +3735,12 @@ where
         })
     }
 
-    /// Redistribui pares por hash da chave em um número de partições definido.
-    pub fn partition_by(&self, partitions: usize) -> Result<Self, RddError> {
-        self.partition_by_partitioner(HashPartitioner::new(partitions)?)
-    }
-
     /// Redistribui pares usando um particionador definido em Rust.
     pub fn partition_by_partitioner<P>(&self, partitioner: P) -> Result<Self, RddError>
     where
         P: RddPartitioner<K>,
     {
-        let partitions = partitioner.num_partitions();
-        if partitions == 0 {
-            return Err(RddError::InvalidPartitionCount);
-        }
-        let partitioner: Arc<dyn RddPartitioner<K>> = Arc::new(partitioner);
-        let parent = self.clone();
-        Ok(Self {
-            partition_count: partitions,
-            cache_clear: None,
-            metadata: RddMetadata::derived_with_partitioner(&parent, Arc::clone(&partitioner)),
-            compute: Arc::new(move |requested| {
-                let mut output = Vec::new();
-                for partition in 0..parent.partition_count {
-                    for (key, value) in parent.compute_partition(partition)? {
-                        let target = partitioner.get_partition(&key);
-                        if target >= partitions {
-                            return Err(RddError::InvalidPartitionIndex {
-                                partition: target,
-                                partition_count: partitions,
-                            });
-                        }
-                        if target == requested {
-                            output.push((key, value));
-                        }
-                    }
-                }
-                Ok(output)
-            }),
-        })
+        partition_pairs_with_partitioner(self, partitioner)
     }
 
     /// Mantém pares cujas chaves estão no intervalo inclusivo `[lower, upper]`.
@@ -5004,8 +4982,8 @@ impl<V> Rdd<(f32, V)>
 where
     V: Clone + Send + Sync + 'static,
 {
-    /// Spark-compatible partitioning for Float keys. This explicit API is
-    /// needed because Rust f32 does not implement Hash or Eq.
+    /// JVM `HashPartitioner` behavior for Float keys. PySpark's default
+    /// `partition_by` uses `portable_hash` instead.
     pub fn partition_by_spark_hash(&self, partitions: usize) -> Result<Self, RddError> {
         let hash_partitioner = HashPartitioner::new(partitions)?;
         partition_pairs_by_spark_hash(self, partitions, move |key| {
@@ -5018,8 +4996,8 @@ impl<V> Rdd<(f64, V)>
 where
     V: Clone + Send + Sync + 'static,
 {
-    /// Spark-compatible partitioning for Double keys. This explicit API is
-    /// needed because Rust f64 does not implement Hash or Eq.
+    /// JVM `HashPartitioner` behavior for Double keys. PySpark's default
+    /// `partition_by` uses `portable_hash` instead.
     pub fn partition_by_spark_hash(&self, partitions: usize) -> Result<Self, RddError> {
         let hash_partitioner = HashPartitioner::new(partitions)?;
         partition_pairs_by_spark_hash(self, partitions, move |key| {
@@ -5052,6 +5030,49 @@ where
             for source in 0..parent.partition_count {
                 for (key, value) in parent.compute_partition(source)? {
                     let target = partition_for_key(&key);
+                    if target >= partitions {
+                        return Err(RddError::InvalidPartitionIndex {
+                            partition: target,
+                            partition_count: partitions,
+                        });
+                    }
+                    if target == requested {
+                        output.push((key, value));
+                    }
+                }
+            }
+            Ok(output)
+        }),
+    })
+}
+
+fn partition_pairs_with_partitioner<K, V, P>(
+    rdd: &Rdd<(K, V)>,
+    partitioner: P,
+) -> Result<Rdd<(K, V)>, RddError>
+where
+    K: Clone + Send + Sync + 'static,
+    V: Clone + Send + Sync + 'static,
+    P: RddPartitioner<K>,
+{
+    let partitions = partitioner.num_partitions();
+    if partitions == 0 {
+        return Err(RddError::InvalidPartitionCount);
+    }
+    let partitioner: Arc<dyn RddPartitioner<K>> = Arc::new(partitioner);
+    let parent = rdd.clone();
+    Ok(Rdd {
+        partition_count: partitions,
+        cache_clear: None,
+        metadata: RddMetadata::derived_with_partitioner(&parent, Arc::clone(&partitioner)),
+        compute: Arc::new(move |requested| {
+            if requested >= partitions {
+                return Err(RddError::PartitionOutOfBounds(requested));
+            }
+            let mut output = Vec::new();
+            for source in 0..parent.partition_count {
+                for (key, value) in parent.compute_partition(source)? {
+                    let target = partitioner.try_get_partition(&key)?;
                     if target >= partitions {
                         return Err(RddError::InvalidPartitionIndex {
                             partition: target,

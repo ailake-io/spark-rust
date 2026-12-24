@@ -32,10 +32,11 @@ implementações Rust customizadas.
 
 O `partitionBy(numPartitions)` padrão também foi auditado e corrigido para usar
 `portable_hash`; a forma explícita `partition_by_partitioner(HashPartitioner)`
-mantém o hash JVM. O oráculo confirmou layouts para strings, inteiros,
-`None`/`Some`, tuplas e floats, inclusive `+0.0` e `-0.0` juntos. O hash de
-`NaN` não é determinístico em CPython 3.10 por depender da identidade do objeto;
-o RDD Rust retorna `UnsupportedSparkValueKey` nesse caso.
+mantém o hash JVM. O oráculo confirmou layouts para strings, inteiros, valores
+`Some`, tuplas e floats, inclusive `+0.0` e `-0.0` juntos. O hash de `NaN` e
+`None` não é determinístico em CPython 3.10 por depender da identidade do
+objeto. Em três processos com `PYTHONHASHSEED=0`, `hash(None) % 13` variou entre
+0, 2 e 7. O RDD Rust retorna `UnsupportedSparkValueKey` para esses valores.
 
 Essas variantes padrão exigem `RddSparkValueKey`; tipos Rust próprios devem
 implementar o hash portátil, ou usar a variante com particionador explícito. O
@@ -49,7 +50,7 @@ mudança.
 
 - Oráculo: `crates/engine-rdd/tests/reference/RddPairKeyHashReference.py`.
 - O focal Rust `native_rdd_pair_key_hash_compat` passou **1/1** após a correção.
-- Suíte completa `cargo test --offline -j 2 -p engine-rdd`: **225/225 em 71
+- Suíte completa `cargo test --offline -j 2 -p engine-rdd`: **228/228 em 71
   alvos**, zero falhas e zero ignorados.
 - `cargo fmt -p engine-rdd -- --check` e `git diff --check`: passaram.
 
@@ -58,13 +59,17 @@ mudança.
 - Oráculo: `crates/engine-rdd/tests/reference/RddPartitionByPortableHashReference.py`,
   executado com Docker `apache/spark:4.3.0`, PySpark 3.10.12, `PYTHONHASHSEED=0`,
   `local[2]`, 1 CPU e 2 GiB.
-- Layouts capturados para strings, inteiros, opções, tuplas, floats e função de
-  partição customizada. A implementação Rust e os testes focais foram alterados;
-  a compilação e a suíte permanecem pendentes porque um `cargo test` de
-  `engine-sql` estava ativo.
+- Layouts capturados para strings, inteiros, valores `Some`, tuplas, floats e
+  função de partição customizada. `None` mostrou hash variável entre processos
+  e foi reclassificado como não portátil.
+- Os focais Rust de `partitionBy`, particionador JVM explícito, floats, hash de
+  chaves dos agregados e lookup passaram **21/21**; a suíte completa passou
+  **228/228 em 71 alvos**, sem falhas ou ignorados.
+- `cargo fmt -p engine-rdd -- --check` e `git diff --check`: passaram.
 - Saídas Spark registradas: strings em 4 partições ficam `delta` na 1 e
   `alpha`/`beta`/`gamma` na 3; inteiros `-2`, `1`, `4` em 5 partições ficam
-  respectivamente em `3`, `1`, `4`; `None` e `Some("Aa")` em 13 partições
-  ficam em `0` e `9`; as tuplas `("Aa",1)`, `("BB",2)`, `("CC",3)` ficam em
+  respectivamente em `3`, `1`, `4`; `Some("Aa")` em 13 partições fica em `9`;
+  `None` foi observado na partição `0` nesta execução, mas variou em processos
+  Python separados. As tuplas `("Aa",1)`, `("BB",2)`, `("CC",3)` ficam em
   `8`, `11`, `11`; os floats `+0.0`, `-0.0` e `1.5` em 7 partições ficam em
   `0`, `0`, `2`.

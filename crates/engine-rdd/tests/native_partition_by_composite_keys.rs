@@ -1,8 +1,8 @@
-use engine_rdd::Rdd;
+use engine_rdd::{HashPartitioner, Rdd};
 use std::collections::HashMap;
 
 #[test]
-fn partition_by_uses_scala_tuple2_product_hash_for_supported_scalar_pairs() {
+fn explicit_hash_partitioner_uses_scala_tuple2_product_hash_for_scalar_pairs() {
     let assignments = Rdd::parallelize(
         vec![
             (("Aa".to_owned(), 1_i32), 0),
@@ -13,7 +13,7 @@ fn partition_by_uses_scala_tuple2_product_hash_for_supported_scalar_pairs() {
         3,
     )
     .expect("source pair RDD")
-    .partition_by(13)
+    .partition_by_partitioner(HashPartitioner::new(13).expect("JVM hash partitioner"))
     .expect("tuple keys should partition with Scala hashCode")
     .map_partitions_with_index(|partition, rows| {
         rows.into_iter().map(|(key, _)| (partition, key)).collect()

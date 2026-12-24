@@ -1,4 +1,4 @@
-use engine_rdd::Rdd;
+use engine_rdd::{Rdd, RddError};
 use std::collections::HashMap;
 
 fn assignments<T>(rdd: Rdd<(T, &'static str)>) -> HashMap<&'static str, usize>
@@ -62,4 +62,36 @@ fn partition_by_spark_hash_supports_f64_pair_keys() {
     assert_eq!(observed["positive_zero"], 0);
     assert_eq!(observed["negative_zero"], 5);
     assert_eq!(observed["one_and_half"], 6);
+}
+
+#[test]
+fn default_partition_by_matches_pyspark_float_portable_hash() {
+    let observed = assignments(
+        Rdd::parallelize(
+            vec![
+                (0.0_f64, "positive_zero"),
+                (-0.0_f64, "negative_zero"),
+                (1.5_f64, "one_and_half"),
+            ],
+            3,
+        )
+        .expect("Double key RDD")
+        .partition_by(7)
+        .expect("PySpark portable hash partitioning"),
+    );
+    assert_eq!(observed["positive_zero"], 0);
+    assert_eq!(observed["negative_zero"], 0);
+    assert_eq!(observed["one_and_half"], 2);
+}
+
+#[test]
+fn default_partition_by_reports_nan_portable_hash_as_unsupported() {
+    let partitioned = Rdd::parallelize(vec![(f64::NAN, "nan")], 1)
+        .expect("Double key RDD")
+        .partition_by(7)
+        .expect("partition count is valid");
+    assert_eq!(
+        partitioned.collect().unwrap_err(),
+        RddError::UnsupportedSparkValueKey
+    );
 }
