@@ -1,0 +1,9 @@
+# RDD `localCheckpoint` — 2026-12-24
+
+Spark 4.3.0 confirma que `localCheckpoint()` só marca o RDD: não avalia callbacks, deixa `isLocallyCheckpointed=true` e `isCheckpointed=false`. Uma ação parcial como `take(1)` visita uma partição e não conclui o checkpoint. A coleta completa seguinte reavalia a partição parcial, percorre as demais, passa `isCheckpointed` a `true` e deixa as ações posteriores reutilizarem o cache. Um alias criado antes da marcação observa o mesmo estado. Se o RDD já tinha um cache completo materializado, Spark o reutiliza sem callbacks novos e mantém `isCheckpointed=false`.
+
+O Rust antes computava todas as partições dentro de `local_checkpoint()`, marcava o checkpoint como concluído de imediato e criava metadata independente. Agora a chamada configura cache local compartilhado e retorna sem executar a linhagem. A execução acompanha as partições visitadas, descarta candidatos de uma ação parcial quando a próxima ação começa de novo em zero, e só marca o checkpoint após uma passagem completa. Um cache completamente materializado antes da marcação continua sendo usado sem recalcular a linhagem.
+
+Validação: `native_rdd_local_checkpoint_compat` passou 3/3; os testes de regressão `native_rdd_cache`, `native_rdd_get_storage_level_compat` e `native_rdd_persist_disk_compat` passaram 5/5. `cargo fmt -p engine-rdd -- --check` e `git diff --check` passaram. Referência: `crates/engine-rdd/tests/reference/RddLocalCheckpointReference.py`; oráculos em `target/project_audit/2026-12-24-rdd-native-parity/spark-rdd-local-checkpoint*.log`.
+
+O checkpoint continua local ao processo. Sem cache prévio, o Rust usa `MemoryOnly`; Spark usa o mecanismo de armazenamento de executor e pode usar `MEMORY_AND_DISK`. Não há replicação nem recuperação após perda de processo. A execução local percorre as partições em ordem; scheduler distribuído e falhas parciais ficam fora deste teste.

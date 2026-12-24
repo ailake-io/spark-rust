@@ -325,12 +325,21 @@ struct RddMetadata {
     lineage_parents: Vec<RddLineageParent>,
     locally_checkpointed: Arc<AtomicBool>,
     checkpointed: Arc<AtomicBool>,
+    local_checkpoint_progress: Arc<Mutex<LocalCheckpointProgress>>,
     checkpoint_file: Arc<Mutex<Option<String>>>,
 }
 
 enum RddCache<T> {
     Memory(Vec<Mutex<Option<Vec<T>>>>),
     Disk(DiskRddCache<T>),
+}
+
+#[derive(Default)]
+struct LocalCheckpointProgress {
+    seen: Vec<bool>,
+    seeded: Vec<bool>,
+    fully_seeded_before_mark: bool,
+    last_partition: Option<usize>,
 }
 
 struct DiskRddCache<T> {
@@ -717,6 +726,7 @@ impl RddMetadata {
             lineage_parents,
             locally_checkpointed: Arc::new(AtomicBool::new(false)),
             checkpointed: Arc::new(AtomicBool::new(false)),
+            local_checkpoint_progress: Arc::new(Mutex::new(LocalCheckpointProgress::default())),
             checkpoint_file: Arc::new(Mutex::new(None)),
         })
     }
@@ -732,22 +742,8 @@ impl RddMetadata {
             lineage_parents: self.lineage_parents.clone(),
             locally_checkpointed: Arc::clone(&self.locally_checkpointed),
             checkpointed: Arc::clone(&self.checkpointed),
+            local_checkpoint_progress: Arc::clone(&self.local_checkpoint_progress),
             checkpoint_file: Arc::clone(&self.checkpoint_file),
-        })
-    }
-
-    fn local_checkpointed(&self) -> Arc<Self> {
-        Arc::new(Self {
-            id: self.id,
-            name: Arc::clone(&self.name),
-            partitioner: self.partitioner.clone(),
-            persisted: Arc::new(AtomicBool::new(true)),
-            storage_level: Arc::new(AtomicU8::new(RddStorageLevel::MemoryOnly as u8)),
-            cached_partitions: Arc::new(Mutex::new(None)),
-            lineage_parents: self.lineage_parents.clone(),
-            locally_checkpointed: Arc::new(AtomicBool::new(true)),
-            checkpointed: Arc::new(AtomicBool::new(true)),
-            checkpoint_file: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -762,6 +758,7 @@ impl RddMetadata {
             lineage_parents: self.lineage_parents.clone(),
             locally_checkpointed: Arc::new(AtomicBool::new(false)),
             checkpointed: Arc::new(AtomicBool::new(true)),
+            local_checkpoint_progress: Arc::new(Mutex::new(LocalCheckpointProgress::default())),
             checkpoint_file: Arc::new(Mutex::new(Some(path))),
         })
     }
@@ -1392,43 +1389,62 @@ where
         }
     }
 
-    /// Materializa as partições localmente e cria um RDD sem dependência do
-    /// cálculo anterior. Os dados existem apenas na memória deste processo.
+    /// Marca o RDD para checkpoint local, mantendo os dados no cache do
+    /// processo. O cálculo continua lazy e o checkpoint só fica completo
+    /// depois que uma ação percorre todas as partições.
     pub fn local_checkpoint(&self) -> Result<Self, RddError> {
-        let mut materialized = Vec::with_capacity(self.partition_count);
-        for partition in 0..self.partition_count {
-            materialized.push(self.compute_partition(partition)?);
+        let checkpoint = self.cache();
+        let seeded = checkpoint.cached_partition_flags()?;
+        {
+            let mut progress = checkpoint
+                .metadata
+                .local_checkpoint_progress
+                .lock()
+                .map_err(|_| RddError::CachePoisoned)?;
+            progress.seen = vec![false; checkpoint.partition_count];
+            progress.fully_seeded_before_mark =
+                checkpoint.partition_count > 0 && seeded.iter().all(|cached| *cached);
+            progress.seeded = seeded;
+            progress.last_partition = None;
         }
+        checkpoint
+            .metadata
+            .locally_checkpointed
+            .store(true, Ordering::Release);
+        checkpoint
+            .metadata
+            .checkpointed
+            .store(false, Ordering::Release);
+        Ok(checkpoint)
+    }
 
-        let snapshot = Arc::new(Mutex::new(Some(materialized)));
-        let compute_snapshot = Arc::clone(&snapshot);
-        let clear_snapshot = Arc::clone(&snapshot);
-        let metadata = self.metadata.local_checkpointed();
-        let clear_metadata = Arc::clone(&metadata);
-        Ok(Self {
-            partition_count: self.partition_count,
-            compute: Arc::new(move |partition| {
-                let snapshot = compute_snapshot
-                    .lock()
-                    .map_err(|_| RddError::CachePoisoned)?;
-                match snapshot.as_ref() {
-                    Some(partitions) => partitions
-                        .get(partition)
-                        .cloned()
-                        .ok_or(RddError::PartitionOutOfBounds(partition)),
-                    None => Err(RddError::CheckpointDataUnavailable),
+    fn cached_partition_flags(&self) -> Result<Vec<bool>, RddError> {
+        let mut flags = vec![false; self.partition_count];
+        let cached_partitions = self
+            .metadata
+            .cached_partitions
+            .lock()
+            .map_err(|_| RddError::CachePoisoned)?
+            .clone();
+        let Some(cached_partitions) = cached_partitions else {
+            return Ok(flags);
+        };
+        let cache = cached_partitions
+            .downcast::<RddCache<T>>()
+            .map_err(|_| RddError::CachePoisoned)?;
+        match cache.as_ref() {
+            RddCache::Memory(partitions) => {
+                for (partition, slot) in partitions.iter().enumerate() {
+                    flags[partition] = slot.lock().map_err(|_| RddError::CachePoisoned)?.is_some();
                 }
-            }),
-            cache_clear: Some(Arc::new(move || {
-                *clear_snapshot.lock().map_err(|_| RddError::CachePoisoned)? = None;
-                clear_metadata.persisted.store(false, Ordering::Release);
-                clear_metadata
-                    .storage_level
-                    .store(RddStorageLevel::None as u8, Ordering::Release);
-                Ok(())
-            })),
-            metadata,
-        })
+            }
+            RddCache::Disk(disk) => {
+                for (partition, slot) in disk.materialized.iter().enumerate() {
+                    flags[partition] = *slot.lock().map_err(|_| RddError::CachePoisoned)?;
+                }
+            }
+        }
+        Ok(flags)
     }
 
     /// Grava um checkpoint confiável em diretório local e retorna uma linhagem
@@ -3085,6 +3101,135 @@ where
         if partition >= self.partition_count {
             return Err(RddError::PartitionOutOfBounds(partition));
         }
+        if self.metadata.locally_checkpointed.load(Ordering::Acquire)
+            && !self.metadata.checkpointed.load(Ordering::Acquire)
+        {
+            return self.compute_local_checkpoint_partition(partition);
+        }
+        if self.metadata.locally_checkpointed.load(Ordering::Acquire)
+            && self.metadata.checkpointed.load(Ordering::Acquire)
+            && !self.metadata.persisted.load(Ordering::Acquire)
+        {
+            return Err(RddError::CheckpointDataUnavailable);
+        }
+        self.compute_cached_partition(partition)
+    }
+
+    fn compute_local_checkpoint_partition(&self, partition: usize) -> Result<Vec<T>, RddError> {
+        // Spark's local checkpoint keeps incomplete actions on the original
+        // lineage. A complete pass over all partitions replaces it with cached
+        // values. Starting again at partition zero discards candidates from a
+        // prior partial action, so `take(1)` does not count as a checkpoint.
+        // A fully materialized cache that predates the checkpoint is reused;
+        // Spark does not report that cache as checkpoint data.
+        let _cache = self.cache();
+        let mut progress = self
+            .metadata
+            .local_checkpoint_progress
+            .lock()
+            .map_err(|_| RddError::CachePoisoned)?;
+        if self.metadata.checkpointed.load(Ordering::Acquire) {
+            drop(progress);
+            return self.compute_cached_partition(partition);
+        }
+        if progress.seen.len() != self.partition_count {
+            progress.seen = vec![false; self.partition_count];
+            progress.last_partition = None;
+        } else if progress
+            .last_partition
+            .is_some_and(|last_partition| partition <= last_partition)
+        {
+            progress.seen.fill(false);
+            progress.last_partition = None;
+        }
+
+        let values = if progress.seeded.get(partition).copied().unwrap_or(false) {
+            match self.cached_partition_value(partition)? {
+                Some(values) => values,
+                None => (self.compute)(partition)?,
+            }
+        } else {
+            (self.compute)(partition)?
+        };
+        if self.metadata.persisted.load(Ordering::Acquire) {
+            let cached_partitions = self
+                .metadata
+                .cached_partitions
+                .lock()
+                .map_err(|_| RddError::CachePoisoned)?
+                .clone();
+            if let Some(cached_partitions) = cached_partitions {
+                let cache = cached_partitions
+                    .downcast::<RddCache<T>>()
+                    .map_err(|_| RddError::CachePoisoned)?;
+                match cache.as_ref() {
+                    RddCache::Memory(partitions) => {
+                        let slot = partitions
+                            .get(partition)
+                            .ok_or(RddError::PartitionOutOfBounds(partition))?;
+                        *slot.lock().map_err(|_| RddError::CachePoisoned)? = Some(values.clone());
+                    }
+                    RddCache::Disk(disk) => {
+                        let slot = disk
+                            .materialized
+                            .get(partition)
+                            .ok_or(RddError::PartitionOutOfBounds(partition))?;
+                        let mut materialized = slot.lock().map_err(|_| RddError::CachePoisoned)?;
+                        disk.write_partition(partition, &values)?;
+                        *materialized = true;
+                    }
+                }
+            }
+        }
+        progress.seen[partition] = true;
+        progress.last_partition = Some(partition);
+        if progress.seen.iter().all(|seen| *seen) && !progress.fully_seeded_before_mark {
+            self.metadata.checkpointed.store(true, Ordering::Release);
+            progress.last_partition = None;
+        }
+        Ok(values)
+    }
+
+    fn cached_partition_value(&self, partition: usize) -> Result<Option<Vec<T>>, RddError> {
+        if !self.metadata.persisted.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let cached_partitions = self
+            .metadata
+            .cached_partitions
+            .lock()
+            .map_err(|_| RddError::CachePoisoned)?
+            .clone();
+        let Some(cached_partitions) = cached_partitions else {
+            return Ok(None);
+        };
+        let cache = cached_partitions
+            .downcast::<RddCache<T>>()
+            .map_err(|_| RddError::CachePoisoned)?;
+        match cache.as_ref() {
+            RddCache::Memory(partitions) => partitions
+                .get(partition)
+                .ok_or(RddError::PartitionOutOfBounds(partition))?
+                .lock()
+                .map(|values| values.clone())
+                .map_err(|_| RddError::CachePoisoned),
+            RddCache::Disk(disk) => {
+                let materialized = disk
+                    .materialized
+                    .get(partition)
+                    .ok_or(RddError::PartitionOutOfBounds(partition))?
+                    .lock()
+                    .map_err(|_| RddError::CachePoisoned)?;
+                if *materialized {
+                    disk.read_partition(partition).map(Some)
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    fn compute_cached_partition(&self, partition: usize) -> Result<Vec<T>, RddError> {
         if self.metadata.persisted.load(Ordering::Acquire) {
             let cached_partitions = self
                 .metadata
