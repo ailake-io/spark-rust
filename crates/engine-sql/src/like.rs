@@ -290,6 +290,7 @@ pub(crate) fn rewrite_like_quantifiers(sql: &str) -> Option<String> {
     // The operand is copied once per pattern, so nested quantified LIKEs
     // grow geometrically; the expansion stops past this many bytes.
     const MAX_EXPANSION: usize = 1 << 20;
+    const MAX_PATTERNS: usize = 4096;
     struct Expand(bool, usize);
     impl VisitorMut for Expand {
         type Break = ();
@@ -297,8 +298,13 @@ pub(crate) fn rewrite_like_quantifiers(sql: &str) -> Option<String> {
             let Some(found) = quantified(expr) else {
                 return ControlFlow::Continue(());
             };
-            self.1 += found.expr.to_string().len() * found.patterns.len();
-            if self.1 > MAX_EXPANSION {
+            self.1 += found.expr.to_string().len() * found.patterns.len()
+                + found
+                    .patterns
+                    .iter()
+                    .map(|p| p.to_string().len())
+                    .sum::<usize>();
+            if self.1 > MAX_EXPANSION || found.patterns.len() > MAX_PATTERNS {
                 return ControlFlow::Break(());
             }
             let like = |pattern: &Expr| {
@@ -330,15 +336,27 @@ pub(crate) fn rewrite_like_quantifiers(sql: &str) -> Option<String> {
             } else {
                 BinaryOperator::Or
             };
-            let mut patterns = found.patterns.iter().copied();
-            let first = patterns.next().map(like);
-            let chain = patterns.fold(first, |left, pattern| {
-                left.map(|left| Expr::BinaryOp {
-                    left: Box::new(left),
-                    op: op.clone(),
-                    right: Box::new(like(pattern)),
-                })
-            });
+            // A balanced tree keeps the depth logarithmic, for printing and
+            // for the re-parse's recursion limit.
+            fn balanced(
+                patterns: &[&Expr],
+                like: &dyn Fn(&Expr) -> Expr,
+                op: &BinaryOperator,
+            ) -> Option<Expr> {
+                match patterns {
+                    [] => None,
+                    [pattern] => Some(like(pattern)),
+                    _ => {
+                        let (left, right) = patterns.split_at(patterns.len() / 2);
+                        Some(Expr::Nested(Box::new(Expr::BinaryOp {
+                            left: Box::new(balanced(left, like, op)?),
+                            op: op.clone(),
+                            right: Box::new(balanced(right, like, op)?),
+                        })))
+                    }
+                }
+            }
+            let chain = balanced(&found.patterns, &like, &op);
             if let Some(chain) = chain {
                 // Spark's LikeAny/LikeAll are always nullable.
                 *expr = Expr::Function(sqlparser::ast::Function {
@@ -388,9 +406,12 @@ mod quantifier_tests {
             "SELECT s LIKE ANY ('a%', NULL), s NOT ILIKE ALL ('a%', 'b%') FROM t WHERE s LIKE SOME ('x')",
         )
         .unwrap();
-        assert!(out.contains("spark_nullable(s LIKE 'a%' OR s LIKE NULL)"), "{out}");
         assert!(
-            out.contains("spark_nullable(s NOT ILIKE 'a%' AND s NOT ILIKE 'b%')"),
+            out.contains("spark_nullable((s LIKE 'a%' OR s LIKE NULL))"),
+            "{out}"
+        );
+        assert!(
+            out.contains("spark_nullable((s NOT ILIKE 'a%' AND s NOT ILIKE 'b%'))"),
             "{out}"
         );
         assert!(out.contains("WHERE spark_nullable(s LIKE 'x')"), "{out}");
@@ -401,5 +422,13 @@ mod quantifier_tests {
             nested = format!("concat({nested} LIKE ANY ('a', 'b', 'c', 'd'), '')");
         }
         assert!(super::rewrite_like_quantifiers(&format!("SELECT {nested}")).is_none());
+        // Many patterns give a shallow tree that parses again.
+        let many = (0..1000)
+            .map(|i| format!("'p{i}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let out =
+            super::rewrite_like_quantifiers(&format!("SELECT s LIKE ANY ({many}) FROM t")).unwrap();
+        assert!(crate::spark_names::parse_spark_sql(&out).is_some());
     }
 }

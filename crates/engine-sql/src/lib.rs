@@ -12529,6 +12529,45 @@ impl datafusion::logical_expr::planner::ExprPlanner for SparkMapPlanner {
             ScalarUDF::new_from_impl(SparkMapFunction::new()).call(args),
         ))
     }
+
+    /// `DATE - '2024-01-01'` (and the reverse): Spark casts the string to
+    /// DATE; DataFusion rejects `Date32 - Utf8` while building the plan.
+    fn plan_binary_op(
+        &self,
+        mut expr: datafusion::logical_expr::planner::RawBinaryExpr,
+        schema: &datafusion::common::DFSchema,
+    ) -> Result<
+        datafusion::logical_expr::planner::PlannerResult<
+            datafusion::logical_expr::planner::RawBinaryExpr,
+        >,
+    > {
+        use datafusion::arrow::datatypes::DataType;
+        use datafusion::logical_expr::ExprSchemable;
+        if expr.op == sqlparser::ast::BinaryOperator::Minus {
+            let date = |e: &Expr| matches!(e.get_type(schema), Ok(DataType::Date32));
+            let text = |e: &Expr| {
+                matches!(
+                    e.get_type(schema),
+                    Ok(DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
+                )
+            };
+            let side = if date(&expr.left) && text(&expr.right) {
+                Some(&mut expr.right)
+            } else if text(&expr.left) && date(&expr.right) {
+                Some(&mut expr.left)
+            } else {
+                None
+            };
+            if let Some(side) = side {
+                if let Some(call) =
+                    spark_string_datetime_cast::string_to_date(side.clone())
+                {
+                    *side = call;
+                }
+            }
+        }
+        Ok(datafusion::logical_expr::planner::PlannerResult::Original(expr))
+    }
 }
 
 trait WithSparkMapPlanner {

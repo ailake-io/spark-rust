@@ -121,6 +121,8 @@ const FUNCTIONS: &[(&str, Rule)] = &[
     ("timestampdiff", Rule::Datetime(&[1, 2])),
     ("datediff", Rule::Datetime(&[0, 1])),
     ("add_months", Rule::Datetime(&[0])),
+    ("timestamp_seconds", Rule::Strict),
+    ("convert_timezone", Rule::Strict),
     ("from_utc_timestamp", Rule::Datetime(&[0])),
     ("to_utc_timestamp", Rule::Datetime(&[0])),
     ("to_date", Rule::Parse),

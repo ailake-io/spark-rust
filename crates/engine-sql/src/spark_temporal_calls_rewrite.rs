@@ -31,6 +31,30 @@ struct TemporalCallRewriter {
 impl VisitorMut for TemporalCallRewriter {
     type Break = ();
 
+    // Spark's CAST of a STRING literal to DATE/TIMESTAMP is nullable (the
+    // plan folds it to a literal, which is not); DATE '..' literals stay
+    // non-null.
+    fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Self::Break> {
+        if let Expr::Cast {
+            kind: sqlparser::ast::CastKind::Cast | sqlparser::ast::CastKind::DoubleColon,
+            expr,
+            data_type,
+            format: None,
+        } = expression
+        {
+            let target = data_type.to_string().to_ascii_uppercase();
+            let text = matches!(
+                expr.as_ref(),
+                Expr::Value(value) if matches!(value.value, Value::SingleQuotedString(_) | Value::DoubleQuotedString(_))
+            );
+            if text && (target.starts_with("DATE") || target.starts_with("TIMESTAMP")) {
+                *expression = function_call("spark_nullable", expression.clone());
+                self.changed = true;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Self::Break> {
         // Spark TIME supports precision 0..6. DataFusion's parser/runtime
         // accepts the bare type but not all precision-qualified targets, so

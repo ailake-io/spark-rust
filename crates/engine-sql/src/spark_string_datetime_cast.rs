@@ -404,12 +404,7 @@ impl ScalarUDFImpl for SparkStringCast {
                 None => return Err(cast_invalid(text, &target)),
             }
         }
-        let scale = |values: Vec<Option<i64>>, per_second: i64| -> Vec<Option<i64>> {
-            values
-                .into_iter()
-                .map(|v| v.map(|micros| micros.saturating_mul(per_second) / 1_000_000))
-                .collect()
-        };
+
         let output: ArrayRef = match &target {
             DataType::Date32 => Arc::new(Date32Array::from(
                 values
@@ -422,8 +417,13 @@ impl ScalarUDFImpl for SparkStringCast {
                     TimestampMicrosecondArray::from(values).with_timezone_opt(timezone.clone()),
                 ),
                 TimeUnit::Nanosecond => Arc::new(
-                    TimestampNanosecondArray::from(scale(values, 1_000_000_000))
-                        .with_timezone_opt(timezone.clone()),
+                    TimestampNanosecondArray::from(
+                        values
+                            .into_iter()
+                            .map(|v| v.and_then(|micros| micros.checked_mul(1_000)))
+                            .collect::<Vec<_>>(),
+                    )
+                    .with_timezone_opt(timezone.clone()),
                 ),
                 TimeUnit::Millisecond => Arc::new(
                     TimestampMillisecondArray::from(
@@ -519,6 +519,32 @@ fn rewrite(expr: Expr, schema: &DFSchema, implicit: bool) -> Result<Transformed<
             }
             Expr::BinaryExpr(binary)
         }
+        // `add_months('2024-1-31 10:00', 1)`, `datediff('2024-03-01', ..)`:
+        // these parse STRING arguments themselves; Spark casts them to DATE.
+        Expr::ScalarFunction(mut function)
+            if implicit && matches!(function.name(), "add_months" | "date_diff" | "datediff") =>
+        {
+            let dates = if function.name() == "add_months" {
+                1
+            } else {
+                2
+            };
+            let mut changed = false;
+            for arg in function.args.iter_mut().take(dates) {
+                if arg.get_type(schema).is_ok_and(|t| is_string(&t)) {
+                    if let Some(call) =
+                        SparkStringCast::call(arg.clone(), &DataType::Date32, false, true)
+                    {
+                        *arg = call;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                return Ok(Transformed::yes(Expr::ScalarFunction(function)));
+            }
+            Expr::ScalarFunction(function)
+        }
         other => other,
     };
     let (inner, target, try_cast) = match &expr {
@@ -526,13 +552,22 @@ fn rewrite(expr: Expr, schema: &DFSchema, implicit: bool) -> Result<Transformed<
         Expr::TryCast(TryCast { expr: inner, field }) => (inner, field.data_type(), true),
         _ => return Ok(Transformed::no(expr)),
     };
-    // Nanosecond timestamps keep Arrow's cast (Spark's casts are micros).
-    if !matches!(
-        target,
-        DataType::Date32 | DataType::Timestamp(TimeUnit::Microsecond, _)
-    ) || !inner.get_type(schema).is_ok_and(|t| is_string(&t))
+    if !matches!(target, DataType::Date32 | DataType::Timestamp(..))
+        || !inner.get_type(schema).is_ok_and(|t| is_string(&t))
     {
         return Ok(Transformed::no(expr));
+    }
+    // An explicit nanosecond literal (`TIMESTAMP_NTZ '..123456789'` with
+    // nanosecond types on) keeps Arrow's parse, folded here so the implicit
+    // pass leaves it: Spark's string casts stop at micros.
+    if !implicit && matches!(target, DataType::Timestamp(TimeUnit::Nanosecond, _)) {
+        return Ok(match inner.as_ref() {
+            Expr::Literal(value, _) => match value.cast_to(target) {
+                Ok(folded) => Transformed::yes(Expr::Literal(folded, None)),
+                Err(_) => Transformed::no(expr),
+            },
+            _ => Transformed::no(expr),
+        });
     }
     // `DATE '2024'`, `TIMESTAMP '2024-01-01 10:00+02:00'`: folded to the
     // value (so the implicit pass does not take them for coercions).
@@ -550,6 +585,11 @@ fn rewrite(expr: Expr, schema: &DFSchema, implicit: bool) -> Result<Transformed<
         Some(call) => Ok(Transformed::yes(call)),
         None => Ok(Transformed::no(expr)),
     }
+}
+
+/// Spark's implicit (nullable) STRING -> DATE cast of `expr`.
+pub(crate) fn string_to_date(expr: Expr) -> Option<Expr> {
+    SparkStringCast::call(expr, &DataType::Date32, false, true)
 }
 
 /// Spark's `INVALID_TIMEZONE` error.
