@@ -481,12 +481,31 @@ async fn date_arithmetic_and_decimal_casts_follow_spark() {
             "(i + 1)"
         ]
     );
-    // ponytail: Spark types it INTERVAL DAY; the Arrow duration keeps no
-    // field range, so it prints as DAY TO SECOND.
-    let days = value("SELECT CAST(DATE'2024-01-05' - DATE'2024-01-01' AS STRING)")
-        .await
-        .unwrap();
-    assert!(days.starts_with("INTERVAL '4"), "{days}");
+    // `date - date` is an INTERVAL DAY; `date + INTERVAL DAY` a date.
+    assert_eq!(
+        value("SELECT CAST(DATE'2024-01-05' - DATE'2024-01-01' AS STRING)")
+            .await
+            .unwrap(),
+        "INTERVAL '4' DAY"
+    );
+    assert_eq!(
+        value("SELECT typeof(DATE'2024-01-05' - DATE'2024-01-01')")
+            .await
+            .unwrap(),
+        "interval day"
+    );
+    assert_eq!(
+        value("SELECT CAST(DATE'2024-01-01' + (DATE'2024-01-05' - DATE'2024-01-01') AS STRING)")
+            .await
+            .unwrap(),
+        "2024-01-05"
+    );
+    assert_eq!(
+        value("SELECT concat('x', TIMESTAMP_NTZ'2024-01-02 10:00:00', INTERVAL '3' HOUR)")
+            .await
+            .unwrap(),
+        "x2024-01-02 10:00:00INTERVAL '03' HOUR"
+    );
     let error = value("SELECT CAST(99.999 AS DECIMAL(4,2))")
         .await
         .expect_err("overflow");

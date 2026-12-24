@@ -719,11 +719,33 @@ impl datafusion::logical_expr::planner::ExprPlanner for StringArithmeticPlanner 
                     DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None),
                 ))
             };
-            return Ok(PlannerResult::Planned(Expr::BinaryExpr(BinaryExpr::new(
-                Box::new(timestamp(expr.left)),
-                Operator::Minus,
-                Box::new(timestamp(expr.right)),
+            return Ok(PlannerResult::Planned(day_interval(Expr::BinaryExpr(
+                BinaryExpr::new(
+                    Box::new(timestamp(expr.left)),
+                    Operator::Minus,
+                    Box::new(timestamp(expr.right)),
+                ),
             ))));
+        }
+        // `date + INTERVAL DAY` is Spark's `date_add(d, days)`: a date.
+        if symbol == "+" && (day_typed(&expr.left, schema) || day_typed(&expr.right, schema)) {
+            let (date, days) = match (&lt, &rt) {
+                (DataType::Date32, _) => (expr.left, expr.right),
+                (_, DataType::Date32) => (expr.right, expr.left),
+                _ => return Ok(PlannerResult::Original(expr)),
+            };
+            let timestamp = Expr::Cast(datafusion::logical_expr::Cast::new(
+                Box::new(date),
+                DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None),
+            ));
+            return Ok(PlannerResult::Planned(cast(
+                Expr::BinaryExpr(BinaryExpr::new(
+                    Box::new(timestamp),
+                    Operator::Plus,
+                    Box::new(days),
+                )),
+                DataType::Date32,
+            )));
         }
         let (left_cast, right_cast) = operand_types(
             kind,
@@ -946,6 +968,18 @@ fn rename_dates(plan: LogicalPlan) -> Result<(LogicalPlan, Vec<(String, String)>
 /// `expr`'s name text with date arithmetic spelled as Spark's calls,
 /// rewriting each `(l op r)` found in `name`.
 fn date_names(expr: &Expr, schema: &datafusion::common::DFSchema, name: &mut String) -> String {
+    // `date + INTERVAL DAY`, planned as `CAST(CAST(d AS TIMESTAMP) + i AS DATE)`.
+    if let Some((date, days)) = date_plus_days(expr, schema) {
+        let (date, days) = (date_text(date), date_text(days));
+        let to = format!("date_add({date}, extractansiintervaldays({days}))");
+        for from in [format!("({date} + {days})"), format!("({days} + {date})")] {
+            if name.contains(&from) {
+                *name = name.replacen(&from, &to, 1);
+                break;
+            }
+        }
+        return to;
+    }
     let Expr::BinaryExpr(binary) = expr else {
         let args = match expr {
             Expr::ScalarFunction(function) => function.args.as_slice(),
@@ -973,12 +1007,77 @@ fn date_names(expr: &Expr, schema: &datafusion::common::DFSchema, name: &mut Str
         "+" if lt == DataType::Date32 && days(&rt) => format!("date_add({left}, {right})"),
         "+" if rt == DataType::Date32 && days(&lt) => format!("date_add({right}, {left})"),
         "-" if lt == DataType::Date32 && days(&rt) => format!("date_sub({left}, {right})"),
+
         _ => return from,
     };
     if name.contains(&from) {
         *name = name.replacen(&from, &to, 1);
     }
     to
+}
+
+/// The date and the `INTERVAL DAY` of a planned `date + interval`.
+fn date_plus_days<'a>(
+    expr: &'a Expr,
+    schema: &datafusion::common::DFSchema,
+) -> Option<(&'a Expr, &'a Expr)> {
+    let Expr::Cast(cast) = expr else {
+        return None;
+    };
+    if cast.field.data_type() != &DataType::Date32 {
+        return None;
+    }
+    let Expr::BinaryExpr(sum) = cast.expr.as_ref() else {
+        return None;
+    };
+    let Expr::Cast(date) = sum.left.as_ref() else {
+        return None;
+    };
+    (sum.op == Operator::Plus
+        && date.expr.get_type(schema).ok() == Some(DataType::Date32)
+        && day_typed(&sum.right, schema))
+    .then_some((date.expr.as_ref(), sum.right.as_ref()))
+}
+
+/// Spark's text of a date or a `date - date` interval as planned.
+fn date_text(expr: &Expr) -> String {
+    match expr {
+        Expr::ScalarFunction(marker) if marker.name().starts_with("spark_interval_type_") => {
+            date_text(&marker.args[0])
+        }
+        Expr::BinaryExpr(binary) if binary.op == Operator::Minus => format!(
+            "({} - {})",
+            date_text(&binary.left),
+            date_text(&binary.right)
+        ),
+        Expr::Cast(cast)
+            if matches!(cast.field.data_type(), DataType::Timestamp(..))
+                && !matches!(cast.expr.as_ref(), Expr::Literal(..)) =>
+        {
+            date_text(&cast.expr)
+        }
+        other => spark_text(other),
+    }
+}
+
+/// `value` marked as Spark's `INTERVAL DAY`.
+fn day_interval(value: Expr) -> Expr {
+    Expr::ScalarFunction(ScalarFunction::new_udf(
+        Arc::new(datafusion::logical_expr::ScalarUDF::new_from_impl(
+            crate::spark_interval_literal_rewrite::SparkIntervalTypeMarker::new("day"),
+        )),
+        vec![value],
+    ))
+}
+
+/// Whether `expr` is an `INTERVAL DAY` (a marked day-time duration).
+fn day_typed(expr: &Expr, schema: &datafusion::common::DFSchema) -> bool {
+    expr.to_field(schema).is_ok_and(|(_, field)| {
+        field
+            .metadata()
+            .get(crate::spark_interval_literal_rewrite::SPARK_INTERVAL_TYPE_METADATA)
+            .is_some_and(|kind| kind == "day")
+    })
 }
 
 fn day_time(data_type: &DataType) -> bool {

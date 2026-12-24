@@ -50,6 +50,50 @@ impl AnalyzerRule for SparkTemporalStringRule {
             plan.map_expressions(|expr| {
                 let name = names.save(&expr);
                 let rewritten = expr.transform_up(|expr| {
+                    // String concatenation casts its operands to text as
+                    // Spark's CAST(... AS STRING) does.
+                    let text = |arg: Expr| -> Expr {
+                        match arg.get_type(&schema) {
+                            Ok(t)
+                                if is_temporal_type(&t)
+                                    && !matches!(
+                                        t,
+                                        DataType::Date32
+                                            | DataType::List(_)
+                                            | DataType::LargeList(_)
+                                            | DataType::FixedSizeList(..)
+                                    ) =>
+                            {
+                                Expr::ScalarFunction(ScalarFunction::new_udf(
+                                    Arc::new(ScalarUDF::new_from_impl(SparkTemporalToString::new(
+                                        timezone.clone(),
+                                        interval_format(&arg, &schema),
+                                    ))),
+                                    vec![arg],
+                                ))
+                            }
+                            _ => arg,
+                        }
+                    };
+                    let expr = match expr {
+                        Expr::ScalarFunction(mut function)
+                            if matches!(
+                                function.func.name().to_ascii_lowercase().as_str(),
+                                "concat" | "concat_ws"
+                            ) =>
+                        {
+                            function.args = function.args.into_iter().map(text).collect();
+                            return Ok(Transformed::yes(Expr::ScalarFunction(function)));
+                        }
+                        Expr::BinaryExpr(mut binary)
+                            if binary.op == datafusion::logical_expr::Operator::StringConcat =>
+                        {
+                            binary.left = Box::new(text(*binary.left));
+                            binary.right = Box::new(text(*binary.right));
+                            return Ok(Transformed::yes(Expr::BinaryExpr(binary)));
+                        }
+                        other => other,
+                    };
                     if let Expr::ScalarFunction(function) = &expr {
                         if matches!(
                             function.func.name().to_ascii_lowercase().as_str(),
@@ -294,7 +338,11 @@ fn interval_type_format(interval_type: &str) -> Option<IntervalFormat> {
         "second" => Some(IntervalFormat::Second),
         "day to second" => Some(IntervalFormat::DayTime),
         other => {
-            let unit = |name: &str| ["day", "hour", "minute", "second"].iter().position(|u| *u == name);
+            let unit = |name: &str| {
+                ["day", "hour", "minute", "second"]
+                    .iter()
+                    .position(|u| *u == name)
+            };
             let (start, end) = other.split_once(" to ").unwrap_or((other, other));
             let (start, end) = (unit(start.trim())?, unit(end.trim())?);
             (start <= end).then_some(IntervalFormat::DayTimeQualified(start as u8, end as u8))
@@ -457,7 +505,14 @@ fn format_temporal_with_interval_format(
             format_day_time_interval(i128::from(*value) * NANOS_PER_MILLISECOND)
         }
         ScalarValue::DurationMicrosecond(Some(value)) => {
-            format_day_time_interval(i128::from(*value) * 1_000)
+            let nanos = i128::from(*value) * 1_000;
+            match interval_format {
+                IntervalFormat::Second => format_second_interval(nanos),
+                IntervalFormat::DayTimeQualified(start, end) => {
+                    format_qualified_day_time_interval(nanos, start, end)
+                }
+                _ => format_day_time_interval(nanos),
+            }
         }
         ScalarValue::DurationNanosecond(Some(value)) => {
             format_day_time_interval(i128::from(*value))
@@ -590,7 +645,12 @@ fn format_day_time_interval(nanos: i128) -> String {
 /// zero-padded and anything below `end` is dropped.
 fn format_qualified_day_time_interval(nanos: i128, start: u8, end: u8) -> String {
     const NAMES: [&str; 4] = ["DAY", "HOUR", "MINUTE", "SECOND"];
-    const SIZES: [i128; 4] = [NANOS_PER_DAY, NANOS_PER_HOUR, NANOS_PER_MINUTE, NANOS_PER_SECOND];
+    const SIZES: [i128; 4] = [
+        NANOS_PER_DAY,
+        NANOS_PER_HOUR,
+        NANOS_PER_MINUTE,
+        NANOS_PER_SECOND,
+    ];
     let sign = if nanos < 0 { "-" } else { "" };
     let mut rest = nanos.unsigned_abs() as i128;
     let mut body = String::new();
@@ -613,7 +673,11 @@ fn format_qualified_day_time_interval(nanos: i128, start: u8, end: u8) -> String
     let name = if start == end {
         NAMES[usize::from(start)].to_owned()
     } else {
-        format!("{} TO {}", NAMES[usize::from(start)], NAMES[usize::from(end)])
+        format!(
+            "{} TO {}",
+            NAMES[usize::from(start)],
+            NAMES[usize::from(end)]
+        )
     };
     format!("INTERVAL '{sign}{body}' {name}")
 }
@@ -756,7 +820,9 @@ fn interval_expression_text(expr: &Expr, qualifier: &str) -> String {
 /// Spark's text of an interval value of the given qualifier.
 pub(crate) fn interval_text(value: &ScalarValue, qualifier: &str) -> Option<String> {
     let format = interval_type_format(qualifier).unwrap_or(IntervalFormat::Generic);
-    format_temporal_with_interval_format(value, "UTC", format).ok().flatten()
+    format_temporal_with_interval_format(value, "UTC", format)
+        .ok()
+        .flatten()
 }
 
 /// TIME → TIMESTAMP: the time of day on the session's current date.
@@ -877,9 +943,18 @@ mod tests {
     #[test]
     fn formats_qualified_day_time_intervals() {
         let hour = 3_600_000_000_000_i128;
-        assert_eq!(super::format_qualified_day_time_interval(-47 * hour - 1, 1, 1), "INTERVAL '-47' HOUR");
-        assert_eq!(super::format_qualified_day_time_interval(26 * hour, 0, 1), "INTERVAL '1 02' DAY TO HOUR");
-        assert_eq!(super::format_qualified_day_time_interval(62_500_000_000, 2, 3), "INTERVAL '01:02.5' MINUTE TO SECOND");
+        assert_eq!(
+            super::format_qualified_day_time_interval(-47 * hour - 1, 1, 1),
+            "INTERVAL '-47' HOUR"
+        );
+        assert_eq!(
+            super::format_qualified_day_time_interval(26 * hour, 0, 1),
+            "INTERVAL '1 02' DAY TO HOUR"
+        );
+        assert_eq!(
+            super::format_qualified_day_time_interval(62_500_000_000, 2, 3),
+            "INTERVAL '01:02.5' MINUTE TO SECOND"
+        );
     }
 
     #[test]

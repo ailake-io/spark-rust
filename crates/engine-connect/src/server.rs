@@ -574,9 +574,7 @@ fn known_sql_state(class: &str) -> Option<&'static str> {
         | "CAST_OVERFLOW"
         | "INVALID_ARRAY_INDEX"
         | "INVALID_ARRAY_INDEX_IN_ELEMENT_AT"
-        | "INVALID_INDEX_OF_ZERO" => {
-            "22003"
-        }
+        | "INVALID_INDEX_OF_ZERO" => "22003",
         "CAST_INVALID_INPUT" => "22018",
         "USER_RAISED_EXCEPTION" => "P0001",
         "INTERNAL_ERROR" => "XX000",
@@ -732,7 +730,11 @@ fn spark_status(code: tonic::Code, message: String) -> Status {
     let classes: Vec<&str> = match &jvm {
         Some((named, _)) => named
             .split(',')
-            .chain(["java.lang.RuntimeException", "java.lang.Exception", "java.lang.Throwable"])
+            .chain([
+                "java.lang.RuntimeException",
+                "java.lang.Exception",
+                "java.lang.Throwable",
+            ])
             .collect(),
         None => classes.to_vec(),
     };
@@ -819,13 +821,62 @@ fn sql_relation_is_command(relation: &proto::Relation) -> bool {
     }
 }
 
+/// An interval type with the fields of its Spark qualifier (`day`,
+/// `hour to second`, `year to month`...).
+fn qualified_interval(
+    mut data_type: proto::DataType,
+    qualifier: Option<&String>,
+) -> proto::DataType {
+    let Some(qualifier) = qualifier else {
+        return data_type;
+    };
+    let mut ends = qualifier.split(" to ");
+    let start = ends.next().unwrap_or_default();
+    let end = ends.next().unwrap_or(start);
+    let index = |unit: &str| match unit {
+        "day" | "year" => Some(0),
+        "hour" | "month" => Some(1),
+        "minute" => Some(2),
+        "second" => Some(3),
+        _ => None,
+    };
+    // A day-time literal runs as a calendar interval without months, which
+    // the collected batches carry as a duration.
+    if matches!(
+        data_type.kind,
+        Some(proto::data_type::Kind::CalendarInterval(_))
+    ) && !matches!(start, "year" | "month")
+    {
+        data_type.kind = Some(proto::data_type::Kind::DayTimeInterval(
+            proto::data_type::DayTimeInterval::default(),
+        ));
+    }
+    match data_type.kind.as_mut() {
+        Some(proto::data_type::Kind::DayTimeInterval(interval)) => {
+            interval.start_field = index(start);
+            interval.end_field = index(end);
+        }
+        Some(proto::data_type::Kind::YearMonthInterval(interval)) => {
+            interval.start_field = index(start);
+            interval.end_field = index(end);
+        }
+        _ => {}
+    }
+    data_type
+}
+
 fn schema_to_connect(schema: &Schema) -> proto::DataType {
     let fields = schema
         .fields()
         .iter()
         .map(|field| proto::data_type::StructField {
             name: engine_sql::spark_output_name(field.name()).to_string(),
-            data_type: Some(arrow_type_to_connect(field.data_type())),
+            data_type: Some(qualified_interval(
+                arrow_type_to_connect(field.data_type()),
+                field
+                    .metadata()
+                    .get(engine_sql::SPARK_INTERVAL_TYPE_METADATA),
+            )),
             nullable: field.is_nullable(),
             metadata: crate::arrow_metadata_to_connect(field.metadata()),
         })
@@ -1662,10 +1713,8 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                         },
                     )
                 } else {
-                    proto::analyze_plan_request::explain::ExplainMode::try_from(
-                        query.explain_mode,
-                    )
-                    .map_err(|_| Status::invalid_argument("unknown explain mode"))?;
+                    proto::analyze_plan_request::explain::ExplainMode::try_from(query.explain_mode)
+                        .map_err(|_| Status::invalid_argument("unknown explain mode"))?;
                     let explain_string = session
                         .connect
                         .explain_plan(plan, query.explain_mode)
@@ -2484,9 +2533,7 @@ fn normalize_semantics_relation(relation: &mut proto::Relation) -> Option<()> {
         | RelationType::LocalRelation(_)
         | RelationType::CachedLocalRelation(_)
         | RelationType::CachedRemoteRelation(_)
-        | RelationType::Read(_) => {
-            Some(())
-        }
+        | RelationType::Read(_) => Some(()),
         RelationType::SubqueryAlias(alias) => normalize_semantics_relation(alias.input.as_mut()?),
         RelationType::ToDf(to_df) => normalize_semantics_relation(to_df.input.as_mut()?),
         RelationType::Limit(limit) => normalize_semantics_relation(limit.input.as_mut()?),
@@ -3427,7 +3474,10 @@ fn plan_sql_text(request: &proto::ExecutePlanRequest) -> Option<String> {
             proto::command::CommandType::SqlCommand(sql) => {
                 #[allow(deprecated)]
                 let text = sql.sql.clone();
-                sql.input.as_ref().and_then(relation_sql).or((!text.is_empty()).then_some(text))
+                sql.input
+                    .as_ref()
+                    .and_then(relation_sql)
+                    .or((!text.is_empty()).then_some(text))
             }
             _ => None,
         },
@@ -3501,7 +3551,10 @@ fn trunc_time_error(message: &str, sql: &str) -> Option<String> {
     let argument = rest[..end].trim();
     // `TIME'09:32:05'` prints as `TIME '09:32:05'`.
     let shown = match argument.get(..4) {
-        Some(head) if head.eq_ignore_ascii_case("TIME") && argument[4..].trim_start().starts_with('\'') => {
+        Some(head)
+            if head.eq_ignore_ascii_case("TIME")
+                && argument[4..].trim_start().starts_with('\'') =>
+        {
             format!("TIME {}", argument[4..].trim_start())
         }
         _ => argument.trim_matches('`').to_owned(),
@@ -3528,7 +3581,10 @@ fn with_error_position(status: Status, sql: Option<&str>) -> Status {
     if !message.starts_with("[UNRESOLVED_COLUMN.") || !message.ends_with("SQLSTATE: 42703") {
         return status;
     }
-    let suffix = match (sql, between_text(message, "with name ", " cannot be resolved")) {
+    let suffix = match (
+        sql,
+        between_text(message, "with name ", " cannot be resolved"),
+    ) {
         (Some(sql), Some(name)) => {
             let needle = name.replace('`', "").to_ascii_lowercase();
             let lower = sql.to_ascii_lowercase();

@@ -49,7 +49,7 @@ impl ScalarUDFImpl for SparkIntervalTypeMarker {
                 self.name
             )));
         };
-        if !matches!(data_type, DataType::Interval(_)) {
+        if !matches!(data_type, DataType::Interval(_) | DataType::Duration(_)) {
             return Err(DataFusionError::Plan(format!(
                 "{} expects an interval, got {data_type}",
                 self.name
