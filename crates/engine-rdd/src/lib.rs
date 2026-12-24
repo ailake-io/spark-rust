@@ -2964,16 +2964,36 @@ where
     where
         T: Eq + std::hash::Hash,
     {
+        let partition_count = self.partition_count + other.partition_count;
+        self.subtract_with_partitions(other, partition_count)
+            .expect("the default subtract partition count is valid")
+    }
+
+    /// Remove do primeiro RDD todos os valores presentes no segundo e os
+    /// distribui em uma contagem explícita de partições como PySpark.
+    pub fn subtract_with_partitions(
+        &self,
+        other: &Self,
+        partition_count: usize,
+    ) -> Result<Self, RddError>
+    where
+        T: Eq + std::hash::Hash,
+    {
+        let partitioner: Arc<dyn RddPartitioner<T>> =
+            Arc::new(HashPartitioner::new(partition_count)?);
         let left = self.clone();
         let right = other.clone();
-        let partition_count = self.partition_count.max(other.partition_count);
-        Self {
+        let mut metadata = RddMetadata::derived_from(vec![
+            (Arc::clone(&left.metadata), left.partition_count),
+            (Arc::clone(&right.metadata), right.partition_count),
+        ]);
+        Arc::get_mut(&mut metadata)
+            .expect("new RDD metadata has no aliases")
+            .partitioner = Some(Arc::new(TypedRddPartitioner(Arc::clone(&partitioner))));
+        Ok(Self {
             partition_count,
             cache_clear: None,
-            metadata: RddMetadata::derived_from(vec![
-                (Arc::clone(&left.metadata), left.partition_count),
-                (Arc::clone(&right.metadata), right.partition_count),
-            ]),
+            metadata,
             compute: Arc::new(move |requested| {
                 let mut right_values = HashSet::new();
                 for partition in 0..right.partition_count {
@@ -2983,7 +3003,7 @@ where
                 for partition in 0..left.partition_count {
                     for value in left.compute_partition(partition)? {
                         if !right_values.contains(&value)
-                            && partition_index(&value, partition_count) == requested
+                            && partitioner.get_partition(&value) == requested
                         {
                             output.push(value);
                         }
@@ -2991,7 +3011,7 @@ where
                 }
                 Ok(output)
             }),
-        }
+        })
     }
 
     fn compute_partition(&self, partition: usize) -> Result<Vec<T>, RddError> {
@@ -3420,16 +3440,35 @@ where
     where
         W: Clone + Send + Sync + 'static,
     {
+        let partitions = self.partition_count + other.partition_count;
+        self.subtract_by_key_with_partitions(other, partitions)
+            .expect("the default subtractByKey partition count is valid")
+    }
+
+    /// Remove os pares cujas chaves aparecem em `other` e distribui o resultado
+    /// pelo particionador hash com uma contagem explícita de partições.
+    pub fn subtract_by_key_with_partitions<W>(
+        &self,
+        other: &Rdd<(K, W)>,
+        partitions: usize,
+    ) -> Result<Self, RddError>
+    where
+        W: Clone + Send + Sync + 'static,
+    {
+        let partitioner: Arc<dyn RddPartitioner<K>> = Arc::new(HashPartitioner::new(partitions)?);
         let left = self.clone();
         let right = other.clone();
-        let partitions = self.partition_count;
-        Self {
+        let mut metadata = RddMetadata::derived_from(vec![
+            (Arc::clone(&left.metadata), left.partition_count),
+            (Arc::clone(&right.metadata), right.partition_count),
+        ]);
+        Arc::get_mut(&mut metadata)
+            .expect("new RDD metadata has no aliases")
+            .partitioner = Some(Arc::new(TypedRddPartitioner(Arc::clone(&partitioner))));
+        Ok(Self {
             partition_count: partitions,
             cache_clear: None,
-            metadata: RddMetadata::derived_from(vec![
-                (Arc::clone(&left.metadata), left.partition_count),
-                (Arc::clone(&right.metadata), right.partition_count),
-            ]),
+            metadata,
             compute: Arc::new(move |requested| {
                 let mut excluded = HashSet::new();
                 for partition in 0..right.partition_count {
@@ -3440,8 +3479,7 @@ where
                 let mut output = Vec::new();
                 for partition in 0..left.partition_count {
                     for (key, value) in left.compute_partition(partition)? {
-                        if !excluded.contains(&key)
-                            && partition_index(&key, partitions) == requested
+                        if !excluded.contains(&key) && partitioner.get_partition(&key) == requested
                         {
                             output.push((key, value));
                         }
@@ -3449,7 +3487,7 @@ where
                 }
                 Ok(output)
             }),
-        }
+        })
     }
 
     /// Coleta os pares em um mapa local; valores posteriores substituem valores anteriores.
