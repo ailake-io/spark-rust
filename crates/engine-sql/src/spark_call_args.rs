@@ -124,7 +124,12 @@ impl VisitorMut for CallArgsRewriter {
     fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Self::Break> {
         // uuid(seed): the seed only fixes Spark's generator; still a random UUID.
         if let Expr::Function(function) = expression {
-            if function.name.to_string().trim_matches('`').eq_ignore_ascii_case("uuid") {
+            if function
+                .name
+                .to_string()
+                .trim_matches('`')
+                .eq_ignore_ascii_case("uuid")
+            {
                 if let FunctionArguments::List(list) = &mut function.args {
                     if list.args.len() == 1 {
                         list.args.clear();
@@ -603,7 +608,12 @@ fn literal_struct_fields(array: &Expr) -> Option<Vec<String>> {
     let Expr::Function(function) = array else {
         return None;
     };
-    if !function.name.to_string().trim_matches('`').eq_ignore_ascii_case("array") {
+    if !function
+        .name
+        .to_string()
+        .trim_matches('`')
+        .eq_ignore_ascii_case("array")
+    {
         return None;
     }
     let FunctionArguments::List(list) = &function.args else {
@@ -638,7 +648,12 @@ fn literal_struct_fields(array: &Expr) -> Option<Vec<String>> {
         return None;
     };
     // `struct(1, c)`: Spark names fields by column, else col1, col2, ...
-    if first.name.to_string().trim_matches('`').eq_ignore_ascii_case("struct") {
+    if first
+        .name
+        .to_string()
+        .trim_matches('`')
+        .eq_ignore_ascii_case("struct")
+    {
         return fields
             .args
             .iter()
@@ -655,7 +670,12 @@ fn literal_struct_fields(array: &Expr) -> Option<Vec<String>> {
             })
             .collect();
     }
-    if !first.name.to_string().trim_matches('`').eq_ignore_ascii_case("named_struct") {
+    if !first
+        .name
+        .to_string()
+        .trim_matches('`')
+        .eq_ignore_ascii_case("named_struct")
+    {
         return None;
     }
     fields
@@ -703,7 +723,9 @@ fn outer_rows(value: &Expr) -> Expr {
 /// `range(3) JOIN range(2) USING (id)`: Spark keeps unaliased table
 /// functions apart, DataFusion qualifies both as `range` and rejects the
 /// duplicate. Later repeats get a private alias.
-fn relation_alias(relation: &mut sqlparser::ast::TableFactor) -> &mut Option<sqlparser::ast::TableAlias> {
+fn relation_alias(
+    relation: &mut sqlparser::ast::TableFactor,
+) -> &mut Option<sqlparser::ast::TableAlias> {
     match relation {
         sqlparser::ast::TableFactor::Derived { alias, .. } => alias,
         _ => unreachable!(),
@@ -763,11 +785,15 @@ fn outer_join_using(select: &mut Select) -> bool {
     };
     fn qualifier(relation: &TableFactor) -> Option<Ident> {
         match relation {
-            TableFactor::Table { alias: Some(alias), .. }
-            | TableFactor::Derived { alias: Some(alias), .. } => Some(alias.name.clone()),
-            TableFactor::Table { name, alias: None, .. } => {
-                name.0.last()?.as_ident().cloned()
+            TableFactor::Table {
+                alias: Some(alias), ..
             }
+            | TableFactor::Derived {
+                alias: Some(alias), ..
+            } => Some(alias.name.clone()),
+            TableFactor::Table {
+                name, alias: None, ..
+            } => name.0.last()?.as_ident().cloned(),
             _ => None,
         }
     }
@@ -834,7 +860,11 @@ fn outer_join_using(select: &mut Select) -> bool {
         return false;
     };
     *constraint = JoinConstraint::On(condition);
-    let using = |ident: &Ident| columns.iter().find(|c| c.value.eq_ignore_ascii_case(&ident.value));
+    let using = |ident: &Ident| {
+        columns
+            .iter()
+            .find(|c| c.value.eq_ignore_ascii_case(&ident.value))
+    };
     let mut projection = Vec::with_capacity(select.projection.len() + 2);
     for item in std::mem::take(&mut select.projection) {
         match item {
@@ -889,7 +919,10 @@ fn outer_join_using(select: &mut Select) -> bool {
 /// Spark's `MINUS` is `EXCEPT`; DataFusion only plans the latter.
 fn minus_to_except(body: &mut sqlparser::ast::SetExpr) -> bool {
     use sqlparser::ast::{SetExpr, SetOperator};
-    let SetExpr::SetOperation { op, left, right, .. } = body else {
+    let SetExpr::SetOperation {
+        op, left, right, ..
+    } = body
+    else {
         return false;
     };
     let mut changed = minus_to_except(left) | minus_to_except(right);
@@ -978,6 +1011,7 @@ fn rewrite_lateral_views(query: &mut sqlparser::ast::Query) -> bool {
         return set_operation_generators(query.body.as_mut());
     };
     let table_generators = generators_from_relations(select);
+    select_generators_as_views(select);
     if select.lateral_views.is_empty() || select.from.len() != 1 {
         return table_generators;
     }
@@ -985,8 +1019,48 @@ fn rewrite_lateral_views(query: &mut sqlparser::ast::Query) -> bool {
     collect_relation_names(&select.from[0], &mut qualifiers);
     let views = std::mem::take(&mut select.lateral_views);
     let mut from = select.from.remove(0);
-    for (index, view) in views.into_iter().enumerate() {
-        qualifiers.push(view.lateral_view_name.to_string().to_ascii_lowercase());
+    // Generator columns seen so far, and (view, column) -> internal name for
+    // a later view repeating one (`LATERAL VIEW explode(a) x LATERAL VIEW
+    // explode(b) y` both give `col`; the nesting below needs them distinct).
+    let mut seen = std::collections::HashSet::new();
+    let mut renames: Vec<(String, String, String)> = Vec::new();
+    for (index, mut view) in views.into_iter().enumerate() {
+        let qualifier = view.lateral_view_name.to_string().to_ascii_lowercase();
+        qualifiers.push(qualifier.clone());
+        let names = if view.lateral_col_alias.is_empty() {
+            default_generator_names(&view.lateral_view)
+        } else {
+            Some(
+                view.lateral_col_alias
+                    .iter()
+                    .map(|a| a.value.clone())
+                    .collect(),
+            )
+        };
+        if let Some(names) = names {
+            let aliases = names
+                .iter()
+                .map(|name| {
+                    if seen.insert(name.to_ascii_lowercase()) {
+                        return Ident::new(name.clone());
+                    }
+                    let internal = format!("__lv{index}_{name}");
+                    renames.push((
+                        qualifier.clone(),
+                        name.to_ascii_lowercase(),
+                        internal.clone(),
+                    ));
+                    Ident::new(internal)
+                })
+                .collect::<Vec<_>>();
+            if aliases
+                .iter()
+                .zip(&names)
+                .any(|(alias, name)| alias.value != *name)
+            {
+                view.lateral_col_alias = aliases;
+            }
+        }
         let mut generator = view.lateral_view;
         if let (true, Expr::Function(function)) = (view.outer, &mut generator) {
             let name = function.name.to_string().to_ascii_lowercase();
@@ -1035,6 +1109,57 @@ fn rewrite_lateral_views(query: &mut sqlparser::ast::Query) -> bool {
         };
     }
     select.from = vec![from];
+    if !renames.is_empty() {
+        let renamed = |expr: &Expr| match expr {
+            Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
+                renames.iter().find_map(|(view, column, internal)| {
+                    (parts[0].value.eq_ignore_ascii_case(view)
+                        && parts[1].value.eq_ignore_ascii_case(column))
+                    .then(|| (Ident::new(internal.clone()), parts[1].clone()))
+                })
+            }
+            _ => None,
+        };
+        // Naming ran already: a repeated output name gets its marker here.
+        let mut names = std::collections::HashMap::<String, usize>::new();
+        for item in &mut select.projection {
+            if let SelectItem::UnnamedExpr(expr) = item {
+                let name = match expr {
+                    Expr::CompoundIdentifier(parts) => parts.last().map(|p| p.value.clone()),
+                    Expr::Identifier(ident) => Some(ident.value.clone()),
+                    _ => None,
+                };
+                let count = name.map(|name| {
+                    let count = names.entry(name.to_ascii_lowercase()).or_default();
+                    *count += 1;
+                    *count
+                });
+                if let Some((internal, name)) = renamed(expr) {
+                    let alias = match count {
+                        Some(n) if n > 1 => Ident::with_quote(
+                            '`',
+                            crate::spark_names::spark_duplicate_name(&name.value, n),
+                        ),
+                        _ => name,
+                    };
+                    *item = SelectItem::ExprWithAlias {
+                        expr: Expr::Identifier(internal),
+                        alias,
+                    };
+                }
+            }
+        }
+        let rename_all = |expr: &mut Expr| {
+            if let Some((internal, _)) = renamed(expr) {
+                *expr = Expr::Identifier(internal);
+            }
+            ControlFlow::<()>::Continue(())
+        };
+        let _ = sqlparser::ast::visit_expressions_mut(select, rename_all);
+        if let Some(order_by) = &mut query.order_by {
+            let _ = sqlparser::ast::visit_expressions_mut(order_by, rename_all);
+        }
+    }
     strip_qualifiers_in_select(select, &qualifiers);
     if let Some(order_by) = &mut query.order_by {
         let _ = sqlparser::ast::visit_expressions_mut(order_by, |expr| {
@@ -1072,6 +1197,124 @@ fn collect_relation_names(from: &sqlparser::ast::TableWithJoins, names: &mut Vec
             }
             _ => {}
         }
+    }
+}
+
+/// Spark 4 runs several SELECT-list generators as nested generates (the
+/// first outermost): `SELECT a, explode(x), explode(y) FROM t` becomes
+/// `SELECT a, __g0.col, __g1.col FROM t LATERAL VIEW explode(x) __g0 AS col
+/// LATERAL VIEW explode(y) __g1 AS col`.
+fn select_generators_as_views(select: &mut Select) {
+    use sqlparser::ast::{GroupByExpr, LateralView, ObjectName, SetExpr};
+    let generator = |expr: &Expr| match expr {
+        Expr::Function(function) => {
+            let name = function.name.to_string().to_ascii_lowercase();
+            matches!(
+                name.as_str(),
+                "explode" | "explode_outer" | "posexplode" | "posexplode_outer"
+            )
+            .then_some(name)
+        }
+        _ => None,
+    };
+    let count = select
+        .projection
+        .iter()
+        .filter(|item| match item {
+            SelectItem::UnnamedExpr(expr)
+            | SelectItem::ExprWithAlias { expr, .. }
+            | SelectItem::ExprWithAliases { expr, .. } => generator(expr).is_some(),
+            _ => false,
+        })
+        .count();
+    let grouped = !matches!(&select.group_by, GroupByExpr::Expressions(e, _) if e.is_empty());
+    if count < 2 || grouped || !select.lateral_views.is_empty() || select.from.len() > 1 {
+        return;
+    }
+    if select.from.is_empty() {
+        let Ok(sqlparser::ast::Statement::Query(query)) =
+            Parser::new(&crate::spark_dialect::SparkDialect)
+                .try_with_sql("SELECT 1 FROM (SELECT 1) AS __one")
+                .and_then(|mut parser| parser.parse_statement())
+        else {
+            return;
+        };
+        let SetExpr::Select(one) = *query.body else {
+            return;
+        };
+        select.from = one.from;
+    }
+    let mut projection = Vec::new();
+    for item in std::mem::take(&mut select.projection) {
+        let (expr, aliases) = match &item {
+            SelectItem::UnnamedExpr(expr) => (expr, Vec::new()),
+            SelectItem::ExprWithAlias { expr, alias } => (expr, vec![alias.clone()]),
+            SelectItem::ExprWithAliases { expr, aliases } => (expr, aliases.clone()),
+            _ => {
+                projection.push(item);
+                continue;
+            }
+        };
+        let Some(name) = generator(expr) else {
+            projection.push(item);
+            continue;
+        };
+        let view = Ident::new(format!("__g{}", select.lateral_views.len()));
+        let aliases = if aliases.is_empty() {
+            let names: &[&str] = if name.starts_with("pos") {
+                &["pos", "col"]
+            } else {
+                &["col"]
+            };
+            names.iter().map(|n| Ident::new(*n)).collect()
+        } else {
+            aliases
+        };
+        for alias in &aliases {
+            projection.push(SelectItem::UnnamedExpr(Expr::CompoundIdentifier(vec![
+                view.clone(),
+                alias.clone(),
+            ])));
+        }
+        let mut call = expr.clone();
+        let outer = name.ends_with("_outer");
+        if let (true, Expr::Function(function)) = (outer, &mut call) {
+            let base = name.trim_end_matches("_outer");
+            function.name = ObjectName::from(vec![Ident::new(base)]);
+        }
+        select.lateral_views.push(LateralView {
+            lateral_view: call,
+            lateral_view_name: ObjectName::from(vec![view]),
+            lateral_col_alias: aliases,
+            outer,
+        });
+    }
+    select.projection = projection;
+}
+
+/// Output columns of an `explode`/`posexplode` over an array-making call;
+/// `None` when they depend on the argument's type.
+fn default_generator_names(generator: &Expr) -> Option<Vec<String>> {
+    let Expr::Function(function) = generator else {
+        return None;
+    };
+    let name = function.name.to_string().to_ascii_lowercase();
+    let FunctionArguments::List(list) = &function.args else {
+        return None;
+    };
+    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Function(argument)))] =
+        list.args.as_slice()
+    else {
+        return None;
+    };
+    let makes_array = matches!(
+        argument.name.to_string().to_ascii_lowercase().as_str(),
+        "array" | "sequence" | "split" | "array_repeat" | "array_distinct" | "flatten"
+    );
+    match name.as_str() {
+        "explode" | "explode_outer" if makes_array => Some(vec!["col".into()]),
+        "posexplode" | "posexplode_outer" if makes_array => Some(vec!["pos".into(), "col".into()]),
+        _ => None,
     }
 }
 
@@ -1323,7 +1566,9 @@ mod subscript_tests {
         assert!(sql.contains("`spark_extract_value`(t.a, 0)"), "{sql}");
         assert!(sql.contains("s.f"), "{sql}");
         assert!(
-            sql.contains("`spark_extract_value`(`spark_extract_value`(named_struct('x', 1), 'x'), 1)"),
+            sql.contains(
+                "`spark_extract_value`(`spark_extract_value`(named_struct('x', 1), 'x'), 1)"
+            ),
             "{sql}"
         );
     }
@@ -1333,8 +1578,8 @@ mod subscript_tests {
 mod table_function_alias_tests {
     #[test]
     fn repeated_table_functions_get_aliases() {
-        let sql = super::rewrite_call_args("SELECT * FROM range(3) JOIN range(2) USING (id)")
-            .unwrap();
+        let sql =
+            super::rewrite_call_args("SELECT * FROM range(3) JOIN range(2) USING (id)").unwrap();
         assert!(sql.contains("AS __table_function1"), "{sql}");
     }
 }
@@ -1343,8 +1588,8 @@ mod table_function_alias_tests {
 mod inline_struct_tests {
     #[test]
     fn inline_struct_literal_names() {
-        let out = super::rewrite_call_args("select inline(array(struct(1,'a'),struct(2,'b')))")
-            .unwrap();
+        let out =
+            super::rewrite_call_args("select inline(array(struct(1,'a'),struct(2,'b')))").unwrap();
         assert!(out.contains("AS col1") && out.contains("AS col2"), "{out}");
     }
 }

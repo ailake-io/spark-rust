@@ -21357,6 +21357,7 @@ impl NativeSession {
         let normalized = spark_string_literals::normalize_string_literals(query);
         let query = normalized.as_deref().unwrap_or(query);
         spark_nondeterministic::check_sql(query)?;
+        sql_generator::check_generators(query)?;
         self.sql_normalized_with_lateral(query).await
     }
 

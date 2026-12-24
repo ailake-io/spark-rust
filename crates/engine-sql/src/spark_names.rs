@@ -127,9 +127,14 @@ impl VisitorMut for Namer {
 
     fn post_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
         let mut used = std::collections::HashSet::new();
-        for item in &select.projection {
+        for item in &mut select.projection {
             if let SelectItem::ExprWithAlias { alias, .. } = item {
-                used.insert(alias.value.to_ascii_lowercase());
+                if !used.insert(alias.value.to_ascii_lowercase()) {
+                    // `SELECT 1 AS a, 2 AS a`: Spark keeps both names.
+                    let name = alias.value.clone();
+                    *alias = duplicate_alias(&name, &mut used);
+                    self.changed = true;
+                }
             }
         }
         for item in &mut select.projection {

@@ -519,3 +519,103 @@ fn one_argument(argument: Expr) -> FunctionArguments {
         clauses: Vec::new(),
     })
 }
+
+const GENERATORS: &[&str] = &[
+    "explode",
+    "explode_outer",
+    "posexplode",
+    "posexplode_outer",
+    "inline",
+    "inline_outer",
+    "stack",
+    "json_tuple",
+];
+
+fn is_generator(expression: &Expr) -> bool {
+    let Expr::Function(function) = expression else {
+        return false;
+    };
+    function.name.0.len() == 1
+        && function.name.0.last().is_some_and(|part| match part {
+            ObjectNamePart::Identifier(identifier) => {
+                GENERATORS.contains(&identifier.value.to_ascii_lowercase().as_str())
+            }
+            _ => false,
+        })
+}
+
+/// Whether `expression` calls a generator outside any subquery.
+fn calls_generator(expression: &Expr) -> bool {
+    struct Find(usize, bool);
+    impl VisitorMut for Find {
+        type Break = ();
+        fn pre_visit_query(&mut self, _: &mut sqlparser::ast::Query) -> ControlFlow<()> {
+            self.0 += 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _: &mut sqlparser::ast::Query) -> ControlFlow<()> {
+            self.0 -= 1;
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<()> {
+            if self.0 == 0 && is_generator(expression) {
+                self.1 = true;
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut find = Find(0, false);
+    let _ = expression.clone().visit(&mut find);
+    find.1
+}
+
+/// Spark's `UNSUPPORTED_GENERATOR` errors: a generator nested in a SELECT
+/// expression, or one in WHERE.
+pub(crate) fn check_generators(sql: &str) -> datafusion::common::Result<()> {
+    let lower = sql.to_ascii_lowercase();
+    if !GENERATORS.iter().any(|name| lower.contains(name)) {
+        return Ok(());
+    }
+    let Ok(mut statements) = Parser::parse_sql(&crate::spark_dialect::SparkDialect, sql) else {
+        return Ok(());
+    };
+    struct Check(Option<String>);
+    impl VisitorMut for Check {
+        type Break = ();
+        fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+            for item in &select.projection {
+                let (SelectItem::UnnamedExpr(expression)
+                | SelectItem::ExprWithAlias {
+                    expr: expression, ..
+                }) = item
+                else {
+                    continue;
+                };
+                if !is_generator(expression) && calls_generator(expression) {
+                    let text = crate::spark_names::spark_name(expression)
+                        .unwrap_or_else(|| expression.to_string());
+                    self.0 = Some(format!(
+                        "[UNSUPPORTED_GENERATOR.NESTED_IN_EXPRESSIONS] The generator is not supported: nested in expressions \"{text}\". SQLSTATE: 42K0E"
+                    ));
+                    return ControlFlow::Break(());
+                }
+            }
+            if let Some(condition) = select.selection.as_ref().filter(|c| calls_generator(c)) {
+                let text = crate::spark_names::spark_name(condition)
+                    .unwrap_or_else(|| condition.to_string());
+                self.0 = Some(format!(
+                    "[UNSUPPORTED_GENERATOR.OUTSIDE_SELECT] The generator is not supported: outside the SELECT clause, found: 'Filter {text}. SQLSTATE: 42K0E"
+                ));
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut check = Check(None);
+    let _ = statements.visit(&mut check);
+    match check.0 {
+        Some(message) => Err(datafusion::common::DataFusionError::Plan(message)),
+        None => Ok(()),
+    }
+}

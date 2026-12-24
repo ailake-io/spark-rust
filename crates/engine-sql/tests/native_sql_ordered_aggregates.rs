@@ -96,3 +96,60 @@ async fn first_over_a_sort_aggregate_follows_spark() {
     // NULL renders as "": the NULL group is " ", group 1 keeps '' (i = 3).
     assert_eq!(rows, [" ", "0 B", "1 "]);
 }
+
+/// Without ORDER BY, the output aggregate's groups come out like Spark's
+/// HashAggregate: each map's partials by shuffle partition, first seen.
+#[tokio::test]
+async fn group_by_output_follows_spark_hash_aggregate() {
+    let session = NativeSession::new();
+    assert_eq!(
+        column_strings(&session, "SELECT id % 7 FROM range(100) GROUP BY 1").await,
+        ["0", "6", "5", "1", "3", "2", "4"]
+    );
+    assert_eq!(
+        column_strings(
+            &session,
+            "SELECT k FROM VALUES ('a'), ('b'), ('c'), ('a'), ('d'), ('e') t(k) GROUP BY k"
+        )
+        .await,
+        ["a", "b", "c", "d", "e"]
+    );
+}
+
+/// Several SELECT-list generators nest like Spark 4 (first outermost);
+/// one nested in an expression is Spark's error; repeated aliases stay.
+#[tokio::test]
+async fn select_generators_and_repeated_aliases_follow_spark() {
+    let session = NativeSession::new();
+    assert_eq!(
+        column_strings(
+            &session,
+            "SELECT explode(array(1, 2)), explode(array('a', 'b'))"
+        )
+        .await,
+        ["1 a", "1 b", "2 a", "2 b"]
+    );
+    assert_eq!(
+        column_strings(
+            &session,
+            "SELECT g1.c, g2.c FROM range(2) LATERAL VIEW explode(array(id)) g1 AS c \
+             LATERAL VIEW explode(array(0)) g2 AS c"
+        )
+        .await,
+        ["0 0", "1 0"]
+    );
+    assert_eq!(
+        column_strings(&session, "SELECT 1 AS a, 2 AS a").await,
+        ["1 2"]
+    );
+    let error = session
+        .sql("SELECT 1 + explode(array(1, 2))")
+        .await
+        .err()
+        .expect("nested generator")
+        .to_string();
+    assert!(
+        error.contains("UNSUPPORTED_GENERATOR.NESTED_IN_EXPRESSIONS"),
+        "{error}"
+    );
+}
