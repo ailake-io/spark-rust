@@ -918,6 +918,37 @@ fn zero_partition_rdd<T>() -> Rdd<T> {
     }
 }
 
+fn spark_range_partition<K: PartialOrd + 'static>(
+    key: &K,
+    sorted_samples: &[K],
+    partitions: usize,
+    ascending: bool,
+) -> usize {
+    if sorted_samples.is_empty() {
+        return if ascending { 0 } else { partitions - 1 };
+    }
+
+    let mut lower = 0_usize;
+    let mut upper = partitions - 1;
+    while lower < upper {
+        let middle = (lower + upper) / 2;
+        let boundary_index =
+            ((sorted_samples.len() as f64) * (middle + 1) as f64 / partitions as f64) as usize;
+        let boundary = &sorted_samples[boundary_index.min(sorted_samples.len() - 1)];
+        if spark_order(boundary, key).is_lt() {
+            lower = middle + 1;
+        } else {
+            upper = middle;
+        }
+    }
+
+    if ascending {
+        lower
+    } else {
+        partitions - 1 - lower
+    }
+}
+
 impl<T> Rdd<T>
 where
     T: Clone + Send + Sync + 'static,
@@ -1145,10 +1176,11 @@ where
     }
 
     /// Ordena globalmente pela chave e distribui faixas ordenadas nas partições.
-    /// A avaliação e o sort global continuam lazy até uma partição ser lida.
+    /// Para mais de uma partição, conta e amostra durante a construção, como
+    /// PySpark; o sort final continua lazy até a primeira leitura.
     pub fn sort_by<K, F>(&self, key: F, ascending: bool) -> Rdd<T>
     where
-        K: PartialOrd + 'static,
+        K: PartialOrd + Send + 'static,
         F: Fn(&T) -> K + Send + Sync + 'static,
     {
         self.sort_by_with_partitions(self.partition_count, key, ascending)
@@ -1164,20 +1196,61 @@ where
         ascending: bool,
     ) -> Result<Rdd<T>, RddError>
     where
-        K: PartialOrd + 'static,
+        K: PartialOrd + Send + 'static,
         F: Fn(&T) -> K + Send + Sync + 'static,
     {
-        if partition_count == 0 {
+        if partition_count == 0 || partition_count > i32::MAX as usize {
             return Err(RddError::InvalidPartitionCount);
         }
+
+        let (output_partition_count, samples) = if partition_count == 1 {
+            (self.partition_count.min(1), None)
+        } else {
+            let mut count = 0_usize;
+            for partition in 0..self.partition_count {
+                let values = self.compute_partition(partition)?;
+                count = count
+                    .checked_add(values.len())
+                    .ok_or(RddError::CountOverflow)?;
+                for value in values {
+                    let _ = key(&value);
+                }
+            }
+            if count == 0 {
+                // PySpark's count-then-empty fast path returns the input RDD,
+                // retaining its original partition count.
+                return Ok(self.clone());
+            }
+
+            let fraction = ((partition_count as f64 * 20.0) / count.max(1) as f64).min(1.0);
+            let mut samples = Vec::new();
+            for partition in 0..self.partition_count {
+                let mut rng = PythonRandom::new(1_i64 ^ partition as i64);
+                for _ in 0..10 {
+                    let _ = rng.randint(0, 1)?;
+                }
+                for value in self.compute_partition(partition)? {
+                    let sampled_key = key(&value);
+                    if rng.random() < fraction {
+                        samples.push(sampled_key);
+                    }
+                }
+            }
+            samples.sort_by(|left, right| spark_order(left, right));
+            (partition_count, Some(samples))
+        };
         let parent = self.clone();
         let materialized = Arc::new(Mutex::<Option<Result<Vec<Vec<T>>, RddError>>>::new(None));
         let key = Arc::new(key);
+        let samples = Arc::new(Mutex::new(samples));
         Ok(Rdd {
-            partition_count,
+            partition_count: output_partition_count,
             cache_clear: None,
             metadata: RddMetadata::derived(&parent),
             compute: Arc::new(move |requested| {
+                if requested >= output_partition_count {
+                    return Err(RddError::PartitionOutOfBounds(requested));
+                }
                 let mut cache = materialized.lock().map_err(|_| RddError::CachePoisoned)?;
                 if cache.is_none() {
                     let mut values = Vec::new();
@@ -1203,32 +1276,26 @@ where
                                 ordering.reverse()
                             }
                         });
-                        let mut bounds = Vec::with_capacity(partition_count + 1);
-                        bounds.push(0);
-                        let length = values.len();
-                        let mut previous = 0;
-                        for partition in 1..partition_count {
-                            let mut boundary = (partition * (length / partition_count)
-                                + partition.min(length % partition_count))
-                            .max(previous);
-                            while boundary > 0
-                                && boundary < length
-                                && spark_order(&values[boundary - 1].0, &values[boundary].0).is_eq()
-                            {
-                                boundary += 1;
+                        let mut sorted_partitions = std::iter::repeat_with(Vec::new)
+                            .take(output_partition_count)
+                            .collect::<Vec<Vec<T>>>();
+                        if output_partition_count == 1 {
+                            sorted_partitions[0] =
+                                values.into_iter().map(|(_, value)| value).collect();
+                        } else {
+                            let samples = samples.lock().map_err(|_| RddError::CachePoisoned)?;
+                            if let Some(samples) = samples.as_ref() {
+                                for (value_key, value) in values {
+                                    let partition = spark_range_partition(
+                                        &value_key,
+                                        samples,
+                                        output_partition_count,
+                                        ascending,
+                                    );
+                                    sorted_partitions[partition].push(value);
+                                }
                             }
-                            bounds.push(boundary);
-                            previous = boundary;
                         }
-                        bounds.push(length);
-                        let sorted_partitions = (0..partition_count)
-                            .map(|partition| {
-                                values[bounds[partition]..bounds[partition + 1]]
-                                    .iter()
-                                    .map(|(_, value)| value.clone())
-                                    .collect()
-                            })
-                            .collect();
                         *cache = Some(Ok(sorted_partitions));
                     }
                 }
@@ -4503,19 +4570,50 @@ where
         partitions: usize,
         ascending: bool,
     ) -> Result<Self, RddError> {
-        if partitions == 0 {
+        if partitions == 0 || partitions > i32::MAX as usize {
             return Err(RddError::InvalidPartitionCount);
         }
+
+        let (output_partition_count, samples) = if partitions == 1 {
+            (self.partition_count.min(1), None)
+        } else {
+            let mut count = 0_usize;
+            for partition in 0..self.partition_count {
+                count = count
+                    .checked_add(self.compute_partition(partition)?.len())
+                    .ok_or(RddError::CountOverflow)?;
+            }
+            if count == 0 {
+                return Ok(self.clone());
+            }
+
+            let fraction = ((partitions as f64 * 20.0) / count.max(1) as f64).min(1.0);
+            let mut samples = Vec::new();
+            for partition in 0..self.partition_count {
+                let mut rng = PythonRandom::new(1_i64 ^ partition as i64);
+                for _ in 0..10 {
+                    let _ = rng.randint(0, 1)?;
+                }
+                for (key, _) in self.compute_partition(partition)? {
+                    if rng.random() < fraction {
+                        samples.push(key);
+                    }
+                }
+            }
+            samples.sort_by(|left, right| spark_order(left, right));
+            (partitions, Some(samples))
+        };
+
         let parent = self.clone();
         let materialized = Arc::new(Mutex::<Option<Result<Vec<Vec<(K, V)>>, RddError>>>::new(
             None,
         ));
         Ok(Self {
-            partition_count: partitions,
+            partition_count: output_partition_count,
             cache_clear: None,
             metadata: RddMetadata::derived(&parent),
             compute: Arc::new(move |requested| {
-                if requested >= partitions {
+                if requested >= output_partition_count {
                     return Err(RddError::PartitionOutOfBounds(requested));
                 }
 
@@ -4540,38 +4638,23 @@ where
                                 ordering.reverse()
                             }
                         });
-                        let mut bounds = Vec::new();
-                        if bounds
-                            .try_reserve_exact(partitions.saturating_add(1))
-                            .is_err()
-                        {
-                            *cache = Some(Err(RddError::SampleSizeOverflow));
-                        } else {
-                            bounds.push(0);
-                            let length = sorted.len();
-                            let mut previous = 0;
-                            for partition in 1..partitions {
-                                let mut boundary = (partition * (length / partitions)
-                                    + partition.min(length % partitions))
-                                .max(previous);
-                                while boundary > 0
-                                    && boundary < length
-                                    && spark_order(&sorted[boundary - 1].0, &sorted[boundary].0)
-                                        .is_eq()
-                                {
-                                    boundary += 1;
-                                }
-                                bounds.push(boundary);
-                                previous = boundary;
+                        let mut output_partitions = std::iter::repeat_with(Vec::new)
+                            .take(output_partition_count)
+                            .collect::<Vec<Vec<(K, V)>>>();
+                        if output_partition_count == 1 {
+                            output_partitions[0] = sorted;
+                        } else if let Some(samples) = samples.as_ref() {
+                            for (key, value) in sorted {
+                                let partition = spark_range_partition(
+                                    &key,
+                                    samples,
+                                    output_partition_count,
+                                    ascending,
+                                );
+                                output_partitions[partition].push((key, value));
                             }
-                            bounds.push(length);
-                            let output_partitions = (0..partitions)
-                                .map(|partition| {
-                                    sorted[bounds[partition]..bounds[partition + 1]].to_vec()
-                                })
-                                .collect();
-                            *cache = Some(Ok(output_partitions));
                         }
+                        *cache = Some(Ok(output_partitions));
                     }
                 }
 
@@ -7205,7 +7288,7 @@ mod tests {
     }
 
     #[test]
-    fn sort_by_evaluates_keys_once_and_keeps_equal_keys_in_one_partition() {
+    fn sort_by_matches_spark_callback_phases_and_keeps_equal_keys_together() {
         let rdd = Rdd::parallelize(
             vec![(0, "a"), (1, "b"), (1, "c"), (1, "d"), (2, "e"), (3, "f")],
             3,
@@ -7225,7 +7308,7 @@ mod tests {
             .collect_partitions()
             .expect("sorted partitions");
 
-        assert_eq!(key_calls.load(Ordering::SeqCst), 6);
+        assert_eq!(key_calls.load(Ordering::SeqCst), 18);
         let partitions_with_duplicate_key = partitions
             .iter()
             .enumerate()
@@ -7261,7 +7344,7 @@ mod tests {
     }
 
     #[test]
-    fn sort_by_key_honors_partition_count_keeps_ties_stable_and_caches_shuffle() {
+    fn sort_by_key_matches_spark_callback_phases_and_keeps_ties_together() {
         let computed = Arc::new(AtomicUsize::new(0));
         let computed_by_partition = Arc::clone(&computed);
         let rdd = Rdd::parallelize(
@@ -7280,7 +7363,7 @@ mod tests {
             .collect_partitions()
             .expect("sorted partitions");
 
-        assert_eq!(computed.load(Ordering::SeqCst), 3);
+        assert_eq!(computed.load(Ordering::SeqCst), 9);
         assert_eq!(sorted.len(), 5);
         assert!(sorted.iter().any(Vec::is_empty));
         for key in [1, 2, 3] {
@@ -7300,7 +7383,7 @@ mod tests {
     }
 
     #[test]
-    fn sort_by_key_keeps_requested_partitions_for_empty_input() {
+    fn sort_by_key_empty_input_preserves_parent_partitions() {
         let rdd = Rdd::<(i32, &str)>::parallelize(Vec::new(), 2).expect("RDD creation");
         let sorted = rdd
             .sort_by_key_with_partitions(4, false)
@@ -7308,6 +7391,6 @@ mod tests {
             .collect_partitions()
             .expect("sorted empty partitions");
 
-        assert_eq!(sorted, vec![Vec::new(), Vec::new(), Vec::new(), Vec::new()]);
+        assert_eq!(sorted, vec![Vec::new(), Vec::new()]);
     }
 }
