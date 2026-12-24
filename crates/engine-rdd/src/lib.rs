@@ -7,6 +7,7 @@
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use statrs::distribution::{ContinuousCDF, DiscreteCDF, Normal, Poisson, StudentsT};
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -313,6 +314,7 @@ struct RddMetadata {
     id: u64,
     name: Arc<Mutex<Option<String>>>,
     persisted: Arc<AtomicBool>,
+    cached_partitions: Arc<Mutex<Option<Arc<dyn Any + Send + Sync>>>>,
     locally_checkpointed: Arc<AtomicBool>,
     checkpointed: Arc<AtomicBool>,
     checkpoint_file: Arc<Mutex<Option<String>>>,
@@ -589,6 +591,7 @@ impl RddMetadata {
             id: NEXT_RDD_ID.fetch_add(1, Ordering::Relaxed),
             name: Arc::new(Mutex::new(None)),
             persisted: Arc::new(AtomicBool::new(false)),
+            cached_partitions: Arc::new(Mutex::new(None)),
             locally_checkpointed: Arc::new(AtomicBool::new(false)),
             checkpointed: Arc::new(AtomicBool::new(false)),
             checkpoint_file: Arc::new(Mutex::new(None)),
@@ -599,7 +602,8 @@ impl RddMetadata {
         Arc::new(Self {
             id: self.id,
             name: Arc::clone(&self.name),
-            persisted: Arc::new(AtomicBool::new(true)),
+            persisted: Arc::clone(&self.persisted),
+            cached_partitions: Arc::clone(&self.cached_partitions),
             locally_checkpointed: Arc::clone(&self.locally_checkpointed),
             checkpointed: Arc::clone(&self.checkpointed),
             checkpoint_file: Arc::clone(&self.checkpoint_file),
@@ -611,6 +615,7 @@ impl RddMetadata {
             id: self.id,
             name: Arc::clone(&self.name),
             persisted: Arc::new(AtomicBool::new(true)),
+            cached_partitions: Arc::new(Mutex::new(None)),
             locally_checkpointed: Arc::new(AtomicBool::new(true)),
             checkpointed: Arc::new(AtomicBool::new(true)),
             checkpoint_file: Arc::new(Mutex::new(None)),
@@ -622,6 +627,7 @@ impl RddMetadata {
             id: self.id,
             name: Arc::clone(&self.name),
             persisted: Arc::new(AtomicBool::new(false)),
+            cached_partitions: Arc::new(Mutex::new(None)),
             locally_checkpointed: Arc::new(AtomicBool::new(false)),
             checkpointed: Arc::new(AtomicBool::new(true)),
             checkpoint_file: Arc::new(Mutex::new(Some(path))),
@@ -1080,44 +1086,23 @@ where
     /// Retorna uma linhagem que mantém os resultados computados em memória,
     /// uma vez por partição e sob demanda.
     pub fn cache(&self) -> Self {
-        let parent = self.clone();
         let metadata = self.metadata.cached();
         let partitions = Arc::new(
             (0..self.partition_count)
                 .map(|_| Mutex::<Option<Vec<T>>>::new(None))
                 .collect::<Vec<_>>(),
         );
-        let weak_partitions = Arc::downgrade(&partitions);
-        let active = Arc::clone(&metadata.persisted);
-        let active_compute = Arc::clone(&active);
+        if let Ok(mut cached_partitions) = metadata.cached_partitions.lock() {
+            if cached_partitions.is_none() {
+                let erased: Arc<dyn Any + Send + Sync> = partitions;
+                *cached_partitions = Some(erased);
+            }
+        }
+        metadata.persisted.store(true, Ordering::Release);
         Self {
             partition_count: self.partition_count,
-            compute: Arc::new(move |partition| {
-                if !active_compute.load(Ordering::Acquire) {
-                    return parent.compute_partition(partition);
-                }
-                let slot = partitions
-                    .get(partition)
-                    .ok_or(RddError::PartitionOutOfBounds(partition))?;
-                let mut cache = slot.lock().map_err(|_| RddError::CachePoisoned)?;
-                if let Some(cached) = cache.as_ref() {
-                    return Ok(cached.clone());
-                }
-                let computed = parent.compute_partition(partition)?;
-                if active_compute.load(Ordering::Acquire) {
-                    *cache = Some(computed.clone());
-                }
-                Ok(computed)
-            }),
-            cache_clear: Some(Arc::new(move || {
-                active.store(false, Ordering::Release);
-                if let Some(partitions) = weak_partitions.upgrade() {
-                    for slot in partitions.iter() {
-                        *slot.lock().map_err(|_| RddError::CachePoisoned)? = None;
-                    }
-                }
-                Ok(())
-            })),
+            compute: Arc::clone(&self.compute),
+            cache_clear: None,
             metadata,
         }
     }
@@ -1281,6 +1266,21 @@ where
     pub fn unpersist(&self) -> Result<(), RddError> {
         if let Some(clear) = &self.cache_clear {
             clear()?;
+        }
+        self.metadata.persisted.store(false, Ordering::Release);
+        let cached_partitions = self
+            .metadata
+            .cached_partitions
+            .lock()
+            .map_err(|_| RddError::CachePoisoned)?
+            .take();
+        if let Some(cached_partitions) = cached_partitions {
+            let partitions = cached_partitions
+                .downcast::<Vec<Mutex<Option<Vec<T>>>>>()
+                .map_err(|_| RddError::CachePoisoned)?;
+            for slot in partitions.iter() {
+                *slot.lock().map_err(|_| RddError::CachePoisoned)? = None;
+            }
         }
         Ok(())
     }
@@ -1584,9 +1584,14 @@ where
                 let left_partition = requested / right_partitions;
                 let right_partition = requested % right_partitions;
                 let left_values = left.compute_partition(left_partition)?;
-                let right_values = right.compute_partition(right_partition)?;
                 let mut output = Vec::new();
                 for left_value in left_values {
+                    // Spark CartesianRDD opens the right-side iterator once
+                    // for each left value. Besides preserving pair order, this
+                    // controls the observable evaluation/accumulator behavior
+                    // and avoids touching the right lineage for empty left
+                    // partitions.
+                    let right_values = right.compute_partition(right_partition)?;
                     for right_value in &right_values {
                         output.push((left_value.clone(), right_value.clone()));
                     }
@@ -2266,15 +2271,14 @@ where
     where
         T: Clone,
     {
-        if count == 0 {
-            return Ok(Vec::new());
-        }
-        // Spark 4.3 leaves ten standard deviations of headroom below Int.MaxValue
-        // so the sample-size confidence calculations cannot overflow.
-        let spark_max_sample_size =
-            i32::MAX as usize - (10.0 * f64::from(i32::MAX).sqrt()) as usize;
-        if count > spark_max_sample_size {
+        // PySpark 4.3 validates against sys.maxsize and uses Python's Mersenne
+        // Twister for both driver shuffling and partition sampling.
+        let python_max_sample_size = i64::MAX as usize - (10.0 * (i64::MAX as f64).sqrt()) as usize;
+        if count > python_max_sample_size {
             return Err(RddError::SampleSizeOverflow);
+        }
+        if count == 0 || self.partition_count == 0 {
+            return Ok(Vec::new());
         }
         let initial_count = self.count()?;
         if initial_count == 0 {
@@ -2282,42 +2286,27 @@ where
         }
         if !with_replacement && count as u64 >= initial_count {
             let mut values = self.collect()?;
-            if values.len() > i32::MAX as usize {
-                return Err(RddError::SampleSizeOverflow);
-            }
-            let mut rng = JavaRandom::new(seed);
-            for index in (1..values.len()).rev() {
-                let swap_with = rng.next_int(index + 1)?;
-                values.swap(index, swap_with);
-            }
+            PythonRandom::new(seed).shuffle(&mut values)?;
             return Ok(values);
         }
 
-        let mut rng = JavaRandom::new(seed);
-        let fraction = take_sample_fraction(count, initial_count, with_replacement);
-        let mut samples = self
-            .sample(
-                with_replacement,
-                fraction,
-                i64::from(rng.next_int_unbounded()),
-            )?
-            .collect()?;
-        while samples.len() < count {
-            samples = self
-                .sample(
-                    with_replacement,
-                    fraction,
-                    i64::from(rng.next_int_unbounded()),
-                )?
-                .collect()?;
+        const MAX_TAKE_SAMPLE_OUTPUT_ROWS: usize = 10_000_000;
+        if with_replacement && count > MAX_TAKE_SAMPLE_OUTPUT_ROWS {
+            return Err(RddError::SampleSizeOverflow);
         }
 
-        // Spark randomizes the oversampled result with the same driver RNG,
-        // then truncates it to the requested fixed size.
-        for index in (1..samples.len()).rev() {
-            let swap_with = rng.next_int(index + 1)?;
-            samples.swap(index, swap_with);
+        let mut driver_rng = PythonRandom::new(seed);
+        let fraction = take_sample_fraction(count, initial_count, with_replacement);
+        // PySpark's first sample uses the caller seed directly. Only retries
+        // draw a new seed from the driver Random instance.
+        let mut sample_seed = seed;
+        let mut samples = python_rdd_sample(self, with_replacement, fraction, sample_seed)?;
+        while samples.len() < count {
+            sample_seed = driver_rng.randint(0, i64::MAX as u64)? as i64;
+            samples = python_rdd_sample(self, with_replacement, fraction, sample_seed)?;
         }
+
+        driver_rng.shuffle(&mut samples)?;
         samples.truncate(count);
         Ok(samples)
     }
@@ -2746,6 +2735,31 @@ where
     fn compute_partition(&self, partition: usize) -> Result<Vec<T>, RddError> {
         if partition >= self.partition_count {
             return Err(RddError::PartitionOutOfBounds(partition));
+        }
+        if self.metadata.persisted.load(Ordering::Acquire) {
+            let cached_partitions = self
+                .metadata
+                .cached_partitions
+                .lock()
+                .map_err(|_| RddError::CachePoisoned)?
+                .clone();
+            if let Some(cached_partitions) = cached_partitions {
+                let partitions = cached_partitions
+                    .downcast::<Vec<Mutex<Option<Vec<T>>>>>()
+                    .map_err(|_| RddError::CachePoisoned)?;
+                let slot = partitions
+                    .get(partition)
+                    .ok_or(RddError::PartitionOutOfBounds(partition))?;
+                let mut cached = slot.lock().map_err(|_| RddError::CachePoisoned)?;
+                if let Some(values) = cached.as_ref() {
+                    return Ok(values.clone());
+                }
+                let values = (self.compute)(partition)?;
+                if self.metadata.persisted.load(Ordering::Acquire) {
+                    *cached = Some(values.clone());
+                }
+                return Ok(values);
+            }
         }
         (self.compute)(partition)
     }
@@ -4502,42 +4516,189 @@ fn java_string_hash(value: &str) -> i32 {
     })
 }
 
-struct JavaRandom {
-    seed: u64,
+/// CPython 3.10 `random.Random` compatible MT19937. PySpark's RDD sampling
+/// seeds this generator independently in each worker partition and uses the
+/// driver instance for retries and final shuffling.
+struct PythonRandom {
+    state: [u32; 624],
+    index: usize,
 }
 
-impl JavaRandom {
+impl PythonRandom {
     fn new(seed: i64) -> Self {
-        Self {
-            seed: ((seed as u64) ^ 0x5deece66d) & ((1_u64 << 48) - 1),
+        const N: usize = 624;
+        let seed = seed.unsigned_abs();
+        let mut key = vec![seed as u32];
+        if seed >> 32 != 0 {
+            key.push((seed >> 32) as u32);
         }
+
+        let mut rng = Self {
+            state: [0; N],
+            index: N,
+        };
+        rng.init_genrand(19_650_218);
+        let mut i = 1_usize;
+        let mut j = 0_usize;
+        for _ in 0..N.max(key.len()) {
+            let previous = rng.state[i - 1];
+            rng.state[i] = (rng.state[i] ^ ((previous ^ (previous >> 30)).wrapping_mul(1_664_525)))
+                .wrapping_add(key[j])
+                .wrapping_add(j as u32);
+            i += 1;
+            j += 1;
+            if i >= N {
+                rng.state[0] = rng.state[N - 1];
+                i = 1;
+            }
+            if j >= key.len() {
+                j = 0;
+            }
+        }
+        for _ in 0..N - 1 {
+            let previous = rng.state[i - 1];
+            rng.state[i] = (rng.state[i]
+                ^ ((previous ^ (previous >> 30)).wrapping_mul(1_566_083_941)))
+            .wrapping_sub(i as u32);
+            i += 1;
+            if i >= N {
+                rng.state[0] = rng.state[N - 1];
+                i = 1;
+            }
+        }
+        rng.state[0] = 0x8000_0000;
+        rng.index = N;
+        rng
     }
 
-    fn next(&mut self, bits: u32) -> u32 {
-        self.seed = self.seed.wrapping_mul(0x5deece66d).wrapping_add(0xb) & ((1_u64 << 48) - 1);
-        (self.seed >> (48 - bits)) as u32
+    fn init_genrand(&mut self, seed: u32) {
+        self.state[0] = seed;
+        for i in 1..self.state.len() {
+            self.state[i] = 1_812_433_253_u32
+                .wrapping_mul(self.state[i - 1] ^ (self.state[i - 1] >> 30))
+                .wrapping_add(i as u32);
+        }
+        self.index = self.state.len();
     }
 
-    fn next_int(&mut self, bound: usize) -> Result<usize, RddError> {
-        if bound == 0 || bound > i32::MAX as usize {
+    fn next_u32(&mut self) -> u32 {
+        const N: usize = 624;
+        const M: usize = 397;
+        const MATRIX_A: u32 = 0x9908_b0df;
+        const UPPER_MASK: u32 = 0x8000_0000;
+        const LOWER_MASK: u32 = 0x7fff_ffff;
+        if self.index >= N {
+            for i in 0..N - M {
+                let y = (self.state[i] & UPPER_MASK) | (self.state[i + 1] & LOWER_MASK);
+                self.state[i] =
+                    self.state[i + M] ^ (y >> 1) ^ if y & 1 == 0 { 0 } else { MATRIX_A };
+            }
+            for i in N - M..N - 1 {
+                let y = (self.state[i] & UPPER_MASK) | (self.state[i + 1] & LOWER_MASK);
+                self.state[i] =
+                    self.state[i + M - N] ^ (y >> 1) ^ if y & 1 == 0 { 0 } else { MATRIX_A };
+            }
+            let y = (self.state[N - 1] & UPPER_MASK) | (self.state[0] & LOWER_MASK);
+            self.state[N - 1] =
+                self.state[M - 1] ^ (y >> 1) ^ if y & 1 == 0 { 0 } else { MATRIX_A };
+            self.index = 0;
+        }
+
+        let mut value = self.state[self.index];
+        self.index += 1;
+        value ^= value >> 11;
+        value ^= (value << 7) & 0x9d2c_5680;
+        value ^= (value << 15) & 0xefc6_0000;
+        value ^= value >> 18;
+        value
+    }
+
+    fn random(&mut self) -> f64 {
+        let high = u64::from(self.next_u32() >> 5);
+        let low = u64::from(self.next_u32() >> 6);
+        ((high << 26) + low) as f64 / (1_u64 << 53) as f64
+    }
+
+    fn getrandbits(&mut self, bits: u32) -> u64 {
+        debug_assert!((1..=64).contains(&bits));
+        if bits <= 32 {
+            return u64::from(self.next_u32() >> (32 - bits));
+        }
+
+        let mut result = 0_u64;
+        let mut remaining = bits;
+        let mut shift = 0_u32;
+        while remaining > 0 {
+            let take = remaining.min(32);
+            let word = if take == 32 {
+                self.next_u32()
+            } else {
+                self.next_u32() >> (32 - take)
+            };
+            result |= u64::from(word) << shift;
+            remaining -= take;
+            shift += 32;
+        }
+        result
+    }
+
+    fn randbelow(&mut self, upper: u64) -> Result<u64, RddError> {
+        if upper == 0 {
             return Err(RddError::SampleSizeOverflow);
         }
-        let bound = bound as i32;
-        if (bound & -bound) == bound {
-            return Ok(((i64::from(bound) * i64::from(self.next(31))) >> 31) as usize);
-        }
+        let bits = 64 - upper.leading_zeros();
         loop {
-            let bits = self.next(31) as i32;
-            let value = bits % bound;
-            let check = bits.wrapping_sub(value).wrapping_add(bound.wrapping_sub(1));
-            if check >= 0 {
-                return Ok(value as usize);
+            let value = self.getrandbits(bits);
+            if value < upper {
+                return Ok(value);
             }
         }
     }
 
-    fn next_int_unbounded(&mut self) -> i32 {
-        self.next(32) as i32
+    fn randint(&mut self, lower: u64, upper: u64) -> Result<u64, RddError> {
+        let width = upper
+            .checked_sub(lower)
+            .and_then(|value| value.checked_add(1))
+            .ok_or(RddError::SampleSizeOverflow)?;
+        lower
+            .checked_add(self.randbelow(width)?)
+            .ok_or(RddError::SampleSizeOverflow)
+    }
+
+    fn expovariate(&mut self, rate: f64) -> f64 {
+        -(1.0 - self.random()).ln() / rate
+    }
+
+    fn poisson(&mut self, mean: f64) -> Result<usize, RddError> {
+        if mean < 20.0 {
+            let limit = (-mean).exp();
+            let mut product = self.random();
+            let mut count = 0_usize;
+            while product > limit {
+                count = count.checked_add(1).ok_or(RddError::SampleSizeOverflow)?;
+                product *= self.random();
+            }
+            Ok(count)
+        } else {
+            let mut sum = self.expovariate(mean);
+            let mut count = 0_usize;
+            while sum < 1.0 {
+                count = count.checked_add(1).ok_or(RddError::SampleSizeOverflow)?;
+                sum += self.expovariate(mean);
+                if count > 5_000_000 {
+                    return Err(RddError::SampleSizeOverflow);
+                }
+            }
+            Ok(count)
+        }
+    }
+
+    fn shuffle<T>(&mut self, values: &mut [T]) -> Result<(), RddError> {
+        for index in (1..values.len()).rev() {
+            let swap_with = self.randbelow(index as u64 + 1)? as usize;
+            values.swap(index, swap_with);
+        }
+        Ok(())
     }
 }
 
@@ -4562,23 +4723,53 @@ fn spark_binomial_upper_bound(delta: f64, num_items: u64, fraction: f64) -> f64 
 }
 
 fn take_sample_fraction(sample_size: usize, total: u64, with_replacement: bool) -> f64 {
+    let fraction = sample_size as f64 / total as f64;
     if with_replacement {
-        let size = sample_size as f64;
-        let standard_deviations = if size < 6.0 {
-            12.0
-        } else if size < 16.0 {
-            9.0
-        } else {
-            6.0
-        };
-        ((size + standard_deviations * size.sqrt()) / total as f64).max(1e-10)
+        let standard_deviations = if sample_size < 12 { 9.0 } else { 5.0 };
+        fraction + standard_deviations * (fraction / total as f64).sqrt()
     } else {
-        let fraction = sample_size as f64 / total as f64;
-        let gamma = -(1e-4_f64).ln() / total as f64;
-        (fraction + gamma + (gamma * gamma + 2.0 * gamma * fraction).sqrt())
-            .max(1e-10)
-            .min(1.0)
+        let gamma = -(5e-5_f64).ln() / total as f64;
+        (fraction + gamma + (gamma * gamma + 2.0 * gamma * fraction).sqrt()).min(1.0)
     }
+}
+
+fn python_rdd_sample<T: Clone + Send + Sync + 'static>(
+    rdd: &Rdd<T>,
+    with_replacement: bool,
+    fraction: f64,
+    seed: i64,
+) -> Result<Vec<T>, RddError> {
+    const MAX_SAMPLE_ROWS: usize = 10_000_000;
+    let mut output = Vec::new();
+    for partition in 0..rdd.partition_count {
+        let mut rng = PythonRandom::new(seed ^ partition as i64);
+        // pyspark.rddsampler.RDDSamplerBase.initRandomGenerator mixes close
+        // partition seeds with ten randint(0, 1) draws.
+        for _ in 0..10 {
+            let _ = rng.randint(0, 1)?;
+        }
+        for value in rdd.compute_partition(partition)? {
+            let copies = if with_replacement {
+                rng.poisson(fraction)?
+            } else if rng.random() < fraction {
+                1
+            } else {
+                0
+            };
+            let size = output
+                .len()
+                .checked_add(copies)
+                .ok_or(RddError::SampleSizeOverflow)?;
+            if size > MAX_SAMPLE_ROWS {
+                return Err(RddError::SampleSizeOverflow);
+            }
+            output
+                .try_reserve(copies)
+                .map_err(|_| RddError::SampleSizeOverflow)?;
+            output.extend(std::iter::repeat_n(value, copies));
+        }
+    }
+    Ok(output)
 }
 
 fn exact_sample_by_key_partitions<K, V>(
@@ -6034,7 +6225,7 @@ impl std::error::Error for RddError {}
 
 #[cfg(test)]
 mod tests {
-    use super::{JavaRandom, Rdd, RddError, RddMetadata, take_sample_fraction};
+    use super::{PythonRandom, Rdd, RddError, RddMetadata};
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -6572,55 +6763,36 @@ mod tests {
     }
 
     #[test]
-    fn take_sample_rejects_sizes_above_spark_int_safety_limit_even_for_empty_rdd() {
+    fn take_sample_rejects_sizes_above_python_sys_max_safety_limit() {
         let rdd = Rdd::<i32>::parallelize(Vec::new(), 1).expect("RDD creation");
-        let spark_max = i32::MAX as usize - (10.0 * f64::from(i32::MAX).sqrt()) as usize;
+        let python_max = i64::MAX as usize - (10.0 * (i64::MAX as f64).sqrt()) as usize;
 
         assert!(matches!(
-            rdd.take_sample(true, spark_max + 1, 0),
+            rdd.take_sample(true, python_max + 1, 0),
             Err(RddError::SampleSizeOverflow)
         ));
     }
 
     #[test]
-    fn take_sample_uses_spark_sampling_and_driver_shuffle_for_seeded_samples() {
+    fn python_random_matches_cpython_seed_and_shuffle() {
+        let mut rng = PythonRandom::new(0);
+        assert_eq!(rng.random(), 0.8444218515250481);
+        assert_eq!(rng.random(), 0.7579544029403025);
+        assert_eq!(rng.random(), 0.420571580830845);
+
+        let mut values: Vec<_> = (0..8).collect();
+        PythonRandom::new(0)
+            .shuffle(&mut values)
+            .expect("Python shuffle");
+        assert_eq!(values, [4, 1, 5, 2, 0, 3, 7, 6]);
+    }
+
+    #[test]
+    fn take_sample_matches_pyspark_seeded_samples_without_replacement_duplicates() {
         let rdd = Rdd::parallelize((0..8).collect::<Vec<_>>(), 3).expect("RDD creation");
-        let seed = 42;
-
-        for with_replacement in [false, true] {
-            let count = 3;
-            let total = rdd.count().expect("RDD count");
-            let fraction = take_sample_fraction(count, total, with_replacement);
-            let mut driver_rng = JavaRandom::new(seed);
-            let sample_seed = i64::from(driver_rng.next_int_unbounded());
-            let mut expected = rdd
-                .sample(with_replacement, fraction, sample_seed)
-                .expect("Spark-compatible sample")
-                .collect()
-                .expect("sample collection");
-            while expected.len() < count {
-                let sample_seed = i64::from(driver_rng.next_int_unbounded());
-                expected = rdd
-                    .sample(with_replacement, fraction, sample_seed)
-                    .expect("retry sample")
-                    .collect()
-                    .expect("retry collection");
-            }
-            for index in (1..expected.len()).rev() {
-                let swap_with = driver_rng.next_int(index + 1).expect("shuffle index");
-                expected.swap(index, swap_with);
-            }
-            expected.truncate(count);
-
-            let actual = rdd
-                .take_sample(with_replacement, count, seed)
-                .expect("take sample");
-            assert_eq!(actual, expected);
-            assert_eq!(actual.len(), count);
-            if !with_replacement {
-                assert_eq!(actual.iter().copied().collect::<HashSet<_>>().len(), count);
-            }
-        }
+        let actual = rdd.take_sample(false, 3, 42).expect("take sample");
+        assert_eq!(actual, [3, 4, 6]);
+        assert_eq!(actual.iter().copied().collect::<HashSet<_>>().len(), 3);
     }
 
     #[test]

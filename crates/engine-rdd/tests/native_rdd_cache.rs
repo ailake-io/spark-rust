@@ -71,3 +71,35 @@ fn persist_uses_the_same_local_memory_cache_as_cache() {
     );
     assert_eq!(evaluations.load(Ordering::SeqCst), 6);
 }
+
+#[test]
+fn cache_state_and_materialized_partitions_are_shared_with_source_aliases() {
+    let evaluations = Arc::new(AtomicUsize::new(0));
+    let evaluations_by_map = Arc::clone(&evaluations);
+    let source = Rdd::parallelize(vec![1, 2, 3, 4], 2)
+        .expect("source RDD")
+        .map(move |value| {
+            evaluations_by_map.fetch_add(1, Ordering::SeqCst);
+            value * 10
+        });
+    let cached = source.cache();
+
+    assert_eq!(source.get_storage_level(), RddStorageLevel::MemoryOnly);
+    assert_eq!(
+        source.collect().expect("collect through source alias"),
+        [10, 20, 30, 40]
+    );
+    assert_eq!(
+        cached.collect().expect("collect through cache alias"),
+        [10, 20, 30, 40]
+    );
+    assert_eq!(evaluations.load(Ordering::SeqCst), 4);
+
+    source.unpersist().expect("unpersist through source alias");
+    assert_eq!(cached.get_storage_level(), RddStorageLevel::None);
+    assert_eq!(
+        cached.collect().expect("recompute after alias unpersist"),
+        [10, 20, 30, 40]
+    );
+    assert_eq!(evaluations.load(Ordering::SeqCst), 8);
+}
