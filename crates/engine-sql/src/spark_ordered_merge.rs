@@ -314,8 +314,8 @@ pub struct OrderedMergeExec {
     sort_key: Option<usize>,
     /// Group columns of a final aggregate whose output is the query's: its
     /// groups come out in Spark's `HashAggregate` order (see
-    /// [`spark_output_order`]).
-    spark_order: Option<usize>,
+    /// [`spark_output_order`]), and whether NULL-key groups come last.
+    spark_order: Option<(usize, bool)>,
     properties: Arc<PlanProperties>,
     output: Arc<tokio::sync::OnceCell<Vec<Vec<RecordBatch>>>>,
 }
@@ -325,7 +325,7 @@ impl OrderedMergeExec {
         input: Arc<dyn ExecutionPlan>,
         partitioning: Partitioning,
         sort_key: Option<usize>,
-        spark_order: Option<usize>,
+        spark_order: Option<(usize, bool)>,
     ) -> Self {
         let properties = PlanProperties::new(
             datafusion::physical_expr::EquivalenceProperties::new(input.schema()),
@@ -412,8 +412,8 @@ impl ExecutionPlan for OrderedMergeExec {
                     let spark_order = spark_order.filter(|_| rows <= 1 << 20);
                     if let Some(key) = sort_key {
                         partitions = vec![sort_partials(partitions, key)?];
-                    } else if let Some(columns) = spark_order {
-                        partitions = vec![spark_output_order(partitions, columns)?];
+                    } else if let Some((columns, null_keys_last)) = spark_order {
+                        partitions = vec![spark_output_order(partitions, columns, null_keys_last)?];
                     }
                     let count = partitions.len();
                     let mut buckets = vec![Vec::new(); partitioning.partition_count()];
@@ -562,7 +562,11 @@ fn output_aggregate(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPla
     if let Some(sorted) = range_key_order(&plan, aggregate)? {
         return Ok(sorted);
     }
-    let Some(input) = spark_ordered(aggregate.input(), columns) else {
+    // Without aggregate functions Spark's final aggregate keeps groups with
+    // no NULL key in its fast hash map and the others in the regular map,
+    // emitted after.
+    let null_keys_last = aggregate.aggr_expr().is_empty();
+    let Some(input) = spark_ordered(aggregate.input(), (columns, null_keys_last)) else {
         return Ok(plan);
     };
     plan.with_new_children(vec![input])
@@ -570,7 +574,10 @@ fn output_aggregate(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPla
 
 /// The exchange under an output aggregate as an [`OrderedMergeExec`] in
 /// Spark order; `None` when its maps are not Spark's (a shuffle below).
-fn spark_ordered(plan: &Arc<dyn ExecutionPlan>, columns: usize) -> Option<Arc<dyn ExecutionPlan>> {
+fn spark_ordered(
+    plan: &Arc<dyn ExecutionPlan>,
+    columns: (usize, bool),
+) -> Option<Arc<dyn ExecutionPlan>> {
     if let Some(coalesce) = plan.downcast_ref::<CoalesceBatchesExec>() {
         let input = spark_ordered(coalesce.input(), columns)?;
         return Some(Arc::new(CoalesceBatchesExec::new(
@@ -650,6 +657,7 @@ fn spark_ordered(plan: &Arc<dyn ExecutionPlan>, columns: usize) -> Option<Arc<dy
 fn spark_output_order(
     partitions: Vec<Vec<RecordBatch>>,
     columns: usize,
+    null_keys_last: bool,
 ) -> Result<Vec<RecordBatch>> {
     use datafusion::arrow::array::UInt64Array;
     use datafusion::arrow::compute::{
@@ -677,6 +685,20 @@ fn spark_output_order(
             None,
         )?;
         maps.push(take_record_batch(&batch, &order)?);
+    }
+    if null_keys_last {
+        if let Some(first) = maps.first() {
+            let batch = concat_batches(&first.schema(), &maps)?;
+            let null_key = |row: usize| batch.columns()[..columns].iter().any(|c| c.is_null(row));
+            let rows = 0..batch.num_rows();
+            let order: UInt64Array = rows
+                .clone()
+                .filter(|&row| !null_key(row))
+                .chain(rows.filter(|&row| null_key(row)))
+                .map(|row| row as u64)
+                .collect();
+            return Ok(vec![take_record_batch(&batch, &order)?]);
+        }
     }
     Ok(maps)
 }

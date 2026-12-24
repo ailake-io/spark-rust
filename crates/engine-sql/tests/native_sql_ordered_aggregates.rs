@@ -179,6 +179,24 @@ async fn group_by_output_follows_spark_hash_aggregate() {
         .await,
         ["a", "b", "c", "d", "e"]
     );
+    // Without aggregate functions, groups with a NULL key come last (Spark
+    // keeps the others in its fast hash map, emitted first).
+    assert_eq!(
+        column_strings(
+            &session,
+            "SELECT k FROM VALUES (NULL), ('a'), ('b'), (NULL), ('c') t(k) GROUP BY k"
+        )
+        .await,
+        ["a", "b", "c", ""]
+    );
+    assert_eq!(
+        column_strings(
+            &session,
+            "SELECT id % 3 FROM range(9) GROUP BY ROLLUP(id % 3)"
+        )
+        .await,
+        ["0", "1", "2", ""]
+    );
     // A window's output: one coalesced reduce partition sorted by the
     // partition keys (NULLs first), ties in map order.
     assert_eq!(
