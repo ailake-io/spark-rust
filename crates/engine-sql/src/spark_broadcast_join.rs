@@ -17,6 +17,7 @@ use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{JoinType, Result};
 use datafusion::datasource::memory::MemorySourceConfig;
+use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::ExecutionPlan;
@@ -150,13 +151,13 @@ fn broadcast(join: &HashJoinExec) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         Some(p) => p.iter().map(|&k| mapped[k]).collect(),
         None => mapped,
     };
-    let mut probe = place(probe);
+    let mut probe = place(probe)?;
     // An ordered probe side makes a right join emit unmatched rows in place.
     if join_type == JoinType::Right {
         probe = crate::spark_stable_sort::with_position(probe);
     }
     let fresh = HashJoinExec::try_new(
-        in_one(place(build), true)?,
+        in_one(place(build)?, true)?,
         probe,
         on,
         filter,
@@ -166,7 +167,14 @@ fn broadcast(join: &HashJoinExec) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         join.null_equality,
         false,
     )?;
-    Ok(Some(Arc::new(fresh)))
+    let joined: Arc<dyn ExecutionPlan> = Arc::new(fresh);
+    // A parent may need the one partition the original join had.
+    if join.properties().partitioning.partition_count() == 1
+        && joined.properties().partitioning.partition_count() > 1
+    {
+        return in_one(joined, false).map(Some);
+    }
+    Ok(Some(joined))
 }
 
 /// An inner nested loop join as Spark's `BroadcastNestedLoopJoin`: for
@@ -306,8 +314,8 @@ fn uncoalesced(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     }
 }
 
-/// A join input without its hash exchange.
-fn place(plan: &Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+/// A join input without its hash exchange or coalesce.
+fn place(plan: &Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     let mut input = Arc::clone(plan);
     if let Some(coalesce) = input.downcast_ref::<CoalesceBatchesExec>() {
         input = Arc::clone(coalesce.input());
@@ -317,7 +325,8 @@ fn place(plan: &Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
             input = Arc::clone(exchange.input());
         }
     }
-    input
+    // A coalesce would deal the probe side's rows out as they come.
+    uncoalesced(input)
 }
 
 /// `input` in one partition, its partitions one after another (`reverse`:
@@ -366,6 +375,21 @@ fn spark_size(plan: &Arc<dyn ExecutionPlan>) -> Option<u128> {
         return Some(8 * u128::from(range.range.count()));
     }
     if let Some(scan) = plan.downcast_ref::<DataSourceExec>() {
+        if let Some(files) = scan.data_source().downcast_ref::<FileScanConfig>() {
+            // A file relation is its files' total size; the pruned columns
+            // scale it like the projection Spark keeps above the relation.
+            let mut seen = std::collections::HashSet::new();
+            let bytes: u128 = files
+                .file_groups
+                .iter()
+                .flat_map(|group| group.files())
+                .filter(|file| seen.insert(file.object_meta.location.clone()))
+                .map(|file| u128::from(file.object_meta.size))
+                .sum();
+            let size = bytes * row_size(&plan.schema())
+                / row_size(files.file_source().table_schema().table_schema());
+            return Some(size.max(1));
+        }
         let memory = scan.data_source().downcast_ref::<MemorySourceConfig>()?;
         let rows: usize = memory
             .partitions()
