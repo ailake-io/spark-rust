@@ -4,6 +4,8 @@
 //! partições, mas executa localmente. Serialização de closures, scheduler
 //! distribuído e shuffle remoto são camadas posteriores do motor.
 
+mod spark_hll;
+
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use statrs::distribution::{ContinuousCDF, Normal, StudentsT};
@@ -2235,37 +2237,32 @@ where
     }
 
     /// Estima a cardinalidade distinta com erro relativo padrão de 5%.
-    pub fn count_approx_distinct(&self) -> Result<u64, RddError>
-    where
-        T: std::hash::Hash,
-    {
+    pub fn count_approx_distinct(&self) -> Result<u64, RddError> {
         self.count_approx_distinct_with_relative_sd(0.05)
     }
 
-    /// Estima a cardinalidade distinta com HyperLogLog nativo e erro relativo
-    /// solicitado. O resumo é combinável por partição e mantém memória
-    /// proporcional aos registradores ocupados.
-    pub fn count_approx_distinct_with_relative_sd(&self, relative_sd: f64) -> Result<u64, RddError>
-    where
-        T: std::hash::Hash,
-    {
-        if !relative_sd.is_finite() || relative_sd <= 0.000017 {
-            return Err(RddError::InvalidApproximationError);
-        }
-        let precision = (2.0 * (1.054 / relative_sd).ln() / std::f64::consts::LN_2)
-            .ceil()
-            .max(4.0);
-        if precision > 32.0 {
-            return Err(RddError::InvalidApproximationError);
-        }
-
-        let mut summary = HyperLogLogSummary::new(precision as u8);
+    /// Estima a cardinalidade distinta com o hash portable de PySpark 3.10 e
+    /// o HyperLogLogPlus do Spark 4.3.0. Strings e formatos de tupla suportados
+    /// usam o seed zero dos workers PySpark.
+    pub fn count_approx_distinct_with_relative_sd(
+        &self,
+        relative_sd: f64,
+    ) -> Result<u64, RddError> {
+        let precision = spark_hll::precision_for_relative_sd(relative_sd)
+            .ok_or(RddError::InvalidApproximationError)?;
+        let mut summary = spark_hll::SparkHllPlus::with_precision(precision)
+            .ok_or(RddError::InvalidApproximationError)?;
         for partition in 0..self.partition_count {
-            let mut partial = HyperLogLogSummary::new(precision as u8);
+            let mut partial = spark_hll::SparkHllPlus::with_precision(precision)
+                .ok_or(RddError::InvalidApproximationError)?;
             for value in self.compute_partition(partition)? {
-                partial.offer(&value);
+                if !partial.offer(&value) {
+                    return Err(RddError::UnsupportedApproximationType);
+                }
             }
-            summary.merge(partial);
+            if !summary.merge(&partial) {
+                return Err(RddError::InvalidApproximationError);
+            }
         }
         Ok(summary.cardinality())
     }
@@ -5689,73 +5686,6 @@ fn log_factorial(value: u64) -> f64 {
         + inverse * inverse2 * inverse2 * inverse2 * inverse2 / 1188.0
 }
 
-/// Resumo HyperLogLog combinável para estimativa de cardinalidade.
-struct HyperLogLogSummary {
-    precision: u8,
-    registers: HashMap<u32, u8>,
-}
-
-impl HyperLogLogSummary {
-    fn new(precision: u8) -> Self {
-        Self {
-            precision,
-            registers: HashMap::new(),
-        }
-    }
-
-    fn offer<T: std::hash::Hash>(&mut self, value: &T) {
-        use std::hash::Hasher;
-
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        value.hash(&mut hasher);
-        let hash = hasher.finish();
-        let index = (hash >> (64 - self.precision)) as u32;
-        let remainder = hash << self.precision;
-        let rank = (remainder.leading_zeros() + 1).min(u32::from(65 - self.precision)) as u8;
-        self.registers
-            .entry(index)
-            .and_modify(|current| *current = (*current).max(rank))
-            .or_insert(rank);
-    }
-
-    fn merge(&mut self, other: Self) {
-        debug_assert_eq!(self.precision, other.precision);
-        for (index, rank) in other.registers {
-            self.registers
-                .entry(index)
-                .and_modify(|current| *current = (*current).max(rank))
-                .or_insert(rank);
-        }
-    }
-
-    fn cardinality(&self) -> u64 {
-        let register_count = 1_u64 << self.precision;
-        let empty_registers = register_count - self.registers.len() as u64;
-        let harmonic_sum = empty_registers as f64
-            + self
-                .registers
-                .values()
-                .map(|rank| 2_f64.powi(-i32::from(*rank)))
-                .sum::<f64>();
-        let m = register_count as f64;
-        let alpha = match register_count {
-            16 => 0.673,
-            32 => 0.697,
-            64 => 0.709,
-            _ => 0.7213 / (1.0 + 1.079 / m),
-        };
-        let mut estimate = alpha * m * m / harmonic_sum;
-        if estimate <= 2.5 * m && empty_registers > 0 {
-            estimate = m * (m / empty_registers as f64).ln();
-        }
-        if estimate.is_finite() && estimate > 0.0 {
-            estimate.round().min(u64::MAX as f64) as u64
-        } else {
-            0
-        }
-    }
-}
-
 /// Estatísticas acumuladas para um RDD de `f64`, alinhadas a `StatCounter`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DoubleStats {
@@ -6312,6 +6242,7 @@ pub enum RddError {
     Io(String),
     Process(String),
     InvalidApproximationError,
+    UnsupportedApproximationType,
     InvalidHistogramBuckets,
     InvalidHistogramBucketCount,
     HistogramEmptyOrNonFinite,
@@ -6398,6 +6329,10 @@ impl fmt::Display for RddError {
             Self::InvalidApproximationError => write!(
                 formatter,
                 "relative standard deviation must be finite, greater than 0.000017, and supported by this runtime"
+            ),
+            Self::UnsupportedApproximationType => write!(
+                formatter,
+                "countApproxDistinct does not support Spark portable hashing for this Rust type"
             ),
             Self::InvalidHistogramBuckets => write!(
                 formatter,
