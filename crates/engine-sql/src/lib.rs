@@ -18020,6 +18020,7 @@ pub struct NativeSession {
     /// `spark.sql.parquet.compression.codec` (Spark default snappy).
     parquet_compression_codec: Arc<std::sync::RwLock<String>>,
     transpose_max_values: Arc<AtomicUsize>,
+    python_worker_logging: Arc<AtomicBool>,
     legacy_size_of_null_config: Arc<AtomicBool>,
     legacy_size_of_null: Arc<AtomicBool>,
     /// `spark.sql.ansi.enabled`, for SQL planning (operator coercion).
@@ -18313,6 +18314,7 @@ impl NativeSession {
             Arc::new(RwLock::new(options.avro_datetime_rebase_mode_in_read));
         let pivot_max_values = Arc::new(AtomicUsize::new(10_000));
         let transpose_max_values = Arc::new(AtomicUsize::new(500));
+        let python_worker_logging = Arc::new(AtomicBool::new(false));
         let session_timezone = options.time_zone.clone();
         let mut config = SessionConfig::new()
             .set_str("datafusion.sql_parser.dialect", "Spark")
@@ -18648,7 +18650,9 @@ impl NativeSession {
         context.register_udtf("spark_range", Arc::new(spark_range::SparkRangeFunction));
         context.register_udtf(
             "python_worker_logs",
-            Arc::new(spark_misc::PythonWorkerLogsFunction),
+            Arc::new(spark_misc::PythonWorkerLogsFunction(Arc::clone(
+                &python_worker_logging,
+            ))),
         );
         context.register_udaf(AggregateUDF::new_from_impl(
             spark_variant::SchemaOfVariantAggFunction::new(),
@@ -19417,6 +19421,7 @@ impl NativeSession {
             pivot_max_values,
             parquet_compression_codec: Arc::new(std::sync::RwLock::new("snappy".into())),
             transpose_max_values,
+            python_worker_logging,
             legacy_size_of_null_config,
             ansi_enabled,
             legacy_size_of_null,
@@ -19691,6 +19696,11 @@ impl NativeSession {
                     .load(Ordering::Relaxed)
                     .to_string(),
             ),
+            "spark.sql.pyspark.worker.logging.enabled" => Some(
+                self.python_worker_logging
+                    .load(Ordering::Relaxed)
+                    .to_string(),
+            ),
             _ => None,
         }
     }
@@ -19937,6 +19947,15 @@ impl NativeSession {
                 })?;
             self.transpose_max_values
                 .store(max_values, Ordering::Relaxed);
+            return Ok(());
+        }
+        if key == "spark.sql.pyspark.worker.logging.enabled" {
+            let enabled = value.trim().parse::<bool>().map_err(|_| {
+                DataFusionError::Configuration(format!(
+                    "[INVALID_CONF_VALUE.TYPE_MISMATCH] The value '{value}' in the config \"{key}\" is invalid. Valid values are 'true' or 'false'. SQLSTATE: 22022"
+                ))
+            })?;
+            self.python_worker_logging.store(enabled, Ordering::Relaxed);
             return Ok(());
         }
         if key == "spark.sql.mapKeyDedupPolicy" {

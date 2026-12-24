@@ -1027,37 +1027,34 @@ fn rewrite_lateral_views(query: &mut sqlparser::ast::Query) -> bool {
     for (index, mut view) in views.into_iter().enumerate() {
         let qualifier = view.lateral_view_name.to_string().to_ascii_lowercase();
         qualifiers.push(qualifier.clone());
-        let names = if view.lateral_col_alias.is_empty() {
+        // Names keep the user's `Ident` (and its quoting); internal names
+        // carry no user text.
+        let names: Option<Vec<Ident>> = if view.lateral_col_alias.is_empty() {
             default_generator_names(&view.lateral_view)
+                .map(|names| names.into_iter().map(Ident::new).collect())
         } else {
-            Some(
-                view.lateral_col_alias
-                    .iter()
-                    .map(|a| a.value.clone())
-                    .collect(),
-            )
+            Some(view.lateral_col_alias.clone())
         };
         if let Some(names) = names {
+            let mut renamed_any = false;
             let aliases = names
                 .iter()
-                .map(|name| {
-                    if seen.insert(name.to_ascii_lowercase()) {
-                        return Ident::new(name.clone());
+                .enumerate()
+                .map(|(position, name)| {
+                    if seen.insert(name.value.to_ascii_lowercase()) {
+                        return name.clone();
                     }
-                    let internal = format!("__lv{index}_{name}");
+                    let internal = format!("__lv{index}_{position}");
                     renames.push((
                         qualifier.clone(),
-                        name.to_ascii_lowercase(),
+                        name.value.to_ascii_lowercase(),
                         internal.clone(),
                     ));
+                    renamed_any = true;
                     Ident::new(internal)
                 })
                 .collect::<Vec<_>>();
-            if aliases
-                .iter()
-                .zip(&names)
-                .any(|(alias, name)| alias.value != *name)
-            {
+            if renamed_any {
                 view.lateral_col_alias = aliases;
             }
         }

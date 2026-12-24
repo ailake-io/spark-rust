@@ -142,6 +142,24 @@ async fn select_generators_and_repeated_aliases_follow_spark() {
         column_strings(&session, "SELECT 1 AS a, 2 AS a").await,
         ["1 2"]
     );
+    // Quoted names stay quoted through the rewrite.
+    assert_eq!(
+        column_strings(
+            &session,
+            "SELECT g1.`x``y`, g2.`x``y` FROM range(1) LATERAL VIEW explode(array(1)) g1 AS `x``y` \
+             LATERAL VIEW explode(array(2)) g2 AS `x``y`"
+        )
+        .await,
+        ["1 2"]
+    );
+    session
+        .set_spark_config("spark.sql.pyspark.worker.logging.enabled", "true")
+        .unwrap();
+    assert!(
+        column_strings(&session, "SELECT * FROM python_worker_logs()")
+            .await
+            .is_empty()
+    );
     let error = session
         .sql("SELECT 1 + explode(array(1, 2))")
         .await

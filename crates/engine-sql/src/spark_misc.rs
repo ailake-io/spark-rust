@@ -1959,20 +1959,66 @@ impl ScalarUDFImpl for UnwrapUdtFunction {
     }
 }
 
-/// `python_worker_logs()`: Spark serves it only with
-/// spark.sql.pyspark.worker.logging.enabled, which this engine does not
-/// implement, so it always reports the feature as disabled, as Spark does by
-/// default.
+/// `python_worker_logs()`: with spark.sql.pyspark.worker.logging.enabled
+/// Spark lists Python workers' log records; otherwise FEATURE_NOT_ENABLED.
+/// ponytail: Python UDF workers here do not forward their logs, so the
+/// enabled table is empty.
 #[derive(Debug)]
-pub(crate) struct PythonWorkerLogsFunction;
+pub(crate) struct PythonWorkerLogsFunction(pub(crate) Arc<std::sync::atomic::AtomicBool>);
 
 impl datafusion::catalog::TableFunctionImpl for PythonWorkerLogsFunction {
     fn call(
         &self,
         _args: &[datafusion::logical_expr::Expr],
     ) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
-        Err(datafusion::error::DataFusionError::Plan(
-            "[FEATURE_NOT_ENABLED] The feature Python Worker Logging is not enabled. Consider setting the config spark.sql.pyspark.worker.logging.enabled to true to enable this capability. SQLSTATE: 56038".into(),
-        ))
+        use datafusion::arrow::datatypes::{DataType as T, Field, Fields, Schema, TimeUnit};
+        if !self.0.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(datafusion::error::DataFusionError::Plan(
+                "[FEATURE_NOT_ENABLED] The feature Python Worker Logging is not enabled. Consider setting the config spark.sql.pyspark.worker.logging.enabled to true to enable this capability. SQLSTATE: 56038".into(),
+            ));
+        }
+        let string = |name: &str| Field::new(name, T::Utf8, true);
+        let frame = Fields::from(vec![
+            string("class"),
+            string("method"),
+            string("file"),
+            string("line"),
+        ]);
+        let exception = Fields::from(vec![
+            string("class"),
+            string("msg"),
+            Field::new(
+                "stacktrace",
+                T::List(Arc::new(Field::new("element", T::Struct(frame), true))),
+                true,
+            ),
+        ]);
+        let context = T::Map(
+            Arc::new(Field::new(
+                "entries",
+                T::Struct(Fields::from(vec![
+                    Field::new("key", T::Utf8, false),
+                    string("value"),
+                ])),
+                false,
+            )),
+            false,
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "ts",
+                T::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                true,
+            ),
+            string("level"),
+            string("msg"),
+            Field::new("context", context, true),
+            Field::new("exception", T::Struct(exception), true),
+            string("logger"),
+        ]));
+        Ok(Arc::new(datafusion::datasource::MemTable::try_new(
+            schema,
+            vec![vec![]],
+        )?))
     }
 }
