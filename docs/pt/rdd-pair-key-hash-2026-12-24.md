@@ -1,0 +1,47 @@
+# Pair RDD: hash portátil de chaves — 2026-12-24
+
+## Diferença reproduzida
+
+O oráculo `apache/spark:4.3.0` com PySpark 3.10.12 foi executado em `local[2]`,
+com `PYTHONHASHSEED=0`, quatro partições explícitas, sem rede, 1 CPU e 2 GiB.
+Para chaves string, Spark produziu o mesmo layout em `reduceByKey`,
+`combineByKey` e `aggregateByKey`:
+
+```text
+[[], [('delta', 6)], [], [('alpha', 4), ('beta', 7), ('gamma', 4)]]
+```
+
+O Rust anterior usava o hash Java para essas variantes e produzia
+`[[('beta', 7), ('delta', 6)], [], [('alpha', 4)], [('gamma', 4)]]`. Era uma
+diferença observável do frontend PySpark, embora os valores agregados fossem
+iguais.
+
+O oráculo também particionou a entrada com uma função customizada e chamou
+`reduceByKey` sem informar uma nova função. O Spark voltou ao `portable_hash`
+padrão e manteve quatro partições, pois a entrada já tinha esse particionador.
+O Rust agora faz o mesmo e `lookup("beta")` usa a metadata do particionador
+resultante.
+
+## Correção e limite
+
+As variantes padrão e com `numPartitions` de `reduceByKey`, `combineByKey`,
+`aggregateByKey`, `groupByKey`, `foldByKey` e `groupBy` agora usam hash portátil
+PySpark. `HashPartitioner` continua disponível como particionador explícito
+compatível com o hash JVM. As variantes `*_with_partitioner` continuam aceitando
+implementações Rust customizadas.
+
+Essas variantes padrão exigem `RddSparkValueKey`; tipos Rust próprios devem
+implementar o hash portátil, ou usar a variante com particionador explícito. O
+`defaultParallelism` depende do `SparkContext` e não existe no RDD Rust isolado;
+as comparações de layout desta verificação usam contagem de partições explícita
+ou entrada já particionada. `partitionBy`, joins e `subtractByKey` ainda têm
+trabalho separado para os casos de chave string; não são marcados como
+resolvidos por esta mudança.
+
+## Validação
+
+- Oráculo: `crates/engine-rdd/tests/reference/RddPairKeyHashReference.py`.
+- O focal Rust `native_rdd_pair_key_hash_compat` passou **1/1** após a correção.
+- Suíte completa `cargo test --offline -j 2 -p engine-rdd`: **225/225 em 71
+  alvos**, zero falhas e zero ignorados.
+- `cargo fmt -p engine-rdd -- --check` e `git diff --check`: passaram.

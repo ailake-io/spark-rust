@@ -40,6 +40,11 @@ inventário; não significa equivalência geral com Spark.
    adicionais no working tree. Um `cargo build -p spark-rust --bins` do Claude
    está ativo. Este relatório não declara esse lote adicional validado nem
    certificado por suíte geral.
+4. A auditoria RDD seguinte reproduziu divergência de layout para chaves
+   string em `reduceByKey`/`combineByKey`/`aggregateByKey`: o Rust usava hash
+   Java e PySpark 3.10 usa `portable_hash`. O caminho nativo padrão foi
+   corrigido e o teste focal passou; `partitionBy`, joins e `subtractByKey`
+   continuam pendentes para strings.
 
 ## Casos recentes sem diferença reproduzida
 
@@ -82,9 +87,10 @@ inventário; não significa equivalência geral com Spark.
    alvos focais alterados e revisar as regressões antes de incorporar mudanças
    adicionais. Preservar a separação entre alterações já commitadas e o
    working tree ainda ativo.
-2. **Fechar operações RDD com floats**: terminar a hash/equality portátil,
-   conferir tuplas e `-0.0`/`0.0`, executar o oráculo Spark 4.3.0, os testes
-   focais e a suíte `engine-rdd`; documentar qualquer mudança de API.
+2. **Fechar hash de chaves RDD PySpark**: floats e par de agregação string
+   passaram seus diferenciais focais. Auditar agora `partitionBy`, joins e
+   `subtractByKey` para portable_hash, documentando as diferenças de contexto e
+   os tipos que não admitem hash portátil.
 3. **Sincronizar inventários e relatórios**: corrigir os agregados de
    `SOURCES.md`, ligar cada estado parcial a um teste reproduzível e remover ou
    rotular referências antigas sem código correspondente.

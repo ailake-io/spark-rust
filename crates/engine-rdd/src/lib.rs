@@ -23,16 +23,26 @@ use std::time::{Duration, Instant};
 type Compute<T> = dyn Fn(usize) -> Result<Vec<T>, RddError> + Send + Sync;
 type CacheClear = dyn Fn() -> Result<(), RddError> + Send + Sync;
 
-/// Estratégia Rust para distribuir chaves entre partições.
+/// Estratégia Rust para distribuir chaves entre partições. APIs explícitas
+/// podem usar [`HashPartitioner`] (hash JVM); as variantes PySpark padrão usam
+/// o hash portátil do Python.
 pub trait RddPartitioner<K>: Send + Sync + 'static {
     fn num_partitions(&self) -> usize;
     fn get_partition(&self, key: &K) -> usize;
+
+    /// Fallible path for partitioners that cannot map every Rust value to a
+    /// stable Spark/Python partition. Existing custom partitioners stay
+    /// infallible by default.
+    fn try_get_partition(&self, key: &K) -> Result<usize, RddError> {
+        Ok(self.get_partition(key))
+    }
 }
 
-/// PySpark-compatible hash for values used by `countByValue`, `distinct`, and
-/// `intersection`. Implement this trait for custom Rust values that have a
-/// stable Python-compatible portable hash. Floating NaN is intentionally
-/// unsupported because CPython 3.10 hashes it from object identity.
+/// PySpark-compatible hash for values used by `countByValue`, `distinct`,
+/// `intersection` and default pair-key shuffles. Implement this trait for
+/// custom Rust values that have a stable Python-compatible portable hash.
+/// Floating NaN is intentionally unsupported because CPython 3.10 hashes it
+/// from object identity.
 pub trait RddSparkValueKey: Clone + PartialEq + Send + Sync + 'static {
     fn spark_portable_hash(&self) -> Option<i64>;
 }
@@ -166,10 +176,15 @@ impl<T> IntoIterator for RddValueCounts<T> {
     }
 }
 
-/// Particionador hash compatível com o `HashPartitioner` de Spark para os
+/// Particionador hash compatível com o `HashPartitioner` JVM do Spark para os
 /// tipos escalares JVM suportados por `spark_java_hash_code`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HashPartitioner {
+    partitions: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PySparkHashPartitioner {
     partitions: usize,
 }
 
@@ -220,6 +235,20 @@ where
 
     fn get_partition(&self, key: &K) -> usize {
         partition_index(key, self.partitions)
+    }
+}
+
+impl<K: RddSparkValueKey> RddPartitioner<K> for PySparkHashPartitioner {
+    fn num_partitions(&self) -> usize {
+        self.partitions
+    }
+
+    fn get_partition(&self, key: &K) -> usize {
+        self.try_get_partition(key).unwrap_or(0)
+    }
+
+    fn try_get_partition(&self, key: &K) -> Result<usize, RddError> {
+        rdd_value_partition(key, self.partitions)
     }
 }
 
@@ -2953,7 +2982,7 @@ where
 
     pub fn group_by<K, F>(&self, function: F) -> Rdd<(K, Vec<T>)>
     where
-        K: Clone + Eq + std::hash::Hash + Send + Sync + 'static,
+        K: RddSparkValueKey + Eq + std::hash::Hash,
         F: Fn(&T) -> K + Send + Sync + 'static,
     {
         self.group_by_with_partitions(self.partition_count, function)
@@ -2967,7 +2996,7 @@ where
         function: F,
     ) -> Result<Rdd<(K, Vec<T>)>, RddError>
     where
-        K: Clone + Eq + std::hash::Hash + Send + Sync + 'static,
+        K: RddSparkValueKey + Eq + std::hash::Hash,
         F: Fn(&T) -> K + Send + Sync + 'static,
     {
         self.key_by(function)
@@ -3851,6 +3880,7 @@ where
     /// comutativo para que uma futura execução distribuída preserve o resultado.
     pub fn reduce_by_key<F>(&self, reducer: F) -> Self
     where
+        K: RddSparkValueKey,
         F: Fn(V, V) -> V + Send + Sync + 'static,
     {
         let reducer = Arc::new(reducer);
@@ -3869,6 +3899,7 @@ where
         reducer: F,
     ) -> Result<Rdd<(K, V)>, RddError>
     where
+        K: RddSparkValueKey,
         F: Fn(V, V) -> V + Send + Sync + 'static,
     {
         let reducer = Arc::new(reducer);
@@ -3909,13 +3940,17 @@ where
         reducer: F,
     ) -> Result<std::collections::HashMap<K, V>, RddError>
     where
+        K: RddSparkValueKey,
         F: Fn(V, V) -> V + Send + Sync + 'static,
     {
         self.reduce_by_key(reducer).collect_as_map()
     }
 
     /// Agrupa os valores de cada chave, preservando a ordem observada localmente.
-    pub fn group_by_key(&self) -> Rdd<(K, Vec<V>)> {
+    pub fn group_by_key(&self) -> Rdd<(K, Vec<V>)>
+    where
+        K: RddSparkValueKey,
+    {
         self.group_by_key_with_partitions(self.partition_count)
             .expect("an RDD always has at least one partition")
     }
@@ -3924,7 +3959,11 @@ where
     pub fn group_by_key_with_partitions(
         &self,
         output_partitions: usize,
-    ) -> Result<Rdd<(K, Vec<V>)>, RddError> {
+    ) -> Result<Rdd<(K, Vec<V>)>, RddError>
+    where
+        K: RddSparkValueKey,
+    {
+        // PySpark's default `portable_hash` determines pair-key placement.
         if output_partitions == 0 {
             return Ok(zero_partition_rdd());
         }
@@ -3976,13 +4015,14 @@ where
         merge_combiners: MergeCombiners,
     ) -> Rdd<(K, C)>
     where
+        K: RddSparkValueKey,
         C: Clone + Send + Sync + 'static,
         Create: Fn(V) -> C + Send + Sync + 'static,
         MergeValue: Fn(C, V) -> C + Send + Sync + 'static,
         MergeCombiners: Fn(C, C) -> C + Send + Sync + 'static,
     {
         self.combine_by_key_partitioned(
-            Arc::new(HashPartitioner {
+            Arc::new(PySparkHashPartitioner {
                 partitions: self.partition_count,
             }),
             create_combiner,
@@ -4000,6 +4040,7 @@ where
         merge_combiners: MergeCombiners,
     ) -> Result<Rdd<(K, C)>, RddError>
     where
+        K: RddSparkValueKey,
         C: Clone + Send + Sync + 'static,
         Create: Fn(V) -> C + Send + Sync + 'static,
         MergeValue: Fn(C, V) -> C + Send + Sync + 'static,
@@ -4009,7 +4050,7 @@ where
             return Err(RddError::InvalidPartitionCount);
         }
         Ok(self.combine_by_key_partitioned(
-            Arc::new(HashPartitioner { partitions }),
+            Arc::new(PySparkHashPartitioner { partitions }),
             create_combiner,
             merge_value,
             merge_combiners,
@@ -4104,7 +4145,13 @@ where
                                         [index]
                                         .1 = merge_combiners(current, combiner);
                                 } else {
-                                    let target = partitioner.get_partition(&key);
+                                    let target = match partitioner.try_get_partition(&key) {
+                                        Ok(target) => target,
+                                        Err(error) => {
+                                            result = Err(error);
+                                            break 'source;
+                                        }
+                                    };
                                     if target >= output_partitions {
                                         result = Err(RddError::InvalidPartitionIndex {
                                             partition: target,
@@ -4142,6 +4189,7 @@ where
         combine: Combine,
     ) -> Rdd<(K, A)>
     where
+        K: RddSparkValueKey,
         A: Clone + Send + Sync + 'static,
         Sequence: Fn(A, V) -> A + Send + Sync + 'static,
         Combine: Fn(A, A) -> A + Send + Sync + 'static,
@@ -4164,6 +4212,7 @@ where
         combine: Combine,
     ) -> Result<Rdd<(K, A)>, RddError>
     where
+        K: RddSparkValueKey,
         A: Clone + Send + Sync + 'static,
         Sequence: Fn(A, V) -> A + Send + Sync + 'static,
         Combine: Fn(A, A) -> A + Send + Sync + 'static,
@@ -4205,6 +4254,7 @@ where
     /// Agrega por chave com um valor neutro do mesmo tipo dos valores.
     pub fn fold_by_key<F>(&self, zero: V, function: F) -> Self
     where
+        K: RddSparkValueKey,
         F: Fn(V, V) -> V + Send + Sync + 'static,
     {
         let function = Arc::new(function);
@@ -4224,6 +4274,7 @@ where
         function: F,
     ) -> Result<Rdd<(K, V)>, RddError>
     where
+        K: RddSparkValueKey,
         F: Fn(V, V) -> V + Send + Sync + 'static,
     {
         let function = Arc::new(function);
@@ -4462,7 +4513,7 @@ where
             return Ok(Vec::new());
         }
         if let Some(partitioner) = self.metadata.partitioner::<K>() {
-            let partition = partitioner.get_partition(key);
+            let partition = partitioner.try_get_partition(key)?;
             if partition >= self.partition_count {
                 return Err(RddError::InvalidPartitionIndex {
                     partition,
