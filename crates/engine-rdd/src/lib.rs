@@ -29,6 +29,143 @@ pub trait RddPartitioner<K>: Send + Sync + 'static {
     fn get_partition(&self, key: &K) -> usize;
 }
 
+/// PySpark-compatible hash for values used by `countByValue`, `distinct`, and
+/// `intersection`. Implement this trait for custom Rust values that have a
+/// stable Python-compatible portable hash. Floating NaN is intentionally
+/// unsupported because CPython 3.10 hashes it from object identity.
+pub trait RddSparkValueKey: Clone + PartialEq + Send + Sync + 'static {
+    fn spark_portable_hash(&self) -> Option<i64>;
+}
+
+macro_rules! impl_rdd_spark_value_key {
+    ($($value_type:ty),+ $(,)?) => {
+        $(
+            impl RddSparkValueKey for $value_type {
+                fn spark_portable_hash(&self) -> Option<i64> {
+                    spark_hll::portable_hash(self)
+                }
+            }
+        )+
+    };
+}
+
+impl_rdd_spark_value_key!(
+    bool, i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, String
+);
+
+impl RddSparkValueKey for char {
+    fn spark_portable_hash(&self) -> Option<i64> {
+        spark_hll::portable_hash(&self.to_string())
+    }
+}
+
+impl RddSparkValueKey for &'static str {
+    fn spark_portable_hash(&self) -> Option<i64> {
+        spark_hll::portable_hash(&self.to_string())
+    }
+}
+
+impl<A, B> RddSparkValueKey for (A, B)
+where
+    A: RddSparkValueKey,
+    B: RddSparkValueKey,
+{
+    fn spark_portable_hash(&self) -> Option<i64> {
+        let components = [self.0.spark_portable_hash()?, self.1.spark_portable_hash()?];
+        Some(spark_hll::tuple_hash_from_hashes(&components))
+    }
+}
+
+impl<T> RddSparkValueKey for Option<T>
+where
+    T: RddSparkValueKey,
+{
+    fn spark_portable_hash(&self) -> Option<i64> {
+        match self {
+            Some(value) => value.spark_portable_hash(),
+            None => Some(0),
+        }
+    }
+}
+
+/// Local map returned by `Rdd::count_by_value`. It uses PySpark equality and
+/// portable hashes while allowing FLOAT/DOUBLE keys, which cannot be keys of
+/// Rust's standard `HashMap`.
+#[derive(Clone, Debug)]
+pub struct RddValueCounts<T> {
+    buckets: HashMap<i64, Vec<(T, u64)>>,
+    len: usize,
+}
+
+impl<T> Default for RddValueCounts<T> {
+    fn default() -> Self {
+        Self {
+            buckets: HashMap::new(),
+            len: 0,
+        }
+    }
+}
+
+impl<T: RddSparkValueKey> RddValueCounts<T> {
+    fn increment(&mut self, value: T) -> Result<(), RddError> {
+        let hash = value
+            .spark_portable_hash()
+            .ok_or(RddError::UnsupportedSparkValueKey)?;
+        let bucket = self.buckets.entry(hash).or_default();
+        if let Some((_, count)) = bucket.iter_mut().find(|(key, _)| key == &value) {
+            *count = count.checked_add(1).ok_or(RddError::CountOverflow)?;
+        } else {
+            bucket.push((value, 1));
+            self.len += 1;
+        }
+        Ok(())
+    }
+
+    pub fn get(&self, key: &T) -> Option<&u64> {
+        let hash = key.spark_portable_hash()?;
+        self.buckets
+            .get(&hash)?
+            .iter()
+            .find(|(candidate, _)| candidate == key)
+            .map(|(_, count)| count)
+    }
+
+    pub fn contains_key(&self, key: &T) -> bool {
+        self.get(key).is_some()
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&T, &u64)> {
+        self.buckets
+            .values()
+            .flat_map(|bucket| bucket.iter().map(|(key, count)| (key, count)))
+    }
+
+    /// Converts the value counts to a standard map for hashable Rust keys.
+    pub fn into_hash_map(self) -> HashMap<T, u64>
+    where
+        T: Eq + std::hash::Hash,
+    {
+        self.into_iter().collect()
+    }
+}
+
+impl<T> IntoIterator for RddValueCounts<T> {
+    type Item = (T, u64);
+    type IntoIter = std::iter::Flatten<std::collections::hash_map::IntoValues<i64, Vec<(T, u64)>>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.buckets.into_values().flatten()
+    }
+}
+
 /// Particionador hash compatível com o `HashPartitioner` de Spark para os
 /// tipos escalares JVM suportados por `spark_java_hash_code`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2425,15 +2562,14 @@ where
         Ok((partials, completed))
     }
 
-    pub fn count_by_value(&self) -> Result<std::collections::HashMap<T, u64>, RddError>
+    pub fn count_by_value(&self) -> Result<RddValueCounts<T>, RddError>
     where
-        T: Eq + std::hash::Hash,
+        T: RddSparkValueKey,
     {
-        let mut counts = std::collections::HashMap::new();
+        let mut counts = RddValueCounts::default();
         for partition in 0..self.partition_count {
             for value in self.compute_partition(partition)? {
-                let count = counts.entry(value).or_insert(0_u64);
-                *count = count.checked_add(1).ok_or(RddError::CountOverflow)?;
+                counts.increment(value)?;
             }
         }
         Ok(counts)
@@ -2934,7 +3070,7 @@ where
     /// Remove duplicatas mantendo a primeira ocorrência observada.
     pub fn distinct(&self) -> Self
     where
-        T: Eq + std::hash::Hash,
+        T: RddSparkValueKey,
     {
         self.distinct_with_partitions(self.partition_count)
             .expect("the existing partition count is valid")
@@ -2944,7 +3080,7 @@ where
     /// de partições, como o argumento opcional `numPartitions` de PySpark.
     pub fn distinct_with_partitions(&self, partition_count: usize) -> Result<Self, RddError>
     where
-        T: Eq + std::hash::Hash,
+        T: RddSparkValueKey,
     {
         HashPartitioner::new(partition_count)?;
         let parent = self.clone();
@@ -2956,26 +3092,20 @@ where
             compute: Arc::new(move |requested| {
                 let mut cache = materialized.lock().map_err(|_| RddError::CachePoisoned)?;
                 if cache.is_none() {
-                    let mut partitions = vec![Vec::new(); partition_count];
-                    let mut seen = HashSet::new();
-                    let mut result = Ok(());
-                    'source: for partition in 0..parent.partition_count {
-                        match parent.compute_partition(partition) {
-                            Ok(values) => {
-                                for value in values {
-                                    if seen.insert(value.clone()) {
-                                        let target = partition_index(&value, partition_count);
-                                        partitions[target].push(value);
-                                    }
+                    let result = (|| {
+                        let mut partitions = vec![Vec::new(); partition_count];
+                        let mut seen = HashMap::<i64, Vec<T>>::new();
+                        for partition in 0..parent.partition_count {
+                            for value in parent.compute_partition(partition)? {
+                                if insert_rdd_value_key(&mut seen, &value)? {
+                                    let target = rdd_value_partition(&value, partition_count)?;
+                                    partitions[target].push(value);
                                 }
                             }
-                            Err(error) => {
-                                result = Err(error);
-                                break 'source;
-                            }
                         }
-                    }
-                    *cache = Some(result.map(|()| partitions));
+                        Ok(partitions)
+                    })();
+                    *cache = Some(result);
                 }
                 match cache.as_ref().expect("distinct result is materialized") {
                     Ok(partitions) => partitions
@@ -2991,7 +3121,7 @@ where
     /// Retorna os valores presentes nos dois RDDs, removendo duplicatas.
     pub fn intersection(&self, other: &Self) -> Self
     where
-        T: Eq + std::hash::Hash,
+        T: RddSparkValueKey,
     {
         let partition_count = self
             .partition_count
@@ -3012,16 +3142,20 @@ where
                 let mut cache = materialized.lock().map_err(|_| RddError::CachePoisoned)?;
                 if cache.is_none() {
                     let result = (|| {
-                        let mut right_values = HashSet::new();
+                        let mut right_values = HashMap::<i64, Vec<T>>::new();
                         for partition in 0..right.partition_count {
-                            right_values.extend(right.compute_partition(partition)?);
+                            for value in right.compute_partition(partition)? {
+                                insert_rdd_value_key(&mut right_values, &value)?;
+                            }
                         }
                         let mut output = vec![Vec::new(); partition_count];
-                        let mut emitted = HashSet::new();
+                        let mut emitted = HashMap::<i64, Vec<T>>::new();
                         for partition in 0..left.partition_count {
                             for value in left.compute_partition(partition)? {
-                                if right_values.contains(&value) && emitted.insert(value.clone()) {
-                                    let target = partition_index(&value, partition_count);
+                                if contains_rdd_value_key(&right_values, &value)?
+                                    && insert_rdd_value_key(&mut emitted, &value)?
+                                {
+                                    let target = rdd_value_partition(&value, partition_count)?;
                                     output[target].push(value);
                                 }
                             }
@@ -5027,6 +5161,44 @@ fn partition_index<T: std::hash::Hash + 'static>(value: &T, partition_count: usi
     partition_from_hash(hash_code, partition_count)
 }
 
+fn rdd_value_hash<T: RddSparkValueKey>(value: &T) -> Result<i64, RddError> {
+    value
+        .spark_portable_hash()
+        .ok_or(RddError::UnsupportedSparkValueKey)
+}
+
+fn rdd_value_partition<T: RddSparkValueKey>(
+    value: &T,
+    partition_count: usize,
+) -> Result<usize, RddError> {
+    let hash = rdd_value_hash(value)?;
+    Ok(hash.rem_euclid(partition_count as i64) as usize)
+}
+
+fn contains_rdd_value_key<T: RddSparkValueKey>(
+    values: &HashMap<i64, Vec<T>>,
+    value: &T,
+) -> Result<bool, RddError> {
+    let hash = rdd_value_hash(value)?;
+    Ok(values
+        .get(&hash)
+        .is_some_and(|bucket| bucket.iter().any(|candidate| candidate == value)))
+}
+
+fn insert_rdd_value_key<T: RddSparkValueKey>(
+    values: &mut HashMap<i64, Vec<T>>,
+    value: &T,
+) -> Result<bool, RddError> {
+    let hash = rdd_value_hash(value)?;
+    let bucket = values.entry(hash).or_default();
+    if bucket.iter().any(|candidate| candidate == value) {
+        Ok(false)
+    } else {
+        bucket.push(value.clone());
+        Ok(true)
+    }
+}
+
 fn partition_from_hash(hash_code: i32, partition_count: usize) -> usize {
     let modulus = partition_count as u128;
     let remainder = (i64::from(hash_code).unsigned_abs() as u128) % modulus;
@@ -6709,6 +6881,7 @@ pub enum RddError {
     Process(String),
     InvalidApproximationError,
     UnsupportedApproximationType,
+    UnsupportedSparkValueKey,
     InvalidHistogramBuckets,
     InvalidHistogramBucketCount,
     HistogramEmptyOrNonFinite,
@@ -6808,6 +6981,10 @@ impl fmt::Display for RddError {
             Self::UnsupportedApproximationType => write!(
                 formatter,
                 "countApproxDistinct does not support Spark portable hashing for this Rust type"
+            ),
+            Self::UnsupportedSparkValueKey => write!(
+                formatter,
+                "this RDD value does not have a portable Spark/Python hash"
             ),
             Self::InvalidHistogramBuckets => write!(
                 formatter,

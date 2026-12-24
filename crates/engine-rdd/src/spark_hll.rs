@@ -4011,7 +4011,7 @@ pub(crate) fn spark_hash(value: &dyn Any) -> Option<u64> {
     Some(streamlib_murmur64(portable.to_string().as_bytes()))
 }
 
-fn portable_hash(value: &dyn Any) -> Option<i64> {
+pub(crate) fn portable_hash(value: &dyn Any) -> Option<i64> {
     macro_rules! signed_integer {
         ($($ty:ty),+ $(,)?) => {
             $(
@@ -4196,13 +4196,21 @@ fn cpython_310_float_hash(value: f64) -> Option<i64> {
 }
 
 fn tuple_portable_hash(values: &[&dyn Any]) -> Option<i64> {
+    let hashes = values
+        .iter()
+        .map(|value| portable_hash(*value))
+        .collect::<Option<Vec<_>>>()?;
+    Some(tuple_hash_from_hashes(&hashes))
+}
+
+pub(crate) fn tuple_hash_from_hashes(values: &[i64]) -> i64 {
     let mut hash = 0x345678_i64;
     for value in values {
-        hash ^= portable_hash(*value)?;
+        hash ^= *value;
         hash = hash.wrapping_mul(1_000_003) & i64::MAX;
     }
     hash ^= values.len() as i64;
-    Some(if hash == -1 { -2 } else { hash })
+    if hash == -1 { -2 } else { hash }
 }
 
 fn cpython_310_string_hash(value: &str) -> i64 {
