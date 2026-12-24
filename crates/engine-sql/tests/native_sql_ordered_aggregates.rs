@@ -81,3 +81,18 @@ async fn max_by_skips_the_value_of_rows_without_ordering() {
         ["1.0"]
     );
 }
+
+// A string buffer makes Spark plan a SortAggregate: partials leave each map
+// by shuffle partition and the final sort moves records for the NULL key.
+#[tokio::test]
+async fn first_over_a_sort_aggregate_follows_spark() {
+    let session = NativeSession::new();
+    let mut rows = column_strings(
+        &session,
+        "SELECT i % 2, first(s) FROM VALUES (1, 'abc'), (2, 'B'), (3, ''), (NULL, NULL), (2, 'abc'), (5, 'xYz ') AS t(i, s) GROUP BY 1",
+    )
+    .await;
+    rows.sort();
+    // NULL renders as "": the NULL group is " ", group 1 keeps '' (i = 3).
+    assert_eq!(rows, [" ", "0 B", "1 "]);
+}

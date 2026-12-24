@@ -75,7 +75,7 @@ fn big_integer_bytes(value: i128) -> Vec<u8> {
     bytes[start..].to_vec()
 }
 
-fn hash_value(value: &ScalarValue, seed: u32) -> Result<u32> {
+pub(crate) fn hash_value(value: &ScalarValue, seed: u32) -> Result<u32> {
     if value.is_null() {
         return Ok(seed);
     }

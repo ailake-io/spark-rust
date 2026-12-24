@@ -56,7 +56,7 @@ const SWAP_ROWS: usize = 1 << 20;
 pub(crate) struct SparkStableSortRule;
 
 /// Key types Spark's sort orders by the radix prefix alone.
-fn radix_key(data_type: &DataType) -> bool {
+pub(crate) fn radix_key(data_type: &DataType) -> bool {
     match data_type {
         DataType::Decimal128(precision, _) => *precision <= 18,
         t => {
@@ -102,43 +102,18 @@ impl PhysicalOptimizerRule for SparkStableSortRule {
             }
             let input = Arc::clone(sort.input());
             let schema = input.schema();
-            let width = schema.fields().len();
-            let swap_key = match sort.expr().iter().collect::<Vec<_>>().as_slice() {
-                [key]
-                    if input.properties().partitioning.partition_count() == 1
-                        && key.expr.nullable(&schema).unwrap_or(true)
-                        && key.expr.data_type(&schema).is_ok_and(|t| radix_key(&t)) =>
-                {
-                    Some(Arc::clone(&key.expr))
-                }
-                _ => None,
-            };
-            let positioned: Arc<dyn ExecutionPlan> = Arc::new(PositionExec::new(input, swap_key));
-            let mut keys: Vec<PhysicalSortExpr> = sort.expr().iter().cloned().collect();
-            keys.push(PhysicalSortExpr::new(
-                Arc::new(Column::new(POSITION, width)),
-                SortOptions::default(),
-            ));
-            let Some(ordering) = LexOrdering::new(keys) else {
-                return Ok(Transformed::no(plan));
-            };
-            let sorted = SortExec::new(ordering, positioned)
-                .with_preserve_partitioning(sort.preserve_partitioning());
-            let columns = schema
-                .fields()
-                .iter()
-                .enumerate()
-                .map(|(index, field)| {
-                    (
-                        Arc::new(Column::new(field.name(), index)) as Arc<dyn PhysicalExpr>,
-                        field.name().clone(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            Ok(Transformed::yes(
-                Arc::new(ProjectionExec::try_new(columns, Arc::new(sorted))?)
-                    as Arc<dyn ExecutionPlan>,
-            ))
+            let swap = input.properties().partitioning.partition_count() == 1;
+            let keys: Vec<PhysicalSortExpr> = sort.expr().iter().cloned().collect();
+            let swap = swap
+                && matches!(keys.as_slice(), [key]
+                    if key.expr.nullable(&schema).unwrap_or(true)
+                        && key.expr.data_type(&schema).is_ok_and(|t| radix_key(&t)));
+            Ok(Transformed::yes(stable_sort(
+                input,
+                keys,
+                sort.preserve_partitioning(),
+                swap,
+            )?))
         })
         .map(|transformed| transformed.data)
     }
@@ -150,6 +125,44 @@ impl PhysicalOptimizerRule for SparkStableSortRule {
     fn schema_check(&self) -> bool {
         true
     }
+}
+
+/// `input` sorted by `keys`, ties in input order. With `swap`, the single
+/// key's NULLs move records like Spark's `UnsafeInMemorySorter` (per
+/// partition, as each Spark sort task does).
+pub(crate) fn stable_sort(
+    input: Arc<dyn ExecutionPlan>,
+    mut keys: Vec<PhysicalSortExpr>,
+    preserve_partitioning: bool,
+    swap: bool,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let schema = input.schema();
+    let width = schema.fields().len();
+    let swap_key = swap.then(|| Arc::clone(&keys[0].expr));
+    let positioned: Arc<dyn ExecutionPlan> = Arc::new(PositionExec::new(input, swap_key));
+    keys.push(PhysicalSortExpr::new(
+        Arc::new(Column::new(POSITION, width)),
+        SortOptions::default(),
+    ));
+    let ordering = LexOrdering::new(keys)
+        .ok_or_else(|| DataFusionError::Internal("stable sort without keys".into()))?;
+    let sorted =
+        SortExec::new(ordering, positioned).with_preserve_partitioning(preserve_partitioning);
+    let columns = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            (
+                Arc::new(Column::new(field.name(), index)) as Arc<dyn PhysicalExpr>,
+                field.name().clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    Ok(Arc::new(ProjectionExec::try_new(
+        columns,
+        Arc::new(sorted),
+    )?))
 }
 
 fn reads_kept_order(plan: &Arc<dyn ExecutionPlan>) -> bool {
@@ -234,7 +247,7 @@ fn with_positions(
 }
 
 /// Final buffer slot of each record after Spark's NULL-prefix inserts.
-fn null_moves(nulls: &[bool]) -> Vec<u64> {
+pub(crate) fn null_moves(nulls: &[bool]) -> Vec<u64> {
     let mut slots: Vec<usize> = Vec::with_capacity(nulls.len());
     let mut boundary = 0;
     for (record, &null) in nulls.iter().enumerate() {
