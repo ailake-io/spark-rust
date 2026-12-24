@@ -160,6 +160,21 @@ fn rewrite_cast(
             return Ok(Transformed::yes(legacy));
         }
     }
+    // A narrowing DECIMAL cast can overflow: Spark names the input value.
+    if let (true, false, DataType::Decimal128(p1, s1), DataType::Decimal128(p2, s2)) =
+        (ansi, try_cast, &source, &target)
+    {
+        if i16::from(*p2) - i16::from(*s2) < i16::from(*p1) - i16::from(*s1) || s2 < s1 {
+            let function =
+                datafusion::logical_expr::ScalarUDF::new_from_impl(DecimalCastFunction::new());
+            return Ok(Transformed::yes(Expr::ScalarFunction(
+                ScalarFunction::new_udf(
+                    std::sync::Arc::new(function),
+                    vec![inner, lit(i64::from(*p2)), lit(i64::from(*s2))],
+                ),
+            )));
+        }
+    }
     match (&source, &target) {
         (DataType::Boolean, DataType::Decimal128(..)) => Ok(Transformed::yes(rebuild(
             Expr::Cast(Cast::new(Box::new(inner), DataType::Int32)),
@@ -572,4 +587,142 @@ fn legacy_cast(inner: &Expr, source: &DataType, target: &DataType) -> Option<Exp
         return Some(try_cast(saturated, target.clone()));
     }
     None
+}
+
+/// `spark_decimal_cast(x, precision, scale)`: ANSI DECIMAL -> DECIMAL that
+/// rounds HALF_UP like Spark's `Decimal.changePrecision` and, out of range,
+/// names the input value (Arrow's error shows it already rounded).
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DecimalCastFunction {
+    signature: datafusion::logical_expr::Signature,
+}
+
+impl DecimalCastFunction {
+    pub(crate) fn new() -> Self {
+        Self {
+            signature: datafusion::logical_expr::Signature::any(
+                3,
+                datafusion::logical_expr::Volatility::Immutable,
+            ),
+        }
+    }
+}
+
+fn decimal_target(args: &[Option<&datafusion::common::ScalarValue>]) -> Result<(u8, i8)> {
+    use datafusion::common::ScalarValue;
+    match args {
+        [
+            _,
+            Some(ScalarValue::Int64(Some(p))),
+            Some(ScalarValue::Int64(Some(s))),
+        ] => Ok((*p as u8, *s as i8)),
+        _ => plan_err!("spark_decimal_cast expects literal precision and scale"),
+    }
+}
+
+/// Java's `BigDecimal.toString` for an unscaled value and scale >= 0.
+fn decimal_text(value: i128, scale: i8) -> String {
+    let digits = value.unsigned_abs().to_string();
+    let sign = if value < 0 { "-" } else { "" };
+    let scale = scale.max(0) as usize;
+    if scale == 0 {
+        return format!("{sign}{digits}");
+    }
+    let padded = format!("{digits:0>width$}", width = scale + 1);
+    let (whole, fraction) = padded.split_at(padded.len() - scale);
+    format!("{sign}{whole}.{fraction}")
+}
+
+impl datafusion::logical_expr::ScalarUDFImpl for DecimalCastFunction {
+    fn name(&self) -> &str {
+        "spark_decimal_cast"
+    }
+
+    fn signature(&self) -> &datafusion::logical_expr::Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        plan_err!("spark_decimal_cast types from its arguments")
+    }
+
+    fn return_field_from_args(
+        &self,
+        args: datafusion::logical_expr::ReturnFieldArgs,
+    ) -> Result<std::sync::Arc<datafusion::arrow::datatypes::Field>> {
+        let (precision, scale) = decimal_target(args.scalar_arguments)?;
+        Ok(std::sync::Arc::new(
+            datafusion::arrow::datatypes::Field::new(
+                self.name(),
+                DataType::Decimal128(precision, scale),
+                args.arg_fields[0].is_nullable(),
+            ),
+        ))
+    }
+
+    fn invoke_with_args(
+        &self,
+        args: datafusion::logical_expr::ScalarFunctionArgs,
+    ) -> Result<datafusion::logical_expr::ColumnarValue> {
+        use datafusion::arrow::array::{Array, Decimal128Array};
+        use datafusion::logical_expr::ColumnarValue;
+        let DataType::Decimal128(precision, scale) = args.return_field.data_type().clone() else {
+            return plan_err!("spark_decimal_cast returns a DECIMAL");
+        };
+        let input = args.args[0].to_array(args.number_rows)?;
+        let DataType::Decimal128(_, from_scale) = input.data_type().clone() else {
+            return plan_err!("spark_decimal_cast reads a DECIMAL");
+        };
+        let input = input
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .expect("DECIMAL input");
+        let bound = 10_i128.pow(u32::from(precision));
+        let mut values = Vec::with_capacity(input.len());
+        for row in 0..input.len() {
+            if input.is_null(row) {
+                values.push(None);
+                continue;
+            }
+            let value = input.value(row);
+            let shift = i32::from(scale) - i32::from(from_scale);
+            let scaled = if shift >= 0 {
+                value.checked_mul(10_i128.pow(shift as u32))
+            } else {
+                let divisor = 10_i128.pow((-shift) as u32);
+                let (quotient, remainder) = (value / divisor, value % divisor);
+                Some(if remainder.abs() * 2 >= divisor {
+                    quotient + value.signum()
+                } else {
+                    quotient
+                })
+            };
+            match scaled {
+                Some(scaled) if scaled.abs() < bound => values.push(Some(scaled)),
+                _ => {
+                    return Err(datafusion::common::DataFusionError::Execution(format!(
+                        "[NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION]  {} cannot be represented as Decimal({precision}, {scale}). If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error, and return NULL instead. SQLSTATE: 22003",
+                        decimal_text(value, from_scale)
+                    )));
+                }
+            }
+        }
+        let output = Decimal128Array::from(values).with_precision_and_scale(precision, scale)?;
+        Ok(match &args.args[0] {
+            ColumnarValue::Scalar(_) => {
+                ColumnarValue::Scalar(datafusion::common::ScalarValue::try_from_array(&output, 0)?)
+            }
+            ColumnarValue::Array(_) => ColumnarValue::Array(std::sync::Arc::new(output)),
+        })
+    }
+}
+
+#[cfg(test)]
+mod decimal_text_tests {
+    #[test]
+    fn decimal_text_matches_java() {
+        assert_eq!(super::decimal_text(123456, 3), "123.456");
+        assert_eq!(super::decimal_text(-5, 2), "-0.05");
+        assert_eq!(super::decimal_text(12, 0), "12");
+    }
 }

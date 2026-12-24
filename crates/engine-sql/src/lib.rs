@@ -18736,6 +18736,16 @@ impl NativeSession {
             spark_dialect::BitwiseNotFunction::new(),
         ));
         context.register_udf(ScalarUDF::new_from_impl(spark_dialect::NegateFunction::new(true)));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_cast_rules::DecimalCastFunction::new(),
+        ));
+        context.register_udf(ScalarUDF::new_from_impl(spark_overflow::IntervalFunction::micros()));
+        context.register_udf(ScalarUDF::new_from_impl(spark_overflow::IntervalFunction::scale(
+            false,
+        )));
+        context.register_udf(ScalarUDF::new_from_impl(spark_overflow::IntervalFunction::scale(
+            true,
+        )));
         context.register_udf(ScalarUDF::new_from_impl(spark_dialect::NegateFunction::new(false)));
         context.deregister_udf("not");
         context.register_udf(ScalarUDF::new_from_impl(
@@ -21672,6 +21682,7 @@ impl NativeSession {
             months_between_rule::SparkMonthsBetweenRule.analyze(plan, state.config_options())?;
         let plan =
             window_rank_types::SparkWindowRankTypesRule.analyze(plan, state.config_options())?;
+        let plan = spark_overflow::name_date_arithmetic(plan)?;
         self.context
             .execute_logical_plan(plan)
             .await

@@ -662,6 +662,15 @@ impl datafusion::logical_expr::planner::ExprPlanner for StringArithmeticPlanner 
             B::BitwiseOr => (OpKind::Bitwise, "|", None),
             B::BitwiseXor | B::PGBitwiseXor => (OpKind::Bitwise, "^", None),
             B::Eq | B::NotEq | B::Lt | B::LtEq | B::Gt | B::GtEq | B::Spaceship => {
+                // Spark has one day-time interval type; the engine has two.
+                if let (Ok(lt), Ok(rt)) = (expr.left.get_type(schema), expr.right.get_type(schema))
+                {
+                    if day_time(&lt) && day_time(&rt) && lt != rt {
+                        expr.left = as_duration(expr.left, &lt);
+                        expr.right = as_duration(expr.right, &rt);
+                        return Ok(PlannerResult::Original(expr));
+                    }
+                }
                 // ANSI compares a string with an integral value as BIGINT.
                 if !self.ansi.load(std::sync::atomic::Ordering::Relaxed) {
                     return Ok(PlannerResult::Original(expr));
@@ -699,6 +708,23 @@ impl datafusion::logical_expr::planner::ExprPlanner for StringArithmeticPlanner 
             )
         };
         date_arithmetic(symbol, &expr.left, &lt, &expr.right, &rt)?;
+        if let Some(planned) = interval_scaling(symbol, &expr.left, &lt, &expr.right, &rt) {
+            return Ok(PlannerResult::Planned(planned));
+        }
+        // Spark's `SubtractDates` is an `INTERVAL DAY`, not a day count.
+        if symbol == "-" && lt == DataType::Date32 && rt == DataType::Date32 {
+            let timestamp = |e: Expr| {
+                Expr::Cast(datafusion::logical_expr::Cast::new(
+                    Box::new(e),
+                    DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None),
+                ))
+            };
+            return Ok(PlannerResult::Planned(Expr::BinaryExpr(BinaryExpr::new(
+                Box::new(timestamp(expr.left)),
+                Operator::Minus,
+                Box::new(timestamp(expr.right)),
+            ))));
+        }
         let (left_cast, right_cast) = operand_types(
             kind,
             symbol,
@@ -798,4 +824,330 @@ pub(crate) fn coerce_operands(
             side(right, right_cast),
         ))))
     })
+}
+
+/// Spark names `date + n` / `date - n` after the `date_add`/`date_sub` they
+/// resolve to; the SQL names come from the query text, before types are
+/// known. Renames the top projection's aliases once types are resolved
+/// (and the columns a `Sort`/`Limit` above reads).
+pub(crate) fn name_date_arithmetic(plan: LogicalPlan) -> Result<LogicalPlan> {
+    Ok(rename_dates(plan)?.0)
+}
+
+fn rename_dates(plan: LogicalPlan) -> Result<(LogicalPlan, Vec<(String, String)>)> {
+    use datafusion::logical_expr::{Limit, Sort};
+    match plan {
+        LogicalPlan::Sort(sort) => {
+            let (input, renamed) = rename_dates(Arc::unwrap_or_clone(sort.input))?;
+            let expr = sort
+                .expr
+                .into_iter()
+                .map(|sort| {
+                    let expr = sort.expr.clone().transform_up(|e| match &e {
+                        Expr::Column(column) if column.relation.is_none() => {
+                            match renamed.iter().find(|(old, _)| *old == column.name) {
+                                Some((_, new)) => Ok(Transformed::yes(Expr::Column(
+                                    datafusion::common::Column::from_name(new.clone()),
+                                ))),
+                                None => Ok(Transformed::no(e)),
+                            }
+                        }
+                        _ => Ok(Transformed::no(e)),
+                    })?;
+                    Ok(sort.with_expr(expr.data))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok((
+                LogicalPlan::Sort(Sort {
+                    expr,
+                    input: Arc::new(input),
+                    fetch: sort.fetch,
+                }),
+                renamed,
+            ))
+        }
+        LogicalPlan::Limit(limit) => {
+            let (input, renamed) = rename_dates(Arc::unwrap_or_clone(limit.input))?;
+            Ok((
+                LogicalPlan::Limit(Limit {
+                    skip: limit.skip,
+                    fetch: limit.fetch,
+                    input: Arc::new(input),
+                }),
+                renamed,
+            ))
+        }
+        LogicalPlan::Projection(projection) => {
+            // Under an aggregate, a column stands for its aggregate expression.
+            let (source, schema) = match projection.input.as_ref() {
+                LogicalPlan::Aggregate(aggregate) => (
+                    aggregate
+                        .group_expr
+                        .iter()
+                        .chain(&aggregate.aggr_expr)
+                        .map(|expr| (expr.schema_name().to_string(), expr.clone()))
+                        .collect::<Vec<_>>(),
+                    Arc::clone(aggregate.input.schema()),
+                ),
+                input => (Vec::new(), Arc::clone(input.schema())),
+            };
+            let mut names = projection
+                .expr
+                .iter()
+                .map(|expr| expr.schema_name().to_string())
+                .collect::<std::collections::HashSet<_>>();
+            let mut renamed = Vec::new();
+            let mut exprs = Vec::with_capacity(projection.expr.len());
+            for expr in &projection.expr {
+                let Expr::Alias(alias) = expr else {
+                    exprs.push(expr.clone());
+                    continue;
+                };
+                let named = match alias.expr.as_ref() {
+                    Expr::Column(column) => source
+                        .iter()
+                        .find(|(name, _)| *name == column.name)
+                        .map(|(_, expr)| expr)
+                        .unwrap_or(&alias.expr),
+                    other => other,
+                };
+                let mut name = alias.name.clone();
+                date_names(named, &schema, &mut name);
+                if name == alias.name {
+                    exprs.push(expr.clone());
+                    continue;
+                }
+                // Spark allows duplicate names; the engine marks them `\u{1}N`.
+                let base = name.clone();
+                let mut index = 2;
+                while names.contains(&name) {
+                    name = format!("{base}\u{1}{index}");
+                    index += 1;
+                }
+                names.insert(name.clone());
+                renamed.push((alias.name.clone(), name.clone()));
+                exprs.push(alias.expr.as_ref().clone().alias(name));
+            }
+            if renamed.is_empty() {
+                return Ok((LogicalPlan::Projection(projection), renamed));
+            }
+            Ok((
+                LogicalPlan::Projection(datafusion::logical_expr::Projection::try_new(
+                    exprs,
+                    Arc::clone(&projection.input),
+                )?),
+                renamed,
+            ))
+        }
+        other => Ok((other, Vec::new())),
+    }
+}
+
+/// `expr`'s name text with date arithmetic spelled as Spark's calls,
+/// rewriting each `(l op r)` found in `name`.
+fn date_names(expr: &Expr, schema: &datafusion::common::DFSchema, name: &mut String) -> String {
+    let Expr::BinaryExpr(binary) = expr else {
+        let args = match expr {
+            Expr::ScalarFunction(function) => function.args.as_slice(),
+            Expr::AggregateFunction(function) => function.params.args.as_slice(),
+            _ => &[],
+        };
+        for arg in args {
+            date_names(arg, schema, name);
+        }
+        return spark_text(expr);
+    };
+    let left = date_names(&binary.left, schema, name);
+    let right = date_names(&binary.right, schema, name);
+    let symbol = match binary.op {
+        Operator::Plus => "+",
+        Operator::Minus => "-",
+        _ => return format!("({left} {} {right})", binary.op),
+    };
+    let from = format!("({left} {symbol} {right})");
+    let (Ok(lt), Ok(rt)) = (binary.left.get_type(schema), binary.right.get_type(schema)) else {
+        return from;
+    };
+    let days = |t: &DataType| matches!(t, DataType::Int8 | DataType::Int16 | DataType::Int32);
+    let to = match symbol {
+        "+" if lt == DataType::Date32 && days(&rt) => format!("date_add({left}, {right})"),
+        "+" if rt == DataType::Date32 && days(&lt) => format!("date_add({right}, {left})"),
+        "-" if lt == DataType::Date32 && days(&rt) => format!("date_sub({left}, {right})"),
+        _ => return from,
+    };
+    if name.contains(&from) {
+        *name = name.replacen(&from, &to, 1);
+    }
+    to
+}
+
+fn day_time(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Duration(datafusion::arrow::datatypes::TimeUnit::Microsecond)
+            | DataType::Interval(datafusion::arrow::datatypes::IntervalUnit::MonthDayNano)
+    )
+}
+
+fn interval_udf(function: IntervalFunction, args: Vec<Expr>) -> Expr {
+    Expr::ScalarFunction(ScalarFunction::new_udf(
+        Arc::new(datafusion::logical_expr::ScalarUDF::new_from_impl(function)),
+        args,
+    ))
+}
+
+/// A day-time interval as BIGINT microseconds, for comparisons across the
+/// engine's two day-time representations.
+fn as_duration(expr: Expr, _data_type: &DataType) -> Expr {
+    interval_udf(IntervalFunction::micros(), vec![expr])
+}
+
+/// Spark's `MultiplyDTInterval` / `DivideDTInterval`: the interval's
+/// microseconds times or over a number, rounded HALF_UP.
+fn interval_scaling(
+    symbol: &str,
+    left: &Expr,
+    lt: &DataType,
+    right: &Expr,
+    rt: &DataType,
+) -> Option<Expr> {
+    let (interval, number) = match symbol {
+        "*" if day_time(lt) && rt.is_numeric() => (left, right),
+        "*" if day_time(rt) && lt.is_numeric() => (right, left),
+        "/" if day_time(lt) && rt.is_numeric() => (left, right),
+        _ => return None,
+    };
+    let number = Expr::Cast(datafusion::logical_expr::Cast::new(
+        Box::new(number.clone()),
+        DataType::Float64,
+    ));
+    Some(interval_udf(
+        IntervalFunction::scale(symbol == "/"),
+        vec![interval.clone(), number],
+    ))
+}
+
+/// `spark_dt_micros(interval)` (BIGINT) and `spark_dt_multiply/divide(
+/// interval, number)` (day-time interval).
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct IntervalFunction {
+    name: &'static str,
+    signature: datafusion::logical_expr::Signature,
+}
+
+impl IntervalFunction {
+    pub(crate) fn micros() -> Self {
+        Self::named("spark_dt_micros", 1)
+    }
+
+    pub(crate) fn scale(divide: bool) -> Self {
+        Self::named(
+            if divide {
+                "spark_dt_divide"
+            } else {
+                "spark_dt_multiply"
+            },
+            2,
+        )
+    }
+
+    fn named(name: &'static str, arity: usize) -> Self {
+        Self {
+            name,
+            signature: datafusion::logical_expr::Signature::any(
+                arity,
+                datafusion::logical_expr::Volatility::Immutable,
+            ),
+        }
+    }
+}
+
+fn interval_micros(array: &datafusion::arrow::array::ArrayRef) -> Result<Vec<Option<i64>>> {
+    use datafusion::arrow::array::{Array, DurationMicrosecondArray, IntervalMonthDayNanoArray};
+    if let Some(durations) = array.as_any().downcast_ref::<DurationMicrosecondArray>() {
+        return Ok(durations.iter().collect());
+    }
+    let Some(intervals) = array.as_any().downcast_ref::<IntervalMonthDayNanoArray>() else {
+        return Err(DataFusionError::Plan(format!(
+            "expected a day-time interval, got {}",
+            array.data_type()
+        )));
+    };
+    Ok((0..intervals.len())
+        .map(|row| {
+            (!intervals.is_null(row)).then(|| {
+                let value = intervals.value(row);
+                i64::from(value.days) * 86_400_000_000 + value.nanoseconds / 1_000
+            })
+        })
+        .collect())
+}
+
+impl datafusion::logical_expr::ScalarUDFImpl for IntervalFunction {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn signature(&self) -> &datafusion::logical_expr::Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(if self.name == "spark_dt_micros" {
+            DataType::Int64
+        } else {
+            DataType::Duration(datafusion::arrow::datatypes::TimeUnit::Microsecond)
+        })
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        use datafusion::arrow::array::{Array, DurationMicrosecondArray, Float64Array, Int64Array};
+        let rows = args.number_rows;
+        let scalar = args
+            .args
+            .iter()
+            .all(|arg| matches!(arg, ColumnarValue::Scalar(_)));
+        let micros = interval_micros(&args.args[0].to_array(rows)?)?;
+        let output: datafusion::arrow::array::ArrayRef = if self.name == "spark_dt_micros" {
+            Arc::new(Int64Array::from(micros))
+        } else {
+            let numbers = args.args[1].to_array(rows)?;
+            let numbers = numbers
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or_else(|| DataFusionError::Plan("interval scale expects DOUBLE".into()))?;
+            let divide = self.name == "spark_dt_divide";
+            let mut values = Vec::with_capacity(rows);
+            for (row, micros) in micros.into_iter().enumerate() {
+                let (Some(micros), false) = (micros, numbers.is_null(row)) else {
+                    values.push(None);
+                    continue;
+                };
+                let number = numbers.value(row);
+                if divide && number == 0.0 {
+                    return Err(DataFusionError::Execution(
+                        "[INTERVAL_DIVIDED_BY_ZERO] Division by zero. Use `try_divide` to tolerate divisor being 0 and return NULL instead. SQLSTATE: 22012".into(),
+                    ));
+                }
+                let exact = if divide {
+                    micros as f64 / number
+                } else {
+                    micros as f64 * number
+                };
+                let rounded = exact.round();
+                if !rounded.is_finite() || rounded.abs() >= i64::MAX as f64 {
+                    return Err(DataFusionError::Execution(
+                        "[ARITHMETIC_OVERFLOW] Overflow. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error. SQLSTATE: 22003".into(),
+                    ));
+                }
+                values.push(Some(rounded as i64));
+            }
+            Arc::new(DurationMicrosecondArray::from(values))
+        };
+        Ok(if scalar {
+            ColumnarValue::Scalar(datafusion::common::ScalarValue::try_from_array(&output, 0)?)
+        } else {
+            ColumnarValue::Array(output)
+        })
+    }
 }

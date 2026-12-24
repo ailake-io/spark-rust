@@ -468,6 +468,13 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
                 return Some(name);
             }
             match op {
+                // Spark's MultiplyDTInterval/YMInterval put the interval first.
+                BinaryOperator::Multiply
+                    if matches!(right.as_ref(), Expr::Interval(_))
+                        && !matches!(left.as_ref(), Expr::Interval(_)) =>
+                {
+                    format!("({r} * {l})")
+                }
                 BinaryOperator::NotEq => format!("(NOT ({l} = {r}))"),
                 BinaryOperator::StringConcat => format!("concat({l}, {r})"),
                 _ => format!("({l} {} {r})", binary_operator(op)?),
@@ -830,13 +837,20 @@ fn interval_name(interval: &sqlparser::ast::Interval) -> Option<String> {
         text.strip_suffix('S').map(str::to_owned).unwrap_or(text)
     };
     let leading = unit(interval.leading_field.as_ref()?);
-    let mut value = match interval.value.as_ref() {
+    let literal = |e: &Expr| match e {
         Expr::Value(v) => match &v.value {
-            Value::SingleQuotedString(text) | Value::DoubleQuotedString(text) => text.clone(),
-            Value::Number(number, _) => number.clone(),
-            _ => return None,
+            Value::SingleQuotedString(text) | Value::DoubleQuotedString(text) => Some(text.clone()),
+            Value::Number(number, _) => Some(number.clone()),
+            _ => None,
         },
-        _ => return None,
+        _ => None,
+    };
+    let mut value = match interval.value.as_ref() {
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => format!("-{}", literal(expr)?),
+        other => literal(other)?,
     };
     match &interval.last_field {
         Some(last) if leading != "YEAR" => {
@@ -866,8 +880,12 @@ fn interval_name(interval: &sqlparser::ast::Interval) -> Option<String> {
         Some(last) => Some(format!("INTERVAL '{value}' {leading} TO {}", unit(last))),
         None => {
             if matches!(leading.as_str(), "HOUR" | "MINUTE" | "SECOND") {
-                let (whole, fraction) = value.split_once('.').unwrap_or((value.as_str(), ""));
-                let whole = format!("{whole:0>2}");
+                let (sign, digits) = match value.strip_prefix('-') {
+                    Some(digits) => ("-", digits),
+                    None => ("", value.as_str()),
+                };
+                let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+                let whole = format!("{sign}{whole:0>2}");
                 value = if fraction.is_empty() {
                     whole
                 } else {

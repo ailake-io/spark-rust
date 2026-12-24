@@ -465,3 +465,59 @@ async fn unary_signs_and_legacy_implicit_casts_follow_spark() {
         "{error}"
     );
 }
+
+/// `date ± n` is named after Spark's `date_add`/`date_sub`; `date - date`
+/// is an `INTERVAL DAY`; a narrowing DECIMAL cast names its input.
+#[tokio::test]
+async fn date_arithmetic_and_decimal_casts_follow_spark() {
+    assert_eq!(
+        columns("SELECT d + i, i + d, d - i, (d + 1) + 1, typeof(d + 1), i + 1 FROM VALUES (DATE'2024-01-01', 2) AS t(d, i)").await,
+        [
+            "date_add(d, i)",
+            "date_add(d, i)\u{1}2",
+            "date_sub(d, i)",
+            "date_add(date_add(d, 1), 1)",
+            "typeof(date_add(d, 1))",
+            "(i + 1)"
+        ]
+    );
+    // ponytail: Spark types it INTERVAL DAY; the Arrow duration keeps no
+    // field range, so it prints as DAY TO SECOND.
+    let days = value("SELECT CAST(DATE'2024-01-05' - DATE'2024-01-01' AS STRING)")
+        .await
+        .unwrap();
+    assert!(days.starts_with("INTERVAL '4"), "{days}");
+    let error = value("SELECT CAST(99.999 AS DECIMAL(4,2))")
+        .await
+        .expect_err("overflow");
+    assert!(
+        error.contains(" 99.999 cannot be represented as Decimal(4, 2)"),
+        "{error}"
+    );
+    assert_eq!(
+        value("SELECT CAST(-1.005 AS DECIMAL(3,2))")
+            .await
+            .as_deref(),
+        Ok("-1.01")
+    );
+    for (sql, expected) in [
+        (
+            "SELECT (DATE'2024-01-05' - DATE'2024-01-01') > INTERVAL 1 DAY",
+            "true",
+        ),
+        (
+            "SELECT CAST(INTERVAL 7 SECOND / 2 AS STRING)",
+            "INTERVAL '0 00:00:03.5' DAY TO SECOND",
+        ),
+    ] {
+        assert_eq!(value(sql).await.as_deref(), Ok(expected), "{sql}");
+    }
+    assert_eq!(
+        columns("SELECT 3 * INTERVAL 1 HOUR, INTERVAL -7 SECOND").await,
+        ["(INTERVAL '01' HOUR * 3)", "INTERVAL '-07' SECOND"]
+    );
+    let error = value("SELECT INTERVAL 1 DAY / 0")
+        .await
+        .expect_err("divide");
+    assert!(error.contains("INTERVAL_DIVIDED_BY_ZERO"), "{error}");
+}

@@ -1047,7 +1047,9 @@ pub(crate) fn arrow_type_to_connect(data_type: &ArrowDataType) -> proto::DataTyp
                 type_variation_reference: 0,
             })
         }
-        ArrowDataType::Interval(datafusion::arrow::datatypes::IntervalUnit::DayTime) => {
+        // Spark's day-time intervals run as microsecond durations.
+        ArrowDataType::Interval(datafusion::arrow::datatypes::IntervalUnit::DayTime)
+        | ArrowDataType::Duration(datafusion::arrow::datatypes::TimeUnit::Microsecond) => {
             Kind::DayTimeInterval(data_type::DayTimeInterval {
                 start_field: None,
                 end_field: None,
