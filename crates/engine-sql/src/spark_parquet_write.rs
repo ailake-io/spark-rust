@@ -12,16 +12,19 @@ use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::parquet::file::properties::WriterProperties;
 use futures::StreamExt;
 
-/// Staged name of partition `index`'s file (see [`partition_of`]).
-fn staged_name(index: usize) -> String {
-    format!("part-{index:05}.parquet")
+/// Staged name of partition `index`'s file (see [`partition_of`]); the job
+/// id keeps concurrent writes promoted into one directory apart.
+fn staged_name(index: usize, job: &str) -> String {
+    format!("part-{index:05}-{job}.parquet")
 }
 
 /// The partition id of a file this writer staged.
 pub(crate) fn partition_of(file: &std::path::Path) -> Option<usize> {
     let name = file.file_name()?.to_str()?;
-    let digits = name.strip_prefix("part-")?.strip_suffix(".parquet")?;
-    (digits.len() == 5).then(|| digits.parse().ok()).flatten()
+    let (digits, job) = name.strip_prefix("part-")?.split_once('-')?;
+    (digits.len() == 5 && job.ends_with(".parquet"))
+        .then(|| digits.parse().ok())
+        .flatten()
 }
 
 /// Writes `frame`'s partitions under `dir` with the Parquet `codec`
@@ -41,6 +44,7 @@ pub(crate) async fn write_partitions(
     let plan = frame.create_physical_plan().await?;
     let schema = plan.schema();
     std::fs::create_dir_all(dir)?;
+    let job = crate::uuid_v4_string();
     let tasks = (0..plan.properties().partitioning.partition_count()).map(|index| {
         let (plan, context, schema, properties) = (
             Arc::clone(&plan),
@@ -48,7 +52,7 @@ pub(crate) async fn write_partitions(
             Arc::clone(&schema),
             properties.clone(),
         );
-        let file = std::path::Path::new(dir).join(staged_name(index));
+        let file = std::path::Path::new(dir).join(staged_name(index, &job));
         async move {
             let mut stream = plan.execute(index, context)?;
             let mut writer = None;
@@ -99,7 +103,7 @@ pub(crate) async fn write_partitions(
 mod tests {
     #[test]
     fn staged_names_carry_the_partition() {
-        let file = std::path::PathBuf::from("/x").join(super::staged_name(7));
+        let file = std::path::PathBuf::from("/x").join(super::staged_name(7, "a1-b2"));
         assert_eq!(super::partition_of(&file), Some(7));
         assert_eq!(
             super::partition_of(std::path::Path::new("/x/ab_0.parquet")),

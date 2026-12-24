@@ -11710,12 +11710,35 @@ pub fn user_error_message(error: &DataFusionError) -> String {
         Some(rest[..rest.find(end)?].to_owned())
     };
     if let DataFusionError::SQL(..) = error {
+        if text.contains("found: EOF") {
+            // The Connect layer adds the position (the end of the text).
+            return "[PARSE_SYNTAX_ERROR] Syntax error at or near end of input. SQLSTATE: 42601"
+                .to_owned();
+        }
         if let Some(token) = between(&text, "found: ", " at Line") {
+            // sqlparser's `at Line: L, Column: C` (1-based), Spark's `pos` 0-based.
+            let at = between(&format!("{text})"), " at Line: ", ")")
+                .and_then(|place| {
+                    let (line, column) = place.split_once(", Column: ")?;
+                    let column: usize = column
+                        .trim_end_matches(|c: char| !c.is_ascii_digit())
+                        .trim()
+                        .parse()
+                        .ok()?;
+                    Some(format!(" (line {}, pos {})", line.trim(), column.saturating_sub(1)))
+                })
+                .unwrap_or_default();
             return format!(
-                "[PARSE_SYNTAX_ERROR] Syntax error at or near '{token}'. SQLSTATE: 42601"
+                "[PARSE_SYNTAX_ERROR] Syntax error at or near '{token}'. SQLSTATE: 42601{at}"
             );
         }
         return format!("[PARSE_SYNTAX_ERROR] Syntax error: {text}. SQLSTATE: 42601");
+    }
+    if let Some(name) = text.strip_prefix("This feature is not implemented: Unsupported SQL type ") {
+        return format!(
+            "[UNSUPPORTED_DATATYPE] Unsupported data type \"{}\". SQLSTATE: 0A000",
+            name.trim().to_ascii_uppercase()
+        );
     }
     if let Some(name) = between(&text, "Invalid function '", "'") {
         return format!(

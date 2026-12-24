@@ -543,7 +543,9 @@ struct RpcErrorInfo {
 
 /// Leading `[ERROR_CLASS]` and trailing `SQLSTATE: xxxxx` of a Spark-style message.
 fn spark_error_parts(message: &str) -> (Option<&str>, Option<&str>) {
+    // Parse errors start with a line break, as Spark's `ParseException`.
     let class = message
+        .trim_start()
         .strip_prefix('[')
         .and_then(|rest| rest.split_once(']'))
         .map(|(class, _)| class)
@@ -3567,8 +3569,94 @@ fn trunc_time_error(message: &str, sql: &str) -> Option<String> {
     ))
 }
 
+/// Spark's `ParseException` text: the message, its `(line L, pos P)` and
+/// the query with a `^^^` marker under the failing line.
+fn parse_error_text(message: &str, sql: &str) -> Option<String> {
+    let lines: Vec<&str> = sql.split('\n').collect();
+    let (message, line, pos) = match message.rsplit_once(" (line ") {
+        Some((head, place)) if head.ends_with("SQLSTATE: 42601") => {
+            let (line, pos) = place.strip_suffix(')')?.split_once(", pos ")?;
+            (
+                head,
+                line.parse::<usize>().ok()?,
+                pos.parse::<usize>().ok()?,
+            )
+        }
+        // End of input: the end of the last line.
+        _ if message.contains(" at or near end of input.") => {
+            (message, lines.len(), lines.last()?.chars().count())
+        }
+        _ => return None,
+    };
+    let (above, below) = lines.split_at(line.min(lines.len()));
+    let mut text = format!("\n{message} (line {line}, pos {pos})\n\n== SQL ==\n");
+    for part in above {
+        text.push_str(part);
+        text.push('\n');
+    }
+    text.push_str(&"-".repeat(pos));
+    text.push_str("^^^\n");
+    for part in below {
+        text.push_str(part);
+        text.push('\n');
+    }
+    Some(text)
+}
+
+/// `[UNSUPPORTED_DATATYPE]` points at the type name: `== SQL (line L, position P) ==`.
+fn datatype_error_text(message: &str, sql: &str) -> Option<String> {
+    let name = between_text(message, "Unsupported data type \"", "\".")?.to_ascii_lowercase();
+    let lower = sql.to_ascii_lowercase();
+    let at = lower.match_indices(&name).map(|(at, _)| at).find(|&at| {
+        !lower[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+            && !lower[at + name.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+    })?;
+    let before = &sql[..at];
+    let line_start = before.rfind('\n').map_or(0, |at| at + 1);
+    let line = before.matches('\n').count() + 1;
+    let column = sql[line_start..at].chars().count();
+    let line_text = sql[line_start..].split('\n').next().unwrap_or_default();
+    Some(format!(
+        "\n{message}\n== SQL (line {line}, position {}) ==\n{line_text}\n{}{}\n",
+        column + 1,
+        " ".repeat(column),
+        "^".repeat(name.chars().count())
+    ))
+}
+
 fn with_error_position(status: Status, sql: Option<&str>) -> Status {
     let message = status.message();
+    if message.starts_with("[PARSE_SYNTAX_ERROR]") {
+        if let Some(text) = sql.and_then(|sql| parse_error_text(message, sql)) {
+            return spark_status(status.code(), text);
+        }
+        return status;
+    }
+    if message.starts_with("[UNSUPPORTED_DATATYPE]") && message.ends_with("SQLSTATE: 0A000") {
+        if let Some(text) = sql.and_then(|sql| datatype_error_text(message, sql)) {
+            return spark_status(status.code(), text);
+        }
+        return status;
+    }
+    if message.starts_with("[UNRESOLVED_ROUTINE]") && message.ends_with("SQLSTATE: 42883") {
+        let suffix = sql
+            .zip(between_text(message, "routine `", "`"))
+            .and_then(|(sql, name)| {
+                let (lower, name) = (sql.to_ascii_lowercase(), name.to_ascii_lowercase());
+                let at = lower.match_indices(&name).map(|(at, _)| at).find(|&at| {
+                    !lower[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.')
+                        && lower[at + name.len()..].trim_start().starts_with('(')
+                })?;
+                let before = &sql[..at];
+                let line = before.matches('\n').count() + 1;
+                let pos = before.rsplit('\n').next().unwrap_or(before).chars().count();
+                Some(format!("; line {line} pos {pos}"))
+            });
+        if let Some(suffix) = suffix {
+            return spark_status(status.code(), format!("{message}{suffix}"));
+        }
+        return status;
+    }
     if let Some(text) = sql.and_then(|sql| trunc_time_error(message, sql)) {
         return spark_status(status.code(), text);
     }
