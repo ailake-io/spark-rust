@@ -2494,20 +2494,18 @@ where
 
     /// Associa índices globais em ordem de partição e de elemento.
     ///
-    /// Como em Spark, a construção conta somente as partições anteriores à
-    /// última para calcular os prefixos. Com uma única partição, nenhum passe
-    /// de contagem é necessário. A saída reavalia cada partição ao ser
-    /// materializada; portanto, a linhagem deve ser determinística entre os
-    /// passes.
+    /// Como em PySpark, a construção conta todas as partições quando há mais
+    /// de uma para calcular os prefixos, inclusive a última e as vazias. Com
+    /// uma única partição, nenhum passe de contagem é necessário. A saída
+    /// reavalia cada partição ao ser materializada; portanto, a linhagem deve
+    /// ser determinística entre os passes.
     pub fn zip_with_index(&self) -> Result<Rdd<(T, i64)>, RddError> {
         let parent = self.clone();
-        // Spark's countByPartition only needs counts for partitions before the
-        // last one: the last partition's start is the sum of those counts.
         let mut start_indices = Vec::with_capacity(parent.partition_count);
         let mut offset = 0_i64;
         for partition in 0..parent.partition_count {
             start_indices.push(offset);
-            if partition + 1 < parent.partition_count {
+            if parent.partition_count > 1 {
                 let partition_len = parent.compute_partition(partition)?.len();
                 offset = offset.wrapping_add(partition_len as i64);
             }
@@ -6368,7 +6366,7 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn zip_with_index_counts_only_preceding_partitions_when_constructed() {
+    fn zip_with_index_counts_every_partition_when_constructed() {
         let computed = Arc::new(AtomicUsize::new(0));
         let computed_by_partition = Arc::clone(&computed);
         let rdd = Rdd::parallelize((0..7).collect::<Vec<_>>(), 3)
@@ -6379,7 +6377,7 @@ mod tests {
             });
 
         let indexed = rdd.zip_with_index().expect("zipWithIndex count job");
-        assert_eq!(computed.load(Ordering::SeqCst), 2);
+        assert_eq!(computed.load(Ordering::SeqCst), 3);
         assert_eq!(
             indexed.collect().expect("indexed values"),
             vec![
@@ -6392,7 +6390,27 @@ mod tests {
                 ((2, 6), 6),
             ]
         );
-        assert_eq!(computed.load(Ordering::SeqCst), 5);
+        assert_eq!(computed.load(Ordering::SeqCst), 6);
+    }
+
+    #[test]
+    fn zip_with_index_on_zero_partitions_does_no_work() {
+        let computed = Arc::new(AtomicUsize::new(0));
+        let computed_by_partition = Arc::clone(&computed);
+        let rdd = super::zero_partition_rdd::<i32>().map_partitions_with_index(
+            move |_partition, values| {
+                computed_by_partition.fetch_add(1, Ordering::SeqCst);
+                values
+            },
+        );
+
+        let indexed = rdd.zip_with_index().expect("zipWithIndex");
+        assert_eq!(indexed.num_partitions(), 0);
+        assert_eq!(
+            indexed.collect().expect("collect empty RDD"),
+            Vec::<(i32, i64)>::new()
+        );
+        assert_eq!(computed.load(Ordering::SeqCst), 0);
     }
 
     #[test]
