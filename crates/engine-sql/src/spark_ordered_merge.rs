@@ -596,9 +596,27 @@ fn spark_ordered(plan: &Arc<dyn ExecutionPlan>, columns: usize) -> Option<Arc<dy
         return None;
     };
     let input = ordered_partial(input, false).unwrap_or_else(|| Arc::clone(input));
-    if !leaf_maps(&input) {
-        return None;
-    }
+    let input = if leaf_maps(&input) {
+        input
+    } else {
+        // `count(DISTINCT x) GROUP BY k`: the partials read another final
+        // aggregate, as in Spark; in Spark order it is one map here.
+        let partial = input.downcast_ref::<AggregateExec>()?;
+        if partial.mode() != &AggregateMode::Partial {
+            return None;
+        }
+        let child = output_aggregate(Arc::clone(partial.input())).ok()?;
+        let ordered = child
+            .exists(|p| {
+                Ok(p.downcast_ref::<OrderedMergeExec>()
+                    .is_some_and(|m| m.spark_order.is_some()))
+            })
+            .unwrap_or(false);
+        if !ordered {
+            return None;
+        }
+        Arc::clone(&input).with_new_children(vec![child]).ok()?
+    };
     Some(Arc::new(OrderedMergeExec::new(
         input,
         partitioning,

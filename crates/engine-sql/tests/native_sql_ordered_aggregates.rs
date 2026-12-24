@@ -114,6 +114,15 @@ async fn group_by_output_follows_spark_hash_aggregate() {
         .await,
         ["a", "b", "c", "d", "e"]
     );
+    // Spark runs it as two aggregates; the inner one is the outer's map.
+    assert_eq!(
+        column_strings(
+            &session,
+            "SELECT id % 7, count(DISTINCT id % 3) FROM range(100) GROUP BY 1"
+        )
+        .await,
+        ["0 3", "6 3", "5 3", "1 3", "3 3", "2 3", "4 3"]
+    );
 }
 
 /// Several SELECT-list generators nest like Spark 4 (first outermost);
