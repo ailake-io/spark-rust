@@ -169,6 +169,7 @@ mod spark_reflect;
 mod spark_round_scale;
 mod spark_sentences;
 mod spark_sketch_hll;
+mod spark_stable_sort;
 mod spark_variance;
 mod spark_sketch_kll;
 mod spark_sketch_kmv;
@@ -18379,7 +18380,9 @@ impl NativeSession {
                 .with_physical_optimizer_rule(Arc::new(spark_file_order::SparkFileOrderRule))
                 .with_physical_optimizer_rule(Arc::new(ordered_limit::OrderedLimitRule))
                 .with_physical_optimizer_rule(Arc::new(spark_ordered_merge::SparkOrderedMergeRule))
-                .with_optimizer_rule(Arc::new(ordered_limit::ListingScanFullListingRule)),
+                .with_physical_optimizer_rule(Arc::new(spark_stable_sort::SparkStableSortRule))
+                .with_optimizer_rule(Arc::new(ordered_limit::ListingScanFullListingRule))
+                .with_optimizer_rule(Arc::new(spark_stable_sort::KeepSortUnderAggregateRule)),
         )
         .build();
         let mut context = SessionContext::new_with_state(state);

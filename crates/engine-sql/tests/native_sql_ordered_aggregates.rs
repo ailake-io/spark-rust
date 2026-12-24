@@ -28,3 +28,42 @@ async fn order_sensitive_aggregates_merge_in_partition_order() {
         assert_eq!(rows, ["[0, 2, 4, 6, 8] 0 8", "[1, 3, 5, 7, 9] 1 9"]);
     }
 }
+
+async fn column_strings(session: &NativeSession, sql: &str) -> Vec<String> {
+    let batches = session.sql(sql).await.unwrap().collect().await.unwrap();
+    batches
+        .iter()
+        .flat_map(|batch| {
+            (0..batch.num_rows()).map(move |row| {
+                (0..batch.num_columns())
+                    .map(|column| array_value_to_string(batch.column(column), row).unwrap())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+        })
+        .collect()
+}
+
+// Spark keeps a sort below an order-sensitive aggregate, and its sorts keep
+// ties in input order (a NULL key moves the first record, as Spark's
+// UnsafeInMemorySorter does).
+#[tokio::test]
+async fn sorts_are_stable_and_kept_under_order_sensitive_aggregates() {
+    let session = NativeSession::new();
+    assert_eq!(
+        column_strings(
+            &session,
+            "SELECT collect_list(id) FROM (SELECT id % 3 AS k, id FROM range(0, 12, 1, 4) ORDER BY k)"
+        )
+        .await,
+        ["[0, 3, 6, 9, 1, 4, 7, 10, 2, 5, 8, 11]"]
+    );
+    assert_eq!(
+        column_strings(
+            &session,
+            "SELECT s FROM VALUES (1, 'a'), (1, 'c'), (NULL, 'd'), (1, 'f') AS t(k, s) ORDER BY k"
+        )
+        .await,
+        ["d", "c", "a", "f"]
+    );
+}

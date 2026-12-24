@@ -88,6 +88,7 @@ pub(crate) fn configure_query_planner(builder: SessionStateBuilder) -> SessionSt
             Arc::new(Planner),
             Arc::new(crate::spark_partition_id::Planner),
             Arc::new(crate::spark_local_scan::Planner),
+            Arc::new(crate::spark_stable_sort::KeptSortPlanner),
         ]),
     }))
 }

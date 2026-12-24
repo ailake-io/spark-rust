@@ -28,7 +28,7 @@ use datafusion::physical_plan::{
 use futures::StreamExt;
 
 /// Aggregates whose result depends on the order rows reach them.
-const ORDER_SENSITIVE: &[&str] = &[
+pub(crate) const ORDER_SENSITIVE: &[&str] = &[
     "any_value",
     "array_agg",
     "collect_list",
