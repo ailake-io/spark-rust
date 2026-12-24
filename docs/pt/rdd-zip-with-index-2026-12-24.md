@@ -16,3 +16,4 @@ Para quatro partições, em que a segunda e a quarta ficam vazias, Spark registr
 - Testes Rust focais: 5/5 passaram (3 unitários no crate e 2 de integração), incluindo partições vazias, ações repetidas, uma partição e zero partições.
 
 O executor local ainda usa `i64` com aritmética wrapping, enquanto os índices Python têm precisão inteira ilimitada; a divergência só aparece além do limite representável em memória pelo runtime local.
+Referência reproduzível: `crates/engine-rdd/tests/reference/RddZipWithIndexReference.py`.

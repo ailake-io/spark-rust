@@ -14,3 +14,4 @@ Foram adicionados métodos com flag explícita: `map_with_preserves_partitioning
 
 - Oráculo Docker Spark 4.3.0 confirmou assinaturas, padrão falso, metadata e poda de lookup nos quatro métodos.
 - Testes Rust focais: 4/4 passaram; cada método preserva ou remove metadata conforme o flag, e lookup percorre 2 ou 6 valores como Spark.
+Referência reproduzível: `crates/engine-rdd/tests/reference/RddPreservesPartitioningReference.py`.
