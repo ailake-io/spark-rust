@@ -781,9 +781,151 @@ fn spark_set_hashes(values: &dyn Array) -> Option<Vec<i32>> {
             .iter()
             .map(|v| Some(byte_array_hash(v?)))
             .collect::<Option<_>>()?,
+        DataType::Struct(_) | DataType::List(_) => (0..n)
+            .map(|i| unsafe_bytes(values, i).map(|b| murmur(&b).unwrap_or(0)))
+            .collect::<Option<_>>()?,
         _ => return None,
     };
     Some(hashes)
+}
+
+/// Bytes per element of an `UnsafeArrayData` (8: offset and size of a
+/// variable-length value).
+fn unsafe_width(data_type: &DataType) -> usize {
+    match data_type {
+        DataType::Boolean | DataType::Int8 => 1,
+        DataType::Int16 => 2,
+        DataType::Int32 | DataType::Date32 | DataType::Float32 => 4,
+        _ => 8,
+    }
+}
+
+/// A struct as Spark's `UnsafeRow`, an array as `UnsafeArrayData`: their
+/// `hashCode` is Murmur3 (seed 42) of these bytes. `None` for a type this
+/// does not encode (maps, wide decimals, non-microsecond timestamps…).
+fn unsafe_bytes(array: &dyn Array, row: usize) -> Option<Vec<u8>> {
+    let (children, rows, header): (Vec<&dyn Array>, Vec<usize>, Vec<u8>) = match array.data_type() {
+        DataType::Struct(_) => {
+            let s = array.as_struct();
+            let columns = s.columns().iter().map(|c| c.as_ref()).collect::<Vec<_>>();
+            let n = columns.len();
+            (columns, vec![row; n], Vec::new())
+        }
+        DataType::List(_) => {
+            let list = array.as_list::<i32>();
+            let (start, end) = (list.value_offsets()[row], list.value_offsets()[row + 1]);
+            let n = (end - start) as usize;
+            let values = list.values().as_ref();
+            (
+                vec![values; n],
+                (start as usize..end as usize).collect(),
+                (n as i64).to_le_bytes().to_vec(),
+            )
+        }
+        _ => return None,
+    };
+    let n = children.len();
+    let width = match array.data_type() {
+        DataType::List(field) => unsafe_width(field.data_type()),
+        _ => 8,
+    };
+    let bits = header.len() + n.div_ceil(64) * 8;
+    let mut out = header;
+    out.resize(bits + (n * width).div_ceil(8) * 8, 0);
+    for (i, (child, &r)) in children.iter().zip(&rows).enumerate() {
+        if child.is_null(r) {
+            out[bits - n.div_ceil(64) * 8 + i / 8] |= 1 << (i % 8);
+            continue;
+        }
+        let slot = bits + i * width;
+        let fixed: Option<Vec<u8>> = {
+            use datafusion::arrow::datatypes as T;
+            match child.data_type() {
+                DataType::Boolean => Some(vec![u8::from(child.as_boolean().value(r))]),
+                DataType::Int8 => Some(
+                    child
+                        .as_primitive::<T::Int8Type>()
+                        .value(r)
+                        .to_le_bytes()
+                        .to_vec(),
+                ),
+                DataType::Int16 => Some(
+                    child
+                        .as_primitive::<T::Int16Type>()
+                        .value(r)
+                        .to_le_bytes()
+                        .to_vec(),
+                ),
+                DataType::Int32 => Some(
+                    child
+                        .as_primitive::<T::Int32Type>()
+                        .value(r)
+                        .to_le_bytes()
+                        .to_vec(),
+                ),
+                DataType::Date32 => Some(
+                    child
+                        .as_primitive::<T::Date32Type>()
+                        .value(r)
+                        .to_le_bytes()
+                        .to_vec(),
+                ),
+                DataType::Float32 => Some(
+                    child
+                        .as_primitive::<T::Float32Type>()
+                        .value(r)
+                        .to_le_bytes()
+                        .to_vec(),
+                ),
+                DataType::Int64 => Some(
+                    child
+                        .as_primitive::<T::Int64Type>()
+                        .value(r)
+                        .to_le_bytes()
+                        .to_vec(),
+                ),
+                DataType::Float64 => Some(
+                    child
+                        .as_primitive::<T::Float64Type>()
+                        .value(r)
+                        .to_le_bytes()
+                        .to_vec(),
+                ),
+                DataType::Timestamp(T::TimeUnit::Microsecond, _) => Some(
+                    child
+                        .as_primitive::<T::TimestampMicrosecondType>()
+                        .value(r)
+                        .to_le_bytes()
+                        .to_vec(),
+                ),
+                DataType::Decimal128(precision, _) if *precision <= 18 => Some(
+                    (child.as_primitive::<T::Decimal128Type>().value(r) as i64)
+                        .to_le_bytes()
+                        .to_vec(),
+                ),
+                _ => None,
+            }
+        };
+        let bytes = match fixed {
+            Some(bytes) => {
+                out[slot..slot + bytes.len()].copy_from_slice(&bytes);
+                continue;
+            }
+            None => match child.data_type() {
+                DataType::Utf8 => child.as_string::<i32>().value(r).as_bytes().to_vec(),
+                DataType::LargeUtf8 => child.as_string::<i64>().value(r).as_bytes().to_vec(),
+                DataType::Utf8View => child.as_string_view().value(r).as_bytes().to_vec(),
+                DataType::Binary => child.as_binary::<i32>().value(r).to_vec(),
+                DataType::BinaryView => child.as_binary_view().value(r).to_vec(),
+                _ => unsafe_bytes(*child, r)?,
+            },
+        };
+        let offset_and_size = ((out.len() as u64) << 32) | bytes.len() as u64;
+        out[slot..slot + 8].copy_from_slice(&offset_and_size.to_le_bytes());
+        out.extend_from_slice(&bytes);
+        out.resize(out.len().div_ceil(8) * 8, 0);
+    }
+    Some(out)
 }
 
 /// Fixed-width values as 64-bit keys (floats by their bits, already
@@ -1064,6 +1206,24 @@ mod tests {
         ]));
         let hashes = spark_set_hashes(values.as_ref()).unwrap();
         assert_eq!(spark_set_order(&hashes, 16), vec![0, 2, 1]);
+        // Spark 4.3: collect_set(struct(v)) over 1, 2, 3, 17, 40 and over
+        // 'x', 'y', 'w', 'a', 'q' (UnsafeRow hash).
+        let ints: ArrayRef = Arc::new(datafusion::arrow::array::Int32Array::from(vec![
+            1, 2, 3, 17, 40,
+        ]));
+        let strings: ArrayRef = Arc::new(datafusion::arrow::array::StringArray::from(vec![
+            "x", "y", "w", "a", "q",
+        ]));
+        for (column, expected) in [(ints, [2, 1, 3, 0, 4]), (strings, [1, 0, 4, 2, 3])] {
+            let field = Arc::new(datafusion::arrow::datatypes::Field::new(
+                "v",
+                column.data_type().clone(),
+                false,
+            ));
+            let structs = datafusion::arrow::array::StructArray::from(vec![(field, column)]);
+            let hashes = spark_set_hashes(&structs).unwrap();
+            assert_eq!(spark_set_order(&hashes, 16), expected);
+        }
         // Spark: range(12) → 16; 8 partials of 13 → 32; of 125 → 256.
         assert_eq!(spark_set_capacity(11), 16);
         assert_eq!(spark_set_capacity(12), 32);
