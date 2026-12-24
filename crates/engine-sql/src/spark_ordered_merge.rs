@@ -30,6 +30,10 @@ use futures::StreamExt;
 /// Aggregates whose result depends on the order rows reach them.
 pub(crate) const ORDER_SENSITIVE: &[&str] = &[
     "any_value",
+    // DataSketches hash map: merge order decides slot collisions.
+    "approx_top_k",
+    "approx_top_k_accumulate",
+    "approx_top_k_combine",
     "array_agg",
     "collect_list",
     "collect_set",

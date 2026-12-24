@@ -4,9 +4,10 @@
 //! Counts are exact while at most `maxItemsTracked` distinct items are seen;
 //! past that the least frequent tracked item is evicted (space-saving style).
 //! The sketch is an Arrow `Struct<items: List<T>, counts: List<Int64>,
-//! max_items: Int64>`, so the item type travels with it. ponytail: not
-//! DataSketches' ItemsSketch, so ties may order differently from Spark and
-//! sketches do not interoperate with real Spark.
+//! max_items: Int64>`, so the item type travels with it. Ties come out in
+//! the order of DataSketches' `ReversePurgeItemHashMap` (Java `hashCode`,
+//! linear probing, golden-ratio iteration), as in Spark. ponytail: sketches
+//! do not interoperate with real Spark's binary ones.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -69,8 +70,10 @@ struct Counter {
     item: DataType,
     max_items: i64,
     counts: HashMap<ScalarValue, i64>,
-    /// First-seen order, used to break count ties deterministically.
+    /// Insertion order, from which the DataSketches hash map is rebuilt.
     order: Vec<ScalarValue>,
+    /// Hash map size a deserialized sketch starts with.
+    min_size: usize,
 }
 
 impl Counter {
@@ -85,6 +88,7 @@ impl Counter {
             max_items,
             counts: HashMap::new(),
             order: Vec::new(),
+            min_size: 8,
         })
     }
 
@@ -113,7 +117,8 @@ impl Counter {
     }
 
     fn merge(&mut self, other: &Self) {
-        for value in &other.order {
+        for index in other.iteration() {
+            let value = &other.order[index];
             self.add(value.clone(), other.counts[value]);
         }
     }
@@ -123,10 +128,16 @@ impl Counter {
             return exec_err!("[APPROX_TOP_K_NON_POSITIVE_ARG] k must be positive, got {k}");
         }
         let mut items = self
-            .order
-            .iter()
+            .iteration()
+            .into_iter()
             .enumerate()
-            .map(|(index, value)| (index, value.clone(), self.counts[value]))
+            .map(|(index, item)| {
+                (
+                    index,
+                    self.order[item].clone(),
+                    self.counts[&self.order[item]],
+                )
+            })
             .collect::<Vec<_>>();
         items.sort_by(|left, right| right.2.cmp(&left.2).then(left.0.cmp(&right.0)));
         Ok(items
@@ -136,10 +147,66 @@ impl Counter {
             .collect())
     }
 
-    fn to_scalar(&self) -> Result<ScalarValue> {
-        let items = ScalarValue::new_list_nullable(&self.order, &self.item);
-        let counts = self
+    /// The DataSketches hash map: slot -> index into `order`. `None` when an
+    /// item has no reproduced Java hash (insertion order is used then).
+    fn slots(&self) -> Option<Vec<Option<usize>>> {
+        let hashes = self
             .order
+            .iter()
+            .map(java_hash)
+            .collect::<Option<Vec<i32>>>()?;
+        fn put(slots: &mut [Option<usize>], hashes: &[i32], item: usize) {
+            let mask = slots.len() - 1;
+            let mut probe = sketch_hash(hashes[item]) as usize & mask;
+            while slots[probe].is_some() {
+                probe = (probe + 1) & mask;
+            }
+            slots[probe] = Some(item);
+        }
+        let mut slots = vec![None; self.min_size];
+        for item in 0..hashes.len() {
+            put(&mut slots, &hashes, item);
+            if item + 1 > slots.len() * 3 / 4 {
+                let size = 2 * slots.len();
+                let old = std::mem::replace(&mut slots, vec![None; size]);
+                for item in old.into_iter().flatten() {
+                    put(&mut slots, &hashes, item);
+                }
+            }
+        }
+        Some(slots)
+    }
+
+    /// `ReversePurgeItemHashMap.Iterator` order (golden-ratio stride).
+    fn iteration(&self) -> Vec<usize> {
+        let Some(slots) = self.slots() else {
+            return (0..self.order.len()).collect();
+        };
+        let mask = slots.len() - 1;
+        let stride = ((slots.len() as f64 * 0.618_033_988_749_894_9) as usize) | 1;
+        let mut index = 0;
+        let mut items = Vec::with_capacity(self.order.len());
+        while items.len() < self.order.len() {
+            if let Some(item) = slots[index] {
+                items.push(item);
+            }
+            index = (index + stride) & mask;
+        }
+        items
+    }
+
+    fn to_scalar(&self) -> Result<ScalarValue> {
+        // Serialized like `ItemsSketch.toByteArray`: by slot.
+        let ordered = match self.slots() {
+            Some(slots) => slots
+                .into_iter()
+                .flatten()
+                .map(|i| self.order[i].clone())
+                .collect(),
+            None => self.order.clone(),
+        };
+        let items = ScalarValue::new_list_nullable(&ordered, &self.item);
+        let counts = ordered
             .iter()
             .map(|value| ScalarValue::Int64(Some(self.counts[value])))
             .collect::<Vec<_>>();
@@ -169,6 +236,10 @@ impl Counter {
             .value(row);
         let mut counter = Self::new(item, max_items)?;
         let items = sketch.column(0).as_list::<i32>().value(row);
+        // `ItemsSketch.getInstance` starts at the serialized map size.
+        while items.len() > counter.min_size * 3 / 4 {
+            counter.min_size *= 2;
+        }
         let counts = sketch.column(1).as_list::<i32>().value(row);
         let counts = counts.as_primitive::<datafusion::arrow::datatypes::Int64Type>();
         for index in 0..items.len() {
@@ -332,10 +403,14 @@ impl TopKAccumulator {
         };
         for row in 0..sketches.len() {
             if let Some(other) = Counter::from_row(sketches, row)? {
-                match self.counter.as_mut() {
-                    Some(counter) => counter.merge(&other),
-                    None => self.counter = Some(other),
-                }
+                // Spark merges every sketch into a fresh one.
+                let counter = match self.counter.as_mut() {
+                    Some(counter) => counter,
+                    None => self
+                        .counter
+                        .insert(Counter::new(other.item.clone(), other.max_items)?),
+                };
+                counter.merge(&other);
             }
         }
         Ok(())
@@ -493,5 +568,151 @@ mod tests {
             small.top(1).unwrap(),
             vec![(ScalarValue::Int32(Some(2)), 2)]
         );
+    }
+}
+
+/// `ReversePurgeItemHashMap.hash` of a Java `hashCode`.
+fn sketch_hash(hash: i32) -> i32 {
+    let mut key = i64::from(hash) as u64;
+    key ^= key >> 33;
+    key = key.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    key ^= key >> 33;
+    key = key.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    key ^= key >> 33;
+    key as i32
+}
+
+fn long_hash(value: i64) -> i32 {
+    (value ^ ((value as u64) >> 32) as i64) as i32
+}
+
+fn float_hash(value: f32) -> i32 {
+    if value.is_nan() {
+        0x7fc0_0000
+    } else {
+        value.to_bits() as i32
+    }
+}
+
+fn double_hash(value: f64) -> i32 {
+    if value.is_nan() {
+        long_hash(0x7ff8_0000_0000_0000)
+    } else {
+        long_hash(value.to_bits() as i64)
+    }
+}
+
+/// Scala's `Statics.doubleHash` (a number's `##`).
+fn scala_double_hash(value: f64) -> i32 {
+    if (value as i32) as f64 == value {
+        value as i32
+    } else if (value as i64) as f64 == value {
+        long_hash(value as i64)
+    } else if (value as f32) as f64 == value {
+        float_hash(value as f32)
+    } else {
+        double_hash(value)
+    }
+}
+
+/// Spark's `Decimal.hashCode`: Scala `BigDecimal.hashCode` (whole: the
+/// integer's hash; exactly a double: the double's `##`).
+fn decimal_hash(unscaled: i128, scale: i8) -> Option<i32> {
+    let power = 10_i128.checked_pow(u32::try_from(scale).ok()?)?;
+    if unscaled % power == 0 {
+        let whole = i64::try_from(unscaled / power).ok()?;
+        return Some(if whole as i32 as i64 == whole {
+            whole as i32
+        } else {
+            long_hash(whole)
+        });
+    }
+    let value = format!("{unscaled}e-{scale}").parse::<f64>().ok()?;
+    // `isDecimalDouble`: the double's decimal text is this value.
+    let text = format!("{value:e}");
+    let (mantissa, exponent) = text.split_once('e')?;
+    let digits = mantissa.replace(['.', '-'], "");
+    let fraction = mantissa.split_once('.').map_or(0, |(_, f)| f.len() as i32);
+    let shift = i32::from(scale) - (fraction - exponent.parse::<i32>().ok()?);
+    let mut back = digits.parse::<i128>().ok()?;
+    if shift < 0 {
+        return None;
+    }
+    back = back.checked_mul(10_i128.checked_pow(shift as u32)?)?;
+    (back == unscaled.abs()).then(|| scala_double_hash(value))
+}
+
+/// The Java `hashCode` of the object Spark gives the sketch for a value.
+fn java_hash(value: &ScalarValue) -> Option<i32> {
+    use ScalarValue as S;
+    Some(match value {
+        S::Boolean(Some(b)) => {
+            if *b {
+                1231
+            } else {
+                1237
+            }
+        }
+        S::Int8(Some(v)) => i32::from(*v),
+        S::Int16(Some(v)) => i32::from(*v),
+        S::Int32(Some(v)) | S::Date32(Some(v)) => *v,
+        S::Int64(Some(v)) | S::TimestampMicrosecond(Some(v), _) => long_hash(*v),
+        S::Float32(Some(v)) => float_hash(*v),
+        S::Float64(Some(v)) => double_hash(*v),
+        S::Utf8(Some(v)) | S::LargeUtf8(Some(v)) | S::Utf8View(Some(v)) => {
+            v.encode_utf16().fold(0_i32, |hash, unit| {
+                hash.wrapping_mul(31).wrapping_add(i32::from(unit))
+            })
+        }
+        S::Decimal128(Some(v), _, scale) => decimal_hash(*v, *scale)?,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod datasketches_tests {
+    use super::*;
+
+    fn ties(values: Vec<ScalarValue>) -> Vec<ScalarValue> {
+        let mut counter = Counter::new(values[0].data_type(), 10_000).unwrap();
+        for value in values {
+            counter.add(value, 1);
+        }
+        counter
+            .top(100)
+            .unwrap()
+            .into_iter()
+            .map(|(v, _)| v)
+            .collect()
+    }
+
+    #[test]
+    fn ties_follow_datasketches_order() {
+        // Spark 4.3, one partition.
+        let longs = ties((0..20).map(|v| ScalarValue::Int64(Some(v))).collect());
+        let expected = [
+            0, 6, 16, 17, 1, 13, 12, 11, 9, 7, 4, 14, 15, 5, 8, 3, 18, 2, 19, 10,
+        ];
+        assert_eq!(longs, expected.map(|v| ScalarValue::Int64(Some(v))));
+        let strings = ties(
+            ["a", "b", "c", "d", "e", "f"]
+                .map(|v| ScalarValue::from(v))
+                .to_vec(),
+        );
+        assert_eq!(
+            strings,
+            ["c", "e", "d", "a", "b", "f"].map(ScalarValue::from)
+        );
+        let decimals = ties(
+            [150, 225, 10, 700, 330]
+                .map(|v| ScalarValue::Decimal128(Some(v), 3, 2))
+                .to_vec(),
+        );
+        assert_eq!(
+            decimals,
+            [10, 700, 150, 225, 330].map(|v| ScalarValue::Decimal128(Some(v), 3, 2))
+        );
+        let bytes = ties([1, 5, -3].map(|v| ScalarValue::Int8(Some(v))).to_vec());
+        assert_eq!(bytes, [5, -3, 1].map(|v| ScalarValue::Int8(Some(v))));
     }
 }
