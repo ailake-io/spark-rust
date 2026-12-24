@@ -67,6 +67,26 @@ impl AggregateUDFImpl for MaxMinByFunction {
         })
     }
 
+    /// Catalyst evaluates the value under `If(ordering is better, value, ..)`,
+    /// so a row with a NULL ordering never evaluates it (and cannot raise
+    /// `DIVIDE_BY_ZERO`).
+    fn simplify(
+        &self,
+    ) -> Option<datafusion::logical_expr::function::AggregateFunctionSimplification> {
+        use datafusion::logical_expr::{Expr, when};
+        Some(Box::new(|mut function, _info| {
+            if let [value, ordering] = function.params.args.as_mut_slice() {
+                let guarded = matches!(value, Expr::Case(case)
+                    if matches!(case.when_then_expr.as_slice(),
+                        [(when, _)] if **when == ordering.clone().is_not_null()));
+                if !guarded && !matches!(value, Expr::Column(_) | Expr::Literal(..)) {
+                    *value = when(ordering.clone().is_not_null(), value.clone()).end()?;
+                }
+            }
+            Ok(Expr::AggregateFunction(function))
+        }))
+    }
+
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
         let list = |name: &str, field: &FieldRef| {
             Arc::new(Field::new(

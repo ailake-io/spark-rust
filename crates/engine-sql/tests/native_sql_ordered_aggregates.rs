@@ -67,3 +67,17 @@ async fn sorts_are_stable_and_kept_under_order_sensitive_aggregates() {
         ["d", "c", "a", "f"]
     );
 }
+
+// Catalyst's MaxMinBy evaluates the value only for rows with an ordering.
+#[tokio::test]
+async fn max_by_skips_the_value_of_rows_without_ordering() {
+    let session = NativeSession::new();
+    assert_eq!(
+        column_strings(
+            &session,
+            "SELECT max_by(d / d, l) FROM VALUES (0.0D, CAST(NULL AS BIGINT)), (1.0D, 1L) AS t(d, l)"
+        )
+        .await,
+        ["1.0"]
+    );
+}
