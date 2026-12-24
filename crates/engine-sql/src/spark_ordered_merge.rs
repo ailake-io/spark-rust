@@ -532,6 +532,18 @@ fn output_aggregate(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPla
         let child = output_aggregate(Arc::clone(plan.children()[0]))?;
         return plan.with_new_children(vec![child]);
     }
+    // A broadcast semi or anti join streams its right side in order.
+    if let Some(join) = plan.downcast_ref::<datafusion::physical_plan::joins::HashJoinExec>() {
+        use datafusion::common::JoinType;
+        use datafusion::physical_plan::joins::PartitionMode;
+        if join.mode == PartitionMode::CollectLeft
+            && matches!(join.join_type, JoinType::RightSemi | JoinType::RightAnti)
+        {
+            let right = output_aggregate(Arc::clone(&join.right))?;
+            let left = Arc::clone(&join.left);
+            return Arc::clone(&plan).with_new_children(vec![left, right]);
+        }
+    }
     if let Some(sorted) = spark_window_order(&plan)? {
         return Ok(sorted);
     }
@@ -546,6 +558,9 @@ fn output_aggregate(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPla
         )
     {
         return Ok(plan);
+    }
+    if let Some(sorted) = range_key_order(&plan, aggregate)? {
+        return Ok(sorted);
     }
     let Some(input) = spark_ordered(aggregate.input(), columns) else {
         return Ok(plan);
@@ -705,4 +720,111 @@ fn spark_window_order(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Ex
         Arc::clone(plan)
     };
     Ok(Some(Arc::new(SortExec::new(ordering, input))))
+}
+
+/// Grouped by a `range`'s `id`, Spark needs no exchange (its range
+/// partitioning clusters the keys) and each task emits its groups in input
+/// order, so the output follows the range.
+fn range_key_order(
+    plan: &Arc<dyn ExecutionPlan>,
+    aggregate: &AggregateExec,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    use datafusion::arrow::compute::SortOptions;
+    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+    use datafusion::physical_plan::sorts::sort::SortExec;
+    if !aggregate.group_expr().is_single() {
+        return Ok(None);
+    }
+    // The partial aggregate's grouping columns, over its input.
+    let mut partial = Arc::clone(aggregate.input());
+    loop {
+        if let Some(coalesce) = partial.downcast_ref::<CoalesceBatchesExec>() {
+            partial = Arc::clone(coalesce.input());
+        } else if let Some(exchange) = partial.downcast_ref::<RepartitionExec>() {
+            partial = Arc::clone(exchange.input());
+        } else {
+            break;
+        }
+    }
+    let Some(partial) = partial.downcast_ref::<AggregateExec>() else {
+        return Ok(None);
+    };
+    if partial.mode() != &AggregateMode::Partial {
+        return Ok(None);
+    }
+    let found = partial
+        .group_expr()
+        .expr()
+        .iter()
+        .enumerate()
+        .find_map(|(index, (expr, _))| {
+            let column = expr.downcast_ref::<Column>()?;
+            range_id(partial.input(), column.index()).map(|ascending| (index, ascending))
+        });
+    let Some((index, ascending)) = found else {
+        return Ok(None);
+    };
+    let name = aggregate.schema().field(index).name().clone();
+    let Some(ordering) = LexOrdering::new([PhysicalSortExpr::new(
+        Arc::new(Column::new(&name, index)),
+        SortOptions {
+            descending: !ascending,
+            nulls_first: true,
+        },
+    )]) else {
+        return Ok(None);
+    };
+    let input: Arc<dyn ExecutionPlan> = if plan.properties().partitioning.partition_count() > 1 {
+        Arc::new(CoalescePartitionsExec::new(Arc::clone(plan)))
+    } else {
+        Arc::clone(plan)
+    };
+    Ok(Some(Arc::new(SortExec::new(ordering, input))))
+}
+
+/// Whether column `index` of `plan` is a `range`'s `id`, unchanged and
+/// still unique: `Some(ascending)` with the range's direction.
+fn range_id(plan: &Arc<dyn ExecutionPlan>, index: usize) -> Option<bool> {
+    use datafusion::common::JoinType;
+    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_plan::filter::FilterExec;
+    use datafusion::physical_plan::joins::HashJoinExec;
+    use datafusion::physical_plan::projection::ProjectionExec;
+    if let Some(range) = plan.downcast_ref::<crate::spark_range::SparkRangeExec>() {
+        return (range.with_id && index == 0).then_some(range.range.step > 0);
+    }
+    if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+        let column = projection
+            .expr()
+            .get(index)?
+            .expr
+            .downcast_ref::<Column>()?;
+        return range_id(projection.input(), column.index());
+    }
+    if let Some(filter) = plan.downcast_ref::<FilterExec>() {
+        let index = match filter.projection() {
+            Some(p) => *p.get(index)?,
+            None => index,
+        };
+        return range_id(filter.input(), index);
+    }
+    if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
+        let index = match &join.projection {
+            Some(p) => *p.get(index)?,
+            None => index,
+        };
+        return match join.join_type {
+            JoinType::LeftSemi | JoinType::LeftAnti => range_id(&join.left, index),
+            JoinType::RightSemi | JoinType::RightAnti => range_id(&join.right, index),
+            _ => None,
+        };
+    }
+    let passes = plan.downcast_ref::<CoalesceBatchesExec>().is_some()
+        || plan.downcast_ref::<RepartitionExec>().is_some()
+        || plan.name() == "CooperativeExec";
+    match plan.children()[..] {
+        [child] if passes => range_id(child, index),
+        _ => None,
+    }
 }

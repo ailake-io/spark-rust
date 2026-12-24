@@ -178,12 +178,24 @@ pub(crate) fn stable_sort(
     )?))
 }
 
-/// A [`PositionExec`], directly or behind the hash exchange it numbers.
+/// A [`PositionExec`], directly or behind the exchange it numbers.
 fn positioned(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    plan.downcast_ref::<PositionExec>().is_some()
-        || plan
-            .downcast_ref::<RepartitionExec>()
-            .is_some_and(|exchange| exchange.input().downcast_ref::<PositionExec>().is_some())
+    use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+    let input = plan
+        .downcast_ref::<RepartitionExec>()
+        .map(|exchange| exchange.input())
+        .or_else(|| {
+            plan.downcast_ref::<CoalescePartitionsExec>()
+                .map(|coalesce| coalesce.input())
+        })
+        .unwrap_or(plan);
+    input.downcast_ref::<PositionExec>().is_some()
+}
+
+/// `input` plus its rows' positions (`partition << 40 | row`, ascending in
+/// each partition) as the last column.
+pub(crate) fn with_position(input: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+    Arc::new(PositionExec::new(input, None))
 }
 
 fn reads_kept_order(plan: &Arc<dyn ExecutionPlan>) -> bool {
@@ -232,8 +244,18 @@ impl PositionExec {
             fields,
             input.schema().metadata().clone(),
         ));
+        // Without NULL moves the position ascends in each partition.
+        let ordering = swap_key.is_none().then(|| {
+            vec![PhysicalSortExpr::new(
+                Arc::new(Column::new(POSITION, schema.fields().len() - 1)),
+                SortOptions::default(),
+            )]
+        });
         let properties = Arc::new(PlanProperties::new(
-            datafusion::physical_expr::EquivalenceProperties::new(Arc::clone(&schema)),
+            datafusion::physical_expr::EquivalenceProperties::new_with_orderings(
+                Arc::clone(&schema),
+                ordering,
+            ),
             input.properties().partitioning.clone(),
             input.properties().emission_type,
             input.properties().boundedness,

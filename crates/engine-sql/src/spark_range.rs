@@ -64,7 +64,7 @@ impl SparkRange {
         })
     }
 
-    fn count(&self) -> u64 {
+    pub(crate) fn count(&self) -> u64 {
         let (distance, stride) = if self.step > 0 && self.start < self.end {
             (
                 i128::from(self.end) - i128::from(self.start),

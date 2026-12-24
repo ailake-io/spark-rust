@@ -97,6 +97,71 @@ async fn first_over_a_sort_aggregate_follows_spark() {
     assert_eq!(rows, [" ", "0 B", "1 "]);
 }
 
+/// Small joins follow Spark's broadcast joins: the streamed side's order,
+/// a row's matches newest first, unmatched rows in place.
+#[tokio::test]
+async fn joins_follow_spark_broadcast_order() {
+    let session = NativeSession::new();
+    assert_eq!(
+        column_strings(
+            &session,
+            "SELECT b.id, a.v FROM range(10) b JOIN VALUES (1L, 'x'), (1L, 'y'), (2L, 'q'), (1L, 'z') a(id, v) ON a.id = b.id"
+        )
+        .await,
+        ["1 x", "1 y", "2 q", "1 z"]
+    );
+    assert_eq!(
+        column_strings(
+            &session,
+            "SELECT b.k, a.v FROM VALUES ('p', 1), ('q', 2), ('p', 3), ('r', 4), ('s', 5), ('t', 6) b(k, n) JOIN VALUES ('p', 'x'), ('p', 'y'), ('p', 'z') a(k, v) ON a.k = b.k"
+        )
+        .await,
+        ["p z", "p y", "p x", "p z", "p y", "p x"]
+    );
+    assert_eq!(
+        column_strings(
+            &session,
+            "SELECT b.id, a.v FROM range(5) b LEFT JOIN VALUES (1L, 'x'), (1L, 'y'), (3L, 'z') a(id, v) ON a.id = b.id"
+        )
+        .await,
+        ["0 ", "1 y", "1 x", "2 ", "3 z", "4 "]
+    );
+    assert_eq!(
+        column_strings(
+            &session,
+            "SELECT a.k, b.k FROM VALUES ('a'), ('b') a(k) CROSS JOIN VALUES ('x'), ('y'), ('z') b(k)"
+        )
+        .await,
+        ["a x", "b x", "a y", "b y", "a z", "b z"]
+    );
+    assert_eq!(
+        column_strings(
+            &session,
+            "SELECT a.id, b.id FROM range(4) a JOIN range(4) b ON a.id < b.id"
+        )
+        .await,
+        ["0 1", "0 2", "0 3", "1 2", "1 3", "2 3"]
+    );
+    // Full outer: Spark's sort merge join, by key.
+    assert_eq!(
+        column_strings(
+            &session,
+            "SELECT a.id, b.id FROM range(6) a FULL JOIN (SELECT id * 2 id FROM range(5)) b ON a.id = b.id"
+        )
+        .await,
+        ["0 0", "1 ", "2 2", "3 ", "4 4", "5 ", " 6", " 8"]
+    );
+    // Grouped by a range's id: no exchange in Spark, the range's order.
+    assert_eq!(
+        column_strings(
+            &session,
+            "SELECT id FROM range(10) INTERSECT SELECT id FROM range(4, 12)"
+        )
+        .await,
+        ["4", "5", "6", "7", "8", "9"]
+    );
+}
+
 /// Without ORDER BY, the output aggregate's groups come out like Spark's
 /// HashAggregate: each map's partials by shuffle partition, first seen.
 #[tokio::test]
