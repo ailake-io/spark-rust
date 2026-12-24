@@ -55,7 +55,10 @@ pub(crate) fn uses_time_functions(plan: &LogicalPlan) -> Result<bool> {
                         // while a typed TIME literal uses no such wrapper.
                         "spark_explicit_time_cast" => true,
                         "spark_time_microsecond" => false,
-                        "hour" | "minute" | "second" => f.args.iter().any(|a| time(a)),
+                        "hour" | "minute" | "second" | "date_part" | "time_diff"
+                        | "time_to_micros" | "time_to_millis" | "time_to_seconds" => {
+                            f.args.iter().any(|a| time(a))
+                        }
                         _ => time(e),
                     },
                     Expr::BinaryExpr(b) => {

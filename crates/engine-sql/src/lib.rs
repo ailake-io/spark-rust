@@ -1832,8 +1832,9 @@ impl HigherOrderUDFImpl for SparkMapZipWithFunction {
         let right_fields = fields_for(right)?;
         Ok(LambdaParametersProgress::Complete(vec![vec![
             Arc::clone(&left_fields[0]),
-            Arc::clone(&left_fields[1]),
-            Arc::clone(&right_fields[1]),
+            // A key missing from one map gives NULL for its value.
+            Arc::new(left_fields[1].as_ref().clone().with_nullable(true)),
+            Arc::new(right_fields[1].as_ref().clone().with_nullable(true)),
         ]]))
     }
 
