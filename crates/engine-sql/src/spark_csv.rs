@@ -202,10 +202,13 @@ impl ScalarUDFImpl for FromCsv {
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<Arc<Field>> {
         let fields = csv_schema(args.scalar_arguments.get(1).copied().flatten())?;
+        // NULL only for NULL input: bad records give NULL fields instead.
         Ok(Arc::new(Field::new(
             self.name(),
             struct_type(&fields),
-            true,
+            args.arg_fields
+                .first()
+                .is_none_or(|field| field.is_nullable()),
         )))
     }
 

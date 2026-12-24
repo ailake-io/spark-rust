@@ -128,10 +128,11 @@ impl AggregateUDFImpl for CollectAggregateFunction {
                 argument_types.len()
             )));
         };
+        // Spark's `containsNull = false`: NULL inputs are skipped.
         Ok(DataType::List(Arc::new(Field::new(
             "item",
             element_type.clone(),
-            true,
+            false,
         ))))
     }
 
@@ -159,7 +160,7 @@ impl AggregateUDFImpl for CollectAggregateFunction {
         };
         Ok(vec![Arc::new(Field::new(
             format!("{}_state", args.name),
-            DataType::List(Arc::clone(item_field)),
+            DataType::List(Arc::new(item_field.as_ref().clone().with_nullable(true))),
             true,
         ))])
     }
@@ -318,9 +319,9 @@ impl Accumulator for CollectAccumulator {
     fn evaluate(&mut self) -> Result<ScalarValue> {
         match self.output() {
             ScalarValue::List(list) if self.seen.is_some() => Ok(ScalarValue::List(Arc::new(
-                spark_set_lists(list.as_ref().clone(), &[self.partial])?,
+                non_null_items(spark_set_lists(list.as_ref().clone(), &[self.partial])?)?,
             ))),
-            output => Ok(output),
+            output => non_null_scalar(output),
         }
     }
 
@@ -523,9 +524,9 @@ impl Accumulator for ArrayCollect {
     fn evaluate(&mut self) -> Result<ScalarValue> {
         match self.output()? {
             ScalarValue::List(list) if self.set => Ok(ScalarValue::List(Arc::new(
-                spark_set_lists(list.as_ref().clone(), &[self.partial])?,
+                non_null_items(spark_set_lists(list.as_ref().clone(), &[self.partial])?)?,
             ))),
-            output => Ok(output),
+            output => non_null_scalar(output),
         }
     }
 
@@ -554,6 +555,23 @@ impl Accumulator for ArrayCollect {
         }
         Ok(())
     }
+}
+
+/// `list` typed with non-null items, as the aggregate declares (its values
+/// never hold NULLs: the accumulators skip them).
+fn non_null_items(list: ListArray) -> Result<ListArray> {
+    let (field, offsets, values, nulls) = list.into_parts();
+    let field = Arc::new(field.as_ref().clone().with_nullable(false));
+    Ok(ListArray::try_new(field, offsets, values, nulls)?)
+}
+
+fn non_null_scalar(value: ScalarValue) -> Result<ScalarValue> {
+    Ok(match value {
+        ScalarValue::List(list) => {
+            ScalarValue::List(Arc::new(non_null_items(list.as_ref().clone())?))
+        }
+        other => other,
+    })
 }
 
 /// array_agg yields NULL for a group with no values; Spark's collect_* yield
@@ -634,7 +652,7 @@ impl GroupsAccumulator for EmptyAsEmptyList {
             lists
         };
         self.emitted(emit_to)?;
-        Ok(Arc::new(lists))
+        Ok(Arc::new(non_null_items(lists)?))
     }
 
     fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {

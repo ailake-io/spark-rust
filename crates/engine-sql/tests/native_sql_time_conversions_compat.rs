@@ -6,9 +6,17 @@ use datafusion::arrow::record_batch::RecordBatch;
 use engine_sql::NativeSession;
 use std::sync::Arc;
 
+fn time_session() -> NativeSession {
+    let session = NativeSession::new();
+    session
+        .set_spark_config("spark.sql.timeType.enabled", "true")
+        .unwrap();
+    session
+}
+
 #[tokio::test]
 async fn time_from_converters_cover_units_and_last_microsecond_of_day() {
-    let batches = NativeSession::new()
+    let batches = time_session()
         .sql(
             "SELECT \
                 time_from_micros(52200500000) AS from_micros, \
@@ -46,7 +54,7 @@ async fn time_from_converters_cover_units_and_last_microsecond_of_day() {
 
 #[tokio::test]
 async fn time_to_converters_cover_units_fractional_truncation_and_day_end() {
-    let batches = NativeSession::new()
+    let batches = time_session()
         .sql(
             "SELECT \
                 time_to_micros(TIME '00:00:00') AS micros_zero, \
@@ -120,7 +128,7 @@ async fn time_to_converters_truncate_time_nanos_and_propagate_nulls() {
         ]))],
     )
     .expect("TIME(9) Arrow batch should be valid");
-    let session = NativeSession::new();
+    let session = time_session();
     session
         .register_batch("time_nanos_input", batch)
         .expect("TIME(9) input should register");
@@ -178,7 +186,7 @@ async fn time_to_converters_reject_time_values_at_or_after_next_day() {
         )]))],
     )
     .expect("raw Arrow batch can carry an invalid TIME value for validation");
-    let session = NativeSession::new();
+    let session = time_session();
     session
         .register_batch("invalid_time_nanos_input", batch)
         .expect("invalid TIME input should register");
@@ -198,7 +206,7 @@ async fn time_to_converters_reject_time_values_at_or_after_next_day() {
 
 #[tokio::test]
 async fn time_epoch_converters_propagate_nulls() {
-    let batches = NativeSession::new()
+    let batches = time_session()
         .sql(
             "SELECT \
                 time_from_micros(CAST(NULL AS BIGINT)) AS from_micros, \
@@ -229,7 +237,7 @@ async fn time_from_converters_reject_negative_and_next_day_values() {
         "SELECT time_from_seconds(-0.000001)",
         "SELECT time_from_seconds(86400.0)",
     ] {
-        let result = NativeSession::new()
+        let result = time_session()
             .sql(sql)
             .await
             .expect("out-of-range TIME conversion should plan")
@@ -244,7 +252,7 @@ async fn time_from_converters_reject_negative_and_next_day_values() {
 
 #[tokio::test]
 async fn time_from_seconds_preserves_decimal_nanoseconds_before_time_precision() {
-    let batches = NativeSession::new()
+    let batches = time_session()
         .sql(
             "SELECT \
                 time_from_seconds(CAST('4.074081' AS DECIMAL(8, 6))) AS exact_microsecond, \
@@ -272,7 +280,7 @@ async fn time_from_seconds_preserves_decimal_nanoseconds_before_time_precision()
         .collect::<Vec<_>>();
     assert_eq!(values, [4_074_081, 1_000_000, 1_000_000]);
 
-    let invalid = NativeSession::new()
+    let invalid = time_session()
         .sql("SELECT time_from_seconds(CAST('0.0000000001' AS DECIMAL(11, 10)))")
         .await
         .expect("sub-nanosecond decimal should plan")

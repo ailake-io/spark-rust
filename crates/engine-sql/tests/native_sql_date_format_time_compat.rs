@@ -4,7 +4,11 @@ use engine_sql::NativeSession;
 
 #[tokio::test]
 async fn date_format_accepts_time_values() {
-    let batches = NativeSession::new()
+    let session = NativeSession::new();
+    session
+        .set_spark_config("spark.sql.timeType.enabled", "true")
+        .unwrap();
+    let batches = session
         .sql(
             "SELECT \
                 date_format(TIME '14:30:45.500', 'HH:mm:ss') AS whole_seconds, \

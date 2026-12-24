@@ -1,4 +1,6 @@
-use datafusion::arrow::array::{Array, Int32Array, Int64Array, ListArray, StringArray};
+use datafusion::arrow::array::{
+    Array, Float64Array, Int32Array, Int64Array, ListArray, StringArray, StructArray,
+};
 use engine_sql::NativeSession;
 
 #[tokio::test]
@@ -75,5 +77,40 @@ async fn array_remove_matches_spark_duplicate_null_and_coercion_semantics() {
             .downcast_ref::<ListArray>()
             .expect("array_remove returns ARRAY")
             .is_null(0)
+    );
+}
+
+#[tokio::test]
+async fn array_remove_struct_uses_spark_float_equality() {
+    let batches = NativeSession::new()
+        .sql(
+            "SELECT array_remove(\
+                array(named_struct('x', CAST(-0.0 AS DOUBLE)), named_struct('x', CAST(1.0 AS DOUBLE))), \
+                named_struct('x', CAST(0.0 AS DOUBLE))) AS remaining",
+        )
+        .await
+        .expect("array_remove over structs should plan")
+        .collect()
+        .await
+        .expect("array_remove over structs should execute");
+    let list = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<ListArray>()
+        .expect("struct array result should remain ARRAY");
+    let remaining = list.value(0);
+    let remaining = remaining
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("array elements should be STRUCT");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(
+        remaining
+            .column(0)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap()
+            .value(0),
+        1.0
     );
 }

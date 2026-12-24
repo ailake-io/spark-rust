@@ -6,6 +6,7 @@ use datafusion::arrow::array::{
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
+use datafusion::logical_expr::type_coercion::binary::comparison_coercion;
 use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
@@ -51,28 +52,33 @@ impl ScalarUDFImpl for ConcatFunction {
         {
             let first_field = Self::array_field(array_type).expect("array type was found");
             let first_large = matches!(array_type, DataType::LargeList(_));
-            return arg_types
-                .iter()
-                .map(|data_type| {
-                    if matches!(data_type, DataType::Null) {
-                        return Ok(array_type.clone());
-                    }
-                    let Some(field) = Self::array_field(data_type) else {
-                        return Err(DataFusionError::Plan(
-                            "concat requires all inputs to be arrays when any input is an array"
-                                .into(),
-                        ));
-                    };
-                    let large = matches!(data_type, DataType::LargeList(_));
-                    if large != first_large || field.data_type() != first_field.data_type() {
-                        return Err(DataFusionError::Plan(
-                            "concat array inputs must have the same element type and list width"
-                                .into(),
-                        ));
-                    }
-                    Ok(data_type.clone())
-                })
-                .collect();
+            // Inputs may differ in (nested) nullability only: all of them
+            // take the common type, NULL elements allowed where any input has
+            // them, so the result's declared element type holds every input.
+            let relaxed = |field: &FieldRef| crate::as_nullable_field(field).data_type().clone();
+            let mut common = array_type.clone();
+            for data_type in arg_types {
+                if matches!(data_type, DataType::Null) {
+                    continue;
+                }
+                let Some(field) = Self::array_field(data_type) else {
+                    return Err(DataFusionError::Plan(
+                        "concat requires all inputs to be arrays when any input is an array".into(),
+                    ));
+                };
+                let large = matches!(data_type, DataType::LargeList(_));
+                if large != first_large || relaxed(&field) != relaxed(&first_field) {
+                    return Err(DataFusionError::Plan(
+                        "concat array inputs must have the same element type and list width".into(),
+                    ));
+                }
+                common = comparison_coercion(&common, data_type).ok_or_else(|| {
+                    DataFusionError::Plan(
+                        "concat array inputs must have the same element type and list width".into(),
+                    )
+                })?;
+            }
+            return Ok(vec![common; arg_types.len()]);
         }
 
         if arg_types.iter().any(|data_type| is_binary_type(data_type)) {

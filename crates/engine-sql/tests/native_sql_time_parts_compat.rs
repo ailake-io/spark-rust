@@ -4,7 +4,11 @@ use engine_sql::NativeSession;
 
 #[tokio::test]
 async fn hour_minute_second_accept_time_and_string_inputs() {
-    let batches = NativeSession::new()
+    let session = NativeSession::new();
+    session
+        .set_spark_config("spark.sql.timeType.enabled", "true")
+        .unwrap();
+    let batches = session
         .sql(
             "SELECT \
                 hour(TIME '13:59:59.999999') AS time_hour, \

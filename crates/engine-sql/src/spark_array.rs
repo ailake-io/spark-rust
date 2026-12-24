@@ -1,6 +1,7 @@
 //! Spark `array(...)` element coercion. DataFusion's type union widens
 //! DECIMAL with FLOAT/DOUBLE to DECIMAL, which cannot hold NaN or large
-//! doubles; Spark's `findWiderTypeForTwo` picks DOUBLE instead.
+//! doubles; Spark's `findWiderTypeForTwo` picks DOUBLE instead. Struct
+//! elements differing only in field nullability get one type.
 
 use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::common::Result;
@@ -48,17 +49,20 @@ impl ScalarUDFImpl for SparkArrayFunction {
         let has_decimal = arg_types
             .iter()
             .any(|t| matches!(t, DataType::Decimal128(..) | DataType::Decimal256(..)));
-        if !(has_float && has_decimal) {
-            return self.inner.coerce_types(arg_types);
-        }
-        let widened = arg_types
-            .iter()
-            .map(|data_type| match data_type {
-                DataType::Decimal128(..) | DataType::Decimal256(..) => DataType::Float64,
-                other if other.is_floating() => DataType::Float64,
-                other => other.clone(),
-            })
-            .collect::<Vec<_>>();
-        self.inner.coerce_types(&widened)
+        let mut types = if !(has_float && has_decimal) {
+            self.inner.coerce_types(arg_types)?
+        } else {
+            let widened = arg_types
+                .iter()
+                .map(|data_type| match data_type {
+                    DataType::Decimal128(..) | DataType::Decimal256(..) => DataType::Float64,
+                    other if other.is_floating() => DataType::Float64,
+                    other => other.clone(),
+                })
+                .collect::<Vec<_>>();
+            self.inner.coerce_types(&widened)?
+        };
+        crate::spark_nullability::unify_struct_nullability(&mut types);
+        Ok(types)
     }
 }

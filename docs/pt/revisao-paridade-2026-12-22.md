@@ -167,3 +167,13 @@ Conferido com probes contra o Spark 4.3.0:
 - `convert_timezone` com timestamp com fuso; `stack/inline/json_tuple` com um alias; UDTF_ALIAS_NUMBER_MISMATCH; `chr/char` (negativo → '', mod 256, decimais/texto); `collation(NULL)`.
 - Pendentes: match vazio de regex como no Java, `LIKE ANY/ALL`, nomes de lambdas e de `inline` sobre coluna, `schema_of_json` com inteiro > BIGINT.
 
+### 2026-12-24 — coleções, structs e TIME
+
+- `map(...)` em SQL usa o `map` do Spark (antes o do DataFusion: pânico com structs mistos, outro texto de chave nula e outro tipo de cast); chaves e valores seguem a coerção de `array(...)`.
+- Structs que só diferem na nulidade dos campos têm um tipo só em `array`, `map`, `if`, `inline` (antes pânico ou erro de planejamento); `INSERT` de `map_keys`/structs em tabelas; CTAS com struct grava schema anulável (`asNullable`).
+- Nulidade como no Spark: `array_contains`, `arrays_overlap`, `flatten`, `~`, `to_number`, `rand(seed)`, `map(...)`, `from_csv`, `map_keys`, `sentences`, `collect_list/collect_set/array_agg` (elementos não anuláveis); `bitwise_not` removido (o Spark não tem).
+- `CAST` de struct por posição (também em arrays/maps, `UNION`, `=`, `IN`); `array_remove` de structs, inclusive igualdade de `-0.0`/`0.0` e `LargeList`; Parquet remove recursivamente tipos view de listas/mapas/structs antes da escrita.
+- Com `spark.sql.timeType.enabled=false`, o schema/resultado TIME e casts explícitos suportados são recusados. Literal TIME usado por `date_format` continua permitido porque o resultado é STRING. Um marcador interno preserva a distinção entre literal tipado e `CAST`/`TIME(...)` explícito. Spark também recusa `TIME(3)` como `UNSUPPORTED_DATATYPE`, mesmo com a opção ligada.
+- Validação deste lote: `engine-sql --lib` 111/111; 28 alvos de integração SQL e 31 testes de integração Connect passaram. Após o ajuste do gate TIME, `native_sql_checked_time_schema_compat` passou 2/2, os cinco alvos de precisão/conversões/partes/format/try_interval passaram, e `map_concat`/`array_insert` passaram 4/4.
+- Restantes confirmados: `array('a', 1)` ainda infere INT (Spark BIGINT), grafia `current_time(6)`, nulabilidade de `explode` e folding de `array_repeat` sobre constante. `sentences` ainda aproxima o `BreakIterator` do Java e não tem paridade de locale; escrita Parquet de view types aninhados e store assignment Connect aninhado precisam de cobertura diferencial mais ampla antes de fechar esses pontos.
+

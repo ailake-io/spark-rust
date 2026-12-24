@@ -169,7 +169,9 @@ async fn from_avro_datetime_rebase_modes_match_spark() {
         .replace('\n', "");
     let query = |mode: &str| {
         format!(
-            "SELECT concat_ws('|', CAST(p.d AS STRING), CAST(unix_micros(p.tm) AS STRING), CAST(unix_micros(p.tms) AS STRING), CAST(p.nested.d AS STRING), CAST(p.nested.arr[1] AS STRING)) FROM (SELECT from_avro(X'{}', '{schema}', map('datetimeRebaseMode', '{mode}')) AS p)",
+            // Spark's bracket access is zero-based; array[1] is out of bounds
+            // for the single-element Avro array assembled above.
+            "SELECT concat_ws('|', CAST(p.d AS STRING), CAST(unix_micros(p.tm) AS STRING), CAST(unix_micros(p.tms) AS STRING), CAST(p.nested.d AS STRING), CAST(p.nested.arr[0] AS STRING)) FROM (SELECT from_avro(X'{}', '{schema}', map('datetimeRebaseMode', '{mode}')) AS p)",
             hex(&datum)
         )
     };

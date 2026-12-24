@@ -76,6 +76,56 @@ impl ScalarUDFImpl for SparkTimeMicrosecondFunction {
     }
 }
 
+/// Internal identity wrapper used to keep explicit TIME casts distinguishable
+/// from typed TIME literals after SQL parsing and analyzer rewrites.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SparkExplicitTimeCastFunction {
+    signature: Signature,
+}
+
+impl SparkExplicitTimeCastFunction {
+    pub(crate) fn new() -> Self {
+        Self {
+            signature: Signature::one_of(vec![TypeSignature::Any(2)], Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for SparkExplicitTimeCastFunction {
+    fn name(&self) -> &str {
+        "spark_explicit_time_cast"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        arg_types.first().cloned().ok_or_else(|| {
+            DataFusionError::Execution(
+                "spark_explicit_time_cast expects a value and a marker".to_string(),
+            )
+        })
+    }
+
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        if arg_types.len() != 2 || arg_types[1] != DataType::Boolean {
+            return Err(DataFusionError::Execution(
+                "spark_explicit_time_cast expects a value and a boolean marker".to_string(),
+            ));
+        }
+        Ok(arg_types.to_vec())
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        args.args.first().cloned().ok_or_else(|| {
+            DataFusionError::Execution(
+                "spark_explicit_time_cast expects a value and a marker".to_string(),
+            )
+        })
+    }
+}
+
 fn scalar_at(value: &ColumnarValue, row: usize) -> Result<ScalarValue> {
     match value {
         ColumnarValue::Scalar(value) => Ok(value.clone()),

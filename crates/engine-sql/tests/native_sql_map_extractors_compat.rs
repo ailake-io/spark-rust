@@ -27,7 +27,8 @@ async fn map_extractors_preserve_entries_and_null_semantics() {
         key_field.data_type(),
         &datafusion::arrow::datatypes::DataType::Int32
     );
-    assert!(!key_field.is_nullable());
+    // Spark's map_keys reports containsNull = true.
+    assert!(key_field.is_nullable());
     let value_field = match batch.column(1).data_type() {
         datafusion::arrow::datatypes::DataType::List(field) => field,
         other => panic!("map_values should return ARRAY<STRING>, got {other}"),
@@ -37,7 +38,7 @@ async fn map_extractors_preserve_entries_and_null_semantics() {
         datafusion::arrow::datatypes::DataType::Utf8
             | datafusion::arrow::datatypes::DataType::Utf8View
     ));
-    assert!(value_field.is_nullable());
+    assert!(!value_field.is_nullable());
 
     let keys = batch
         .column(0)
@@ -78,6 +79,10 @@ async fn map_extractors_preserve_entries_and_null_semantics() {
         .as_any()
         .downcast_ref::<ListArray>()
         .unwrap();
+    assert!(matches!(
+        null_value.data_type(),
+        datafusion::arrow::datatypes::DataType::List(field) if field.is_nullable()
+    ));
     assert!(null_value.values().is_null(0));
     let null_value_items = null_value
         .values()

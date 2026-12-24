@@ -109,8 +109,15 @@ impl ScalarUDFImpl for ArrayRepeatFunction {
                 DataFusionError::Internal("array_repeat count was not coerced to INT".into())
             })?;
 
-        let element_nullable =
-            args.arg_fields[0].is_nullable() || args.arg_fields[0].data_type() == &DataType::Null;
+        // The planned element nullability: the physical argument field may
+        // report a different one, and the batch must match the plan.
+        let element_nullable = match args.return_field.data_type() {
+            DataType::List(item) => item.is_nullable(),
+            _ => {
+                args.arg_fields[0].is_nullable()
+                    || args.arg_fields[0].data_type() == &DataType::Null
+            }
+        };
         let item_field = Arc::new(Field::new(
             "item",
             element_array.data_type().clone(),

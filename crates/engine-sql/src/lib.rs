@@ -148,6 +148,7 @@ mod spark_dialect;
 mod spark_division;
 mod spark_extract_rewrite;
 mod spark_file_tables;
+mod spark_array_remove;
 mod spark_geo;
 mod spark_hash;
 mod spark_histogram_numeric;
@@ -158,6 +159,7 @@ mod spark_interval_arithmetic;
 mod spark_interval_cast;
 mod ordered_limit;
 pub mod spark_partition_id;
+pub mod spark_struct_cast;
 pub mod spark_local_scan;
 mod spark_broadcast_join;
 mod spark_ordered_merge;
@@ -11581,6 +11583,7 @@ pub fn internal_scalar_udf(name: &str) -> Option<Arc<ScalarUDF>> {
         "spark_normalize_maps_for_distinct" => {
             ScalarUDF::new_from_impl(NormalizeMapsForDistinct::new())
         }
+        "spark_struct_relabel" => ScalarUDF::new_from_impl(spark_struct_cast::StructRelabel::new()),
         _ => return None,
     };
     Some(Arc::new(udf))
@@ -12455,6 +12458,25 @@ impl ScalarUDFImpl for MapConcatFunction {
         &self.signature
     }
 
+    /// NULL only when an input map is (Spark's `MapConcat.nullable`).
+    fn return_field_from_args(
+        &self,
+        args: ReturnFieldArgs,
+    ) -> Result<std::sync::Arc<datafusion::arrow::datatypes::Field>> {
+        let types = args
+            .arg_fields
+            .iter()
+            .map(|field| field.data_type().clone())
+            .collect::<Vec<_>>();
+        Ok(std::sync::Arc::new(
+            datafusion::arrow::datatypes::Field::new(
+                self.name(),
+                self.return_type(&types)?,
+                args.arg_fields.iter().any(|field| field.is_nullable()),
+            ),
+        ))
+    }
+
     fn return_type(
         &self,
         argument_types: &[datafusion::arrow::datatypes::DataType],
@@ -12623,13 +12645,43 @@ struct SparkMapFunction {
     signature: Signature,
 }
 
+/// Plans SQL `map(k1, v1, ...)` with Spark's `map` (DataFusion's planner,
+/// consulted first, would build its own map: other NULL-key and duplicate
+/// texts, and a panic on structs differing in field nullability).
+#[derive(Debug)]
+struct SparkMapPlanner;
+
+impl datafusion::logical_expr::planner::ExprPlanner for SparkMapPlanner {
+    fn plan_make_map(
+        &self,
+        args: Vec<Expr>,
+    ) -> Result<datafusion::logical_expr::planner::PlannerResult<Vec<Expr>>> {
+        Ok(datafusion::logical_expr::planner::PlannerResult::Planned(
+            ScalarUDF::new_from_impl(SparkMapFunction::new()).call(args),
+        ))
+    }
+}
+
+trait WithSparkMapPlanner {
+    fn with_spark_map_planner(self) -> Self;
+}
+
+impl WithSparkMapPlanner for SessionStateBuilder {
+    fn with_spark_map_planner(mut self) -> Self {
+        self.expr_planners()
+            .get_or_insert_with(Vec::new)
+            .insert(0, Arc::new(SparkMapPlanner));
+        self
+    }
+}
+
 impl SparkMapFunction {
     fn new() -> Self {
         Self {
             signature: Signature::one_of(
                 vec![
                     datafusion::logical_expr::TypeSignature::Nullary,
-                    datafusion::logical_expr::TypeSignature::VariadicAny,
+                    datafusion::logical_expr::TypeSignature::UserDefined,
                 ],
                 Volatility::Immutable,
             ),
@@ -12642,8 +12694,83 @@ impl ScalarUDFImpl for SparkMapFunction {
         "map"
     }
 
+    /// Keys and values each widen to one type as `array(...)` elements do,
+    /// so mismatched values are cast (ANSI-checked) rather than nulled.
+    fn coerce_types(
+        &self,
+        arg_types: &[datafusion::arrow::datatypes::DataType],
+    ) -> Result<Vec<datafusion::arrow::datatypes::DataType>> {
+        if arg_types.len() % 2 != 0 {
+            return Err(DataFusionError::Plan(
+                "map requires an even number of key/value arguments".into(),
+            ));
+        }
+        let array = spark_array::SparkArrayFunction::new();
+        let side = |offset: usize| {
+            let types = arg_types
+                .iter()
+                .skip(offset)
+                .step_by(2)
+                .cloned()
+                .collect::<Vec<_>>();
+            array.coerce_types(&types)
+        };
+        let (keys, values) = (side(0)?, side(1)?);
+        Ok(keys
+            .into_iter()
+            .zip(values)
+            .flat_map(|(key, value)| [key, value])
+            .collect())
+    }
+
     fn signature(&self) -> &Signature {
         &self.signature
+    }
+
+    /// The constructed map itself is never NULL.
+    fn return_field_from_args(
+        &self,
+        args: ReturnFieldArgs,
+    ) -> Result<std::sync::Arc<datafusion::arrow::datatypes::Field>> {
+        use datafusion::arrow::datatypes::{DataType, Field, Fields};
+
+        let types = args
+            .arg_fields
+            .iter()
+            .map(|field| field.data_type().clone())
+            .collect::<Vec<_>>();
+        let data_type = self.return_type(&types)?;
+        let value_contains_null = args.arg_fields.is_empty()
+            || args
+                .arg_fields
+                .iter()
+                .skip(1)
+                .step_by(2)
+                .any(|field| field.is_nullable());
+        let data_type = match data_type {
+            DataType::Map(entries, ordered) => {
+                let DataType::Struct(fields) = entries.data_type() else {
+                    unreachable!("SparkMapFunction returns struct entries")
+                };
+                let fields = Fields::from(vec![
+                    fields[0].clone(),
+                    Arc::new(
+                        fields[1]
+                            .as_ref()
+                            .clone()
+                            .with_nullable(value_contains_null),
+                    ),
+                ]);
+                DataType::Map(
+                    Arc::new(Field::new("entries", DataType::Struct(fields), false)),
+                    ordered,
+                )
+            }
+            other => other,
+        };
+        Ok(std::sync::Arc::new(
+            datafusion::arrow::datatypes::Field::new(self.name(), data_type, false),
+        ))
     }
 
     fn return_type(
@@ -12667,17 +12794,20 @@ impl ScalarUDFImpl for SparkMapFunction {
                 false,
             ));
         }
-        let key_types = argument_types
+        let mut key_types = argument_types
             .iter()
             .step_by(2)
             .cloned()
             .collect::<Vec<_>>();
-        let value_types = argument_types
+        let mut value_types = argument_types
             .iter()
             .skip(1)
             .step_by(2)
             .cloned()
             .collect::<Vec<_>>();
+        // Structs differing only in field nullability share Spark's type.
+        crate::spark_nullability::unify_struct_nullability(&mut key_types);
+        crate::spark_nullability::unify_struct_nullability(&mut value_types);
         let key_type =
             datafusion::logical_expr::type_coercion::binary::type_union_resolution(&key_types)
                 .ok_or_else(|| {
@@ -12720,12 +12850,7 @@ impl ScalarUDFImpl for SparkMapFunction {
             .iter()
             .map(|argument| argument.to_array(args.number_rows))
             .collect::<Result<Vec<_>>>()?;
-        let output_type = self.return_type(
-            &raw_arrays
-                .iter()
-                .map(|array| array.data_type().clone())
-                .collect::<Vec<_>>(),
-        )?;
+        let output_type = args.return_field.data_type().clone();
         let DataType::Map(entries_field, ordered) = &output_type else {
             unreachable!("SparkMapFunction always returns a map")
         };
@@ -16277,6 +16402,9 @@ impl ScalarUDFImpl for SparkArrayRemoveFunction {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        if let Some(result) = spark_array_remove::remove_struct(&args) {
+            return result;
+        }
         datafusion::functions_nested::remove::ArrayRemoveAll::new().invoke_with_args(args)
     }
 }
@@ -16405,7 +16533,8 @@ fn spark_array_pend_return_field(
                 .as_ref()
                 .clone()
                 .with_data_type(output_element.data_type().clone())
-                .with_nullable(input_element.is_nullable());
+                // Spark's `ArrayInsert` result may always hold NULLs.
+                .with_nullable(true);
             DataType::List(std::sync::Arc::new(output_element))
         }
         (DataType::LargeList(output_element), Some(input_element)) => {
@@ -16413,7 +16542,8 @@ fn spark_array_pend_return_field(
                 .as_ref()
                 .clone()
                 .with_data_type(output_element.data_type().clone())
-                .with_nullable(input_element.is_nullable());
+                // Spark's `ArrayInsert` result may always hold NULLs.
+                .with_nullable(true);
             DataType::LargeList(std::sync::Arc::new(output_element))
         }
         (output_type, _) => output_type.clone(),
@@ -18363,6 +18493,7 @@ impl NativeSession {
                 .with_runtime_env(spark_object_store::spark_runtime_env(None).unwrap_or_default())
                 .with_default_features()
                 .with_spark_features()
+                .with_spark_map_planner()
                 // Regras base do DataFusion, com a promoção DECIMAL/DOUBLE do
                 // Spark antes do `TypeCoercion`.
                 .with_analyzer_rules(vec![
@@ -18382,6 +18513,7 @@ impl NativeSession {
                     Arc::new(spark_cast_rules::SparkCastRule),
                     Arc::new(datafusion::optimizer::analyzer::type_coercion::TypeCoercion::new()),
                     Arc::new(spark_cast_rules::SparkLegacyCoercionCastRule),
+                    Arc::new(spark_struct_cast::SparkStructCastRule),
                 ])
                 .with_analyzer_rule(Arc::new(any_value::AnyValueConstantOptionRule))
                 .with_analyzer_rule(Arc::new(NormalizeDistinctMapsRule))
@@ -19086,6 +19218,9 @@ impl NativeSession {
         context.register_udf(ScalarUDF::new_from_impl(
             spark_time_cast::SparkTimeMicrosecondFunction::new(),
         ));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_time_cast::SparkExplicitTimeCastFunction::new(),
+        ));
         context.register_udf(ScalarUDF::new_from_impl(TimeDiffFunction::new()));
         for unit in [
             EpochTimestampUnit::Micros,
@@ -19439,6 +19574,9 @@ impl NativeSession {
         // Last: wraps the final definition of each function it covers.
         spark_implicit_casts::wrap_registered(&context);
         spark_nullability::wrap_registered(&context, &ansi_enabled);
+        // DataFusion-Spark's `bitwise_not`: Spark has only `~`, which
+        // PySpark's `bitwise_not` sends.
+        context.deregister_udf("bitwise_not");
         drop_shadowed_aliases(&context);
         Self {
             join_side_aliases: Default::default(),
@@ -23182,7 +23320,7 @@ impl NativeQuery {
         // View types land in the Parquet Arrow-schema hint; files written
         // with them fail to merge with plain Utf8 files of the same table.
         let viewed = frame.schema().fields().iter().any(|field| {
-            matches!(field.data_type(), DataType::Utf8View | DataType::BinaryView)
+            spark_parquet_write::without_views(field.data_type()) != *field.data_type()
         });
         if viewed {
             let columns = frame
@@ -23190,12 +23328,13 @@ impl NativeQuery {
                 .iter()
                 .map(|(qualifier, field)| {
                     let column = Expr::Column(datafusion::common::Column::from((qualifier, field)));
-                    match field.data_type() {
-                        DataType::Utf8View => column.cast_to(&DataType::Utf8, frame.schema()),
-                        DataType::BinaryView => column.cast_to(&DataType::Binary, frame.schema()),
-                        _ => Ok(column),
-                    }
-                    .map(|expr| expr.alias(field.name()))
+                    let plain = spark_parquet_write::without_views(field.data_type());
+                    let column = if plain == *field.data_type() {
+                        column
+                    } else {
+                        column.cast_to(&plain, frame.schema())?
+                    };
+                    Ok(column.alias(field.name()))
                 })
                 .collect::<Result<Vec<_>>>()?;
             frame = frame.select(columns)?;
@@ -23451,12 +23590,22 @@ impl NativeQuery {
     /// Output schema after the analyzer: the Spark rules change result types
     /// (`3 / 2` is DOUBLE), so the unanalyzed plan's schema can be wrong.
     pub fn arrow_schema(&self) -> SchemaRef {
+        self.checked_arrow_schema()
+            .unwrap_or_else(|_| Arc::new(self.0.schema().as_arrow().clone()))
+    }
+
+    /// [`Self::arrow_schema`], failing where Spark's analysis fails for a
+    /// schema request too: a TIME function while the TIME type is off.
+    pub fn checked_arrow_schema(&self) -> Result<SchemaRef> {
         let (state, plan) = self.0.clone().into_parts();
-        state
+        match state
             .analyzer()
             .execute_and_check(plan, state.config_options(), |_, _| {})
-            .map(|plan| Arc::new(plan.schema().as_arrow().clone()))
-            .unwrap_or_else(|_| Arc::new(self.0.schema().as_arrow().clone()))
+        {
+            Ok(plan) => Ok(Arc::new(plan.schema().as_arrow().clone())),
+            Err(error) if error.to_string().contains("[UNSUPPORTED_TIME_TYPE]") => Err(error),
+            Err(_) => Ok(Arc::new(self.0.schema().as_arrow().clone())),
+        }
     }
 }
 
@@ -23571,7 +23720,7 @@ pub fn spark_escape_path_name(value: &str) -> String {
 }
 
 /// Spark's `DataType.asNullable` applied to a field.
-fn as_nullable_field(
+pub fn as_nullable_field(
     field: &datafusion::arrow::datatypes::Field,
 ) -> datafusion::arrow::datatypes::Field {
     let data_type = match field.data_type() {

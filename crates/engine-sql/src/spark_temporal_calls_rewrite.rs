@@ -51,7 +51,8 @@ impl VisitorMut for TemporalCallRewriter {
                     *data_type = DataType::Time(None, TimezoneInfo::None);
                 }
                 self.skip_time_literal_once = true;
-                *expression = function_call("spark_time_microsecond", original);
+                *expression =
+                    mark_explicit_time_cast(function_call("spark_time_microsecond", original));
                 self.changed = true;
                 return ControlFlow::Continue(());
             }
@@ -199,6 +200,13 @@ impl VisitorMut for TemporalCallRewriter {
 
 fn function_call(name: &str, expression: Expr) -> Expr {
     function_call_args(name, vec![expression])
+}
+
+pub(crate) fn mark_explicit_time_cast(expression: Expr) -> Expr {
+    function_call_args(
+        "spark_explicit_time_cast",
+        vec![expression, Expr::Value(Value::Boolean(true).into())],
+    )
 }
 
 fn function_call_args(name: &str, expressions: Vec<Expr>) -> Expr {

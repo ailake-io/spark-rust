@@ -129,3 +129,43 @@ async fn map_constructor_rejects_odd_arguments_null_keys_and_duplicate_keys() {
         );
     }
 }
+
+#[tokio::test]
+async fn map_constructor_schema_tracks_value_nullability() {
+    let query = NativeSession::new()
+        .sql(
+            "SELECT map(1, 2) AS non_null, \
+                    map(1, CAST(NULL AS INT)) AS explicit_null, \
+                    map() AS empty_map",
+        )
+        .await
+        .expect("map expressions should plan");
+    let schema = query
+        .checked_arrow_schema()
+        .expect("map schema should analyze");
+    let value_nullable = |index| match schema.field(index).data_type() {
+        DataType::Map(entries, _) => match entries.data_type() {
+            DataType::Struct(fields) => fields[1].is_nullable(),
+            other => panic!("map entries should be struct, got {other:?}"),
+        },
+        other => panic!("expected map, got {other:?}"),
+    };
+    assert!(
+        !value_nullable(0),
+        "non-null values should produce valueContainsNull=false"
+    );
+    assert!(
+        value_nullable(1),
+        "an explicit NULL value should produce valueContainsNull=true"
+    );
+    assert!(
+        value_nullable(2),
+        "empty map retains Spark's nullable value type"
+    );
+
+    let batches = query
+        .collect()
+        .await
+        .expect("map should execute with its schema");
+    assert_eq!(batches[0].schema(), schema);
+}

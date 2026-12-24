@@ -4,7 +4,11 @@ use engine_sql::NativeSession;
 
 #[tokio::test]
 async fn try_add_and_subtract_support_time_and_day_time_intervals() {
-    let batches = NativeSession::new()
+    let session = NativeSession::new();
+    session
+        .set_spark_config("spark.sql.timeType.enabled", "true")
+        .unwrap();
+    let batches = session
         .sql(
             "SELECT \
                 try_add(TIME '09:00:00', INTERVAL '1' HOUR) AS added, \

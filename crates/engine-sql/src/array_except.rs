@@ -3,6 +3,7 @@
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::utils::ListCoercion;
 use datafusion::common::{Result, internal_err};
+use datafusion::logical_expr::type_coercion::binary::comparison_coercion;
 use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
@@ -55,7 +56,24 @@ impl ScalarUDFImpl for ArrayExceptFunction {
         true
     }
 
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        datafusion::functions_nested::except::ArrayExcept::new().invoke_with_args(args)
+    fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let except = datafusion::functions_nested::except::ArrayExcept::new();
+        // The kernel wants both lists of one type; Spark's take lists whose
+        // (nested) nullability differs. Compare over the common type, then
+        // return the declared one: every result element is a left element.
+        let common = match args.arg_fields.as_slice() {
+            [left, right] if left.data_type() != right.data_type() => {
+                comparison_coercion(left.data_type(), right.data_type())
+            }
+            _ => None,
+        };
+        let Some(common) = common else {
+            return except.invoke_with_args(args);
+        };
+        let return_type = args.return_field.data_type().clone();
+        for arg in &mut args.args {
+            *arg = arg.cast_to(&common, None)?;
+        }
+        except.invoke_with_args(args)?.cast_to(&return_type, None)
     }
 }

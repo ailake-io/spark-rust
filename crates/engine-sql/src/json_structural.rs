@@ -55,7 +55,8 @@ impl JsonContainerFunction {
         match self.kind {
             JsonContainerFunctionKind::ArrayLength => DataType::Int32,
             JsonContainerFunctionKind::ObjectKeys => {
-                DataType::List(Arc::new(Field::new("item", DataType::Utf8, false)))
+                // Spark's `ArrayType(StringType)`: containsNull = true.
+                DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)))
             }
         }
     }
@@ -137,7 +138,7 @@ impl ScalarUDFImpl for JsonContainerFunction {
                 Arc::new(output.finish())
             }
             JsonContainerFunctionKind::ObjectKeys => {
-                let field = Arc::new(Field::new("item", DataType::Utf8, false));
+                let field = Arc::new(Field::new("item", DataType::Utf8, true));
                 let mut output = ListBuilder::new(StringBuilder::new()).with_field(field);
                 for row in 0..rows {
                     if input.is_null(row) {

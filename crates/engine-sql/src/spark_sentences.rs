@@ -24,8 +24,14 @@ impl SparkSentences {
     }
 }
 
+/// Spark's `ArrayType(ArrayType(StringType, false), false)`: no NULL words
+/// or sentences.
 fn inner_list() -> DataType {
-    DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true)))
+    DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, false)))
+}
+
+fn outer_field() -> Arc<Field> {
+    Arc::new(Field::new_list_field(inner_list(), false))
 }
 
 /// ponytail: approximates Java's BreakIterator (sentence ends at . ! ?,
@@ -72,17 +78,17 @@ impl ScalarUDFImpl for SparkSentences {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::List(Arc::new(Field::new_list_field(
-            inner_list(),
-            true,
-        ))))
+        Ok(DataType::List(outer_field()))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let scalar = matches!(args.args[0], ColumnarValue::Scalar(_));
         let text = cast(&args.args[0].to_array(args.number_rows)?, &DataType::Utf8)?;
         let text = text.as_string::<i32>();
-        let mut builder = ListBuilder::new(ListBuilder::new(StringBuilder::new()));
+        let words = Arc::new(Field::new_list_field(DataType::Utf8, false));
+        let mut builder =
+            ListBuilder::new(ListBuilder::new(StringBuilder::new()).with_field(words))
+                .with_field(outer_field());
         for row in 0..text.len() {
             if text.is_null(row) {
                 builder.append_null();

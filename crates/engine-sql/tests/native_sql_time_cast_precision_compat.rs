@@ -4,7 +4,11 @@ use engine_sql::NativeSession;
 
 #[tokio::test]
 async fn spark_time_parsers_and_truncation_return_microsecond_precision() {
-    let batches = NativeSession::new()
+    let session = NativeSession::new();
+    session
+        .set_spark_config("spark.sql.timeType.enabled", "true")
+        .unwrap();
+    let batches = session
         .sql(
             "SELECT \
                 to_time('12:00:00') AS parsed, \

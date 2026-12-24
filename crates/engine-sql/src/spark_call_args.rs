@@ -250,7 +250,9 @@ impl VisitorMut for CallArgsRewriter {
                 if name == "time" {
                     // CAST AS TIME(6) is rejected by DataFusion here (the
                     // temporal-calls rewrite that converts it already ran);
-                    // emit spark_time_microsecond(CAST(x AS TIME)) instead.
+                    // emit a marked spark_time_microsecond(CAST(x AS TIME),
+                    // true) call so the disabled-TIME analyzer can distinguish
+                    // this explicit cast from a TIME typed literal.
                     let cast = Expr::Cast {
                         kind: sqlparser::ast::CastKind::Cast,
                         expr: Box::new(value.clone()),
@@ -260,7 +262,7 @@ impl VisitorMut for CallArgsRewriter {
                         ),
                         format: None,
                     };
-                    *expression = Expr::Function(sqlparser::ast::Function {
+                    let normalized = Expr::Function(sqlparser::ast::Function {
                         name: ObjectName::from(vec![Ident::new("spark_time_microsecond")]),
                         uses_odbc_syntax: false,
                         parameters: FunctionArguments::None,
@@ -274,6 +276,8 @@ impl VisitorMut for CallArgsRewriter {
                         over: None,
                         within_group: Vec::new(),
                     });
+                    *expression =
+                        crate::spark_temporal_calls_rewrite::mark_explicit_time_cast(normalized);
                     self.changed = true;
                     return ControlFlow::Continue(());
                 }

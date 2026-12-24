@@ -7719,9 +7719,10 @@ impl ConnectSession {
         for column in &partition_columns {
             fields.push(Arc::new(input_schema.field_with_name(column)?.clone()));
         }
+        // Spark's `schema.asNullable`, nested fields included.
         let fields = fields
             .into_iter()
-            .map(|field| field.as_ref().clone().with_nullable(true))
+            .map(|field| engine_sql::as_nullable_field(&field))
             .collect::<datafusion::arrow::datatypes::Fields>();
         let table = catalog::CatalogTable {
             database: database.to_owned(),
@@ -8718,7 +8719,11 @@ impl ConnectSession {
         if let Some(proto::plan::OpType::Root(root)) = &mut schema_plan.op_type {
             *root = self.checkpoint_schema_relation(root)?;
         }
-        let schema = self.query_for_plan(&schema_plan).await?.arrow_schema();
+        let schema = self
+            .query_for_plan(&schema_plan)
+            .await?
+            .checked_arrow_schema()
+            .map_err(ConnectError::Sql)?;
         reject_nanosecond_timestamps(&schema)?;
         Ok(schema)
     }
@@ -8741,7 +8746,11 @@ impl ConnectSession {
         plan: &proto::Plan,
         level: Option<i32>,
     ) -> Result<String, ConnectError> {
-        let schema = self.query_for_plan(plan).await?.arrow_schema();
+        let schema = self
+            .query_for_plan(plan)
+            .await?
+            .checked_arrow_schema()
+            .map_err(ConnectError::Sql)?;
         let depth = level.filter(|level| *level > 0).unwrap_or(i32::MAX);
         let mut tree = String::from("root\n");
         for field in schema.fields() {
@@ -11503,7 +11512,13 @@ impl ConnectSession {
                         let expression = if source.data_type() == &target {
                             expression
                         } else {
-                            datafusion::logical_expr::expr_fn::cast(expression, target.clone())
+                            // Nested STRUCT fields reconcile by name here.
+                            engine_sql::spark_struct_cast::cast_by_name(
+                                expression,
+                                source.data_type(),
+                                target.clone(),
+                            )
+                            .map_err(ConnectError::Sql)?
                         };
                         let expression = if field.nullable && !source.is_nullable() {
                             // The strict cast above handles conversion errors; this same-type
@@ -20958,6 +20973,19 @@ fn ansi_store_assignable(
     };
     let datetime =
         |t: &datafusion::arrow::datatypes::DataType| matches!(t, Date32 | Date64 | Timestamp(..));
+    // Nested types element by element, whatever their field names and
+    // nullability (table columns are nullable; the cast relaxes them).
+    match (from, to) {
+        (List(f) | LargeList(f) | FixedSizeList(f, _), List(t) | LargeList(t))
+        | (Map(f, _), Map(t, _)) => return ansi_store_assignable(f.data_type(), t.data_type()),
+        (Struct(f), Struct(t)) => {
+            return f.len() == t.len()
+                && f.iter()
+                    .zip(t.iter())
+                    .all(|(f, t)| ansi_store_assignable(f.data_type(), t.data_type()));
+        }
+        _ => {}
+    }
     from == to
         || matches!(from, Null)
         || matches!(to, Utf8 | LargeUtf8 | Utf8View)
@@ -21070,7 +21098,10 @@ fn conform_to_table_schema(
                             if column.data_type() == field.data_type() {
                                 return Ok(column.clone());
                             }
-                            cast_with_options(column, field.data_type(), &options).map_err(|_| {
+                            let renamed =
+                                engine_sql::spark_struct_cast::with_names_of(column, field.data_type())
+                                    .map_err(ConnectError::Sql)?;
+                            cast_with_options(&renamed, field.data_type(), &options).map_err(|_| {
                                 ConnectError::UnsupportedPlan(format!(
                                     "[CAST_OVERFLOW_IN_TABLE_INSERT] Fail to assign a value of \"{}\" type to the \"{}\" type column or variable `{}` due to an overflow. Use `try_cast` on the input value to tolerate overflow and return NULL instead.",
                                     spark_type_name(column.data_type()),

@@ -131,7 +131,8 @@ fn output_type(name: &str, input: &DataType) -> Result<Arc<Field>> {
     let key = &fields[0];
     let value = &fields[1];
     let item = match name {
-        "map_keys" => Field::new("item", key.data_type().clone(), false),
+        // Spark's `MapKeys` is `ArrayType(keyType)`: containsNull = true.
+        "map_keys" => Field::new("item", key.data_type().clone(), true),
         "map_values" => Field::new("item", value.data_type().clone(), value.is_nullable()),
         "map_entries" => Field::new("item", entries.data_type().clone(), false),
         _ => {

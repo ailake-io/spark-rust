@@ -37,6 +37,9 @@ enum Rule {
     /// `decode(bin, charset)` is always nullable; the CASE-like form keeps
     /// its own nullability.
     Charset,
+    /// `Strict`, and nullable when an ARRAY argument may hold NULL elements
+    /// (`array_contains`, `arrays_overlap`, `flatten`).
+    Elements,
 }
 
 const FUNCTIONS: &[(&str, Rule)] = &[
@@ -119,6 +122,12 @@ const FUNCTIONS: &[(&str, Rule)] = &[
     ("current_timezone", Rule::Never),
     // Collections.
     ("array_size", Rule::Strict),
+    ("array_contains", Rule::Elements),
+    ("arrays_overlap", Rule::Elements),
+    ("flatten", Rule::Elements),
+    // Bitwise and parsing.
+    ("~", Rule::Strict),
+    ("to_number", Rule::Strict),
     // Never NULL.
     ("hash", Rule::Never),
     ("typeof", Rule::Never),
@@ -169,6 +178,151 @@ fn is_string(data_type: &DataType) -> bool {
     )
 }
 
+fn list_elements_nullable(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::List(element) | DataType::LargeList(element) | DataType::FixedSizeList(element, _)
+            if element.is_nullable()
+    )
+}
+
+/// DataFusion's type union of structs keeps each argument's own field
+/// nullability, so structs differing only there (`named_struct('a', 1)` and
+/// `named_struct('a', NULL)`) stay apart: `array(...)` then panics in
+/// `MutableArrayData`, `if(...)` fails planning. Spark's wider type makes a
+/// field nullable when any input's is, including fields nested in structs,
+/// lists, and maps.
+pub(crate) fn unify_struct_nullability(types: &mut [DataType]) {
+    if types.len() < 2 {
+        return;
+    }
+    match &types[0] {
+        DataType::Struct(first)
+            if types.iter().all(
+                |ty| matches!(ty, DataType::Struct(fields) if fields.len() == first.len()),
+            ) =>
+        {
+            let mut children = (0..first.len())
+                .map(|index| {
+                    types
+                        .iter()
+                        .map(|ty| match ty {
+                            DataType::Struct(fields) => fields[index].data_type().clone(),
+                            _ => unreachable!("struct shape checked above"),
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            for field_types in &mut children {
+                unify_struct_nullability(field_types);
+            }
+            let nullable = (0..first.len())
+                .map(|index| {
+                    types.iter().any(|ty| match ty {
+                        DataType::Struct(fields) => fields[index].is_nullable(),
+                        _ => unreachable!("struct shape checked above"),
+                    })
+                })
+                .collect::<Vec<_>>();
+            for (type_index, ty) in types.iter_mut().enumerate() {
+                let DataType::Struct(fields) = ty else {
+                    unreachable!()
+                };
+                *ty = DataType::Struct(
+                    fields
+                        .iter()
+                        .enumerate()
+                        .map(|(index, field)| {
+                            Arc::new(
+                                field
+                                    .as_ref()
+                                    .clone()
+                                    .with_data_type(children[index][type_index].clone())
+                                    .with_nullable(nullable[index]),
+                            )
+                        })
+                        .collect(),
+                );
+            }
+        }
+        DataType::List(_) if types.iter().all(|ty| matches!(ty, DataType::List(_))) => {
+            let mut children = types
+                .iter()
+                .map(|ty| match ty {
+                    DataType::List(field) => field.data_type().clone(),
+                    _ => unreachable!(),
+                })
+                .collect::<Vec<_>>();
+            unify_struct_nullability(&mut children);
+            for (ty, child) in types.iter_mut().zip(children) {
+                let DataType::List(field) = ty else {
+                    unreachable!()
+                };
+                *ty = DataType::List(Arc::new(field.as_ref().clone().with_data_type(child)));
+            }
+        }
+        DataType::LargeList(_) if types.iter().all(|ty| matches!(ty, DataType::LargeList(_))) => {
+            let mut children = types
+                .iter()
+                .map(|ty| match ty {
+                    DataType::LargeList(field) => field.data_type().clone(),
+                    _ => unreachable!(),
+                })
+                .collect::<Vec<_>>();
+            unify_struct_nullability(&mut children);
+            for (ty, child) in types.iter_mut().zip(children) {
+                let DataType::LargeList(field) = ty else {
+                    unreachable!()
+                };
+                *ty = DataType::LargeList(Arc::new(field.as_ref().clone().with_data_type(child)));
+            }
+        }
+        DataType::FixedSizeList(_, size)
+            if types
+                .iter()
+                .all(|ty| matches!(ty, DataType::FixedSizeList(_, other) if other == size)) =>
+        {
+            let mut children = types
+                .iter()
+                .map(|ty| match ty {
+                    DataType::FixedSizeList(field, _) => field.data_type().clone(),
+                    _ => unreachable!(),
+                })
+                .collect::<Vec<_>>();
+            unify_struct_nullability(&mut children);
+            for (ty, child) in types.iter_mut().zip(children) {
+                let DataType::FixedSizeList(field, size) = ty else {
+                    unreachable!()
+                };
+                *ty = DataType::FixedSizeList(
+                    Arc::new(field.as_ref().clone().with_data_type(child)),
+                    *size,
+                );
+            }
+        }
+        DataType::Map(_, _) if types.iter().all(|ty| matches!(ty, DataType::Map(_, _))) => {
+            let mut children = types
+                .iter()
+                .map(|ty| match ty {
+                    DataType::Map(field, _) => field.data_type().clone(),
+                    _ => unreachable!(),
+                })
+                .collect::<Vec<_>>();
+            unify_struct_nullability(&mut children);
+            for (ty, child) in types.iter_mut().zip(children) {
+                let DataType::Map(field, sorted) = ty else {
+                    unreachable!()
+                };
+                *ty = DataType::Map(
+                    Arc::new(field.as_ref().clone().with_data_type(child)),
+                    *sorted,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
 impl SparkNullability {
     fn nullable(&self, args: &[FieldRef], original: bool) -> bool {
         let ansi = self.ansi.load(Ordering::Relaxed);
@@ -184,6 +338,12 @@ impl SparkNullability {
                     || positions
                         .iter()
                         .any(|&index| args.get(index).is_some_and(|f| is_string(f.data_type())))
+            }
+            Rule::Elements => {
+                any()
+                    || args
+                        .iter()
+                        .any(|field| list_elements_nullable(field.data_type()))
             }
             Rule::AllArgs => !args.is_empty() && args.iter().all(|field| field.is_nullable()),
             Rule::Branches => match args {
@@ -306,7 +466,13 @@ impl ScalarUDFImpl for SparkNullability {
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
-        self.inner.inner().coerce_types(arg_types)
+        let mut types = self.inner.inner().coerce_types(arg_types)?;
+        if self.rule == Rule::Branches {
+            if let Some(branches) = types.get_mut(1..) {
+                unify_struct_nullability(branches);
+            }
+        }
+        Ok(types)
     }
 
     fn struct_field_mapping(
@@ -373,5 +539,68 @@ mod tests {
         assert!(nullable(true));
         ansi.store(false, Ordering::Relaxed);
         assert!(nullable(false));
+    }
+
+    #[test]
+    fn struct_nullability_is_unified() {
+        use datafusion::arrow::datatypes::Fields;
+        let st = |nullable: bool| {
+            DataType::Struct(Fields::from(vec![Field::new(
+                "a",
+                DataType::Int64,
+                nullable,
+            )]))
+        };
+        let mut types = [st(false), st(true)];
+        unify_struct_nullability(&mut types);
+        assert_eq!(types, [st(true), st(true)]);
+        let mut mixed = [st(false), DataType::Null];
+        unify_struct_nullability(&mut mixed);
+        assert_eq!(mixed, [st(false), DataType::Null]);
+    }
+
+    #[test]
+    fn nested_struct_nullability_is_unified_through_lists_and_maps() {
+        use datafusion::arrow::datatypes::{Field, Fields};
+        let nested = |nullable: bool| {
+            DataType::Struct(Fields::from(vec![Field::new(
+                "outer",
+                DataType::Struct(Fields::from(vec![Field::new(
+                    "inner",
+                    DataType::Int64,
+                    nullable,
+                )])),
+                false,
+            )]))
+        };
+        let mut structs = [nested(false), nested(true)];
+        unify_struct_nullability(&mut structs);
+        assert_eq!(structs, [nested(true), nested(true)]);
+
+        let list = |nullable| DataType::List(Arc::new(Field::new("item", nested(nullable), true)));
+        let mut lists = [list(false), list(true)];
+        unify_struct_nullability(&mut lists);
+        assert_eq!(lists, [list(true), list(true)]);
+    }
+
+    #[test]
+    fn elements_rule_follows_list_element_nullability() {
+        let ansi = Arc::new(AtomicBool::new(true));
+        let flatten = SparkNullability {
+            inner: datafusion::functions_nested::flatten::flatten_udf()
+                .as_ref()
+                .clone(),
+            rule: Rule::Elements,
+            ansi,
+        };
+        let list = |element_nullable: bool| {
+            Arc::new(Field::new(
+                "a",
+                DataType::new_list(DataType::new_list(DataType::Int64, true), element_nullable),
+                false,
+            ))
+        };
+        assert!(!flatten.nullable(&[list(false)], true));
+        assert!(flatten.nullable(&[list(true)], true));
     }
 }

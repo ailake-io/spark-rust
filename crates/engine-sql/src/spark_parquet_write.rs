@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{RecordBatch, UInt64Array};
-use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema};
 use datafusion::dataframe::DataFrame;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::parquet::arrow::ArrowWriter;
@@ -25,6 +25,25 @@ pub(crate) fn partition_of(file: &std::path::Path) -> Option<usize> {
     (digits.len() == 5 && job.ends_with(".parquet"))
         .then(|| digits.parse().ok())
         .flatten()
+}
+
+/// `data_type` without view types at any depth: they land in the Parquet
+/// Arrow-schema hint, and files of one table must merge (Spark's read back
+/// as plain strings).
+pub(crate) fn without_views(data_type: &DataType) -> DataType {
+    let field = |field: &FieldRef| {
+        Arc::new(field.as_ref().clone().with_data_type(without_views(field.data_type())))
+    };
+    match data_type {
+        DataType::Utf8View => DataType::Utf8,
+        DataType::BinaryView => DataType::Binary,
+        DataType::List(item) => DataType::List(field(item)),
+        DataType::LargeList(item) => DataType::LargeList(field(item)),
+        DataType::FixedSizeList(item, size) => DataType::FixedSizeList(field(item), *size),
+        DataType::Map(entries, sorted) => DataType::Map(field(entries), *sorted),
+        DataType::Struct(fields) => DataType::Struct(fields.iter().map(field).collect()),
+        other => other.clone(),
+    }
 }
 
 /// Writes `frame`'s partitions under `dir` with the Parquet `codec`
@@ -109,5 +128,15 @@ mod tests {
             super::partition_of(std::path::Path::new("/x/ab_0.parquet")),
             None
         );
+    }
+
+    #[test]
+    fn views_are_plain_at_any_depth() {
+        use datafusion::arrow::datatypes::{DataType, Field, Fields};
+        let nested = |t| {
+            let item = DataType::Struct(Fields::from(vec![Field::new("k", t, true)]));
+            DataType::List(std::sync::Arc::new(Field::new("element", item, true)))
+        };
+        assert_eq!(super::without_views(&nested(DataType::Utf8View)), nested(DataType::Utf8));
     }
 }

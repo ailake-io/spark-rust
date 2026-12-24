@@ -854,7 +854,7 @@ fn stable_union_names(data_type: &DataType, avro: &serde_json::Value, prefix: &s
 }
 
 /// `data` re-labelled as `target`, which differs only in field names.
-fn retype(data: ArrayData, target: &DataType) -> Result<ArrayData> {
+pub(crate) fn retype(data: ArrayData, target: &DataType) -> Result<ArrayData> {
     let children: Vec<DataType> = match target {
         DataType::Struct(fields) => fields.iter().map(|f| f.data_type().clone()).collect(),
         DataType::List(item) | DataType::LargeList(item) => vec![item.data_type().clone()],
