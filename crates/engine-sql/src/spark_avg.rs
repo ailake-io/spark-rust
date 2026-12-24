@@ -254,6 +254,21 @@ impl DecimalAvgAccumulator {
             coefficient.to_str_radix(10).trim_start_matches('-').len() > usize::from(sum_precision);
     }
 
+    /// Spark's error for an average that does not fit the result type; it
+    /// prints the quotient at Decimal's division scale (MAX_SCALE + 1).
+    fn out_of_range(&self) -> DataFusionError {
+        let (precision, scale) = match self.output_type {
+            DataType::Decimal128(precision, scale) => (precision, scale),
+            _ => (MAX_PRECISION, 0),
+        };
+        let value = (&self.sum / BigDecimal::from(self.count))
+            .with_scale_round(39, RoundingMode::HalfUp)
+            .to_plain_string();
+        DataFusionError::Execution(format!(
+            "[NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION]  {value} cannot be represented as Decimal({precision}, {scale}). If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error, and return NULL instead. SQLSTATE: 22003"
+        ))
+    }
+
     fn null_result(&self) -> Result<ScalarValue> {
         ScalarValue::Null.cast_to(&self.output_type)
     }
@@ -276,9 +291,7 @@ impl Accumulator for DecimalAvgAccumulator {
             return if self.null_on_overflow {
                 self.null_result()
             } else {
-                Err(DataFusionError::Execution(
-                    "decimal avg overflowed Spark's DECIMAL(38) sum".into(),
-                ))
+                Err(self.out_of_range())
             };
         }
         let DataType::Decimal128(precision, scale) = self.output_type else {
@@ -297,9 +310,7 @@ impl Accumulator for DecimalAvgAccumulator {
             return if self.null_on_overflow {
                 self.null_result()
             } else {
-                Err(DataFusionError::Execution(
-                    "decimal avg result overflow".into(),
-                ))
+                Err(self.out_of_range())
             };
         }
         Ok(ScalarValue::Decimal128(Some(value), precision, scale))

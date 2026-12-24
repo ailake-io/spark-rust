@@ -19033,6 +19033,7 @@ impl NativeSession {
             context.register_udf(ScalarUDF::new_from_impl(spark_rand::SparkRand::new(name)));
         }
         context.register_udf(ScalarUDF::new_from_impl(spark_hmac::SparkHmac::new()));
+        context.register_udf(spark_cast_rules::spark_nullable_udf());
         for function in spark_xml::xpath_functions() {
             context.register_udf(ScalarUDF::new_from_impl(function));
         }

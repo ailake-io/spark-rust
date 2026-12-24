@@ -52,6 +52,7 @@ const FUNCTIONS: &[(&str, Rule)] = &[
     // Strings.
     ("regexp_replace", Rule::Strict),
     ("regexp_extract", Rule::Strict),
+    ("regexp_extract_all", Rule::Strict),
     ("regexp_like", Rule::Strict),
     ("regexp_count", Rule::Strict),
     ("regexp_instr", Rule::Strict),

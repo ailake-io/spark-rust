@@ -287,13 +287,20 @@ pub(crate) fn rewrite_like_quantifiers(sql: &str) -> Option<String> {
     if !lower.contains("like") || !["any", "some", "all"].iter().any(|q| lower.contains(q)) {
         return None;
     }
-    struct Expand(bool);
+    // The operand is copied once per pattern, so nested quantified LIKEs
+    // grow geometrically; the expansion stops past this many bytes.
+    const MAX_EXPANSION: usize = 1 << 20;
+    struct Expand(bool, usize);
     impl VisitorMut for Expand {
         type Break = ();
         fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
             let Some(found) = quantified(expr) else {
                 return ControlFlow::Continue(());
             };
+            self.1 += found.expr.to_string().len() * found.patterns.len();
+            if self.1 > MAX_EXPANSION {
+                return ControlFlow::Break(());
+            }
             let like = |pattern: &Expr| {
                 let (negated, expr, pattern) = (
                     found.negated,
@@ -301,12 +308,28 @@ pub(crate) fn rewrite_like_quantifiers(sql: &str) -> Option<String> {
                     Box::new(pattern.clone()),
                 );
                 if found.ilike {
-                    Expr::ILike { negated, any: false, expr, pattern, escape_char: None }
+                    Expr::ILike {
+                        negated,
+                        any: false,
+                        expr,
+                        pattern,
+                        escape_char: None,
+                    }
                 } else {
-                    Expr::Like { negated, any: false, expr, pattern, escape_char: None }
+                    Expr::Like {
+                        negated,
+                        any: false,
+                        expr,
+                        pattern,
+                        escape_char: None,
+                    }
                 }
             };
-            let op = if found.all { BinaryOperator::And } else { BinaryOperator::Or };
+            let op = if found.all {
+                BinaryOperator::And
+            } else {
+                BinaryOperator::Or
+            };
             let mut patterns = found.patterns.iter().copied();
             let first = patterns.next().map(like);
             let chain = patterns.fold(first, |left, pattern| {
@@ -317,15 +340,37 @@ pub(crate) fn rewrite_like_quantifiers(sql: &str) -> Option<String> {
                 })
             });
             if let Some(chain) = chain {
-                *expr = Expr::Nested(Box::new(chain));
+                // Spark's LikeAny/LikeAll are always nullable.
+                *expr = Expr::Function(sqlparser::ast::Function {
+                    name: sqlparser::ast::ObjectName::from(vec![sqlparser::ast::Ident::new(
+                        "spark_nullable",
+                    )]),
+                    uses_odbc_syntax: false,
+                    parameters: sqlparser::ast::FunctionArguments::None,
+                    args: sqlparser::ast::FunctionArguments::List(
+                        sqlparser::ast::FunctionArgumentList {
+                            duplicate_treatment: None,
+                            args: vec![sqlparser::ast::FunctionArg::Unnamed(
+                                sqlparser::ast::FunctionArgExpr::Expr(chain),
+                            )],
+                            clauses: vec![],
+                        },
+                    ),
+                    filter: None,
+                    null_treatment: None,
+                    over: None,
+                    within_group: vec![],
+                });
                 self.0 = true;
             }
             ControlFlow::Continue(())
         }
     }
     let mut statements = crate::spark_names::parse_spark_sql(sql)?;
-    let mut expand = Expand(false);
-    let _ = statements.visit(&mut expand);
+    let mut expand = Expand(false, 0);
+    if statements.visit(&mut expand).is_break() {
+        return None;
+    }
     expand.0.then(|| {
         statements
             .iter()
@@ -343,9 +388,18 @@ mod quantifier_tests {
             "SELECT s LIKE ANY ('a%', NULL), s NOT ILIKE ALL ('a%', 'b%') FROM t WHERE s LIKE SOME ('x')",
         )
         .unwrap();
-        assert!(out.contains("(s LIKE 'a%' OR s LIKE NULL)"), "{out}");
-        assert!(out.contains("(s NOT ILIKE 'a%' AND s NOT ILIKE 'b%')"), "{out}");
-        assert!(out.contains("WHERE (s LIKE 'x')"), "{out}");
+        assert!(out.contains("spark_nullable(s LIKE 'a%' OR s LIKE NULL)"), "{out}");
+        assert!(
+            out.contains("spark_nullable(s NOT ILIKE 'a%' AND s NOT ILIKE 'b%')"),
+            "{out}"
+        );
+        assert!(out.contains("WHERE spark_nullable(s LIKE 'x')"), "{out}");
         assert!(super::rewrite_like_quantifiers("SELECT s LIKE 'a%' FROM t").is_none());
+        // Nested quantified LIKEs stop expanding past the size cap.
+        let mut nested = "s".to_owned();
+        for _ in 0..12 {
+            nested = format!("concat({nested} LIKE ANY ('a', 'b', 'c', 'd'), '')");
+        }
+        assert!(super::rewrite_like_quantifiers(&format!("SELECT {nested}")).is_none());
     }
 }

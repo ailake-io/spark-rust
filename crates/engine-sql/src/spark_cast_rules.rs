@@ -179,7 +179,12 @@ fn rewrite_cast(
                 | DataType::Struct(_)
         ) && !crate::spark_variant::is_variant_type(data_type)
     };
-    if matches!(&inner, Expr::Literal(value, _) if !value.is_null())
+    // Integer literals arrive narrowed, as CAST(Int64(1) AS Int32).
+    let literal = match &inner {
+        Expr::Cast(Cast { expr, .. }) => expr.as_ref(),
+        other => other,
+    };
+    if matches!(literal, Expr::Literal(value, _) if !value.is_null())
         && complex(&target)
         && !complex(&source)
         && source != DataType::Null
@@ -951,16 +956,19 @@ pub(crate) fn mark_nullable_casts(expr: Expr, schema: &DFSchema, under_cast: boo
 
 fn spark_nullable(expr: Expr) -> Expr {
     Expr::ScalarFunction(ScalarFunction::new_udf(
-        std::sync::Arc::new(datafusion::logical_expr::ScalarUDF::new_from_impl(
-            SparkNullable {
-                signature: datafusion::logical_expr::Signature::any(
-                    1,
-                    datafusion::logical_expr::Volatility::Immutable,
-                ),
-            },
-        )),
+        std::sync::Arc::new(spark_nullable_udf()),
         vec![expr],
     ))
+}
+
+/// `spark_nullable(x)`: `x` typed as nullable (also used by SQL rewrites).
+pub(crate) fn spark_nullable_udf() -> datafusion::logical_expr::ScalarUDF {
+    datafusion::logical_expr::ScalarUDF::new_from_impl(SparkNullable {
+        signature: datafusion::logical_expr::Signature::any(
+            1,
+            datafusion::logical_expr::Volatility::Immutable,
+        ),
+    })
 }
 
 /// Pass-through whose result is nullable.

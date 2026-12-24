@@ -184,6 +184,8 @@ impl Builder {
             }
             index += 1;
             match current {
+                // Bounded so a crafted pattern cannot recurse without end.
+                '[' if self.levels.len() > 32 => return Err(()),
                 '[' => self.levels.push((Vec::new(), None)),
                 ']' => {
                     if self.levels.len() < 2 {
@@ -1138,6 +1140,11 @@ mod tests {
     }
 
     #[test]
+    fn deeply_nested_optional_sections_are_refused() {
+        assert!(prepare(&"[".repeat(100_000)).is_err());
+    }
+
+    #[test]
     fn spark_parse_results_and_errors() {
         assert_eq!(ok("20240102", "yyyyMMdd"), "2024-01-02 00:00:00");
         assert_eq!(
@@ -1202,18 +1209,28 @@ mod tests {
         assert_eq!(ok("", ""), "1970-01-01 00:00:00");
         assert_eq!(ok("2024-01-02 +01:00", "yyyy-MM-dd XXX"), "unsupported");
         assert!(ok("x", "yyyy-MM-dd E").contains("DATETIME_PATTERN_RECOGNITION"));
-        assert!(ok("x", "yyyy-MM-dd qqqqq")
-            .contains("ILLEGAL_CHARACTER] Unrecognized datetime pattern: yyyy-MM-dd qqqqq."));
-        assert!(ok("x", "yyyy-MM-dd b")
-            .contains("WITH_SUGGESTION] Unrecognized datetime pattern: 'yyyy-MM-dd b'."));
-        assert!(ok("x", "yyyy-MM-dd 'T")
-            .contains("WITH_SUGGESTION] Unrecognized datetime pattern: 'yyyy-MM-dd \\'T'."));
-        assert!(pattern_error("abc", false)
-            .unwrap()
-            .contains("week-based character: c."));
-        assert!(pattern_error("qqqqq", false)
-            .unwrap()
-            .contains("LENGTH] Unrecognized datetime pattern: qqqqq."));
+        assert!(
+            ok("x", "yyyy-MM-dd qqqqq")
+                .contains("ILLEGAL_CHARACTER] Unrecognized datetime pattern: yyyy-MM-dd qqqqq.")
+        );
+        assert!(
+            ok("x", "yyyy-MM-dd b")
+                .contains("WITH_SUGGESTION] Unrecognized datetime pattern: 'yyyy-MM-dd b'.")
+        );
+        assert!(
+            ok("x", "yyyy-MM-dd 'T")
+                .contains("WITH_SUGGESTION] Unrecognized datetime pattern: 'yyyy-MM-dd \\'T'.")
+        );
+        assert!(
+            pattern_error("abc", false)
+                .unwrap()
+                .contains("week-based character: c.")
+        );
+        assert!(
+            pattern_error("qqqqq", false)
+                .unwrap()
+                .contains("LENGTH] Unrecognized datetime pattern: qqqqq.")
+        );
         assert!(pattern_error("yyyy-MM-dd HH:mm:ss.SSS EEE a", false).is_none());
         let date = |text| spark_string_to_date(text).map(|days| days.to_string());
         assert_eq!(date("2024"), Some("19723".into()));
