@@ -12,11 +12,11 @@ O Rust mantém um limite local de 10 milhões de elementos para materializar amo
 
 ## `getStorageLevel`, `cache` e `unpersist`
 
-No Spark, `getStorageLevel` retorna `None` inicialmente e depois de `unpersist`; retorna `Memory Serialized 1x Replicated` após `cache()`/`persist()`, antes e depois de uma ação. O teste Rust confirma os estados equivalentes `None` e `MemoryOnly`.
+No Spark, `getStorageLevel` retorna `None` inicialmente e depois de `unpersist`; retorna `Memory Serialized 1x Replicated` após `cache()`/`persist()`, antes e depois de uma ação. O teste Rust confirma os estados `None` e `MemoryOnly` e agora também implementa `DiskOnly` por meio de `persist_disk()`; os detalhes dessa API local e o oracle `StorageLevel.DISK_ONLY` estão em [rdd-persist-disk-2026-12-24.md](rdd-persist-disk-2026-12-24.md).
 
 O diferencial encontrou um gap no motor: o cache só alterava o wrapper retornado e não os aliases do mesmo RDD. Agora metadata e partições materializadas são compartilhadas entre aliases. Um teste confirma que coletar pelo alias de origem preenche o cache, coletar pelo retorno de `cache()` não repete a lineage e `unpersist()` por qualquer alias limpa o cache compartilhado.
 
-O motor local ainda não implementa níveis configuráveis de disco, memória e disco, off-heap, replicação nem block manager distribuído. A equivalência validada cobre o nível de memória local.
+O motor local tem uma API aditiva para cache local em disco, mas ainda não implementa `MEMORY_AND_DISK`, off-heap, replicação nem block manager distribuído. `RddStorageLevel` não representa todos os flags de `StorageLevel` do Spark. A equivalência do cache em memória continua restrita a esse runtime local.
 
 ## `cartesian`
 
@@ -32,7 +32,7 @@ O código Rust já escreve um arquivo por partição, inclusive vazias; a anota�
 
 ## Verificação
 
-- Testes focados: 12 passaram (`cache`, `cartesian`, `getStorageLevel`, `saveAsTextFile`, `takeSample`).
+- Testes focados anteriores: 12 passaram (`cache`, `cartesian`, `getStorageLevel`, `saveAsTextFile`, `takeSample`). O novo `native_rdd_persist_disk_compat` passou 1/1.
 - Suíte completa: `cargo test --offline -j 2 -p engine-rdd` terminou sem falhas.
 - Formatação: `cargo fmt -p engine-rdd -- --check` passou.
 - Fixtures Spark: `crates/engine-rdd/tests/reference/Rdd{TakeSample,StorageLevel,CartesianAccum,SaveTextAccum}Reference.py`.

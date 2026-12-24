@@ -13,9 +13,9 @@ use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -184,9 +184,11 @@ impl SparkFloat for f64 {
 
 /// Níveis de armazenamento disponíveis no executor local Rust.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
 pub enum RddStorageLevel {
-    None,
-    MemoryOnly,
+    None = 0,
+    MemoryOnly = 1,
+    DiskOnly = 2,
 }
 
 /// Codifica um Writable Hadoop padrão sem carregar classes Java.
@@ -310,6 +312,7 @@ pub struct BoundedDouble {
 }
 
 static NEXT_RDD_ID: AtomicU64 = AtomicU64::new(0);
+static NEXT_DISK_CACHE_ID: AtomicU64 = AtomicU64::new(0);
 static CHECKPOINT_DIRECTORY: OnceLock<Mutex<Option<std::path::PathBuf>>> = OnceLock::new();
 
 struct RddMetadata {
@@ -317,11 +320,69 @@ struct RddMetadata {
     name: Arc<Mutex<Option<String>>>,
     partitioner: Option<Arc<dyn Any + Send + Sync>>,
     persisted: Arc<AtomicBool>,
+    storage_level: Arc<AtomicU8>,
     cached_partitions: Arc<Mutex<Option<Arc<dyn Any + Send + Sync>>>>,
     lineage_parents: Vec<RddLineageParent>,
     locally_checkpointed: Arc<AtomicBool>,
     checkpointed: Arc<AtomicBool>,
     checkpoint_file: Arc<Mutex<Option<String>>>,
+}
+
+enum RddCache<T> {
+    Memory(Vec<Mutex<Option<Vec<T>>>>),
+    Disk(DiskRddCache<T>),
+}
+
+struct DiskRddCache<T> {
+    directory: PathBuf,
+    materialized: Vec<Mutex<bool>>,
+    read_partition: Arc<dyn Fn(&Path) -> Result<Vec<T>, RddError> + Send + Sync>,
+    write_partition: Arc<dyn Fn(&Path, &[T]) -> Result<(), RddError> + Send + Sync>,
+    _type_marker: std::marker::PhantomData<fn() -> T>,
+}
+
+impl<T> DiskRddCache<T> {
+    fn new(
+        directory: PathBuf,
+        partition_count: usize,
+        read_partition: Arc<dyn Fn(&Path) -> Result<Vec<T>, RddError> + Send + Sync>,
+        write_partition: Arc<dyn Fn(&Path, &[T]) -> Result<(), RddError> + Send + Sync>,
+    ) -> Self {
+        Self {
+            directory,
+            materialized: (0..partition_count).map(|_| Mutex::new(false)).collect(),
+            read_partition,
+            write_partition,
+            _type_marker: std::marker::PhantomData,
+        }
+    }
+
+    fn partition_path(&self, partition: usize) -> PathBuf {
+        self.directory.join(format!("part-{partition:020}.bin"))
+    }
+
+    fn read_partition(&self, partition: usize) -> Result<Vec<T>, RddError> {
+        (self.read_partition)(&self.partition_path(partition))
+    }
+
+    fn write_partition(&self, partition: usize, values: &[T]) -> Result<(), RddError> {
+        let path = self.partition_path(partition);
+        (self.write_partition)(&path, values)
+    }
+
+    fn clear(&self) -> Result<(), RddError> {
+        match std::fs::remove_dir_all(&self.directory) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(RddError::Io(error.to_string())),
+        }
+    }
+}
+
+impl<T> Drop for DiskRddCache<T> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
 }
 
 #[derive(Clone)]
@@ -651,6 +712,7 @@ impl RddMetadata {
             name: Arc::new(Mutex::new(None)),
             partitioner: None,
             persisted: Arc::new(AtomicBool::new(false)),
+            storage_level: Arc::new(AtomicU8::new(RddStorageLevel::None as u8)),
             cached_partitions: Arc::new(Mutex::new(None)),
             lineage_parents,
             locally_checkpointed: Arc::new(AtomicBool::new(false)),
@@ -665,6 +727,7 @@ impl RddMetadata {
             name: Arc::clone(&self.name),
             partitioner: self.partitioner.clone(),
             persisted: Arc::clone(&self.persisted),
+            storage_level: Arc::clone(&self.storage_level),
             cached_partitions: Arc::clone(&self.cached_partitions),
             lineage_parents: self.lineage_parents.clone(),
             locally_checkpointed: Arc::clone(&self.locally_checkpointed),
@@ -679,6 +742,7 @@ impl RddMetadata {
             name: Arc::clone(&self.name),
             partitioner: self.partitioner.clone(),
             persisted: Arc::new(AtomicBool::new(true)),
+            storage_level: Arc::new(AtomicU8::new(RddStorageLevel::MemoryOnly as u8)),
             cached_partitions: Arc::new(Mutex::new(None)),
             lineage_parents: self.lineage_parents.clone(),
             locally_checkpointed: Arc::new(AtomicBool::new(true)),
@@ -693,6 +757,7 @@ impl RddMetadata {
             name: Arc::clone(&self.name),
             partitioner: self.partitioner.clone(),
             persisted: Arc::new(AtomicBool::new(false)),
+            storage_level: Arc::new(AtomicU8::new(RddStorageLevel::None as u8)),
             cached_partitions: Arc::new(Mutex::new(None)),
             lineage_parents: self.lineage_parents.clone(),
             locally_checkpointed: Arc::new(AtomicBool::new(false)),
@@ -1182,15 +1247,18 @@ where
     /// uma vez por partição e sob demanda.
     pub fn cache(&self) -> Self {
         let metadata = self.metadata.cached();
-        let partitions = Arc::new(
-            (0..self.partition_count)
-                .map(|_| Mutex::<Option<Vec<T>>>::new(None))
-                .collect::<Vec<_>>(),
-        );
         if let Ok(mut cached_partitions) = metadata.cached_partitions.lock() {
             if cached_partitions.is_none() {
+                let partitions = Arc::new(RddCache::Memory(
+                    (0..self.partition_count)
+                        .map(|_| Mutex::<Option<Vec<T>>>::new(None))
+                        .collect::<Vec<_>>(),
+                ));
                 let erased: Arc<dyn Any + Send + Sync> = partitions;
                 *cached_partitions = Some(erased);
+                metadata
+                    .storage_level
+                    .store(RddStorageLevel::MemoryOnly as u8, Ordering::Release);
             }
         }
         metadata.persisted.store(true, Ordering::Release);
@@ -1207,12 +1275,53 @@ where
         self.cache()
     }
 
+    /// Persiste cada partição lazily em um arquivo local serializado.
+    ///
+    /// O cache não usa Hadoop nem replica dados entre processos. Tipos do RDD
+    /// precisam implementar serde para o formato interno bincode.
+    pub fn persist_disk(&self) -> Result<Self, RddError>
+    where
+        T: Serialize + DeserializeOwned,
+    {
+        let metadata = self.metadata.cached();
+        let mut cached_partitions = metadata
+            .cached_partitions
+            .lock()
+            .map_err(|_| RddError::CachePoisoned)?;
+        if cached_partitions.is_none() {
+            let directory = new_disk_cache_directory(self.id())?;
+            let read_partition: Arc<dyn Fn(&Path) -> Result<Vec<T>, RddError> + Send + Sync> =
+                Arc::new(read_disk_cache_partition::<T>);
+            let write_partition: Arc<dyn Fn(&Path, &[T]) -> Result<(), RddError> + Send + Sync> =
+                Arc::new(write_disk_cache_partition::<T>);
+            let disk_cache = Arc::new(RddCache::Disk(DiskRddCache::new(
+                directory,
+                self.partition_count,
+                read_partition,
+                write_partition,
+            )));
+            let erased: Arc<dyn Any + Send + Sync> = disk_cache;
+            *cached_partitions = Some(erased);
+            metadata
+                .storage_level
+                .store(RddStorageLevel::DiskOnly as u8, Ordering::Release);
+        }
+        metadata.persisted.store(true, Ordering::Release);
+        drop(cached_partitions);
+        Ok(Self {
+            partition_count: self.partition_count,
+            compute: Arc::clone(&self.compute),
+            cache_clear: None,
+            metadata,
+        })
+    }
+
     /// Nível de armazenamento ativo nesta instância local do RDD.
     pub fn get_storage_level(&self) -> RddStorageLevel {
-        if self.metadata.persisted.load(Ordering::Acquire) {
-            RddStorageLevel::MemoryOnly
-        } else {
-            RddStorageLevel::None
+        match self.metadata.storage_level.load(Ordering::Acquire) {
+            value if value == RddStorageLevel::MemoryOnly as u8 => RddStorageLevel::MemoryOnly,
+            value if value == RddStorageLevel::DiskOnly as u8 => RddStorageLevel::DiskOnly,
+            _ => RddStorageLevel::None,
         }
     }
 
@@ -1246,6 +1355,9 @@ where
             cache_clear: Some(Arc::new(move || {
                 *clear_snapshot.lock().map_err(|_| RddError::CachePoisoned)? = None;
                 clear_metadata.persisted.store(false, Ordering::Release);
+                clear_metadata
+                    .storage_level
+                    .store(RddStorageLevel::None as u8, Ordering::Release);
                 Ok(())
             })),
             metadata,
@@ -1363,6 +1475,9 @@ where
             clear()?;
         }
         self.metadata.persisted.store(false, Ordering::Release);
+        self.metadata
+            .storage_level
+            .store(RddStorageLevel::None as u8, Ordering::Release);
         let cached_partitions = self
             .metadata
             .cached_partitions
@@ -1370,11 +1485,16 @@ where
             .map_err(|_| RddError::CachePoisoned)?
             .take();
         if let Some(cached_partitions) = cached_partitions {
-            let partitions = cached_partitions
-                .downcast::<Vec<Mutex<Option<Vec<T>>>>>()
+            let cache = cached_partitions
+                .downcast::<RddCache<T>>()
                 .map_err(|_| RddError::CachePoisoned)?;
-            for slot in partitions.iter() {
-                *slot.lock().map_err(|_| RddError::CachePoisoned)? = None;
+            match cache.as_ref() {
+                RddCache::Memory(partitions) => {
+                    for slot in partitions {
+                        *slot.lock().map_err(|_| RddError::CachePoisoned)? = None;
+                    }
+                }
+                RddCache::Disk(disk) => disk.clear()?,
             }
         }
         Ok(())
@@ -2886,21 +3006,41 @@ where
                 .map_err(|_| RddError::CachePoisoned)?
                 .clone();
             if let Some(cached_partitions) = cached_partitions {
-                let partitions = cached_partitions
-                    .downcast::<Vec<Mutex<Option<Vec<T>>>>>()
+                let cache = cached_partitions
+                    .downcast::<RddCache<T>>()
                     .map_err(|_| RddError::CachePoisoned)?;
-                let slot = partitions
-                    .get(partition)
-                    .ok_or(RddError::PartitionOutOfBounds(partition))?;
-                let mut cached = slot.lock().map_err(|_| RddError::CachePoisoned)?;
-                if let Some(values) = cached.as_ref() {
-                    return Ok(values.clone());
+                match cache.as_ref() {
+                    RddCache::Memory(partitions) => {
+                        let slot = partitions
+                            .get(partition)
+                            .ok_or(RddError::PartitionOutOfBounds(partition))?;
+                        let mut cached = slot.lock().map_err(|_| RddError::CachePoisoned)?;
+                        if let Some(values) = cached.as_ref() {
+                            return Ok(values.clone());
+                        }
+                        let values = (self.compute)(partition)?;
+                        if self.metadata.persisted.load(Ordering::Acquire) {
+                            *cached = Some(values.clone());
+                        }
+                        return Ok(values);
+                    }
+                    RddCache::Disk(disk) => {
+                        let slot = disk
+                            .materialized
+                            .get(partition)
+                            .ok_or(RddError::PartitionOutOfBounds(partition))?;
+                        let mut materialized = slot.lock().map_err(|_| RddError::CachePoisoned)?;
+                        if *materialized {
+                            return disk.read_partition(partition);
+                        }
+                        let values = (self.compute)(partition)?;
+                        if self.metadata.persisted.load(Ordering::Acquire) {
+                            disk.write_partition(partition, &values)?;
+                            *materialized = true;
+                        }
+                        return Ok(values);
+                    }
                 }
-                let values = (self.compute)(partition)?;
-                if self.metadata.persisted.load(Ordering::Acquire) {
-                    *cached = Some(values.clone());
-                }
-                return Ok(values);
             }
         }
         (self.compute)(partition)
@@ -2909,6 +3049,61 @@ where
 
 fn checkpoint_partition_path(path: &Path, partition: usize) -> std::path::PathBuf {
     path.join(format!("part-{partition:05}.bin"))
+}
+
+fn new_disk_cache_directory(rdd_id: u64) -> Result<PathBuf, RddError> {
+    let root = std::env::temp_dir();
+    for _ in 0..32 {
+        let cache_id = NEXT_DISK_CACHE_ID.fetch_add(1, Ordering::Relaxed);
+        let directory = root.join(format!(
+            "spark-rust-rdd-disk-cache-{}-{rdd_id}-{cache_id}",
+            std::process::id()
+        ));
+        match std::fs::create_dir(&directory) {
+            Ok(()) => return Ok(directory),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(RddError::Io(error.to_string())),
+        }
+    }
+    Err(RddError::Io(
+        "could not allocate a unique local RDD disk-cache directory".into(),
+    ))
+}
+
+fn read_disk_cache_partition<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>, RddError> {
+    let file = std::fs::File::open(path).map_err(|error| RddError::Io(error.to_string()))?;
+    let mut reader = BufReader::new(file);
+    let mut header = [0_u8; 7];
+    reader
+        .read_exact(&mut header)
+        .map_err(|_| RddError::DiskCacheDataUnavailable)?;
+    if &header != b"SRDDCA\x01" {
+        return Err(RddError::DiskCacheDataUnavailable);
+    }
+    bincode::deserialize_from(reader)
+        .map_err(|error| RddError::DiskCacheSerialization(error.to_string()))
+}
+
+fn write_disk_cache_partition<T: Serialize>(path: &Path, values: &[T]) -> Result<(), RddError> {
+    let temporary = path.with_extension("tmp");
+    let result = (|| {
+        let file =
+            std::fs::File::create(&temporary).map_err(|error| RddError::Io(error.to_string()))?;
+        let mut writer = BufWriter::new(file);
+        writer
+            .write_all(b"SRDDCA\x01")
+            .map_err(|error| RddError::Io(error.to_string()))?;
+        bincode::serialize_into(&mut writer, values)
+            .map_err(|error| RddError::DiskCacheSerialization(error.to_string()))?;
+        writer
+            .flush()
+            .map_err(|error| RddError::Io(error.to_string()))?;
+        std::fs::rename(&temporary, path).map_err(|error| RddError::Io(error.to_string()))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
 }
 
 fn read_checkpoint_partition<T: DeserializeOwned>(
@@ -6233,6 +6428,8 @@ pub enum RddError {
     NumericOverflow,
     SampleSizeOverflow,
     CachePoisoned,
+    DiskCacheDataUnavailable,
+    DiskCacheSerialization(String),
     CheckpointDataUnavailable,
     CheckpointDirectoryNotConfigured,
     CheckpointSerialization(String),
@@ -6300,6 +6497,15 @@ impl fmt::Display for RddError {
                 "RDD sample size overflowed the local address space"
             ),
             Self::CachePoisoned => write!(formatter, "RDD cache lock was poisoned"),
+            Self::DiskCacheDataUnavailable => {
+                write!(
+                    formatter,
+                    "persisted RDD partition is unavailable or corrupt"
+                )
+            }
+            Self::DiskCacheSerialization(message) => {
+                write!(formatter, "RDD disk-cache serialization failed: {message}")
+            }
             Self::CheckpointDataUnavailable => {
                 write!(formatter, "checkpoint data is unavailable or corrupt")
             }
