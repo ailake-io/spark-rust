@@ -315,9 +315,16 @@ struct RddMetadata {
     name: Arc<Mutex<Option<String>>>,
     persisted: Arc<AtomicBool>,
     cached_partitions: Arc<Mutex<Option<Arc<dyn Any + Send + Sync>>>>,
+    lineage_parents: Vec<RddLineageParent>,
     locally_checkpointed: Arc<AtomicBool>,
     checkpointed: Arc<AtomicBool>,
     checkpoint_file: Arc<Mutex<Option<String>>>,
+}
+
+#[derive(Clone)]
+struct RddLineageParent {
+    metadata: Arc<RddMetadata>,
+    partition_count: usize,
 }
 
 /// Entrada local para uma etapa RDD que exige que todas as partições executem
@@ -569,7 +576,7 @@ where
         Rdd {
             partition_count: parent.partition_count,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived(&parent),
             compute: Arc::new(move |partition| {
                 let partitions = result_for_compute
                     .get_or_init(|| {
@@ -587,11 +594,32 @@ where
 
 impl RddMetadata {
     fn new() -> Arc<Self> {
+        Self::with_lineage_parents(Vec::new())
+    }
+
+    fn derived<T>(parent: &Rdd<T>) -> Arc<Self> {
+        Self::derived_from(vec![(Arc::clone(&parent.metadata), parent.partition_count)])
+    }
+
+    fn derived_from(parents: Vec<(Arc<Self>, usize)>) -> Arc<Self> {
+        Self::with_lineage_parents(
+            parents
+                .into_iter()
+                .map(|(metadata, partition_count)| RddLineageParent {
+                    metadata,
+                    partition_count,
+                })
+                .collect(),
+        )
+    }
+
+    fn with_lineage_parents(lineage_parents: Vec<RddLineageParent>) -> Arc<Self> {
         Arc::new(Self {
             id: NEXT_RDD_ID.fetch_add(1, Ordering::Relaxed),
             name: Arc::new(Mutex::new(None)),
             persisted: Arc::new(AtomicBool::new(false)),
             cached_partitions: Arc::new(Mutex::new(None)),
+            lineage_parents,
             locally_checkpointed: Arc::new(AtomicBool::new(false)),
             checkpointed: Arc::new(AtomicBool::new(false)),
             checkpoint_file: Arc::new(Mutex::new(None)),
@@ -604,6 +632,7 @@ impl RddMetadata {
             name: Arc::clone(&self.name),
             persisted: Arc::clone(&self.persisted),
             cached_partitions: Arc::clone(&self.cached_partitions),
+            lineage_parents: self.lineage_parents.clone(),
             locally_checkpointed: Arc::clone(&self.locally_checkpointed),
             checkpointed: Arc::clone(&self.checkpointed),
             checkpoint_file: Arc::clone(&self.checkpoint_file),
@@ -616,6 +645,7 @@ impl RddMetadata {
             name: Arc::clone(&self.name),
             persisted: Arc::new(AtomicBool::new(true)),
             cached_partitions: Arc::new(Mutex::new(None)),
+            lineage_parents: self.lineage_parents.clone(),
             locally_checkpointed: Arc::new(AtomicBool::new(true)),
             checkpointed: Arc::new(AtomicBool::new(true)),
             checkpoint_file: Arc::new(Mutex::new(None)),
@@ -628,11 +658,44 @@ impl RddMetadata {
             name: Arc::clone(&self.name),
             persisted: Arc::new(AtomicBool::new(false)),
             cached_partitions: Arc::new(Mutex::new(None)),
+            lineage_parents: self.lineage_parents.clone(),
             locally_checkpointed: Arc::new(AtomicBool::new(false)),
             checkpointed: Arc::new(AtomicBool::new(true)),
             checkpoint_file: Arc::new(Mutex::new(Some(path))),
         })
     }
+}
+
+fn append_rdd_debug_lineage(
+    metadata: &RddMetadata,
+    partition_count: usize,
+    depth: usize,
+    output: &mut String,
+) -> Result<(), RddError> {
+    let name = metadata
+        .name
+        .lock()
+        .map_err(|_| RddError::CachePoisoned)?
+        .clone()
+        .unwrap_or_else(|| "RDD".to_owned());
+    if depth == 0 {
+        output.push_str(&format!(
+            "({}): {} [{} partitions]",
+            metadata.id, name, partition_count
+        ));
+    } else {
+        output.push_str(&format!(
+            "\n{}|  ({}): {} [{} partitions]",
+            "   ".repeat(depth - 1),
+            metadata.id,
+            name,
+            partition_count
+        ));
+    }
+    for parent in &metadata.lineage_parents {
+        append_rdd_debug_lineage(&parent.metadata, parent.partition_count, depth + 1, output)?;
+    }
+    Ok(())
 }
 
 /// Define o diretório local usado por [`Rdd::checkpoint`].
@@ -818,13 +881,9 @@ where
 
     /// Representação textual da identidade e da quantidade de partições local.
     pub fn to_debug_string(&self) -> Result<String, RddError> {
-        let name = self.name()?.unwrap_or_else(|| "RDD".to_owned());
-        Ok(format!(
-            "({}): {} [{} partitions]",
-            self.id(),
-            name,
-            self.partition_count
-        ))
+        let mut output = String::new();
+        append_rdd_debug_lineage(&self.metadata, self.partition_count, 0, &mut output)?;
+        Ok(output)
     }
 
     pub fn num_partitions(&self) -> usize {
@@ -846,7 +905,7 @@ where
         Rdd {
             partition_count: self.partition_count,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived(&parent),
             compute: Arc::new(move |partition| Ok(vec![parent.compute_partition(partition)?])),
         }
     }
@@ -858,7 +917,7 @@ where
         Rdd {
             partition_count: self.partition_count,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived(&parent),
             compute: Arc::new(move |partition| {
                 let partition_id = partition as i64;
                 parent
@@ -898,7 +957,7 @@ where
         Ok(Self {
             partition_count: self.partition_count,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived(&parent),
             compute: Arc::new(move |partition| {
                 let partition_seed = seed.wrapping_add(partition as i64);
                 let mut rng = SparkXorShiftRandom::new(partition_seed);
@@ -968,7 +1027,7 @@ where
         Self {
             partition_count: self.partition_count,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived(&parent),
             compute: Arc::new(move |partition| {
                 let partition_seed = seed.wrapping_add(partition as i64);
                 let mut rng = SparkXorShiftRandom::new(partition_seed);
@@ -1016,7 +1075,7 @@ where
         Ok(Rdd {
             partition_count,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived(&parent),
             compute: Arc::new(move |requested| {
                 let mut cache = materialized.lock().map_err(|_| RddError::CachePoisoned)?;
                 if cache.is_none() {
@@ -1375,7 +1434,7 @@ where
         Rdd {
             partition_count: self.partition_count,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived(&parent),
             compute: Arc::new(move |partition| {
                 Ok(parent
                     .compute_partition(partition)?
@@ -1395,7 +1454,7 @@ where
         Self {
             partition_count: self.partition_count,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived(&parent),
             compute: Arc::new(move |partition| {
                 Ok(parent
                     .compute_partition(partition)?
@@ -1418,7 +1477,7 @@ where
         Rdd {
             partition_count: self.partition_count,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived(&parent),
             compute: Arc::new(move |partition| {
                 Ok(parent
                     .compute_partition(partition)?
@@ -1439,7 +1498,7 @@ where
         Rdd {
             partition_count: self.partition_count,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived(&parent),
             compute: Arc::new(move |partition| Ok(function(parent.compute_partition(partition)?))),
         }
     }
@@ -1454,7 +1513,7 @@ where
         Rdd {
             partition_count: self.partition_count,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived(&parent),
             compute: Arc::new(move |partition| {
                 Ok(function(partition, parent.compute_partition(partition)?))
             }),
@@ -1480,7 +1539,10 @@ where
         Self {
             partition_count,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived_from(vec![
+                (Arc::clone(&left.metadata), left.partition_count),
+                (Arc::clone(&right.metadata), right.partition_count),
+            ]),
             compute: Arc::new(move |partition| {
                 if partition < left_partitions {
                     left.compute_partition(partition)
@@ -1508,7 +1570,10 @@ where
         Ok(Rdd {
             partition_count: self.partition_count,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived_from(vec![
+                (Arc::clone(&left.metadata), left.partition_count),
+                (Arc::clone(&right.metadata), right.partition_count),
+            ]),
             compute: Arc::new(move |partition| {
                 let left_values = left.compute_partition(partition)?;
                 let right_values = right.compute_partition(partition)?;
@@ -1549,7 +1614,10 @@ where
         Ok(Rdd {
             partition_count: self.partition_count,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived_from(vec![
+                (Arc::clone(&left.metadata), left.partition_count),
+                (Arc::clone(&right.metadata), right.partition_count),
+            ]),
             compute: Arc::new(move |partition| {
                 let left_values = left.compute_partition(partition)?.into_iter();
                 let right_values = right.compute_partition(partition)?.into_iter();
@@ -1579,7 +1647,10 @@ where
         Ok(Rdd {
             partition_count,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived_from(vec![
+                (Arc::clone(&left.metadata), left.partition_count),
+                (Arc::clone(&right.metadata), right.partition_count),
+            ]),
             compute: Arc::new(move |requested| {
                 let left_partition = requested / right_partitions;
                 let right_partition = requested % right_partitions;
@@ -1613,7 +1684,7 @@ where
         Ok(Self {
             partition_count: partitions,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived(&parent),
             compute: Arc::new(move |requested| {
                 let mut cache = materialized.lock().map_err(|_| RddError::CachePoisoned)?;
                 if cache.is_none() {
@@ -1656,7 +1727,7 @@ where
         Ok(Self {
             partition_count: output_partitions,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived(&parent),
             compute: Arc::new(move |requested| {
                 let (start, end) =
                     partition_range(parent.partition_count, requested, output_partitions);
@@ -1794,7 +1865,7 @@ where
         let pickle_rdd = Rdd {
             partition_count: self.partition_count,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived(&parent),
             compute: Arc::new(move |partition| {
                 let values = parent.compute_partition(partition)?;
                 let batches = Self::pickle_batches(&values, batch_size)?;
@@ -1839,7 +1910,7 @@ where
         Rdd {
             partition_count: self.partition_count,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived(&parent),
             compute: Arc::new(move |partition| {
                 let input = parent.compute_partition(partition)?;
                 #[cfg(windows)]
@@ -2448,7 +2519,7 @@ where
         Ok(Rdd {
             partition_count: self.partition_count,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived(&parent),
             compute: Arc::new(move |requested| {
                 if requested >= parent.partition_count {
                     return Err(RddError::PartitionOutOfBounds(requested));
@@ -2613,7 +2684,7 @@ where
         Ok(Self {
             partition_count,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived(&parent),
             compute: Arc::new(move |requested| {
                 let mut cache = materialized.lock().map_err(|_| RddError::CachePoisoned)?;
                 if cache.is_none() {
@@ -2665,7 +2736,10 @@ where
         Self {
             partition_count,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived_from(vec![
+                (Arc::clone(&left.metadata), left.partition_count),
+                (Arc::clone(&right.metadata), right.partition_count),
+            ]),
             compute: Arc::new(move |requested| {
                 let mut cache = materialized.lock().map_err(|_| RddError::CachePoisoned)?;
                 if cache.is_none() {
@@ -2711,7 +2785,10 @@ where
         Self {
             partition_count,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived_from(vec![
+                (Arc::clone(&left.metadata), left.partition_count),
+                (Arc::clone(&right.metadata), right.partition_count),
+            ]),
             compute: Arc::new(move |requested| {
                 let mut right_values = HashSet::new();
                 for partition in 0..right.partition_count {
@@ -2887,7 +2964,7 @@ where
         Ok(Self {
             partition_count: self.partition_count,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived(&parent),
             compute: Arc::new(move |partition| {
                 let mut rng = SparkXorShiftRandom::new(seed.wrapping_add(partition as i64));
                 let mut poisson_rngs = HashMap::<u64, CommonsMathPoisson>::new();
@@ -2948,7 +3025,7 @@ where
         Ok(Self {
             partition_count: self.partition_count,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived(&parent),
             compute: Arc::new(move |requested| {
                 let mut cache = materialized.lock().map_err(|_| RddError::CachePoisoned)?;
                 if cache.is_none() {
@@ -2989,7 +3066,7 @@ where
         Ok(Self {
             partition_count: partitions,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived(&parent),
             compute: Arc::new(move |requested| {
                 let mut output = Vec::new();
                 for partition in 0..parent.partition_count {
@@ -3035,7 +3112,7 @@ where
         Ok(Self {
             partition_count: partitions,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived(&parent),
             compute: Arc::new(move |requested| {
                 let mut output = Vec::new();
                 for partition in 0..parent.partition_count {
@@ -3069,7 +3146,10 @@ where
         Self {
             partition_count: partitions,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived_from(vec![
+                (Arc::clone(&left.metadata), left.partition_count),
+                (Arc::clone(&right.metadata), right.partition_count),
+            ]),
             compute: Arc::new(move |requested| {
                 let mut excluded = HashSet::new();
                 for partition in 0..right.partition_count {
@@ -3320,7 +3400,7 @@ where
         Rdd {
             partition_count: output_partitions,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived(&parent),
             compute: Arc::new(move |requested| {
                 let mut cache = materialized.lock().map_err(|_| RddError::CachePoisoned)?;
                 if cache.is_none() {
@@ -3551,7 +3631,15 @@ where
         Rdd {
             partition_count: output_partitions,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived_from(
+                std::iter::once((Arc::clone(&left.metadata), left.partition_count))
+                    .chain(
+                        others
+                            .iter()
+                            .map(|other| (Arc::clone(&other.metadata), other.partition_count)),
+                    )
+                    .collect(),
+            ),
             compute: Arc::new(move |requested| {
                 let mut positions = HashMap::<K, usize>::new();
                 let mut grouped = Vec::<(K, (Vec<V>, Vec<Vec<W>>))>::new();
@@ -3626,7 +3714,10 @@ where
         Ok(Rdd {
             partition_count: output_partitions,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived_from(vec![
+                (Arc::clone(&left.metadata), left.partition_count),
+                (Arc::clone(&right.metadata), right.partition_count),
+            ]),
             compute: Arc::new(move |requested| {
                 let mut positions = std::collections::HashMap::<K, usize>::new();
                 let mut grouped = Vec::<(K, (Vec<V>, Vec<W>))>::new();
@@ -3763,7 +3854,10 @@ where
         Ok(Rdd {
             partition_count,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived_from(vec![
+                (Arc::clone(&left.metadata), left.partition_count),
+                (Arc::clone(&right.metadata), right.partition_count),
+            ]),
             compute: Arc::new(move |requested| {
                 let mut right_by_key = std::collections::HashMap::<K, Vec<W>>::new();
                 for partition in 0..right.partition_count {
@@ -3858,7 +3952,10 @@ where
         Ok(Rdd {
             partition_count,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived_from(vec![
+                (Arc::clone(&left.metadata), left.partition_count),
+                (Arc::clone(&right.metadata), right.partition_count),
+            ]),
             compute: Arc::new(move |requested| {
                 let mut cache = materialized.lock().map_err(|_| RddError::CachePoisoned)?;
                 if cache.is_none() {
@@ -4072,7 +4169,7 @@ where
         Ok(Self {
             partition_count: partitions,
             cache_clear: None,
-            metadata: RddMetadata::new(),
+            metadata: RddMetadata::derived(&parent),
             compute: Arc::new(move |requested| {
                 if requested >= partitions {
                     return Err(RddError::PartitionOutOfBounds(requested));
@@ -4189,7 +4286,7 @@ where
     Ok(Rdd {
         partition_count: partitions,
         cache_clear: None,
-        metadata: RddMetadata::new(),
+        metadata: RddMetadata::derived(&parent),
         compute: Arc::new(move |requested| {
             if requested >= partitions {
                 return Err(RddError::PartitionOutOfBounds(requested));
