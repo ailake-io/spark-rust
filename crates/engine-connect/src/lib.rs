@@ -12333,6 +12333,7 @@ impl ConnectSession {
                                         ))
                                     })?,
                                     expression,
+                                    self.sql.get_spark_config("spark.sql.session.timeZone"),
                                 ));
                             }
                             _ => expressions.push(spark_named(
@@ -12343,6 +12344,7 @@ impl ConnectSession {
                                     &input_schema,
                                 )?,
                                 expression,
+                                self.sql.get_spark_config("spark.sql.session.timeZone"),
                             )),
                         }
                     }
@@ -13462,7 +13464,13 @@ impl ConnectSession {
                         .iter()
                         .map(|expression| {
                             connect_expression(expression, &self.sql)
-                                .map(|value| spark_named(value, expression))
+                                .map(|value| {
+                                    spark_named(
+                                        value,
+                                        expression,
+                                        self.sql.get_spark_config("spark.sql.session.timeZone"),
+                                    )
+                                })
                         })
                         .collect::<Result<Vec<_>, _>>()?;
                     let aggregates = aggregate
@@ -13470,7 +13478,13 @@ impl ConnectSession {
                         .iter()
                         .map(|expression| {
                             connect_expression(expression, &self.sql)
-                                .map(|value| spark_named(value, expression))
+                                .map(|value| {
+                                    spark_named(
+                                        value,
+                                        expression,
+                                        self.sql.get_spark_config("spark.sql.session.timeZone"),
+                                    )
+                                })
                         })
                         .collect::<Result<Vec<_>, _>>()?;
                     let named = unique_output_names(groups.into_iter().chain(aggregates).collect(), query.schema());
@@ -16726,7 +16740,13 @@ fn check_nondeterministic_aggregates(expressions: &[proto::Expression]) -> Resul
     expressions.iter().try_for_each(find)
 }
 
-fn spark_named(value: Expr, expression: &proto::Expression) -> Expr {
+thread_local! {
+    /// The session time zone `spark_named` writes TIMESTAMP literals in.
+    static NAME_TIME_ZONE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn spark_named(value: Expr, expression: &proto::Expression, time_zone: Option<String>) -> Expr {
     // A SQL string without an `AS` of its own may come back aliased by
     // DataFusion (`count(*)`, window calls): Spark's name wins.
     if let (Expr::Alias(alias), Some(proto::expression::ExprType::ExpressionString(text))) =
@@ -16739,7 +16759,13 @@ fn spark_named(value: Expr, expression: &proto::Expression) -> Expr {
     if matches!(value, Expr::Alias(_) | Expr::Column(_)) {
         return value;
     }
-    match spark_auto_name(expression) {
+    let name = NAME_TIME_ZONE.with(|zone| {
+        let previous = zone.replace(time_zone);
+        let name = spark_auto_name(expression);
+        zone.replace(previous);
+        name
+    });
+    match name {
         Some(name) => value.alias(name),
         None => value,
     }
@@ -16966,6 +16992,13 @@ fn spark_sql_text(expression: &proto::Expression) -> Option<String> {
             LiteralType::Date(days) => {
                 let date = datafusion::arrow::temporal_conversions::date32_to_datetime(*days)?;
                 format!("DATE '{}'", date.date())
+            }
+            LiteralType::Timestamp(micros) => {
+                let zone = NAME_TIME_ZONE.with(|zone| zone.borrow().clone());
+                engine_sql::spark_timestamp_literal_sql(*micros, Some(zone.as_deref().unwrap_or("UTC")))?
+            }
+            LiteralType::TimestampNtz(micros) => {
+                engine_sql::spark_timestamp_literal_sql(*micros, None)?
             }
             LiteralType::Binary(bytes) => {
                 format!("X'{}'", bytes.iter().map(|b| format!("{b:02X}")).collect::<String>())

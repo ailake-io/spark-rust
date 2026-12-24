@@ -14,6 +14,8 @@ use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs};
 
+use crate::spark_datetime_format::{self as dt_format, OFFSET_PATTERNS, Zone};
+
 /// What the caller returns from the parsed local date-time.
 #[derive(Clone, Copy)]
 pub(crate) enum Target {
@@ -47,6 +49,8 @@ enum Field {
     Minute,
     Second,
     Nano,
+    OffsetSeconds,
+    ModifiedJulianDay,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -76,7 +80,15 @@ enum Item {
     },
     Text(Field, &'static [(&'static str, i64)]),
     Optional(Vec<Item>),
-    /// Valid for java.time, but not parsed here (zones, ...).
+    /// `X`, `x`, `Z`: index in `OFFSET_PATTERNS`, the zero offset's text.
+    Offset(usize, &'static str),
+    /// `O`, `ZZZZ`: `GMT+2` (short) or `GMT+02:00` (full).
+    LocalizedOffset(bool),
+    /// `VV`.
+    ZoneId,
+    /// `z`, `v`: zone names (long ones when full) or ids.
+    ZoneText(bool),
+    /// Valid for java.time, but not parsed (Spark rejects them first).
     Unsupported,
 }
 
@@ -272,14 +284,24 @@ impl Builder {
             // Formatting only (Spark rejects them for parsing first).
             'E' | 'Q' | 'q' if count <= 5 => self.append(Item::Unsupported),
             'F' if count == 1 => self.append(Item::Unsupported),
-            'e' | 'c' | 'w' | 'W' | 'Y' | 'A' | 'n' | 'N' | 'B' | 'g' => {
-                self.append(Item::Unsupported)
+            'g' => self.append_value(number(Field::ModifiedJulianDay, count, 19, Sign::Normal)),
+            'e' | 'c' | 'w' | 'W' | 'Y' | 'A' | 'n' | 'N' | 'B' => self.append(Item::Unsupported),
+            'V' if count == 2 => self.append(Item::ZoneId),
+            'v' if count == 1 || count == 4 => self.append(Item::ZoneText(count == 4)),
+            'z' if count <= 4 => self.append(Item::ZoneText(count == 4)),
+            'O' if count == 1 || count == 4 => self.append(Item::LocalizedOffset(count == 4)),
+            'Z' if count == 4 => self.append(Item::LocalizedOffset(true)),
+            'Z' if count <= 3 => self.append(Item::Offset(3, "+0000")),
+            'Z' if count == 5 => self.append(Item::Offset(6, "Z")),
+            'X' | 'x' if count <= 5 => {
+                let zero = match (letter, count) {
+                    ('X', _) => "Z",
+                    (_, 1) => "+00",
+                    (_, c) if c % 2 == 0 => "+0000",
+                    _ => "+00:00",
+                };
+                self.append(Item::Offset(count + usize::from(count != 1), zero))
             }
-            'V' if count == 2 => self.append(Item::Unsupported),
-            'v' if count == 1 || count == 4 => self.append(Item::Unsupported),
-            'z' if count <= 4 => self.append(Item::Unsupported),
-            'O' if count == 1 || count == 4 => self.append(Item::Unsupported),
-            'X' | 'x' | 'Z' if count <= 5 => self.append(Item::Unsupported),
             _ => return Err(()),
         }
         Ok(())
@@ -470,6 +492,10 @@ fn has_unsupported(items: &[Item]) -> bool {
 #[derive(Clone, Default)]
 struct Parsed {
     fields: Vec<(Field, i64)>,
+    /// `TemporalQueries.zone()`'s region or prefixed id (the offset is a field).
+    zone: Option<Zone>,
+    /// A java.time `DateTimeException` raised while parsing.
+    error: Option<String>,
 }
 
 impl Parsed {
@@ -563,9 +589,17 @@ fn parse_item(
                     *parsed = attempt;
                     Ok(end)
                 }
+                Err(at) if attempt.error.is_some() => {
+                    parsed.error = attempt.error;
+                    Err(at)
+                }
                 Err(_) => Ok(position),
             }
         }
+        Item::Offset(index, zero) => parse_offset(text, position, *index, zero, parsed),
+        Item::LocalizedOffset(full) => parse_localized_offset(text, position, *full, parsed),
+        Item::ZoneId => parse_zone(text, position, None, parsed),
+        Item::ZoneText(full) => parse_zone(text, position, Some(*full), parsed),
         Item::Fraction { min, max } => {
             if position + min > length {
                 return Err(position);
@@ -714,6 +748,8 @@ fn field_name(field: Field) -> (&'static str, &'static str) {
         Field::Minute => ("MinuteOfHour", "0 - 59"),
         Field::Second => ("SecondOfMinute", "0 - 59"),
         Field::Nano => ("NanoOfSecond", "0 - 999999999"),
+        Field::OffsetSeconds => ("OffsetSeconds", "-64800 - 64800"),
+        Field::ModifiedJulianDay => ("ModifiedJulianDay", "-365243178547 - 365241821058"),
     }
 }
 
@@ -731,6 +767,8 @@ fn check(field: Field, value: i64) -> std::result::Result<i64, String> {
         Field::ClockHourOfDay => (1, 24),
         Field::Minute | Field::Second => (0, 59),
         Field::Nano => (0, 999_999_999),
+        Field::OffsetSeconds => (-64_800, 64_800),
+        Field::ModifiedJulianDay => (-365_243_178_547, 365_241_821_058),
     };
     if (low..=high).contains(&value) {
         return Ok(value);
@@ -802,7 +840,13 @@ fn resolve(mut parsed: Parsed, quoted: &str) -> std::result::Result<NaiveDateTim
     }
     // Date.
     let mut date = None;
-    if let Some(year) = parsed.get(Field::Year) {
+    if let Some(day) = parsed.take(Field::ModifiedJulianDay) {
+        date = NaiveDate::from_ymd_opt(1858, 11, 17)
+            .and_then(|epoch| epoch.checked_add_signed(chrono::TimeDelta::try_days(day)?));
+        if date.is_none() {
+            return Err(java("date value out of range".into()));
+        }
+    } else if let Some(year) = parsed.get(Field::Year) {
         if let (Some(month), Some(day)) = (parsed.get(Field::Month), parsed.get(Field::Day)) {
             date = Some(local_date(year, month, day).map_err(java)?);
         } else if let Some(day) = parsed.get(Field::DayOfYear) {
@@ -914,8 +958,12 @@ fn prepare(pattern: &str) -> std::result::Result<Option<Vec<Item>>, String> {
     Ok((!has_unsupported(&items)).then_some(items))
 }
 
-/// java.time's `parse` of `text`, its message on failure.
-fn parse_with(items: &[Item], text: &str) -> std::result::Result<NaiveDateTime, String> {
+/// java.time's `parse` of `text` (the local date-time and a parsed zone),
+/// its message on failure.
+fn parse_with(
+    items: &[Item],
+    text: &str,
+) -> std::result::Result<(NaiveDateTime, Option<Zone>), String> {
     let chars: Vec<char> = text.chars().collect();
     let quoted = if chars.len() > 64 {
         format!("{}...", chars[..64].iter().collect::<String>())
@@ -923,14 +971,297 @@ fn parse_with(items: &[Item], text: &str) -> std::result::Result<NaiveDateTime, 
         text.to_owned()
     };
     let mut parsed = Parsed::default();
-    match parse_items(items, &chars, 0, &mut parsed) {
+    let result = parse_items(items, &chars, 0, &mut parsed);
+    if let Some(message) = parsed.error.take() {
+        return Err(format!("Text '{quoted}' could not be parsed: {message}"));
+    }
+    // A region (or prefixed) zone id wins over a parsed offset.
+    let zone = parsed.zone.take().or_else(|| {
+        parsed
+            .get(Field::OffsetSeconds)
+            .map(|seconds| dt_format::fixed_zone("", seconds as i32))
+    });
+    match result {
         Err(index) => Err(format!(
             "Text '{quoted}' could not be parsed at index {index}"
         )),
         Ok(end) if end < chars.len() => Err(format!(
             "Text '{quoted}' could not be parsed, unparsed text found at index {end}"
         )),
-        Ok(_) => resolve(parsed, &quoted),
+        Ok(_) => resolve(parsed, &quoted).map(|local| (local, zone)),
+    }
+}
+
+fn eq_ci(a: char, b: char) -> bool {
+    a == b || a.to_lowercase().eq(b.to_lowercase())
+}
+
+/// End of `expected` matched case-insensitively at `position`.
+fn match_ci(text: &[char], position: usize, expected: &str) -> Option<usize> {
+    let mut end = position;
+    for c in expected.chars() {
+        if !eq_ci(*text.get(end)?, c) {
+            return None;
+        }
+        end += 1;
+    }
+    Some(end)
+}
+
+/// `OffsetIdPrinterParser.parse` (strict) for `OFFSET_PATTERNS[index]`.
+fn parse_offset(
+    text: &[char],
+    position: usize,
+    index: usize,
+    zero: &str,
+    parsed: &mut Parsed,
+) -> std::result::Result<usize, usize> {
+    if position == text.len() {
+        return Err(position);
+    }
+    if let Some(end) = match_ci(text, position, zero) {
+        return parsed.set(Field::OffsetSeconds, 0, position, end);
+    }
+    let negative = match text[position] {
+        '+' => 1,
+        '-' => -1,
+        _ => return Err(position),
+    };
+    let colon = OFFSET_PATTERNS[index].contains(':');
+    // java.time's `array`: [position (negative: failed), hours, minutes, seconds].
+    let mut array = [position as i64 + 1, 0, 0, 0];
+    let digits = |slot: usize, array: &mut [i64; 4]| -> bool {
+        if array[0] < 0 {
+            return true;
+        }
+        let mut pos = array[0] as usize;
+        if colon && slot != 1 {
+            if text.get(pos) != Some(&':') {
+                return false;
+            }
+            pos += 1;
+        }
+        let (Some(a), Some(b)) = (
+            text.get(pos).copied().and_then(digit),
+            text.get(pos + 1).copied().and_then(digit),
+        ) else {
+            return false;
+        };
+        let value = a * 10 + b;
+        if value > 59 {
+            return false;
+        }
+        array[slot] = value;
+        array[0] = (pos + 2) as i64;
+        true
+    };
+    let fail = |array: &mut [i64; 4]| array[0] = -array[0] - 1;
+    if !digits(1, &mut array) {
+        fail(&mut array);
+    }
+    match index {
+        1 | 2 => {
+            digits(2, &mut array);
+        }
+        3 | 4 => {
+            if !digits(2, &mut array) {
+                fail(&mut array);
+            }
+        }
+        5..=8 => {
+            if !digits(2, &mut array) {
+                fail(&mut array);
+            }
+            if !digits(3, &mut array) && index >= 7 {
+                fail(&mut array);
+            }
+        }
+        9 | 10 => {
+            if digits(2, &mut array) {
+                digits(3, &mut array);
+            }
+        }
+        _ => {}
+    }
+    if array[0] > 0 {
+        if array[1] > 23 {
+            parsed.error =
+                Some("Value out of range: Hour[0-23], Minute[0-59], Second[0-59]".to_owned());
+            return Err(position);
+        }
+        let seconds = negative * (array[1] * 3600 + array[2] * 60 + array[3]);
+        return parsed.set(Field::OffsetSeconds, seconds, position, array[0] as usize);
+    }
+    Err(position)
+}
+
+/// `LocalizedOffsetIdPrinterParser.parse`: `GMT`, `GMT+2`, `GMT+02:00`.
+fn parse_localized_offset(
+    text: &[char],
+    position: usize,
+    full: bool,
+    parsed: &mut Parsed,
+) -> std::result::Result<usize, usize> {
+    let Some(mut pos) = match_ci(text, position, "GMT") else {
+        return Err(position);
+    };
+    let end = text.len();
+    let negative = match text.get(pos) {
+        Some('+') => 1,
+        Some('-') => -1,
+        _ => return parsed.set(Field::OffsetSeconds, 0, position, pos),
+    };
+    pos += 1;
+    let at = |i: usize| text.get(i).copied().and_then(digit);
+    let pair = |i: usize| Some(at(i)? * 10 + at(i + 1)?);
+    let (mut h, mut m, mut s) = (0, 0, 0);
+    if full {
+        let (Some(hours), Some(':')) = (pair(pos), text.get(pos + 2).copied()) else {
+            return Err(position);
+        };
+        let Some(minutes) = pair(pos + 3) else {
+            return Err(position);
+        };
+        (h, m) = (hours, minutes);
+        pos += 5;
+        if pos + 2 < end && text[pos] == ':' {
+            if let Some(seconds) = pair(pos + 1) {
+                s = seconds;
+                pos += 3;
+            }
+        }
+    } else {
+        let Some(first) = at(pos) else {
+            return Err(position);
+        };
+        h = first;
+        pos += 1;
+        if pos < end {
+            if let Some(second) = at(pos) {
+                h = h * 10 + second;
+                pos += 1;
+            }
+            if pos + 2 < end && text[pos] == ':' {
+                if let Some(minutes) = pair(pos + 1) {
+                    m = minutes;
+                    pos += 3;
+                    if pos + 2 < end && text[pos] == ':' {
+                        if let Some(seconds) = pair(pos + 1) {
+                            s = seconds;
+                            pos += 3;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let seconds = negative * (h * 3600 + m * 60 + s);
+    parsed.set(Field::OffsetSeconds, seconds, position, pos)
+}
+
+/// `ZoneIdPrinterParser.parseOffsetBased`.
+fn parse_offset_based(
+    text: &[char],
+    prefix_at: usize,
+    position: usize,
+    zero: &str,
+    parsed: &mut Parsed,
+) -> std::result::Result<usize, usize> {
+    let prefix: String = text[prefix_at..position]
+        .iter()
+        .collect::<String>()
+        .to_uppercase();
+    if position >= text.len() || text[position] == '0' || eq_ci(text[position], 'Z') {
+        parsed.zone = Some(dt_format::fixed_zone(&prefix, 0));
+        return Ok(position);
+    }
+    let mut attempt = Parsed::default();
+    match parse_offset(text, position, 6, zero, &mut attempt) {
+        Ok(end) => {
+            let seconds = attempt.get(Field::OffsetSeconds).unwrap_or(0) as i32;
+            parsed.zone = Some(dt_format::fixed_zone(&prefix, seconds));
+            Ok(end)
+        }
+        Err(at) if attempt.error.is_some() => {
+            parsed.error = attempt.error;
+            Err(at)
+        }
+        Err(_) if zero == "Z" => Err(prefix_at),
+        Err(_) => {
+            parsed.zone = Some(dt_format::fixed_zone(&prefix, 0));
+            Ok(position)
+        }
+    }
+}
+
+/// `ZoneIdPrinterParser.parse` (`VV`, `names` `None`) and
+/// `ZoneTextPrinterParser.parse` (`z`/`v`, `names`: long names or short).
+fn parse_zone(
+    text: &[char],
+    position: usize,
+    names: Option<bool>,
+    parsed: &mut Parsed,
+) -> std::result::Result<usize, usize> {
+    let length = text.len();
+    let Some(&next) = text.get(position) else {
+        return Err(position);
+    };
+    if next == '+' || next == '-' {
+        return parse_offset_based(text, position, position, "Z", parsed);
+    }
+    if length >= position + 2 {
+        let after = text[position + 1];
+        if eq_ci(next, 'U') && eq_ci(after, 'T') {
+            if length >= position + 3 && eq_ci(text[position + 2], 'C') {
+                // Zone names starting with "UTC" are matched by name.
+                if names.is_none() {
+                    return parse_offset_based(text, position, position + 3, "0", parsed);
+                }
+            } else {
+                return parse_offset_based(text, position, position + 2, "0", parsed);
+            }
+        } else if eq_ci(next, 'G')
+            && length >= position + 3
+            && eq_ci(after, 'M')
+            && eq_ci(text[position + 2], 'T')
+        {
+            if length >= position + 4 && eq_ci(text[position + 3], '0') {
+                parsed.zone = dt_format::zone_of("GMT0");
+                return Ok(position + 4);
+            }
+            return parse_offset_based(text, position, position + 3, "0", parsed);
+        }
+    }
+    // java.time's prefix tree: the longest zone id (or name) at `position`.
+    let mut best: Option<(usize, &str, bool)> = None;
+    let ids = chrono_tz::TZ_VARIANTS
+        .iter()
+        .map(|zone| (zone.name(), false));
+    let named = names
+        .into_iter()
+        .flat_map(|full| dt_format::zone_names(full).map(|name| (name, true)));
+    for (candidate, is_name) in ids.chain(named) {
+        if let Some(end) = match_ci(text, position, candidate) {
+            if best.is_none_or(|(longest, _, _)| end > longest) {
+                best = Some((end, candidate, is_name));
+            }
+        }
+    }
+    let zone = best.and_then(|(end, candidate, is_name)| {
+        let id = if is_name {
+            dt_format::zone_by_name(candidate, names.unwrap_or(false))?
+        } else {
+            candidate
+        };
+        Some((end, dt_format::zone_of(id)?))
+    });
+    match zone {
+        Some((end, zone)) => {
+            parsed.zone = Some(zone);
+            Ok(end)
+        }
+        None if eq_ci(next, 'Z') => parsed.set(Field::OffsetSeconds, 0, position, position + 1),
+        None => Err(position),
     }
 }
 
@@ -1029,21 +1360,58 @@ pub(crate) fn invoke(
                 Err(message) => return Some(Err(DataFusionError::Execution(message))),
             };
         }
-        let local = match parse_with(items.as_deref().unwrap_or_default(), text) {
-            Ok(local) => local,
+        let (local, zone) = match parse_with(items.as_deref().unwrap_or_default(), text) {
+            Ok(parsed) => parsed,
             Err(_) if null_on_error => {
                 values.push(None);
                 continue;
             }
             Err(message) => return Some(Err(cannot_parse(&message, try_name))),
         };
-        let value = match (target, &timezone) {
-            (Target::Date, _) => i64::from(local.date().num_days_from_ce() - 719_163),
-            (_, None) => local.and_utc().timestamp_micros(),
-            (_, Some(zone)) => match crate::convert_timezone_local_to_utc_micros(&local, zone) {
-                Ok(micros) => micros,
-                Err(error) => return Some(Err(error)),
-            },
+        // Checked: a parsed zone can push an extreme year out of range.
+        let value = match (target, &timezone, &zone) {
+            // Spark casts the instant to a DATE in the session time zone.
+            (Target::Date, _, Some(zone)) => local
+                .checked_sub_signed(chrono::TimeDelta::seconds(i64::from(
+                    zone.offset_at_local(&local),
+                )))
+                .and_then(|utc| {
+                    let session = args
+                        .config_options
+                        .execution
+                        .time_zone
+                        .as_ref()
+                        .and_then(|zone| dt_format::zone_of(zone.as_str()));
+                    let offset = session.map_or(0, |session| session.offset_at_utc(&utc));
+                    utc.checked_add_signed(chrono::TimeDelta::seconds(i64::from(offset)))
+                })
+                .map(|local| i64::from(local.date().num_days_from_ce() - 719_163)),
+            (Target::Date, _, None) => Some(i64::from(local.date().num_days_from_ce() - 719_163)),
+            // TIMESTAMP_NTZ ignores a parsed zone.
+            (_, None, _) => Some(local.and_utc().timestamp_micros()),
+            (_, Some(_), Some(zone)) if zone.region.is_none() => local
+                .and_utc()
+                .timestamp_micros()
+                .checked_sub(i64::from(zone.fixed) * 1_000_000),
+            (_, Some(session), zone) => {
+                let name = zone
+                    .as_ref()
+                    .map_or(session.as_str(), |zone| zone.id.as_str());
+                match crate::convert_timezone_local_to_utc_micros(&local, name) {
+                    Ok(micros) => Some(micros),
+                    Err(error) => return Some(Err(error)),
+                }
+            }
+        };
+        let Some(value) = value else {
+            if null_on_error {
+                values.push(None);
+                continue;
+            }
+            return Some(Err(cannot_parse(
+                &format!("Text '{text}' could not be parsed: value out of range"),
+                try_name,
+            )));
         };
         values.push(Some(match target {
             Target::UnixSeconds => value.div_euclid(1_000_000),
@@ -1132,7 +1500,10 @@ mod tests {
     fn ok(text: &str, pattern: &str) -> String {
         match prepare(pattern) {
             Ok(Some(items)) => parse_with(&items, text)
-                .map(|value| value.to_string())
+                .map(|(local, zone)| match zone {
+                    Some(zone) => format!("{local} {}", zone.id),
+                    None => local.to_string(),
+                })
                 .unwrap_or_else(|message| message),
             Ok(None) => "unsupported".into(),
             Err(message) => message,
@@ -1207,7 +1578,75 @@ mod tests {
             "2024-01-02 00:00:00"
         );
         assert_eq!(ok("", ""), "1970-01-01 00:00:00");
-        assert_eq!(ok("2024-01-02 +01:00", "yyyy-MM-dd XXX"), "unsupported");
+        assert_eq!(
+            ok("2024-01-02 +01:00", "yyyy-MM-dd XXX"),
+            "2024-01-02 00:00:00 +01:00"
+        );
+        assert_eq!(
+            ok("2024-01-02 z", "yyyy-MM-dd XXX"),
+            "2024-01-02 00:00:00 Z"
+        );
+        assert_eq!(
+            ok("2024-01-02 +0230", "yyyy-MM-dd X"),
+            "2024-01-02 00:00:00 +02:30"
+        );
+        assert_eq!(
+            ok("2024-01-02 +02:30", "yyyy-MM-dd X"),
+            "Text '2024-01-02 +02:30' could not be parsed, unparsed text found at index 14"
+        );
+        assert_eq!(
+            ok("2024-01-02 +02", "yyyy-MM-dd XX"),
+            "Text '2024-01-02 +02' could not be parsed at index 11"
+        );
+        assert_eq!(
+            ok("2024-01-02 +25", "yyyy-MM-dd X"),
+            "Text '2024-01-02 +25' could not be parsed: Value out of range: Hour[0-23], Minute[0-59], Second[0-59]"
+        );
+        assert_eq!(
+            ok("2024-01-02 +023015", "yyyy-MM-dd XXXX"),
+            "2024-01-02 00:00:00 +02:30:15"
+        );
+        assert_eq!(
+            ok("2024-01-02 GMT+2:30", "yyyy-MM-dd O"),
+            "2024-01-02 00:00:00 +02:30"
+        );
+        assert_eq!(
+            ok("2024-01-02 gmt", "yyyy-MM-dd O"),
+            "2024-01-02 00:00:00 Z"
+        );
+        assert_eq!(
+            ok("2024-01-02 GMT+2", "yyyy-MM-dd OOOO"),
+            "Text '2024-01-02 GMT+2' could not be parsed at index 11"
+        );
+        assert_eq!(
+            ok("2024-01-02 europe/paris", "yyyy-MM-dd VV"),
+            "2024-01-02 00:00:00 Europe/Paris"
+        );
+        assert_eq!(
+            ok("2024-01-02 UTC+02:00", "yyyy-MM-dd VV"),
+            "2024-01-02 00:00:00 UTC+02:00"
+        );
+        assert_eq!(
+            ok("2024-01-02 GMT+2", "yyyy-MM-dd VV"),
+            "Text '2024-01-02 GMT+2' could not be parsed, unparsed text found at index 14"
+        );
+        assert_eq!(
+            ok("2024-01-02 CST", "yyyy-MM-dd z"),
+            "2024-01-02 00:00:00 America/Chicago"
+        );
+        assert_eq!(
+            ok("2024-01-02 Pacific Time", "yyyy-MM-dd vvvv"),
+            "2024-01-02 00:00:00 America/Ensenada"
+        );
+        assert_eq!(
+            ok("2024-01-02 UT+02:00", "yyyy-MM-dd z"),
+            "2024-01-02 00:00:00 UT+02:00"
+        );
+        assert_eq!(
+            ok("2024-01-02 +02:00 Europe/Paris", "yyyy-MM-dd XXX VV"),
+            "2024-01-02 00:00:00 Europe/Paris"
+        );
+        assert_eq!(ok("60310 10", "g HH"), "2024-01-01 10:00:00");
         assert!(ok("x", "yyyy-MM-dd E").contains("DATETIME_PATTERN_RECOGNITION"));
         assert!(
             ok("x", "yyyy-MM-dd qqqqq")

@@ -356,6 +356,10 @@ impl Dialect for SparkDialect {
     fn supports_pipe_operator(&self) -> bool {
         true
     }
+    // `EXTRACT(YEAROFWEEK FROM ...)`, `EXTRACT(DOW_ISO FROM ...)`, `EXTRACT(Y ...)`.
+    fn allow_extract_custom(&self) -> bool {
+        true
+    }
 
     fn get_next_precedence(&self, parser: &Parser) -> Option<Result<u8, ParserError>> {
         matches!(

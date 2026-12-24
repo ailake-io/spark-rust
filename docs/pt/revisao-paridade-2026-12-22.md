@@ -190,3 +190,11 @@ Conferido com probes contra o Spark 4.3.0:
 - Coleções: nulidade dos elementos de `array`, `named_struct`, `map_from_arrays`.
 - Restantes: `sum(decimal) OVER` sem checagem de overflow; `CAST(9e37 AS DECIMAL)` via binário (Spark usa a forma decimal curta do double); textos de `to_number`.
 
+### 2026-12-24 — data e hora (fase 2)
+
+- `date_format`/`to_char` com o formatador `java.time` do Spark: letras de zona (X x Z z O v V), h K k a Q q F g, seções `[ ]`, `''`, larguras de D e `yyyyy`; `to_char` usa o fuso da sessão.
+- `to_timestamp/to_date/unix_timestamp` leem XXX, z, VV, O, zzzz, x, Z, g com as regras do `java.time` (zona de região vence offset, lacuna de horário de verão avança, sobreposição usa o offset anterior).
+- Casts STRING → DATE/TIMESTAMP do Spark (`'2024'`, `'2024-1-31 10:00'`, `'2024-01-01T'`, sufixos de zona, `'10:00:00'`), explícitos e implícitos (datediff, comparações, BETWEEN, IN).
+- `make_timestamp/make_date`: arredondamento de segundos, `DATETIME_FIELD_OUT_OF_BOUNDS`, lacuna de horário de verão, `INVALID_TIMEZONE`; `to_utc_timestamp/from_utc_timestamp` corretos na mudança de horário; `next_day` com `ILLEGAL_DAY_OF_WEEK`; `trunc(date, 'day'/'Q')` NULL; `extract/date_part` com YEAROFWEEK, DOW_ISO e apelidos.
+- Nomes de `F.lit` de timestamp (`TIMESTAMP '...'` no fuso da sessão, `TIMESTAMP_NTZ '...'`).
+

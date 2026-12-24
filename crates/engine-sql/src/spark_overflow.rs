@@ -529,7 +529,8 @@ pub(crate) fn spark_text(expr: &Expr) -> String {
             ScalarValue::Float64(Some(value)) => format!("{value:?}"),
             ScalarValue::Float32(Some(value)) => format!("{value:?}"),
             value if value.is_null() => "NULL".into(),
-            value => value.to_string(),
+            value => crate::spark_string_datetime_cast::literal_sql(value)
+                .unwrap_or_else(|| value.to_string()),
         },
         // Suffixed (`3.0D`) and narrowed integer literals.
         Expr::Cast(cast)

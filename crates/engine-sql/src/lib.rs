@@ -142,6 +142,7 @@ mod spark_counter_diff_rewrite;
 mod spark_csv;
 mod spark_date_arithmetic;
 mod spark_date_part;
+mod spark_datetime_format;
 mod spark_datetime_parse;
 mod spark_decimal_double;
 mod spark_delta;
@@ -150,6 +151,7 @@ mod spark_unbase64;
 pub use spark_delta::DeltaCdfOptions;
 mod spark_cast_rules;
 mod spark_dialect;
+mod spark_zone_names;
 mod spark_division;
 mod spark_extract_rewrite;
 mod spark_file_tables;
@@ -179,7 +181,9 @@ pub mod spark_range;
 mod spark_rand;
 mod spark_reflect;
 mod spark_round_scale;
+mod spark_next_day;
 mod spark_sentences;
+mod spark_string_datetime_cast;
 mod spark_sketch_hll;
 mod spark_stable_sort;
 mod spark_variance;
@@ -5286,30 +5290,14 @@ fn scalar_to_local_date(
         ScalarValue::Utf8(Some(value))
         | ScalarValue::LargeUtf8(Some(value))
         | ScalarValue::Utf8View(Some(value)) => {
-            if let Ok(date) = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d") {
-                return Ok(date);
-            }
-            if let Ok(timestamp) = chrono::DateTime::parse_from_rfc3339(value) {
-                let instant = timestamp.with_timezone(&chrono::Utc);
-                return date_from_timestamp(
-                    instant.timestamp(),
-                    instant.timestamp_subsec_nanos(),
-                    true,
-                );
-            }
-            for pattern in [
-                "%Y-%m-%d %H:%M:%S%.f",
-                "%Y-%m-%dT%H:%M:%S%.f",
-                "%Y-%m-%d %H:%M",
-                "%Y-%m-%dT%H:%M",
-            ] {
-                if let Ok(timestamp) = chrono::NaiveDateTime::parse_from_str(value, pattern) {
-                    return Ok(timestamp.date());
-                }
-            }
-            Err(DataFusionError::Execution(format!(
-                "could not parse date value {value:?}"
-            )))
+            // Spark's implicit STRING -> DATE cast (`'2024'`, `'2024-1-1 10:00'`).
+            let days = spark_datetime_parse::spark_string_to_date(value).ok_or_else(|| {
+                spark_string_datetime_cast::cast_invalid(
+                    value,
+                    &datafusion::arrow::datatypes::DataType::Date32,
+                )
+            })?;
+            date_from_days(i64::from(days))
         }
         other => Err(DataFusionError::Execution(format!(
             "date extraction does not accept value of type {}",
@@ -5368,31 +5356,25 @@ fn scalar_to_local_datetime(
         ScalarValue::Utf8(Some(value))
         | ScalarValue::LargeUtf8(Some(value))
         | ScalarValue::Utf8View(Some(value)) => {
-            if let Ok(timestamp) = chrono::DateTime::parse_from_rfc3339(value) {
-                return timestamp_to_local(
-                    timestamp.timestamp(),
-                    timestamp.timestamp_subsec_nanos(),
-                    true,
-                );
-            }
-            for pattern in [
-                "%Y-%m-%d %H:%M:%S%.f",
-                "%Y-%m-%dT%H:%M:%S%.f",
-                "%Y-%m-%d %H:%M",
-                "%Y-%m-%dT%H:%M",
-            ] {
-                if let Ok(timestamp) = chrono::NaiveDateTime::parse_from_str(value, pattern) {
-                    return Ok(timestamp);
-                }
-            }
-            if let Ok(date) = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d") {
-                return date.and_hms_opt(0, 0, 0).ok_or_else(|| {
-                    DataFusionError::Execution("date is outside supported range".into())
-                });
-            }
-            Err(DataFusionError::Execution(format!(
-                "could not parse timestamp value {value:?}"
-            )))
+            // Spark's implicit STRING -> TIMESTAMP cast in the session time zone
+            // (`'2024'`, `'10:11:12'`, `'2024-01-01 10:00 UTC'`).
+            let session = spark_datetime_format::zone_of(session_timezone)
+                .unwrap_or_else(|| spark_datetime_format::fixed_zone("", 0));
+            let micros = spark_string_datetime_cast::spark_string_to_timestamp(value, &session)
+                .ok_or_else(|| {
+                    spark_string_datetime_cast::cast_invalid(
+                        value,
+                        &datafusion::arrow::datatypes::DataType::Timestamp(
+                            datafusion::arrow::datatypes::TimeUnit::Microsecond,
+                            Some("UTC".into()),
+                        ),
+                    )
+                })?;
+            timestamp_to_local(
+                micros.div_euclid(1_000_000),
+                (micros.rem_euclid(1_000_000) * 1_000) as u32,
+                true,
+            )
         }
         other => Err(DataFusionError::Execution(format!(
             "months_between does not accept value of type {}",
@@ -6027,7 +6009,7 @@ impl ScalarUDFImpl for ToVarcharFunction {
                     format_spark_datetime(&timestamp, &format)?
                 } else {
                     let timestamp = scalar_to_local_datetime(value, &timezone)?;
-                    format_spark_datetime(&timestamp, &format)?
+                    format_spark_datetime_with_timezone(&timestamp, &format, Some(&timezone))?
                 };
                 Ok(ColumnarValue::Scalar(
                     datafusion::common::ScalarValue::Utf8(Some(rendered)),
@@ -8491,6 +8473,14 @@ impl ScalarUDFImpl for SparkDateTimeConstructor {
                                 "make_date year must be between 1 and 9999".into(),
                             ));
                         }
+                        if let Some(message) = spark_datetime_format::field_out_of_bounds(
+                            i64::from(year),
+                            i64::from(month),
+                            i64::from(day),
+                            None,
+                        ) {
+                            return Err(DataFusionError::Execution(message));
+                        }
                         let date = chrono::NaiveDate::from_ymd_opt(year, month as u32, day as u32)
                             .ok_or_else(|| {
                                 DataFusionError::Execution("invalid date fields".into())
@@ -8732,20 +8722,29 @@ fn make_timestamp_ntz_scalar(
         let hour = scalar_to_i32(&values[3])?;
         let minute = scalar_to_i32(&values[4])?;
         let seconds = scalar_to_f64(&values[5])?;
-        if !(1..=9999).contains(&year)
-            || !(0..=23).contains(&hour)
-            || !(0..=59).contains(&minute)
-            || !seconds.is_finite()
-            || !(0.0..=60.0).contains(&seconds)
-        {
+        if !(1..=9999).contains(&year) || !seconds.is_finite() || seconds.abs() > 1e9 {
             return Err(DataFusionError::Execution(
                 "make_timestamp_ntz received an out-of-range field".into(),
             ));
         }
+        // Spark's seconds are a DECIMAL(16, 6): rounded half up to micros.
+        let total_micros = (seconds * 1_000_000.0).round() as i64;
+        let (whole_seconds, micros) = (
+            total_micros.div_euclid(1_000_000),
+            total_micros.rem_euclid(1_000_000) as u32,
+        );
+        let checked_second = if whole_seconds == 60 && micros == 0 { 0 } else { whole_seconds };
+        if let Some(message) = spark_datetime_format::field_out_of_bounds(
+            i64::from(year),
+            i64::from(month),
+            i64::from(day),
+            Some((i64::from(hour), i64::from(minute), checked_second)),
+        ) {
+            return Err(DataFusionError::Execution(message));
+        }
         let date = NaiveDate::from_ymd_opt(year, month as u32, day as u32)
             .ok_or_else(|| DataFusionError::Execution("invalid calendar date".into()))?;
-        let whole_seconds = seconds.floor() as u32;
-        let micros = ((seconds - whole_seconds as f64) * 1_000_000.0).floor() as u32;
+        let whole_seconds = whole_seconds as u32;
         if whole_seconds == 60 && micros > 0 {
             return Err(DataFusionError::Execution(
                 "fractional leap second is not supported".into(),
@@ -9582,31 +9581,16 @@ fn scalar_to_string(value: &datafusion::common::ScalarValue) -> datafusion::comm
     }
 }
 
+/// The instant of `local` in Spark's zone id `timezone` (java.time: a DST
+/// gap moves forward, an overlap takes the earlier offset).
 fn local_timestamp_micros(
     local: &chrono::NaiveDateTime,
     timezone: &str,
 ) -> datafusion::common::Result<i64> {
-    use chrono::TimeZone;
-    use chrono_tz::Tz;
-    let timezone = timezone.trim();
-    let fixed_offset = parse_fixed_offset(timezone);
-    if let Some(offset) = fixed_offset {
-        return offset
-            .from_local_datetime(local)
-            .single()
-            .map(|timestamp| timestamp.timestamp_micros())
-            .ok_or_else(|| DataFusionError::Execution("invalid timezone offset".into()));
-    }
-    let timezone = timezone.parse::<Tz>().map_err(|_| {
-        DataFusionError::Execution(format!("invalid timezone identifier: {timezone}"))
-    })?;
-    match timezone.from_local_datetime(local) {
-        chrono::LocalResult::Single(timestamp) => Ok(timestamp.timestamp_micros()),
-        chrono::LocalResult::Ambiguous(first, _) => Ok(first.timestamp_micros()),
-        chrono::LocalResult::None => Err(DataFusionError::Execution(
-            "local timestamp falls in a daylight-saving gap".into(),
-        )),
-    }
+    let zone = spark_string_datetime_cast::spark_zone(timezone.trim())
+        .ok_or_else(|| spark_string_datetime_cast::invalid_timezone(timezone))?;
+    spark_string_datetime_cast::zoned_micros(local, &zone)
+        .ok_or_else(|| DataFusionError::Execution("timestamp out of range".into()))
 }
 
 fn parse_fixed_offset(value: &str) -> Option<chrono::FixedOffset> {
@@ -9797,118 +9781,6 @@ fn spark_datetime_pattern_to_chrono(pattern: &str) -> std::result::Result<String
     Ok(output)
 }
 
-fn chrono_pattern_for_spark_format(
-    pattern: &str,
-) -> std::result::Result<(String, Vec<(String, usize)>), ()> {
-    let chars: Vec<char> = pattern.chars().collect();
-    let mut fraction_widths = Vec::new();
-    let mut index = 0;
-    let mut quoted = false;
-    while index < chars.len() {
-        let current = chars[index];
-        if current == '\'' {
-            if chars.get(index + 1) == Some(&'\'') {
-                index += 2;
-            } else {
-                quoted = !quoted;
-                index += 1;
-            }
-            continue;
-        }
-        if !quoted && matches!(current, 'X' | 'x' | 'Z' | 'z') {
-            return Err(());
-        }
-        if quoted || !matches!(current, 'S' | 'n') {
-            index += 1;
-            continue;
-        }
-        let start = index;
-        while chars.get(index) == Some(&current) {
-            index += 1;
-        }
-        let width = if current == 'n' { 9 } else { index - start };
-        if width > 9 {
-            return Err(());
-        }
-        fraction_widths.push(width);
-    }
-    let mut chrono_pattern = spark_datetime_format_pattern_to_chrono(pattern)?;
-    let fractions = fraction_widths
-        .into_iter()
-        .enumerate()
-        .map(|(index, width)| {
-            let marker = format!("__SPARK_FRACTION_{index}__");
-            chrono_pattern = chrono_pattern.replacen("%f", &marker, 1);
-            (marker, width)
-        })
-        .collect();
-    Ok((chrono_pattern, fractions))
-}
-
-fn spark_datetime_format_pattern_to_chrono(pattern: &str) -> std::result::Result<String, ()> {
-    let chars: Vec<char> = pattern.chars().collect();
-    let mut output = String::with_capacity(pattern.len());
-    let mut index = 0;
-    let mut quoted = false;
-    while index < chars.len() {
-        let current = chars[index];
-        if current == '\'' {
-            if chars.get(index + 1) == Some(&'\'') {
-                output.push('\'');
-                index += 2;
-            } else {
-                quoted = !quoted;
-                index += 1;
-            }
-            continue;
-        }
-        if quoted {
-            output.push(current);
-            index += 1;
-            continue;
-        }
-        if !current.is_ascii_alphabetic() {
-            output.push(current);
-            index += 1;
-            continue;
-        }
-        let start = index;
-        while chars.get(index) == Some(&current) {
-            index += 1;
-        }
-        let count = index - start;
-        let directive = match current {
-            'y' if count == 2 => "%y".to_owned(),
-            'y' => "%Y".to_owned(),
-            'M' | 'L' if count == 1 => "%-m".to_owned(),
-            'M' | 'L' if count == 2 => "%m".to_owned(),
-            'M' | 'L' if count == 3 => "%b".to_owned(),
-            'M' | 'L' => "%B".to_owned(),
-            'd' if count == 1 => "%-d".to_owned(),
-            'd' => "%d".to_owned(),
-            'D' if count == 1 => "%-j".to_owned(),
-            'D' => "%j".to_owned(),
-            'E' if count <= 3 => "%a".to_owned(),
-            'E' if count == 4 => "%A".to_owned(),
-            'E' => return Err(()),
-            'H' if count == 1 => "%-H".to_owned(),
-            'H' => "%H".to_owned(),
-            'h' | 'K' if count == 1 => "%-I".to_owned(),
-            'h' | 'K' => "%I".to_owned(),
-            'm' if count == 1 => "%-M".to_owned(),
-            'm' => "%M".to_owned(),
-            's' if count == 1 => "%-S".to_owned(),
-            's' => "%S".to_owned(),
-            _ => spark_datetime_pattern_to_chrono(&current.to_string())?,
-        };
-        output.push_str(&directive);
-    }
-    if quoted {
-        return Err(());
-    }
-    Ok(output)
-}
-
 fn format_spark_datetime(
     timestamp: &chrono::NaiveDateTime,
     pattern: &str,
@@ -9924,103 +9796,16 @@ fn format_spark_datetime_with_timezone(
     if let Some(message) = spark_datetime_parse::pattern_error(pattern, false) {
         return Err(DataFusionError::Execution(message));
     }
-    let mut chrono_compatible = String::with_capacity(pattern.len());
-    let chars: Vec<char> = pattern.chars().collect();
-    let mut zones = Vec::new();
-    let mut index = 0;
-    let mut quoted = false;
-    while index < chars.len() {
-        let current = chars[index];
-        if current == '\'' {
-            chrono_compatible.push(current);
-            if chars.get(index + 1) == Some(&'\'') {
-                chrono_compatible.push('\'');
-                index += 2;
-            } else {
-                quoted = !quoted;
-                index += 1;
-            }
-            continue;
-        }
-        if !quoted && matches!(current, 'X' | 'x' | 'Z' | 'z' | 'O' | 'V') {
-            let start = index;
-            while chars.get(index) == Some(&current) {
-                index += 1;
-            }
-            let count = index - start;
-            let marker = format!("__SPARK_ZONE_{}__", zones.len());
-            zones.push((marker.clone(), current, count));
-            chrono_compatible.push('\'');
-            chrono_compatible.push_str(&marker);
-            chrono_compatible.push('\'');
-            continue;
-        }
-        chrono_compatible.push(current);
-        index += 1;
-    }
+    spark_datetime_format::format(timestamp, pattern, timezone)
+}
 
-    let (chrono_pattern, fractions) =
-        chrono_pattern_for_spark_format(&chrono_compatible).map_err(|_| {
-            DataFusionError::Execution(format!("unsupported Spark datetime pattern {pattern:?}"))
-        })?;
-    let mut formatted = timestamp.format(&chrono_pattern).to_string();
-    let nanos = format!("{:09}", chrono::Timelike::nanosecond(timestamp));
-    for (marker, digits) in fractions {
-        formatted = formatted.replace(&marker, &nanos[..digits]);
-    }
-    if !zones.is_empty() {
-        use chrono::{Offset, TimeZone};
-        let zone_name = timezone.unwrap_or("UTC");
-        let offset = if let Some(offset) = parse_fixed_offset(zone_name) {
-            offset
-        } else {
-            let zone = zone_name.parse::<chrono_tz::Tz>().map_err(|_| {
-                DataFusionError::Execution(format!("invalid session timezone {zone_name:?}"))
-            })?;
-            match zone.from_local_datetime(timestamp) {
-                chrono::LocalResult::Single(value) => value.offset().fix(),
-                chrono::LocalResult::Ambiguous(first, _) => first.offset().fix(),
-                chrono::LocalResult::None => {
-                    return Err(DataFusionError::Execution(
-                        "local timestamp falls in a daylight-saving gap".into(),
-                    ));
-                }
-            }
-        };
-        let local = timestamp
-            .and_local_timezone(offset)
-            .single()
-            .ok_or_else(|| DataFusionError::Execution("invalid timezone offset".into()))?;
-        for (marker, token, width) in zones {
-            let rendered = match token {
-                'X' if offset.local_minus_utc() == 0 => "Z".to_owned(),
-                'X' | 'x' | 'Z' => match width {
-                    1 => local.format("%:z").to_string(),
-                    2 => local.format("%z").to_string(),
-                    3 => local.format("%:z").to_string(),
-                    4 => local.format("%::z").to_string(),
-                    5 => local.format("%:::z").to_string(),
-                    _ => {
-                        return Err(DataFusionError::Execution(format!(
-                            "unsupported Spark datetime pattern {pattern:?}"
-                        )));
-                    }
-                },
-                'z' => local.format("%Z").to_string(),
-                'O' => local
-                    .format(if width == 1 { "GMT%:z" } else { "GMT%::z" })
-                    .to_string(),
-                'V' if width == 2 => timezone.unwrap_or("UTC").to_owned(),
-                _ => {
-                    return Err(DataFusionError::Execution(format!(
-                        "unsupported Spark datetime pattern {pattern:?}"
-                    )));
-                }
-            };
-            formatted = formatted.replace(&marker, &rendered);
-        }
-    }
-    Ok(formatted)
+/// Spark's SQL text of a TIMESTAMP literal in `time_zone` (TIMESTAMP_NTZ
+/// when `None`): `TIMESTAMP '2024-01-02 03:04:05.6'`.
+pub fn spark_timestamp_literal_sql(micros: i64, time_zone: Option<&str>) -> Option<String> {
+    spark_string_datetime_cast::literal_sql(&datafusion::common::ScalarValue::TimestampMicrosecond(
+        Some(micros),
+        time_zone.map(Into::into),
+    ))
 }
 
 pub use datafusion::arrow::array::Int64Array;
@@ -18600,6 +18385,9 @@ impl NativeSession {
                     Arc::new(
                         datafusion::optimizer::analyzer::resolve_grouping_function::ResolveGroupingFunction::new(),
                     ),
+                    Arc::new(spark_string_datetime_cast::SparkStringDateTimeCastRule {
+                        implicit: false,
+                    }),
                     Arc::new(spark_decimal_double::SparkDecimalDoubleRule),
                     Arc::new(spark_complex_string::SparkComplexStringRule),
                     Arc::new(spark_temporal_string::SparkTemporalStringRule::new(
@@ -18612,6 +18400,9 @@ impl NativeSession {
                     Arc::new(spark_arg_types::SparkArgTypesRule),
                     Arc::new(spark_cast_rules::SparkCastRule),
                     Arc::new(datafusion::optimizer::analyzer::type_coercion::TypeCoercion::new()),
+                    Arc::new(spark_string_datetime_cast::SparkStringDateTimeCastRule {
+                        implicit: true,
+                    }),
                     Arc::new(spark_cast_rules::SparkLegacyCoercionCastRule),
                     Arc::new(spark_struct_cast::SparkStructCastRule),
                 ])
@@ -19053,6 +18844,14 @@ impl NativeSession {
         context.register_udf(ScalarUDF::new_from_impl(
             spark_sentences::SparkSentences::new(),
         ));
+        context.register_udf(ScalarUDF::new_from_impl(spark_next_day::NextDay::default()));
+        for (name, to_utc) in [("from_utc_timestamp", false), ("to_utc_timestamp", true)] {
+            if let Ok(inner) = context.udf(name) {
+                context.register_udf(ScalarUDF::new_from_impl(
+                    spark_string_datetime_cast::UtcTimestamp::new(inner.as_ref().clone(), to_utc),
+                ));
+            }
+        }
         for function in [
             spark_geo::SparkGeoFunction::geom_from_wkb(),
             spark_geo::SparkGeoFunction::geog_from_wkb(),

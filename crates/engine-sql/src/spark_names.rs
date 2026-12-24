@@ -442,11 +442,12 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
             }
         }
         Expr::Extract { field, expr, .. } => {
-            format!(
-                "extract({} FROM {})",
-                field.to_string().to_ascii_lowercase(),
-                spark_name(expr)?
-            )
+            // Spark keeps the field as written (sqlparser spells keywords).
+            let field = match field {
+                sqlparser::ast::DateTimeField::Custom(ident) => ident.value.clone(),
+                other => other.to_string().to_ascii_lowercase(),
+            };
+            format!("extract({field} FROM {})", spark_name(expr)?)
         }
         Expr::Interval(interval) => interval_name(interval)?,
         Expr::Lambda(lambda) => {

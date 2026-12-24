@@ -53,9 +53,7 @@ impl ScalarUDFImpl for DatePartFunction {
             .first()
             .and_then(Option::as_deref)
             .and_then(string_value);
-        let seconds = part.is_some_and(|part| {
-            part.eq_ignore_ascii_case("second") || part.eq_ignore_ascii_case("seconds")
-        });
+        let seconds = part.is_some_and(|part| canonical(part) == "second");
         let interval_part = args
             .arg_fields
             .get(1)
@@ -63,8 +61,8 @@ impl ScalarUDFImpl for DatePartFunction {
         let small_interval_part = interval_part
             && part.is_some_and(|part| {
                 matches!(
-                    part.to_ascii_lowercase().as_str(),
-                    "year" | "years" | "month" | "months" | "hour" | "hours" | "minute" | "minutes"
+                    canonical(part).as_str(),
+                    "year" | "month" | "hour" | "minute"
                 )
             });
         let null_part = args
@@ -111,7 +109,7 @@ impl ScalarUDFImpl for DatePartFunction {
                 ));
             }
         };
-        let seconds = part.eq_ignore_ascii_case("second") || part.eq_ignore_ascii_case("seconds");
+        let seconds = canonical(part) == "second";
         let output_type = args.return_field.data_type().clone();
         let value_is_scalar = matches!(value_arg, ColumnarValue::Scalar(_));
         let rows = args.number_rows.max(usize::from(value_is_scalar));
@@ -188,9 +186,28 @@ fn string_value(value: &ScalarValue) -> Option<&str> {
     }
 }
 
-fn extract(part: &str, value: &ScalarValue, session_timezone: &str) -> Result<ScalarValue> {
+/// Spark's `DatePart.parseExtractField` aliases, lower case.
+fn canonical(part: &str) -> String {
     let part = part.to_ascii_lowercase();
-    if part == "second" || part == "seconds" {
+    match part.as_str() {
+        "y" | "years" | "yr" | "yrs" => "year",
+        "qtr" => "quarter",
+        "mon" | "mons" | "months" => "month",
+        "w" | "weeks" => "week",
+        "d" | "days" => "day",
+        "dow" => "dayofweek",
+        "dow_iso" => "dayofweek_iso",
+        "h" | "hours" | "hr" | "hrs" => "hour",
+        "m" | "min" | "mins" | "minutes" => "minute",
+        "s" | "sec" | "seconds" | "secs" => "second",
+        _ => return part,
+    }
+    .to_owned()
+}
+
+fn extract(part: &str, value: &ScalarValue, session_timezone: &str) -> Result<ScalarValue> {
+    let part = canonical(part);
+    if part == "second" {
         let micros = match value {
             ScalarValue::Time32Second(Some(v)) => (i128::from(*v) % 60) * 1_000_000,
             ScalarValue::Time32Millisecond(Some(v)) => (i128::from(*v) % 60_000) * 1_000,
@@ -245,17 +262,17 @@ fn extract(part: &str, value: &ScalarValue, session_timezone: &str) -> Result<Sc
         _ => {
             let dt = timestamp_or_date(value, session_timezone)?;
             match part.as_str() {
-                "year" | "years" => dt.year(),
-                "quarter" | "quarters" => dt.quarter() as i32,
-                "month" | "months" => dt.month() as i32,
-                "week" | "weeks" => dt.iso_week().week() as i32,
-                "day" | "days" => dt.day() as i32,
-                "dayofweek" | "dow" => dt.weekday().num_days_from_sunday() as i32 + 1,
-                "dayofyear" | "doy" => dt.ordinal() as i32,
-                "hour" | "hours" => dt.hour() as i32,
-                "minute" | "minutes" => dt.minute() as i32,
-                "millisecond" | "milliseconds" => (dt.nanosecond() / 1_000_000) as i32,
-                "microsecond" | "microseconds" => (dt.nanosecond() / 1_000) as i32,
+                "year" => dt.year(),
+                "yearofweek" => dt.iso_week().year(),
+                "quarter" => dt.quarter() as i32,
+                "month" => dt.month() as i32,
+                "week" => dt.iso_week().week() as i32,
+                "day" => dt.day() as i32,
+                "dayofweek" => dt.weekday().num_days_from_sunday() as i32 + 1,
+                "dayofweek_iso" => dt.weekday().number_from_monday() as i32,
+                "doy" => dt.ordinal() as i32,
+                "hour" => dt.hour() as i32,
+                "minute" => dt.minute() as i32,
                 _ => return unsupported_part(&part, value),
             }
         }

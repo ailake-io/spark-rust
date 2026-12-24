@@ -1,4 +1,5 @@
-//! Spark-compatible NULL propagation for the date overload of `trunc`.
+//! Spark-compatible NULL propagation for the date overload of `trunc`
+//! (NULL or unsupported format: NULL).
 //!
 //! DataFusion's Spark `trunc` provider requires its format argument to be a
 //! non-null scalar during simplification. Spark treats a NULL format as a NULL
@@ -37,7 +38,17 @@ impl AnalyzerRule for TruncNullFormatRule {
                         {
                             return Ok(Transformed::no(Expr::ScalarFunction(function)));
                         }
-                        let is_null_format = is_null_literal(&function.args[1]);
+                        // Spark's `trunc(date, fmt)` is NULL for a format
+                        // finer than a week (`day`, `hour`) or unknown.
+                        let date_level = |format: &str| {
+                            matches!(
+                                format.to_ascii_uppercase().as_str(),
+                                "WEEK" | "MON" | "MONTH" | "MM" | "QUARTER" | "YEAR" | "YYYY" | "YY"
+                            )
+                        };
+                        let is_null_format = is_null_literal(&function.args[1])
+                            || matches!(&function.args[1], Expr::Literal(value, _)
+                                if value.try_as_str().flatten().is_some_and(|format| !date_level(format)));
                         if !is_null_format {
                             return Ok(Transformed::no(Expr::ScalarFunction(function)));
                         }
