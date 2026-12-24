@@ -1342,7 +1342,12 @@ where
     fn serialize_pickle_object_batch(pickle_batches: &[Vec<u8>]) -> Result<Vec<u8>, RddError> {
         use serde_java::{ArrayWriter, Class, ObjectWriter};
 
-        let class = Class::class_of_array(&Class::class_of_byte_array());
+        // serde-java's generic class_of_array assumes the component has an
+        // object class name and turns byte[] into the invalid descriptor
+        // `[L[B;`. Java byte[][] uses the primitive-array descriptor `[[B`.
+        let class = Class::builder("[[B", 5_475_560_301_672_258_359)
+            .signature("[[B")
+            .build();
         let mut serialized = Vec::new();
         let mut writer = ObjectWriter::new(&mut serialized)
             .map_err(|error| RddError::PickleSerialization(error.to_string()))?;
@@ -1719,7 +1724,6 @@ where
     ) -> Result<LocalRddIterator<T>, RddError> {
         let mut iterator = self.to_local_iterator();
         iterator.prefetch_partitions = prefetch_partitions;
-        iterator.schedule_prefetch()?;
         Ok(iterator)
     }
 
@@ -4221,7 +4225,9 @@ where
                 writer
                     .write_all(&[0, 0]) // no compression; no block compression
                     .map_err(|error| RddError::Io(error.to_string()))?;
-                write_hadoop_vint(0, &mut writer)?; // empty SequenceFile.Metadata
+                writer
+                    .write_all(&0_i32.to_be_bytes())
+                    .map_err(|error| RddError::Io(error.to_string()))?; // empty SequenceFile.Metadata
 
                 let time_seed = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -4535,6 +4541,26 @@ impl JavaRandom {
     }
 }
 
+fn spark_binomial_lower_bound(delta: f64, num_items: u64, fraction: f64) -> f64 {
+    let delta_rate = -delta.ln() / num_items as f64;
+    let two_thirds_delta_rate = (2.0 / 3.0) * delta_rate;
+    fraction + two_thirds_delta_rate
+        - (two_thirds_delta_rate * two_thirds_delta_rate + 3.0 * delta_rate * fraction).sqrt()
+}
+
+fn spark_binomial_upper_bound(delta: f64, num_items: u64, fraction: f64) -> f64 {
+    let delta_rate = -delta.ln() / num_items as f64;
+    let upper =
+        fraction + delta_rate + (delta_rate * delta_rate + 2.0 * delta_rate * fraction).sqrt();
+    // Scala/Java Math.max propagates NaN, while Rust's f64::max ignores it.
+    // Spark's first item with fraction zero relies on the NaN being retained.
+    if upper.is_nan() {
+        upper
+    } else {
+        upper.max(1e-10).min(1.0)
+    }
+}
+
 fn take_sample_fraction(sample_size: usize, total: u64, with_replacement: bool) -> f64 {
     if with_replacement {
         let size = sample_size as f64;
@@ -4570,11 +4596,13 @@ where
     const MAX_EXACT_SAMPLE_WAITLIST: usize = 5_000_000;
 
     let mut input_partitions = Vec::with_capacity(parent.partition_count);
+    let mut key_indexes_by_partition = Vec::with_capacity(parent.partition_count);
     let mut key_positions = std::collections::HashMap::<K, usize>::new();
     let mut positions_by_key = Vec::<Vec<(usize, usize)>>::new();
     let mut total_rows = 0_usize;
     for partition in 0..parent.partition_count {
         let rows = parent.compute_partition(partition)?;
+        let mut key_indexes = Vec::with_capacity(rows.len());
         total_rows = total_rows
             .checked_add(rows.len())
             .ok_or(RddError::SampleSizeOverflow)?;
@@ -4592,8 +4620,10 @@ where
                 }
             };
             positions_by_key[key_index].push((partition, row_index));
+            key_indexes.push(key_index);
         }
         input_partitions.push(rows);
+        key_indexes_by_partition.push(key_indexes);
     }
 
     let mut selected = input_partitions
@@ -4605,52 +4635,88 @@ where
         .map(|partition| vec![0_usize; partition.len()])
         .collect::<Vec<_>>();
 
-    // Spark's without-replacement exact sampler first draws one uniform value
-    // per row from a partition-seeded RNG, computes the per-key order statistic,
-    // then replays that same partition RNG stream and accepts values below the
-    // threshold. Selecting the lowest priorities directly is equivalent to
-    // that replay and avoids key-order-dependent RNG streams.
+    // Spark 4.3 uses a streaming binomial-bounds pass, gathers a per-key
+    // waitlist, computes a threshold, then replays each partition's RNG stream.
+    // Keep the first-item NaN behavior from BinomialBounds (numItems == 0),
+    // since it can affect the waitlist and the externally visible sample.
     if !with_replacement {
-        let mut rngs = (0..input_partitions.len())
-            .map(|partition| SparkXorShiftRandom::new(seed.wrapping_add(partition as i64)))
-            .collect::<Vec<_>>();
-        let mut priorities = input_partitions
-            .iter()
-            .map(|partition| vec![0.0_f64; partition.len()])
-            .collect::<Vec<_>>();
-        for (partition, rows) in input_partitions.iter().enumerate() {
-            for row in 0..rows.len() {
-                priorities[partition][row] = rngs[partition].next_double();
+        const BINOMIAL_DELTA: f64 = 5e-5;
+        let mut accepted_by_key = vec![0_usize; positions_by_key.len()];
+        let mut waitlists_by_key = vec![Vec::<f64>::new(); positions_by_key.len()];
+        let mut last_bounds_by_key = vec![(f64::NAN, f64::NAN); positions_by_key.len()];
+        let mut total_waitlist = 0_usize;
+
+        for (partition_index, rows) in input_partitions.iter().enumerate() {
+            let mut rng = SparkXorShiftRandom::new(seed.wrapping_add(partition_index as i64));
+            let mut items_seen_by_key = HashMap::<usize, u64>::new();
+            for (row_index, (key, _)) in rows.iter().enumerate() {
+                let key_index = key_indexes_by_partition[partition_index][row_index];
+                let fraction = fractions
+                    .get(key)
+                    .copied()
+                    .ok_or(RddError::MissingSamplingFraction)?;
+                let num_items = items_seen_by_key.entry(key_index).or_default();
+                let accept_bound = spark_binomial_lower_bound(BINOMIAL_DELTA, *num_items, fraction);
+                let waitlist_bound =
+                    spark_binomial_upper_bound(BINOMIAL_DELTA, *num_items, fraction);
+                let value = rng.next_double();
+                if value < accept_bound {
+                    accepted_by_key[key_index] = accepted_by_key[key_index]
+                        .checked_add(1)
+                        .ok_or(RddError::SampleSizeOverflow)?;
+                } else if value < waitlist_bound {
+                    total_waitlist = total_waitlist
+                        .checked_add(1)
+                        .ok_or(RddError::SampleSizeOverflow)?;
+                    if total_waitlist > MAX_EXACT_SAMPLE_WAITLIST {
+                        return Err(RddError::SampleSizeOverflow);
+                    }
+                    waitlists_by_key[key_index]
+                        .try_reserve(1)
+                        .map_err(|_| RddError::SampleSizeOverflow)?;
+                    waitlists_by_key[key_index].push(value);
+                }
+                last_bounds_by_key[key_index] = (accept_bound, waitlist_bound);
+                *num_items = num_items
+                    .checked_add(1)
+                    .ok_or(RddError::SampleSizeOverflow)?;
             }
         }
 
-        for positions in &positions_by_key {
+        let mut thresholds_by_key = vec![f64::NAN; positions_by_key.len()];
+        for (key_index, positions) in positions_by_key.iter().enumerate() {
             let key = &input_partitions[positions[0].0][positions[0].1].0;
             let fraction = fractions
                 .get(key)
                 .copied()
                 .ok_or(RddError::MissingSamplingFraction)?;
-            let requested = ((positions.len() as f64) * fraction).ceil();
-            if !requested.is_finite() || requested > usize::MAX as f64 {
+            let sample_size = ((positions.len() as f64) * fraction).ceil();
+            if !sample_size.is_finite() || sample_size > usize::MAX as f64 {
                 return Err(RddError::SampleSizeOverflow);
             }
-            let requested = (requested as usize).min(positions.len());
-            if requested == positions.len() {
-                for &(partition, row) in positions {
-                    selected[partition][row] = true;
+            let sample_size = sample_size as usize;
+            let num_accepted = accepted_by_key[key_index];
+            let waitlist = &mut waitlists_by_key[key_index];
+            let (accept_bound, waitlist_bound) = last_bounds_by_key[key_index];
+            thresholds_by_key[key_index] = if num_accepted > sample_size {
+                accept_bound
+            } else {
+                let num_waitlist_accepted = sample_size - num_accepted;
+                if num_waitlist_accepted >= waitlist.len() {
+                    waitlist_bound
+                } else {
+                    waitlist.sort_by(f64::total_cmp);
+                    waitlist[num_waitlist_accepted]
                 }
-                continue;
             }
-            if requested == 0 {
-                continue;
-            }
-            let mut ordered = positions
-                .iter()
-                .map(|&(partition, row)| (priorities[partition][row], partition, row))
-                .collect::<Vec<_>>();
-            ordered.select_nth_unstable_by(requested, |left, right| left.0.total_cmp(&right.0));
-            for &(_, partition, row) in &ordered[..requested] {
-                selected[partition][row] = true;
+        }
+
+        for (partition_index, rows) in input_partitions.iter().enumerate() {
+            let mut rng = SparkXorShiftRandom::new(seed.wrapping_add(partition_index as i64));
+            for (row_index, _) in rows.iter().enumerate() {
+                let value = rng.next_double();
+                let key_index = key_indexes_by_partition[partition_index][row_index];
+                selected[partition_index][row_index] = value < thresholds_by_key[key_index];
             }
         }
     }
