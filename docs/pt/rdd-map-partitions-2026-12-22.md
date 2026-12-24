@@ -18,3 +18,7 @@ O código Rust coincide nos resultados locais, limites de partição, callback l
 - Target permaneceu em **130 GB**, abaixo do teto de 150 GB.
 
 Referência e teste: `crates/engine-rdd/tests/reference/RddMapPartitionsReference.py` e `crates/engine-rdd/tests/native_rdd_map_partitions_compat.rs`. O oráculo confirmou comportamento em local mode; retries, serialização dos callbacks Python e scheduling distribuído não foram cobertos.
+
+## Atualização 2026-12-24: preservação do partitioner
+
+`map_partitions_with_preserves_partitioning(function, bool)` e `map_partitions_with_index_and_preserves_partitioning(function, bool)` agora carregam a opção Spark. O padrão dos métodos existentes é `false`; `true` copia a metadata. Os quatro testes e o oráculo estão em `docs/pt/rdd-preserves-partitioning-2026-12-24.md`.

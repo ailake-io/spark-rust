@@ -1464,11 +1464,29 @@ where
         U: Clone + Send + Sync + 'static,
         F: Fn(T) -> U + Send + Sync + 'static,
     {
+        self.map_with_preserves_partitioning(function, false)
+    }
+
+    /// Variante de [`Rdd::map`] que permite conservar o particionador quando
+    /// a função mantém cada chave na partição de origem.
+    pub fn map_with_preserves_partitioning<U, F>(
+        &self,
+        function: F,
+        preserves_partitioning: bool,
+    ) -> Rdd<U>
+    where
+        U: Clone + Send + Sync + 'static,
+        F: Fn(T) -> U + Send + Sync + 'static,
+    {
         let parent = self.clone();
         Rdd {
             partition_count: self.partition_count,
             cache_clear: None,
-            metadata: RddMetadata::derived(&parent),
+            metadata: if preserves_partitioning {
+                RddMetadata::derived_preserving_partitioner(&parent)
+            } else {
+                RddMetadata::derived(&parent)
+            },
             compute: Arc::new(move |partition| {
                 Ok(parent
                     .compute_partition(partition)?
@@ -1507,11 +1525,31 @@ where
         I::IntoIter: Send,
         F: Fn(T) -> I + Send + Sync + 'static,
     {
+        self.flat_map_with_preserves_partitioning(function, false)
+    }
+
+    /// Variante de [`Rdd::flat_map`] que permite conservar o particionador
+    /// quando todos os resultados continuam associados à chave de origem.
+    pub fn flat_map_with_preserves_partitioning<U, I, F>(
+        &self,
+        function: F,
+        preserves_partitioning: bool,
+    ) -> Rdd<U>
+    where
+        U: Clone + Send + Sync + 'static,
+        I: IntoIterator<Item = U>,
+        I::IntoIter: Send,
+        F: Fn(T) -> I + Send + Sync + 'static,
+    {
         let parent = self.clone();
         Rdd {
             partition_count: self.partition_count,
             cache_clear: None,
-            metadata: RddMetadata::derived(&parent),
+            metadata: if preserves_partitioning {
+                RddMetadata::derived_preserving_partitioner(&parent)
+            } else {
+                RddMetadata::derived(&parent)
+            },
             compute: Arc::new(move |partition| {
                 Ok(parent
                     .compute_partition(partition)?
@@ -1528,11 +1566,28 @@ where
         U: Clone + Send + Sync + 'static,
         F: Fn(Vec<T>) -> Vec<U> + Send + Sync + 'static,
     {
+        self.map_partitions_with_preserves_partitioning(function, false)
+    }
+
+    /// Variante de [`Rdd::map_partitions`] que permite conservar o particionador.
+    pub fn map_partitions_with_preserves_partitioning<U, F>(
+        &self,
+        function: F,
+        preserves_partitioning: bool,
+    ) -> Rdd<U>
+    where
+        U: Clone + Send + Sync + 'static,
+        F: Fn(Vec<T>) -> Vec<U> + Send + Sync + 'static,
+    {
         let parent = self.clone();
         Rdd {
             partition_count: self.partition_count,
             cache_clear: None,
-            metadata: RddMetadata::derived(&parent),
+            metadata: if preserves_partitioning {
+                RddMetadata::derived_preserving_partitioner(&parent)
+            } else {
+                RddMetadata::derived(&parent)
+            },
             compute: Arc::new(move |partition| Ok(function(parent.compute_partition(partition)?))),
         }
     }
@@ -1543,11 +1598,29 @@ where
         U: Clone + Send + Sync + 'static,
         F: Fn(usize, Vec<T>) -> Vec<U> + Send + Sync + 'static,
     {
+        self.map_partitions_with_index_and_preserves_partitioning(function, false)
+    }
+
+    /// Variante de [`Rdd::map_partitions_with_index`] que permite conservar o
+    /// particionador quando a função mantém as chaves na partição de origem.
+    pub fn map_partitions_with_index_and_preserves_partitioning<U, F>(
+        &self,
+        function: F,
+        preserves_partitioning: bool,
+    ) -> Rdd<U>
+    where
+        U: Clone + Send + Sync + 'static,
+        F: Fn(usize, Vec<T>) -> Vec<U> + Send + Sync + 'static,
+    {
         let parent = self.clone();
         Rdd {
             partition_count: self.partition_count,
             cache_clear: None,
-            metadata: RddMetadata::derived(&parent),
+            metadata: if preserves_partitioning {
+                RddMetadata::derived_preserving_partitioner(&parent)
+            } else {
+                RddMetadata::derived(&parent)
+            },
             compute: Arc::new(move |partition| {
                 Ok(function(partition, parent.compute_partition(partition)?))
             }),
