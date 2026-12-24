@@ -532,6 +532,9 @@ fn output_aggregate(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPla
         let child = output_aggregate(Arc::clone(plan.children()[0]))?;
         return plan.with_new_children(vec![child]);
     }
+    if let Some(sorted) = spark_window_order(&plan)? {
+        return Ok(sorted);
+    }
     let Some(aggregate) = plan.downcast_ref::<AggregateExec>() else {
         return Ok(plan);
     };
@@ -661,4 +664,45 @@ fn spark_output_order(
         maps.push(take_record_batch(&batch, &order)?);
     }
     Ok(maps)
+}
+
+/// A partitioned window's output in Spark's order: AQE coalesces the small
+/// shuffle into one reduce partition, whose sort orders every row by the
+/// partition keys (NULLs first), then the window order. Ties keep window
+/// order (the stable sort rule runs later).
+// ponytail: past spark.sql.adaptive.advisoryPartitionSizeInBytes Spark
+// keeps several sorted partitions; this sorts everything into one.
+fn spark_window_order(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    use datafusion::arrow::compute::SortOptions;
+    use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+    use datafusion::physical_plan::sorts::sort::SortExec;
+    use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
+    let (keys, exprs) = if let Some(window) = plan.downcast_ref::<BoundedWindowAggExec>() {
+        (window.partition_keys(), window.window_expr())
+    } else if let Some(window) = plan.downcast_ref::<WindowAggExec>() {
+        (window.partition_keys(), window.window_expr())
+    } else {
+        return Ok(None);
+    };
+    if keys.is_empty() {
+        return Ok(None);
+    }
+    let first = SortOptions {
+        descending: false,
+        nulls_first: true,
+    };
+    let mut ordering: Vec<PhysicalSortExpr> = keys
+        .into_iter()
+        .map(|key| PhysicalSortExpr::new(key, first))
+        .collect();
+    ordering.extend(exprs[0].order_by().iter().cloned());
+    let Some(ordering) = LexOrdering::new(ordering) else {
+        return Ok(None);
+    };
+    let input: Arc<dyn ExecutionPlan> = if plan.properties().partitioning.partition_count() > 1 {
+        Arc::new(CoalescePartitionsExec::new(Arc::clone(plan)))
+    } else {
+        Arc::clone(plan)
+    };
+    Ok(Some(Arc::new(SortExec::new(ordering, input))))
 }

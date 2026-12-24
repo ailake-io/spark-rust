@@ -114,6 +114,18 @@ async fn group_by_output_follows_spark_hash_aggregate() {
         .await,
         ["a", "b", "c", "d", "e"]
     );
+    // A window's output: one coalesced reduce partition sorted by the
+    // partition keys (NULLs first), ties in map order.
+    assert_eq!(
+        column_strings(
+            &session,
+            "SELECT id, count(*) OVER (PARTITION BY cast(id % 3 AS string)) FROM range(9)"
+        )
+        .await,
+        [
+            "0 3", "3 3", "6 3", "1 3", "4 3", "7 3", "2 3", "5 3", "8 3"
+        ]
+    );
     // Spark runs it as two aggregates; the inner one is the outer's map.
     assert_eq!(
         column_strings(

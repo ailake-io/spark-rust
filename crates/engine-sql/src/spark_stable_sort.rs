@@ -97,7 +97,7 @@ impl PhysicalOptimizerRule for SparkStableSortRule {
             let Some(sort) = plan.downcast_ref::<SortExec>() else {
                 return Ok(Transformed::no(plan));
             };
-            if sort.fetch().is_some() || sort.input().downcast_ref::<PositionExec>().is_some() {
+            if sort.fetch().is_some() || positioned(sort.input()) {
                 return Ok(Transformed::no(plan));
             }
             let input = Arc::clone(sort.input());
@@ -139,7 +139,20 @@ pub(crate) fn stable_sort(
     let schema = input.schema();
     let width = schema.fields().len();
     let swap_key = swap.then(|| Arc::clone(&keys[0].expr));
-    let positioned: Arc<dyn ExecutionPlan> = Arc::new(PositionExec::new(input, swap_key));
+    // Behind a hash exchange the position is the map-side one, as Spark's
+    // sort task reads its shuffle blocks in map order.
+    let positioned: Arc<dyn ExecutionPlan> = match input.downcast_ref::<RepartitionExec>() {
+        Some(exchange)
+            if swap_key.is_none()
+                && matches!(exchange.partitioning(), Partitioning::Hash(..))
+                && !exchange.preserve_order() =>
+        {
+            let maps: Arc<dyn ExecutionPlan> =
+                Arc::new(PositionExec::new(Arc::clone(exchange.input()), None));
+            Arc::clone(&input).with_new_children(vec![maps])?
+        }
+        _ => Arc::new(PositionExec::new(input, swap_key)),
+    };
     keys.push(PhysicalSortExpr::new(
         Arc::new(Column::new(POSITION, width)),
         SortOptions::default(),
@@ -165,6 +178,14 @@ pub(crate) fn stable_sort(
     )?))
 }
 
+/// A [`PositionExec`], directly or behind the hash exchange it numbers.
+fn positioned(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    plan.downcast_ref::<PositionExec>().is_some()
+        || plan
+            .downcast_ref::<RepartitionExec>()
+            .is_some_and(|exchange| exchange.input().downcast_ref::<PositionExec>().is_some())
+}
+
 fn reads_kept_order(plan: &Arc<dyn ExecutionPlan>) -> bool {
     if plan.downcast_ref::<KeepOrderExec>().is_some() {
         return true;
@@ -182,7 +203,7 @@ fn merge_by_position(merge: &SortPreservingMergeExec) -> Result<Option<Arc<dyn E
     let Some(sort) = projection.input().downcast_ref::<SortExec>() else {
         return Ok(None);
     };
-    if sort.input().downcast_ref::<PositionExec>().is_none() {
+    if !positioned(sort.input()) {
         return Ok(None);
     }
     let merged = SortPreservingMergeExec::new(sort.expr().clone(), Arc::clone(projection.input()))
