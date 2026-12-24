@@ -45,11 +45,22 @@ impl ScalarUDFImpl for SparkArrayFunction {
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        let has_string = arg_types.iter().any(DataType::is_string);
+        let has_numeric = arg_types.iter().any(DataType::is_numeric);
         let has_float = arg_types.iter().any(DataType::is_floating);
         let has_decimal = arg_types
             .iter()
             .any(|t| matches!(t, DataType::Decimal128(..) | DataType::Decimal256(..)));
-        let mut types = if !(has_float && has_decimal) {
+        let mut types = if has_string && has_numeric {
+            let target = if has_float || has_decimal {
+                DataType::Float64
+            } else {
+                // Spark's ANSI array coercion promotes STRING + integral to
+                // BIGINT, even when the integral literal is narrower.
+                DataType::Int64
+            };
+            self.inner.coerce_types(&vec![target; arg_types.len()])?
+        } else if !(has_float && has_decimal) {
             self.inner.coerce_types(arg_types)?
         } else {
             let widened = arg_types

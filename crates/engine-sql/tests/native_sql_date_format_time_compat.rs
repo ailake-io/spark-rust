@@ -13,6 +13,7 @@ async fn date_format_accepts_time_values() {
             "SELECT \
                 date_format(TIME '14:30:45.500', 'HH:mm:ss') AS whole_seconds, \
                 date_format(TIME '14:30:45.500', 'HH:mm:ss.SSS') AS milliseconds, \
+                date_format(CAST('12:34:56.123456789' AS TIME(3)), 'HH:mm:ss.SSS') AS precision_time, \
                 date_format(CAST(NULL AS TIME), 'HH:mm:ss') AS null_time",
         )
         .await
@@ -32,5 +33,6 @@ async fn date_format_accepts_time_values() {
         .collect::<Vec<_>>();
     assert_eq!(values[0].value(0), "14:30:45");
     assert_eq!(values[1].value(0), "14:30:45.500");
-    assert!(values[2].is_null(0));
+    assert_eq!(values[2].value(0), "12:34:56.123");
+    assert!(values[3].is_null(0));
 }

@@ -1,4 +1,17 @@
+use datafusion::arrow::array::{Array, LargeStringArray, StringArray, StringViewArray};
 use engine_sql::NativeSession;
+
+fn string_value(array: &dyn Array, row: usize) -> String {
+    if let Some(values) = array.as_any().downcast_ref::<StringArray>() {
+        values.value(row).to_owned()
+    } else if let Some(values) = array.as_any().downcast_ref::<LargeStringArray>() {
+        values.value(row).to_owned()
+    } else if let Some(values) = array.as_any().downcast_ref::<StringViewArray>() {
+        values.value(row).to_owned()
+    } else {
+        panic!("expected string-like result, got {}", array.data_type());
+    }
+}
 
 #[tokio::test]
 async fn checked_schema_preserves_time_gate_errors_for_time_outputs() {
@@ -29,6 +42,7 @@ async fn disabled_time_gate_distinguishes_typed_literals_from_explicit_casts() {
     for query in [
         "SELECT date_format(CAST('12:00:00' AS TIME), 'HH') AS hour",
         "SELECT date_format(CAST('12:00:00.123456' AS TIME(6)), 'HH') AS hour",
+        "SELECT date_format(CAST('12:00:00.123' AS TIME(3)), 'HH') AS hour",
         "SELECT date_format(TIME('12:00:00'), 'HH') AS hour",
     ] {
         let error = match session.sql(query).await {
@@ -62,15 +76,31 @@ async fn disabled_time_gate_distinguishes_typed_literals_from_explicit_casts() {
         .await
         .expect("TIME(6) cast should execute when TIME is enabled");
 
-    let precision_error = match session
-        .sql("SELECT date_format(CAST('12:00:00.123' AS TIME(3)), 'HH') AS hour")
-        .await
-    {
-        Err(error) => error,
-        Ok(_) => panic!("Spark rejects TIME(3), even with TIME enabled"),
-    };
-    assert!(
-        precision_error.to_string().contains("TIME(3)"),
-        "unsupported precision should name TIME(3): {precision_error}"
-    );
+    for (precision, expected) in [
+        (0, "12:34:56"),
+        (1, "12:34:56.1"),
+        (2, "12:34:56.12"),
+        (3, "12:34:56.123"),
+        (4, "12:34:56.1234"),
+        (5, "12:34:56.12345"),
+        (6, "12:34:56.123456"),
+    ] {
+        let query = format!(
+            "SELECT typeof(CAST('12:34:56.123456789' AS TIME({precision}))) AS kind, \
+                    CAST(CAST('12:34:56.123456789' AS TIME({precision})) AS STRING) AS value"
+        );
+        let batch = session
+            .sql(&query)
+            .await
+            .unwrap_or_else(|error| panic!("TIME({precision}) should plan: {error}"))
+            .collect()
+            .await
+            .unwrap_or_else(|error| panic!("TIME({precision}) should execute: {error}"))
+            .remove(0);
+        assert_eq!(
+            string_value(batch.column(0).as_ref(), 0),
+            format!("time({precision})")
+        );
+        assert_eq!(string_value(batch.column(1).as_ref(), 0), expected);
+    }
 }

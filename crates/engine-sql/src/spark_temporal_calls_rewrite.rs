@@ -32,27 +32,36 @@ impl VisitorMut for TemporalCallRewriter {
     type Break = ();
 
     fn pre_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Self::Break> {
-        // Bare or TIME(6) casts: Spark TIME defaults to microsecond
-        // precision; DF rejects TIME(6) cast targets and defaults bare TIME
-        // to nanoseconds, so route through spark_time_microsecond over a
-        // bare TIME cast (which DF accepts and parses as nanoseconds).
+        // Spark TIME supports precision 0..6. DataFusion's parser/runtime
+        // accepts the bare type but not all precision-qualified targets, so
+        // route precision-qualified casts through the internal converter.
         if let Expr::Cast {
             data_type: DataType::Time(precision, TimezoneInfo::None),
             ..
         } = expression
         {
+            let target_precision = *precision;
             if self.skip_time_literal_once {
                 self.skip_time_literal_once = false;
                 return ControlFlow::Continue(());
             }
-            if matches!(precision, None | Some(6)) {
+            if matches!(target_precision, None | Some(0..=6)) {
                 let mut original = expression.clone();
                 if let Expr::Cast { data_type, .. } = &mut original {
                     *data_type = DataType::Time(None, TimezoneInfo::None);
                 }
                 self.skip_time_literal_once = true;
-                *expression =
-                    mark_explicit_time_cast(function_call("spark_time_microsecond", original));
+                let converted = match target_precision {
+                    Some(precision) => function_call_args(
+                        "spark_time_microsecond",
+                        vec![
+                            original,
+                            Expr::Value(Value::Number(precision.to_string(), false).into()),
+                        ],
+                    ),
+                    None => function_call("spark_time_microsecond", original),
+                };
+                *expression = mark_explicit_time_cast(converted);
                 self.changed = true;
                 return ControlFlow::Continue(());
             }
