@@ -7623,7 +7623,7 @@ impl MakeYearMonthIntervalFunction {
         Self {
             signature: Signature::one_of(
                 vec![
-                    datafusion::logical_expr::TypeSignature::Any(0),
+                    datafusion::logical_expr::TypeSignature::Nullary,
                     datafusion::logical_expr::TypeSignature::Any(1),
                     datafusion::logical_expr::TypeSignature::Any(2),
                 ],

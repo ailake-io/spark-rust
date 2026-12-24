@@ -516,6 +516,13 @@ async fn date_arithmetic_and_decimal_casts_follow_spark() {
         columns("SELECT 3 * INTERVAL 1 HOUR, INTERVAL -7 SECOND").await,
         ["(INTERVAL '01' HOUR * 3)", "INTERVAL '-07' SECOND"]
     );
+    assert_eq!(
+        columns("SELECT typeof(make_interval(1)), make_ym_interval() IS NULL").await,
+        [
+            "typeof(make_interval(1, 0, 0, 0, 0, 0, 0.000000))",
+            "(make_ym_interval(0, 0) IS NULL)"
+        ]
+    );
     let error = value("SELECT INTERVAL 1 DAY / 0")
         .await
         .expect_err("divide");

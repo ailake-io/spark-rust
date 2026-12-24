@@ -1085,6 +1085,23 @@ fn function_call(name: &str, mut args: Vec<String>, distinct: bool) -> Option<St
             args.push("lambdafunction(namedlambdavariable(), namedlambdavariable())".into())
         }
         ("time_bucket", 2) => args.push("TIMESTAMP '1970-01-01 00:00:00'".into()),
+        ("make_interval" | "try_make_interval", 0..=6) => {
+            while args.len() < 6 {
+                args.push("0".into());
+            }
+            args.push("0.000000".into());
+        }
+        ("make_dt_interval", 0..=3) => {
+            while args.len() < 3 {
+                args.push("0".into());
+            }
+            args.push("0.000000".into());
+        }
+        ("make_ym_interval", 0..=1) => {
+            while args.len() < 2 {
+                args.push("0".into());
+            }
+        }
         ("months_between", 2) => args.push("true".into()),
         ("div", 2) => return Some(format!("({} div {})", args[0], args[1])),
         // Spark leaves the schema (and options) out of the name.
