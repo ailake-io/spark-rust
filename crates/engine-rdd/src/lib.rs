@@ -3052,10 +3052,14 @@ where
         Ok(Self {
             partition_count: self.partition_count,
             cache_clear: None,
-            metadata: RddMetadata::derived(&parent),
+            metadata: RddMetadata::derived_preserving_partitioner(&parent),
             compute: Arc::new(move |partition| {
-                let mut rng = SparkXorShiftRandom::new(seed.wrapping_add(partition as i64));
-                let mut poisson_rngs = HashMap::<u64, CommonsMathPoisson>::new();
+                // PySpark RDDStratifiedSampler seeds CPython random with
+                // seed XOR split, then mixes ten randint(0, 1) draws.
+                let mut rng = PythonRandom::new(seed ^ partition as i64);
+                for _ in 0..10 {
+                    let _ = rng.randint(0, 1)?;
+                }
                 let mut output = Vec::new();
                 for (key, value) in parent.compute_partition(partition)? {
                     let fraction = fractions
@@ -3063,14 +3067,9 @@ where
                         .copied()
                         .ok_or(RddError::MissingSamplingFraction)?;
                     let copies = if with_replacement {
-                        poisson_rngs
-                            .entry(fraction.to_bits())
-                            .or_insert_with(|| {
-                                CommonsMathPoisson::new(seed.wrapping_add(partition as i64))
-                            })
-                            .sample(fraction)?
+                        rng.poisson(fraction)?
                     } else {
-                        usize::from(rng.next_double() <= fraction)
+                        usize::from(rng.random() < fraction)
                     };
                     output
                         .try_reserve(copies)
@@ -3995,11 +3994,13 @@ where
     where
         W: Clone + Send + Sync + 'static,
     {
-        self.right_outer_join_with_partitions(
-            other,
-            self.partition_count.max(other.partition_count),
-        )
-        .expect("an RDD always has at least one partition")
+        let partition_count = self
+            .partition_count
+            .checked_add(other.partition_count)
+            .filter(|count| *count <= i32::MAX as usize)
+            .expect("the default rightOuterJoin partition count fits Spark's i32 limit");
+        self.right_outer_join_with_partitions(other, partition_count)
+            .expect("the default rightOuterJoin partition count is valid")
     }
 
     pub fn right_outer_join_with_partitions<W>(
@@ -4011,11 +4012,17 @@ where
         W: Clone + Send + Sync + 'static,
     {
         if partitions == 0 {
-            return Err(RddError::InvalidPartitionCount);
+            let mut output = zero_partition_rdd();
+            let partitioner: Arc<dyn RddPartitioner<K>> =
+                Arc::new(HashPartitioner { partitions: 0 });
+            output.metadata = RddMetadata::derived_with_partitioner(self, partitioner);
+            return Ok(output);
         }
-        Ok(other
-            .left_outer_join_with_partitions(self, partitions)?
-            .map(|(key, (right, left))| (key, (left, right))))
+        let partitioner: Arc<dyn RddPartitioner<K>> = Arc::new(HashPartitioner::new(partitions)?);
+        let joined = other.left_outer_join_with_partitions(self, partitions)?;
+        let mut output = joined.map(|(key, (right, left))| (key, (left, right)));
+        output.metadata = RddMetadata::derived_with_partitioner(&joined, partitioner);
+        Ok(output)
     }
 
     pub fn full_outer_join<W>(&self, other: &Rdd<(K, W)>) -> Rdd<(K, (Option<V>, Option<W>))>
@@ -5711,22 +5718,24 @@ impl DoubleStats {
 
     fn add(&mut self, value: f64) -> Result<(), RddError> {
         self.count = self.count.checked_add(1).ok_or(RddError::CountOverflow)?;
-        self.sum += value;
-        if self.count == 1 {
-            self.mean = value;
+        let delta = value - self.mean;
+        self.mean += delta / self.count as f64;
+        self.m2 += delta * (value - self.mean);
+        if value < self.min {
             self.min = value;
-            self.max = value;
-        } else {
-            let delta = value - self.mean;
-            self.mean += delta / self.count as f64;
-            self.m2 += delta * (value - self.mean);
-            self.min = spark_min(self.min, value);
-            self.max = spark_max(self.max, value);
         }
+        if value > self.max {
+            self.max = value;
+        }
+        // PySpark StatCounter derives sum from mean * count. This matters for
+        // IEEE infinities, where incremental addition can yield a different
+        // result from the running-mean update.
+        self.sum = self.mean * self.count as f64;
         Ok(())
     }
 
-    /// Combina contadores usando a fórmula estável de variância entre grupos.
+    /// Combina contadores usando os mesmos casos de tamanho que Spark
+    /// `StatCounter.mergeStats`.
     pub fn merge(&mut self, other: Self) -> Result<(), RddError> {
         if other.count == 0 {
             return Ok(());
@@ -5744,19 +5753,29 @@ impl DoubleStats {
         let left_count = self.count as f64;
         let right_count = other.count as f64;
         let total = total_count as f64;
-        self.mean += delta * right_count / total;
+        if u128::from(other.count) * 10 < u128::from(self.count) {
+            self.mean += delta * right_count / total;
+        } else if u128::from(self.count) * 10 < u128::from(other.count) {
+            self.mean = other.mean - delta * left_count / total;
+        } else {
+            self.mean = (self.mean * left_count + other.mean * right_count) / total;
+        }
         self.m2 += other.m2 + delta * delta * left_count * right_count / total;
-        self.sum += other.sum;
-        self.min = spark_min(self.min, other.min);
-        self.max = spark_max(self.max, other.max);
+        if other.min < self.min {
+            self.min = other.min;
+        }
+        if other.max > self.max {
+            self.max = other.max;
+        }
         self.count = total_count;
+        self.sum = self.mean * total;
         Ok(())
     }
 
     /// Variância populacional (divisor `N`).
     pub fn variance(self) -> f64 {
         if self.count == 0 {
-            0.0
+            f64::NAN
         } else {
             self.m2 / self.count as f64
         }
@@ -5765,7 +5784,7 @@ impl DoubleStats {
     /// Variância amostral (divisor `N - 1`).
     pub fn sample_variance(self) -> f64 {
         if self.count <= 1 {
-            0.0
+            f64::NAN
         } else {
             self.m2 / (self.count - 1) as f64
         }
@@ -5777,22 +5796,6 @@ impl DoubleStats {
 
     pub fn sample_stdev(self) -> f64 {
         self.sample_variance().sqrt()
-    }
-}
-
-fn spark_min(left: f64, right: f64) -> f64 {
-    if left.is_nan() || right.is_nan() {
-        f64::NAN
-    } else {
-        left.min(right)
-    }
-}
-
-fn spark_max(left: f64, right: f64) -> f64 {
-    if left.is_nan() || right.is_nan() {
-        f64::NAN
-    } else {
-        left.max(right)
     }
 }
 
@@ -5814,7 +5817,7 @@ impl Rdd<f64> {
         Ok(self.stats()?.mean)
     }
 
-    /// Variância populacional; valores vazios retornam zero, como Spark.
+    /// Variância populacional; RDD vazio retorna NaN, como Spark.
     pub fn variance(&self) -> Result<f64, RddError> {
         Ok(self.stats()?.variance())
     }
