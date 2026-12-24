@@ -223,7 +223,12 @@ async fn percentile_udafs_preserve_typed_year_month_and_day_time_inputs() {
 
 #[tokio::test]
 async fn percentile_cont_and_disc_support_time_values() {
-    let batches = NativeSession::new()
+    // Spark refuses a TIME result unless the TIME type is enabled.
+    let session = NativeSession::new();
+    session
+        .set_spark_config("spark.sql.timeType.enabled", "true")
+        .unwrap();
+    let batches = session
         .sql(
             "SELECT \
                 percentile_cont(0.5) WITHIN GROUP (ORDER BY value) AS continuous, \

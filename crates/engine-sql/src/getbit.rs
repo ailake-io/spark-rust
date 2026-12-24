@@ -143,8 +143,7 @@ impl ScalarUDFImpl for GetBitFunction {
             let bit = positions.value(row);
             if bit < 0 || bit >= bit_width {
                 return Err(DataFusionError::Execution(format!(
-                    "[INVALID_PARAMETER_VALUE.BIT_POSITION_RANGE] The value of parameter(s) `pos` in `getbit` is invalid: {bit}; expected a value between 0 and {}.",
-                    bit_width - 1
+                    "[INVALID_PARAMETER_VALUE.BIT_POSITION_RANGE] The value of parameter(s) `pos` in `getbit` is invalid: expects an integer value in [0, {bit_width}), but got {bit}. SQLSTATE: 22023"
                 )));
             }
             output.push(Some(((values.value(row) >> bit) & 1) as i8));

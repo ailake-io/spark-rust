@@ -815,6 +815,11 @@ impl AggregateUDFImpl for HllAggFunction {
         Ok(DataType::Binary)
     }
 
+    // Spark's sketch is never NULL (an empty sketch for no rows).
+    fn return_field(&self, _arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        Ok(Arc::new(Field::new(self.name(), DataType::Binary, false)))
+    }
+
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
         Ok(vec![Arc::new(Field::new(
             format!("{}_sketch", args.name),
@@ -1075,6 +1080,18 @@ impl ScalarUDFImpl for HllScalarFunction {
         } else {
             DataType::Int64
         })
+    }
+
+    // NULL only from a NULL sketch.
+    fn return_field_from_args(
+        &self,
+        args: datafusion::logical_expr::ReturnFieldArgs,
+    ) -> Result<FieldRef> {
+        Ok(Arc::new(Field::new(
+            self.name(),
+            self.return_type(&[])?,
+            args.arg_fields.iter().any(|field| field.is_nullable()),
+        )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {

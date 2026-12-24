@@ -789,11 +789,19 @@ impl ScalarUDFImpl for NegateFunction {
     fn simplify(
         &self,
         mut args: Vec<datafusion::logical_expr::Expr>,
-        _info: &datafusion::logical_expr::simplify::SimplifyContext,
+        info: &datafusion::logical_expr::simplify::SimplifyContext,
     ) -> Result<datafusion::logical_expr::simplify::ExprSimplifyResult> {
         let Some(arg) = args.pop() else {
             return Err(DataFusionError::Plan("- expects one argument".into()));
         };
+        // Without ANSI an integer negation wraps; constant folding of
+        // `Expr::Negative` would raise instead.
+        if self.negate
+            && !info.config_options().execution.enable_ansi_mode
+            && info.get_data_type(&arg).is_ok_and(|t| t.is_integer())
+        {
+            return Ok(datafusion::logical_expr::simplify::ExprSimplifyResult::Original(vec![arg]));
+        }
         Ok(
             datafusion::logical_expr::simplify::ExprSimplifyResult::Simplified(if self.negate {
                 datafusion::logical_expr::Expr::Negative(Box::new(arg))
@@ -809,6 +817,16 @@ impl ScalarUDFImpl for NegateFunction {
         };
         if !self.negate {
             return Ok(value.clone());
+        }
+        if !args.config_options.execution.enable_ansi_mode && value.data_type().is_integer() {
+            let array = value.to_array(1)?;
+            let negated = datafusion::arrow::compute::kernels::numeric::neg_wrapping(&array)?;
+            return Ok(match value {
+                ColumnarValue::Scalar(_) => ColumnarValue::Scalar(
+                    datafusion::common::ScalarValue::try_from_array(&negated, 0)?,
+                ),
+                ColumnarValue::Array(_) => ColumnarValue::Array(negated),
+            });
         }
         match value {
             ColumnarValue::Scalar(scalar) => Ok(ColumnarValue::Scalar(scalar.arithmetic_negate()?)),

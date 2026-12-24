@@ -170,6 +170,8 @@ pub(crate) struct SessionCatalog {
     metastore: Option<PathBuf>,
     /// Bancos além de `default` (que usa a raiz do warehouse): nome → (local, comentário).
     databases: BTreeMap<String, (PathBuf, Option<String>)>,
+    /// `WITH DBPROPERTIES` / `ALTER DATABASE ... SET DBPROPERTIES`.
+    database_properties: BTreeMap<String, BTreeMap<String, String>>,
     tables: BTreeMap<(String, String), CatalogTable>,
     /// `CREATE FUNCTION` (persistent): (database, name) → function.
     functions: BTreeMap<(String, String), CatalogFunction>,
@@ -221,6 +223,7 @@ impl SessionCatalog {
         let metastore = metastore.map(absolute);
         let mut tables = BTreeMap::new();
         let mut databases = BTreeMap::new();
+        let mut database_properties = BTreeMap::new();
         let mut functions = BTreeMap::new();
         if let Some(file) = metastore.as_ref().map(|dir| dir.join(METASTORE_FILE)) {
             if file.exists() {
@@ -268,6 +271,9 @@ impl SessionCatalog {
                         .get("comment")
                         .and_then(Value::as_str)
                         .map(str::to_owned);
+                    if let Some(properties) = entry.get("properties").and_then(string_map) {
+                        database_properties.insert(name.to_owned(), properties);
+                    }
                     databases.insert(name.to_owned(), (PathBuf::from(location), comment));
                 }
                 for entry in value
@@ -305,6 +311,7 @@ impl SessionCatalog {
             warehouse,
             metastore,
             databases,
+            database_properties,
             tables,
             functions,
             version: 1,
@@ -339,6 +346,35 @@ impl SessionCatalog {
 
     pub fn database_exists(&self, database: &str) -> bool {
         database == DEFAULT_DATABASE || self.databases.contains_key(database)
+    }
+
+    pub fn database_properties(&self, database: &str) -> BTreeMap<String, String> {
+        self.database_properties.get(database).cloned().unwrap_or_default()
+    }
+
+    /// `ALTER DATABASE ... SET DBPROPERTIES|LOCATION` (only the metadata changes).
+    pub fn alter_database(
+        &mut self,
+        name: &str,
+        properties: Vec<(String, String)>,
+        location: Option<PathBuf>,
+    ) -> Result<(), ConnectError> {
+        if !self.database_exists(name) {
+            return Err(schema_not_found(name));
+        }
+        if let Some(location) = location {
+            let Some(entry) = self.databases.get_mut(name) else {
+                return Err(ConnectError::UnsupportedPlan(
+                    "ALTER DATABASE default SET LOCATION is not supported by the native catalog".into(),
+                ));
+            };
+            entry.0 = absolute(location);
+        }
+        self.database_properties
+            .entry(name.to_owned())
+            .or_default()
+            .extend(properties);
+        self.changed()
     }
 
     pub fn database_description(&self, database: &str) -> Option<String> {
@@ -376,7 +412,7 @@ impl SessionCatalog {
                 return Ok(());
             }
             return Err(ConnectError::UnsupportedPlan(format!(
-                "[SCHEMA_ALREADY_EXISTS] Cannot create schema `{name}` because it already exists. Choose a different name, drop the existing schema, or add the IF NOT EXISTS clause to tolerate pre-existing schema."
+                "[SCHEMA_ALREADY_EXISTS] Cannot create schema `{name}` because it already exists.\nChoose a different name, drop the existing schema, or add the IF NOT EXISTS clause to tolerate pre-existing schema. SQLSTATE: 42P06"
             )));
         }
         let location = location
@@ -414,7 +450,7 @@ impl SessionCatalog {
         let has_functions = self.functions.keys().any(|(db, _)| db == name);
         if (!tables.is_empty() || has_functions) && !cascade {
             return Err(ConnectError::UnsupportedPlan(format!(
-                "[SCHEMA_NOT_EMPTY] Cannot drop a schema `{name}` because it contains objects. Use DROP SCHEMA ... CASCADE to drop the schema and all its objects."
+                "[SCHEMA_NOT_EMPTY] Cannot drop a schema `{name}` because it contains objects.\nUse DROP SCHEMA ... CASCADE to drop the schema and all its objects. SQLSTATE: 2BP01"
             )));
         }
         for table in tables {
@@ -426,6 +462,7 @@ impl SessionCatalog {
         self.functions.retain(|(db, _), _| db != name);
         remove_dir_if_exists(&location)?;
         self.databases.remove(name);
+        self.database_properties.remove(name);
         self.changed()
     }
 
@@ -495,6 +532,7 @@ impl SessionCatalog {
                 "name": name,
                 "location": location.to_string_lossy(),
                 "comment": comment,
+                "properties": self.database_properties.get(name),
             })).collect::<Vec<_>>(),
             "tables": self.tables.values().map(CatalogTable::to_json).collect::<Vec<_>>(),
             "functions": self.functions.iter().map(|((database, name), function)| json!({
@@ -526,7 +564,7 @@ impl SessionCatalog {
 
 pub(crate) fn schema_not_found(name: &str) -> ConnectError {
     ConnectError::UnsupportedPlan(format!(
-        "[SCHEMA_NOT_FOUND] The schema `spark_catalog`.`{name}` cannot be found. Verify the spelling and correctness of the schema and catalog."
+        "[SCHEMA_NOT_FOUND] The schema `spark_catalog`.`{name}` cannot be found. Verify the spelling and correctness of the schema and catalog.\nIf you did not qualify the name with a catalog, verify the current_schema() output, or qualify the name with the correct catalog.\nTo tolerate the error on drop use DROP SCHEMA IF EXISTS. SQLSTATE: 42704"
     ))
 }
 
@@ -717,6 +755,18 @@ pub(crate) enum CatalogStatement {
         if_not_exists: bool,
         comment: Option<String>,
         location: Option<String>,
+        properties: Vec<(String, String)>,
+    },
+    /// `ALTER DATABASE name SET DBPROPERTIES (...)` / `SET LOCATION 'path'`.
+    AlterDatabase {
+        name: String,
+        properties: Vec<(String, String)>,
+        location: Option<String>,
+    },
+    /// `DESCRIBE DATABASE [EXTENDED] name`.
+    DescribeDatabase {
+        name: String,
+        extended: bool,
     },
     DropDatabase {
         name: String,
@@ -872,6 +922,46 @@ impl Parser {
         }
     }
 
+    /// `(key = 'value', ...)`: keys quoted or dotted words, values literals.
+    fn properties(&mut self) -> Option<Vec<(String, String)>> {
+        if self.tokens.get(self.position) != Some(&Token::Symbol('(')) {
+            return None;
+        }
+        self.position += 1;
+        let mut output = Vec::new();
+        loop {
+            let mut key = match self.tokens.get(self.position)? {
+                Token::Text(key) | Token::Quoted(key) | Token::Word(key) => key.clone(),
+                Token::Symbol(_) => return None,
+            };
+            self.position += 1;
+            while self.tokens.get(self.position) == Some(&Token::Symbol('.')) {
+                let Some(Token::Word(part)) = self.tokens.get(self.position + 1) else {
+                    return None;
+                };
+                key = format!("{key}.{part}");
+                self.position += 2;
+            }
+            if self.tokens.get(self.position) == Some(&Token::Symbol('=')) {
+                self.position += 1;
+            }
+            let value = match self.tokens.get(self.position)? {
+                Token::Text(value) | Token::Word(value) => value.clone(),
+                _ => return None,
+            };
+            self.position += 1;
+            output.push((key, value));
+            match self.tokens.get(self.position)? {
+                Token::Symbol(',') => self.position += 1,
+                Token::Symbol(')') => {
+                    self.position += 1;
+                    return Some(output);
+                }
+                _ => return None,
+            }
+        }
+    }
+
     fn done(&self) -> bool {
         self.position == self.tokens.len()
     }
@@ -910,8 +1000,17 @@ pub(crate) fn parse_catalog_statement(sql: &str) -> Option<Result<CatalogStateme
         let name = parts.and_then(database_name);
         let mut comment = None;
         let mut location = None;
+        let mut properties = Vec::new();
         loop {
-            if parser.keyword("COMMENT") {
+            if parser.keyword("WITH") {
+                if !parser.any_keyword(&["DBPROPERTIES", "PROPERTIES"]) {
+                    return Some(Err(syntax_error(sql)));
+                }
+                match parser.properties() {
+                    Some(pairs) => properties.extend(pairs),
+                    None => return Some(Err(syntax_error(sql))),
+                }
+            } else if parser.keyword("COMMENT") {
                 comment = parser.text();
                 if comment.is_none() {
                     return Some(Err(syntax_error(sql)));
@@ -930,7 +1029,50 @@ pub(crate) fn parse_catalog_statement(sql: &str) -> Option<Result<CatalogStateme
             if_not_exists,
             comment,
             location,
+            properties,
         })
+    } else if {
+        parser.position = 0;
+        parser.keyword("ALTER") && parser.any_keyword(NAMESPACE)
+    } {
+        let parts = parser.identifier();
+        if other_catalog(&parts) {
+            return None;
+        }
+        let name = parts.and_then(database_name);
+        if !parser.keyword("SET") {
+            return Some(Err(syntax_error(sql)));
+        }
+        let (properties, location) = if parser.any_keyword(&["DBPROPERTIES", "PROPERTIES"]) {
+            match parser.properties() {
+                Some(pairs) => (pairs, None),
+                None => return Some(Err(syntax_error(sql))),
+            }
+        } else if parser.keyword("LOCATION") {
+            match parser.text() {
+                Some(path) => (Vec::new(), Some(path)),
+                None => return Some(Err(syntax_error(sql))),
+            }
+        } else {
+            return Some(Err(syntax_error(sql)));
+        };
+        name.map(|name| CatalogStatement::AlterDatabase {
+            name,
+            properties,
+            location,
+        })
+    } else if {
+        parser.position = 0;
+        parser.any_keyword(&["DESCRIBE", "DESC"]) && parser.any_keyword(NAMESPACE)
+    } {
+        let extended = parser.keyword("EXTENDED");
+        let parts = parser.identifier();
+        if other_catalog(&parts) {
+            return None;
+        }
+        parts
+            .and_then(database_name)
+            .map(|name| CatalogStatement::DescribeDatabase { name, extended })
     } else if {
         parser.position = 0;
         parser.keyword("DROP") && parser.any_keyword(NAMESPACE)
@@ -1109,6 +1251,32 @@ mod tests {
                 if_not_exists: true,
                 comment: Some("c".into()),
                 location: Some("/tmp/x".into()),
+                properties: Vec::new(),
+            })
+        );
+        assert_eq!(
+            parse("CREATE DATABASE d WITH DBPROPERTIES ('a' = '1', b.c 2) COMMENT 'x'"),
+            Some(CreateDatabase {
+                name: "d".into(),
+                if_not_exists: false,
+                comment: Some("x".into()),
+                location: None,
+                properties: vec![("a".into(), "1".into()), ("b.c".into(), "2".into())],
+            })
+        );
+        assert_eq!(
+            parse("ALTER SCHEMA d SET DBPROPERTIES ('k'='v')"),
+            Some(AlterDatabase {
+                name: "d".into(),
+                properties: vec![("k".into(), "v".into())],
+                location: None,
+            })
+        );
+        assert_eq!(
+            parse("DESC DATABASE EXTENDED d"),
+            Some(DescribeDatabase {
+                name: "d".into(),
+                extended: true
             })
         );
         assert_eq!(
@@ -1223,6 +1391,53 @@ pub(crate) fn partition_names(table: &CatalogTable) -> Result<Vec<String>, Conne
     }
     names.sort();
     Ok(names)
+}
+
+/// Spark's `PARTITIONS_NOT_FOUND` for a spec column that is not a partition column.
+pub(crate) fn unknown_partition_column(table: &CatalogTable, column: &str) -> ConnectError {
+    ConnectError::UnsupportedPlan(format!(
+        "[PARTITIONS_NOT_FOUND] The partition(s) `{column}` cannot be found in table {}.\nVerify the partition specification and table name.\nTo tolerate the error on drop use ALTER TABLE … DROP IF EXISTS PARTITION. SQLSTATE: 428FT",
+        table.quoted_name()
+    ))
+}
+
+/// Partitions matching a (possibly partial) `PARTITION (c = v, ...)` spec:
+/// their directories and `c=v/...` names, sorted like `SHOW PARTITIONS`.
+pub(crate) fn matching_partitions(
+    table: &CatalogTable,
+    spec: &[(String, String)],
+) -> Result<Vec<(PathBuf, String)>, ConnectError> {
+    let mut wanted = Vec::new();
+    for (column, value) in spec {
+        let Some(index) = table
+            .partition_columns
+            .iter()
+            .position(|part| part.eq_ignore_ascii_case(column))
+        else {
+            return Err(unknown_partition_column(table, column));
+        };
+        wanted.push((index, value));
+    }
+    let mut output = partition_leaves(&table.location, &table.partition_columns)?
+        .into_iter()
+        .filter(|(_, values)| {
+            wanted
+                .iter()
+                .all(|(index, value)| values[*index].as_deref() == Some(value.as_str()))
+        })
+        .filter_map(|(path, _)| {
+            let name = path
+                .strip_prefix(&table.location)
+                .ok()?
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            Some((path, name))
+        })
+        .collect::<Vec<_>>();
+    output.sort_by(|left, right| left.1.cmp(&right.1));
+    Ok(output)
 }
 
 /// `QuotingUtils.quoteIfNeeded` do Spark.

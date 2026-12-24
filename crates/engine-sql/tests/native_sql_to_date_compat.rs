@@ -17,6 +17,18 @@ fn date_values(batch: &datafusion::arrow::record_batch::RecordBatch) -> Vec<Opti
     values
 }
 
+/// The error of a query that fails when planned or when run.
+async fn failure(session: &NativeSession, sql: &str) -> String {
+    match session.sql(sql).await {
+        Ok(dataframe) => dataframe
+            .collect()
+            .await
+            .expect_err("the query should fail")
+            .to_string(),
+        Err(error) => error.to_string(),
+    }
+}
+
 #[tokio::test]
 async fn to_date_returns_date_for_default_and_explicit_patterns_and_propagates_null() {
     let batches = NativeSession::new()
@@ -66,15 +78,28 @@ async fn to_date_invalid_input_obeys_ansi_and_non_ansi_modes() {
         .sql(
             "SELECT \
                 to_date('2023-02-29') AS invalid_default, \
-                to_date('not a date', 'yyyy/MM/dd') AS invalid_formatted, \
-                to_date('2020-01-01', 'invalid pattern') AS invalid_pattern",
+                to_date('not a date', 'yyyy/MM/dd') AS invalid_formatted",
         )
         .await
         .expect("non-ANSI invalid inputs should plan")
         .collect()
         .await
         .expect("non-ANSI invalid inputs should become NULL");
-    assert_eq!(date_values(&batches[0]), [None, None, None]);
+    assert_eq!(date_values(&batches[0]), [None, None]);
+    // A pattern Spark cannot build fails whatever the ANSI mode.
+    let error = failure(&session, "SELECT to_date('2020-01-01', 'invalid pattern')").await;
+    assert!(error.contains(
+        "[INCONSISTENT_BEHAVIOR_CROSS_VERSION.DATETIME_WEEK_BASED_PATTERN] You may get a different result due to the upgrading to Spark >= 3.0:\nAll week-based patterns are unsupported since Spark 3.0, detected week-based character: e."
+    ));
+}
+
+#[tokio::test]
+async fn to_date_with_pattern_raises_cannot_parse_timestamp_under_ansi() {
+    let session = NativeSession::new();
+    let error = failure(&session, "SELECT to_date('2024/01/02', 'yyyy-MM-dd')").await;
+    assert!(error.contains(
+        "[CANNOT_PARSE_TIMESTAMP] Text '2024/01/02' could not be parsed at index 4. Use `try_to_date` to tolerate invalid input string and return NULL instead. SQLSTATE: 22007"
+    ));
 }
 
 #[tokio::test]

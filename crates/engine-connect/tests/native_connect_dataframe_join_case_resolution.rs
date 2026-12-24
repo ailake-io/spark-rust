@@ -168,7 +168,7 @@ async fn using_join_resolves_each_side_with_spark_case_sensitivity() {
     assert!(
         error
             .to_string()
-            .contains("join column \"id\" does not exist")
+            .contains("[UNRESOLVED_USING_COLUMN_FOR_JOIN] USING column `id` cannot be resolved on the left side of the join.")
     );
 }
 

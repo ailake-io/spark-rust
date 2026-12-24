@@ -68,6 +68,17 @@ impl AggregateUDFImpl for SparkMedianFunction {
         }
     }
 
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        let types = arg_fields
+            .iter()
+            .map(|field| field.data_type().clone())
+            .collect::<Vec<_>>();
+        Ok(Arc::new(crate::try_avg::interval_result_field(
+            Field::new(self.name(), self.return_type(&types)?, true),
+            arg_fields.first(),
+        )))
+    }
+
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
         let input = args
             .input_fields

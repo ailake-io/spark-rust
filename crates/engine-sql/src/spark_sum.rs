@@ -1,6 +1,6 @@
-//! Spark's `sum` over NULL-typed input returns a NULL DOUBLE; DataFusion's
-//! `sum` rejects the Null type. This wraps DataFusion's `sum` and only maps
-//! Null arguments to DOUBLE.
+//! Spark's `sum` over NULL-typed input returns a NULL DOUBLE, and string
+//! input is cast to DOUBLE; DataFusion's `sum` rejects both. This wraps
+//! DataFusion's `sum` and only maps those arguments to DOUBLE.
 
 use std::sync::Arc;
 
@@ -38,7 +38,11 @@ impl AggregateUDFImpl for SparkSum {
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
-        if arg_types == [DataType::Null] {
+        // Spark reads NULL and string input as DOUBLE.
+        if matches!(
+            arg_types,
+            [DataType::Null | DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View]
+        ) {
             return Ok(vec![DataType::Float64]);
         }
         let fields = arg_types
@@ -53,6 +57,22 @@ impl AggregateUDFImpl for SparkSum {
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
         self.inner.return_type(arg_types)
+    }
+
+    /// An interval sum keeps Spark's qualifier (`INTERVAL DAY` stays DAY).
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        let types = arg_fields
+            .iter()
+            .map(|field| field.data_type().clone())
+            .collect::<Vec<_>>();
+        let field = Field::new(self.name(), self.return_type(&types)?, true);
+        let key = crate::spark_interval_literal_rewrite::SPARK_INTERVAL_TYPE_METADATA;
+        Ok(Arc::new(
+            match arg_fields.first().and_then(|f| f.metadata().get(key)) {
+                Some(kind) => field.with_metadata(std::collections::HashMap::from([(key.to_owned(), kind.clone())])),
+                None => field,
+            },
+        ))
     }
 
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {

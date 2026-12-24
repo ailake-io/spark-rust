@@ -111,9 +111,110 @@ pub(crate) fn rewrite_bare_values(sql: &str) -> Option<String> {
     changed.then(|| out.concat())
 }
 
+/// Spark names inline table columns `col1`, `col2`, ... (DataFusion:
+/// `column1`): `FROM VALUES ...` without column aliases gets them, and a
+/// query (or INSERT source) that is only `VALUES ...` selects from them.
+pub(crate) fn name_inline_columns(sql: &str) -> Option<String> {
+    use sqlparser::ast::{
+        Ident, Query, SetExpr, Statement, TableAlias, TableAliasColumnDef, TableFactor, VisitMut,
+        VisitorMut,
+    };
+    use std::ops::ControlFlow;
+
+    const UNNAMED: &str = "__spark_inline_table";
+    /// Width of rows that all have the same number of values.
+    fn width(set: &SetExpr) -> Option<usize> {
+        let SetExpr::Values(values) = set else {
+            return None;
+        };
+        let width = values.rows.first()?.content.len();
+        (width > 0 && values.rows.iter().all(|row| row.content.len() == width)).then_some(width)
+    }
+    fn columns(width: usize) -> Vec<TableAliasColumnDef> {
+        (1..=width)
+            .map(|index| TableAliasColumnDef {
+                name: Ident::new(format!("col{index}")),
+                data_type: None,
+            })
+            .collect()
+    }
+    struct Namer(bool);
+    impl VisitorMut for Namer {
+        type Break = ();
+        fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+            if let TableFactor::Derived {
+                subquery, alias, ..
+            } = factor
+            {
+                let unnamed = alias.as_ref().is_none_or(|alias| alias.columns.is_empty());
+                if let (true, Some(width)) = (unnamed, width(&subquery.body)) {
+                    let name = alias
+                        .as_ref()
+                        .map_or_else(|| Ident::new(UNNAMED), |alias| alias.name.clone());
+                    *alias = Some(TableAlias {
+                        explicit: true,
+                        name,
+                        columns: columns(width),
+                        at: None,
+                    });
+                    self.0 = true;
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    if !sql.to_ascii_uppercase().contains("VALUES") {
+        return None;
+    }
+    let mut statements = crate::parse_spark_sql(sql)?;
+    let mut namer = Namer(false);
+    let _ = statements.visit(&mut namer);
+    for statement in &mut statements {
+        let query: Option<&mut Query> = match statement {
+            Statement::Query(query) => Some(query.as_mut()),
+            Statement::Insert(insert) => insert.source.as_deref_mut(),
+            _ => None,
+        };
+        let Some(query) = query else { continue };
+        let Some(width) = width(&query.body) else {
+            continue;
+        };
+        let names = (1..=width)
+            .map(|index| format!("col{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let select = format!("SELECT * FROM ({}) AS {UNNAMED}({names})", query.body);
+        let Some(Statement::Query(select)) = crate::parse_spark_sql(&select)?.pop() else {
+            continue;
+        };
+        query.body = select.body;
+        namer.0 = true;
+    }
+    namer.0.then(|| {
+        statements
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ")
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::rewrite_bare_values;
+    use super::{name_inline_columns, rewrite_bare_values};
+
+    #[test]
+    fn names_inline_columns_like_spark() {
+        assert_eq!(
+            name_inline_columns("SELECT * FROM VALUES (1, 2) t").as_deref(),
+            Some("SELECT * FROM (VALUES (1, 2)) AS t (col1, col2)")
+        );
+        assert_eq!(name_inline_columns("SELECT * FROM VALUES (1) t(a)"), None);
+        assert_eq!(
+            name_inline_columns("VALUES (1, 2)").as_deref(),
+            Some("SELECT * FROM (VALUES (1, 2)) AS __spark_inline_table (col1, col2)")
+        );
+    }
 
     #[test]
     fn wraps_bare_rows() {

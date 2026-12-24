@@ -61,9 +61,18 @@ impl ScalarUDFImpl for MapFromArraysFunction {
                 "map_from_arrays requires exactly two arguments".into(),
             ));
         };
+        // Spark's `valueContainsNull`: the values array's `containsNull`.
+        let value_nullable = match values.data_type() {
+            DataType::List(element)
+            | DataType::LargeList(element)
+            | DataType::FixedSizeList(element, _) => element.is_nullable(),
+            _ => true,
+        };
+        let data_type =
+            self.return_type(&[keys.data_type().clone(), values.data_type().clone()])?;
         Ok(Arc::new(Field::new(
             self.name(),
-            self.return_type(&[keys.data_type().clone(), values.data_type().clone()])?,
+            crate::map_with_value_nullability(data_type, value_nullable),
             keys.is_nullable() || values.is_nullable(),
         )))
     }
@@ -81,7 +90,10 @@ impl ScalarUDFImpl for MapFromArraysFunction {
         let values = values_arg.clone().into_array(args.number_rows)?;
 
         if keys.data_type() == &DataType::Null || values.data_type() == &DataType::Null {
-            let nulls = datafusion::arrow::array::new_null_array(&output_type, args.number_rows);
+            let nulls = datafusion::arrow::array::new_null_array(
+                args.return_field.data_type(),
+                args.number_rows,
+            );
             return Ok(ColumnarValue::Array(nulls));
         }
         let (key_values, key_offsets, key_validity) = list_values_offsets(&keys)?;
@@ -127,7 +139,7 @@ impl ScalarUDFImpl for MapFromArraysFunction {
                 let key = ScalarValue::try_from_array(key_values.as_ref(), key_index)?.compacted();
                 if key.is_null() {
                     return Err(DataFusionError::Execution(
-                        "[NULL_MAP_KEY] Cannot use null as map key.".into(),
+                        "[NULL_MAP_KEY] Cannot use null as map key. SQLSTATE: 2200E".into(),
                     ));
                 }
                 let value_index = u64::try_from(vs + index)
@@ -167,7 +179,10 @@ impl ScalarUDFImpl for MapFromArraysFunction {
             Some(NullBuffer::from(validity)),
             *ordered,
         )?;
-        Ok(ColumnarValue::Array(Arc::new(output)))
+        crate::spark_nullability::conform(
+            ColumnarValue::Array(Arc::new(output)),
+            args.return_field.data_type(),
+        )
     }
 }
 

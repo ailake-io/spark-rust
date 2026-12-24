@@ -35,6 +35,15 @@ fn result_type(x: &DataType) -> DataType {
     )))
 }
 
+/// DATE and TIMESTAMP are binned by their day/microsecond counts.
+fn temporal_int(x: &DataType) -> Option<DataType> {
+    match x {
+        DataType::Date32 => Some(DataType::Int32),
+        DataType::Timestamp(..) => Some(DataType::Int64),
+        _ => None,
+    }
+}
+
 fn f64_list() -> DataType {
     DataType::List(Arc::new(Field::new_list_field(DataType::Float64, true)))
 }
@@ -50,7 +59,10 @@ impl AggregateUDFImpl for HistogramNumeric {
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
         match arg_types {
-            [x, nb] if (x.is_numeric() || x == &DataType::Null) && nb.is_integer() => {
+            [x, nb]
+                if (x.is_numeric() || x == &DataType::Null || temporal_int(x).is_some())
+                    && nb.is_integer() =>
+            {
                 Ok(vec![x.clone(), DataType::Int32])
             }
             _ => plan_err!("histogram_numeric expects (numeric, INT) arguments"),
@@ -159,7 +171,10 @@ impl HistogramAccumulator {
 
 impl Accumulator for HistogramAccumulator {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        let xs = cast(&values[0], &DataType::Float64)?;
+        let xs = match temporal_int(values[0].data_type()) {
+            Some(int) => cast(&cast(&values[0], &int)?, &DataType::Float64)?,
+            None => cast(&values[0], &DataType::Float64)?,
+        };
         let xs = xs.as_primitive::<datafusion::arrow::datatypes::Float64Type>();
         let nbs = values[1].as_primitive::<datafusion::arrow::datatypes::Int32Type>();
         for row in 0..xs.len() {
@@ -235,7 +250,13 @@ impl Accumulator for HistogramAccumulator {
         ));
         let structs = datafusion::arrow::array::StructArray::try_new(
             fields.clone(),
-            vec![cast(&xs, &self.x_type)?, ys],
+            vec![
+                match temporal_int(&self.x_type) {
+                    Some(int) => cast(&cast(&xs, &int)?, &self.x_type)?,
+                    None => cast(&xs, &self.x_type)?,
+                },
+                ys,
+            ],
             None,
         )?;
         let offsets = datafusion::arrow::buffer::OffsetBuffer::from_lengths([structs.len()]);

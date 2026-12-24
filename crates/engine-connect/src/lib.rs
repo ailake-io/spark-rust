@@ -100,6 +100,7 @@ mod rdd_accumulator_updates;
 mod spark_functions;
 mod spark_first_last;
 mod spark_quantile;
+mod spark_error_conditions;
 mod streaming;
 
 use datafusion::arrow::array::{
@@ -673,7 +674,7 @@ enum CatalogWrite {
 
 fn table_exists(name: &str) -> ConnectError {
     ConnectError::UnsupportedPlan(format!(
-        "[TABLE_OR_VIEW_ALREADY_EXISTS] Cannot create table or view {name} because it already exists."
+        "[TABLE_OR_VIEW_ALREADY_EXISTS] Cannot create table or view {name} because it already exists. Choose a different name, drop or replace the existing object, or add the IF NOT EXISTS clause to tolerate pre-existing objects. SQLSTATE: 42P07"
     ))
 }
 
@@ -990,6 +991,9 @@ impl ConnectSession {
                 .insert(name);
         }
         let database = self.current_database.lock().map_err(|_| poisoned())?.clone();
+        for function in engine_sql::namespace_functions(&database) {
+            target.sql.register_scalar_udf(function).map_err(ConnectError::Sql)?;
+        }
         *target.current_database.lock().map_err(|_| poisoned())? = database;
         Ok(())
     }
@@ -4211,92 +4215,32 @@ impl ConnectSession {
                 vec![Vec::new()],
             )?);
         }
-        if let Some(create) = parse_managed_create_table(query) {
-            // LOCATION without a query registers the existing files (Spark
-            // never writes here; an empty write would replace the data).
-            if create.query.is_none() && create.options.contains_key("path") {
-                return self.create_table_over_location(create).await;
+        // `REPLACE TABLE ...` is `CREATE OR REPLACE TABLE ...` without the create.
+        let replace_only = query
+            .trim_start()
+            .get(..14)
+            .is_some_and(|head| head.eq_ignore_ascii_case("REPLACE TABLE "))
+            .then(|| format!("CREATE OR {}", query.trim_start()));
+        if let Some(create) = parse_managed_create_table(replace_only.as_deref().unwrap_or(query)) {
+            // The session catalog's file sources are V1 tables: Spark refuses
+            // REPLACE whether or not the table exists.
+            let v1_name = catalog::parse_table_identifier(&create.name, &self.current_database()?);
+            if let (true, Ok((database, bare))) = (
+                create.replace
+                    && ["parquet", "csv", "json", "orc", "text", "avro", "xml"]
+                        .contains(&create.format.as_str()),
+                v1_name,
+            ) {
+                let operation = if create.query.is_some() {
+                    "REPLACE TABLE AS SELECT"
+                } else {
+                    "REPLACE TABLE"
+                };
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "[UNSUPPORTED_FEATURE.TABLE_OPERATION] The feature is not supported: Table `spark_catalog`.`{database}`.`{bare}` does not support {operation}. Please check the current catalog and namespace to make sure the qualified table name is expected, and also check the catalog implementation which is configured by \"spark.sql.catalog\". SQLSTATE: 0A000"
+                )));
             }
-            // `CREATE TABLE t (...) USING fmt [AS SELECT ...]` without LOCATION:
-            // a managed table, written like `saveAsTable`.
-            let create_options = create.ordered_options();
-            let body = match create.query {
-                Some(query) => query,
-                None => format!(
-                    "SELECT {} WHERE 1 = 0",
-                    create
-                        .columns
-                        .iter()
-                        .map(|(name, data_type)| format!(
-                            "CAST(NULL AS {data_type}) AS {}",
-                            quote_sql_identifier(name)
-                        ))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            };
-            use proto::write_operation::{SaveMode, SaveTable, save_table::TableSaveMethod};
-            let mode = if create.replace {
-                SaveMode::Overwrite
-            } else if create.if_not_exists {
-                SaveMode::Ignore
-            } else {
-                SaveMode::ErrorIfExists
-            };
-            let command = proto::Command {
-                command_type: Some(proto::command::CommandType::WriteOperation(
-                    proto::WriteOperation {
-                        input: Some(proto::Relation {
-                            common: None,
-                            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
-                                query: body,
-                                ..Default::default()
-                            })),
-                        }),
-                        source: Some(create.format),
-                        save_type: Some(proto::write_operation::SaveType::Table(SaveTable {
-                            table_name: create.name.clone(),
-                            save_method: TableSaveMethod::SaveAsTable as i32,
-                        })),
-                        mode: mode as i32,
-                        options: create_options,
-                        partitioning_columns: create.partition_by,
-                        ..Default::default()
-                    },
-                )),
-            };
-            Box::pin(self.execute_command(&command)).await?;
-            if !create.properties.is_empty() {
-                self.update_table_properties(&create.name, |properties| {
-                    properties.extend(create.properties.clone());
-                    Ok(())
-                })
-                .await?;
-            }
-            if !create.column_comments.is_empty() {
-                let mut table = self
-                    .resolve_table_only(&create.name, "CREATE TABLE")
-                    .await?;
-                let schema = parse_spark_schema(&table.schema_ddl)?;
-                let fields = schema
-                    .fields()
-                    .iter()
-                    .map(|field| {
-                        let comment = create
-                            .column_comments
-                            .iter()
-                            .find(|(name, _)| name.eq_ignore_ascii_case(field.name()))
-                            .map(|(_, comment)| comment.as_str());
-                        Arc::new(with_field_comment(field.as_ref().clone(), comment))
-                    })
-                    .collect::<datafusion::arrow::datatypes::Fields>();
-                table.schema_ddl = schema_fields_to_ddl(&fields)?;
-                self.update_catalog(|catalog| catalog.put(table))?;
-            }
-            return Ok(self.sql.read_batches(
-                Arc::new(datafusion::arrow::datatypes::Schema::empty()),
-                vec![Vec::new()],
-            )?);
+            return self.execute_create_table(create).await;
         }
         if let Some(result) = self.try_catalog_sql(query).await? {
             return Ok(result);
@@ -4446,13 +4390,66 @@ impl ConnectSession {
                 if_not_exists,
                 comment,
                 location,
+                properties,
             } => {
                 let location =
                     location.map(|path| PathBuf::from(path.strip_prefix("file:").unwrap_or(&path)));
                 self.update_catalog(|catalog| {
-                    catalog.create_database(&name, location, comment, if_not_exists)
+                    let existed = catalog.database_exists(&name);
+                    catalog.create_database(&name, location, comment, if_not_exists)?;
+                    if existed || properties.is_empty() {
+                        return Ok(());
+                    }
+                    catalog.alter_database(&name, properties, None)
                 })?;
                 Ok(empty())
+            }
+            CatalogStatement::AlterDatabase {
+                name,
+                properties,
+                location,
+            } => {
+                let location =
+                    location.map(|path| PathBuf::from(path.strip_prefix("file:").unwrap_or(&path)));
+                self.update_catalog(|catalog| catalog.alter_database(&name, properties, location))?;
+                Ok(empty())
+            }
+            // Spark's `DescribeNamespaceCommand` rows (`Properties` only when EXTENDED).
+            CatalogStatement::DescribeDatabase { name, extended } => {
+                let row = self
+                    .catalog_database_row(&name)?
+                    .ok_or_else(|| catalog::schema_not_found(&name))?;
+                let mut rows = vec![
+                    ("Catalog Name", "spark_catalog".to_owned()),
+                    ("Namespace Name", row.name),
+                    ("Comment", row.description.unwrap_or_default()),
+                    ("Location", row.location),
+                    ("Owner", std::env::var("USER").unwrap_or_default()),
+                ];
+                if extended {
+                    let properties = self.update_catalog(|catalog| Ok(catalog.database_properties(&name)))?;
+                    let shown = properties
+                        .iter()
+                        .map(|(key, value)| format!("({key},{value})"))
+                        .collect::<Vec<_>>();
+                    let shown = if shown.is_empty() {
+                        String::new()
+                    } else {
+                        format!("({})", shown.join(", "))
+                    };
+                    rows.push(("Properties", shown));
+                }
+                let schema = Arc::new(Schema::new(vec![
+                    Field::new("info_name", DataType::Utf8, false),
+                    Field::new("info_value", DataType::Utf8, true),
+                ]));
+                Ok(RecordBatch::try_new(
+                    schema,
+                    vec![
+                        Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.0))),
+                        Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.1.as_str()))),
+                    ],
+                )?)
             }
             CatalogStatement::DropDatabase {
                 name,
@@ -4847,7 +4844,21 @@ impl ConnectSession {
                     Some(database) => database,
                     None => self.current_database()?,
                 };
-                let names = {
+                // `global_temp` lists the global temporary views (temporary rows).
+                let global = database == "global_temp";
+                let names = if global {
+                    global_temp_view_registry()
+                        .read()
+                        .map_err(|_| {
+                            ConnectError::UnsupportedPlan(
+                                "global temporary view registry lock is poisoned".into(),
+                            )
+                        })?
+                        .plans
+                        .iter()
+                        .map(|(name, _, _)| name.clone())
+                        .collect::<Vec<_>>()
+                } else {
                     let catalog = self.catalog.lock().map_err(|_| {
                         ConnectError::UnsupportedPlan("catalog lock is poisoned".into())
                     })?;
@@ -4886,7 +4897,7 @@ impl ConnectSession {
                 let views = filter(live_temporary);
                 let mut namespaces = vec![database; tables.len()];
                 namespaces.extend(std::iter::repeat_n(String::new(), views.len()));
-                let temporary = std::iter::repeat_n(false, tables.len())
+                let temporary = std::iter::repeat_n(global, tables.len())
                     .chain(std::iter::repeat_n(true, views.len()))
                     .collect::<Vec<_>>();
                 let schema = Arc::new(Schema::new(vec![
@@ -4916,6 +4927,9 @@ impl ConnectSession {
                     .database_exists(&name);
                 if !exists {
                     return Err(catalog::schema_not_found(&name));
+                }
+                for function in engine_sql::namespace_functions(&name) {
+                    self.sql.register_scalar_udf(function).map_err(ConnectError::Sql)?;
                 }
                 *self.current_database.lock().map_err(|_| {
                     ConnectError::UnsupportedPlan("current database lock is poisoned".into())
@@ -5177,9 +5191,11 @@ impl ConnectSession {
             let mut namespaces = ListBuilder::new(StringBuilder::new());
             let mut types = Vec::new();
             let mut temporary = Vec::new();
+            let mut descriptions = Vec::new();
             for object in &objects {
                 match object {
                     CatalogObject::Table(table) => {
+                        descriptions.push(table.properties.get(TABLE_COMMENT_PROPERTY).cloned());
                         names.push(table.name.clone());
                         catalogs.push(Some("spark_catalog"));
                         namespaces.values().append_value(&table.database);
@@ -5194,6 +5210,7 @@ impl ConnectSession {
                         temporary.push(false);
                     }
                     CatalogObject::TempView(name, _) => {
+                        descriptions.push(None);
                         names.push(name.clone());
                         catalogs.push(None);
                         namespaces.append(true);
@@ -5220,7 +5237,7 @@ impl ConnectSession {
                     Arc::new(StringArray::from(names)),
                     Arc::new(StringArray::from(catalogs)),
                     Arc::new(namespaces.finish()),
-                    Arc::new(StringArray::from(vec![None::<&str>; objects.len()])),
+                    Arc::new(StringArray::from(descriptions)),
                     Arc::new(StringArray::from(types)),
                     Arc::new(BooleanArray::from(temporary)),
                 ],
@@ -5365,7 +5382,9 @@ impl ConnectSession {
                         Arc::new(StringArray::from_iter_values(
                             fields.iter().map(|field| field.name().as_str()),
                         )),
-                        Arc::new(StringArray::from(vec![None::<&str>; fields.len()])),
+                        Arc::new(StringArray::from(
+                            fields.iter().map(|field| field_comment(field)).collect::<Vec<_>>(),
+                        )),
                         Arc::new(StringArray::from(types)),
                         Arc::new(BooleanArray::from_iter(
                             fields.iter().map(|field| Some(field.is_nullable())),
@@ -5482,6 +5501,7 @@ impl ConnectSession {
                     if_not_exists: request.if_not_exists,
                     comment,
                     location,
+                    properties: Vec::new(),
                 })
                 .await?;
                 empty()
@@ -5753,6 +5773,67 @@ impl ConnectSession {
                 }
                 functions_batch(rows)?
             }
+            // `spark.catalog.createTable`: `CREATE TABLE name (schema) USING
+            // source [OPTIONS (...)] [LOCATION path] [COMMENT description]`.
+            CatType::CreateTable(request) => {
+                let fields = match request.schema.as_ref().map(connect_data_type).transpose()? {
+                    Some(ArrowDataType::Struct(fields)) => fields,
+                    Some(_) => {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "Catalog.createTable expects a struct schema".into(),
+                        ));
+                    }
+                    None => Default::default(),
+                };
+                let columns = fields
+                    .iter()
+                    .map(|field| Ok((field.name().clone(), arrow_type_to_spark_ddl(field.data_type())?)))
+                    .collect::<Result<Vec<_>, ConnectError>>()?;
+                let mut ordered = request
+                    .options
+                    .iter()
+                    .map(|option| (option.key.clone(), option.value.clone()))
+                    .collect::<Vec<_>>();
+                if let Some(path) = &request.path {
+                    ordered.push(("path".to_owned(), path.clone()));
+                }
+                let mut option_order: Vec<String> = Vec::new();
+                for (key, _) in &ordered {
+                    if !option_order.contains(key) {
+                        option_order.push(key.clone());
+                    }
+                }
+                let source = request
+                    .source
+                    .clone()
+                    .or_else(|| self.sql.get_spark_config("spark.sql.sources.default"))
+                    .unwrap_or_else(|| "parquet".to_owned())
+                    .to_ascii_lowercase();
+                self.execute_create_table(ManagedCreateTable {
+                    name: request.table_name.clone(),
+                    column_comments: fields
+                        .iter()
+                        .filter_map(|field| Some((field.name().clone(), field_comment(field)?)))
+                        .collect(),
+                    columns,
+                    format: source,
+                    query: None,
+                    partition_by: Vec::new(),
+                    options: ordered.into_iter().collect(),
+                    option_order,
+                    replace: false,
+                    if_not_exists: false,
+                    properties: request
+                        .description
+                        .iter()
+                        .map(|description| (TABLE_COMMENT_PROPERTY.to_owned(), description.clone()))
+                        .collect(),
+                })
+                .await?;
+                self.sync_catalog_tables().await?;
+                let relation = self.table_read_relation(&request.table_name).await?;
+                return self.plan_relation(&relation).await;
+            }
             other => {
                 return Err(ConnectError::UnsupportedPlan(format!(
                     "catalog operation {other:?} is not supported by the native catalog yet"
@@ -5824,7 +5905,7 @@ impl ConnectSession {
             })
             .cloned()
             .collect::<Vec<_>>();
-        let mut fields = vec![Field::new("summary", DataType::Utf8, selected.is_empty())];
+        let mut fields = vec![Field::new("summary", DataType::Utf8, true)];
         let mut columns: Vec<datafusion::arrow::array::ArrayRef> = Vec::new();
         columns.push(Arc::new(StringArray::from(statistics.clone())));
         if !selected.is_empty() {
@@ -5929,6 +6010,26 @@ impl ConnectSession {
             .1
             .clone();
         let current_database = self.current_database()?;
+        // Dropped tables go first, so views over them no longer plan.
+        let qualified_names = tables
+            .iter()
+            .map(|table| format!("{}.{}", table.database, table.name))
+            .collect::<std::collections::HashSet<_>>();
+        for stale in previous
+            .iter()
+            .filter(|name| name.contains('.') && !qualified_names.contains(*name))
+        {
+            let name = stale
+                .split('.')
+                .map(quote_sql_identifier)
+                .collect::<Vec<_>>()
+                .join(".");
+            self.sql
+                .sql(&format!("DROP VIEW IF EXISTS {name}"))
+                .await?
+                .collect()
+                .await?;
+        }
         let mut registered = std::collections::HashSet::new();
         for table in tables {
             // One unreadable table must not break statements on the others.
@@ -6859,6 +6960,98 @@ impl ConnectSession {
         }
     }
 
+    /// `CREATE TABLE ... USING fmt` (SQL or `spark.catalog.createTable`).
+    async fn execute_create_table(
+        &self,
+        create: ManagedCreateTable,
+    ) -> Result<NativeQuery, ConnectError> {
+        // LOCATION without a query registers the existing files (Spark
+        // never writes here; an empty write would replace the data).
+        if create.query.is_none() && create.options.contains_key("path") {
+            return self.create_table_over_location(create).await;
+        }
+        // `CREATE TABLE t (...) USING fmt [AS SELECT ...]` without LOCATION:
+        // a managed table, written like `saveAsTable`.
+        let create_options = create.ordered_options();
+        let body = match create.query {
+            Some(query) => query,
+            None => format!(
+                "SELECT {} WHERE 1 = 0",
+                create
+                    .columns
+                    .iter()
+                    .map(|(name, data_type)| format!(
+                        "CAST(NULL AS {data_type}) AS {}",
+                        quote_sql_identifier(name)
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+        use proto::write_operation::{SaveMode, SaveTable, save_table::TableSaveMethod};
+        let mode = if create.replace {
+            SaveMode::Overwrite
+        } else if create.if_not_exists {
+            SaveMode::Ignore
+        } else {
+            SaveMode::ErrorIfExists
+        };
+        let command = proto::Command {
+            command_type: Some(proto::command::CommandType::WriteOperation(
+                proto::WriteOperation {
+                    input: Some(proto::Relation {
+                        common: None,
+                        rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                            query: body,
+                            ..Default::default()
+                        })),
+                    }),
+                    source: Some(create.format),
+                    save_type: Some(proto::write_operation::SaveType::Table(SaveTable {
+                        table_name: create.name.clone(),
+                        save_method: TableSaveMethod::SaveAsTable as i32,
+                    })),
+                    mode: mode as i32,
+                    options: create_options,
+                    partitioning_columns: create.partition_by,
+                    ..Default::default()
+                },
+            )),
+        };
+        Box::pin(self.execute_command(&command)).await?;
+        if !create.properties.is_empty() {
+            self.update_table_properties(&create.name, |properties| {
+                properties.extend(create.properties.clone());
+                Ok(())
+            })
+            .await?;
+        }
+        if !create.column_comments.is_empty() {
+            let mut table = self
+                .resolve_table_only(&create.name, "CREATE TABLE")
+                .await?;
+            let schema = parse_spark_schema(&table.schema_ddl)?;
+            let fields = schema
+                .fields()
+                .iter()
+                .map(|field| {
+                    let comment = create
+                        .column_comments
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case(field.name()))
+                        .map(|(_, comment)| comment.as_str());
+                    Arc::new(with_field_comment(field.as_ref().clone(), comment))
+                })
+                .collect::<datafusion::arrow::datatypes::Fields>();
+            table.schema_ddl = schema_fields_to_ddl(&fields)?;
+            self.update_catalog(|catalog| catalog.put(table))?;
+        }
+        Ok(self.sql.read_batches(
+            Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+            vec![Vec::new()],
+        )?)
+    }
+
     /// `CREATE TABLE t USING fmt LOCATION 'path'`: an external table over the
     /// existing files, its schema inferred from them (nothing is written).
     async fn create_table_over_location(
@@ -6876,7 +7069,7 @@ impl ConnectSession {
             }
             if !create.replace {
                 return Err(ConnectError::UnsupportedPlan(format!(
-                    "[TABLE_OR_VIEW_ALREADY_EXISTS] Cannot create table or view `spark_catalog`.`{database}`.`{bare}` because it already exists. SQLSTATE: 42P07"
+                    "[TABLE_OR_VIEW_ALREADY_EXISTS] Cannot create table or view `spark_catalog`.`{database}`.`{bare}` because it already exists.\nChoose a different name, drop or replace the existing object, or add the IF NOT EXISTS clause to tolerate pre-existing objects. SQLSTATE: 42P07"
                 )));
             }
         }
@@ -6941,7 +7134,7 @@ impl ConnectSession {
         let (database, bare) = catalog::parse_table_identifier(name, &self.current_database()?)?;
         if !replace && self.catalog_table(&database, &bare)?.is_some() {
             return Err(ConnectError::UnsupportedPlan(format!(
-                "[TABLE_OR_VIEW_ALREADY_EXISTS] Cannot create table or view `spark_catalog`.`{database}`.`{bare}` because it already exists. SQLSTATE: 42P07"
+                "[TABLE_OR_VIEW_ALREADY_EXISTS] Cannot create table or view `spark_catalog`.`{database}`.`{bare}` because it already exists.\nChoose a different name, drop or replace the existing object, or add the IF NOT EXISTS clause to tolerate pre-existing objects. SQLSTATE: 42P07"
             )));
         }
         let query = Box::pin(self.run_sql(body)).await?;
@@ -7043,6 +7236,133 @@ impl ConnectSession {
                 return Err(Self::catalog_object_not_found(&bare, Some(&database)));
             }
         }
+        // `DESCRIBE [QUERY] query`: the query's output columns.
+        let describe_query = ["DESCRIBE QUERY ", "DESC QUERY "]
+            .into_iter()
+            .find_map(|prefix| rest_after(prefix))
+            .or_else(|| {
+                ["DESCRIBE ", "DESC "]
+                    .into_iter()
+                    .find_map(|prefix| rest_after(prefix))
+                    .filter(|rest| {
+                        let head = rest.to_ascii_uppercase();
+                        ["SELECT ", "SELECT\n", "WITH ", "VALUES ", "FROM "]
+                            .iter()
+                            .any(|keyword| head.starts_with(keyword))
+                    })
+            });
+        if let Some(body) = describe_query {
+            let query = Box::pin(self.run_sql(body)).await?;
+            let output = query.arrow_schema();
+            let types = output
+                .fields()
+                .iter()
+                .map(|field| spark_simple_string(field.data_type()))
+                .collect::<Result<Vec<_>, _>>()?;
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("col_name", datafusion::arrow::datatypes::DataType::Utf8, false),
+                Field::new("data_type", datafusion::arrow::datatypes::DataType::Utf8, false),
+                Field::new("comment", datafusion::arrow::datatypes::DataType::Utf8, true),
+            ]));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from_iter_values(
+                        output.fields().iter().map(|field| field.name().as_str()),
+                    )),
+                    Arc::new(StringArray::from(types)),
+                    Arc::new(StringArray::from(
+                        output.fields().iter().map(|field| field_comment(field)).collect::<Vec<_>>(),
+                    )),
+                ],
+            )?;
+            return Ok(Some(self.sql.read_batches(schema, vec![vec![batch]])?));
+        }
+        // CACHE/UNCACHE/CLEAR CACHE/REFRESH TABLE run as their `spark.catalog` calls.
+        use proto::catalog::CatType;
+        let catalog_call = |cat_type: CatType| proto::Catalog {
+            cat_type: Some(cat_type),
+        };
+        let cache_rest = rest_after("CACHE LAZY TABLE ").or_else(|| rest_after("CACHE TABLE "));
+        if let Some(rest) = cache_rest {
+            let name = table_word(rest);
+            let mut after = rest[rest.find(char::is_whitespace).unwrap_or(rest.len())..].trim();
+            // `OPTIONS ('storageLevel' ...)`: the default level is used.
+            if after.get(..7).is_some_and(|word| word.eq_ignore_ascii_case("OPTIONS")) {
+                after = match after.find(')') {
+                    Some(close) => after[close + 1..].trim(),
+                    None => "",
+                };
+            }
+            if after.get(..3).is_some_and(|word| word.eq_ignore_ascii_case("AS ")) {
+                after = after[3..].trim();
+            }
+            if !after.is_empty() {
+                Box::pin(self.run_sql(&format!(
+                    "CREATE TEMPORARY VIEW {} AS {after}",
+                    quote_sql_identifier(&name)
+                )))
+                .await?;
+            }
+            Box::pin(self.plan_catalog(&catalog_call(CatType::CacheTable(proto::CacheTable {
+                table_name: name,
+                storage_level: None,
+            }))))
+            .await?;
+            return rows(&[], Vec::new()).map(Some);
+        }
+        if let Some(rest) = rest_after("UNCACHE TABLE ") {
+            let (if_exists, rest) = match rest.get(..10) {
+                Some(head) if head.eq_ignore_ascii_case("IF EXISTS ") => (true, rest[10..].trim()),
+                _ => (false, rest),
+            };
+            let name = table_word(rest);
+            if !if_exists || self.resolve_catalog_object(&name, None).await?.is_some() {
+                Box::pin(self.plan_catalog(&catalog_call(CatType::UncacheTable(
+                    proto::UncacheTable { table_name: name },
+                ))))
+                .await?;
+            }
+            return rows(&[], Vec::new()).map(Some);
+        }
+        if upper == "CLEAR CACHE" {
+            Box::pin(self.plan_catalog(&catalog_call(CatType::ClearCache(proto::ClearCache {}))))
+                .await?;
+            return rows(&[], Vec::new()).map(Some);
+        }
+        if let Some(rest) = rest_after("REFRESH TABLE ") {
+            Box::pin(self.plan_catalog(&catalog_call(CatType::RefreshTable(proto::RefreshTable {
+                table_name: table_word(rest),
+            }))))
+            .await?;
+            return rows(&[], Vec::new()).map(Some);
+        }
+        if let Some(rest) = rest_after("MSCK REPAIR TABLE ") {
+            let table = self.resolve_table_only(&table_word(rest), "MSCK REPAIR TABLE").await?;
+            if table.partition_columns.is_empty() {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "[NOT_A_PARTITIONED_TABLE] Operation MSCK REPAIR TABLE is not allowed for {} because it is not a partitioned table. SQLSTATE: 42809",
+                    table.quoted_name()
+                )));
+            }
+            // Partitions are discovered from the table directory on each read.
+            return rows(&[], Vec::new()).map(Some);
+        }
+        // `SHOW CATALOGS [[LIKE] 'pattern']`: the session catalog.
+        if upper == "SHOW CATALOGS" || upper.starts_with("SHOW CATALOGS ") {
+            let pattern = text["SHOW CATALOGS".len()..].trim();
+            let pattern = match pattern.get(..5) {
+                Some(head) if head.eq_ignore_ascii_case("LIKE ") => pattern[5..].trim(),
+                _ => pattern,
+            };
+            let names = vec!["spark_catalog".to_owned()];
+            let names = if pattern.is_empty() {
+                names
+            } else {
+                catalog::filter_pattern(&names, pattern.trim_matches(['\'', '"']))
+            };
+            return rows(&["catalog"], names.into_iter().map(|n| vec![n]).collect()).map(Some);
+        }
         if let Some(rest) = rest_after("SHOW TBLPROPERTIES ") {
             let name = table_word(rest);
             let table = self.resolve_table_only(&name, "SHOW TBLPROPERTIES").await?;
@@ -7099,16 +7419,44 @@ impl ConnectSession {
         }
         if let Some(rest) = rest_after("TRUNCATE TABLE ") {
             let name = table_word(rest);
+            let spec = rest.find('(').map(|open| {
+                parse_sql_properties(rest[open + 1..].trim_end().trim_end_matches(')'))
+            });
             if let Ok(table) = self.resolve_table_only(&name, "TRUNCATE TABLE").await {
-                if table.location.is_dir() {
+                // `PARTITION (...)` empties only the matching partitions (kept).
+                let targets = match &spec {
+                    None => vec![table.location.clone()],
+                    Some(_) if table.partition_columns.is_empty() => {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "Operation not allowed: TRUNCATE TABLE ... PARTITION is not supported for tables that are not partitioned: {}.",
+                            table.quoted_name()
+                        )));
+                    }
+                    Some(spec) => {
+                        let found = catalog::matching_partitions(&table, spec)?;
+                        if found.is_empty() {
+                            let shown = spec
+                                .iter()
+                                .map(|(column, value)| format!("`{column}` = {value}"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            return Err(ConnectError::UnsupportedPlan(format!(
+                                "[PARTITIONS_NOT_FOUND] The partition(s) PARTITION ({shown}) cannot be found in table `{}`.`{}`.\nVerify the partition specification and table name.\nTo tolerate the error on drop use ALTER TABLE … DROP IF EXISTS PARTITION. SQLSTATE: 428FT",
+                                table.database, table.name
+                            )));
+                        }
+                        found.into_iter().map(|(dir, _)| dir).collect()
+                    }
+                };
+                for target in targets.iter().filter(|target| target.is_dir()) {
                     let io = |error: std::io::Error| {
                         ConnectError::UnsupportedPlan(format!(
                             "could not truncate {}: {error}",
-                            table.location.display()
+                            target.display()
                         ))
                     };
-                    std::fs::remove_dir_all(&table.location).map_err(io)?;
-                    std::fs::create_dir_all(&table.location).map_err(io)?;
+                    std::fs::remove_dir_all(target).map_err(io)?;
+                    std::fs::create_dir_all(target).map_err(io)?;
                 }
                 self.update_catalog(|catalog| {
                     catalog.touch();
@@ -7149,7 +7497,17 @@ impl ConnectSession {
                     table.quoted_name()
                 )));
             }
-            let names = catalog::partition_names(&table)?;
+            let names = match rest.find('(') {
+                Some(open) => {
+                    let spec =
+                        parse_sql_properties(rest[open + 1..].trim_end().trim_end_matches(')'));
+                    catalog::matching_partitions(&table, &spec)?
+                        .into_iter()
+                        .map(|(_, name)| name)
+                        .collect()
+                }
+                None => catalog::partition_names(&table)?,
+            };
             return rows(&["partition"], names.into_iter().map(|n| vec![n]).collect()).map(Some);
         }
         let columns_rest = rest_after("SHOW COLUMNS IN ").or_else(|| rest_after("SHOW COLUMNS FROM "));
@@ -7311,6 +7669,25 @@ impl ConnectSession {
                 }
                 return rows(&[], Vec::new()).map(Some);
             }
+            if after_upper.starts_with("DROP COLUMN") {
+                let table = self.resolve_table_only(&name, "ALTER TABLE ... DROP COLUMNS").await?;
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "[UNSUPPORTED_FEATURE.TABLE_OPERATION] The feature is not supported: Table {} does not support DROP COLUMN. Please check the current catalog and namespace to make sure the qualified table name is expected, and also check the catalog implementation which is configured by \"spark.sql.catalog\". SQLSTATE: 0A000",
+                    table.quoted_name()
+                )));
+            }
+            if after_upper.starts_with("RECOVER PARTITIONS") {
+                let table =
+                    self.resolve_table_only(&name, "ALTER TABLE ... RECOVER PARTITIONS").await?;
+                if table.partition_columns.is_empty() {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "[NOT_A_PARTITIONED_TABLE] Operation ALTER TABLE RECOVER PARTITIONS is not allowed for {} because it is not a partitioned table. SQLSTATE: 42809",
+                        table.quoted_name()
+                    )));
+                }
+                // Partitions are discovered from the table directory on each read.
+                return rows(&[], Vec::new()).map(Some);
+            }
             let partition_op = if after_upper.starts_with("DROP ") {
                 Some(false)
             } else if after_upper.starts_with("ADD ") && after_upper.contains("PARTITION") {
@@ -7330,10 +7707,7 @@ impl ConnectSession {
                     let mut dir = table.location.clone();
                     for (column, value) in &spec {
                         if !table.partition_columns.iter().any(|p| p.eq_ignore_ascii_case(column)) {
-                            return Err(ConnectError::UnsupportedPlan(format!(
-                                "[PARTITIONS_NOT_FOUND] The partition(s) PARTITION (`{column}` = {value}) cannot be found in table `{}`.`{}`.",
-                                table.database, table.name
-                            )));
+                            return Err(catalog::unknown_partition_column(&table, column));
                         }
                         dir = dir.join(format!(
                             "{column}={}",
@@ -7347,7 +7721,22 @@ impl ConnectSession {
                         .join(", ");
                     dirs.push((dir, shown));
                 }
-                for (dir, shown) in dirs {
+                // Spark checks every spec before changing any partition.
+                for (dir, shown) in dirs.iter().filter(|_| !tolerant) {
+                    if add && dir.is_dir() {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "[PARTITIONS_ALREADY_EXIST] Cannot ADD or RENAME TO partition(s) PARTITION ({shown}) in table `{}`.`{}` because they already exist.\nChoose a different name, drop the existing partition, or add the IF NOT EXISTS clause to tolerate a pre-existing partition. SQLSTATE: 428FT",
+                            table.database, table.name
+                        )));
+                    }
+                    if !add && !dir.is_dir() {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "[PARTITIONS_NOT_FOUND] The partition(s) PARTITION ({shown}) cannot be found in table `{}`.`{}`.\nVerify the partition specification and table name.\nTo tolerate the error on drop use ALTER TABLE … DROP IF EXISTS PARTITION. SQLSTATE: 428FT",
+                            table.database, table.name
+                        )));
+                    }
+                }
+                for (dir, _) in dirs {
                     if !dir.starts_with(&table.location) || dir == table.location {
                         continue;
                     }
@@ -7358,11 +7747,6 @@ impl ConnectSession {
                         std::fs::create_dir_all(&dir).map_err(io)?;
                     } else if dir.is_dir() {
                         std::fs::remove_dir_all(&dir).map_err(io)?;
-                    } else if !tolerant {
-                        return Err(ConnectError::UnsupportedPlan(format!(
-                            "[PARTITIONS_NOT_FOUND] The partition(s) PARTITION ({shown}) cannot be found in table `{}`.`{}`.\nVerify the partition specification and table name.\nTo tolerate the error on drop use ALTER TABLE … DROP IF EXISTS PARTITION. SQLSTATE: 428FT",
-                            table.database, table.name
-                        )));
                     }
                 }
                 self.update_catalog(|catalog| {
@@ -7378,8 +7762,7 @@ impl ConnectSession {
                     catalog::parse_table_identifier(&target, &table.database)?;
                 if self.catalog_table(&database, &new_name)?.is_some() {
                     return Err(ConnectError::UnsupportedPlan(format!(
-                        "[TABLE_OR_VIEW_ALREADY_EXISTS] Cannot rename {} to `spark_catalog`.`{database}`.`{new_name}` because it already exists. Choose a different name, drop or replace the existing object, or add the IF NOT EXISTS clause to tolerate pre-existing objects. SQLSTATE: 42P07",
-                        table.quoted_name()
+                        "[TABLE_OR_VIEW_ALREADY_EXISTS] Cannot create table or view `{database}`.`{new_name}` because it already exists.\nChoose a different name, drop or replace the existing object, or add the IF NOT EXISTS clause to tolerate pre-existing objects. SQLSTATE: 42P07"
                     )));
                 }
                 let (old_database, old_name) = (table.database.clone(), table.name.clone());
@@ -7489,9 +7872,7 @@ impl ConnectSession {
             )
         };
         if !database_exists {
-            return Err(ConnectError::UnsupportedPlan(format!(
-                "[SCHEMA_NOT_FOUND] The schema `spark_catalog`.`{database}` cannot be found. Verify the spelling and correctness of the schema and catalog."
-            )));
+            return Err(catalog::schema_not_found(database));
         }
         // spark.sql.sources.default
         let source = write
@@ -7526,7 +7907,7 @@ impl ConnectSession {
                 SaveMode::Ignore => return Ok(()),
                 SaveMode::ErrorIfExists | SaveMode::Unspecified => {
                     return Err(ConnectError::UnsupportedPlan(format!(
-                        "[TABLE_OR_VIEW_ALREADY_EXISTS] Cannot create table or view {} because it already exists. Choose a different name, drop or replace the existing object, or add the IF NOT EXISTS clause to tolerate pre-existing objects.",
+                        "[TABLE_OR_VIEW_ALREADY_EXISTS] Cannot create table or view {} because it already exists.\nChoose a different name, drop or replace the existing object, or add the IF NOT EXISTS clause to tolerate pre-existing objects. SQLSTATE: 42P07",
                         existing.quoted_name()
                     )));
                 }
@@ -7802,6 +8183,32 @@ impl ConnectSession {
                 return Ok(false);
             };
             let schema = parse_spark_schema(&target.schema_ddl)?;
+            // Spark compares the listed columns with the data's width.
+            if let Ok(planned) = self.sql.sql(&source.to_string()).await {
+                let data = planned.arrow_schema();
+                if data.fields().len() != column_list.len() {
+                    let reason = if data.fields().len() > column_list.len() {
+                        ("TOO_MANY_DATA_COLUMNS", "too many data columns")
+                    } else {
+                        ("NOT_ENOUGH_DATA_COLUMNS", "not enough data columns")
+                    };
+                    let quote = |names: Vec<&str>| {
+                        names
+                            .iter()
+                            .map(|name| format!("`{name}`"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "[INSERT_COLUMN_ARITY_MISMATCH.{}] Cannot write to {}, the reason is {}:\nTable columns: {}.\nData columns: {}.",
+                        reason.0,
+                        target.quoted_name(),
+                        reason.1,
+                        quote(column_list.iter().map(String::as_str).collect()),
+                        quote(data.fields().iter().map(|f| f.name().as_str()).collect())
+                    )));
+                }
+            }
             let aliases = (0..column_list.len())
                 .map(|i| format!("__c{i}"))
                 .collect::<Vec<_>>();
@@ -7850,8 +8257,36 @@ impl ConnectSession {
             .lock()
             .map_err(|_| ConnectError::UnsupportedPlan("temp view lock is poisoned".into()))?
             .contains(&name.to_lowercase());
-        if is_temp_view || self.catalog_table(&database, &name)?.is_none() {
+        if is_temp_view {
             return Ok(false);
+        }
+        let Some(target_table) = self.catalog_table(&database, &name)? else {
+            return Ok(false);
+        };
+        // `PARTITION (c = v)` names partition columns only.
+        let unknown = insert
+            .partitioned
+            .iter()
+            .flatten()
+            .map(|expr| match expr {
+                datafusion::sql::sqlparser::ast::Expr::BinaryOp { left, .. } => left.to_string(),
+                other => other.to_string(),
+            })
+            .map(|column| column.trim_matches('`').to_owned())
+            .filter(|column| {
+                !target_table
+                    .partition_columns
+                    .iter()
+                    .any(|partition| partition.eq_ignore_ascii_case(column))
+            })
+            .map(|column| format!("`{column}`"))
+            .collect::<Vec<_>>();
+        if !unknown.is_empty() {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "[PARTITIONS_NOT_FOUND] The partition(s) {} cannot be found in table {}.\nVerify the partition specification and table name.\nTo tolerate the error on drop use ALTER TABLE … DROP IF EXISTS PARTITION. SQLSTATE: 428FT",
+                unknown.join(", "),
+                target_table.quoted_name()
+            )));
         }
         let write = proto::WriteOperation {
             input: Some(proto::Relation {
@@ -9093,7 +9528,11 @@ impl ConnectSession {
         }
 
         let output_schema = Arc::new(Schema::new(
-            std::iter::once(Field::new(&first_column_name, ArrowDataType::Utf8, false))
+            std::iter::once(Field::new(
+                &first_column_name,
+                ArrowDataType::Utf8,
+                schema.field(left_index).is_nullable(),
+            ))
                 .chain(
                     column_values
                         .iter()
@@ -12202,16 +12641,17 @@ impl ConnectSession {
                             | ArrowDataType::Decimal64(_, _)
                             | ArrowDataType::Decimal128(_, _)
                             | ArrowDataType::Decimal256(_, _) => {
+                                // coalesce(...) keeps Spark's non-NULL result.
                                 let is_nan = datafusion::functions::math::isnan()
                                     .call(vec![input_column.clone()]);
-                                Expr::Case(datafusion::logical_expr::Case::new(
-                                    None,
-                                    vec![(
-                                        Box::new(input_column.clone().is_null().or(is_nan)),
-                                        Box::new(cast_value.clone()),
-                                    )],
-                                    Some(Box::new(input_column)),
-                                ))
+                                scalar_functions::coalesce(vec![
+                                    Expr::Case(datafusion::logical_expr::Case::new(
+                                        None,
+                                        vec![(Box::new(is_nan), Box::new(cast_value.clone()))],
+                                        Some(Box::new(input_column)),
+                                    )),
+                                    cast_value.clone(),
+                                ])
                             }
                             _ => scalar_functions::coalesce(vec![input_column, cast_value]),
                         };
@@ -13342,7 +13782,7 @@ impl ConnectSession {
                         &right_schema,
                         &join.using_columns,
                         case_sensitive,
-                        "join",
+                        "join right",
                     )?;
 
                     // DataFusion's DataFrame::join retains both key columns for
@@ -13844,6 +14284,18 @@ fn resolve_connect_columns(
             .collect::<Vec<_>>();
         match matches.as_slice() {
             [field] => resolved.push(field.name().clone()),
+            [] if operation.starts_with("join") => {
+                let side = if operation == "join" { "left" } else { "right" };
+                let columns = schema
+                    .fields()
+                    .iter()
+                    .map(|field| format!("`{}`", field.name()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "[UNRESOLVED_USING_COLUMN_FOR_JOIN] USING column `{name}` cannot be resolved on the {side} side of the join. The {side}-side columns: [{columns}]. SQLSTATE: 42703"
+                )));
+            }
             [] => {
                 return Err(ConnectError::UnsupportedPlan(format!(
                     "{operation} column {name:?} does not exist"
@@ -16441,6 +16893,17 @@ fn spark_auto_name(expression: &proto::Expression) -> Option<String> {
         | ExprType::UnresolvedStar(_)
         | ExprType::UnresolvedRegex(_) => None,
         ExprType::ExpressionString(text) => engine_sql::spark_expression_name(&text.expression),
+        // F.lit(x) of a DOUBLE: Java's Double.toString (`-0.0`, `Infinity`).
+        ExprType::Literal(proto::expression::Literal {
+            literal_type: Some(proto::expression::literal::LiteralType::Double(value)),
+            ..
+        }) => match value {
+            value if value.is_nan() => Some("NaN".into()),
+            value if value.is_infinite() => {
+                Some(if *value > 0.0 { "Infinity" } else { "-Infinity" }.into())
+            }
+            value => java_float_text(*value),
+        },
         // Already Spark's spelling, and not all of it parses back as SQL
         // (`WithField(...)`, `<lambda>(...)`, `-1 FOLLOWING`).
         ExprType::UpdateFields(_)
@@ -16503,6 +16966,26 @@ fn spark_sql_text(expression: &proto::Expression) -> Option<String> {
             LiteralType::Date(days) => {
                 let date = datafusion::arrow::temporal_conversions::date32_to_datetime(*days)?;
                 format!("DATE '{}'", date.date())
+            }
+            LiteralType::Binary(bytes) => {
+                format!("X'{}'", bytes.iter().map(|b| format!("{b:02X}")).collect::<String>())
+            }
+            LiteralType::DayTimeInterval(micros) => {
+                let sign = if *micros < 0 { "-" } else { "" };
+                let total = micros.unsigned_abs();
+                let (seconds, fraction) = (total / 1_000_000, total % 1_000_000);
+                let fraction = if fraction == 0 {
+                    String::new()
+                } else {
+                    format!(".{fraction:06}").trim_end_matches('0').to_owned()
+                };
+                format!(
+                    "INTERVAL '{sign}{} {:02}:{:02}:{:02}{fraction}' DAY TO SECOND",
+                    seconds / 86_400,
+                    seconds / 3_600 % 24,
+                    seconds / 60 % 60,
+                    seconds % 60
+                )
             }
             _ => return None,
         },
@@ -17102,6 +17585,51 @@ fn explain_sql_body(sql: &str) -> Option<(&str, i32)> {
 /// Provider of catalog entries that are persistent views.
 const CATALOG_VIEW_PROVIDER: &str = "view";
 
+/// The items of a parenthesized list (the `(` already taken), split at
+/// commas outside quotes, and the offset of its closing `)`.
+fn view_column_list(text: &str) -> Option<(Vec<&str>, usize)> {
+    let (mut quote, mut start, mut items) = (None, 0, Vec::new());
+    for (at, c) in text.char_indices() {
+        match (quote, c) {
+            (Some(open), c) if c == open => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"' | '`') => quote = Some(c),
+            (None, ',') => {
+                items.push(&text[start..at]);
+                start = at + 1;
+            }
+            (None, ')') => {
+                items.push(&text[start..at]);
+                return Some((items, at));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `text` after its leading SQL string literal(s) (`'...'` or `"..."`).
+fn skip_sql_string(text: &str) -> Option<&str> {
+    let text = text.trim_start();
+    let open = text.chars().next().filter(|c| *c == '\'' || *c == '"')?;
+    let mut escaped = false;
+    for (at, c) in text.char_indices().skip(1) {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == open {
+            // Adjacent literals (`'it''s'`) are one string.
+            let rest = &text[at + 1..];
+            if rest.trim_start().starts_with(['\'', '"']) {
+                return skip_sql_string(rest);
+            }
+            return Some(rest);
+        }
+    }
+    None
+}
+
 fn parse_temp_view_sql(sql: &str) -> Option<TempViewSql> {
     fn word<'a>(rest: &mut &'a str) -> Option<&'a str> {
         let trimmed = rest.trim_start();
@@ -17149,13 +17677,38 @@ fn parse_temp_view_sql(sql: &str) -> Option<TempViewSql> {
     let mut columns = None;
     let trimmed = rest.trim_start();
     if let Some(inner) = trimmed.strip_prefix('(') {
-        let close = inner.find(')')?;
-        columns = Some(inner[..close].to_owned());
+        let (items, close) = view_column_list(inner)?;
+        // `(c1 COMMENT 'x', c2)`: only the names alias the query.
+        // ponytail: column comments are not kept on the view.
+        let names = items
+            .iter()
+            .map(|item| {
+                let item = item.trim();
+                match item.strip_prefix('`') {
+                    Some(quoted) => quoted.find('`').map(|end| &item[..end + 2]),
+                    None => item.split_whitespace().next(),
+                }
+            })
+            .collect::<Option<Vec<_>>>()?;
+        columns = Some(names.join(", "));
         rest = &inner[close + 1..];
     }
     let mut after = rest;
-    if !word(&mut after)?.eq_ignore_ascii_case("AS") {
-        return None;
+    loop {
+        let mut probe = after;
+        match word(&mut probe)?.to_ascii_uppercase().as_str() {
+            "AS" => {
+                after = probe;
+                break;
+            }
+            // ponytail: the view's COMMENT and TBLPROPERTIES are not kept.
+            "COMMENT" => after = skip_sql_string(probe)?,
+            "TBLPROPERTIES" => {
+                let inner = probe.trim_start().strip_prefix('(')?;
+                after = &inner[view_column_list(inner)?.1 + 1..];
+            }
+            _ => return None,
+        }
     }
     Some(TempViewSql {
         name,
@@ -17188,6 +17741,12 @@ mod temp_view_sql_tests {
         assert!(view.global && view.if_not_exists && !view.replace);
         assert_eq!(view.name, "v");
         assert!(parse_temp_view_sql("CREATE VIEW v AS SELECT 1").is_some_and(|v| v.persistent));
+        let view = parse_temp_view_sql(
+            "CREATE VIEW d.v (c1 COMMENT 'a, (b)', `c 2`) COMMENT 'it''s' TBLPROPERTIES ('k'='v') AS SELECT 1, 2",
+        )
+        .unwrap();
+        assert_eq!(view.columns.as_deref(), Some("c1, `c 2`"));
+        assert_eq!(view.body, "SELECT 1, 2");
     }
 }
 

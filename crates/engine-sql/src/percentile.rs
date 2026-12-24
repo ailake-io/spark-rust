@@ -106,10 +106,9 @@ impl AggregateUDFImpl for SparkPercentileFunction {
             .iter()
             .map(|field| field.data_type().clone())
             .collect::<Vec<_>>();
-        Ok(Arc::new(Field::new(
-            self.name(),
-            self.return_type(&types)?,
-            true,
+        Ok(Arc::new(crate::try_avg::interval_result_field(
+            Field::new(self.name(), self.return_type(&types)?, true),
+            fields.first(),
         )))
     }
 

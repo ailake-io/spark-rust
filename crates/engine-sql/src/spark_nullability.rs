@@ -26,6 +26,9 @@ enum Rule {
     /// `Strict`, but nullable when an argument at these positions is a
     /// STRING: Spark casts it to a datetime, and that cast may yield NULL.
     Datetime(&'static [usize]),
+    /// `Strict`, but nullable for a lone STRING argument: Spark casts it,
+    /// and that cast may yield NULL (with a pattern, bad text fails).
+    Parse,
     /// NULL only when every argument may be NULL (`greatest`, `least`).
     AllArgs,
     /// `if(cond, then, else)`: nullable when either branch is.
@@ -40,6 +43,9 @@ enum Rule {
     /// `Strict`, and nullable when an ARRAY argument may hold NULL elements
     /// (`array_contains`, `arrays_overlap`, `flatten`).
     Elements,
+    /// `named_struct(name, value, ...)`: each field NULL only when its
+    /// value may be; the struct itself keeps its own nullability.
+    Fields,
 }
 
 const FUNCTIONS: &[(&str, Rule)] = &[
@@ -112,16 +118,19 @@ const FUNCTIONS: &[(&str, Rule)] = &[
     ("months_between", Rule::Datetime(&[0, 1])),
     ("timestampadd", Rule::Datetime(&[2])),
     ("timestampdiff", Rule::Datetime(&[1, 2])),
-    // Our parsers return NULL for bad text even under ANSI: STRING input
-    // (or format) stays nullable.
-    ("to_date", Rule::Datetime(&[0, 1])),
-    ("unix_timestamp", Rule::Datetime(&[0, 1])),
-    ("to_unix_timestamp", Rule::Datetime(&[0, 1])),
+    ("to_date", Rule::Parse),
+    ("to_timestamp", Rule::Parse),
+    ("to_timestamp_ntz", Rule::Parse),
+    ("to_timestamp_ltz", Rule::Parse),
+    // A lone STRING is parsed as `yyyy-MM-dd HH:mm:ss`.
+    ("unix_timestamp", Rule::Strict),
+    ("to_unix_timestamp", Rule::Strict),
     ("trunc", Rule::Always),
     ("current_date", Rule::Never),
     ("current_timezone", Rule::Never),
     // Collections.
     ("array_size", Rule::Strict),
+    ("named_struct", Rule::Fields),
     ("array_contains", Rule::Elements),
     ("arrays_overlap", Rule::Elements),
     ("flatten", Rule::Elements),
@@ -142,17 +151,33 @@ const FUNCTIONS: &[(&str, Rule)] = &[
     ("current_user", Rule::Never),
     ("current_database", Rule::Never),
     ("current_catalog", Rule::Never),
+    ("current_path", Rule::Never),
     ("e", Rule::Never),
     ("pi", Rule::Never),
+];
+
+/// Spark's `nullable = if (failOnError) <rule> else true`: without ANSI
+/// these return NULL for invalid input.
+const NULL_ON_ERROR: &[&str] = &[
+    "make_date",
+    "make_timestamp",
+    "make_timestamp_ntz",
+    "make_timestamp_ltz",
+    "unix_timestamp",
+    "to_unix_timestamp",
+    // `GetTimestamp` (to_date/to_timestamp*): NULL for bad text without ANSI.
+    "to_date",
+    "to_timestamp",
+    "to_timestamp_ntz",
+    "to_timestamp_ltz",
 ];
 
 #[derive(Debug)]
 struct SparkNullability {
     inner: ScalarUDF,
     rule: Rule,
-    /// `spark.sql.ansi.enabled`. Without ANSI, NULL-on-error casts of
-    /// non-NULL arguments may feed these functions: results keep the
-    /// original nullability then.
+    /// `spark.sql.ansi.enabled`: without it the functions of
+    /// [`NULL_ON_ERROR`] are always nullable.
     ansi: Arc<AtomicBool>,
 }
 
@@ -176,6 +201,22 @@ fn is_string(data_type: &DataType) -> bool {
         data_type,
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
     )
+}
+
+/// `value` as `data_type` when the two differ in nested nullability only:
+/// constructors build NULL-tolerant arrays, the plan may promise none.
+pub(crate) fn conform(value: ColumnarValue, data_type: &DataType) -> Result<ColumnarValue> {
+    use datafusion::arrow::compute::cast;
+    if &value.data_type() == data_type {
+        return Ok(value);
+    }
+    Ok(match value {
+        ColumnarValue::Array(array) => ColumnarValue::Array(cast(&array, data_type)?),
+        ColumnarValue::Scalar(scalar) => ColumnarValue::Scalar(ScalarValue::try_from_array(
+            &cast(&scalar.to_array()?, data_type)?,
+            0,
+        )?),
+    })
 }
 
 fn list_elements_nullable(data_type: &DataType) -> bool {
@@ -331,7 +372,8 @@ impl SparkNullability {
             Rule::Never => false,
             Rule::Always => true,
             Rule::Charset => args.len() == 2 || original,
-            _ if !ansi => original,
+            Rule::Fields => original,
+            _ if !ansi && NULL_ON_ERROR.contains(&self.inner.name()) => true,
             Rule::Strict => any(),
             Rule::Datetime(positions) => {
                 any()
@@ -345,6 +387,7 @@ impl SparkNullability {
                         .iter()
                         .any(|field| list_elements_nullable(field.data_type()))
             }
+            Rule::Parse => any() || matches!(args, [only] if is_string(only.data_type())),
             Rule::AllArgs => !args.is_empty() && args.iter().all(|field| field.is_nullable()),
             Rule::Branches => match args {
                 [_, then, otherwise] => then.is_nullable() || otherwise.is_nullable(),
@@ -386,7 +429,25 @@ impl ScalarUDFImpl for SparkNullability {
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let arg_fields = args.arg_fields;
-        let field = self.inner.return_field_from_args(args)?;
+        let mut field = self.inner.return_field_from_args(args)?;
+        if self.rule == Rule::Fields {
+            if let DataType::Struct(fields) = field.data_type() {
+                let values = arg_fields.iter().skip(1).step_by(2);
+                let fields = fields
+                    .iter()
+                    .zip(values)
+                    .map(|(field, value)| {
+                        Arc::new(field.as_ref().clone().with_nullable(value.is_nullable()))
+                    })
+                    .collect();
+                field = Arc::new(
+                    field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(DataType::Struct(fields)),
+                );
+            }
+        }
         let nullable = self.nullable(arg_fields, field.is_nullable());
         Ok(if nullable == field.is_nullable() {
             field
@@ -399,8 +460,28 @@ impl ScalarUDFImpl for SparkNullability {
         self.inner.inner().is_strict()
     }
 
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        self.inner.invoke_with_args(args)
+    fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        if self.rule != Rule::Fields {
+            return self.inner.invoke_with_args(args);
+        }
+        let declared = args.return_field.data_type().clone();
+        let DataType::Struct(fields) = &declared else {
+            return self.inner.invoke_with_args(args);
+        };
+        // DataFusion builds the struct with `StructArray::new`, which panics
+        // on a NULL in a non-nullable field: build it with nullable fields,
+        // then check the planned type with a cast.
+        let relaxed = fields
+            .iter()
+            .map(|field| Arc::new(field.as_ref().clone().with_nullable(true)))
+            .collect();
+        args.return_field = Arc::new(
+            args.return_field
+                .as_ref()
+                .clone()
+                .with_data_type(DataType::Struct(relaxed)),
+        );
+        conform(self.inner.invoke_with_args(args)?, &declared)
     }
 
     fn should_evaluate_const(&self, args: &[&ScalarValue]) -> bool {
@@ -519,7 +600,7 @@ mod tests {
     use datafusion::arrow::datatypes::Field;
 
     #[test]
-    fn strict_follows_arguments_under_ansi_only() {
+    fn strict_follows_arguments_with_or_without_ansi() {
         let ansi = Arc::new(AtomicBool::new(true));
         let md5 = SparkNullability {
             inner: datafusion::functions::crypto::md5().as_ref().clone(),
@@ -537,8 +618,9 @@ mod tests {
         };
         assert!(!nullable(false));
         assert!(nullable(true));
+        // Spark's `md5` cannot fail: ANSI does not change it.
         ansi.store(false, Ordering::Relaxed);
-        assert!(nullable(false));
+        assert!(!nullable(false));
     }
 
     #[test]

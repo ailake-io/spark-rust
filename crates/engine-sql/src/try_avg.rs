@@ -50,6 +50,117 @@ impl TryAvgFunction {
     }
 }
 
+/// Spark's `try_sum`: DataFusion-Spark's, plus ANSI interval input (NULL on
+/// overflow) which it rejects.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct TrySumFunction {
+    inner: AggregateUDF,
+    intervals: TryAvgFunction,
+}
+
+impl TrySumFunction {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: datafusion_spark::function::aggregate::try_sum()
+                .as_ref()
+                .clone(),
+            intervals: TryAvgFunction::new(),
+        }
+    }
+}
+
+impl AggregateUDFImpl for TrySumFunction {
+    fn name(&self) -> &str {
+        "try_sum"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.intervals.signature
+    }
+
+    fn coerce_types(&self, args: &[DataType]) -> Result<Vec<DataType>> {
+        if matches!(args, [ty] if is_interval_avg_input(ty)) {
+            return Ok(args.to_vec());
+        }
+        let fields = args
+            .iter()
+            .map(|data_type| Arc::new(Field::new("value", data_type.clone(), true)))
+            .collect::<Vec<_>>();
+        Ok(fields_with_udf(&fields, &self.inner)?
+            .iter()
+            .map(|field| field.data_type().clone())
+            .collect())
+    }
+
+    fn return_type(&self, args: &[DataType]) -> Result<DataType> {
+        match args {
+            [ty] if is_interval_avg_input(ty) => Ok(ty.clone()),
+            _ => self.inner.return_type(args),
+        }
+    }
+
+    fn return_field(&self, fields: &[FieldRef]) -> Result<FieldRef> {
+        match fields {
+            // The sum keeps the input's interval qualifier.
+            [field] if is_interval_avg_input(field.data_type()) => Ok(Arc::new(
+                Field::new(self.name(), field.data_type().clone(), true)
+                    .with_metadata(field.metadata().clone()),
+            )),
+            _ => Ok(Arc::new(
+                self.inner
+                    .return_field(fields)?
+                    .as_ref()
+                    .clone()
+                    .with_name(self.name()),
+            )),
+        }
+    }
+
+    fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
+        if args
+            .input_fields
+            .first()
+            .is_some_and(|f| is_interval_avg_input(f.data_type()))
+        {
+            return self.intervals.state_fields(args);
+        }
+        self.inner.state_fields(args)
+    }
+
+    fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        let input_type = args
+            .expr_fields
+            .first()
+            .map(|field| field.data_type().clone())
+            .unwrap_or(DataType::Null);
+        let Some(kind) = interval_avg_kind(&input_type) else {
+            return self.inner.accumulator(args);
+        };
+        let mut accumulator = IntervalAvgAccumulator::new(kind, input_type, false);
+        accumulator.sum = true;
+        Ok(Box::new(accumulator))
+    }
+
+    fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
+        !args
+            .expr_fields
+            .first()
+            .is_some_and(|f| is_interval_avg_input(f.data_type()))
+            && self.inner.groups_accumulator_supported(args)
+    }
+
+    fn create_groups_accumulator(
+        &self,
+        args: AccumulatorArgs,
+    ) -> Result<Box<dyn datafusion::logical_expr::GroupsAccumulator>> {
+        self.inner.create_groups_accumulator(args)
+    }
+
+    fn default_value(&self, data_type: &DataType) -> Result<ScalarValue> {
+        self.inner.default_value(data_type)
+    }
+}
+
 pub(crate) fn is_interval_avg_input(data_type: &DataType) -> bool {
     interval_avg_kind(data_type).is_some()
 }
@@ -386,6 +497,20 @@ fn interval_avg_kind(data_type: &DataType) -> Option<IntervalAvgKind> {
     }
 }
 
+/// `field`, an interval median/percentile of `input`, with Spark's widened
+/// qualifier (DAY TO SECOND or YEAR TO MONTH), as for the average.
+pub(crate) fn interval_result_field(field: Field, input: Option<&FieldRef>) -> Field {
+    match input.and_then(interval_avg_result_type) {
+        Some(interval_type) if is_interval_avg_input(field.data_type()) => field.with_metadata(
+            std::collections::HashMap::from([(
+                crate::spark_interval_literal_rewrite::SPARK_INTERVAL_TYPE_METADATA.to_owned(),
+                interval_type,
+            )]),
+        ),
+        _ => field,
+    }
+}
+
 fn interval_avg_result_type(field: &FieldRef) -> Option<String> {
     match interval_avg_kind(field.data_type())? {
         IntervalAvgKind::YearMonth => Some("year to month".to_owned()),
@@ -422,6 +547,8 @@ struct IntervalAvgAccumulator {
     count: u64,
     overflow: bool,
     strict: bool,
+    /// `try_sum`: the total instead of the average.
+    sum: bool,
 }
 
 impl IntervalAvgAccumulator {
@@ -435,6 +562,7 @@ impl IntervalAvgAccumulator {
             count: 0,
             overflow: false,
             strict,
+            sum: false,
         }
     }
 
@@ -489,7 +617,7 @@ impl IntervalAvgAccumulator {
         if self.count == 0 || self.overflow || !self.sum_fits() {
             return self.null_result();
         }
-        let count = i128::from(self.count);
+        let count = if self.sum { 1 } else { i128::from(self.count) };
         match self.kind {
             IntervalAvgKind::YearMonth => Ok(ScalarValue::IntervalYearMonth(Some(
                 div_half_up(self.sum_months, count) as i32,

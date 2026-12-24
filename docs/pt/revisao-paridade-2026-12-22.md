@@ -179,3 +179,14 @@ Conferido com probes contra o Spark 4.3.0:
 - `array('a', 1)` não é mais um gap: a coerção STRING + inteiro agora promove para BIGINT; texto inválido gera erro ANSI, como no Spark. O nome analisado de `current_time(6)` também coincide com Spark 4.3.0 e não é gap.
 - Restantes confirmados no recorte SQL: nulabilidade de `explode`, folding de `array_repeat` sobre constante e diferença de locale/BreakIterator em `sentences`. Escrita Parquet de view types aninhados e store assignment Connect aninhado ainda precisam de cobertura diferencial mais ampla; registro isso como cobertura pendente, sem afirmar divergência reproduzida.
 
+### 2026-12-24 — série integrada (regex, erros, DataFrame, agregados, ANSI desligado, DDL, coleções)
+
+- Regex: busca no estilo `Matcher.find` do Java, tradução de padrões Java, `LIKE ANY/ALL`, `schema_of_json/csv`, nomes de lambdas, `LATERAL VIEW` e JSON.
+- Erros: tabela de templates do Spark (`error-conditions.json`) com `messageParameters`, texto de overflow, `TINYINT/SMALLINT` sob ANSI, classes de exceção, blocos `== SQL ==`/`== DataFrame ==` e posição `line L pos P` para `DATATYPE_MISMATCH.*`, `AMBIGUOUS_REFERENCE`, `MISSING_GROUP_BY`, `INCOMPATIBLE_COLUMN_TYPE`, `INVALID_WHERE_CONDITION`, `ORDER BY 0`, `INVALID_INLINE_TABLE` (ParseException); `FILTER (WHERE ...)` exige BOOLEAN; colunas de `VALUES` sem alias chamam `col1, col2, ...`.
+- DataFrame/datas: parser `java.time` para `to_date/to_timestamp` com `CANNOT_PARSE_TIMESTAMP`; nulidade de `describe/crosstab/fillna`; nomes de `F.lit`; `array_agg` como `collect_list`.
+- Agregados: `sum` decimal do Spark (ANSI: `NUMERIC_VALUE_OUT_OF_RANGE`/"Overflow in sum of decimals"; sem ANSI: NULL), ROLLUP/CUBE, frames `RANGE` com intervalo, `WINDOW_FUNCTION_FRAME_NOT_ORDERED`, ordem de `DISTINCT`.
+- ANSI desligado: casts com saturação/wrap legados, `sum/avg` lenientes, coerção de STRING, `IN` como texto, STRING contra DECIMAL via DOUBLE.
+- DDL: `REPLACE TABLE`, `TRUNCATE ... PARTITION` (antes apagava a tabela), `SHOW PARTITIONS` com filtro, `ADD/DROP PARTITION`, `DROP COLUMNS`, `RECOVER PARTITIONS`/`MSCK`, `CACHE/UNCACHE/CLEAR/REFRESH`, `SHOW CATALOGS`, propriedades e `DESCRIBE DATABASE`, `current_database()` segue `USE`, `catalog.createTable`, `DESCRIBE QUERY`, comentários de colunas de view, `SHOW TABLES` em `global_temp`.
+- Coleções: nulidade dos elementos de `array`, `named_struct`, `map_from_arrays`.
+- Restantes: `sum(decimal) OVER` sem checagem de overflow; `CAST(9e37 AS DECIMAL)` via binário (Spark usa a forma decimal curta do double); textos de `to_number`.
+

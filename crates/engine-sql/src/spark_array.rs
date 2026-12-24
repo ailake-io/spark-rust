@@ -3,6 +3,8 @@
 //! doubles; Spark's `findWiderTypeForTwo` picks DOUBLE instead. Struct
 //! elements differing only in field nullability get one type.
 
+use std::sync::Arc;
+
 use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::common::Result;
 use datafusion::logical_expr::{
@@ -36,12 +38,28 @@ impl ScalarUDFImpl for SparkArrayFunction {
         self.inner.return_type(arg_types)
     }
 
+    /// Spark's `containsNull`: whether any element may be NULL.
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        self.inner.return_field_from_args(args)
+        let contains_null = args.arg_fields.iter().any(|field| field.is_nullable());
+        let field = self.inner.return_field_from_args(args)?;
+        let DataType::List(element) = field.data_type() else {
+            return Ok(field);
+        };
+        if element.is_nullable() == contains_null {
+            return Ok(field);
+        }
+        let element = Arc::new(element.as_ref().clone().with_nullable(contains_null));
+        Ok(Arc::new(
+            field
+                .as_ref()
+                .clone()
+                .with_data_type(DataType::List(element)),
+        ))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        self.inner.invoke_with_args(args)
+        let declared = args.return_field.data_type().clone();
+        crate::spark_nullability::conform(self.inner.invoke_with_args(args)?, &declared)
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {

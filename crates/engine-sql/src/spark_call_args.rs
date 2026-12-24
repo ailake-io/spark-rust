@@ -79,6 +79,8 @@ impl VisitorMut for CallArgsRewriter {
             self.changed |= substitute_lateral_aliases(select);
         }
         self.changed |= alias_duplicate_items(select);
+        self.changed |= group_by_modifier(select);
+        self.changed |= hive_grouping_id(select);
         for item in &mut select.projection {
             let expression = match item {
                 SelectItem::UnnamedExpr(expression)
@@ -360,20 +362,48 @@ impl VisitorMut for CallArgsRewriter {
             self.changed = true;
             return ControlFlow::Continue(());
         }
+        // The aggregate `first(x) IGNORE NULLS` is `first(x, true)`;
+        // DataFusion takes the modifier on window calls only.
+        if matches!(
+            name.as_str(),
+            "first" | "last" | "any_value" | "first_value" | "last_value"
+        ) && function.over.is_none()
+            && arguments.args.len() == 1
+        {
+            if let Some(treatment) = function.null_treatment.take() {
+                if matches!(treatment, NullTreatment::IgnoreNulls) {
+                    arguments
+                        .args
+                        .push(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(
+                            Value::Boolean(true).with_empty_span(),
+                        ))));
+                }
+                self.changed = true;
+                return ControlFlow::Continue(());
+            }
+        }
         if RANKS.contains(&name.as_str()) && function.over.is_some() && !arguments.args.is_empty() {
             arguments.args.clear();
             self.changed = true;
-        } else if FIRST_LAST.contains(&name.as_str()) && arguments.args.len() == 2 {
-            let ignore_nulls = match &arguments.args[1] {
+        } else if let Some(flag) = match name.as_str() {
+            _ if FIRST_LAST.contains(&name.as_str()) => Some(1),
+            // lag(x, offset, default, ignoreNulls), nth_value(x, n, ignoreNulls).
+            "lag" | "lead" if function.over.is_some() => Some(3),
+            "nth_value" if function.over.is_some() => Some(2),
+            _ => None,
+        }
+        .filter(|flag| arguments.args.len() == flag + 1)
+        {
+            let ignore_nulls = match &arguments.args[flag] {
                 FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(value))) => {
                     match &value.value {
-                        Value::Boolean(flag) => *flag,
+                        Value::Boolean(ignore) => *ignore,
                         _ => return ControlFlow::Continue(()),
                     }
                 }
                 _ => return ControlFlow::Continue(()),
             };
-            arguments.args.truncate(1);
+            arguments.args.truncate(flag);
             if ignore_nulls {
                 function.null_treatment = Some(NullTreatment::IgnoreNulls);
             }
@@ -392,6 +422,66 @@ impl VisitorMut for CallArgsRewriter {
         }
         ControlFlow::Continue(())
     }
+}
+
+/// `GROUP BY a, b WITH ROLLUP|CUBE` and Hive's `GROUP BY a, b GROUPING
+/// SETS (...)` as `ROLLUP(a, b)`/`CUBE(a, b)`/`GROUPING SETS (...)`;
+/// DataFusion ignores the modifier.
+fn group_by_modifier(select: &mut Select) -> bool {
+    use sqlparser::ast::{GroupByExpr, GroupByWithModifier};
+    let GroupByExpr::Expressions(exprs, modifiers) = &mut select.group_by else {
+        return false;
+    };
+    let sets = || exprs.iter().map(|e| vec![e.clone()]).collect();
+    let grouped = match modifiers.as_slice() {
+        [GroupByWithModifier::Rollup] => Expr::Rollup(sets()),
+        [GroupByWithModifier::Cube] => Expr::Cube(sets()),
+        [GroupByWithModifier::GroupingSets(set)] => set.clone(),
+        _ => return false,
+    };
+    *exprs = vec![grouped];
+    modifiers.clear();
+    true
+}
+
+/// Hive's `grouping__id` column is Spark's `grouping_id()` under GROUPING
+/// SETS, CUBE or ROLLUP.
+fn hive_grouping_id(select: &mut Select) -> bool {
+    let sqlparser::ast::GroupByExpr::Expressions(exprs, _) = &select.group_by else {
+        return false;
+    };
+    if !matches!(
+        exprs.as_slice(),
+        [Expr::Rollup(_) | Expr::Cube(_) | Expr::GroupingSets(_)]
+    ) {
+        return false;
+    }
+    let is_hive_id = |expression: &Expr| {
+        matches!(expression, Expr::Identifier(id)
+            if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("grouping__id"))
+    };
+    // A bare `grouping__id` item keeps its name.
+    for item in &mut select.projection {
+        if let SelectItem::UnnamedExpr(expression) = item {
+            if is_hive_id(expression) {
+                *item = SelectItem::ExprWithAlias {
+                    expr: expression.clone(),
+                    alias: Ident::new("grouping__id"),
+                };
+            }
+        }
+    }
+    let mut changed = false;
+    let mut replace = |expression: &mut Expr| {
+        if is_hive_id(expression) {
+            *expression = crate::spark_dialect::call("grouping_id", Vec::new());
+            changed = true;
+        }
+        ControlFlow::<()>::Continue(())
+    };
+    let _ = sqlparser::ast::visit_expressions_mut(&mut select.projection, &mut replace);
+    let _ = sqlparser::ast::visit_expressions_mut(&mut select.having, &mut replace);
+    changed
 }
 
 const MAX_LATERAL_ALIAS_TEXT: usize = 4096;
@@ -514,9 +604,30 @@ fn named_struct(values: &[Expr]) -> Expr {
 fn expand_named_generators(select: &mut Select) -> bool {
     let mut changed = false;
     let mut index = 0;
+    // Output names so far: Spark allows `stack(1, 1), stack(1, 2)` to give
+    // `col0` twice, DataFusion does not, so a repeat gets the duplicate
+    // marker `spark_output_name` drops.
+    let mut used = std::collections::HashMap::<String, usize>::new();
+    for item in &select.projection {
+        if let SelectItem::ExprWithAlias { expr, alias } = item {
+            if named_generator_fields(expr).is_none() {
+                *used.entry(alias.value.to_ascii_lowercase()).or_default() += 1;
+            }
+        }
+    }
     while index < select.projection.len() {
         match named_generator_items(&select.projection[index]) {
-            Some(items) => {
+            Some(mut items) => {
+                for item in &mut items {
+                    if let SelectItem::ExprWithAlias { alias, .. } = item {
+                        let count = used.entry(alias.value.to_ascii_lowercase()).or_default();
+                        *count += 1;
+                        if *count > 1 {
+                            let name = crate::spark_names::spark_duplicate_name(&alias.value, *count);
+                            *alias = Ident::with_quote('`', name);
+                        }
+                    }
+                }
                 let count = items.len();
                 select.projection.splice(index..=index, items);
                 index += count;
@@ -1047,12 +1158,18 @@ fn rewrite_lateral_views(query: &mut sqlparser::ast::Query) -> bool {
     }
     let mut qualifiers = Vec::new();
     collect_relation_names(&select.from[0], &mut qualifiers);
+    // `r.*` of the sole base relation: every column but the views' ones.
+    let base = (select.from[0].joins.is_empty()).then(|| qualifiers.clone());
+    let mut view_columns: Option<Vec<Ident>> = Some(Vec::new());
     let views = std::mem::take(&mut select.lateral_views);
+    let view_count = views.len();
     let mut from = select.from.remove(0);
     // Generator columns seen so far, and (view, column) -> internal name for
     // a later view repeating one (`LATERAL VIEW explode(a) x LATERAL VIEW
     // explode(b) y` both give `col`; the nesting below needs them distinct).
-    let mut seen = std::collections::HashSet::new();
+    // The internal name is a duplicate-marked one, so `SELECT *` still shows
+    // Spark's name.
+    let mut seen = std::collections::HashMap::<String, usize>::new();
     let mut renames: Vec<(String, String, String)> = Vec::new();
     // `v.*` of a view with known columns: `v.c` for each (renamed below).
     let mut wildcards: Vec<(String, Vec<SelectItem>)> = Vec::new();
@@ -1075,21 +1192,25 @@ fn rewrite_lateral_views(query: &mut sqlparser::ast::Query) -> bool {
             let mut renamed_any = false;
             let aliases = names
                 .iter()
-                .enumerate()
-                .map(|(position, name)| {
-                    if seen.insert(name.value.to_ascii_lowercase()) {
+                .map(|name| {
+                    let count = seen.entry(name.value.to_ascii_lowercase()).or_default();
+                    *count += 1;
+                    if *count == 1 {
                         return name.clone();
                     }
-                    let internal = format!("__lv{index}_{position}");
+                    let internal = crate::spark_names::spark_duplicate_name(&name.value, *count);
                     renames.push((
                         qualifier.clone(),
                         name.value.to_ascii_lowercase(),
                         internal.clone(),
                     ));
                     renamed_any = true;
-                    Ident::new(internal)
+                    Ident::with_quote('`', internal)
                 })
                 .collect::<Vec<_>>();
+            if let Some(columns) = &mut view_columns {
+                columns.extend(aliases.iter().cloned());
+            }
             if let Some(view_name) = view.lateral_view_name.0.last().and_then(|p| p.as_ident()) {
                 let columns = names
                     .iter()
@@ -1105,6 +1226,8 @@ fn rewrite_lateral_views(query: &mut sqlparser::ast::Query) -> bool {
             if renamed_any {
                 view.lateral_col_alias = aliases;
             }
+        } else {
+            view_columns = None;
         }
         let mut generator = view.lateral_view;
         if let (true, Expr::Function(function)) = (view.outer, &mut generator) {
@@ -1168,7 +1291,12 @@ fn rewrite_lateral_views(query: &mut sqlparser::ast::Query) -> bool {
         };
         match columns {
             Some((_, columns)) => select.projection.extend(columns.iter().cloned()),
-            None => select.projection.push(item),
+            None => select.projection.push(base_wildcard(
+                item,
+                base.as_deref(),
+                view_columns.as_deref(),
+                view_count,
+            )),
         }
     }
     if !renames.is_empty() {
@@ -1177,7 +1305,7 @@ fn rewrite_lateral_views(query: &mut sqlparser::ast::Query) -> bool {
                 renames.iter().find_map(|(view, column, internal)| {
                     (parts[0].value.eq_ignore_ascii_case(view)
                         && parts[1].value.eq_ignore_ascii_case(column))
-                    .then(|| (Ident::new(internal.clone()), parts[1].clone()))
+                    .then(|| (Ident::with_quote('`', internal.clone()), parts[1].clone()))
                 })
             }
             _ => None,
@@ -1230,6 +1358,43 @@ fn rewrite_lateral_views(query: &mut sqlparser::ast::Query) -> bool {
         });
     }
     true
+}
+
+/// `r.*` of the sole base relation `r` under LATERAL VIEWs: the outermost
+/// nesting's columns except the views' (`__lateral_viewN.* EXCEPT (..)`).
+fn base_wildcard(
+    item: SelectItem,
+    base: Option<&[String]>,
+    view_columns: Option<&[Ident]>,
+    views: usize,
+) -> SelectItem {
+    use sqlparser::ast::{ExceptSelectItem, SelectItemQualifiedWildcardKind};
+    let (Some(base), Some([first, rest @ ..])) = (base, view_columns) else {
+        return item;
+    };
+    let SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), options) =
+        &item
+    else {
+        return item;
+    };
+    if options.opt_except.is_some()
+        || options.opt_exclude.is_some()
+        || !base.contains(&name.to_string().to_ascii_lowercase())
+    {
+        return item;
+    }
+    let mut options = options.clone();
+    options.opt_except = Some(ExceptSelectItem {
+        first_element: first.clone(),
+        additional_elements: rest.to_vec(),
+    });
+    SelectItem::QualifiedWildcard(
+        SelectItemQualifiedWildcardKind::ObjectName(ObjectName::from(vec![Ident::new(format!(
+            "__lateral_view{}",
+            views - 1
+        ))])),
+        options,
+    )
 }
 
 fn collect_relation_names(from: &sqlparser::ast::TableWithJoins, names: &mut Vec<String>) {
@@ -1658,6 +1823,22 @@ mod inline_struct_tests {
 
 #[cfg(test)]
 mod generator_alias_tests {
+    #[test]
+    fn repeated_generator_and_view_names_stay_spark_names() {
+        let out = super::rewrite_call_args("SELECT stack(1, 1, 2), stack(1, 3)").unwrap();
+        assert!(out.contains("AS col0") && out.contains("AS `col0\u{1}2`"), "{out}");
+        let out = super::rewrite_call_args(
+            "SELECT * FROM r LATERAL VIEW explode(array(1)) a LATERAL VIEW explode(array(2)) b",
+        )
+        .unwrap();
+        assert!(out.contains("AS `col\u{1}2`") && !out.contains("__lv"), "{out}");
+        let out = super::rewrite_call_args(
+            "SELECT r.*, a.col FROM r LATERAL VIEW explode(array(1)) a",
+        )
+        .unwrap();
+        assert!(out.contains("__lateral_view0.* EXCEPT (col)"), "{out}");
+    }
+
     #[test]
     fn single_alias_and_view_wildcard_expand() {
         let out = super::rewrite_call_args("SELECT stack(1, 1) AS a").unwrap();

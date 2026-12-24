@@ -205,3 +205,147 @@ fn like_pattern_to_regex(pattern: &str, escape: char, case_insensitive: bool) ->
     regex.push_str(")\\z");
     regex
 }
+
+/// Spark's quantified `x [NOT] LIKE|ILIKE ANY|SOME|ALL (p1, p2, ..)`, which
+/// the parser reads as `LIKE ANY (tuple)` or `LIKE all(..)`/`some(..)`.
+pub(crate) struct Quantified<'a> {
+    pub(crate) all: bool,
+    pub(crate) negated: bool,
+    pub(crate) ilike: bool,
+    pub(crate) expr: &'a sqlparser::ast::Expr,
+    pub(crate) patterns: Vec<&'a sqlparser::ast::Expr>,
+}
+
+pub(crate) fn quantified(expr: &sqlparser::ast::Expr) -> Option<Quantified<'_>> {
+    use sqlparser::ast::{Expr, FunctionArg, FunctionArgExpr, FunctionArguments};
+    let (negated, any, target, pattern, ilike) = match expr {
+        Expr::Like {
+            negated,
+            any,
+            expr,
+            pattern,
+            escape_char: None,
+        } => (*negated, *any, expr, pattern, false),
+        Expr::ILike {
+            negated,
+            any,
+            expr,
+            pattern,
+            escape_char: None,
+        } => (*negated, *any, expr, pattern, true),
+        _ => return None,
+    };
+    let (all, patterns) = match pattern.as_ref() {
+        Expr::Tuple(items) if any => (false, items.iter().collect()),
+        Expr::Nested(item) if any => (false, vec![item.as_ref()]),
+        Expr::Function(function) if !any => {
+            // Spark's grammar reads `LIKE ALL|SOME|ANY (` as the quantifier.
+            let all = match function.name.to_string().to_ascii_lowercase().as_str() {
+                "all" => true,
+                "some" | "any" => false,
+                _ => return None,
+            };
+            let FunctionArguments::List(list) = &function.args else {
+                return None;
+            };
+            if function.over.is_some()
+                || function.filter.is_some()
+                || list.duplicate_treatment.is_some()
+                || !list.clauses.is_empty()
+            {
+                return None;
+            }
+            let patterns = list
+                .args
+                .iter()
+                .map(|arg| match arg {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(pattern)) => Some(pattern),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            (all, patterns)
+        }
+        _ => return None,
+    };
+    (!patterns.is_empty()).then_some(Quantified {
+        all,
+        negated,
+        ilike,
+        expr: target,
+        patterns,
+    })
+}
+
+/// Expands every quantified LIKE into Spark's chain of single LIKEs joined
+/// by OR (ANY/SOME) or AND (ALL); SQL's three-valued logic gives the values
+/// of Spark's `LikeAny`/`LikeAll` (a NULL pattern included).
+pub(crate) fn rewrite_like_quantifiers(sql: &str) -> Option<String> {
+    use sqlparser::ast::{BinaryOperator, Expr, VisitMut, VisitorMut};
+    use std::ops::ControlFlow;
+
+    let lower = sql.to_ascii_lowercase();
+    if !lower.contains("like") || !["any", "some", "all"].iter().any(|q| lower.contains(q)) {
+        return None;
+    }
+    struct Expand(bool);
+    impl VisitorMut for Expand {
+        type Break = ();
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            let Some(found) = quantified(expr) else {
+                return ControlFlow::Continue(());
+            };
+            let like = |pattern: &Expr| {
+                let (negated, expr, pattern) = (
+                    found.negated,
+                    Box::new(found.expr.clone()),
+                    Box::new(pattern.clone()),
+                );
+                if found.ilike {
+                    Expr::ILike { negated, any: false, expr, pattern, escape_char: None }
+                } else {
+                    Expr::Like { negated, any: false, expr, pattern, escape_char: None }
+                }
+            };
+            let op = if found.all { BinaryOperator::And } else { BinaryOperator::Or };
+            let mut patterns = found.patterns.iter().copied();
+            let first = patterns.next().map(like);
+            let chain = patterns.fold(first, |left, pattern| {
+                left.map(|left| Expr::BinaryOp {
+                    left: Box::new(left),
+                    op: op.clone(),
+                    right: Box::new(like(pattern)),
+                })
+            });
+            if let Some(chain) = chain {
+                *expr = Expr::Nested(Box::new(chain));
+                self.0 = true;
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut statements = crate::spark_names::parse_spark_sql(sql)?;
+    let mut expand = Expand(false);
+    let _ = statements.visit(&mut expand);
+    expand.0.then(|| {
+        statements
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ")
+    })
+}
+
+#[cfg(test)]
+mod quantifier_tests {
+    #[test]
+    fn like_any_all_expand_to_spark_chains() {
+        let out = super::rewrite_like_quantifiers(
+            "SELECT s LIKE ANY ('a%', NULL), s NOT ILIKE ALL ('a%', 'b%') FROM t WHERE s LIKE SOME ('x')",
+        )
+        .unwrap();
+        assert!(out.contains("(s LIKE 'a%' OR s LIKE NULL)"), "{out}");
+        assert!(out.contains("(s NOT ILIKE 'a%' AND s NOT ILIKE 'b%')"), "{out}");
+        assert!(out.contains("WHERE (s LIKE 'x')"), "{out}");
+        assert!(super::rewrite_like_quantifiers("SELECT s LIKE 'a%' FROM t").is_none());
+    }
+}

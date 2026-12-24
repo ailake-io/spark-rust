@@ -220,10 +220,11 @@ pub(crate) fn regex_split(input: &str, regex: &Regex, limit: i32) -> Result<Vec<
     let mut parts = Vec::new();
     let mut start = 0;
     let mut did_split = false;
-    for result in regex.find_iter(input) {
-        let matched = result.map_err(|error| {
-            DataFusionError::Execution(format!("regex delimiter execution failed: {error}"))
-        })?;
+    for result in crate::spark_regex::captures_iter(regex, input) {
+        let captures = result?;
+        let Some(matched) = captures.get(0) else {
+            continue;
+        };
         if !did_split && start == 0 && matched.start() == 0 && matched.end() == 0 {
             continue;
         }
@@ -247,10 +248,11 @@ pub(crate) fn regex_split(input: &str, regex: &Regex, limit: i32) -> Result<Vec<
 }
 
 fn regex_split_first(input: &str, regex: &Regex) -> Result<(String, Option<String>)> {
-    for result in regex.find_iter(input) {
-        let matched = result.map_err(|error| {
-            DataFusionError::Execution(format!("regex delimiter execution failed: {error}"))
-        })?;
+    for result in crate::spark_regex::captures_iter(regex, input) {
+        let captures = result?;
+        let Some(matched) = captures.get(0) else {
+            continue;
+        };
         if matched.start() == 0 && matched.end() == 0 {
             // Java String.split ignores only a zero-width match at the start.
             // A later zero-width match is still a separator (for example,

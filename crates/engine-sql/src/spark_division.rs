@@ -285,7 +285,10 @@ impl ScalarUDFImpl for IntegralDivide {
                 }
                 (Some(dividend), Some(divisor)) => {
                     i64::try_from(dividend / divisor).map(Some).map_err(|_| {
-                        DataFusionError::Execution("[ARITHMETIC_OVERFLOW] div overflow".into())
+                        DataFusionError::Execution(
+                            "[ARITHMETIC_OVERFLOW] Overflow in integral divide. Use 'try_divide' to tolerate overflow and return NULL instead. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error. SQLSTATE: 22003"
+                                .into(),
+                        )
                     })
                 }
                 _ => Ok(None),

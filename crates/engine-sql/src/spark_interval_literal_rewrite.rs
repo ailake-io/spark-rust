@@ -110,6 +110,19 @@ pub(crate) fn rewrite_qualified_intervals(sql: &str) -> Option<String> {
 #[derive(Default)]
 struct IntervalRewriter {
     changed: bool,
+    /// Frames of the window calls being visited, kept out of the rewrite:
+    /// DataFusion reads only `INTERVAL` literals as RANGE offsets.
+    frames: Vec<Option<sqlparser::ast::WindowFrame>>,
+}
+
+fn window_spec(expression: &mut Expr) -> Option<&mut sqlparser::ast::WindowSpec> {
+    match expression {
+        Expr::Function(Function {
+            over: Some(sqlparser::ast::WindowType::WindowSpec(spec)),
+            ..
+        }) => Some(spec),
+        _ => None,
+    }
 }
 
 const INTERVAL_TYPE_PREFIX: &str = "__spark_interval_type_";
@@ -326,6 +339,9 @@ impl VisitorMut for IntervalRewriter {
     }
 
     fn pre_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Self::Break> {
+        if let Some(spec) = window_spec(expression) {
+            self.frames.push(spec.window_frame.take());
+        }
         if rewrite_interval_cast(expression) {
             self.changed = true;
             return ControlFlow::Continue(());
@@ -373,6 +389,27 @@ impl VisitorMut for IntervalRewriter {
     }
 
     fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Self::Break> {
+        if let Some(spec) = window_spec(expression) {
+            spec.window_frame = self.frames.pop().flatten();
+            // DataFusion reads only a quoted value (`INTERVAL '1' DAY`).
+            if let Some(frame) = &mut spec.window_frame {
+                for bound in std::iter::once(&mut frame.start_bound).chain(frame.end_bound.as_mut())
+                {
+                    if let sqlparser::ast::WindowFrameBound::Preceding(Some(offset))
+                    | sqlparser::ast::WindowFrameBound::Following(Some(offset)) = bound
+                    {
+                        if let Expr::Interval(interval) = offset.as_mut() {
+                            if let Expr::Value(value) = interval.value.as_mut() {
+                                if let Value::Number(number, _) = &value.value {
+                                    value.value = Value::SingleQuotedString(number.clone());
+                                    self.changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let Expr::Function(function) = expression else {
             return ControlFlow::Continue(());
         };

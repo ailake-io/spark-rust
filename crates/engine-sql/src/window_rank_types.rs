@@ -203,3 +203,149 @@ fn default_frame(frame: &WindowFrame, no_order: bool) -> bool {
         && (matches!(end, WindowFrameBound::CurrentRow)
             || (no_order && matches!(end, WindowFrameBound::Following(bound) if bound.is_null())))
 }
+
+/// Window functions Spark computes over an ordered window only.
+const ORDER_REQUIRED: &[&str] = &[
+    "row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead",
+    "nth_value",
+];
+
+/// Spark's analysis errors for window calls in SQL text: an unordered
+/// ranking/offset window and a DISTINCT aggregate window. (A check on the
+/// logical plan would also reject the unordered `row_number()` internal
+/// rewrites use.)
+pub(crate) fn check_sql(sql: &str) -> Result<()> {
+    use sqlparser::ast::{
+        Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Query, SetExpr, TableFactor, Visit,
+        Visitor, WindowType,
+    };
+    use std::ops::ControlFlow;
+    if !sql.to_ascii_lowercase().contains("over") {
+        return Ok(());
+    }
+    let Ok(statements) =
+        sqlparser::parser::Parser::parse_sql(&crate::spark_dialect::SparkDialect, sql)
+    else {
+        return Ok(());
+    };
+    /// The relation name columns of a single-relation SELECT are qualified by.
+    fn qualifier(query: &Query) -> Option<String> {
+        let SetExpr::Select(select) = query.body.as_ref() else {
+            return None;
+        };
+        let [from] = select.from.as_slice() else {
+            return None;
+        };
+        if !from.joins.is_empty() {
+            return None;
+        }
+        match &from.relation {
+            TableFactor::Table { alias: Some(alias), .. }
+            | TableFactor::Derived { alias: Some(alias), .. } => Some(alias.name.value.clone()),
+            TableFactor::Table { name, .. } => Some(name.to_string()),
+            TableFactor::Derived { .. } => Some("__auto_generated_subquery_name".into()),
+            _ => None,
+        }
+    }
+    struct Check {
+        error: Option<String>,
+        qualifiers: Vec<Option<String>>,
+    }
+    impl Visitor for Check {
+        type Break = ();
+        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+            self.qualifiers.push(qualifier(query));
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.qualifiers.pop();
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            let Expr::Function(function) = expr else {
+                return ControlFlow::Continue(());
+            };
+            let Some(WindowType::WindowSpec(spec)) = &function.over else {
+                return ControlFlow::Continue(());
+            };
+            let name = function.name.to_string().to_ascii_lowercase();
+            let FunctionArguments::List(list) = &function.args else {
+                return ControlFlow::Continue(());
+            };
+            if list.duplicate_treatment == Some(sqlparser::ast::DuplicateTreatment::Distinct) {
+                let start = sqlparser::ast::Spanned::span(expr).start;
+                self.error = Some(format!(
+                    "[DISTINCT_WINDOW_FUNCTION_UNSUPPORTED] Distinct window functions are not \
+                     supported: \"{}\". SQLSTATE: 0A000; line {} pos {};",
+                    crate::spark_names::spark_name(expr).unwrap_or_else(|| expr.to_string()),
+                    start.line,
+                    start.column.saturating_sub(1)
+                ));
+                return ControlFlow::Break(());
+            }
+            if !ORDER_REQUIRED.contains(&name.as_str())
+                || !spec.order_by.is_empty()
+                || spec.window_name.is_some()
+            {
+                return ControlFlow::Continue(());
+            }
+            let qualifier = self.qualifiers.last().cloned().flatten();
+            let args = list
+                .args
+                .iter()
+                .map(|arg| match (arg, &qualifier) {
+                    (FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(id))), Some(q)) => {
+                        format!("{q}.{}", id.value)
+                    }
+                    (FunctionArg::Unnamed(FunctionArgExpr::Expr(arg)), _) => {
+                        crate::spark_names::spark_name(arg).unwrap_or_else(|| arg.to_string())
+                    }
+                    (arg, _) => arg.to_string(),
+                })
+                .collect::<Vec<_>>();
+            let call = match name.as_str() {
+                "rank" | "dense_rank" | "percent_rank" => format!("{}()", name.to_ascii_uppercase()),
+                "row_number" | "cume_dist" => format!("{name}()"),
+                "lag" | "lead" if !args.is_empty() => format!(
+                    "{name}({}, {}, {})",
+                    args[0],
+                    args.get(1).map_or("1", String::as_str),
+                    args.get(2).map_or("NULL", String::as_str)
+                ),
+                _ => format!("{name}({})", args.join(", ")),
+            };
+            self.error = Some(format!(
+                "[WINDOW_FUNCTION_FRAME_NOT_ORDERED] Window function {name} requires the window \
+                 to be ordered. You need to add an ORDER BY clause. For example: SELECT {call} \
+                 OVER (PARTITION BY window_partition ORDER BY window_ordering) FROM table. \
+                 SQLSTATE: 42601"
+            ));
+            ControlFlow::Break(())
+        }
+    }
+    let mut check = Check {
+        error: None,
+        qualifiers: Vec::new(),
+    };
+    let _ = statements.visit(&mut check);
+    match check.error {
+        Some(message) => Err(datafusion::common::DataFusionError::Plan(message)),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod check_sql_tests {
+    #[test]
+    fn rejects_unordered_and_distinct_windows() {
+        let error = |sql: &str| super::check_sql(sql).err().map(|e| e.to_string());
+        let message = error("SELECT lag(x) OVER () FROM VALUES (1) t(x)").unwrap();
+        assert!(message.contains("Window function lag requires") && message.contains("SELECT lag(t.x, 1, NULL) OVER"), "{message}");
+        let message = error("SELECT rank() OVER (PARTITION BY x) FROM t").unwrap();
+        assert!(message.contains("SELECT RANK() OVER"), "{message}");
+        let message = error("SELECT x, count(DISTINCT x) OVER () FROM t").unwrap();
+        assert!(message.contains("[DISTINCT_WINDOW_FUNCTION_UNSUPPORTED]") && message.ends_with("line 1 pos 10;"), "{message}");
+        assert_eq!(error("SELECT row_number() OVER (ORDER BY x), sum(x) OVER () FROM t"), None);
+        assert_eq!(error("SELECT row_number() OVER w FROM t WINDOW w AS (ORDER BY x)"), None);
+    }
+}

@@ -453,14 +453,23 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
             // Spark names lambda parameters namedlambdavariable().
             let params: Vec<Ident> = lambda.params.iter().map(|p| p.name.clone()).collect();
             let mut body = lambda.body.as_ref().clone();
+            let is_param =
+                |ident: &Ident| params.iter().any(|p| p.value.eq_ignore_ascii_case(&ident.value));
             let _ = sqlparser::ast::visit_expressions_mut(&mut body, |e| {
-                if let Expr::Identifier(ident) = e {
-                    if params
-                        .iter()
-                        .any(|p| p.value.eq_ignore_ascii_case(&ident.value))
-                    {
-                        *ident = Ident::new("namedlambdavariable()");
+                let renamed = match &*e {
+                    Expr::Identifier(ident) if is_param(ident) => {
+                        Some("namedlambdavariable()".to_string())
                     }
+                    // `x.a` of a struct parameter: `namedlambdavariable().a`.
+                    Expr::CompoundIdentifier(parts) if parts.first().is_some_and(is_param) => {
+                        let fields: Vec<&str> =
+                            parts[1..].iter().map(|part| part.value.as_str()).collect();
+                        Some(format!("namedlambdavariable().{}", fields.join(".")))
+                    }
+                    _ => None,
+                };
+                if let Some(renamed) = renamed {
+                    *e = Expr::Identifier(Ident::new(renamed));
                 }
                 ControlFlow::<()>::Continue(())
             });
@@ -541,6 +550,44 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
                 spark_name(high)?
             );
             negate(inner, *negated)
+        }
+        Expr::Like { .. } | Expr::ILike { .. } if crate::like::quantified(expr).is_some() => {
+            let found = crate::like::quantified(expr)?;
+            let target = spark_name(found.expr)?;
+            let literal = |pattern: &&Expr| {
+                matches!(
+                    pattern,
+                    Expr::Value(v) if matches!(
+                        v.value,
+                        Value::SingleQuotedString(_) | Value::DoubleQuotedString(_)
+                    )
+                )
+            };
+            if found.patterns.iter().all(literal) {
+                // Spark's `LikeAny`/`LikeAll` (over `lower(x)` for ILIKE).
+                let target = if found.ilike { format!("lower({target})") } else { target };
+                let not = if found.negated { "not" } else { "" };
+                let quantifier = if found.all { "all" } else { "any" };
+                format!("{not}like{quantifier}({target})")
+            } else {
+                // Spark's OR/AND chain of single LIKEs.
+                let mut chain: Option<String> = None;
+                for pattern in &found.patterns {
+                    let pattern = spark_name(pattern)?;
+                    let like = if found.ilike {
+                        format!("ilike({target}, {pattern})")
+                    } else {
+                        format!("{target} LIKE {pattern}")
+                    };
+                    let like = negate(like, found.negated);
+                    let op = if found.all { "AND" } else { "OR" };
+                    chain = Some(match chain {
+                        Some(left) => format!("({left} {op} {like})"),
+                        None => like,
+                    });
+                }
+                chain?
+            }
         }
         Expr::Like {
             negated,
@@ -634,6 +681,8 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
                 .to_string()
                 .to_ascii_lowercase()
                 .replace('`', "");
+            // `exists(array, lambda)`, as `exists_lambda_rewrite` spells it.
+            let name = if name == "array_any_match" { "exists".to_string() } else { name };
             // `-x`/`+x` rewritten by `spark_dialect::rewrite_unary_minus`.
             if let ("spark_negate" | "spark_positive", FunctionArguments::List(list)) =
                 (name.as_str(), &function.args)
@@ -692,6 +741,16 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
             let within_group = match function.within_group.as_slice() {
                 [] => String::new(),
                 keys if listagg => format!(" WITHIN GROUP (ORDER BY {})", sort_keys(keys)?),
+                // percentile_cont/disc show the key and only a DESC direction.
+                [key] if matches!(name.as_str(), "percentile_cont" | "percentile_disc") => {
+                    let descending =
+                        matches!(key.options.sort, Some(sqlparser::ast::OrderBySort::Desc));
+                    format!(
+                        " WITHIN GROUP (ORDER BY {}{})",
+                        spark_name(&key.expr)?,
+                        if descending { " DESC" } else { "" }
+                    )
+                }
                 _ => return None,
             };
             // Spark fills in the default (NULL) delimiter.
@@ -739,24 +798,17 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
             {
                 if spec.window_frame.is_some()
                     || !filter.is_empty()
-                    || !(1..=3).contains(&args.len())
+                    || !(1..=4).contains(&args.len())
                 {
                     return None;
                 }
                 let offset = args.get(1).map_or("1", String::as_str);
                 let step: i64 = offset.parse().ok()?;
                 let step = if name == "lag" { -step } else { step };
-                let bound = if step < 0 {
-                    WindowFrameBound::Preceding(Some(Box::new(Expr::value(Value::Number(
-                        (-step).to_string(),
-                        false,
-                    )))))
-                } else {
-                    WindowFrameBound::Following(Some(Box::new(Expr::value(Value::Number(
-                        step.to_string(),
-                        false,
-                    )))))
-                };
+                // Spark's offset frame is `-1 FOLLOWING`, not `1 PRECEDING`.
+                let bound = WindowFrameBound::Following(Some(Box::new(Expr::value(
+                    Value::Number(step.to_string(), false),
+                ))));
                 let mut spec = spec.clone();
                 spec.window_frame = Some(sqlparser::ast::WindowFrame {
                     units: WindowFrameUnits::Rows,
@@ -774,12 +826,18 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
                 let Some(WindowType::WindowSpec(spec)) = &function.over else {
                     return None;
                 };
-                if args.len() != 2 || !filter.is_empty() {
+                if !(2..=3).contains(&args.len()) || !filter.is_empty() {
                     return None;
                 }
-                let ignore = match function.null_treatment {
-                    Some(sqlparser::ast::NullTreatment::IgnoreNulls) => " ignore nulls",
-                    _ => "",
+                // nth_value(x, n, ignoreNulls): the flag shows as `ignore nulls`.
+                let mut args = args;
+                let flag = (args.len() == 3).then(|| args.pop()).flatten();
+                let ignore = match (flag.as_deref(), function.null_treatment) {
+                    (Some("true"), _) | (None, Some(sqlparser::ast::NullTreatment::IgnoreNulls)) => {
+                        " ignore nulls"
+                    }
+                    (Some("false"), _) | (None, _) => "",
+                    _ => return None,
                 };
                 return Some(format!(
                     "nth_value({}){ignore} OVER ({})",
@@ -1116,9 +1174,19 @@ fn function_call(name: &str, mut args: Vec<String>, distinct: bool) -> Option<St
             }
         }
         ("months_between", 2) => args.push("true".into()),
+        // Spark leaves the relative SD out of the name.
+        ("approx_count_distinct", 2) => args.truncate(1),
         ("div", 2) => return Some(format!("({} div {})", args[0], args[1])),
+        // A MAP schema: Spark's `JsonToStructs` over a map is named `entries`.
+        ("from_json", 2 | 3) if args[1].trim().to_ascii_lowercase().starts_with("map<") => {
+            return Some("entries".into());
+        }
         // Spark leaves the schema (and options) out of the name.
-        ("from_json" | "from_csv", 2 | 3) => args.truncate(1),
+        ("from_json" | "from_csv" | "from_xml", 2 | 3) => args.truncate(1),
+        // ... and the options of these.
+        ("to_json" | "to_csv" | "to_xml" | "schema_of_json" | "schema_of_csv" | "schema_of_xml", 2) => {
+            args.truncate(1)
+        }
         // Spark names calls with their default arguments filled in.
         ("locate" | "position", 2) => args.push("1".into()),
         ("substr" | "substring", 2) => args.push("2147483647".into()),
@@ -1183,7 +1251,6 @@ fn function_call(name: &str, mut args: Vec<String>, distinct: bool) -> Option<St
         "spark_partition_id" => "SPARK_PARTITION_ID",
         "dense_rank" => "DENSE_RANK",
         "percent_rank" => "PERCENT_RANK",
-        "cume_dist" => "CUME_DIST",
         "rlike" | "regexp" | "regexp_like" => {
             return (args.len() == 2).then(|| {
                 format!("{}({}, {})", name.to_ascii_uppercase(), args[0], args[1])
@@ -1195,6 +1262,9 @@ fn function_call(name: &str, mut args: Vec<String>, distinct: bool) -> Option<St
         "uuid" => return Some("uuid()".into()),
         "rand" | "randn" | "random" if args.is_empty() => return None,
         "random" => "rand",
+        // `current_database()` is Spark's `CurrentDatabase`, named current_schema().
+        "current_database" => "current_schema",
+        "array_agg" => "collect_list",
         "lag" | "lead" | "nth_value" => return None,
         other => other,
     };
@@ -1262,6 +1332,8 @@ fn window_spec(function: &str, spec: &sqlparser::ast::WindowSpec) -> Option<Stri
         None if spec.order_by.is_empty() => {
             "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING".into()
         }
+        // cume_dist is a RANGE frame in Spark.
+        None if function == "cume_dist" => "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW".into(),
         None if RANKING.contains(&function) || function == "counter_diff" => {
             "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW".into()
         }
@@ -1275,7 +1347,7 @@ fn frame_bound(bound: &WindowFrameBound) -> Option<String> {
         WindowFrameBound::CurrentRow => "CURRENT ROW".into(),
         WindowFrameBound::Preceding(None) => "UNBOUNDED PRECEDING".into(),
         WindowFrameBound::Following(None) => "UNBOUNDED FOLLOWING".into(),
-        WindowFrameBound::Preceding(Some(value)) => format!("-{} FOLLOWING", spark_name(value)?),
+        WindowFrameBound::Preceding(Some(value)) => format!("{} PRECEDING", spark_name(value)?),
         WindowFrameBound::Following(Some(value)) => format!("{} FOLLOWING", spark_name(value)?),
     })
 }

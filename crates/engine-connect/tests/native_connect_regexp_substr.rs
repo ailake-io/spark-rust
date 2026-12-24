@@ -151,7 +151,8 @@ async fn connect_regexp_substr_matches_spark_capture_null_and_unicode_semantics(
         Some("😀A中"),
         None,
         None,
-        Some(""),
+        // Spark's regexp_substr is nullif(regexp_extract(..), ''): NULL.
+        None,
         None,
         None,
     ];

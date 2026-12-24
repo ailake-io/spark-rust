@@ -139,13 +139,13 @@ fn is_complex(data_type: &DataType) -> bool {
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
-struct ComplexToString {
+pub(crate) struct ComplexToString {
     signature: Signature,
     interval_type: Option<String>,
 }
 
 impl ComplexToString {
-    fn new(interval_type: Option<String>) -> Self {
+    pub(crate) fn new(interval_type: Option<String>) -> Self {
         Self {
             signature: Signature::any(1, Volatility::Immutable),
             interval_type,
@@ -164,6 +164,22 @@ impl ScalarUDFImpl for ComplexToString {
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
         Ok(DataType::Utf8)
+    }
+
+    // A cast to STRING: NULL only from a NULL value.
+    fn return_field_from_args(
+        &self,
+        args: datafusion::logical_expr::ReturnFieldArgs,
+    ) -> Result<datafusion::arrow::datatypes::FieldRef> {
+        // A VARIANT null is a value but casts to NULL.
+        let nullable = args.arg_fields.iter().any(|field| {
+            field.is_nullable() || crate::spark_variant::is_variant_type(field.data_type())
+        });
+        Ok(Arc::new(datafusion::arrow::datatypes::Field::new(
+            self.name(),
+            DataType::Utf8,
+            nullable,
+        )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {

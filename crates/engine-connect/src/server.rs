@@ -405,7 +405,9 @@ impl SparkConnectServer {
             "ballista.job.name",
             &format!("connect {server_side_session_id}"),
         );
-        let mut configs = HashMap::from([("spark.sql.ansi.enabled".to_owned(), "true".to_owned())]);
+        // `spark.sql.ansi.enabled` is read from the engine: SQL `SET` changes it
+        // there, and Spark lists it only once set.
+        let mut configs = HashMap::new();
         if let Some(timezone) = connect
             .sql_session()
             .get_spark_config("spark.sql.session.timeZone")
@@ -699,6 +701,65 @@ fn spark_exception_classes(class: Option<&str>, state: Option<&str>) -> &'static
     }
 }
 
+/// Spark's exception for classes whose JVM type depends on the case.
+fn exception_override(class: &str, message: &str) -> Option<&'static [&'static str]> {
+    const RUNTIME: &[&str] = &[
+        "org.apache.spark.SparkRuntimeException",
+        "java.lang.RuntimeException",
+        "java.lang.Exception",
+        "java.lang.Throwable",
+    ];
+    const ANALYSIS: &[&str] = &[
+        "org.apache.spark.sql.AnalysisException",
+        "java.lang.Exception",
+        "java.lang.Throwable",
+    ];
+    const DATETIME: &[&str] = &[
+        "org.apache.spark.SparkDateTimeException",
+        "java.time.DateTimeException",
+        "java.lang.RuntimeException",
+        "java.lang.Exception",
+        "java.lang.Throwable",
+    ];
+    match class {
+        // Malformed dates/timestamps raise SparkDateTimeException, booleans
+        // SparkRuntimeException, numbers SparkNumberFormatException.
+        "CAST_INVALID_INPUT" => match between_text(message, "cannot be cast to \"", "\"")? {
+            "DATE" | "TIMESTAMP" | "TIMESTAMP_NTZ" => Some(DATETIME),
+            "BOOLEAN" => Some(RUNTIME),
+            _ => None,
+        },
+        // The parser checks an inline table's widths.
+        "INVALID_INLINE_TABLE.NUM_COLUMNS_MISMATCH" => Some(&[
+            "org.apache.spark.sql.catalyst.parser.ParseException",
+            "org.apache.spark.sql.AnalysisException",
+            "java.lang.Exception",
+            "java.lang.Throwable",
+        ]),
+        "INVALID_PARAMETER_VALUE.START"
+        | "INVALID_PARAMETER_VALUE.REGEX_GROUP_INDEX"
+        | "INVALID_PARAMETER_VALUE.PATTERN"
+        | "NOT_NULL_ASSERT_VIOLATION" => Some(RUNTIME),
+        // Analysis errors whose SQLSTATE is not of class 42 (or is 42601).
+        _ if matches!(
+            class.split('.').next(),
+            Some(
+                "INCOMPATIBLE_DATA_FOR_TABLE"
+                    | "INSERT_COLUMN_ARITY_MISMATCH"
+                    | "INVALID_BUCKET_COUNT"
+                    | "INVALID_PARTITION_OPERATION"
+                    | "PARTITION_BY_NOT_ALLOWED_WITH_INSERT_INTO"
+                    | "PARTITIONS_NOT_FOUND"
+                    | "SCHEMA_NOT_EMPTY"
+            )
+        ) =>
+        {
+            Some(ANALYSIS)
+        }
+        _ => None,
+    }
+}
+
 /// gRPC status carrying a `google.rpc.ErrorInfo` like Spark Connect's, so
 /// clients raise AnalysisException/ParseException/... with errorClass and SQLSTATE.
 fn spark_status(code: tonic::Code, message: String) -> Status {
@@ -712,13 +773,26 @@ fn spark_status(code: tonic::Code, message: String) -> Status {
         .strip_prefix(crate::UNCLASSIFIED_ANALYSIS_ERROR)
         .map(str::to_owned);
     let message = unclassified.clone().unwrap_or(message);
+    // Spark's layout of the message and its parameters (getMessageParameters()).
+    let condition = unclassified
+        .is_none()
+        .then(|| crate::spark_error_conditions::spark_condition(&message))
+        .flatten();
+    let (message, parameters) = match condition {
+        Some((text, values)) => (text, values),
+        None => (message, Vec::new()),
+    };
     let (class, mut state) = if unclassified.is_some() {
         (None, None)
     } else {
         spark_error_parts(&message)
     };
     if state.is_none() {
-        state = class.and_then(|class| known_sql_state(class.split('.').next().unwrap_or(class)));
+        state = class.and_then(|class| {
+            crate::spark_error_conditions::condition(class)
+                .and_then(|(state, _)| state)
+                .or_else(|| known_sql_state(class.split('.').next().unwrap_or(class)))
+        });
     }
     let classes = if unclassified.is_some() {
         &[
@@ -726,6 +800,8 @@ fn spark_status(code: tonic::Code, message: String) -> Status {
             "java.lang.Exception",
             "java.lang.Throwable",
         ][..]
+    } else if let Some(classes) = class.and_then(|class| exception_override(class, &message)) {
+        classes
     } else {
         spark_exception_classes(class, state)
     };
@@ -750,6 +826,16 @@ fn spark_status(code: tonic::Code, message: String) -> Status {
     }
     if let Some(state) = state {
         metadata.insert("sqlState".to_owned(), state.to_owned());
+    }
+    if !parameters.is_empty() {
+        let parameters: std::collections::BTreeMap<&str, &str> = parameters
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .collect();
+        metadata.insert(
+            "messageParameters".to_owned(),
+            serde_json::to_string(&parameters).unwrap_or_default(),
+        );
     }
     // Spark prints legacy error messages without their `[class]` prefix.
     let display = match class {
@@ -1632,10 +1718,16 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
             operation_id,
         };
         let sql_text = plan_sql_text(request.get_ref());
+        let origins = plan_origins(request.get_ref());
         let (response, updates) = tokio::select! {
             result = crate::rdd_accumulator_updates::capture(self.execute_plan_inner(request)) => {
                 result.map_err(|status| {
-                    with_error_position(status, sql_text.as_deref(), &database_of(&session_key))
+                    with_error_position(
+                        status,
+                        sql_text.as_deref(),
+                        &origins,
+                        &database_of(&session_key),
+                    )
                 })?
             }
             _ = cancel.notified() => {
@@ -3605,6 +3697,24 @@ fn parse_error_text(message: &str, sql: &str) -> Option<String> {
     // The marker stays inside the query whatever the message claims.
     let line = line.clamp(1, lines.len());
     let pos = pos.min(lines[line - 1].chars().count());
+    // ANTLR's `extra input` names a last token only.
+    let message = match between_text(message, "near '", "': extra input '") {
+        Some(token) => {
+            let tail: String = lines[line - 1].chars().skip(pos).collect::<String>()
+                + "\n"
+                + &lines[line..].join("\n");
+            let last = tail.strip_prefix(token).is_some_and(|rest| {
+                rest.trim_matches(|c: char| c.is_whitespace() || c == ';')
+                    .is_empty()
+            });
+            if last {
+                message.to_owned()
+            } else {
+                message.replacen(&format!(": extra input '{token}'"), "", 1)
+            }
+        }
+        None => message.to_owned(),
+    };
     let (above, below) = lines.split_at(line);
     let mut text = format!("\n{message} (line {line}, pos {pos})\n\n== SQL ==\n");
     for part in above {
@@ -3618,6 +3728,175 @@ fn parse_error_text(message: &str, sql: &str) -> Option<String> {
         text.push('\n');
     }
     Some(text)
+}
+
+/// `; line L pos P` of the `GROUP BY`/`ORDER BY` item `index` (a number).
+fn clause_item_position(sql: &str, clause: &str, index: &str) -> Option<String> {
+    let lower = sql.to_ascii_lowercase();
+    let token = |at: usize| {
+        !lower[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.' || c == '-')
+            && !lower[at + index.len()..]
+                .starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.')
+    };
+    let at = lower.match_indices(clause).find_map(|(start, _)| {
+        let by = lower[start + clause.len()..]
+            .trim_start()
+            .strip_prefix("by")?;
+        let from = lower.len() - by.len();
+        lower[from..]
+            .match_indices(index)
+            .map(|(at, _)| from + at)
+            .find(|&at| token(at))
+    })?;
+    let before = &sql[..at];
+    let line = before.matches('\n').count() + 1;
+    let pos = before.rsplit('\n').next().unwrap_or(before).chars().count();
+    Some(format!("; line {line} pos {pos}"))
+}
+
+/// `; line L pos P;` of the first aggregate call inside another one.
+fn nested_aggregate_position(sql: &str) -> Option<String> {
+    // Spark's aggregate functions, space separated.
+    const AGGREGATES: &str = " any any_value approx_count_distinct array_agg avg bool_and bool_or collect_list collect_set \
+        corr count count_if covar_pop covar_samp every first kurtosis last listagg \
+        max max_by mean median min min_by mode percentile percentile_approx skewness some \
+        stddev stddev_pop stddev_samp string_agg sum try_avg try_sum var_pop var_samp variance ";
+    let lower = sql.to_ascii_lowercase();
+    let calls: Vec<(usize, usize)> = lower
+        .match_indices('(')
+        .filter_map(|(open, _)| {
+            let start = lower[..open]
+                .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                .len();
+            if start == open || !AGGREGATES.contains(&format!(" {} ", &lower[start..open])) {
+                return None;
+            }
+            let mut depth = 0_i32;
+            let close = lower[open..].char_indices().find_map(|(offset, c)| {
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(open + offset);
+                        }
+                    }
+                    _ => {}
+                }
+                None
+            })?;
+            Some((start, close))
+        })
+        .collect();
+    let at = calls.iter().find_map(|&(start, _)| {
+        calls
+            .iter()
+            .any(|&(outer, close)| outer < start && start < close)
+            .then_some(start)
+    })?;
+    let before = &sql[..at];
+    let line = before.matches('\n').count() + 1;
+    let pos = before.rsplit('\n').next().unwrap_or(before).chars().count();
+    Some(format!("; line {line} pos {pos};"))
+}
+
+/// The one candidate of `spans`.
+fn single(spans: &[(usize, usize)]) -> Option<(usize, usize)> {
+    match spans {
+        [only] => Some(*only),
+        _ => None,
+    }
+}
+
+/// Byte span of the expression a runtime error comes from, when the query
+/// has a single candidate: the `CAST(... AS <type>)` of a malformed value,
+/// or the division/remainder by a literal zero.
+fn runtime_error_fragment(message: &str, sql: &str) -> Option<(usize, usize)> {
+    let lower = sql.to_ascii_lowercase();
+    if message.starts_with("[CAST_INVALID_INPUT]") {
+        let value = between_text(message, "The value ", " of the type")?.to_ascii_lowercase();
+        let target = between_text(message, "cannot be cast to \"", "\"")?.to_ascii_lowercase();
+        let squash = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut casts = Vec::new();
+        let mut literal = Vec::new();
+        for (at, _) in lower.match_indices("cast(") {
+            if lower[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_') {
+                continue;
+            }
+            let mut depth = 0_i32;
+            let close = lower[at + 4..].char_indices().find_map(|(offset, c)| {
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(at + 4 + offset);
+                        }
+                    }
+                    _ => {}
+                }
+                None
+            });
+            let Some(close) = close else { continue };
+            let body = squash(&lower[at + 5..close]);
+            if body.ends_with(&format!(" as {target}")) {
+                casts.push((at, close + 1));
+                if body.starts_with(&format!("{value} ")) {
+                    literal.push((at, close + 1));
+                }
+            }
+        }
+        return single(&literal).or_else(|| single(&casts));
+    }
+    // `<dividend> / 0`, `<dividend> div 0`, `<dividend> % 0`.
+    let operators: &[&str] = if message.starts_with("[DIVIDE_BY_ZERO]") {
+        &["/", "div"]
+    } else {
+        &["%"]
+    };
+    let mut spans = Vec::new();
+    for operator in operators {
+        for (at, _) in lower.match_indices(operator) {
+            let word = |c: char| c.is_alphanumeric() || c == '_';
+            if operator.starts_with(char::is_alphabetic)
+                && (lower[..at].ends_with(word) || lower[at + operator.len()..].starts_with(word))
+            {
+                continue;
+            }
+            let zero = lower[at + operator.len()..].trim_start();
+            if !zero.starts_with('0') || zero[1..].starts_with(|c: char| word(c) || c == '.') {
+                continue;
+            }
+            let end = lower.len() - zero.len() + 1;
+            // The dividend: a name, a number or a (call) parenthesis.
+            let left = lower[..at].trim_end();
+            let start = if left.ends_with(')') {
+                let mut depth = 0_i32;
+                let open = left.char_indices().rev().find_map(|(offset, c)| {
+                    match c {
+                        ')' => depth += 1,
+                        '(' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return Some(offset);
+                            }
+                        }
+                        _ => {}
+                    }
+                    None
+                });
+                let Some(open) = open else { continue };
+                left[..open].trim_end_matches(word).len()
+            } else {
+                left.trim_end_matches(|c: char| word(c) || c == '.' || c == '`')
+                    .len()
+            };
+            if start < left.len() {
+                spans.push((start, end));
+            }
+        }
+    }
+    single(&spans)
 }
 
 /// `[UNSUPPORTED_DATATYPE]` points at the type name: `== SQL (line L, position P) ==`.
@@ -3658,7 +3937,11 @@ fn missing_table_text(message: &str, sql: Option<&str>, database: &str) -> Optio
             1 => format!("`spark_catalog`.{name}"),
             _ => name.to_owned(),
         };
-        (shown, current, String::new())
+        // DROP searches the namespace the name resolves to.
+        let search = shown
+            .rsplit_once("`.`")
+            .map_or_else(|| current.clone(), |(namespace, _)| format!("{namespace}`"));
+        (shown, search, String::new())
     } else {
         let plain = name.replace('`', "").to_ascii_lowercase();
         // Spark names the table as the query spells it.
@@ -3693,7 +3976,147 @@ fn missing_table_text(message: &str, sql: Option<&str>, database: &str) -> Optio
     ))
 }
 
-fn with_error_position(status: Status, sql: Option<&str>, database: &str) -> Status {
+/// Python call sites (`PythonOrigin`) and expression strings of a
+/// DataFrame plan: Spark's `== DataFrame ==` context and the positions of
+/// errors inside `filter("...")`/`selectExpr` strings.
+#[derive(Default)]
+struct PlanOrigins {
+    origins: Vec<(String, String)>,
+    expressions: Vec<String>,
+}
+
+fn plan_origins(request: &proto::ExecutePlanRequest) -> PlanOrigins {
+    let Some(plan) = request.plan.as_ref() else {
+        return PlanOrigins::default();
+    };
+    // ponytail: read from the plan's Debug text; big plans (local data) are skipped.
+    if prost::Message::encoded_len(plan) > 1 << 20 {
+        return PlanOrigins::default();
+    }
+    let text = format!("{plan:?}");
+    let origins = text
+        .match_indices("PythonOrigin { fragment: \"")
+        .filter_map(|(at, marker)| {
+            let (fragment, rest) = debug_string(&text[at + marker.len()..])?;
+            let (call_site, _) = debug_string(rest.strip_prefix(", call_site: \"")?)?;
+            Some((fragment, call_site))
+        })
+        .collect();
+    let expressions = text
+        .match_indices("ExpressionString { expression: \"")
+        .filter_map(|(at, marker)| Some(debug_string(&text[at + marker.len()..])?.0))
+        .collect();
+    PlanOrigins {
+        origins,
+        expressions,
+    }
+}
+
+/// The `{:?}`-escaped string that `text` starts with (after its opening
+/// quote) and the text after its closing quote.
+fn debug_string(text: &str) -> Option<(String, &str)> {
+    let mut out = String::new();
+    let mut chars = text.char_indices();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '"' => return Some((out, &text[at + 1..])),
+            '\\' => match chars.next()?.1 {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                '0' => out.push('\0'),
+                'u' => {
+                    // `\u{hex}`
+                    let rest = &text[at + 2..];
+                    let close = rest.find('}')?;
+                    let code = u32::from_str_radix(rest.get(1..close)?, 16).ok()?;
+                    out.push(char::from_u32(code)?);
+                    for _ in 0..=close {
+                        chars.next();
+                    }
+                }
+                other => out.push(other),
+            },
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+/// Spark's `== DataFrame ==` block of a runtime error: the call site of the
+/// one Python operation (`__add__`, `__getitem__`, ...) it can come from.
+fn dataframe_context(message: &str, origins: &PlanOrigins) -> Option<String> {
+    const ARITHMETIC: &[&str] = &[
+        "__add__",
+        "__radd__",
+        "__sub__",
+        "__rsub__",
+        "__mul__",
+        "__rmul__",
+        "__truediv__",
+        "__rtruediv__",
+        "__mod__",
+        "__rmod__",
+    ];
+    let candidates: &[&[&str]] = if message.starts_with("[DIVIDE_BY_ZERO]") {
+        &[&["__truediv__", "__rtruediv__", "__floordiv__"]]
+    } else if message.starts_with("[REMAINDER_BY_ZERO]") {
+        &[&["__mod__", "__rmod__"]]
+    } else if message.starts_with("[INVALID_ARRAY_INDEX]") {
+        &[&["__getitem__"]]
+    } else if message.starts_with("[CAST_INVALID_INPUT]") {
+        &[ARITHMETIC, &["cast"]]
+    } else if message.contains("'try_add'") {
+        &[&["__add__", "__radd__"]]
+    } else if message.contains("'try_subtract'") {
+        &[&["__sub__", "__rsub__"]]
+    } else if message.contains("'try_multiply'") {
+        &[&["__mul__", "__rmul__"]]
+    } else {
+        return None;
+    };
+    candidates.iter().find_map(|fragments| {
+        let mut found: Vec<&(String, String)> = origins
+            .origins
+            .iter()
+            .filter(|(fragment, _)| fragments.contains(&fragment.as_str()))
+            .collect();
+        found.sort();
+        found.dedup();
+        match found.as_slice() {
+            [(fragment, call_site)] => Some(format!(
+                "\n== DataFrame ==\n\"{fragment}\" was called from\n{call_site}\n"
+            )),
+            _ => None,
+        }
+    })
+}
+
+/// `; line L pos P;` of column `name` in the one expression string naming it.
+fn expression_string_position(name: &str, origins: &PlanOrigins) -> Option<String> {
+    let needle = name.replace('`', "").to_ascii_lowercase();
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let mut found = origins.expressions.iter().filter_map(|text| {
+        let lower = text.to_ascii_lowercase();
+        let at = lower.match_indices(&needle).map(|(at, _)| at).find(|&at| {
+            !word(lower[..at].chars().next_back())
+                && !word(lower[at + needle.len()..].chars().next())
+        })?;
+        let before = &text[..at];
+        let line = before.matches('\n').count() + 1;
+        let pos = before.rsplit('\n').next().unwrap_or(before).chars().count();
+        Some(format!("; line {line} pos {pos};"))
+    });
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
+}
+
+fn with_error_position(
+    status: Status,
+    sql: Option<&str>,
+    origins: &PlanOrigins,
+    database: &str,
+) -> Status {
     let message = status.message();
     if message.starts_with("[TABLE_OR_VIEW_NOT_FOUND]")
         && message.ends_with("correctness of the schema and catalog.")
@@ -3715,20 +4138,37 @@ fn with_error_position(status: Status, sql: Option<&str>, database: &str) -> Sta
         }
         return status;
     }
-    if message.starts_with("[UNRESOLVED_ROUTINE]") && message.ends_with("SQLSTATE: 42883") {
-        let suffix = sql
-            .zip(between_text(message, "routine `", "`"))
-            .and_then(|(sql, name)| {
-                let (lower, name) = (sql.to_ascii_lowercase(), name.to_ascii_lowercase());
-                let at = lower.match_indices(&name).map(|(at, _)| at).find(|&at| {
-                    !lower[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.')
-                        && lower[at + name.len()..].trim_start().starts_with('(')
-                })?;
-                let before = &sql[..at];
-                let line = before.matches('\n').count() + 1;
-                let pos = before.rsplit('\n').next().unwrap_or(before).chars().count();
-                Some(format!("; line {line} pos {pos}"))
-            });
+    // DataFusion's analysis errors, named as Spark names the expression.
+    if let Some(text) = sql.and_then(|sql| engine_sql::spark_sql_error(message, sql)) {
+        return spark_status(status.code(), text);
+    }
+    // Spark appends the plan to these: `;` (and the SELECT's origin in SQL).
+    if (message.starts_with("[MISSING_AGGREGATION]") || message.starts_with("[MISSING_GROUP_BY]"))
+        && message.ends_with("SQLSTATE: 42803")
+    {
+        return spark_status(status.code(), format!("{message};"));
+    }
+    // Spark points at the call: `; line L pos P`.
+    let routine =
+        if message.starts_with("[UNRESOLVED_ROUTINE]") && message.ends_with("SQLSTATE: 42883") {
+            Some(between_text(message, "routine `", "`"))
+        } else if message.starts_with("[WRONG_NUM_ARGS.") && message.ends_with("SQLSTATE: 42605") {
+            Some(between_text(message, "The `", "` requires"))
+        } else {
+            None
+        };
+    if let Some(name) = routine {
+        let suffix = sql.zip(name).and_then(|(sql, name)| {
+            let (lower, name) = (sql.to_ascii_lowercase(), name.to_ascii_lowercase());
+            let at = lower.match_indices(&name).map(|(at, _)| at).find(|&at| {
+                !lower[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.')
+                    && lower[at + name.len()..].trim_start().starts_with('(')
+            })?;
+            let before = &sql[..at];
+            let line = before.matches('\n').count() + 1;
+            let pos = before.rsplit('\n').next().unwrap_or(before).chars().count();
+            Some(format!("; line {line} pos {pos}"))
+        });
         if let Some(suffix) = suffix {
             return spark_status(status.code(), format!("{message}{suffix}"));
         }
@@ -3736,6 +4176,58 @@ fn with_error_position(status: Status, sql: Option<&str>, database: &str) -> Sta
     }
     if let Some(text) = sql.and_then(|sql| trunc_time_error(message, sql)) {
         return spark_status(status.code(), text);
+    }
+    for (class, clause) in [
+        ("[GROUP_BY_POS_OUT_OF_RANGE]", "group"),
+        ("[ORDER_BY_POS_OUT_OF_RANGE]", "order"),
+    ] {
+        if !message.starts_with(class) || !message.ends_with("SQLSTATE: 42805") {
+            continue;
+        }
+        let place = sql
+            .zip(between_text(message, " position ", " is not"))
+            .and_then(|(sql, index)| clause_item_position(sql, clause, index));
+        return match place {
+            Some(place) => spark_status(status.code(), format!("{message}{place}")),
+            None => status,
+        };
+    }
+    if message.starts_with("[NESTED_AGGREGATE_FUNCTION]") && message.ends_with("SQLSTATE: 42607") {
+        let place = sql
+            .and_then(nested_aggregate_position)
+            .unwrap_or_else(|| ";".to_owned());
+        return spark_status(status.code(), format!("{message}{place}"));
+    }
+    let runtime = (message.starts_with("[CAST_INVALID_INPUT]")
+        && message.ends_with("SQLSTATE: 22018"))
+        || ((message.starts_with("[DIVIDE_BY_ZERO]")
+            || message.starts_with("[REMAINDER_BY_ZERO]"))
+            && message.ends_with("SQLSTATE: 22012"))
+        || ((message.starts_with("[INVALID_ARRAY_INDEX]")
+            || message.starts_with("[INVALID_ARRAY_INDEX_IN_ELEMENT_AT]")
+            || message.starts_with("[ARITHMETIC_OVERFLOW]"))
+            && message.ends_with("SQLSTATE: 22003"));
+    if runtime {
+        let fragment = sql.and_then(|sql| {
+            runtime_error_fragment(message, sql)
+                .or_else(|| engine_sql::spark_runtime_fragment(message, sql))
+                .map(|span| (sql, span))
+        });
+        if sql.is_none() {
+            if let Some(context) = dataframe_context(message, origins) {
+                return spark_status(status.code(), format!("{message}{context}"));
+            }
+        }
+        return match fragment {
+            Some((sql, (start, end))) => spark_status(
+                status.code(),
+                format!(
+                    "{message}{}",
+                    engine_sql::spark_sql_context(sql, start, end)
+                ),
+            ),
+            None => status,
+        };
     }
     if message.starts_with("[DATATYPE_MISMATCH.CAST_") && message.ends_with("SQLSTATE: 42K09") {
         if let Some(suffix) = sql.and_then(|sql| cast_error_position(message, sql)) {
@@ -3770,6 +4262,9 @@ fn with_error_position(status: Status, sql: Option<&str>, database: &str) -> Sta
                     format!("; line {line} pos {pos};")
                 })
                 .unwrap_or_else(|| ";".into())
+        }
+        (None, Some(name)) => {
+            expression_string_position(name, origins).unwrap_or_else(|| ";".into())
         }
         _ => ";".into(),
     };

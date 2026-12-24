@@ -51,6 +51,26 @@ impl VisitorMut for GroupByOrdinals {
 fn restore_group_by_ordinals(body: &mut SetExpr) {
     match body {
         SetExpr::Select(select) => {
+            // `WINDOW w AS (... ROWS 1 PRECEDING)`: frame offsets stay bare
+            // literals, as `set_range_offset_literal_type` keeps inline ones.
+            for sqlparser::ast::NamedWindowDefinition(_, window) in &mut select.named_window {
+                let sqlparser::ast::NamedWindowExpr::WindowSpec(spec) = window else {
+                    continue;
+                };
+                let Some(frame) = &mut spec.window_frame else {
+                    continue;
+                };
+                for bound in std::iter::once(&mut frame.start_bound).chain(frame.end_bound.as_mut())
+                {
+                    if let WindowFrameBound::Preceding(Some(offset))
+                    | WindowFrameBound::Following(Some(offset)) = bound
+                    {
+                        if let Some(bare) = bare_integer(offset) {
+                            **offset = bare;
+                        }
+                    }
+                }
+            }
             if let sqlparser::ast::GroupByExpr::Expressions(exprs, _) = &mut select.group_by {
                 for expr in exprs {
                     if let Expr::Cast { expr: inner, .. } = expr {

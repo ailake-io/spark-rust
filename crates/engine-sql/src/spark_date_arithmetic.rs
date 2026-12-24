@@ -9,6 +9,31 @@ use datafusion::logical_expr::{
 };
 use std::sync::Arc;
 
+/// The DATE input: text as Spark's `CAST(text AS DATE)`, which fails under
+/// ANSI and is NULL otherwise.
+fn to_dates(array: &ArrayRef, ansi: bool) -> Result<ArrayRef> {
+    use crate::spark_datetime_parse::{cast_invalid_date, spark_string_to_date};
+    use datafusion::arrow::array::AsArray;
+    let texts: Vec<Option<&str>> = match array.data_type() {
+        DataType::Utf8 => array.as_string::<i32>().iter().collect(),
+        DataType::LargeUtf8 => array.as_string::<i64>().iter().collect(),
+        DataType::Utf8View => array.as_string_view().iter().collect(),
+        _ => return Ok(cast(array, &DataType::Date32)?),
+    };
+    let mut days = Vec::with_capacity(texts.len());
+    for text in texts {
+        days.push(match text {
+            None => None,
+            Some(text) => match spark_string_to_date(text) {
+                Some(day) => Some(day),
+                None if ansi => return Err(cast_invalid_date(text)),
+                None => None,
+            },
+        });
+    }
+    Ok(Arc::new(Date32Array::from(days)))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Operation {
     Add,
@@ -119,7 +144,8 @@ impl ScalarUDFImpl for DateArithmeticFunction {
         if rows == 0 {
             return Ok(ColumnarValue::Array(new_empty_array(&DataType::Date32)));
         }
-        let dates = cast(&args.args[0].to_array(rows)?, &DataType::Date32)?;
+        let ansi = args.config_options.execution.enable_ansi_mode;
+        let dates = to_dates(&args.args[0].to_array(rows)?, ansi)?;
         let days = cast(&args.args[1].to_array(rows)?, &DataType::Int32)?;
         let dates = dates
             .as_any()
@@ -239,7 +265,8 @@ impl ScalarUDFImpl for LastDayFunction {
         if rows == 0 {
             return Ok(ColumnarValue::Array(new_empty_array(&DataType::Date32)));
         }
-        let dates = cast(&input.to_array(rows)?, &DataType::Date32)?;
+        let ansi = args.config_options.execution.enable_ansi_mode;
+        let dates = to_dates(&input.to_array(rows)?, ansi)?;
         let dates = dates
             .as_any()
             .downcast_ref::<Date32Array>()

@@ -1,8 +1,5 @@
 //! Zero-argument Spark functions with a session-constant value: `e()`, the
 //! catalog/namespace functions and the user functions.
-//!
-//! ponytail: the engine has no `USE`, so the namespace is always Spark's
-//! default `spark_catalog`.`default`; track it here once `USE` exists.
 
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{Result, ScalarValue};
@@ -61,15 +58,25 @@ pub(crate) fn functions() -> Vec<ScalarUDF> {
     vec![
         constant("e", &[], ScalarValue::Float64(Some(std::f64::consts::E))),
         constant("current_catalog", &[], text("spark_catalog")),
-        constant("current_database", &["current_schema"], text("default")),
         constant("current_user", &["user", "session_user"], text(&os_user())),
-        // ponytail: no `USE` yet, so the namespace path is always Spark's default.
+        // ponytail: local execution is single-partition for these functions.
+        constant("spark_partition_id", &[], ScalarValue::Int32(Some(0))),
+    ]
+    .into_iter()
+    .chain(namespace_functions("default"))
+    .collect()
+}
+
+/// `current_database()`/`current_schema()` and `current_path()` for the
+/// session's current database; re-registered on `USE db`.
+pub fn namespace_functions(database: &str) -> Vec<ScalarUDF> {
+    let text = |value: String| ScalarValue::Utf8(Some(value));
+    vec![
+        constant("current_database", &["current_schema"], text(database.to_owned())),
         constant(
             "current_path",
             &[],
-            text("system.builtin,system.session,spark_catalog.default"),
+            text(format!("system.builtin,system.session,spark_catalog.{database}")),
         ),
-        // ponytail: local execution is single-partition for these functions.
-        constant("spark_partition_id", &[], ScalarValue::Int32(Some(0))),
     ]
 }

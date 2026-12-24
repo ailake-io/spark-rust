@@ -120,8 +120,22 @@ fn rewrite(expr: Expr, schema: &DFSchema, ansi: bool) -> Result<Transformed<Expr
         Expr::TryCast(TryCast { expr: inner, field }) => {
             rewrite_cast(*inner, field.data_type().clone(), true, schema, ansi)
         }
-        Expr::Case(case) => rewrite_case(case, schema),
+        Expr::Case(case) => rewrite_case(case, schema, ansi),
+        Expr::InList(in_list) if !ansi => rewrite_in_list(in_list, schema),
         Expr::ScalarFunction(function) => rewrite_branch_function(function, schema, ansi),
+        // Spark's FILTER (WHERE ...) of an aggregate must be BOOLEAN.
+        Expr::AggregateFunction(aggregate) => {
+            if let Some(filter) = &aggregate.params.filter {
+                let data_type = filter.get_type(schema).unwrap_or(DataType::Boolean);
+                if !matches!(data_type, DataType::Boolean | DataType::Null) {
+                    return plan_err!(
+                        "[INVALID_AGGREGATE_FILTER.NOT_BOOLEAN] The FILTER expression \"{}\" in an aggregate function is invalid. Expected a FILTER expression of the BOOLEAN type. SQLSTATE: 42903",
+                        crate::spark_overflow::spark_text(filter)
+                    );
+                }
+            }
+            Ok(Transformed::no(Expr::AggregateFunction(aggregate)))
+        }
         other => Ok(Transformed::no(other)),
     }
 }
@@ -153,6 +167,31 @@ fn rewrite_cast(
         (source, DataType::Date32) => source.is_integer() && matches!(inner, Expr::Literal(..)),
         _ => false,
     };
+    // A scalar literal never casts to ARRAY/MAP/STRUCT (DataFusion wraps
+    // it); internal rewrites cast computed values, so literals only.
+    let complex = |data_type: &DataType| {
+        matches!(
+            data_type,
+            DataType::List(_)
+                | DataType::LargeList(_)
+                | DataType::FixedSizeList(..)
+                | DataType::Map(..)
+                | DataType::Struct(_)
+        ) && !crate::spark_variant::is_variant_type(data_type)
+    };
+    if matches!(&inner, Expr::Literal(value, _) if !value.is_null())
+        && complex(&target)
+        && !complex(&source)
+        && source != DataType::Null
+        && !crate::spark_variant::is_variant_type(&source)
+    {
+        return plan_err!(
+            "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot resolve \"{}\" due to data type mismatch: cannot cast \"{}\" to \"{}\". SQLSTATE: 42K09",
+            crate::spark_overflow::spark_text(&inner),
+            crate::spark_error_sql::type_sql(&source),
+            crate::spark_error_sql::type_sql(&target)
+        );
+    }
     if refused {
         return plan_err!(
             "[DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION] cannot cast \"{}\" to \"{}\"",
@@ -196,7 +235,7 @@ fn rewrite_cast(
     }
 }
 
-fn rewrite_case(mut case: Case, schema: &DFSchema) -> Result<Transformed<Expr>> {
+fn rewrite_case(mut case: Case, schema: &DFSchema, ansi: bool) -> Result<Transformed<Expr>> {
     if case.expr.is_none() {
         for (when, _) in &case.when_then_expr {
             let data_type = when.get_type(schema)?;
@@ -216,7 +255,7 @@ fn rewrite_case(mut case: Case, schema: &DFSchema) -> Result<Transformed<Expr>> 
         .chain(case.else_expr.as_deref())
         .map(|expr| expr.get_type(schema))
         .collect::<Result<Vec<_>>>()?;
-    let Some(target) = branch_target(&branches) else {
+    let Some(target) = branch_target(&branches, ansi) else {
         return Ok(Transformed::no(Expr::Case(case)));
     };
     let cast = |expr: Box<Expr>| -> Result<Box<Expr>> {
@@ -231,7 +270,30 @@ fn rewrite_case(mut case: Case, schema: &DFSchema) -> Result<Transformed<Expr>> 
     Ok(Transformed::yes(Expr::Case(case)))
 }
 
-/// Result branches of `if`/`ifnull`/`nvl`/`coalesce` unify like CASE.
+/// Without ANSI, `x IN (...)` mixing STRING with numbers or dates compares
+/// them all as STRING (Spark's `InConversion`).
+fn rewrite_in_list(
+    mut in_list: datafusion::logical_expr::expr::InList,
+    schema: &DFSchema,
+) -> Result<Transformed<Expr>> {
+    let types = std::iter::once(in_list.expr.as_ref())
+        .chain(&in_list.list)
+        .map(|expr| expr.get_type(schema))
+        .collect::<Result<Vec<_>>>()?;
+    let Some(target) = branch_target(&types, false) else {
+        return Ok(Transformed::no(Expr::InList(in_list)));
+    };
+    in_list.expr = Box::new(cast_branch(*in_list.expr, &target, schema)?);
+    in_list.list = in_list
+        .list
+        .into_iter()
+        .map(|expr| cast_branch(expr, &target, schema))
+        .collect::<Result<_>>()?;
+    Ok(Transformed::yes(Expr::InList(in_list)))
+}
+
+/// Result branches of `if`/`ifnull`/`nvl`/`coalesce` unify like CASE (and,
+/// without ANSI, `array` elements).
 fn rewrite_branch_function(
     mut function: ScalarFunction,
     schema: &DFSchema,
@@ -245,13 +307,14 @@ fn rewrite_branch_function(
     let first = match function.func.name() {
         "if" if function.args.len() == 3 => 1,
         "ifnull" | "nvl" | "coalesce" => 0,
+        "make_array" | "array" if !ansi => 0,
         _ => return Ok(Transformed::no(Expr::ScalarFunction(function))),
     };
     let branches = function.args[first..]
         .iter()
         .map(|arg| arg.get_type(schema))
         .collect::<Result<Vec<_>>>()?;
-    let Some(target) = branch_target(&branches) else {
+    let Some(target) = branch_target(&branches, ansi) else {
         return Ok(Transformed::no(Expr::ScalarFunction(function)));
     };
     for arg in &mut function.args[first..] {
@@ -262,8 +325,20 @@ fn rewrite_branch_function(
 
 /// Spark's common type where it differs from DataFusion's: DATE with
 /// TIMESTAMP is that TIMESTAMP; STRING with integral types is BIGINT and
-/// with floating types DOUBLE (ANSI).
-fn branch_target(branches: &[DataType]) -> Option<DataType> {
+/// with floating types DOUBLE (ANSI). Without ANSI a STRING with numbers
+/// or datetimes is STRING (Spark's legacy string promotion).
+fn branch_target(branches: &[DataType], ansi: bool) -> Option<DataType> {
+    if !ansi && branches.iter().any(is_string) {
+        let promoted = |t: &DataType| {
+            // ponytail: TIMESTAMP branches keep the engine's type; their
+            // Spark text needs the session-zone formatting rule.
+            t.is_numeric() || t == &DataType::Date32
+        };
+        let fits = branches
+            .iter()
+            .all(|t| is_string(t) || t == &DataType::Null || promoted(t));
+        return (fits && branches.iter().any(promoted)).then_some(DataType::Utf8);
+    }
     let has_date = branches
         .iter()
         .any(|t| matches!(t, DataType::Date32 | DataType::Date64));
@@ -298,6 +373,15 @@ fn cast_branch(expr: Expr, target: &DataType, schema: &DFSchema) -> Result<Expr>
         DataType::Timestamp(..) => matches!(data_type, DataType::Date32 | DataType::Date64),
         _ => &data_type != target,
     };
+    if needs_cast && is_string(target) && data_type.is_floating() {
+        // Spark's text of a DOUBLE (`1.0E10`), as `CAST(d AS STRING)`.
+        return Ok(Expr::ScalarFunction(ScalarFunction::new_udf(
+            std::sync::Arc::new(datafusion::logical_expr::ScalarUDF::new_from_impl(
+                crate::spark_complex_string::ComplexToString::new(None),
+            )),
+            vec![expr],
+        )));
+    }
     Ok(if needs_cast {
         Expr::Cast(Cast::new(Box::new(expr), target.clone()))
     } else {
@@ -517,7 +601,6 @@ fn check_input_types(function: &ScalarFunction, schema: &DFSchema, ansi: bool) -
 /// fraction truncates to an integer), narrowing integers wrap around and
 /// fractional numbers saturate at the integer bounds (NaN is 0).
 fn legacy_cast(inner: &Expr, source: &DataType, target: &DataType) -> Option<Expr> {
-    use datafusion::functions::expr_fn::{greatest, least};
     let try_cast = |expr: Expr, to: DataType| Expr::TryCast(TryCast::new(Box::new(expr), to));
     let cast = |expr: Expr, to: DataType| Expr::Cast(Cast::new(Box::new(expr), to));
     let bits = |data_type: &DataType| match data_type {
@@ -555,44 +638,84 @@ fn legacy_cast(inner: &Expr, source: &DataType, target: &DataType) -> Option<Exp
         }
         return None;
     }
+    // A decimal that cannot hold the value is NULL.
+    if matches!(target, DataType::Decimal128(..))
+        && source.is_numeric()
+        && force_nullable(source, target)
+    {
+        return Some(try_cast(inner.clone(), target.clone()));
+    }
     let target_bits = bits(target)?;
+    if matches!(source, DataType::Decimal128(..) | DataType::Decimal256(..)) {
+        // Spark's `Decimal.toInt` (and SMALLINT, TINYINT): the BIGINT value,
+        // wrapped. ponytail: past BIGINT's range it is NULL (Spark wraps
+        // the BigInteger).
+        let long = try_cast(inner.clone(), DataType::Int64);
+        if target_bits == 64 {
+            return Some(long);
+        }
+        return Some(try_cast(
+            legacy_cast(&long, &DataType::Int64, target)?,
+            target.clone(),
+        ));
+    }
     if let Some(source_bits) = bits(source) {
         if source_bits <= target_bits {
             return None;
         }
-        // Two's-complement wrap computed in BIGINT.
-        let modulus = 1_i64 << target_bits;
-        let half = modulus / 2;
-        let value = cast(inner.clone(), DataType::Int64);
-        let wrapped = ((value % lit(modulus)) + lit(modulus)) % lit(modulus);
-        let signed = Expr::Case(Case::new(
-            None,
-            vec![(
-                Box::new(wrapped.clone().gt_eq(lit(half))),
-                Box::new(wrapped.clone() - lit(modulus)),
-            )],
-            Some(Box::new(wrapped)),
-        ));
+        // Two's-complement wrap computed in BIGINT. Bitwise, not `%`: the
+        // result must keep the input's nullability (Spark's `Remainder`
+        // is nullable).
+        use datafusion::logical_expr::{Operator, binary_expr};
+        let half = 1_i64 << (target_bits - 1);
+        let low = binary_expr(
+            cast(inner.clone(), DataType::Int64),
+            Operator::BitwiseAnd,
+            lit((1_i64 << target_bits) - 1),
+        );
+        let signed = binary_expr(low, Operator::BitwiseXor, lit(half)) - lit(half);
         return Some(cast(signed, target.clone()));
     }
     if matches!(source, DataType::Float32 | DataType::Float64) {
-        let (min, max) = match target {
-            DataType::Int8 => (i8::MIN as f64, i8::MAX as f64),
-            DataType::Int16 => (i16::MIN as f64, i16::MAX as f64),
-            DataType::Int32 => (i32::MIN as f64, i32::MAX as f64),
-            _ => (i64::MIN as f64, i64::MAX as f64),
+        // INT and BIGINT saturate at their bounds (NaN is 0); SMALLINT and
+        // TINYINT go through INT and wrap, as Java's `(short) d`.
+        let via = if target_bits < 32 {
+            DataType::Int32
+        } else {
+            target.clone()
+        };
+        let (min, max) = if via == DataType::Int32 {
+            (i64::from(i32::MIN), i64::from(i32::MAX))
+        } else {
+            (i64::MIN, i64::MAX)
         };
         let value = cast(inner.clone(), DataType::Float64);
-        let clamped = least(vec![greatest(vec![value.clone(), lit(min)]), lit(max)]);
+        let bound = |bound: i64| cast(lit(bound), via.clone());
         let saturated = Expr::Case(Case::new(
             None,
-            vec![(
-                Box::new(datafusion::functions::expr_fn::isnan(value)),
-                Box::new(lit(0.0_f64)),
-            )],
-            Some(Box::new(clamped)),
+            vec![
+                (
+                    Box::new(datafusion::functions::expr_fn::isnan(value.clone())),
+                    Box::new(bound(0)),
+                ),
+                (
+                    Box::new(value.clone().gt_eq(lit(max as f64))),
+                    Box::new(bound(max)),
+                ),
+                (
+                    Box::new(value.clone().lt_eq(lit(min as f64))),
+                    Box::new(bound(min)),
+                ),
+            ],
+            Some(Box::new(try_cast(value, via.clone()))),
         ));
-        return Some(try_cast(saturated, target.clone()));
+        let result = if via == *target {
+            saturated
+        } else {
+            legacy_cast(&saturated, &via, target)?
+        };
+        // Spark types the cast nullable.
+        return Some(try_cast(result, target.clone()));
     }
     None
 }

@@ -2,13 +2,18 @@
 
 # Compatibilidade com o Apache Spark 4.3.0 e benchmarks
 
-O Apache Spark 4.3.0 é o alvo fixo de paridade: mesmos resultados, mesmos
-nomes de coluna, mesmos tipos e o mesmo protocolo Spark Connect. O registro da
-auditoria função por função está em
+O Apache Spark 4.3.0 é o alvo fixo de paridade: mesmos resultados, nomes de
+coluna, tipos e protocolo Spark Connect. Esse é o objetivo, não uma declaração
+de paridade total. O registro da auditoria função por função está em
 [spark-4.3-compatibility.md](../spark-4.3-compatibility.md) e os inventários em
 [`compat/spark-4.3.0`](../../compat/spark-4.3.0/SOURCES.md).
 
 ## Comparação lado a lado
+
+As 24 consultas abaixo são uma checagem de fumaça de SQL/Connect. Elas não
+certificam as 573 funções SQL, as 568 funções PySpark nem todas as APIs
+DataFrame, RDD, MLlib e GraphX. Os inventários distinguem subconjuntos testados,
+suporte parcial, ausência de evidência e runtime externo.
 
 As mesmas 24 consultas (aritmética, nulos, strings, datas, matemática,
 agregações, ordinais no `GROUP BY`, `HAVING`, joins, janelas, CTEs, `CASE`,
@@ -93,11 +98,17 @@ no máximo 100.000 campos.
   joins, `distinct`, `sortBy`, `collect`/`count`/`reduce`/`take`, `toDF` e
   outros, distribuídos via `mapInPandas`, além de acumuladores
   (`sc.accumulator`, `AccumulatorParam` próprio), `partitionBy` com função de
-  partição própria e `sortBy` distribuído por faixas. As atualizações de
-  acumuladores valem quando uma ação como `collect`, `count`, `reduce` ou
-  `foreach` termina; `take`, `toDF` e `saveAsTextFile` não as aplicam.
-  Formatos Hadoop e números de partição (`mapPartitionsWithIndex`) ficam de
-  fora; `zipWithIndex` roda no driver. Os resultados chegam ao cliente como dados simples (tipos
-  nativos, `Row`, `Decimal`, datas), nunca por pickle, então um servidor
-  malicioso não executa código no cliente; outras classes exigem
-  `install(trust_server=True)`, que as devolve por pickle. O resto precisa de [código JVM legado](jvm-legado.md).
+  partição própria e `sortBy` distribuído por faixas. O adaptador Python e o
+  motor RDD nativo Rust se sobrepõem, mas não são certificados em toda a
+  superfície: o catálogo RDD marca 102 de 106 entradas como subconjunto local
+  testado e quatro escritas Hadoop genéricas como ausentes. O motor Rust já
+  inclui `mapPartitionsWithIndex`, `zipWithIndex`, `saveAsTextFile` e caminhos
+  locais específicos para SequenceFile/Pickle. As escritas genéricas
+  `saveAsHadoopDataset`, `saveAsHadoopFile`, `saveAsNewAPIHadoopDataset` e
+  `saveAsNewAPIHadoopFile` ficam para o plugin JVM. `zipWithIndex` do adaptador
+  Python consulta contagens no driver; isso é separado da implementação Rust.
+  Os resultados chegam ao cliente como dados simples (tipos nativos, `Row`,
+  `Decimal`, datas), nunca por pickle, então um servidor malicioso não executa
+  código no cliente; outras classes exigem `install(trust_server=True)`, que
+  as devolve por pickle. O suporte além dos subconjuntos documentados exige
+  auditoria, workers ou [código JVM legado](jvm-legado.md), conforme a API.

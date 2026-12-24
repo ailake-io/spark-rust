@@ -19,6 +19,8 @@ pub(crate) struct SparkAvgFunction {
     signature: Signature,
     /// Interval inputs (year-month/day-time), averaged like Spark.
     interval: crate::try_avg::TryAvgFunction,
+    /// Without ANSI an overflowing DECIMAL average is NULL.
+    null_on_overflow: bool,
 }
 
 impl SparkAvgFunction {
@@ -29,6 +31,15 @@ impl SparkAvgFunction {
             signature: Signature::user_defined(datafusion::logical_expr::Volatility::Immutable),
             inner,
             interval: crate::try_avg::TryAvgFunction::strict(),
+            null_on_overflow: false,
+        }
+    }
+
+    /// `avg` without ANSI.
+    pub(crate) fn lenient() -> Self {
+        Self {
+            null_on_overflow: true,
+            ..Self::new()
         }
     }
 }
@@ -48,6 +59,13 @@ impl AggregateUDFImpl for SparkAvgFunction {
     fn coerce_types(&self, args: &[DataType]) -> Result<Vec<DataType>> {
         if is_interval(args) {
             return Ok(args.to_vec());
+        }
+        // Spark casts string input to DOUBLE.
+        if matches!(
+            args,
+            [DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View]
+        ) {
+            return Ok(vec![DataType::Float64]);
         }
         let fields = args
             .iter()
@@ -121,7 +139,10 @@ impl AggregateUDFImpl for SparkAvgFunction {
         if let Some((precision, scale)) = decimal_parts(input.data_type()) {
             let output = self.return_type(std::slice::from_ref(input.data_type()))?;
             return Ok(Box::new(DecimalAvgAccumulator::new(
-                precision, scale, output, false,
+                precision,
+                scale,
+                output,
+                self.null_on_overflow,
             )));
         }
         self.inner.accumulator(args)

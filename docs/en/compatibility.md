@@ -2,12 +2,18 @@
 
 # Compatibility with Apache Spark 4.3.0 and benchmarks
 
-Apache Spark 4.3.0 is the fixed parity target: same results, same column
-names, same types and the same Spark Connect protocol. The function-by-function
-audit log is in [spark-4.3-compatibility.md](../spark-4.3-compatibility.md)
+Apache Spark 4.3.0 is the fixed parity target: same results, column names,
+types and Spark Connect protocol. That is the goal, not a claim of complete
+parity. The function-by-function audit log is in
+[spark-4.3-compatibility.md](../spark-4.3-compatibility.md)
 and the inventories in [`compat/spark-4.3.0`](../../compat/spark-4.3.0/SOURCES.md).
 
 ## Side-by-side check
+
+The 24 queries below are SQL/Connect smoke checks. They do not certify all 573
+SQL built-ins, 568 PySpark functions, or the full DataFrame, RDD, MLlib and
+GraphX APIs. The inventories distinguish tested subsets, partial support,
+missing evidence and external runtimes.
 
 The same 24 queries (arithmetic, nulls, strings, dates, math, aggregates,
 `GROUP BY` ordinals, `HAVING`, joins, windows, CTEs, `CASE`, arrays, structs,
@@ -91,12 +97,17 @@ may expand to at most 100,000 fields.
   `distinct`, `sortBy`, `collect`/`count`/`reduce`/`take`, `toDF` and more,
   distributed through `mapInPandas`, plus accumulators (`sc.accumulator`,
   custom `AccumulatorParam`), `partitionBy` with custom partition functions
-  and a distributed range `sortBy`. Accumulator updates are applied when an
-  action such as `collect`, `count`, `reduce` or `foreach` finishes; `take`,
-  `toDF` and `saveAsTextFile` do not apply them. Hadoop formats and partition
-  numbers (`mapPartitionsWithIndex`) are not covered; `zipWithIndex` runs on
-  the driver. Results reach
+  and a distributed range `sortBy`. The Python adapter and native Rust RDD
+  engine overlap but are not certified across the full surface: the RDD
+  catalog marks 102 of 106 entries as tested local subsets and four generic
+  Hadoop writes as missing. The Rust engine includes `mapPartitionsWithIndex`,
+  `zipWithIndex`, `saveAsTextFile`, and specific local SequenceFile/Pickle
+  paths. Generic `saveAsHadoopDataset`, `saveAsHadoopFile`,
+  `saveAsNewAPIHadoopDataset` and `saveAsNewAPIHadoopFile` are deferred to the
+  JVM plugin. Python adapter `zipWithIndex` queries counts on the driver; that
+  is separate from the Rust RDD implementation. Results reach
   the client as plain data (built-in types, `Row`, `Decimal`, dates), never
   pickled, so a malicious server cannot run code in the client; other
-  classes need `install(trust_server=True)`, which returns them pickled. The rest needs
-  [legacy JVM code](legacy-jvm.md).
+  classes need `install(trust_server=True)`, which returns them pickled.
+  Support beyond documented subsets needs audit, workers or
+  [legacy JVM code](legacy-jvm.md), depending on the API.

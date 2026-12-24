@@ -1,8 +1,10 @@
 //! Native Spark SQL `schema_of_json` inference for a constant JSON value.
 //!
-//! This slice infers JSON primitive, array, and struct DDL. It implements the
-//! `primitivesAsString` option; unsupported nonempty options fail explicitly.
-//! JSON objects infer as STRUCT (Spark's default), not MAP.
+//! This slice infers JSON primitive, array, and struct DDL with Spark's
+//! `primitivesAsString`, `prefersDecimal`, `dropFieldIfAllNull`,
+//! `allowNonNumericNumbers` and lenient-parser options; `inferTimestamp`
+//! fails explicitly and other keys are ignored, as Spark ignores unknown
+//! ones. JSON objects infer as STRUCT (Spark's default), not MAP.
 
 use datafusion::arrow::array::{
     Array, LargeStringArray, StringArray, StringViewArray, StructArray,
@@ -23,6 +25,8 @@ enum InferredType {
     Boolean,
     BigInt,
     Double,
+    /// DECIMAL(precision, scale).
+    Decimal(i64, i64),
     String,
     Array(Box<InferredType>),
     Struct(Vec<(String, InferredType)>),
@@ -48,25 +52,64 @@ fn infer_schema_of_json_with_options(
             .map(|(_, value)| *value)
     };
     let input = crate::from_json_schema::normalize_lenient_json(input, &flag);
+    let input = crate::from_json_schema::normalize_non_numeric_numbers(
+        &input,
+        options.allow_non_numeric_numbers,
+    );
     let document = serde_json::from_str::<Value>(&input)
         .map_err(|error| format!("schema_of_json received invalid JSON: {error}"))?;
-    let inferred = infer_type(&document, options);
-    Ok(format_type(&canonicalize(inferred)))
+    let inferred = infer_type(&document, options)?;
+    let drop = options.drop_field_if_all_null;
+    // Spark's SchemaOfJson: an all-empty struct (or array of one) stays.
+    let canonical = match inferred {
+        InferredType::Struct(fields) => {
+            canonicalize(InferredType::Struct(fields), drop).unwrap_or(InferredType::Struct(Vec::new()))
+        }
+        InferredType::Array(element) if matches!(*element, InferredType::Struct(_)) => {
+            canonicalize(*element, drop)
+                .map(|element| InferredType::Array(Box::new(element)))
+                .unwrap_or(InferredType::Array(Box::new(InferredType::Struct(Vec::new()))))
+        }
+        other => canonicalize(other, drop).unwrap_or(InferredType::String),
+    };
+    Ok(format_type(&canonical))
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct InferenceOptions {
     primitives_as_string: bool,
+    prefers_decimal: bool,
+    drop_field_if_all_null: bool,
+    allow_non_numeric_numbers: bool,
     /// Spark's lenient-parser `allow*` options.
     lenient: Vec<(String, bool)>,
+}
+
+impl Default for InferenceOptions {
+    fn default() -> Self {
+        Self {
+            primitives_as_string: false,
+            prefers_decimal: false,
+            drop_field_if_all_null: false,
+            allow_non_numeric_numbers: true,
+            lenient: Vec::new(),
+        }
+    }
 }
 
 impl InferenceOptions {
     fn from_pairs(pairs: impl IntoIterator<Item = (String, String)>) -> Result<Self, String> {
         let mut parsed = Self::default();
         for (key, value) in pairs {
+            let enabled = value.eq_ignore_ascii_case("true");
             if key.eq_ignore_ascii_case("primitivesAsString") {
-                parsed.primitives_as_string = value.eq_ignore_ascii_case("true");
+                parsed.primitives_as_string = enabled;
+            } else if key.eq_ignore_ascii_case("prefersDecimal") {
+                parsed.prefers_decimal = enabled;
+            } else if key.eq_ignore_ascii_case("dropFieldIfAllNull") {
+                parsed.drop_field_if_all_null = enabled;
+            } else if key.eq_ignore_ascii_case("allowNonNumericNumbers") {
+                parsed.allow_non_numeric_numbers = enabled;
             } else if crate::from_json_schema::LENIENT_JSON_OPTIONS
                 .iter()
                 .any(|name| name.eq_ignore_ascii_case(&key))
@@ -74,52 +117,119 @@ impl InferenceOptions {
                 parsed
                     .lenient
                     .push((key, value.eq_ignore_ascii_case("true")));
-            } else {
+            } else if key.eq_ignore_ascii_case("inferTimestamp") && enabled {
                 return Err(format!(
                     "schema_of_json option '{key}' is not supported in this native slice"
                 ));
             }
+            // Spark ignores other keys.
         }
         Ok(parsed)
     }
 }
 
-fn infer_type(value: &Value, options: &InferenceOptions) -> InferredType {
-    match value {
+fn infer_type(value: &Value, options: &InferenceOptions) -> Result<InferredType, String> {
+    Ok(match value {
         Value::Null => InferredType::Null,
-        Value::Bool(_) if options.primitives_as_string => InferredType::String,
-        Value::Bool(_) => InferredType::Boolean,
-        Value::Number(_) if options.primitives_as_string => InferredType::String,
-        Value::Number(number) => {
-            if number_is_integral(number) {
-                InferredType::BigInt
+        // Spark infers an empty string as NULL.
+        Value::String(text) if text.is_empty() => InferredType::Null,
+        Value::String(text) if crate::from_json_schema::is_non_numeric_sentinel(text) => {
+            if options.primitives_as_string {
+                InferredType::String
+            } else if options.prefers_decimal {
+                return Err(format!(
+                    "Value \"{}\" can not be deserialized as `java.math.BigDecimal`",
+                    crate::from_json_schema::non_numeric_token(text)
+                ));
             } else {
                 InferredType::Double
             }
         }
+        // `prefersDecimal`: a string BigDecimal reads (commas dropped) as
+        // DECIMAL(precision, scale) when that type is valid.
+        Value::String(text) if options.prefers_decimal => big_decimal(&text.replace(',', ""))
+            .filter(|(precision, scale)| (0..=*precision).contains(scale) && *precision <= 38)
+            .map_or(InferredType::String, |(precision, scale)| {
+                InferredType::Decimal(precision, scale)
+            }),
+        Value::Bool(_) if options.primitives_as_string => InferredType::String,
+        Value::Bool(_) => InferredType::Boolean,
+        Value::Number(_) if options.primitives_as_string => InferredType::String,
+        Value::Number(number) => number_type(number, options.prefers_decimal)?,
         Value::String(_) => InferredType::String,
         Value::Array(values) => {
-            let element = values
-                .iter()
-                .map(|value| infer_type(value, options))
-                .reduce(merge_types)
-                .unwrap_or(InferredType::Null);
+            let mut element = InferredType::Null;
+            for value in values {
+                element = merge_types(element, infer_type(value, options)?);
+            }
             InferredType::Array(Box::new(element))
         }
         Value::Object(fields) => {
             let mut fields = fields
                 .iter()
-                .map(|(name, value)| (name.clone(), infer_type(value, options)))
-                .collect::<Vec<_>>();
+                .map(|(name, value)| Ok((name.clone(), infer_type(value, options)?)))
+                .collect::<Result<Vec<_>, String>>()?;
             // Spark's JsonInferSchema sorts fields before merging and printing DDL.
             fields.sort_by(|(left, _), (right, _)| left.cmp(right));
             InferredType::Struct(fields)
         }
-    }
+    })
 }
 
-fn number_is_integral(number: &Number) -> bool {
-    number.is_i64() || number.is_u64()
+/// Jackson's number types as Spark reads them: a LONG is BIGINT, a larger
+/// integer DECIMAL(digits, 0) (DOUBLE past 38 digits), a fraction DOUBLE (or,
+/// with `prefersDecimal`, DECIMAL(max(precision, scale), scale)).
+fn number_type(number: &Number, prefers_decimal: bool) -> Result<InferredType, String> {
+    let text = number.to_string();
+    let integral = !text.contains(['.', 'e', 'E']);
+    if integral && number.is_i64() {
+        return Ok(InferredType::BigInt);
+    }
+    if !integral && !prefers_decimal {
+        return Ok(InferredType::Double);
+    }
+    let Some((precision, scale)) = big_decimal(&text) else {
+        return Ok(InferredType::Double);
+    };
+    if scale < 0 {
+        return Err(format!(
+            "[NEGATIVE_SCALE_DISALLOWED] Negative scale is not allowed: '{scale}'. Set the config \"spark.sql.legacy.allowNegativeScaleOfDecimal\" to \"true\" to allow it. SQLSTATE: 0A000"
+        ));
+    }
+    let precision = precision.max(scale);
+    Ok(if precision <= 38 {
+        InferredType::Decimal(precision, scale)
+    } else {
+        InferredType::Double
+    })
+}
+
+/// Java `new BigDecimal(text)`'s (precision, scale), `None` when invalid.
+fn big_decimal(text: &str) -> Option<(i64, i64)> {
+    let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let (mantissa, exponent) = match unsigned.find(['e', 'E']) {
+        Some(at) => (&unsigned[..at], unsigned[at + 1..].parse::<i64>().ok()?),
+        None => (unsigned, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+    if (whole.is_empty() && fraction.is_empty()) || !digits(whole) || !digits(fraction) {
+        return None;
+    }
+    let significant = format!("{whole}{fraction}");
+    let precision = significant.trim_start_matches('0').len().max(1) as i64;
+    Some((precision, fraction.len() as i64 - exponent))
+}
+
+/// Spark's `compatibleType` for two decimals.
+fn merge_decimals(left: (i64, i64), right: (i64, i64)) -> InferredType {
+    let scale = left.1.max(right.1);
+    let range = (left.0 - left.1).max(right.0 - right.1);
+    if range + scale > 38 {
+        InferredType::Double
+    } else {
+        InferredType::Decimal(range + scale, scale)
+    }
 }
 
 fn merge_types(left: InferredType, right: InferredType) -> InferredType {
@@ -129,6 +239,11 @@ fn merge_types(left: InferredType, right: InferredType) -> InferredType {
         (Boolean, Boolean) => Boolean,
         (BigInt, BigInt) => BigInt,
         (BigInt, Double) | (Double, BigInt) | (Double, Double) => Double,
+        (Decimal(..), Double) | (Double, Decimal(..)) => Double,
+        // A DECIMAL that holds every BIGINT (20 integral digits) wins.
+        (BigInt, Decimal(p, s)) | (Decimal(p, s), BigInt) if p - s >= 20 => Decimal(p, s),
+        (BigInt, Decimal(p, s)) | (Decimal(p, s), BigInt) => merge_decimals((20, 0), (p, s)),
+        (Decimal(p1, s1), Decimal(p2, s2)) => merge_decimals((p1, s1), (p2, s2)),
         (String, String) => String,
         (Array(left), Array(right)) => Array(Box::new(merge_types(*left, *right))),
         (Struct(left), Struct(right)) => Struct(merge_struct_fields(left, right)),
@@ -153,17 +268,26 @@ fn merge_struct_fields(
     merged.into_iter().collect()
 }
 
-fn canonicalize(inferred: InferredType) -> InferredType {
+/// Spark's `canonicalizeType`: NULL is STRING (dropped with
+/// `dropFieldIfAllNull`); unnamed fields and empty structs are dropped.
+fn canonicalize(inferred: InferredType, drop_null: bool) -> Option<InferredType> {
     match inferred {
-        InferredType::Null => InferredType::String,
-        InferredType::Array(element) => InferredType::Array(Box::new(canonicalize(*element))),
-        InferredType::Struct(fields) => InferredType::Struct(
-            fields
+        InferredType::Null if drop_null => None,
+        InferredType::Null => Some(InferredType::String),
+        InferredType::Array(element) => {
+            canonicalize(*element, drop_null).map(|element| InferredType::Array(Box::new(element)))
+        }
+        InferredType::Struct(fields) => {
+            let fields = fields
                 .into_iter()
-                .map(|(name, data_type)| (name, canonicalize(data_type)))
-                .collect(),
-        ),
-        other => other,
+                .filter(|(name, _)| !name.is_empty())
+                .filter_map(|(name, data_type)| {
+                    canonicalize(data_type, drop_null).map(|data_type| (name, data_type))
+                })
+                .collect::<Vec<_>>();
+            (!fields.is_empty()).then_some(InferredType::Struct(fields))
+        }
+        other => Some(other),
     }
 }
 
@@ -173,6 +297,7 @@ fn format_type(inferred: &InferredType) -> String {
         InferredType::Boolean => "BOOLEAN".to_owned(),
         InferredType::BigInt => "BIGINT".to_owned(),
         InferredType::Double => "DOUBLE".to_owned(),
+        InferredType::Decimal(precision, scale) => format!("DECIMAL({precision},{scale})"),
         InferredType::String => "STRING".to_owned(),
         InferredType::Array(element) => format!("ARRAY<{}>", format_type(element)),
         InferredType::Struct(fields) => {
@@ -489,9 +614,46 @@ mod tests {
             Ok("STRUCT<b: STRING, n: STRING, s: STRING>".into())
         );
         let error =
-            super::InferenceOptions::from_pairs([("prefersDecimal".to_owned(), "true".to_owned())])
+            super::InferenceOptions::from_pairs([("inferTimestamp".to_owned(), "true".to_owned())])
                 .unwrap_err();
-        assert!(error.contains("prefersDecimal"));
+        assert!(error.contains("inferTimestamp"));
+    }
+
+    #[test]
+    fn decimals_and_options_follow_spark() {
+        let infer = |json: &str, pairs: &[(&str, &str)]| {
+            let options = super::InferenceOptions::from_pairs(
+                pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())),
+            )
+            .unwrap();
+            super::infer_schema_of_json_with_options(json, &options)
+        };
+        let decimal = [("prefersDecimal", "true")];
+        // Spark 4.3 results.
+        let cases: &[(&str, &[(&str, &str)], &str)] = &[
+            (r#"{"a":12345678901234567890}"#, &[], "STRUCT<a: DECIMAL(20,0)>"),
+            (r#"{"a":-9223372036854775809}"#, &[], "STRUCT<a: DECIMAL(19,0)>"),
+            (r#"{"a":[12345678901234567890, 1]}"#, &[], "STRUCT<a: ARRAY<DECIMAL(20,0)>>"),
+            (r#"{"a":[12345678901234567890, 1.5]}"#, &[], "STRUCT<a: ARRAY<DOUBLE>>"),
+            (r#"{"a":1.5}"#, &decimal, "STRUCT<a: DECIMAL(2,1)>"),
+            (r#"{"a":0.001}"#, &decimal, "STRUCT<a: DECIMAL(3,3)>"),
+            (r#"{"a":[1, 1.5]}"#, &decimal, "STRUCT<a: ARRAY<DECIMAL(21,1)>>"),
+            (r#"{"a":"1,000.5"}"#, &decimal, "STRUCT<a: DECIMAL(5,1)>"),
+            (r#"{"a":"0.001"}"#, &decimal, "STRUCT<a: STRING>"),
+            (r#"{"a":1}"#, &decimal, "STRUCT<a: BIGINT>"),
+            (r#"{"a":NaN, "b":-Infinity}"#, &[], "STRUCT<a: DOUBLE, b: DOUBLE>"),
+            (r#"{"a":["", 1]}"#, &[], "STRUCT<a: ARRAY<BIGINT>>"),
+            (r#"{"a":[{}], "":1}"#, &[], "STRUCT<>"),
+            (r#"[{}]"#, &[], "ARRAY<STRUCT<>>"),
+            (r#"{"a":null,"b":1}"#, &[("dropFieldIfAllNull", "true")], "STRUCT<b: BIGINT>"),
+            (r#"[null]"#, &[("dropFieldIfAllNull", "true")], "STRING"),
+            (r#"{"a":1}"#, &[("bogus", "x")], "STRUCT<a: BIGINT>"),
+        ];
+        for &(json, pairs, expected) in cases {
+            assert_eq!(infer(json, pairs).as_deref(), Ok(expected), "{json}");
+        }
+        assert!(infer(r#"{"a":1e10}"#, &decimal).unwrap_err().contains("NEGATIVE_SCALE"));
+        assert!(infer(r#"{"a":NaN}"#, &[("allowNonNumericNumbers", "false")]).is_err());
     }
 
     #[test]
@@ -505,12 +667,12 @@ mod tests {
         assert!(parsed.primitives_as_string);
 
         let mut unsupported = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
-        unsupported.keys().append_value("prefersDecimal");
+        unsupported.keys().append_value("inferTimestamp");
         unsupported.values().append_value("true");
         unsupported.append(true).unwrap();
         let unsupported = ColumnarValue::Scalar(ScalarValue::Map(Arc::new(unsupported.finish())));
         let error = super::SchemaOfJsonFunction::parse_options(&unsupported).unwrap_err();
-        assert!(error.to_string().contains("prefersDecimal"));
+        assert!(error.to_string().contains("inferTimestamp"));
     }
 
     #[test]

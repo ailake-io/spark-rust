@@ -226,6 +226,11 @@ impl AggregateUDFImpl for CountMinSketchFunction {
         Ok(DataType::Binary)
     }
 
+    // Spark's sketch is never NULL (an empty sketch for no rows).
+    fn return_field(&self, _arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        Ok(Arc::new(Field::new(self.name(), DataType::Binary, false)))
+    }
+
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
         Ok(vec![Arc::new(Field::new(
             format!("{}_sketch", args.name),

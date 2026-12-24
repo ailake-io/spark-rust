@@ -120,7 +120,7 @@ impl ScalarUDFImpl for MapFromEntriesFunction {
                 let key = ScalarValue::try_from_array(key_values.as_ref(), index)?.compacted();
                 if key.is_null() {
                     return Err(DataFusionError::Execution(
-                        "[NULL_MAP_KEY] Cannot use null as map key.".into(),
+                        "[NULL_MAP_KEY] Cannot use null as map key. SQLSTATE: 2200E".into(),
                     ));
                 }
                 let index = u64::try_from(index)

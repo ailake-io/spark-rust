@@ -1,6 +1,7 @@
 //! ANSI integer arithmetic: Spark raises ARITHMETIC_OVERFLOW where
-//! DataFusion's `+ - *` wrap around. Under `spark.sql.ansi.enabled`, INT and
-//! BIGINT `+ - *` become checked functions.
+//! DataFusion's `+ - *` wrap around. Under `spark.sql.ansi.enabled`,
+//! integer `+ - *` become checked functions (TINYINT/SMALLINT raise
+//! BINARY_ARITHMETIC_OVERFLOW).
 
 use std::sync::Arc;
 
@@ -29,6 +30,10 @@ fn result_type(left: &DataType, right: &DataType) -> Option<DataType> {
         }
         (DataType::Int32, DataType::Int32 | DataType::Int16 | DataType::Int8)
         | (DataType::Int16 | DataType::Int8, DataType::Int32) => Some(DataType::Int32),
+        (DataType::Int16, DataType::Int16 | DataType::Int8) | (DataType::Int8, DataType::Int16) => {
+            Some(DataType::Int16)
+        }
+        (DataType::Int8, DataType::Int8) => Some(DataType::Int8),
         _ => None,
     }
 }
@@ -39,19 +44,35 @@ impl AnalyzerRule for SparkOverflowRule {
     }
 
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
-        if !config.execution.enable_ansi_mode {
-            return Ok(plan);
-        }
+        let ansi = config.execution.enable_ansi_mode;
         plan.transform_up_with_subqueries(|plan| {
+            let grouped = match &plan {
+                LogicalPlan::Aggregate(aggregate) => Some(!aggregate.group_expr.is_empty()),
+                _ => None,
+            };
+            if grouped.is_none() && !ansi {
+                return Ok(Transformed::no(plan));
+            }
             let schema = merge_schema(&plan.inputs());
             let names = NamePreserver::new(&plan);
             plan.map_expressions(|expr| {
                 let name = names.save(&expr);
                 let rewritten = expr.transform_up(|expr| {
                     if let Expr::AggregateFunction(aggregate) = &expr {
+                        if let Some(grouped) = grouped {
+                            if let Some(sum) = decimal_sum(aggregate, &schema, ansi, grouped)? {
+                                return Ok(Transformed::yes(sum));
+                            }
+                        }
+                        if !ansi {
+                            return Ok(Transformed::no(expr.clone()));
+                        }
                         return checked_sum(aggregate, &schema).map(|e| {
                             e.map_or_else(|| Transformed::no(expr.clone()), Transformed::yes)
                         });
+                    }
+                    if !ansi {
+                        return Ok(Transformed::no(expr));
                     }
                     let Expr::BinaryExpr(BinaryExpr { left, op, right }) = &expr else {
                         return Ok(Transformed::no(expr));
@@ -85,7 +106,52 @@ impl AnalyzerRule for SparkOverflowRule {
             })
         })
         .map(|transformed| transformed.data)
+        .and_then(|plan| {
+            if ansi {
+                Ok(plan)
+            } else {
+                lenient_decimal_avg(plan)
+            }
+        })
     }
+}
+
+/// Spark's BINARY_ARITHMETIC_OVERFLOW for TINYINT/SMALLINT operands: the
+/// first overflowing pair, printed as SMALLINT literals like Spark does.
+fn small_int_overflow(
+    left: &datafusion::arrow::array::ArrayRef,
+    right: &datafusion::arrow::array::ArrayRef,
+    op: CheckedOp,
+) -> Option<String> {
+    use datafusion::arrow::array::AsArray;
+    use datafusion::arrow::datatypes::Int64Type;
+    let (min, max) = match left.data_type() {
+        DataType::Int8 => (i64::from(i8::MIN), i64::from(i8::MAX)),
+        DataType::Int16 => (i64::from(i16::MIN), i64::from(i16::MAX)),
+        _ => return None,
+    };
+    let (symbol, function) = match op {
+        CheckedOp::Add => ("+", "try_add"),
+        CheckedOp::Subtract => ("-", "try_subtract"),
+        CheckedOp::Multiply => ("*", "try_multiply"),
+    };
+    let left = datafusion::arrow::compute::cast(left, &DataType::Int64).ok()?;
+    let right = datafusion::arrow::compute::cast(right, &DataType::Int64).ok()?;
+    let left = left.as_primitive::<Int64Type>();
+    let right = right.as_primitive::<Int64Type>();
+    left.iter().zip(right.iter()).find_map(|(a, b)| {
+        let (a, b) = (a?, b?);
+        let value = match op {
+            CheckedOp::Add => a + b,
+            CheckedOp::Subtract => a - b,
+            CheckedOp::Multiply => a * b,
+        };
+        (value < min || value > max).then(|| {
+            format!(
+                "[BINARY_ARITHMETIC_OVERFLOW] {a}S {symbol} {b}S caused overflow. Use `{function}` to ignore overflow problem and return NULL. SQLSTATE: 22003"
+            )
+        })
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -169,13 +235,11 @@ impl ScalarUDFImpl for CheckedArithmetic {
             CheckedOp::Multiply => "try_multiply",
         };
         let result = result.map_err(|_| {
-            let width = if left.data_type() == &DataType::Int64 {
-                "long"
-            } else {
-                "integer"
-            };
+            if let Some(message) = small_int_overflow(&left, &right, self.op) {
+                return DataFusionError::Execution(message);
+            }
             DataFusionError::Execution(format!(
-                "[ARITHMETIC_OVERFLOW] {width} overflow. Use '{try_name}' to tolerate overflow \
+                "[ARITHMETIC_OVERFLOW] overflow. Use '{try_name}' to tolerate overflow \
                  and return NULL instead. If necessary set \"spark.sql.ansi.enabled\" to \
                  \"false\" to bypass this error. SQLSTATE: 22003"
             ))
@@ -249,6 +313,40 @@ impl AnalyzerRule for SparkStringArithmeticRule {
         })
         .map(|t| t.data)
     }
+}
+
+/// Without ANSI, a DECIMAL `avg` whose result overflows its type is NULL
+/// instead of an error. (DECIMAL `sum` is handled by [`DecimalSum`].)
+fn lenient_decimal_avg(plan: LogicalPlan) -> Result<LogicalPlan> {
+    plan.transform_up_with_subqueries(|plan| {
+        let schema = merge_schema(&plan.inputs());
+        plan.map_expressions(|expr| {
+            expr.transform_up(|expr| {
+                let Expr::AggregateFunction(aggregate) = &expr else {
+                    return Ok(Transformed::no(expr));
+                };
+                if aggregate.func.name() != "avg" {
+                    return Ok(Transformed::no(expr));
+                }
+                let lenient = datafusion::logical_expr::AggregateUDF::new_from_impl(
+                    crate::spark_avg::SparkAvgFunction::lenient(),
+                );
+                let decimal = aggregate.params.args.first().is_some_and(|arg| {
+                    matches!(
+                        arg.get_type(&schema),
+                        Ok(DataType::Decimal128(..) | DataType::Decimal256(..))
+                    )
+                });
+                if !decimal || *aggregate.func == lenient {
+                    return Ok(Transformed::no(expr));
+                }
+                let mut rewritten = aggregate.clone();
+                rewritten.func = Arc::new(lenient);
+                Ok(Transformed::yes(Expr::AggregateFunction(rewritten)))
+            })
+        })
+    })
+    .map(|transformed| transformed.data)
 }
 
 /// ANSI `sum` over integers: Spark's BIGINT result raises ARITHMETIC_OVERFLOW
@@ -339,7 +437,7 @@ impl CheckedSumAccumulator {
             };
             self.sum = Some(next.ok_or_else(|| {
                 DataFusionError::Execution(
-                    "[ARITHMETIC_OVERFLOW] long overflow. Use 'try_sum' to tolerate overflow and \
+                    "[ARITHMETIC_OVERFLOW] overflow. Use 'try_add' to tolerate overflow and \
                      return NULL instead. If necessary set \"spark.sql.ansi.enabled\" to \"false\" \
                      to bypass this error. SQLSTATE: 22003"
                         .into(),
@@ -685,14 +783,21 @@ impl datafusion::logical_expr::planner::ExprPlanner for StringArithmeticPlanner 
                         return Ok(PlannerResult::Original(expr));
                     }
                 }
-                // ANSI compares a string with an integral value as BIGINT.
-                if !self.ansi.load(std::sync::atomic::Ordering::Relaxed) {
-                    return Ok(PlannerResult::Original(expr));
-                }
                 let (Ok(lt), Ok(rt)) = (expr.left.get_type(schema), expr.right.get_type(schema))
                 else {
                     return Ok(PlannerResult::Original(expr));
                 };
+                if let Some((left, right)) =
+                    string_decimal_comparison(&expr.left, &lt, &expr.right, &rt)
+                {
+                    expr.left = left;
+                    expr.right = right;
+                    return Ok(PlannerResult::Original(expr));
+                }
+                // ANSI compares a string with an integral value as BIGINT.
+                if !self.ansi.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(PlannerResult::Original(expr));
+                }
                 let bigint = |e: Expr| {
                     Expr::Cast(datafusion::logical_expr::Cast::new(
                         Box::new(e),
@@ -849,6 +954,27 @@ impl datafusion::logical_expr::planner::ExprPlanner for StringArithmeticPlanner 
     }
 }
 
+/// Spark compares a STRING with a DECIMAL as DOUBLE, with or without ANSI
+/// (there is no fitting DECIMAL, SPARK-22469).
+fn string_decimal_comparison(
+    left: &Expr,
+    lt: &DataType,
+    right: &Expr,
+    rt: &DataType,
+) -> Option<(Expr, Expr)> {
+    let decimal = |t: &DataType| matches!(t, DataType::Decimal128(..) | DataType::Decimal256(..));
+    if !((is_text(lt) && decimal(rt)) || (is_text(rt) && decimal(lt))) {
+        return None;
+    }
+    let double = |e: &Expr| {
+        Expr::Cast(datafusion::logical_expr::Cast::new(
+            Box::new(e.clone()),
+            DataType::Float64,
+        ))
+    };
+    Some((double(left), double(right)))
+}
+
 /// DataFrame expressions: the operand coercion of [`StringArithmeticPlanner`]
 /// applied to built `BinaryExpr`s, whose types DataFusion would refuse.
 pub(crate) fn coerce_operands(
@@ -878,6 +1004,23 @@ pub(crate) fn coerce_operands(
             Operator::BitwiseAnd => (OpKind::Bitwise, "&"),
             Operator::BitwiseOr => (OpKind::Bitwise, "|"),
             Operator::BitwiseXor => (OpKind::Bitwise, "^"),
+            Operator::Eq
+            | Operator::NotEq
+            | Operator::Lt
+            | Operator::LtEq
+            | Operator::Gt
+            | Operator::GtEq
+            | Operator::IsNotDistinctFrom
+                if string_decimal_comparison(left, &lt, right, &rt).is_some() =>
+            {
+                let (left, right) =
+                    string_decimal_comparison(left, &lt, right, &rt).expect("checked by the guard");
+                return Ok(Transformed::yes(Expr::BinaryExpr(BinaryExpr::new(
+                    Box::new(left),
+                    *op,
+                    Box::new(right),
+                ))));
+            }
             Operator::Eq
             | Operator::NotEq
             | Operator::Lt
@@ -1319,5 +1462,399 @@ impl datafusion::logical_expr::ScalarUDFImpl for IntervalFunction {
         } else {
             ColumnarValue::Array(output)
         })
+    }
+}
+
+/// `sum` over DECIMAL(p, s) as Spark computes it; DataFusion's wraps around
+/// past 38 digits. Without GROUP BY Spark keeps the exact total and checks
+/// it once against DECIMAL(min(38, p + 10), s); with GROUP BY every running
+/// sum must fit (its buffer row holds that type). Overflow is NULL, or
+/// Spark's error under ANSI.
+fn decimal_sum(
+    aggregate: &datafusion::logical_expr::expr::AggregateFunction,
+    schema: &datafusion::common::DFSchema,
+    ansi: bool,
+    grouped: bool,
+) -> Result<Option<Expr>> {
+    let params = &aggregate.params;
+    if aggregate.func.name() != "sum"
+        || params.distinct
+        || params.args.len() != 1
+        || aggregate.func.inner().is::<DecimalSum>()
+        || !matches!(params.args[0].get_type(schema)?, DataType::Decimal128(..))
+    {
+        return Ok(None);
+    }
+    let mut rewritten = aggregate.clone();
+    rewritten.func = Arc::new(datafusion::logical_expr::AggregateUDF::new_from_impl(
+        DecimalSum {
+            ansi,
+            grouped,
+            signature: Signature::any(1, Volatility::Immutable),
+        },
+    ));
+    Ok(Some(Expr::AggregateFunction(rewritten)))
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct DecimalSum {
+    ansi: bool,
+    grouped: bool,
+    signature: Signature,
+}
+
+fn decimal_sum_type(input: &DataType) -> DataType {
+    match input {
+        DataType::Decimal128(precision, scale) => {
+            DataType::Decimal128((precision + 10).min(38), *scale)
+        }
+        other => other.clone(),
+    }
+}
+
+fn decimal_parts(data_type: &DataType) -> (u8, i8) {
+    match data_type {
+        DataType::Decimal128(precision, scale) => (*precision, *scale),
+        _ => (38, 0),
+    }
+}
+
+impl datafusion::logical_expr::AggregateUDFImpl for DecimalSum {
+    fn name(&self) -> &str {
+        "sum"
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn return_type(&self, args: &[DataType]) -> Result<DataType> {
+        Ok(args.first().map_or(DataType::Decimal128(38, 0), decimal_sum_type))
+    }
+    fn accumulator(
+        &self,
+        args: datafusion::logical_expr::function::AccumulatorArgs,
+    ) -> Result<Box<dyn datafusion::logical_expr::Accumulator>> {
+        let (precision, scale) = decimal_parts(args.return_field.data_type());
+        Ok(Box::new(DecimalSumAccumulator {
+            precision,
+            scale,
+            ansi: self.ansi,
+            grouped: self.grouped,
+            sum: None,
+            overflow: false,
+        }))
+    }
+    fn state_fields(
+        &self,
+        args: datafusion::logical_expr::function::StateFieldsArgs,
+    ) -> Result<Vec<datafusion::arrow::datatypes::FieldRef>> {
+        let (_, scale) = decimal_parts(args.return_field.data_type());
+        Ok(vec![
+            Arc::new(datafusion::arrow::datatypes::Field::new(
+                format!("{}[sum]", args.name),
+                DataType::Decimal256(76, scale),
+                true,
+            )),
+            Arc::new(datafusion::arrow::datatypes::Field::new(
+                format!("{}[overflow]", args.name),
+                DataType::Boolean,
+                false,
+            )),
+        ])
+    }
+    fn groups_accumulator_supported(
+        &self,
+        _: datafusion::logical_expr::function::AccumulatorArgs,
+    ) -> bool {
+        self.grouped
+    }
+    fn create_groups_accumulator(
+        &self,
+        args: datafusion::logical_expr::function::AccumulatorArgs,
+    ) -> Result<Box<dyn datafusion::logical_expr::GroupsAccumulator>> {
+        let (precision, scale) = decimal_parts(args.return_field.data_type());
+        Ok(Box::new(DecimalSumGroups {
+            precision,
+            scale,
+            ansi: self.ansi,
+            sums: Vec::new(),
+            seen: Vec::new(),
+            overflow: Vec::new(),
+        }))
+    }
+}
+
+fn grouped_decimal_overflow() -> DataFusionError {
+    DataFusionError::Execution(
+        "[ARITHMETIC_OVERFLOW] Overflow in sum of decimals. Use 'try_sum' to tolerate overflow \
+         and return NULL instead. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to \
+         bypass this error. SQLSTATE: 22003"
+            .into(),
+    )
+}
+
+/// Spark's text of an unscaled decimal: `-12.50` for (-1250, 2).
+fn decimal_text(unscaled: datafusion::arrow::datatypes::i256, scale: i8) -> String {
+    let text = unscaled.to_string();
+    let (sign, digits) = match text.strip_prefix('-') {
+        Some(digits) => ("-", digits),
+        None => ("", text.as_str()),
+    };
+    if scale <= 0 {
+        return format!("{sign}{digits}");
+    }
+    let scale = scale as usize;
+    let digits = format!("{digits:0>width$}", width = scale + 1);
+    let (whole, fraction) = digits.split_at(digits.len() - scale);
+    format!("{sign}{whole}.{fraction}")
+}
+
+fn fits(value: i128, precision: u8) -> bool {
+    value.unsigned_abs() < 10u128.pow(u32::from(precision))
+}
+
+#[derive(Debug)]
+struct DecimalSumAccumulator {
+    precision: u8,
+    scale: i8,
+    ansi: bool,
+    grouped: bool,
+    sum: Option<datafusion::arrow::datatypes::i256>,
+    overflow: bool,
+}
+
+impl DecimalSumAccumulator {
+    fn add(&mut self, value: datafusion::arrow::datatypes::i256) {
+        let sum = self
+            .sum
+            .unwrap_or(datafusion::arrow::datatypes::i256::ZERO)
+            .checked_add(value);
+        match sum {
+            Some(sum) => {
+                self.sum = Some(sum);
+                if self.grouped && !sum.to_i128().is_some_and(|sum| fits(sum, self.precision)) {
+                    self.overflow = true;
+                }
+            }
+            None => self.overflow = true,
+        }
+    }
+}
+
+impl datafusion::logical_expr::Accumulator for DecimalSumAccumulator {
+    fn update_batch(&mut self, values: &[datafusion::arrow::array::ArrayRef]) -> Result<()> {
+        use datafusion::arrow::array::AsArray;
+        let values = values[0].as_primitive::<datafusion::arrow::datatypes::Decimal128Type>();
+        for value in values.iter().flatten() {
+            self.add(datafusion::arrow::datatypes::i256::from_i128(value));
+        }
+        Ok(())
+    }
+    fn merge_batch(&mut self, states: &[datafusion::arrow::array::ArrayRef]) -> Result<()> {
+        use datafusion::arrow::array::{Array, AsArray};
+        let sums = states[0].as_primitive::<datafusion::arrow::datatypes::Decimal256Type>();
+        let overflows = states[1].as_boolean();
+        for row in 0..sums.len() {
+            self.overflow |= overflows.value(row);
+            if sums.is_valid(row) {
+                self.add(sums.value(row));
+            }
+        }
+        Ok(())
+    }
+    fn state(&mut self) -> Result<Vec<datafusion::common::ScalarValue>> {
+        Ok(vec![
+            datafusion::common::ScalarValue::Decimal256(self.sum, 76, self.scale),
+            datafusion::common::ScalarValue::Boolean(Some(self.overflow)),
+        ])
+    }
+    fn evaluate(&mut self) -> Result<datafusion::common::ScalarValue> {
+        let (precision, scale) = (self.precision, self.scale);
+        let Some(sum) = self.sum else {
+            return Ok(datafusion::common::ScalarValue::Decimal128(None, precision, scale));
+        };
+        let value = sum.to_i128().filter(|value| !self.overflow && fits(*value, precision));
+        if value.is_some() || !self.ansi {
+            return Ok(datafusion::common::ScalarValue::Decimal128(value, precision, scale));
+        }
+        if self.grouped || self.overflow {
+            return Err(grouped_decimal_overflow());
+        }
+        Err(DataFusionError::Execution(format!(
+            "[NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION]  {} cannot be represented as \
+             Decimal({precision}, {scale}). If necessary set \"spark.sql.ansi.enabled\" to \
+             \"false\" to bypass this error, and return NULL instead. SQLSTATE: 22003",
+            decimal_text(sum, scale)
+        )))
+    }
+    fn size(&self) -> usize {
+        std::mem::size_of_val(self)
+    }
+}
+
+/// [`DecimalSumAccumulator`] with GROUP BY: per-row checked DECIMAL(38) sums.
+#[derive(Debug)]
+struct DecimalSumGroups {
+    precision: u8,
+    scale: i8,
+    ansi: bool,
+    sums: Vec<i128>,
+    seen: Vec<bool>,
+    overflow: Vec<bool>,
+}
+
+impl DecimalSumGroups {
+    fn resize(&mut self, groups: usize) {
+        self.sums.resize(groups, 0);
+        self.seen.resize(groups, false);
+        self.overflow.resize(groups, false);
+    }
+
+    fn add(&mut self, group: usize, value: Option<i128>) {
+        self.seen[group] = true;
+        match value.and_then(|value| self.sums[group].checked_add(value)) {
+            Some(sum) if fits(sum, self.precision) => self.sums[group] = sum,
+            _ => self.overflow[group] = true,
+        }
+    }
+
+    fn state_arrays(
+        &self,
+        sums: impl Iterator<Item = Option<datafusion::arrow::datatypes::i256>>,
+        overflow: Vec<bool>,
+    ) -> Result<Vec<datafusion::arrow::array::ArrayRef>> {
+        let sums = sums
+            .collect::<datafusion::arrow::array::Decimal256Array>()
+            .with_precision_and_scale(76, self.scale)?;
+        Ok(vec![
+            Arc::new(sums),
+            Arc::new(datafusion::arrow::array::BooleanArray::from(overflow)),
+        ])
+    }
+}
+
+impl datafusion::logical_expr::GroupsAccumulator for DecimalSumGroups {
+    fn update_batch(
+        &mut self,
+        values: &[datafusion::arrow::array::ArrayRef],
+        group_indices: &[usize],
+        opt_filter: Option<&datafusion::arrow::array::BooleanArray>,
+        total_num_groups: usize,
+    ) -> Result<()> {
+        use datafusion::arrow::array::{Array, AsArray};
+        self.resize(total_num_groups);
+        let values = values[0].as_primitive::<datafusion::arrow::datatypes::Decimal128Type>();
+        for (row, &group) in group_indices.iter().enumerate() {
+            if values.is_null(row) || opt_filter.is_some_and(|f| !f.is_valid(row) || !f.value(row))
+            {
+                continue;
+            }
+            self.add(group, Some(values.value(row)));
+        }
+        Ok(())
+    }
+
+    fn merge_batch(
+        &mut self,
+        states: &[datafusion::arrow::array::ArrayRef],
+        group_indices: &[usize],
+        total_num_groups: usize,
+    ) -> Result<()> {
+        use datafusion::arrow::array::{Array, AsArray};
+        self.resize(total_num_groups);
+        let sums = states[0].as_primitive::<datafusion::arrow::datatypes::Decimal256Type>();
+        let overflows = states[1].as_boolean();
+        for (row, &group) in group_indices.iter().enumerate() {
+            if overflows.value(row) {
+                self.seen[group] = true;
+                self.overflow[group] = true;
+            }
+            if sums.is_valid(row) {
+                self.add(group, sums.value(row).to_i128());
+            }
+        }
+        Ok(())
+    }
+
+    fn convert_to_state(
+        &self,
+        values: &[datafusion::arrow::array::ArrayRef],
+        opt_filter: Option<&datafusion::arrow::array::BooleanArray>,
+    ) -> Result<Vec<datafusion::arrow::array::ArrayRef>> {
+        use datafusion::arrow::array::{Array, AsArray};
+        let values = values[0].as_primitive::<datafusion::arrow::datatypes::Decimal128Type>();
+        let sums = (0..values.len()).map(|row| {
+            (values.is_valid(row) && opt_filter.is_none_or(|f| f.is_valid(row) && f.value(row)))
+                .then(|| datafusion::arrow::datatypes::i256::from_i128(values.value(row)))
+        });
+        self.state_arrays(sums, vec![false; values.len()])
+    }
+
+    fn evaluate(
+        &mut self,
+        emit_to: datafusion::logical_expr::EmitTo,
+    ) -> Result<datafusion::arrow::array::ArrayRef> {
+        let sums = emit_to.take_needed(&mut self.sums);
+        let seen = emit_to.take_needed(&mut self.seen);
+        let overflow = emit_to.take_needed(&mut self.overflow);
+        if self.ansi && seen.iter().zip(&overflow).any(|(seen, overflow)| *seen && *overflow) {
+            return Err(grouped_decimal_overflow());
+        }
+        let values = sums
+            .into_iter()
+            .zip(seen)
+            .zip(overflow)
+            .map(|((sum, seen), overflow)| (seen && !overflow).then_some(sum))
+            .collect::<datafusion::arrow::array::Decimal128Array>()
+            .with_precision_and_scale(self.precision, self.scale)?;
+        Ok(Arc::new(values))
+    }
+
+    fn state(
+        &mut self,
+        emit_to: datafusion::logical_expr::EmitTo,
+    ) -> Result<Vec<datafusion::arrow::array::ArrayRef>> {
+        let sums = emit_to.take_needed(&mut self.sums);
+        let seen = emit_to.take_needed(&mut self.seen);
+        let overflow = emit_to.take_needed(&mut self.overflow);
+        let sums = sums
+            .into_iter()
+            .zip(seen)
+            .map(|(sum, seen)| seen.then(|| datafusion::arrow::datatypes::i256::from_i128(sum)));
+        self.state_arrays(sums, overflow)
+    }
+
+    fn size(&self) -> usize {
+        self.sums.capacity() * 16 + self.seen.capacity() * 2 + std::mem::size_of_val(self)
+    }
+}
+
+#[cfg(test)]
+mod decimal_sum_tests {
+    use super::*;
+    use datafusion::arrow::datatypes::i256;
+    use datafusion::logical_expr::Accumulator;
+
+    #[test]
+    fn decimal_sums_overflow_like_spark() {
+        let max = i256::from_i128(10i128.pow(38) - 1);
+        let mut total = DecimalSumAccumulator {
+            precision: 38,
+            scale: 0,
+            ansi: true,
+            grouped: false,
+            sum: None,
+            overflow: false,
+        };
+        total.add(max);
+        total.add(max);
+        let message = total.evaluate().unwrap_err().to_string();
+        assert!(message.contains(" 199999999999999999999999999999999999998 cannot be represented as Decimal(38, 0)"), "{message}");
+        total.add(-max);
+        assert!(total.evaluate().is_ok());
+        total.grouped = true;
+        total.add(max);
+        assert!(total.evaluate().unwrap_err().to_string().contains("Overflow in sum of decimals"));
+        assert_eq!(decimal_text(i256::from_i128(-1250), 2), "-12.50");
+        assert_eq!(decimal_text(i256::from_i128(5), 3), "0.005");
     }
 }

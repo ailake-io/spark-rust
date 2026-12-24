@@ -682,7 +682,22 @@ fn is_unquoted_field_name_part(character: char) -> bool {
         )
 }
 
-fn normalize_non_numeric_numbers(input: &str, enabled: bool) -> String {
+/// Whether `text` is the string [`normalize_non_numeric_numbers`] put in
+/// place of a `NaN`/`Infinity` token.
+pub(crate) fn is_non_numeric_sentinel(text: &str) -> bool {
+    [JSON_NAN_SENTINEL, JSON_POS_INF_SENTINEL, JSON_NEG_INF_SENTINEL].contains(&text)
+}
+
+/// The token a sentinel stands for, for error messages.
+pub(crate) fn non_numeric_token(sentinel: &str) -> &'static str {
+    match sentinel {
+        JSON_NAN_SENTINEL => "NaN",
+        JSON_NEG_INF_SENTINEL => "-Infinity",
+        _ => "Infinity",
+    }
+}
+
+pub(crate) fn normalize_non_numeric_numbers(input: &str, enabled: bool) -> String {
     if !enabled {
         return input.to_owned();
     }

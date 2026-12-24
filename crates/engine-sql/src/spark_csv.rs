@@ -1,6 +1,8 @@
 //! Spark's `from_csv`, `schema_of_csv` and `to_csv` for one CSV record.
 //! Schemas use the same DDL parser as `from_json`; fields must be atomic.
-//! Supported options: `sep`/`delimiter`, `dateFormat`, `timestampFormat`.
+//! Supported options: `sep`/`delimiter`, `dateFormat`, `timestampFormat`,
+//! `preferDate`; other Spark CSV options that change results fail, and keys
+//! Spark does not know (or that do not apply here) are ignored, as in Spark.
 
 use std::sync::Arc;
 
@@ -24,6 +26,7 @@ pub(crate) struct CsvOptions {
     pub(crate) date_format: Option<String>,
     pub(crate) timestamp_format: Option<String>,
     pub(crate) session_timezone: Option<String>,
+    prefer_date: Option<bool>,
 }
 
 impl CsvOptions {
@@ -58,7 +61,15 @@ impl CsvOptions {
                     options.timestamp_format =
                         Some(ToJsonFunction::timestamp_format_to_chrono(value)?)
                 }
-                _ => return exec_err!("{function} option '{key}' is not supported"),
+                "preferdate" => options.prefer_date = Some(value.eq_ignore_ascii_case("true")),
+                "quote" | "escape" | "chartoescapequoteescaping" | "comment"
+                | "ignoreleadingwhitespace" | "ignoretrailingwhitespace" | "nullvalue"
+                | "nanvalue" | "positiveinf" | "negativeinf" | "timestampntzformat"
+                | "enabledatetimeparsingfallback" | "locale" | "emptyvalue"
+                | "unescapedquotehandling" => {
+                    return exec_err!("{function} option '{key}' is not supported");
+                }
+                _ => {}
             }
         }
         Ok(options)
@@ -283,20 +294,230 @@ impl SchemaOfCsv {
     }
 }
 
-/// Spark's CSV type inference for one field (`prefersDecimal` off).
-fn infer_field(text: &str) -> &'static str {
-    let text = text.trim();
-    if text.parse::<i32>().is_ok() {
-        "INT"
-    } else if text.parse::<i64>().is_ok() {
-        "BIGINT"
-    } else if !text.is_empty() && text.parse::<f64>().is_ok() {
-        "DOUBLE"
-    } else if text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("false") {
-        "BOOLEAN"
-    } else {
-        "STRING"
+/// Spark's `CSVInferSchema.inferField` for one field: INT, BIGINT, a
+/// DECIMAL(p, 0) past BIGINT, DOUBLE, DATE (`preferDate`), TIMESTAMP,
+/// BOOLEAN, else STRING; Java's number parsing (no trimming for integers).
+fn infer_field(text: &str, options: &CsvOptions) -> String {
+    if text.is_empty() {
+        return "STRING".into();
     }
+    if text.parse::<i32>().is_ok() {
+        return "INT".into();
+    }
+    if text.parse::<i64>().is_ok() {
+        return "BIGINT".into();
+    }
+    // Java `new BigDecimal` (commas dropped): a whole number of at most 38
+    // digits is a DECIMAL; a fraction or exponent falls through to DOUBLE.
+    if let Some((precision, 0)) = java_big_decimal(&text.replace(',', "")) {
+        if precision <= 38 {
+            return format!("DECIMAL({precision},0)");
+        }
+    }
+    // Spark's default nanValue/positiveInf/negativeInf also count.
+    if java_parses_double(text) || matches!(text, "NaN" | "Inf" | "-Inf") {
+        return "DOUBLE".into();
+    }
+    let is_date = match &options.date_format {
+        Some(format) => chrono::NaiveDate::parse_from_str(text, format).is_ok(),
+        None => strict_iso_date(text),
+    };
+    if options.prefer_date.unwrap_or(true) && is_date {
+        return "DATE".into();
+    }
+    let is_timestamp = match &options.timestamp_format {
+        Some(format) => chrono::NaiveDateTime::parse_from_str(text, format).is_ok(),
+        None => spark_timestamp_string(text),
+    };
+    if is_timestamp {
+        return "TIMESTAMP".into();
+    }
+    if text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("false") {
+        "BOOLEAN".into()
+    } else {
+        "STRING".into()
+    }
+}
+
+/// Java `new BigDecimal(text)`'s (precision, scale), `None` when invalid.
+fn java_big_decimal(text: &str) -> Option<(usize, i64)> {
+    let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let (mantissa, exponent) = match unsigned.find(['e', 'E']) {
+        Some(at) => (&unsigned[..at], unsigned[at + 1..].parse::<i64>().ok()?),
+        None => (unsigned, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+    if (whole.is_empty() && fraction.is_empty()) || !digits(whole) || !digits(fraction) {
+        return None;
+    }
+    let significant = format!("{whole}{fraction}");
+    let precision = significant.trim_start_matches('0').len().max(1);
+    Some((precision, i64::try_from(fraction.len()).ok()? - exponent))
+}
+
+/// Java's `Double.parseDouble` accepts `text` (decimal forms only).
+fn java_parses_double(text: &str) -> bool {
+    let text = text.trim_matches(|c: char| c <= ' ');
+    let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
+    if matches!(unsigned, "NaN" | "Infinity") {
+        return true;
+    }
+    let unsigned = unsigned
+        .strip_suffix(['d', 'D', 'f', 'F'])
+        .unwrap_or(unsigned);
+    let (mantissa, exponent) = match unsigned.find(['e', 'E']) {
+        Some(at) => (&unsigned[..at], Some(&unsigned[at + 1..])),
+        None => (unsigned, None),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+    let exponent_ok = exponent.is_none_or(|exponent| {
+        let exponent = exponent.strip_prefix(['-', '+']).unwrap_or(exponent);
+        !exponent.is_empty() && digits(exponent)
+    });
+    !(whole.is_empty() && fraction.is_empty()) && digits(whole) && digits(fraction) && exponent_ok
+}
+
+/// Spark's default `yyyy-MM-dd` date parsing: exactly that shape, a real date.
+fn strict_iso_date(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && [0, 1, 2, 3, 5, 6, 8, 9].iter().all(|&i| bytes[i].is_ascii_digit())
+        && chrono::NaiveDate::from_ymd_opt(
+            text[..4].parse().unwrap_or(0),
+            text[5..7].parse().unwrap_or(0),
+            text[8..].parse().unwrap_or(0),
+        )
+        .is_some()
+}
+
+/// Whether Spark's `stringToTimestamp` (`DateTimeUtils.parseTimestampString`)
+/// accepts `text`: `[+-]yyyy[-[m]m[-[d]d]][( |T)[h]h:[m]m:[s]s[.f]][zone]`,
+/// a bare `[h]h:[m]m[:[s]s]` or `T`-prefixed time, with valid fields.
+fn spark_timestamp_string(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let trimmed = |b: &u8| *b <= b' ';
+    let start = bytes.iter().position(|b| !trimmed(b)).unwrap_or(bytes.len());
+    let end = bytes.iter().rposition(|b| !trimmed(b)).map_or(start, |at| at + 1);
+    let valid_digits = |segment: usize, digits: usize| {
+        segment == 6
+            || (segment == 0 && (4..=6).contains(&digits))
+            || (segment == 7 && digits <= 2)
+            || (segment != 0 && segment != 6 && segment != 7 && (1..=2).contains(&digits))
+    };
+    let mut segments = [1_i64, 1, 1, 0, 0, 0, 0, 0, 0];
+    let (mut i, mut value, mut digits) = (0_usize, 0_i64, 0_usize);
+    let mut zone: Option<&str> = None;
+    let mut just_time = false;
+    let mut j = start;
+    let signed = j < end && matches!(bytes[j], b'-' | b'+');
+    if signed {
+        j += 1;
+    }
+    macro_rules! close {
+        ($segment:expr) => {{
+            if !valid_digits($segment, digits) {
+                return false;
+            }
+            segments[$segment] = value;
+            value = 0;
+            digits = 0;
+        }};
+    }
+    while j < end {
+        let b = bytes[j];
+        if b.is_ascii_digit() {
+            if i != 6 || digits < 6 {
+                value = value * 10 + i64::from(b - b'0');
+            }
+            digits += 1;
+        } else if j == 0 && b == b'T' {
+            just_time = true;
+            i += 3;
+        } else if i < 2 {
+            if b == b'-' {
+                close!(i);
+                i += 1;
+            } else if i == 0 && b == b':' && !signed {
+                just_time = true;
+                close!(3);
+                i = 4;
+            } else {
+                return false;
+            }
+        } else if i == 2 {
+            if b != b' ' && b != b'T' {
+                return false;
+            }
+            close!(i);
+            i += 1;
+        } else if i == 3 || i == 4 {
+            if b != b':' {
+                return false;
+            }
+            close!(i);
+            i += 1;
+        } else if i == 5 || i == 6 {
+            close!(i);
+            i += 1;
+            if !(b == b'.' && i == 6) {
+                // The rest is the zone.
+                zone = std::str::from_utf8(&bytes[j..end]).ok();
+                j = end - 1;
+                if i == 6 {
+                    i += 1;
+                }
+            }
+        } else if i < segments.len() && (b == b':' || b == b' ') {
+            close!(i);
+            i += 1;
+        } else {
+            return false;
+        }
+        j += 1;
+    }
+    if i >= segments.len() {
+        return false;
+    }
+    close!(i);
+    let _ = (value, digits);
+    let time_ok = segments[3] < 24 && segments[4] < 60 && segments[5] < 60;
+    let date_ok = just_time
+        || chrono::NaiveDate::from_ymd_opt(
+            i32::try_from(segments[0]).unwrap_or(i32::MAX),
+            u32::try_from(segments[1]).unwrap_or(0),
+            u32::try_from(segments[2]).unwrap_or(0),
+        )
+        .is_some();
+    time_ok && date_ok && zone.is_none_or(|zone| valid_zone(zone.trim()))
+}
+
+/// Java's `ZoneId.of` (as Spark's `getZoneId` calls it), approximately: `Z`,
+/// offsets such as `+01`, `+0100`, `+01:00` (optionally after UTC/GMT/UT),
+/// or a region name.
+fn valid_zone(zone: &str) -> bool {
+    let offset = |text: &str| {
+        let Some(unsigned) = text.strip_prefix(['+', '-']) else {
+            return text.is_empty();
+        };
+        let parts: Vec<&str> = unsigned.split(':').collect();
+        let numbers = |part: &&str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        match parts.as_slice() {
+            [hours] if numbers(hours) && hours.len() <= 2 => true,
+            [compact] if numbers(compact) && (compact.len() == 4 || compact.len() == 6) => true,
+            [_, ..] if parts.len() <= 3 => parts.iter().all(|part| numbers(part) && part.len() == 2),
+            _ => false,
+        }
+    };
+    zone == "Z"
+        || offset(zone) && !zone.is_empty()
+        || ["UTC", "GMT", "UT"]
+            .iter()
+            .any(|prefix| zone.strip_prefix(prefix).is_some_and(offset))
+        || zone.parse::<chrono_tz::Tz>().is_ok()
 }
 
 impl ScalarUDFImpl for SchemaOfCsv {
@@ -331,7 +552,7 @@ impl ScalarUDFImpl for SchemaOfCsv {
         let fields = split_record(&text, options.separator())
             .iter()
             .enumerate()
-            .map(|(index, field)| format!("_c{index}: {}", infer_field(field)))
+            .map(|(index, field)| format!("_c{index}: {}", infer_field(field, &options)))
             .collect::<Vec<_>>();
         Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(format!(
             "STRUCT<{}>",
@@ -472,6 +693,47 @@ impl ScalarUDFImpl for ToCsv {
             ScalarValue::try_from_array(&array, 0).map(ColumnarValue::Scalar)
         } else {
             Ok(ColumnarValue::Array(array))
+        }
+    }
+}
+
+#[cfg(test)]
+mod inference_tests {
+    #[test]
+    fn csv_field_types_follow_spark() {
+        let options = super::CsvOptions::default();
+        // Spark 4.3 results.
+        let cases = [
+            ("2020", "INT"),
+            (" 1", "DOUBLE"),
+            ("1d", "DOUBLE"),
+            ("1L", "STRING"),
+            ("1.", "DECIMAL(1,0)"),
+            ("100e0", "DECIMAL(3,0)"),
+            ("1e10", "DOUBLE"),
+            ("9223372036854775808", "DECIMAL(19,0)"),
+            ("999999999999999999999999999999999999999", "DOUBLE"),
+            ("Inf", "DOUBLE"),
+            ("INF", "STRING"),
+            ("2020-01-01", "DATE"),
+            ("2020-02-30", "STRING"),
+            ("2020-1-1", "TIMESTAMP"),
+            ("2020-01", "TIMESTAMP"),
+            ("12:00", "TIMESTAMP"),
+            ("T12:00:00", "TIMESTAMP"),
+            ("+2020-01-01", "TIMESTAMP"),
+            ("2020-01-01T00:00:00Z", "TIMESTAMP"),
+            ("2020-01-01 00:00:00+01:00", "TIMESTAMP"),
+            ("2020-01-01 00:00:00.123456789", "TIMESTAMP"),
+            ("2020-01-01T", "STRING"),
+            ("12:61:00", "STRING"),
+            ("2020-01-01 25:00:00", "STRING"),
+            ("01/01/2020", "STRING"),
+            ("False", "BOOLEAN"),
+            ("null", "STRING"),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(super::infer_field(text, &options), expected, "{text}");
         }
     }
 }

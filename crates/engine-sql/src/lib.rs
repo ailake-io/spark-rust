@@ -90,6 +90,9 @@ mod spark_lateral;
 mod hadoop_codec;
 pub mod spark_input_file;
 mod spark_overflow;
+mod spark_planning_errors;
+mod spark_error_sql;
+pub use spark_error_sql::{spark_runtime_fragment, spark_sql_error, sql_context as spark_sql_context};
 mod spark_protobuf;
 
 pub use spark_ailake::ailake_vector_search;
@@ -132,12 +135,14 @@ mod spark_clock_rewrite;
 mod spark_collation_rewrite;
 mod spark_complex_string;
 mod spark_constants;
+pub use spark_constants::namespace_functions;
 mod spark_corr;
 mod spark_count_min_sketch;
 mod spark_counter_diff_rewrite;
 mod spark_csv;
 mod spark_date_arithmetic;
 mod spark_date_part;
+mod spark_datetime_parse;
 mod spark_decimal_double;
 mod spark_delta;
 mod spark_json_tuple;
@@ -2222,7 +2227,7 @@ impl HigherOrderUDFImpl for SparkTransformKeysFunction {
                 let key = ScalarValue::try_from_array(&transformed, index)?;
                 if key.is_null() {
                     return Err(DataFusionError::Execution(
-                        "[NULL_MAP_KEY] Cannot use null as map key.".into(),
+                        "[NULL_MAP_KEY] Cannot use null as map key. SQLSTATE: 2200E".into(),
                     ));
                 }
                 let value = ScalarValue::try_from_array(&values, index)?;
@@ -2977,6 +2982,14 @@ impl ScalarUDFImpl for TryToTimestampFunction {
                 )));
             }
         }
+        if let Some(result) = spark_datetime_parse::invoke(
+            &args,
+            spark_datetime_parse::Target::Timestamp,
+            true,
+            "try_to_timestamp",
+        ) {
+            return result;
+        }
         let inner = self.current_inner();
         let output_type = args.return_type().clone();
         invoke_rowwise(
@@ -3100,6 +3113,14 @@ impl ScalarUDFImpl for TryToDateFunction {
                     "try_to_date format must be a string, got {format_type}"
                 )));
             }
+        }
+        if let Some(result) = spark_datetime_parse::invoke(
+            &args,
+            spark_datetime_parse::Target::Date,
+            true,
+            "try_to_date",
+        ) {
+            return result;
         }
         let formats_for_year_fix = args.args.get(1).cloned();
         let result = invoke_rowwise(
@@ -3668,6 +3689,14 @@ impl ScalarUDFImpl for SparkToDateFunction {
             }
         }
         let ansi_enabled = args.config_options.execution.enable_ansi_mode;
+        if let Some(result) = spark_datetime_parse::invoke(
+            &args,
+            spark_datetime_parse::Target::Date,
+            !ansi_enabled,
+            "try_to_date",
+        ) {
+            return result;
+        }
         invoke_rowwise(
             args,
             !ansi_enabled,
@@ -3928,6 +3957,14 @@ impl ScalarUDFImpl for SparkToTimestampFunction {
             }
         }
         let ansi_enabled = args.config_options.execution.enable_ansi_mode;
+        if let Some(result) = spark_datetime_parse::invoke(
+            &args,
+            spark_datetime_parse::Target::Timestamp,
+            !ansi_enabled,
+            "try_to_timestamp",
+        ) {
+            return result;
+        }
         let inner = self.current_inner();
         let output_type = args.return_type().clone();
         invoke_rowwise(
@@ -4120,6 +4157,14 @@ impl ScalarUDFImpl for TimestampVariantFunction {
             return Ok(ColumnarValue::Scalar(
                 datafusion::common::ScalarValue::try_from(args.return_type())?,
             ));
+        }
+        if let Some(result) = spark_datetime_parse::invoke(
+            &args,
+            spark_datetime_parse::Target::Timestamp,
+            !args_ansi,
+            "try_to_timestamp",
+        ) {
+            return result;
         }
         let output_type = args.return_type().clone();
         invoke_rowwise(
@@ -6299,6 +6344,16 @@ impl ScalarUDFImpl for UnixTimestampFunction {
             .map(ColumnarValue::data_type)
             .collect::<Vec<_>>();
         self.return_type(&types)?;
+        // Spark: bad text fails under ANSI (CANNOT_PARSE_TIMESTAMP), else NULL.
+        let ansi_enabled = args.config_options.execution.enable_ansi_mode;
+        if let Some(result) = spark_datetime_parse::invoke(
+            &args,
+            spark_datetime_parse::Target::UnixSeconds,
+            !ansi_enabled,
+            "try_to_timestamp",
+        ) {
+            return result;
+        }
         let timezone = args
             .config_options
             .execution
@@ -6308,7 +6363,7 @@ impl ScalarUDFImpl for UnixTimestampFunction {
             .unwrap_or_else(|| "UTC".to_owned());
         invoke_rowwise(
             args,
-            true,
+            !ansi_enabled,
             |_, _| Ok(()),
             move |row_args| {
                 let value = match &row_args.args[0] {
@@ -9866,6 +9921,9 @@ fn format_spark_datetime_with_timezone(
     pattern: &str,
     timezone: Option<&str>,
 ) -> datafusion::common::Result<String> {
+    if let Some(message) = spark_datetime_parse::pattern_error(pattern, false) {
+        return Err(DataFusionError::Execution(message));
+    }
     let mut chrono_compatible = String::with_capacity(pattern.len());
     let chars: Vec<char> = pattern.chars().collect();
     let mut zones = Vec::new();
@@ -10139,12 +10197,8 @@ impl ScalarUDFImpl for RegexpExtractAllFunction {
             let regex = regex_cache.get(pattern_text).ok_or_else(|| {
                 DataFusionError::Internal("compiled regular expression was not cached".into())
             })?;
-            for captures in regex.captures_iter(input.value(row)) {
-                let captures = captures.map_err(|error| {
-                    DataFusionError::Execution(format!(
-                        "[INVALID_REGEXP] Regular expression execution failed: {error}"
-                    ))
-                })?;
+            for captures in crate::spark_regex::captures_iter(regex, input.value(row)) {
+                let captures = captures?;
                 let group =
                     crate::spark_regex::group_index("regexp_extract_all", regex, group_index)?;
                 let value = captures
@@ -10344,6 +10398,7 @@ fn codepoint_position_to_byte(value: &str, position: usize) -> Option<usize> {
 
 fn expand_java_replacement(
     replacement: &str,
+    regex: &fancy_regex::Regex,
     captures: &fancy_regex::Captures<'_>,
 ) -> Result<String> {
     let characters: Vec<char> = replacement.chars().collect();
@@ -10381,12 +10436,15 @@ fn expand_java_replacement(
                     }
                     let name: String = characters[start..cursor].iter().collect();
                     cursor += 1;
-                    let Some(capture) = captures.name(&name) else {
+                    if !regex.capture_names().any(|group| group == Some(name.as_str())) {
                         return Err(DataFusionError::Execution(format!(
                             "No group with name {{{name}}}"
                         )));
-                    };
-                    expanded.push_str(capture.as_str());
+                    }
+                    // A group that did not take part in the match adds nothing.
+                    if let Some(capture) = captures.name(&name) {
+                        expanded.push_str(capture.as_str());
+                    }
                     continue;
                 } else if next.is_ascii_digit() {
                     let mut index = next.to_digit(10).unwrap_or(0) as usize;
@@ -10542,17 +10600,22 @@ impl ScalarUDFImpl for RegexpReplaceFunction {
             let mut last_match = 0;
             let mut replaced = String::with_capacity(value.len());
             replaced.push_str(&value[..byte_position]);
-            for captures in regex.captures_iter(suffix) {
-                let captures = captures.map_err(|error| {
-                    DataFusionError::Execution(format!(
-                        "[INVALID_REGEXP] Regular expression execution failed: {error}"
-                    ))
-                })?;
+            for captures in crate::spark_regex::captures_iter(regex, suffix) {
+                let captures = captures?;
                 let matched = captures.get(0).ok_or_else(|| {
                     DataFusionError::Internal("regex captures omitted full match".into())
                 })?;
                 replaced.push_str(&suffix[last_match..matched.start()]);
-                replaced.push_str(&expand_java_replacement(replacement.value(row), &captures)?);
+                // Spark reports any bad replacement (Java's `appendReplacement`
+                // errors) as INVALID_REGEXP_REPLACE.
+                let expanded = expand_java_replacement(replacement.value(row), regex, &captures)
+                    .map_err(|_| {
+                        DataFusionError::Execution(format!(
+                            "[INVALID_REGEXP_REPLACE] Could not perform regexp_replace for source = \"{value}\", pattern = \"{pattern_text}\", replacement = \"{}\" and position = {position}. SQLSTATE: 22023",
+                            replacement.value(row)
+                        ))
+                    })?;
+                replaced.push_str(&expanded);
                 last_match = matched.end();
             }
             replaced.push_str(&suffix[last_match..]);
@@ -10848,12 +10911,8 @@ impl ScalarUDFImpl for RegexpCountFunction {
                 DataFusionError::Internal("compiled regular expression was not cached".into())
             })?;
             let mut count = 0_i32;
-            for matched in regex.find_iter(input.value(row)) {
-                matched.map_err(|error| {
-                    DataFusionError::Execution(format!(
-                        "[INVALID_REGEXP] Regular expression execution failed: {error}"
-                    ))
-                })?;
+            for matched in crate::spark_regex::captures_iter(regex, input.value(row)) {
+                matched?;
                 count = count.checked_add(1).ok_or_else(|| {
                     DataFusionError::Execution("regexp_count result exceeds INT range".into())
                 })?;
@@ -10939,8 +10998,9 @@ impl ScalarUDFImpl for RegexpSubstrFunction {
                     "[INVALID_REGEXP] Regular expression execution failed: {error}"
                 ))
             })? {
-                Some(found) => output.append_value(found.as_str()),
-                None => output.append_null(),
+                // Spark's `nullif(regexp_extract(str, regexp, 0), '')`.
+                Some(found) if !found.as_str().is_empty() => output.append_value(found.as_str()),
+                _ => output.append_null(),
             }
         }
         let output = std::sync::Arc::new(output.finish()) as datafusion::arrow::array::ArrayRef;
@@ -11630,9 +11690,14 @@ pub fn jvm_date_string(epoch_seconds: i64) -> String {
 
 pub fn user_error_message(error: &DataFusionError) -> String {
     let mut error = error;
+    let mut diagnostic = None;
     loop {
         error = match error {
-            DataFusionError::Context(_, inner) | DataFusionError::Diagnostic(_, inner) => inner,
+            DataFusionError::Context(_, inner) => inner,
+            DataFusionError::Diagnostic(found, inner) => {
+                diagnostic = diagnostic.or(Some(found.as_ref()));
+                inner
+            }
             _ => break,
         };
     }
@@ -11662,7 +11727,13 @@ pub fn user_error_message(error: &DataFusionError) -> String {
     if text.starts_with('[') {
         return text;
     }
+    if let Some(spark) = spark_planning_errors::spark_planning_error(&text, diagnostic) {
+        return spark;
+    }
     // DataFusion's `map` constructor.
+    if text.ends_with("map key cannot be null") {
+        return "[NULL_MAP_KEY] Cannot use null as map key. SQLSTATE: 2200E".to_owned();
+    }
     if let Some(key) = text.strip_prefix("map key must be unique, duplicate key found: ") {
         return user_error_message(&crate::map_from_arrays::duplicate_map_key(key));
     }
@@ -11714,8 +11785,15 @@ pub fn user_error_message(error: &DataFusionError) -> String {
                     Some(format!(" (line {line}, pos {})", column.saturating_sub(1)))
                 })
                 .unwrap_or_default();
+            // ANTLR's hint for a token after a whole statement (the Connect
+            // layer keeps it for a last token only).
+            let hint = if text.contains("Expected: end of statement, found: ") {
+                format!(": extra input '{token}'")
+            } else {
+                String::new()
+            };
             return format!(
-                "[PARSE_SYNTAX_ERROR] Syntax error at or near '{token}'. SQLSTATE: 42601{at}"
+                "[PARSE_SYNTAX_ERROR] Syntax error at or near '{token}'{hint}. SQLSTATE: 42601{at}"
             );
         }
         return format!("[PARSE_SYNTAX_ERROR] Syntax error: {text}. SQLSTATE: 42601");
@@ -11874,6 +11952,10 @@ pub fn user_error_message(error: &DataFusionError) -> String {
             // Arrow names the target type after the value: show Spark's name.
             let target = between(&text, &format!("{prefix}{value}' to value of "), " type")
                 .and_then(|arrow| {
+                    if let Some(args) = arrow.strip_prefix("Decimal128(") {
+                        let args = args.strip_suffix(')')?.replace(' ', "");
+                        return Some(format!("DECIMAL({args})"));
+                    }
                     Some(match arrow.as_str() {
                         "Int8" => "TINYINT",
                         "Int16" => "SMALLINT",
@@ -11885,7 +11967,8 @@ pub fn user_error_message(error: &DataFusionError) -> String {
                         "Date32" => "DATE",
                         time if time.starts_with("Time64(") => "TIME(6)",
                         _ => return None,
-                    })
+                    }
+                    .to_owned())
                 })
                 .map(|name| format!(" to \"{name}\""))
                 .unwrap_or_default();
@@ -12728,7 +12811,8 @@ impl ScalarUDFImpl for SparkMapFunction {
         &self.signature
     }
 
-    /// The constructed map itself is never NULL.
+    /// The constructed map itself is never NULL; its values may be NULL
+    /// when a value argument may (Spark's `valueContainsNull`).
     fn return_field_from_args(
         &self,
         args: ReturnFieldArgs,
@@ -12884,7 +12968,7 @@ impl ScalarUDFImpl for SparkMapFunction {
                 let key = ScalarValue::try_from_array(&pair[0], row)?;
                 if key.is_null() {
                     return Err(DataFusionError::Execution(
-                        "[NULL_MAP_KEY] Cannot use null as map key.".into(),
+                        "[NULL_MAP_KEY] Cannot use null as map key. SQLSTATE: 2200E".into(),
                     ));
                 }
                 let value = ScalarValue::try_from_array(&pair[1], row)?;
@@ -12916,7 +13000,10 @@ impl ScalarUDFImpl for SparkMapFunction {
             None,
             *ordered,
         )?;
-        Ok(ColumnarValue::Array(std::sync::Arc::new(result)))
+        spark_nullability::conform(
+            ColumnarValue::Array(std::sync::Arc::new(result)),
+            args.return_field.data_type(),
+        )
     }
 }
 
@@ -13432,6 +13519,18 @@ impl AggregateUDFImpl for SparkGroupingIdFunction {
 
     fn return_type(&self, _argument_types: &[DataType]) -> Result<DataType> {
         Ok(DataType::Int64)
+    }
+
+    // Spark's grouping_id is never NULL.
+    fn return_field(
+        &self,
+        _arg_fields: &[datafusion::arrow::datatypes::FieldRef],
+    ) -> Result<datafusion::arrow::datatypes::FieldRef> {
+        Ok(Arc::new(datafusion::arrow::datatypes::Field::new(
+            self.name(),
+            DataType::Int64,
+            false,
+        )))
     }
 
     fn coerce_types(&self, argument_types: &[DataType]) -> Result<Vec<DataType>> {
@@ -18560,6 +18659,8 @@ impl NativeSession {
         );
         context.deregister_udaf("try_avg");
         context.register_udaf(AggregateUDF::new_from_impl(try_avg::TryAvgFunction::new()));
+        context.deregister_udaf("try_sum");
+        context.register_udaf(AggregateUDF::new_from_impl(try_avg::TrySumFunction::new()));
         context.register_udaf(central_moment::skewness());
         context.register_udaf(central_moment::kurtosis());
         context.register_udaf(max_min_by::max_by());
@@ -21548,6 +21649,7 @@ impl NativeSession {
         let query = normalized.as_deref().unwrap_or(query);
         spark_nondeterministic::check_sql(query)?;
         sql_generator::check_generators(query)?;
+        window_rank_types::check_sql(query)?;
         self.sql_normalized_with_lateral(query).await
     }
 
@@ -21756,11 +21858,14 @@ impl NativeSession {
                 return Box::pin(self.sql_normalized(&rewritten)).await;
             }
         }
+        // `exists(array, lambda)` first: the parser reads `EXISTS (` as a
+        // subquery, which would leave the whole query unnamed.
+        let exists = exists_lambda_rewrite::rewrite_exists_lambda(query);
+        let query = exists.as_deref().unwrap_or(query);
         // Spark's output names, from the query as written.
         let named = spark_names::name_select_items(query);
-        let query = named.as_deref().unwrap_or(query);
-        let query =
-            exists_lambda_rewrite::rewrite_exists_lambda(query).unwrap_or_else(|| query.into());
+        let query = named.as_deref().unwrap_or(query).to_string();
+        let query = like::rewrite_like_quantifiers(&query).unwrap_or(query);
         let query = empty_map_rewrite::rewrite_empty_map_calls(&query).unwrap_or(query);
         let query = array_position_rewrite::rewrite_array_position_calls(&query).unwrap_or(query);
         let query = spark_clock_rewrite::rewrite_clock_aliases(&query).unwrap_or(query);
@@ -21815,6 +21920,7 @@ impl NativeSession {
         let query = spark_collation_rewrite::rewrite_collation_calls(&query).unwrap_or(query);
         let query = spark_counter_diff_rewrite::rewrite_counter_diff(&query).unwrap_or(query);
         let query = spark_values_rewrite::rewrite_bare_values(&query).unwrap_or(query);
+        let query = spark_values_rewrite::name_inline_columns(&query).unwrap_or(query);
         let query = spark_variant_rewrite::rewrite_variant_explode_args(&query).unwrap_or(query);
         let query = spark_variant_rewrite::rewrite_variant_casts(&query).unwrap_or(query);
         let query = spark_call_args::rewrite_call_args(&query).unwrap_or(query);
@@ -23718,6 +23824,25 @@ pub fn spark_escape_path_name(value: &str) -> String {
         }
     }
     out
+}
+
+/// `map_type` with its value field's nullability set.
+fn map_with_value_nullability(map_type: DataType, nullable: bool) -> DataType {
+    let DataType::Map(entries, sorted) = &map_type else {
+        return map_type;
+    };
+    let DataType::Struct(kv) = entries.data_type() else {
+        return map_type;
+    };
+    if kv.len() != 2 || kv[1].is_nullable() == nullable {
+        return map_type;
+    }
+    let kv = vec![
+        Arc::clone(&kv[0]),
+        Arc::new(kv[1].as_ref().clone().with_nullable(nullable)),
+    ];
+    let entries = entries.as_ref().clone().with_data_type(DataType::Struct(kv.into()));
+    DataType::Map(Arc::new(entries), *sorted)
 }
 
 /// Spark's `DataType.asNullable` applied to a field.

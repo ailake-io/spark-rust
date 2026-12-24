@@ -1,4 +1,5 @@
-//! Spark's `corr(x, y)`, `regr_r2`, `regr_sxx`, `regr_syy` and `regr_sxy` with Catalyst's
+//! Spark's `corr(x, y)`, `regr_r2`, `regr_sxx`, `regr_syy`, `regr_sxy`, `regr_slope` and
+//! `regr_intercept` with Catalyst's
 //! `PearsonCorrelation` update/merge, so results match Spark to the last
 //! digit. Rows with a NULL in either argument are skipped; zero variance
 //! yields NULL (Spark's default `nullOnDivideByZero`), and `regr_r2` is 1
@@ -21,11 +22,13 @@ struct SparkPearson {
     signature: Signature,
 }
 
-pub(crate) fn regr_sums() -> [AggregateUDF; 3] {
+pub(crate) fn regr_sums() -> [AggregateUDF; 5] {
     [
         pearson("regr_sxx"),
         pearson("regr_syy"),
         pearson("regr_sxy"),
+        pearson("regr_slope"),
+        pearson("regr_intercept"),
     ]
 }
 
@@ -178,10 +181,21 @@ impl Accumulator for PearsonAccumulator {
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        let [n, _, _, ck, x_mk, y_mk, x_m2, y_m2] = self.state;
+        let [n, x_avg, y_avg, ck, x_mk, y_mk, x_m2, y_m2] = self.state;
         // regr_*(y, x): the first argument is y.
         let value = if n == 0.0 {
             None
+        } else if self.name == "regr_slope" || self.name == "regr_intercept" {
+            // Spark's RegrSlope/RegrIntercept: ck / m2(x) with no division
+            // by n, and the intercept avg(y) - slope * avg(x).
+            (y_m2 != 0.0).then(|| {
+                let slope = ck / y_m2;
+                if self.name == "regr_slope" {
+                    slope
+                } else {
+                    x_avg - slope * y_avg
+                }
+            })
         } else if self.name == "regr_sxx" {
             Some(y_m2)
         } else if self.name == "regr_syy" {

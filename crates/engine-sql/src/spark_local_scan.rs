@@ -116,7 +116,11 @@ fn wrap(plan: LogicalPlan, split: bool) -> Result<Transformed<LogicalPlan>> {
     }
     // Spark's partial aggregates run per slice; the final merge reads
     // them in slice order (`spark_ordered_merge`), whatever is above.
-    if matches!(plan, LogicalPlan::Aggregate(_)) {
+    // (`SELECT DISTINCT` is an aggregate once optimized.)
+    if matches!(
+        plan,
+        LogicalPlan::Aggregate(_) | LogicalPlan::Distinct(datafusion::logical_expr::Distinct::All(_))
+    ) {
         return plan.map_children(|child| wrap(child, true));
     }
     let keeps = split
