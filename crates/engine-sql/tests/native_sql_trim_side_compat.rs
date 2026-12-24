@@ -14,6 +14,12 @@ async fn trim_side_from_matches_spark() {
         ("trim(BOTH 'SL' FROM 'SSparkSQLS')", "parkSQ"),
         ("trim(LEADING 'SL' FROM 'SSparkSQLS')", "parkSQLS"),
         ("trim(TRAILING 'SL' FROM 'SSparkSQLS')", "SSparkSQ"),
+        // Two-argument calls take the trim characters first.
+        ("trim('x', 'xxhixx')", "hi"),
+        ("ltrim('x', 'xxhixx')", "hixx"),
+        ("rtrim('x', 'xxhixx')", "xxhi"),
+        ("ltrim('xxhixx', 'x')", ""),
+        ("btrim('xxhixx', 'x')", "hi"),
     ];
     let select = cases
         .iter()

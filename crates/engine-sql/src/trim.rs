@@ -48,6 +48,59 @@ impl ScalarUDFImpl for TrimFunction {
     }
 
     fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        match types {
+            [set, source] if self.trim_set_first() => {
+                self.output_type(&[source.clone(), set.clone()])
+            }
+            _ => self.output_type(types),
+        }
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<Arc<Field>> {
+        let types = args
+            .arg_fields
+            .iter()
+            .map(|f| f.data_type().clone())
+            .collect::<Vec<_>>();
+        let source = args.arg_fields.first().ok_or_else(|| {
+            DataFusionError::Plan(format!("{} expects one or two strings", self.name))
+        })?;
+        Ok(Arc::new(Field::new(
+            self.name,
+            self.return_type(&types)?,
+            source.is_nullable()
+                || source.data_type() == &DataType::Null
+                || args.arg_fields.get(1).is_some_and(|field| {
+                    field.is_nullable() || field.data_type() == &DataType::Null
+                }),
+        )))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        match args.args.as_slice() {
+            [source] => self.invoke_values(source, None, args.number_rows),
+            [trim_set, source] if self.trim_set_first() => {
+                self.invoke_values(source, Some(trim_set), args.number_rows)
+            }
+            [source, trim_set] => self.invoke_values(source, Some(trim_set), args.number_rows),
+            _ => Err(DataFusionError::Execution(format!(
+                "{} expects one or two strings",
+                self.name
+            ))),
+        }
+    }
+}
+
+impl TrimFunction {
+    /// Spark's `trim`/`ltrim`/`rtrim` take `(trimStr, srcStr)` (as the
+    /// `TRIM(... FROM ...)` syntax and PySpark pass them); `btrim` takes
+    /// `(str, trimStr)`.
+    fn trim_set_first(&self) -> bool {
+        self.name != "btrim"
+    }
+
+    /// The output type for `types` in (source, optional trim set) order.
+    fn output_type(&self, types: &[DataType]) -> Result<DataType> {
         if !(types.len() == 1 || types.len() == 2) {
             return Err(DataFusionError::Plan(format!(
                 "{} expects one or two strings",
@@ -82,46 +135,12 @@ impl ScalarUDFImpl for TrimFunction {
         }
     }
 
-    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<Arc<Field>> {
-        let types = args
-            .arg_fields
-            .iter()
-            .map(|f| f.data_type().clone())
-            .collect::<Vec<_>>();
-        let source = args.arg_fields.first().ok_or_else(|| {
-            DataFusionError::Plan(format!("{} expects one or two strings", self.name))
-        })?;
-        Ok(Arc::new(Field::new(
-            self.name,
-            self.return_type(&types)?,
-            source.is_nullable()
-                || source.data_type() == &DataType::Null
-                || args.arg_fields.get(1).is_some_and(|field| {
-                    field.is_nullable() || field.data_type() == &DataType::Null
-                }),
-        )))
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        match args.args.as_slice() {
-            [source] => self.invoke_values(source, None, args.number_rows),
-            [source, trim_set] => self.invoke_values(source, Some(trim_set), args.number_rows),
-            _ => Err(DataFusionError::Execution(format!(
-                "{} expects one or two strings",
-                self.name
-            ))),
-        }
-    }
-}
-
-impl TrimFunction {
     fn invoke_values(
         &self,
         a: &ColumnarValue,
         b: Option<&ColumnarValue>,
         rows: usize,
     ) -> Result<ColumnarValue> {
-        // Spark's function API orders arguments as (source, optional trim set).
         let (source, set) = (a, b);
         let source_type = source.data_type();
         let set_type = set.map(ColumnarValue::data_type);
@@ -129,7 +148,7 @@ impl TrimFunction {
             Some(data_type) => vec![source_type.clone(), data_type.clone()],
             None => vec![source_type.clone()],
         };
-        let output_type = self.return_type(&types)?;
+        let output_type = self.output_type(&types)?;
         let src = source.clone().into_array(rows)?;
         let mut set_array = set.map(|v| v.clone().into_array(rows)).transpose()?;
         if source_type == DataType::Null || set_type == Some(DataType::Null) {

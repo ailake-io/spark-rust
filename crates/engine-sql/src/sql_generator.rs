@@ -570,8 +570,31 @@ fn calls_generator(expression: &Expr) -> bool {
     find.1
 }
 
+/// Columns a generator outputs, when the query text fixes them (`given`:
+/// the alias count, for a `posexplode` of unknown input).
+fn generator_columns(generator: &Expr, select: &Select, given: usize) -> Option<usize> {
+    let known = crate::spark_call_args::named_generator_fields(generator)
+        .or_else(|| crate::spark_call_args::default_generator_names(generator));
+    if let Some(names) = known {
+        return Some(names.len());
+    }
+    let Expr::Function(function) = generator else {
+        return None;
+    };
+    let is_map = is_map_source(sole_plain_argument(function)?, select, &HashMap::new());
+    match function.name.to_string().to_ascii_lowercase().as_str() {
+        "explode" | "explode_outer" => is_map.then_some(2),
+        "posexplode" | "posexplode_outer" if is_map => Some(3),
+        // ponytail: an input of unknown type counts as an ARRAY (2 columns);
+        // for a MAP table column Spark reports 3.
+        "posexplode" | "posexplode_outer" => (!(2..=3).contains(&given)).then_some(2),
+        _ => None,
+    }
+}
+
 /// Spark's `UNSUPPORTED_GENERATOR` errors: a generator nested in a SELECT
-/// expression, or one in WHERE.
+/// expression, or one in WHERE; `UDTF_ALIAS_NUMBER_MISMATCH` for a wrong
+/// `AS (..)` alias count.
 pub(crate) fn check_generators(sql: &str) -> datafusion::common::Result<()> {
     let lower = sql.to_ascii_lowercase();
     if !GENERATORS.iter().any(|name| lower.contains(name)) {
@@ -601,6 +624,41 @@ pub(crate) fn check_generators(sql: &str) -> datafusion::common::Result<()> {
                     return ControlFlow::Break(());
                 }
             }
+            let aliased = select
+                .projection
+                .iter()
+                .filter_map(|item| match item {
+                    SelectItem::ExprWithAlias { expr, alias } => {
+                        Some((expr, std::slice::from_ref(alias)))
+                    }
+                    SelectItem::ExprWithAliases { expr, aliases } => {
+                        Some((expr, aliases.as_slice()))
+                    }
+                    _ => None,
+                })
+                .chain(
+                    select
+                        .lateral_views
+                        .iter()
+                        .filter(|view| !view.lateral_col_alias.is_empty())
+                        .map(|view| (&view.lateral_view, view.lateral_col_alias.as_slice())),
+                );
+            for (generator, aliases) in aliased {
+                let Some(expected) = generator_columns(generator, &*select, aliases.len()) else {
+                    continue;
+                };
+                if expected != aliases.len() {
+                    let given = aliases
+                        .iter()
+                        .map(|alias| alias.value.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    self.0 = Some(format!(
+                        "[UDTF_ALIAS_NUMBER_MISMATCH] The number of aliases supplied in the AS clause does not match the number of columns output by the UDTF.\nExpected {expected} aliases, but got {given}.\nPlease ensure that the number of aliases provided matches the number of columns output by the UDTF. SQLSTATE: 42802"
+                    ));
+                    return ControlFlow::Break(());
+                }
+            }
             if let Some(condition) = select.selection.as_ref().filter(|c| calls_generator(c)) {
                 let text = crate::spark_names::spark_name(condition)
                     .unwrap_or_else(|| condition.to_string());
@@ -617,5 +675,33 @@ pub(crate) fn check_generators(sql: &str) -> datafusion::common::Result<()> {
     match check.0 {
         Some(message) => Err(datafusion::common::DataFusionError::Plan(message)),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod alias_count_tests {
+    use super::check_generators;
+
+    #[test]
+    fn udtf_alias_count_follows_spark() {
+        let error = |sql: &str| check_generators(sql).err().map(|e| e.to_string());
+        let posexplode = error("SELECT posexplode(array(1)) AS a").unwrap();
+        assert!(posexplode.contains("[UDTF_ALIAS_NUMBER_MISMATCH]"), "{posexplode}");
+        assert!(posexplode.contains("Expected 2 aliases, but got a."), "{posexplode}");
+        let view = error("SELECT * FROM t LATERAL VIEW explode(array(1)) v AS a, b").unwrap();
+        assert!(view.contains("Expected 1 aliases, but got a,b."), "{view}");
+        let map = error("SELECT explode(map(1, 2)) AS k").unwrap();
+        assert!(map.contains("Expected 2 aliases, but got k."), "{map}");
+        let stack = error("SELECT stack(2, 1, 2, 3, 4) AS (a, b, c)").unwrap();
+        assert!(stack.contains("Expected 2 aliases, but got a,b,c."), "{stack}");
+        for ok in [
+            "SELECT stack(1, 1) AS a",
+            "SELECT posexplode(array(1)) AS (p, v)",
+            "SELECT posexplode(m) AS (p, k, v) FROM t",
+            "SELECT inline(array(struct(1))) AS a",
+            "SELECT explode(x) AS (k, v) FROM t",
+        ] {
+            assert!(check_generators(ok).is_ok(), "{ok}");
+        }
     }
 }

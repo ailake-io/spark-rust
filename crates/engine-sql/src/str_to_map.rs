@@ -1,5 +1,6 @@
 //! Spark SQL `str_to_map` with regex delimiters and Spark duplicate-key policy.
 
+use crate::spark_regex::java_pattern;
 use datafusion::arrow::array::{
     Array, ArrayRef, MapBuilder, MapFieldNames, StringArray, StringBuilder,
 };
@@ -124,12 +125,12 @@ impl ScalarUDFImpl for StrToMapFunction {
                 continue;
             }
 
-            let pair_regex = Regex::new(pair_pattern).map_err(|error| {
+            let pair_regex = Regex::new(&java_pattern(pair_pattern)).map_err(|error| {
                 DataFusionError::Execution(format!(
                     "invalid pair delimiter regex {pair_pattern:?}: {error}"
                 ))
             })?;
-            let kv_regex = Regex::new(kv_pattern).map_err(|error| {
+            let kv_regex = Regex::new(&java_pattern(kv_pattern)).map_err(|error| {
                 DataFusionError::Execution(format!(
                     "invalid key/value delimiter regex {kv_pattern:?}: {error}"
                 ))
@@ -156,9 +157,7 @@ impl ScalarUDFImpl for StrToMapFunction {
                     }
                 } else {
                     if !seen.insert(key.clone()) {
-                        return Err(DataFusionError::Execution(format!(
-                            "[DUPLICATED_MAP_KEY] Duplicate map key '{key}' was found."
-                        )));
+                        return Err(crate::map_from_arrays::duplicate_map_key(&key));
                     }
                     pairs.push((key, value));
                 }
@@ -204,6 +203,19 @@ fn string_array(array: &ArrayRef) -> Result<&StringArray> {
 pub(crate) fn regex_split(input: &str, regex: &Regex, limit: i32) -> Result<Vec<String>> {
     if input.is_empty() {
         return Ok(vec![String::new()]);
+    }
+    // Spark's UTF8String.split: an empty pattern splits into characters
+    // (the last part takes the rest), with no trailing empty string.
+    if regex.as_str().is_empty() {
+        let count = input.chars().count();
+        let parts = match usize::try_from(limit) {
+            Ok(limit) if limit > 0 && limit < count => limit,
+            _ => count,
+        };
+        let mut split: Vec<String> = input.chars().take(parts - 1).map(String::from).collect();
+        let used = split.iter().map(String::len).sum::<usize>();
+        split.push(input[used..].to_owned());
+        return Ok(split);
     }
     let mut parts = Vec::new();
     let mut start = 0;

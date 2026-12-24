@@ -130,9 +130,7 @@ impl ScalarUDFImpl for MapFromEntriesFunction {
                     .position(|previous| super::map_key_values_equal(previous, &key))
                 {
                     if !last_value_wins {
-                        return Err(DataFusionError::Execution(format!(
-                            "[DUPLICATED_MAP_KEY] Duplicate map key {key} was found."
-                        )));
+                        return Err(crate::map_from_arrays::duplicate_map_key(&key));
                     }
                     row_value_indices[existing] = index;
                 } else {

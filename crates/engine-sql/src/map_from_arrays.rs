@@ -14,6 +14,13 @@ use datafusion::logical_expr::{
 };
 use std::sync::Arc;
 
+/// Spark's DUPLICATED_MAP_KEY error (map keys deduplicated as EXCEPTION).
+pub(crate) fn duplicate_map_key(key: impl std::fmt::Display) -> DataFusionError {
+    DataFusionError::Execution(format!(
+        "[DUPLICATED_MAP_KEY] Duplicate map key {key} was found, please check the input data.\nIf you want to remove the duplicated keys, you can set \"spark.sql.mapKeyDedupPolicy\" to \"LAST_WIN\" so that the key inserted at last takes precedence. SQLSTATE: 23505"
+    ))
+}
+
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(crate) struct MapFromArraysFunction {
     signature: Signature,
@@ -132,9 +139,7 @@ impl ScalarUDFImpl for MapFromArraysFunction {
                     .position(|previous| super::map_key_values_equal(previous, &key))
                 {
                     if !last_value_wins {
-                        return Err(DataFusionError::Execution(format!(
-                            "[DUPLICATED_MAP_KEY] Duplicate map key {key} was found."
-                        )));
+                        return Err(duplicate_map_key(&key));
                     }
                     row_value_indices[existing] = value_index;
                 } else {

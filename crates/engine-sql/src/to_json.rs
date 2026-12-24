@@ -5,7 +5,12 @@
 
 use datafusion::arrow::array::{Array, ArrayRef, MapArray, StringArray, StringBuilder};
 use datafusion::arrow::datatypes::{DataType, Field};
-use datafusion::arrow::json::writer::{EncoderOptions, make_encoder};
+use datafusion::arrow::array::AsArray;
+use datafusion::arrow::datatypes::{FieldRef, Float32Type, Float64Type};
+use datafusion::arrow::error::ArrowError;
+use datafusion::arrow::json::writer::{
+    Encoder, EncoderFactory, EncoderOptions, NullableEncoder, make_encoder,
+};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
@@ -802,4 +807,55 @@ fn spark_timestamp_defaults(options: EncoderOptions, data_type: &DataType) -> En
     options
         .with_timestamp_format("%Y-%m-%dT%H:%M:%S%.3f".to_string())
         .with_timestamp_tz_format(zoned.to_string())
+        .with_encoder_factory(Arc::new(JacksonLeaves))
+}
+
+/// Jackson's spelling of the leaves arrow-json writes otherwise: doubles and
+/// floats as Java's `toString` (`1.0E30`; NaN and infinities quoted), binary
+/// as a base64 string.
+#[derive(Debug)]
+struct JacksonLeaves;
+
+impl EncoderFactory for JacksonLeaves {
+    fn make_default_encoder<'a>(
+        &self,
+        _field: &'a FieldRef,
+        array: &'a dyn Array,
+        _options: &'a EncoderOptions,
+    ) -> std::result::Result<Option<NullableEncoder<'a>>, ArrowError> {
+        Ok(matches!(
+            array.data_type(),
+            DataType::Float64 | DataType::Float32 | DataType::Binary | DataType::LargeBinary
+        )
+        .then(|| NullableEncoder::new(Box::new(JacksonLeaf(array)), array.nulls().cloned())))
+    }
+}
+
+struct JacksonLeaf<'a>(&'a dyn Array);
+
+impl Encoder for JacksonLeaf<'_> {
+    fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
+        use base64::Engine as _;
+        let encode64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let array = self.0;
+        let (text, quoted) = match array.data_type() {
+            DataType::Float64 => {
+                let value = array.as_primitive::<Float64Type>().value(idx);
+                (crate::spark_complex_string::java_double_string(value), !value.is_finite())
+            }
+            DataType::Float32 => {
+                let value = array.as_primitive::<Float32Type>().value(idx);
+                (crate::spark_complex_string::java_float_string(value), !value.is_finite())
+            }
+            DataType::Binary => (encode64(array.as_binary::<i32>().value(idx)), true),
+            _ => (encode64(array.as_binary::<i64>().value(idx)), true),
+        };
+        if quoted {
+            out.push(b'"');
+        }
+        out.extend_from_slice(text.as_bytes());
+        if quoted {
+            out.push(b'"');
+        }
+    }
 }

@@ -73,6 +73,8 @@ mod space;
 mod spark_aes;
 mod spark_ailake;
 mod spark_avro;
+mod spark_initcap;
+mod spark_regex;
 mod spark_extract_value;
 mod lambda_reindex;
 mod case_idents;
@@ -2226,9 +2228,7 @@ impl HigherOrderUDFImpl for SparkTransformKeysFunction {
                     .position(|candidate| map_key_values_equal(candidate, &key))
                 {
                     if !last_value_wins {
-                        return Err(DataFusionError::Execution(format!(
-                            "[DUPLICATED_MAP_KEY] Duplicate map key {key} was found."
-                        )));
+                        return Err(crate::map_from_arrays::duplicate_map_key(&key));
                     }
                     output_values[row_start + existing] = value;
                 } else {
@@ -6392,10 +6392,10 @@ impl ScalarUDFImpl for ConvertTimezoneFunction {
             | DataType::Utf8
             | DataType::LargeUtf8
             | DataType::Utf8View => true,
-            // Spark's input is TIMESTAMP_NTZ. A timezone-bearing Arrow
-            // timestamp represents LTZ and must not be silently reinterpreted
-            // as a wall-clock timestamp.
-            DataType::Timestamp(_, timezone) => timezone.is_none(),
+            // Spark's input is TIMESTAMP_NTZ: an LTZ value is implicitly cast
+            // to its wall clock in the session time zone (as
+            // `scalar_to_local_datetime` does).
+            DataType::Timestamp(_, _) => true,
             _ => false,
         };
         if !is_string(target_zone)
@@ -10127,37 +10127,25 @@ impl ScalarUDFImpl for RegexpExtractAllFunction {
                 output.append(false);
                 continue;
             }
-            let group_index = usize::try_from(indices.value(row)).map_err(|_| {
-                DataFusionError::Execution(
-                    "[INVALID_PARAMETER_VALUE.REGEX_GROUP_INDEX] Regex group index must be non-negative".into(),
-                )
-            })?;
+            let group_index = indices.value(row);
             let pattern_text = pattern.value(row);
             if !regex_cache.contains_key(pattern_text) {
-                let regex = fancy_regex::Regex::new(pattern_text).map_err(|error| {
-                    DataFusionError::Execution(format!(
-                        "[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` is invalid: {pattern_text:?}. SQLSTATE: 22023 ({error})"
-                    ))
-                })?;
+                let regex = crate::spark_regex::compile("regexp_extract_all", pattern_text)?;
                 regex_cache.insert(pattern_text.to_owned(), regex);
             }
             let regex = regex_cache.get(pattern_text).ok_or_else(|| {
                 DataFusionError::Internal("compiled regular expression was not cached".into())
             })?;
-            if group_index >= regex.captures_len() {
-                return Err(DataFusionError::Execution(format!(
-                    "[INVALID_PARAMETER_VALUE.REGEX_GROUP_INDEX] Regex group index {group_index} exceeds the number of groups {}",
-                    regex.captures_len() - 1
-                )));
-            }
             for captures in regex.captures_iter(input.value(row)) {
                 let captures = captures.map_err(|error| {
                     DataFusionError::Execution(format!(
                         "[INVALID_REGEXP] Regular expression execution failed: {error}"
                     ))
                 })?;
+                let group =
+                    crate::spark_regex::group_index("regexp_extract_all", regex, group_index)?;
                 let value = captures
-                    .get(group_index)
+                    .get(group)
                     .map(|matched| matched.as_str())
                     .unwrap_or("");
                 output.values().append_value(value);
@@ -10258,38 +10246,28 @@ impl ScalarUDFImpl for RegexpExtractFunction {
                 output.append_null();
                 continue;
             }
-            let group_index = usize::try_from(indices.value(row)).map_err(|_| {
-                DataFusionError::Execution(
-                    "[INVALID_PARAMETER_VALUE.REGEX_GROUP_INDEX] Regex group index must be non-negative".into(),
-                )
-            })?;
+            let group_index = indices.value(row);
             let pattern_text = pattern.value(row);
             if !regex_cache.contains_key(pattern_text) {
-                let regex = fancy_regex::Regex::new(pattern_text).map_err(|error| {
-                    DataFusionError::Execution(format!(
-                        "[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` is invalid: {pattern_text:?}. SQLSTATE: 22023 ({error})"
-                    ))
-                })?;
+                let regex = crate::spark_regex::compile("regexp_extract", pattern_text)?;
                 regex_cache.insert(pattern_text.to_owned(), regex);
             }
             let regex = regex_cache.get(pattern_text).ok_or_else(|| {
                 DataFusionError::Internal("compiled regular expression was not cached".into())
             })?;
-            if group_index >= regex.captures_len() {
-                return Err(DataFusionError::Execution(format!(
-                    "[INVALID_PARAMETER_VALUE.REGEX_GROUP_INDEX] Regex group index {group_index} exceeds the number of groups {}",
-                    regex.captures_len() - 1
-                )));
-            }
             let matched = regex.captures(input.value(row)).map_err(|error| {
                 DataFusionError::Execution(format!(
                     "[INVALID_REGEXP] Regular expression execution failed: {error}"
                 ))
             })?;
-            let extracted = matched
-                .and_then(|captures| captures.get(group_index))
-                .map(|capture| capture.as_str())
-                .unwrap_or("");
+            let extracted = match matched {
+                Some(captures) => {
+                    let group =
+                        crate::spark_regex::group_index("regexp_extract", regex, group_index)?;
+                    captures.get(group).map(|capture| capture.as_str()).unwrap_or("")
+                }
+                None => "",
+            };
             output.append_value(extracted);
         }
         let output = std::sync::Arc::new(output.finish()) as datafusion::arrow::array::ArrayRef;
@@ -10546,11 +10524,7 @@ impl ScalarUDFImpl for RegexpReplaceFunction {
             }
             let pattern_text = pattern.value(row);
             if !regex_cache.contains_key(pattern_text) {
-                let regex = fancy_regex::Regex::new(pattern_text).map_err(|error| {
-                    DataFusionError::Execution(format!(
-                        "[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` is invalid: {pattern_text:?}. SQLSTATE: 22023 ({error})"
-                    ))
-                })?;
+                let regex = crate::spark_regex::compile("regexp_replace", pattern_text)?;
                 regex_cache.insert(pattern_text.to_owned(), regex);
             }
             let regex = regex_cache.get(pattern_text).ok_or_else(|| {
@@ -10662,29 +10636,14 @@ impl ScalarUDFImpl for RegexpInstrFunction {
                 output.append_null();
                 continue;
             }
-            let group_index = usize::try_from(indices.value(row)).map_err(|_| {
-                DataFusionError::Execution(
-                    "[INVALID_PARAMETER_VALUE.REGEX_GROUP_INDEX] Regex group index must be non-negative".into(),
-                )
-            })?;
             let pattern_text = pattern.value(row);
             if !regex_cache.contains_key(pattern_text) {
-                let regex = fancy_regex::Regex::new(pattern_text).map_err(|error| {
-                    DataFusionError::Execution(format!(
-                        "[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` is invalid: {pattern_text:?}. SQLSTATE: 22023 ({error})"
-                    ))
-                })?;
+                let regex = crate::spark_regex::compile("regexp_instr", pattern_text)?;
                 regex_cache.insert(pattern_text.to_owned(), regex);
             }
             let regex = regex_cache.get(pattern_text).ok_or_else(|| {
                 DataFusionError::Internal("compiled regular expression was not cached".into())
             })?;
-            if group_index >= regex.captures_len() {
-                return Err(DataFusionError::Execution(format!(
-                    "[INVALID_PARAMETER_VALUE.REGEX_GROUP_INDEX] Regex group index {group_index} exceeds the number of groups {}",
-                    regex.captures_len() - 1
-                )));
-            }
             let matched = regex
                 .captures(input.value(row))
                 .map_err(|error| {
@@ -10692,7 +10651,8 @@ impl ScalarUDFImpl for RegexpInstrFunction {
                         "[INVALID_REGEXP] Regular expression execution failed: {error}"
                     ))
                 })?
-                .and_then(|captures| captures.get(group_index));
+                // Spark 4.3 reports the whole match whatever the group index.
+                .and_then(|captures| captures.get(0));
             let position = matched
                 .map(|capture| {
                     let prefix = &input.value(row)[..capture.start()];
@@ -10788,11 +10748,7 @@ impl ScalarUDFImpl for RegexpLikeFunction {
             }
             let pattern_text = pattern.value(row);
             if !regex_cache.contains_key(pattern_text) {
-                let regex = fancy_regex::Regex::new(pattern_text).map_err(|error| {
-                    DataFusionError::Execution(format!(
-                        "[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` is invalid: {pattern_text:?}. SQLSTATE: 22023 ({error})"
-                    ))
-                })?;
+                let regex = crate::spark_regex::compile("rlike", pattern_text)?;
                 regex_cache.insert(pattern_text.to_owned(), regex);
             }
             let regex = regex_cache.get(pattern_text).ok_or_else(|| {
@@ -10882,11 +10838,7 @@ impl ScalarUDFImpl for RegexpCountFunction {
             }
             let pattern_text = pattern.value(row);
             if !regex_cache.contains_key(pattern_text) {
-                let regex = fancy_regex::Regex::new(pattern_text).map_err(|error| {
-                    DataFusionError::Execution(format!(
-                        "[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` is invalid: {pattern_text:?}. SQLSTATE: 22023 ({error})"
-                    ))
-                })?;
+                let regex = crate::spark_regex::compile("regexp_extract_all", pattern_text)?;
                 regex_cache.insert(pattern_text.to_owned(), regex);
             }
             let regex = regex_cache.get(pattern_text).ok_or_else(|| {
@@ -10978,11 +10930,7 @@ impl ScalarUDFImpl for RegexpSubstrFunction {
                 output.append_null();
                 continue;
             }
-            let regex = fancy_regex::Regex::new(pattern.value(row)).map_err(|error| {
-                DataFusionError::Execution(format!(
-                    "[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` is invalid: {:?}. SQLSTATE: 22023 ({error})", pattern.value(row)
-                ))
-            })?;
+            let regex = crate::spark_regex::compile("regexp_extract", pattern.value(row))?;
             match regex.find(input.value(row)).map_err(|error| {
                 DataFusionError::Execution(format!(
                     "[INVALID_REGEXP] Regular expression execution failed: {error}"
@@ -11709,6 +11657,14 @@ pub fn user_error_message(error: &DataFusionError) -> String {
     };
     if text.starts_with('[') {
         return text;
+    }
+    // DataFusion's `map` constructor.
+    if let Some(key) = text.strip_prefix("map key must be unique, duplicate key found: ") {
+        return user_error_message(&crate::map_from_arrays::duplicate_map_key(key));
+    }
+    // datafusion-spark's `slice`.
+    if text == "Start index must not be zero" {
+        return "[INVALID_PARAMETER_VALUE.START] The value of parameter(s) `start` in `slice` is invalid: Expects a positive or a negative value for `start`, but got 0. SQLSTATE: 22023".to_owned();
     }
     // Arrow's negation of the minimum integer, Spark's `UnaryMinus` overflow.
     if text.contains("Overflow happened on: - ") {
@@ -12634,9 +12590,7 @@ impl ScalarUDFImpl for MapConcatFunction {
                         .position(|candidate| map_key_values_equal(candidate, &key));
                     if let Some(existing) = existing {
                         if !last_value_wins {
-                            return Err(DataFusionError::Execution(format!(
-                                "[DUPLICATED_MAP_KEY] Duplicate map key {key} was found."
-                            )));
+                            return Err(crate::map_from_arrays::duplicate_map_key(&key));
                         }
                         output_values[row_start + existing] = value;
                     } else {
@@ -12813,9 +12767,7 @@ impl ScalarUDFImpl for SparkMapFunction {
                     .position(|candidate| map_key_values_equal(candidate, &key));
                 if let Some(existing) = existing {
                     if !last_value_wins {
-                        return Err(DataFusionError::Execution(format!(
-                            "[DUPLICATED_MAP_KEY] Duplicate map key {key} was found."
-                        )));
+                        return Err(crate::map_from_arrays::duplicate_map_key(&key));
                     }
                     output_values[row_start + existing] = value;
                 } else {
@@ -14283,7 +14235,7 @@ impl ScalarUDFImpl for SparkSequenceFunction {
             if step_value == 0 {
                 if start_value != stop_value {
                     return Err(DataFusionError::Execution(format!(
-                        "Illegal sequence boundaries: {start_value} to {stop_value} by {step_value}"
+                        "[_JVM_EXCEPTION:java.lang.IllegalArgumentException] requirement failed: Illegal sequence boundaries: {start_value} to {stop_value} by {step_value}"
                     )));
                 }
                 values.push(sequence_scalar(start_value, &item_type)?);
@@ -14297,7 +14249,7 @@ impl ScalarUDFImpl for SparkSequenceFunction {
                 || (start_value > stop_value && step_value > 0)
             {
                 return Err(DataFusionError::Execution(format!(
-                    "Illegal sequence boundaries: {start_value} to {stop_value} by {step_value}"
+                    "[_JVM_EXCEPTION:java.lang.IllegalArgumentException] requirement failed: Illegal sequence boundaries: {start_value} to {stop_value} by {step_value}"
                 )));
             }
 
@@ -16210,8 +16162,9 @@ impl ScalarUDFImpl for SparkArrayInsertFunction {
                     output.try_extend_nulls(*trailing_nulls)?;
                     output.try_extend(1, row, row + 1)?;
                 } else {
-                    output.try_extend_nulls(*leading_nulls)?;
+                    // Before the start, Spark puts the item first: [item, nulls…, array].
                     output.try_extend(1, row, row + 1)?;
+                    output.try_extend_nulls(*leading_nulls)?;
                     output.try_extend(0, start + before, end)?;
                 }
             }
@@ -18899,6 +18852,9 @@ impl NativeSession {
         context.register_udf(ScalarUDF::new_from_impl(
             spark_misc::CollationFunction::new(),
         ));
+        for name in ["chr", "char"] {
+            context.register_udf(ScalarUDF::new_from_impl(spark_misc::SparkChr::new(name)));
+        }
         context.register_udf(ScalarUDF::new_from_impl(
             spark_reflect::SparkReflectFunction::reflect(),
         ));
@@ -19449,6 +19405,9 @@ impl NativeSession {
         }
         context.deregister_udf("space");
         context.register_udf(ScalarUDF::new_from_impl(space::SpaceFunction::new()));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_initcap::InitcapFunction::new(),
+        ));
         context.deregister_udf("find_in_set");
         context.register_udf(ScalarUDF::new_from_impl(
             find_in_set::FindInSetFunction::new(),

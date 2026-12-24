@@ -1,5 +1,6 @@
 //! Spark SQL `split(str, regex[, limit])` using the engine's shared regex split core.
 
+use crate::spark_regex::java_pattern;
 use datafusion::arrow::array::{Array, ArrayRef, ListBuilder, StringArray, StringBuilder};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field};
@@ -123,7 +124,7 @@ impl ScalarUDFImpl for SplitFunction {
             }
             let pattern_text = pattern.value(row);
             if !regex_cache.contains_key(pattern_text) {
-                let regex = fancy_regex::Regex::new(pattern_text).map_err(|error| {
+                let regex = fancy_regex::Regex::new(&java_pattern(pattern_text)).map_err(|error| {
                     DataFusionError::Execution(format!(
                         "[INVALID_REGEXP] Invalid regular expression: {error}"
                     ))

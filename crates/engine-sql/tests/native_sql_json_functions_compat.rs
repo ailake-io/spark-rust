@@ -10,7 +10,7 @@ async fn get_json_object_supports_nested_paths_arrays_and_wildcards() {
                 get_json_object('{\"a\":\"b\"}', '$.a') AS simple, \
                 get_json_object('[{\"a\":\"b\"},{\"a\":\"c\"}]', '$[0].a') AS indexed, \
                 get_json_object('[{\"a\":\"b\"},{\"a\":\"c\"}]', '$[*].a') AS wildcard, \
-                get_json_object('{\"a.b\":{\"c\":1}}', '$[\"a.b\"].c') AS quoted_key",
+                get_json_object('{\"a.b\":{\"c\":1}}', '$[''a.b''].c') AS quoted_key",
         )
         .await
         .expect("get_json_object path query should plan")
@@ -41,6 +41,7 @@ async fn get_json_object_returns_null_for_invalid_or_missing_inputs() {
             "SELECT \
                 get_json_object('{\"a\":1}', '$.missing') AS missing, \
                 get_json_object('{\"a\":1}', 'a') AS invalid_path, \
+                get_json_object('{\"a\":1}', '$[\"a\"]') AS double_quoted_key, \
                 get_json_object('{\"a\":', '$.a') AS invalid_json, \
                 get_json_object(CAST(NULL AS STRING), '$.a') AS null_json, \
                 get_json_object('{\"a\":1}', CAST(NULL AS STRING)) AS null_path",
@@ -165,7 +166,9 @@ async fn json_functions_evaluate_column_inputs_row_by_row() {
         .await
         .expect("column JSON query should execute");
 
-    let batch = &batches[0];
+    // Rows may come in several batches.
+    let batch = &datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches)
+        .expect("batches share a schema");
     let extracted = batch
         .column(0)
         .as_any()

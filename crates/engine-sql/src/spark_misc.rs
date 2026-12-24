@@ -1,6 +1,7 @@
 //! Spark miscellaneous scalar functions with no file-source state in the
 //! local engine: `input_file_name`, `input_file_block_length`,
-//! `input_file_block_start`, `monotonically_increasing_id` and `collation`.
+//! `input_file_block_start`, `monotonically_increasing_id`, `collation` and
+//! `chr`/`char`.
 //!
 //! ponytail: without a scan source Spark reports an empty file name and
 //! -1 block boundaries; the local SQL layer does not track which file a
@@ -12,7 +13,7 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, Int64Builder, StringBuilder};
+use datafusion::arrow::array::{Array, ArrayRef, Int64Builder};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{Result, ScalarValue};
 use datafusion::logical_expr::{
@@ -141,22 +142,90 @@ impl ScalarUDFImpl for CollationFunction {
         Ok(DataType::Utf8)
     }
 
+    // Spark folds `collation(x)` to the name of x's type collation: a
+    // constant, also for NULL values.
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let values = ColumnarValue::values_to_arrays(&args.args)?;
-        let input = &values[0];
-        let mut builder = StringBuilder::new();
-        for row in 0..input.len() {
-            if input.is_null(row) {
-                builder.append_null();
-            } else {
-                builder.append_value("SYSTEM.BUILTIN.UTF8_BINARY");
-            }
+        let name = ScalarValue::Utf8(Some("SYSTEM.BUILTIN.UTF8_BINARY".into()));
+        match &args.args[0] {
+            ColumnarValue::Scalar(_) => Ok(ColumnarValue::Scalar(name)),
+            ColumnarValue::Array(_) => name.to_array_of_size(args.number_rows).map(ColumnarValue::Array),
         }
-        let array: ArrayRef = Arc::new(builder.finish());
-        if matches!(args.args[0], ColumnarValue::Scalar(_)) {
-            ScalarValue::try_from_array(&array, 0).map(ColumnarValue::Scalar)
+    }
+}
+
+/// Spark's `chr`/`char`: the character of code point `n mod 256`, '' for a
+/// negative `n`; numeric and STRING inputs are cast to BIGINT.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SparkChr {
+    name: &'static str,
+    signature: Signature,
+}
+
+impl SparkChr {
+    pub(crate) fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            signature: Signature::user_defined(Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for SparkChr {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        match arg_types {
+            [data_type]
+                if data_type.is_numeric()
+                    || matches!(
+                        data_type,
+                        DataType::Null | DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                    ) =>
+            {
+                Ok(vec![DataType::Int64])
+            }
+            [data_type] => datafusion::common::plan_err!(
+                "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{}\" due to data type mismatch: The first parameter requires the \"BIGINT\" type, however it has the type \"{data_type}\". SQLSTATE: 42K09",
+                self.name
+            ),
+            _ => datafusion::common::plan_err!(
+                "[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `{}` requires 1 parameters but the actual number is {}. Please, refer to 'https://spark.apache.org/docs/latest/sql-ref-functions.html' for a fix. SQLSTATE: 42605",
+                self.name,
+                arg_types.len()
+            ),
+        }
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Utf8)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        use datafusion::arrow::array::{Int64Array, StringArray};
+        let scalar = matches!(args.args[0], ColumnarValue::Scalar(_));
+        let input = args.args[0].to_array(args.number_rows)?;
+        let input = input
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| datafusion::common::DataFusionError::Internal("chr expects BIGINT".into()))?;
+        // `char::from(u8)` is the Latin-1 code point, Spark's `(char) (n & 0xFF)`.
+        let output: StringArray = input
+            .iter()
+            .map(|value| {
+                value.map(|n| if n < 0 { String::new() } else { char::from(n as u8).to_string() })
+            })
+            .collect();
+        let output: ArrayRef = Arc::new(output);
+        if scalar {
+            ScalarValue::try_from_array(&output, 0).map(ColumnarValue::Scalar)
         } else {
-            Ok(ColumnarValue::Array(array))
+            Ok(ColumnarValue::Array(output))
         }
     }
 }

@@ -15,7 +15,7 @@ use datafusion::logical_expr::{
 };
 use sqlparser::ast::{
     DataType as SqlDataType, ExactNumberInfo, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArgumentList, FunctionArguments, Ident, ObjectName, TrimWhereField, TypedString,
+    FunctionArgumentList, FunctionArguments, Ident, ObjectName, TypedString,
     UnaryOperator, Value,
 };
 use sqlparser::dialect::{Dialect, Precedence, SparkSqlDialect};
@@ -183,39 +183,63 @@ fn unqualified_interval(text: String) -> Expr {
     })
 }
 
-/// Spark's `TRIM(BOTH|LEADING|TRAILING FROM str)`: the side without trim
-/// characters, which sqlparser rejects because it expects them before `FROM`.
-fn trim_without_characters(parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
-    let [name, open, side, from] = parser.peek_tokens_ref::<4>();
-    let is_keyword = |token: &Token, keyword: Keyword| matches!(token, Token::Word(word) if word.keyword == keyword && word.quote_style.is_none());
-    if !is_keyword(&name.token, Keyword::TRIM)
+/// Spark's `TRIM(...)` forms as calls in Spark's argument order, where the
+/// trim characters come first: `TRIM([side] [chars] FROM str)` and
+/// `TRIM(chars, str)` become `trim`/`ltrim`/`rtrim`(chars, str) (or (str)
+/// without characters). `TRIM(str)` stays sqlparser's `Expr::Trim`.
+fn spark_trim(parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
+    let [name, open, side, after_side] = parser.peek_tokens_ref::<4>();
+    if !matches!(&name.token, Token::Word(word) if word.keyword == Keyword::TRIM && word.quote_style.is_none())
         || open.token != Token::LParen
-        || !is_keyword(&from.token, Keyword::FROM)
     {
         return None;
     }
-    let trim_where = match &side.token {
-        Token::Word(word) if word.keyword == Keyword::BOTH => TrimWhereField::Both,
-        Token::Word(word) if word.keyword == Keyword::LEADING => TrimWhereField::Leading,
-        Token::Word(word) if word.keyword == Keyword::TRAILING => TrimWhereField::Trailing,
-        _ => return None,
+    // A side keyword followed by `)` or `,` is a column of that name.
+    let side = match &side.token {
+        Token::Word(word)
+            if word.quote_style.is_none()
+                && !matches!(after_side.token, Token::RParen | Token::Comma) =>
+        {
+            match word.keyword {
+                Keyword::BOTH => Some("trim"),
+                Keyword::LEADING => Some("ltrim"),
+                Keyword::TRAILING => Some("rtrim"),
+                _ => None,
+            }
+        }
+        _ => None,
     };
-    for _ in 0..4 {
+    parser.next_token();
+    parser.next_token();
+    if side.is_some() {
         parser.next_token();
     }
-    Some(parser.parse_expr().and_then(|expr| {
+    let mut parse = || -> Result<Expr, ParserError> {
+        if let Some(function) = side.filter(|_| parser.parse_keyword(Keyword::FROM)) {
+            let source = parser.parse_expr()?;
+            parser.expect_token(&Token::RParen)?;
+            return Ok(call(function, vec![source]));
+        }
+        let first = parser.parse_expr()?;
+        if parser.parse_keyword(Keyword::FROM)
+            || (side.is_none() && parser.consume_token(&Token::Comma))
+        {
+            let source = parser.parse_expr()?;
+            parser.expect_token(&Token::RParen)?;
+            return Ok(call(side.unwrap_or("trim"), vec![first, source]));
+        }
+        if side.is_some() {
+            return parser.expected("FROM", parser.peek_token());
+        }
         parser.expect_token(&Token::RParen)?;
         Ok(Expr::Trim {
-            trim_where: Some(trim_where),
-            // Spark trims spaces; spelling them out keeps the SQL text
-            // valid when rewrites print and re-parse it.
-            trim_what: Some(Box::new(Expr::Value(
-                Value::SingleQuotedString(" ".into()).with_empty_span(),
-            ))),
-            expr: Box::new(expr),
+            expr: Box::new(first),
+            trim_where: None,
+            trim_what: None,
             trim_characters: None,
         })
-    }))
+    };
+    Some(parse())
 }
 
 /// Spark's `X '...'` type constructor: like `X'...'` but with whitespace
@@ -374,7 +398,7 @@ impl Dialect for SparkDialect {
         if let Some(literal) = timestamp_type_constructor(parser) {
             return Some(Ok(literal));
         }
-        if let Some(trim) = trim_without_characters(parser) {
+        if let Some(trim) = spark_trim(parser) {
             return Some(trim);
         }
         // Spark types exponent literals (`1.0E308`) as DOUBLE, while

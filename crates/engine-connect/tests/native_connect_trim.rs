@@ -87,11 +87,12 @@ async fn connect_trim_family_resolves_native_udfs_with_nulls_and_custom_sets() {
             "custom_both",
         ),
         alias(
-            function("ltrim", vec![attribute("leading"), string_literal("x")]),
+            // PySpark sends (trim characters, column), Spark's order.
+            function("ltrim", vec![string_literal("x"), attribute("leading")]),
             "custom_leading",
         ),
         alias(
-            function("rtrim", vec![attribute("trailing"), string_literal("xy")]),
+            function("rtrim", vec![string_literal("xy"), attribute("trailing")]),
             "custom_trailing",
         ),
         alias(

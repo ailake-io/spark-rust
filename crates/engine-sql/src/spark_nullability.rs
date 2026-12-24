@@ -58,7 +58,7 @@ const FUNCTIONS: &[(&str, Rule)] = &[
     ("startswith", Rule::Strict),
     ("endswith", Rule::Strict),
     ("contains", Rule::Strict),
-    ("collation", Rule::Strict),
+    ("collation", Rule::Never),
     ("right", Rule::Always),
     ("encode", Rule::Always),
     ("decode", Rule::Charset),

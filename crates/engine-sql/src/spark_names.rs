@@ -546,16 +546,29 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
             negated,
             expr,
             pattern,
-            escape_char: None,
+            escape_char,
             any: false,
         } => {
-            let inner = format!("{} LIKE {}", spark_name(expr)?, spark_name(pattern)?);
-            if *negated {
-                format!("NOT {inner}")
-            } else {
-                inner
+            let mut inner = format!("{} LIKE {}", spark_name(expr)?, spark_name(pattern)?);
+            // Spark names a non-default escape: `a LIKE p ESCAPE '/'`.
+            if let Some(escape) = escape_char {
+                let escape = spark_name(escape)?;
+                if escape != "\\" {
+                    inner.push_str(&format!(" ESCAPE '{escape}'"));
+                }
             }
+            negate(inner, *negated)
         }
+        Expr::ILike {
+            negated,
+            expr,
+            pattern,
+            any: false,
+            ..
+        } => negate(
+            format!("ilike({}, {})", spark_name(expr)?, spark_name(pattern)?),
+            *negated,
+        ),
         Expr::RLike {
             negated,
             expr,
@@ -1120,6 +1133,18 @@ fn function_call(name: &str, mut args: Vec<String>, distinct: bool) -> Option<St
             args.extend(defaults[given..].iter().map(|d| d.to_string()));
         }
         ("like", 2) => return Some(format!("{} LIKE {}", args[0], args[1])),
+        ("lpad" | "rpad", 2) => args.push(" ".into()),
+        // Spark leaves the ignoreNulls flag out of the name.
+        ("first" | "last" | "first_value" | "last_value" | "any_value", 2) => args.truncate(1),
+        // trim(chars, str): Spark shows the TRIM(... FROM ...) syntax.
+        ("trim" | "ltrim" | "rtrim", 2) => {
+            let side = match name {
+                "trim" => "BOTH",
+                "ltrim" => "LEADING",
+                _ => "TRAILING",
+            };
+            return Some(format!("TRIM({side} {} FROM {})", args[0], args[1]));
+        }
         ("positive", 1) => return Some(format!("(+ {})", args[0])),
         // log(x) is the natural log: Spark shows it as LOG(E(), x).
         ("log", 1) => return Some(format!("LOG(E(), {})", args[0])),
@@ -1160,7 +1185,9 @@ fn function_call(name: &str, mut args: Vec<String>, distinct: bool) -> Option<St
         "percent_rank" => "PERCENT_RANK",
         "cume_dist" => "CUME_DIST",
         "rlike" | "regexp" | "regexp_like" => {
-            return (args.len() == 2).then(|| format!("RLIKE({}, {})", args[0], args[1]));
+            return (args.len() == 2).then(|| {
+                format!("{}({}, {})", name.to_ascii_uppercase(), args[0], args[1])
+            });
         }
         "if" | "iff" => return (args.len() == 3).then(|| format!("(IF({}))", args.join(", "))),
         // Spark folds these to other expressions with names of their own.

@@ -67,7 +67,8 @@ async fn array_insert_matches_spark_positive_negative_padding_and_null_rules() {
     );
     assert_eq!(
         values(arrays[5], 0),
-        [None, Some(9), Some(1), Some(2), Some(3), Some(4)]
+        // Spark 4.3: the item first, then the padding.
+        [Some(9), None, Some(1), Some(2), Some(3), Some(4)]
     );
     assert!(arrays[6].is_null(0));
     assert!(arrays[7].is_null(0));

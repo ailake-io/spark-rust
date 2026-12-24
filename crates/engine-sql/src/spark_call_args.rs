@@ -527,55 +527,32 @@ fn expand_named_generators(select: &mut Select) -> bool {
 fn named_generator_items(item: &SelectItem) -> Option<Vec<SelectItem>> {
     let (expression, aliases) = match item {
         SelectItem::UnnamedExpr(expression) => (expression, Vec::new()),
+        SelectItem::ExprWithAlias { expr, alias } => (expr, vec![alias.clone()]),
         SelectItem::ExprWithAliases { expr, aliases } => (expr, aliases.clone()),
         _ => return None,
     };
+    let fields = named_generator_fields(expression)?;
     let Expr::Function(function) = expression else {
         return None;
     };
-    let FunctionArguments::List(list) = &function.args else {
-        return None;
-    };
-    let args = list
-        .args
-        .iter()
-        .map(|arg| match arg {
-            FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(expr.clone()),
-            _ => None,
-        })
-        .collect::<Option<Vec<_>>>()?;
     let name = function.name.to_string().to_ascii_lowercase();
-    // (row source, field names)
-    let (source, fields): (Expr, Vec<String>) = match name.as_str() {
-        "stack" => {
-            let Some(Expr::Value(value)) = args.first() else {
+    let source = match name.as_str() {
+        "stack" => crate::spark_dialect::call("unnest", vec![expression.clone()]),
+        "json_tuple" => expression.clone(),
+        _ => {
+            let FunctionArguments::List(list) = &function.args else {
                 return None;
             };
-            let Value::Number(rows, _) = &value.value else {
+            let [FunctionArg::Unnamed(FunctionArgExpr::Expr(value))] = list.args.as_slice() else {
                 return None;
             };
-            let rows: usize = rows.parse().ok().filter(|rows| *rows > 0)?;
-            let columns = (args.len() - 1).div_ceil(rows);
-            let fields = (0..columns).map(|i| format!("col{i}")).collect();
-            (
-                crate::spark_dialect::call("unnest", vec![expression.clone()]),
-                fields,
-            )
-        }
-        "json_tuple" if args.len() >= 2 => (
-            expression.clone(),
-            (0..args.len() - 1).map(|i| format!("c{i}")).collect(),
-        ),
-        "inline" | "inline_outer" if args.len() == 1 => {
-            let fields = literal_struct_fields(&args[0])?;
             let value = if name == "inline_outer" {
-                outer_rows(&args[0])
+                outer_rows(value)
             } else {
-                args[0].clone()
+                value.clone()
             };
-            (crate::spark_dialect::call("unnest", vec![value]), fields)
+            crate::spark_dialect::call("unnest", vec![value])
         }
-        _ => return None,
     };
     if !aliases.is_empty() && aliases.len() != fields.len() {
         return None;
@@ -596,10 +573,59 @@ fn named_generator_items(item: &SelectItem) -> Option<Vec<SelectItem>> {
                 alias: aliases
                     .get(index)
                     .cloned()
-                    .unwrap_or_else(|| Ident::new(field.clone())),
+                    .unwrap_or_else(|| field_ident(field.clone())),
             })
             .collect(),
     )
+}
+
+/// A field name from the query text as an alias: bare when a plain name
+/// (unquoted names fold case as before), quoted otherwise, never bare SQL.
+fn field_ident(name: String) -> Ident {
+    let plain = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if plain {
+        Ident::new(name)
+    } else {
+        Ident::with_quote('`', name)
+    }
+}
+
+/// Output columns of `stack` (`col0..`), `json_tuple` (`c0..`) and `inline`
+/// over literal structs (the fields), when the query text fixes them.
+pub(crate) fn named_generator_fields(expression: &Expr) -> Option<Vec<String>> {
+    let Expr::Function(function) = expression else {
+        return None;
+    };
+    let FunctionArguments::List(list) = &function.args else {
+        return None;
+    };
+    let args = list
+        .args
+        .iter()
+        .map(|arg| match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(expr),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    match function.name.to_string().to_ascii_lowercase().as_str() {
+        "stack" => {
+            let Some(Expr::Value(value)) = args.first() else {
+                return None;
+            };
+            let Value::Number(rows, _) = &value.value else {
+                return None;
+            };
+            let rows: usize = rows.parse().ok().filter(|rows| *rows > 0)?;
+            let columns = (args.len() - 1).div_ceil(rows);
+            Some((0..columns).map(|i| format!("col{i}")).collect())
+        }
+        "json_tuple" if args.len() >= 2 => {
+            Some((0..args.len() - 1).map(|i| format!("c{i}")).collect())
+        }
+        "inline" | "inline_outer" if args.len() == 1 => literal_struct_fields(args[0]),
+        _ => None,
+    }
 }
 
 /// Field names of `array(named_struct('a', .., 'b', ..), ..)` or
@@ -1024,6 +1050,8 @@ fn rewrite_lateral_views(query: &mut sqlparser::ast::Query) -> bool {
     // explode(b) y` both give `col`; the nesting below needs them distinct).
     let mut seen = std::collections::HashSet::new();
     let mut renames: Vec<(String, String, String)> = Vec::new();
+    // `v.*` of a view with known columns: `v.c` for each (renamed below).
+    let mut wildcards: Vec<(String, Vec<SelectItem>)> = Vec::new();
     for (index, mut view) in views.into_iter().enumerate() {
         let qualifier = view.lateral_view_name.to_string().to_ascii_lowercase();
         qualifiers.push(qualifier.clone());
@@ -1032,6 +1060,10 @@ fn rewrite_lateral_views(query: &mut sqlparser::ast::Query) -> bool {
         let names: Option<Vec<Ident>> = if view.lateral_col_alias.is_empty() {
             default_generator_names(&view.lateral_view)
                 .map(|names| names.into_iter().map(Ident::new).collect())
+                .or_else(|| {
+                    named_generator_fields(&view.lateral_view)
+                        .map(|names| names.into_iter().map(field_ident).collect())
+                })
         } else {
             Some(view.lateral_col_alias.clone())
         };
@@ -1054,6 +1086,18 @@ fn rewrite_lateral_views(query: &mut sqlparser::ast::Query) -> bool {
                     Ident::new(internal)
                 })
                 .collect::<Vec<_>>();
+            if let Some(view_name) = view.lateral_view_name.0.last().and_then(|p| p.as_ident()) {
+                let columns = names
+                    .iter()
+                    .map(|name| {
+                        SelectItem::UnnamedExpr(Expr::CompoundIdentifier(vec![
+                            view_name.clone(),
+                            name.clone(),
+                        ]))
+                    })
+                    .collect();
+                wildcards.push((qualifier.clone(), columns));
+            }
             if renamed_any {
                 view.lateral_col_alias = aliases;
             }
@@ -1106,6 +1150,23 @@ fn rewrite_lateral_views(query: &mut sqlparser::ast::Query) -> bool {
         };
     }
     select.from = vec![from];
+    let projection = std::mem::take(&mut select.projection);
+    for item in projection {
+        let columns = match &item {
+            SelectItem::QualifiedWildcard(
+                sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(name),
+                _,
+            ) => {
+                let name = name.to_string().to_ascii_lowercase();
+                wildcards.iter().find(|(view, _)| *view == name)
+            }
+            _ => None,
+        };
+        match columns {
+            Some((_, columns)) => select.projection.extend(columns.iter().cloned()),
+            None => select.projection.push(item),
+        }
+    }
     if !renames.is_empty() {
         let renamed = |expr: &Expr| match expr {
             Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
@@ -1291,7 +1352,7 @@ fn select_generators_as_views(select: &mut Select) {
 
 /// Output columns of an `explode`/`posexplode` over an array-making call;
 /// `None` when they depend on the argument's type.
-fn default_generator_names(generator: &Expr) -> Option<Vec<String>> {
+pub(crate) fn default_generator_names(generator: &Expr) -> Option<Vec<String>> {
     let Expr::Function(function) = generator else {
         return None;
     };
@@ -1588,5 +1649,19 @@ mod inline_struct_tests {
         let out =
             super::rewrite_call_args("select inline(array(struct(1,'a'),struct(2,'b')))").unwrap();
         assert!(out.contains("AS col1") && out.contains("AS col2"), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod generator_alias_tests {
+    #[test]
+    fn single_alias_and_view_wildcard_expand() {
+        let out = super::rewrite_call_args("SELECT stack(1, 1) AS a").unwrap();
+        assert!(out.contains("['col0'] AS a"), "{out}");
+        let out = super::rewrite_call_args(
+            "SELECT t.* FROM r LATERAL VIEW inline(array(named_struct('x y', 1))) t",
+        )
+        .unwrap();
+        assert!(!out.contains("t.*") && out.contains("`x y`"), "{out}");
     }
 }

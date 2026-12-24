@@ -157,3 +157,13 @@ Conferido com probes contra o Spark 4.3.0:
 - `subtract`/`except` stream-static vira anti join + agregação como no Spark (update funciona; append falha em runtime com `UNSUPPORTED_STREAMING_OPERATOR_WITHOUT_WATERMARK`, também para `exceptAll`).
 - `dropDuplicates` acima de agregação em complete/update/append deduplica a saída da agregação entre batches; batch complete sem linhas esvazia o memory sink.
 
+### 2026-12-24 — funções de texto, JSON, regex e geradores
+
+- `trim/ltrim/rtrim(chars, str)` na ordem do Spark (SQL e `F.ltrim(col, lit)`), `TRIM(a, b)` aceito; nomes `TRIM(BOTH|LEADING|TRAILING x FROM s)`.
+- `get_json_object` reescrito como o avaliador do Spark (null JSON, `[*]` desembrulhado, chave duplicada, números no formato Java, JSON leniente).
+- `split(s, '')`, `initcap` (palavras só após espaço, title case Unicode), regex com `\Q…\E`, `\h`, `\Z` e erro INVALID_PARAMETER_VALUE.PATTERN; `regexp_instr` ignora o índice; `regexp_extract` só valida o grupo quando casa.
+- `array_insert` negativo antes do início, DUPLICATED_MAP_KEY completo, `slice(…, 0, …)` e `sequence` inválida com os textos do Spark; `to_json` com números Java, NaN/Infinity e binário base64; `from_json` FAILFAST com MALFORMED_RECORD_IN_PARSING.
+- Nomes: `(NOT x LIKE p)`, `ilike(a, b)`, `REGEXP_LIKE`, `lpad(s, n,  )`, `first/last` sem o ignoreNulls.
+- `convert_timezone` com timestamp com fuso; `stack/inline/json_tuple` com um alias; UDTF_ALIAS_NUMBER_MISMATCH; `chr/char` (negativo → '', mod 256, decimais/texto); `collation(NULL)`.
+- Pendentes: match vazio de regex como no Java, `LIKE ANY/ALL`, nomes de lambdas e de `inline` sobre coluna, `schema_of_json` com inteiro > BIGINT.
+

@@ -206,20 +206,31 @@ fn parse_json_array_failfast(
     let Some(input) = input else {
         return Ok(new_null_array(&arrow_data_type(schema), 1));
     };
-    let value = serde_json::from_str::<Value>(input)
-        .map_err(|error| format!("from_json FAILFAST mode: malformed JSON record: {error}"))?;
+    let value = serde_json::from_str::<Value>(input).map_err(|_| malformed_record(schema))?;
     if value.is_null() {
         return Ok(new_null_array(&arrow_data_type(schema), 1));
     }
     if !value_matches_schema(&value, schema, options) {
-        return Err(
-            "from_json FAILFAST mode: JSON record does not match the supplied schema".into(),
-        );
+        return Err(malformed_record(schema));
     }
-    let normalized = normalize_value(&value, schema, options).ok_or_else(|| {
-        "from_json FAILFAST mode: JSON record does not match the supplied schema".to_owned()
-    })?;
+    let normalized =
+        normalize_value(&value, schema, options).ok_or_else(|| malformed_record(schema))?;
     make_arrow_array(&arrow_data_type(schema), &[normalized])
+}
+
+/// Spark's FAILFAST error. The record shown is the partial row, one value
+/// per STRUCT field.
+// ponytail: always nulls; Spark shows the fields parsed before a type
+// mismatch (`[1,null]`), exact only for malformed JSON.
+fn malformed_record(schema: &JsonSchema) -> String {
+    let fields = match schema {
+        JsonSchema::Struct(fields) => fields.len(),
+        _ => 1,
+    };
+    format!(
+        "[MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION] Malformed records are detected in record parsing: [{}].\nParse Mode: FAILFAST. To process malformed records as null result, try setting the option 'mode' as 'PERMISSIVE'.  SQLSTATE: 22023",
+        vec!["null"; fields].join(",")
+    )
 }
 
 /// Applies Spark's lenient JSON parser options to `input` so serde_json can
