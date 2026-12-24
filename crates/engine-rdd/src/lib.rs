@@ -6,7 +6,7 @@
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use statrs::distribution::{ContinuousCDF, DiscreteCDF, Normal, Poisson, StudentsT};
+use statrs::distribution::{ContinuousCDF, Normal, StudentsT};
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -2012,47 +2012,10 @@ where
     ) -> Result<BoundedDouble, RddError> {
         validate_confidence(confidence)?;
         let (partials, completed) = self.compute_approximate_partitions(timeout_ms, |values| {
-            u64::try_from(values.len()).map_err(|_| RddError::CountOverflow)
+            let count = u64::try_from(values.len()).map_err(|_| RddError::CountOverflow)?;
+            Ok(count as f64)
         })?;
-        let observed = partials
-            .into_iter()
-            .flatten()
-            .try_fold(0_u64, |sum, count| sum.checked_add(count))
-            .ok_or(RddError::CountOverflow)?;
-
-        if completed == self.partition_count {
-            let exact = observed as f64;
-            Ok(BoundedDouble {
-                mean: exact,
-                confidence: 1.0,
-                low: exact,
-                high: exact,
-            })
-        } else if completed == 0 || observed == 0 {
-            Ok(BoundedDouble {
-                mean: 0.0,
-                confidence: 0.0,
-                low: 0.0,
-                high: f64::INFINITY,
-            })
-        } else {
-            let fraction = completed as f64 / self.partition_count as f64;
-            let remaining_mean = observed as f64 * (1.0 - fraction) / fraction;
-            let distribution = Poisson::new(remaining_mean)
-                .map_err(|error| RddError::Distribution(error.to_string()))?;
-            let low_remaining = distribution
-                .inverse_cdf((1.0 - confidence) / 2.0)
-                .min(i32::MAX as u64);
-            let high_remaining = distribution
-                .inverse_cdf((1.0 + confidence) / 2.0)
-                .min(i32::MAX as u64);
-            Ok(BoundedDouble {
-                mean: observed as f64 + remaining_mean,
-                confidence,
-                low: observed as f64 + low_remaining as f64,
-                high: observed as f64 + high_remaining as f64,
-            })
-        }
+        sum_approximate_partition_summaries(partials, completed, self.partition_count, confidence)
     }
 
     fn compute_approximate_partitions<R, F>(
@@ -5808,69 +5771,9 @@ impl Rdd<f64> {
     pub fn sum_approx(&self, timeout_ms: u64, confidence: f64) -> Result<BoundedDouble, RddError> {
         validate_confidence(confidence)?;
         let (partials, completed) = self.compute_approximate_partitions(timeout_ms, |values| {
-            let mut stats = DoubleStats::empty();
-            for value in values {
-                stats.add(value)?;
-            }
-            Ok(stats)
+            Ok(values.into_iter().sum::<f64>())
         })?;
-        let mut observed = DoubleStats::empty();
-        for partial in partials.into_iter().flatten() {
-            observed.merge(partial)?;
-        }
-
-        if completed == self.partition_count {
-            Ok(BoundedDouble {
-                mean: observed.sum,
-                confidence: 1.0,
-                low: observed.sum,
-                high: observed.sum,
-            })
-        } else if completed == 0 || observed.count == 0 {
-            Ok(BoundedDouble {
-                mean: 0.0,
-                confidence: 0.0,
-                low: f64::NEG_INFINITY,
-                high: f64::INFINITY,
-            })
-        } else if observed.count == 1 {
-            Ok(BoundedDouble {
-                mean: observed.sum
-                    + observed.mean
-                        * observed.count as f64
-                        * (self.partition_count - completed) as f64
-                        / completed as f64,
-                confidence,
-                low: f64::NEG_INFINITY,
-                high: f64::INFINITY,
-            })
-        } else {
-            let fraction = completed as f64 / self.partition_count as f64;
-            let remaining_count = observed.count as f64 * (1.0 - fraction) / fraction;
-            let mean_estimate = observed.mean;
-            let sum_estimate = mean_estimate * remaining_count;
-            let mean_variance = observed.m2 / (observed.count - 1) as f64 / observed.count as f64;
-            if mean_variance.is_nan() {
-                return Ok(BoundedDouble {
-                    mean: observed.sum + sum_estimate,
-                    confidence,
-                    low: f64::NEG_INFINITY,
-                    high: f64::INFINITY,
-                });
-            }
-            let count_variance = observed.count as f64 * (1.0 - fraction) / (fraction * fraction);
-            let sum_variance = mean_estimate * mean_estimate * count_variance
-                + remaining_count * remaining_count * mean_variance
-                + mean_variance * count_variance;
-            let confidence_factor = confidence_factor(observed.count, confidence)?;
-            let margin = confidence_factor * sum_variance.sqrt();
-            Ok(BoundedDouble {
-                mean: observed.sum + sum_estimate,
-                confidence,
-                low: observed.sum + sum_estimate - margin,
-                high: observed.sum + sum_estimate + margin,
-            })
-        }
+        sum_approximate_partition_summaries(partials, completed, self.partition_count, confidence)
     }
 
     /// Média aproximada. Em execução incompleta, o intervalo permanece não
@@ -6024,6 +5927,69 @@ fn confidence_factor(sample_count: u64, confidence: f64) -> Result<f64, RddError
             .map(|distribution| distribution.inverse_cdf(probability))
             .map_err(|error| RddError::Distribution(error.to_string()))
     }
+}
+
+fn sum_approximate_partition_summaries(
+    partials: Vec<Option<f64>>,
+    completed: usize,
+    partition_count: usize,
+    confidence: f64,
+) -> Result<BoundedDouble, RddError> {
+    let mut observed = DoubleStats::empty();
+    for partial in partials.into_iter().flatten() {
+        observed.add(partial)?;
+    }
+
+    if completed == partition_count {
+        return Ok(BoundedDouble {
+            mean: observed.sum,
+            confidence: 1.0,
+            low: observed.sum,
+            high: observed.sum,
+        });
+    }
+    if completed == 0 || observed.count == 0 {
+        return Ok(BoundedDouble {
+            mean: 0.0,
+            confidence: 0.0,
+            low: f64::NEG_INFINITY,
+            high: f64::INFINITY,
+        });
+    }
+
+    let fraction = completed as f64 / partition_count as f64;
+    let remaining_count = observed.count as f64 * (1.0 - fraction) / fraction;
+    let sum_estimate = observed.mean * remaining_count;
+    let estimate = observed.sum + sum_estimate;
+    if observed.count == 1 {
+        return Ok(BoundedDouble {
+            mean: estimate,
+            confidence,
+            low: f64::NEG_INFINITY,
+            high: f64::INFINITY,
+        });
+    }
+
+    let mean_variance = observed.m2 / (observed.count - 1) as f64 / observed.count as f64;
+    if mean_variance.is_nan() {
+        return Ok(BoundedDouble {
+            mean: estimate,
+            confidence,
+            low: f64::NEG_INFINITY,
+            high: f64::INFINITY,
+        });
+    }
+    let count_variance = observed.count as f64 * (1.0 - fraction) / (fraction * fraction);
+    let sum_variance = observed.mean * observed.mean * count_variance
+        + remaining_count * remaining_count * mean_variance
+        + mean_variance * count_variance;
+    let margin = confidence_factor(observed.count, confidence)? * sum_variance.sqrt();
+    Ok(BoundedDouble {
+        mean: estimate,
+        confidence,
+        low: estimate - margin,
+        high: estimate + margin,
+    })
 }
 
 /// Conversão para o domínio `Double` utilizado pela API histogram do Spark.
