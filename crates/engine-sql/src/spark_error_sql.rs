@@ -1471,7 +1471,12 @@ fn function_input_error(message: &str, sql: &str, nodes: &Nodes) -> Option<Strin
     Some(format!(
         "{}{};",
         message
-            .replacen(&format!("\"{named}\""), &format!("\"{}\"", spark_name(expr)?), 1)
+            .replacen(
+                &format!("\"{named}\""),
+                // Spark's outer generator wraps `explode`, the name it shows.
+                &format!("\"{}\"", spark_name(expr)?.replacen("explode_outer(", "explode(", 1)),
+                1,
+            )
             .replacen(&format!("however \"{input}\""), &format!("however \"{}\"", spark_name(arg)?), 1),
         place(sql, start(sql, expr)?)
     ))

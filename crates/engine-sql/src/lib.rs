@@ -21831,7 +21831,14 @@ impl NativeSession {
                 "The context currently only supports a single SQL statement".into(),
             )
         })?;
-        let plan = state.statement_to_plan(statement).await?;
+        let plan = match state.statement_to_plan(statement).await {
+            Ok(plan) => plan,
+            Err(error) if error.to_string().contains("unnest() can only be applied to") => {
+                let query = rewritten.as_deref().unwrap_or(&query);
+                return Err(self.generator_input_error(query).await.unwrap_or(error));
+            }
+            Err(error) => return Err(error),
+        };
         SQLOptions::new().verify_plan(&plan)?;
         let dataframe = self.context.execute_logical_plan(plan).await?;
         // SQL window extraction can run after the normal analyzer rules. Apply
@@ -21848,6 +21855,62 @@ impl NativeSession {
             .execute_logical_plan(plan)
             .await
             .map(NativeQuery)
+    }
+}
+
+impl NativeSession {
+    /// Spark's input error of `explode(x)` over a non-collection: the
+    /// query is planned with `x` in place of the generator to learn its type.
+    async fn generator_input_error(&self, query: &str) -> Option<DataFusionError> {
+        use sqlparser::ast::{Expr as SqlExpr, SelectItem, SetExpr, Statement};
+        let mut statements = parse_spark_sql(query)?;
+        let Some(Statement::Query(root)) = statements.first_mut() else {
+            return None;
+        };
+        let SetExpr::Select(select) = root.body.as_mut() else {
+            return None;
+        };
+        let (index, name, argument) = select.projection.iter_mut().enumerate().find_map(
+            |(index, item)| {
+                let expr = match item {
+                    SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,
+                    _ => return None,
+                };
+                let SqlExpr::Function(function) = expr else {
+                    return None;
+                };
+                let name = match function.name.to_string().to_ascii_lowercase().as_str() {
+                    "unnest" => "explode",
+                    "unnest_outer" => "explode_outer",
+                    _ => return None,
+                };
+                let sqlparser::ast::FunctionArguments::List(list) = &function.args else {
+                    return None;
+                };
+                let [sqlparser::ast::FunctionArg::Unnamed(
+                    sqlparser::ast::FunctionArgExpr::Expr(argument),
+                )] = list.args.as_slice()
+                else {
+                    return None;
+                };
+                let argument = argument.clone();
+                *expr = argument.clone();
+                Some((index, name, argument))
+            },
+        )?;
+        let plan = self
+            .context
+            .state()
+            .statement_to_plan(datafusion::sql::parser::Statement::Statement(Box::new(
+                statements.remove(0),
+            )))
+            .await
+            .ok()?;
+        let data_type = plan.schema().field(index).data_type().clone();
+        Some(DataFusionError::Plan(format!(
+            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{name}({argument})\" due to data type mismatch: The first parameter requires the (\"ARRAY\" or \"MAP\") type, however \"{argument}\" has the type \"{}\". SQLSTATE: 42K09",
+            spark_error_sql::type_sql(&data_type)
+        )))
     }
 }
 
