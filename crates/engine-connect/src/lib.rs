@@ -160,6 +160,14 @@ fn global_temp_view_registry() -> &'static RwLock<GlobalTempViewRegistry> {
     REGISTRY.get_or_init(|| RwLock::new(GlobalTempViewRegistry::default()))
 }
 
+/// Global temp views' creation second and SQL text (SHOW TABLE EXTENDED).
+fn global_temp_view_details()
+-> &'static std::sync::Mutex<HashMap<String, (i64, Option<TempViewText>)>> {
+    static DETAILS: OnceLock<std::sync::Mutex<HashMap<String, (i64, Option<TempViewText>)>>> =
+        OnceLock::new();
+    DETAILS.get_or_init(Default::default)
+}
+
 fn validate_global_temp_view_name(name: &str) -> Result<(), ConnectError> {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
@@ -430,6 +438,9 @@ pub struct ConnectSession {
     current_database: Arc<std::sync::Mutex<String>>,
     /// Views temporárias locais, que têm precedência sobre tabelas do catálogo.
     temp_views: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    /// Local temp views' creation second and, for SQL views, their text,
+    /// namespace and column comments (SHOW TABLE EXTENDED, DESCRIBE).
+    temp_view_details: Arc<std::sync::Mutex<HashMap<String, (i64, Option<TempViewText>)>>>,
     /// Temp views over a plain local file read: `(format, path)`, so SQL's
     /// `input_file_name()` reads their files (see `catalog_tables_as_files`).
     file_views: Arc<std::sync::Mutex<HashMap<String, (String, String)>>>,
@@ -849,6 +860,7 @@ impl ConnectSession {
             catalog_registered: Arc::default(),
             current_database: Arc::new(std::sync::Mutex::new(catalog::DEFAULT_DATABASE.to_owned())),
             temp_views: Arc::default(),
+            temp_view_details: Arc::default(),
             file_views: Arc::default(),
             file_view_relations: Arc::default(),
             temp_functions: Arc::default(),
@@ -877,6 +889,7 @@ impl ConnectSession {
             catalog_registered: Arc::default(),
             current_database: Arc::new(std::sync::Mutex::new(catalog::DEFAULT_DATABASE.to_owned())),
             temp_views: Arc::default(),
+            temp_view_details: Arc::default(),
             file_views: Arc::default(),
             file_view_relations: Arc::default(),
             temp_functions: Arc::default(),
@@ -2144,6 +2157,12 @@ impl ConnectSession {
                             None => views.remove(&key),
                         };
                     }
+                    if let Ok(mut details) = self.temp_view_details.lock() {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |duration| duration.as_secs() as i64);
+                        details.insert(key.clone(), (now, None));
+                    }
                     self.temp_views
                         .lock()
                         .map_err(|_| {
@@ -2191,6 +2210,12 @@ impl ConnectSession {
                 registry.encoded_bytes = new_total;
                 if let Some(index) = existing_index {
                     registry.plans.remove(index);
+                }
+                if let Ok(mut details) = global_temp_view_details().lock() {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |duration| duration.as_secs() as i64);
+                    details.insert(key.clone(), (now, None));
                 }
                 registry.plans.push((key, input.clone(), plan_size));
                 Ok(())
@@ -4193,6 +4218,8 @@ impl ConnectSession {
             if view.persistent {
                 return self.create_catalog_view(&view, &body).await;
             }
+            let (key, global) = (view.name.to_lowercase(), view.global);
+            let (text, comments) = (view.body.clone(), view.column_comments.clone());
             let command = proto::Command {
                 command_type: Some(proto::command::CommandType::CreateDataframeView(
                     proto::CreateDataFrameViewCommand {
@@ -4210,6 +4237,16 @@ impl ConnectSession {
                 )),
             };
             Box::pin(self.execute_command(&command)).await?;
+            let namespace = format!("spark_catalog.{}", self.current_database()?);
+            let sql = Some(TempViewText { text, namespace, comments });
+            let mut details = if global {
+                global_temp_view_details().lock().ok()
+            } else {
+                self.temp_view_details.lock().ok()
+            };
+            if let Some(entry) = details.as_mut().and_then(|details| details.get_mut(&key)) {
+                entry.1 = sql;
+            }
             return Ok(self.sql.read_batches(
                 Arc::new(datafusion::arrow::datatypes::Schema::empty()),
                 vec![Vec::new()],
@@ -4647,10 +4684,22 @@ impl ConnectSession {
                     .as_ref()
                     .map(|table| table.partition_columns.clone())
                     .unwrap_or_default();
-                // Column comments live in the catalog schema.
+                // Column comments live in the catalog schema (temp views: the
+                // comments their SQL gave).
                 let catalog_schema = match &catalog_table {
                     Some(table) => Some(parse_spark_schema(&table.schema_ddl)?),
                     None => None,
+                };
+                let view_comments = match &catalog_table {
+                    Some(_) => Vec::new(),
+                    None => self
+                        .temp_view_details
+                        .lock()
+                        .ok()
+                        .and_then(|details| details.get(&name.to_lowercase()).cloned())
+                        .and_then(|(_, sql)| sql)
+                        .map(|sql| sql.comments)
+                        .unwrap_or_default(),
                 };
                 let comment_of = |field: &Field| {
                     catalog_schema.as_ref().and_then(|schema| {
@@ -4659,6 +4708,12 @@ impl ConnectSession {
                             .iter()
                             .find(|f| f.name().eq_ignore_ascii_case(field.name()))
                             .and_then(|f| field_comment(f))
+                    })
+                    .or_else(|| {
+                        view_comments
+                            .iter()
+                            .find(|(column, _)| column.eq_ignore_ascii_case(field.name()))
+                            .map(|(_, comment)| comment.clone())
                     })
                     .or_else(|| field_comment(field))
                 };
@@ -7438,6 +7493,44 @@ impl ConnectSession {
                 Ok(_) => {}
             }
         }
+        // `global_temp` holds the global temp views.
+        if database.eq_ignore_ascii_case("global_temp") && spec.is_none() {
+            let names: Vec<String> = global_temp_view_registry()
+                .read()
+                .map_err(|_| ConnectError::UnsupportedPlan("global temporary view registry lock is poisoned".into()))?
+                .plans
+                .iter()
+                .map(|(name, ..)| name.clone())
+                .collect();
+            let mut out: Vec<(String, String)> = Vec::new();
+            for name in catalog::filter_pattern(&names, pattern) {
+                let details = global_temp_view_details()
+                    .lock()
+                    .ok()
+                    .and_then(|details| details.get(&name).cloned())
+                    .unwrap_or((0, None));
+                let lookup = format!("global_temp.{name}");
+                if let Some(text) = self.temp_view_information(&lookup, &name, details, true).await? {
+                    out.push((name, text));
+                }
+            }
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("namespace", DataType::Utf8, false),
+                Field::new("tableName", DataType::Utf8, false),
+                Field::new("isTemporary", DataType::Boolean, false),
+                Field::new("information", DataType::Utf8, false),
+            ]));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(vec!["global_temp"; out.len()])),
+                    Arc::new(StringArray::from_iter_values(out.iter().map(|row| row.0.as_str()))),
+                    Arc::new(BooleanArray::from(vec![true; out.len()])),
+                    Arc::new(StringArray::from_iter_values(out.iter().map(|row| row.1.as_str()))),
+                ],
+            )?;
+            return Ok(Some(self.sql.read_batches(schema, vec![vec![batch]])?));
+        }
         let names = {
             let catalog = self
                 .catalog
@@ -7529,6 +7622,29 @@ impl ConnectSession {
             };
             out.push((name, information));
         }
+        // Local temp views follow the tables (namespace '', temporary).
+        let tables = out.len();
+        let temp_names: Vec<String> = match (&spec, database.as_str()) {
+            (None, db) if db != "global_temp" => self
+                .temp_views
+                .lock()
+                .map_err(|_| ConnectError::UnsupportedPlan("temp view lock is poisoned".into()))?
+                .iter()
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        };
+        for name in catalog::filter_pattern(&temp_names, pattern) {
+            let details = self
+                .temp_view_details
+                .lock()
+                .ok()
+                .and_then(|details| details.get(&name).cloned())
+                .unwrap_or((0, None));
+            if let Some(text) = self.temp_view_information(&name, &name, details, false).await? {
+                out.push((name, text));
+            }
+        }
         let schema = Arc::new(Schema::new(vec![
             Field::new("namespace", DataType::Utf8, false),
             Field::new("tableName", DataType::Utf8, false),
@@ -7538,9 +7654,13 @@ impl ConnectSession {
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![
-                Arc::new(StringArray::from(vec![database.as_str(); out.len()])),
+                Arc::new(StringArray::from_iter_values(
+                    (0..out.len()).map(|row| if row < tables { database.as_str() } else { "" }),
+                )),
                 Arc::new(StringArray::from_iter_values(out.iter().map(|row| row.0.as_str()))),
-                Arc::new(BooleanArray::from(vec![false; out.len()])),
+                Arc::new(BooleanArray::from_iter(
+                    (0..out.len()).map(|row| Some(row >= tables)),
+                )),
                 Arc::new(StringArray::from_iter_values(out.iter().map(|row| row.1.as_str()))),
             ],
         )?;
@@ -7592,6 +7712,52 @@ impl ConnectSession {
         Ok(())
     }
 
+    /// SHOW TABLE EXTENDED's information of a temp view (`lookup` is its
+    /// registered name; global ones start with their database).
+    async fn temp_view_information(
+        &self,
+        lookup: &str,
+        name: &str,
+        (created, sql): (i64, Option<TempViewText>),
+        global: bool,
+    ) -> Result<Option<String>, ConnectError> {
+        let Ok(view) = self.sql.table(lookup).await else {
+            return Ok(None);
+        };
+        let fields = view.schema().as_arrow().fields().clone();
+        let mut text = format!(
+            "{}Table: {name}\nCreated Time: {}\nLast Access: UNKNOWN\nCreated By: Spark {}\nType: VIEW\n",
+            if global { "Database: global_temp\n" } else { "" },
+            engine_sql::jvm_date_string(created),
+            if sql.is_some() { "4.3.0" } else { "" }
+        );
+        match &sql {
+            Some(TempViewText { text: body, namespace, .. }) => text.push_str(&format!(
+                "View Text: {body}\nView Schema Mode: BINDING\nView Catalog and Namespace: {namespace}\nView Query Output Columns: [{}]\n",
+                fields
+                    .iter()
+                    .map(|field| format!("`{}`", field.name().replace('`', "``")))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+            None => text.push_str("View Schema Mode: BINDING\n"),
+        }
+        let mut tree = String::from("root\n");
+        for field in fields.iter() {
+            spark_tree_field(
+                &mut tree,
+                " |",
+                field.name(),
+                field.data_type(),
+                Some(field.is_nullable()),
+                "nullable",
+                i32::MAX,
+            )?;
+        }
+        text.push_str(&format!("Schema: {tree}\n"));
+        Ok(Some(text))
+    }
+
     /// `ALTER VIEW|TABLE temp_view RENAME TO name`.
     async fn rename_temp_view(&self, name: &str, target: &str) -> Result<(), ConnectError> {
         let (old, new) = (name.replace('`', "").to_lowercase(), target.replace('`', "").to_lowercase());
@@ -7605,6 +7771,11 @@ impl ConnectSession {
         if let Ok(mut views) = self.file_view_relations.lock() {
             if let Some(relation) = views.remove(&old) {
                 views.insert(new.clone(), relation);
+            }
+        }
+        if let Ok(mut details) = self.temp_view_details.lock() {
+            if let Some(entry) = details.remove(&old) {
+                details.insert(new.clone(), entry);
             }
         }
         if let Ok(mut views) = self.file_views.lock() {
@@ -23030,6 +23201,14 @@ fn plain_file_read(relation: &proto::Relation) -> Option<(String, String)> {
         && !engine_sql::is_object_store_path(path)
         && std::path::Path::new(local).exists())
     .then(|| (format, local.to_owned()))
+}
+
+/// A SQL temp view's text, namespace and column comments.
+#[derive(Clone)]
+struct TempViewText {
+    text: String,
+    namespace: String,
+    comments: Vec<(String, String)>,
 }
 
 fn spark_created_time(location: &std::path::Path) -> String {
