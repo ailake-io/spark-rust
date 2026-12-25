@@ -693,6 +693,12 @@ fn operand_types(
     let (left, right) = (&left_type, &right_type);
     match kind {
         OpKind::Arithmetic => {
+            // ANSI: an integral with FLOAT is DOUBLE.
+            let integral_float =
+                |x: &DataType, y: &DataType| x.is_integer() && y == &DataType::Float32;
+            if ansi && (integral_float(left, right) || integral_float(right, left)) {
+                return Ok((Some(DataType::Float64), Some(DataType::Float64)));
+            }
             let boolean = |t: &DataType| t == &DataType::Boolean;
             if boolean(left) && boolean(right) {
                 return wrong(left);
@@ -795,20 +801,16 @@ impl datafusion::logical_expr::planner::ExprPlanner for StringArithmeticPlanner 
                     expr.right = right;
                     return Ok(PlannerResult::Original(expr));
                 }
-                // ANSI compares a string with an integral value as BIGINT.
-                if !self.ansi.load(std::sync::atomic::Ordering::Relaxed) {
-                    return Ok(PlannerResult::Original(expr));
-                }
-                let bigint = |e: Expr| {
-                    Expr::Cast(datafusion::logical_expr::Cast::new(
-                        Box::new(e),
-                        DataType::Int64,
-                    ))
-                };
-                if is_text(&lt) && rt.is_integer() {
-                    expr.left = bigint(expr.left);
-                } else if is_text(&rt) && lt.is_integer() {
-                    expr.right = bigint(expr.right);
+                let ansi = self.ansi.load(std::sync::atomic::Ordering::Relaxed);
+                if let Some((left, right)) = crate::spark_wider_type::comparison_operands(
+                    &expr.left,
+                    &lt,
+                    &expr.right,
+                    &rt,
+                    ansi,
+                ) {
+                    expr.left = left;
+                    expr.right = right;
                 }
                 return Ok(PlannerResult::Original(expr));
             }
@@ -1028,19 +1030,16 @@ pub(crate) fn coerce_operands(
             | Operator::LtEq
             | Operator::Gt
             | Operator::GtEq
-            | Operator::IsNotDistinctFrom
-                if ansi =>
-            {
-                // ANSI compares a string with an integral value as BIGINT.
-                let (left, right) = if is_text(&lt) && rt.is_integer() {
-                    (cast(left, DataType::Int64), right.clone())
-                } else if is_text(&rt) && lt.is_integer() {
-                    (left.clone(), cast(right, DataType::Int64))
-                } else {
+            | Operator::IsNotDistinctFrom => {
+                let Some((left, right)) =
+                    crate::spark_wider_type::comparison_operands(left, &lt, right, &rt, ansi)
+                else {
                     return Ok(Transformed::no(expr));
                 };
                 return Ok(Transformed::yes(Expr::BinaryExpr(BinaryExpr::new(
-                    left, *op, right,
+                    Box::new(left),
+                    *op,
+                    Box::new(right),
                 ))));
             }
             _ => return Ok(Transformed::no(expr)),
@@ -1528,7 +1527,9 @@ impl datafusion::logical_expr::AggregateUDFImpl for DecimalSum {
         &self.signature
     }
     fn return_type(&self, args: &[DataType]) -> Result<DataType> {
-        Ok(args.first().map_or(DataType::Decimal128(38, 0), decimal_sum_type))
+        Ok(args
+            .first()
+            .map_or(DataType::Decimal128(38, 0), decimal_sum_type))
     }
     fn accumulator(
         &self,
@@ -1671,11 +1672,17 @@ impl datafusion::logical_expr::Accumulator for DecimalSumAccumulator {
     fn evaluate(&mut self) -> Result<datafusion::common::ScalarValue> {
         let (precision, scale) = (self.precision, self.scale);
         let Some(sum) = self.sum else {
-            return Ok(datafusion::common::ScalarValue::Decimal128(None, precision, scale));
+            return Ok(datafusion::common::ScalarValue::Decimal128(
+                None, precision, scale,
+            ));
         };
-        let value = sum.to_i128().filter(|value| !self.overflow && fits(*value, precision));
+        let value = sum
+            .to_i128()
+            .filter(|value| !self.overflow && fits(*value, precision));
         if value.is_some() || !self.ansi {
-            return Ok(datafusion::common::ScalarValue::Decimal128(value, precision, scale));
+            return Ok(datafusion::common::ScalarValue::Decimal128(
+                value, precision, scale,
+            ));
         }
         if self.grouped || self.overflow {
             return Err(grouped_decimal_overflow());
@@ -1797,7 +1804,12 @@ impl datafusion::logical_expr::GroupsAccumulator for DecimalSumGroups {
         let sums = emit_to.take_needed(&mut self.sums);
         let seen = emit_to.take_needed(&mut self.seen);
         let overflow = emit_to.take_needed(&mut self.overflow);
-        if self.ansi && seen.iter().zip(&overflow).any(|(seen, overflow)| *seen && *overflow) {
+        if self.ansi
+            && seen
+                .iter()
+                .zip(&overflow)
+                .any(|(seen, overflow)| *seen && *overflow)
+        {
             return Err(grouped_decimal_overflow());
         }
         let values = sums
@@ -1849,12 +1861,23 @@ mod decimal_sum_tests {
         total.add(max);
         total.add(max);
         let message = total.evaluate().unwrap_err().to_string();
-        assert!(message.contains(" 199999999999999999999999999999999999998 cannot be represented as Decimal(38, 0)"), "{message}");
+        assert!(
+            message.contains(
+                " 199999999999999999999999999999999999998 cannot be represented as Decimal(38, 0)"
+            ),
+            "{message}"
+        );
         total.add(-max);
         assert!(total.evaluate().is_ok());
         total.grouped = true;
         total.add(max);
-        assert!(total.evaluate().unwrap_err().to_string().contains("Overflow in sum of decimals"));
+        assert!(
+            total
+                .evaluate()
+                .unwrap_err()
+                .to_string()
+                .contains("Overflow in sum of decimals")
+        );
         assert_eq!(decimal_text(i256::from_i128(-1250), 2), "-12.50");
         assert_eq!(decimal_text(i256::from_i128(5), 3), "0.005");
     }

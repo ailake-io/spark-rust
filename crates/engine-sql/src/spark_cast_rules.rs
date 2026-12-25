@@ -9,11 +9,11 @@
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::common::{DFSchema, Result, plan_err};
+use datafusion::common::{Column, DFSchema, Result, plan_err};
 use datafusion::logical_expr::expr::{Case, Cast, ScalarFunction, TryCast};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::utils::merge_schema;
-use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, lit};
+use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, Projection, Union, lit};
 use datafusion::optimizer::AnalyzerRule;
 
 #[derive(Debug, Default)]
@@ -27,6 +27,10 @@ impl AnalyzerRule for SparkCastRule {
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
         let ansi = config.execution.enable_ansi_mode;
         plan.transform_up_with_subqueries(|plan| {
+            let plan = match plan {
+                LogicalPlan::Union(union) => widen_union(union, ansi)?,
+                plan => plan,
+            };
             let schema = merge_schema(&plan.inputs());
             let names = NamePreserver::new(&plan);
             // Only output columns carry the nullability; grouping and join
@@ -121,7 +125,7 @@ fn rewrite(expr: Expr, schema: &DFSchema, ansi: bool) -> Result<Transformed<Expr
             rewrite_cast(*inner, field.data_type().clone(), true, schema, ansi)
         }
         Expr::Case(case) => rewrite_case(case, schema, ansi),
-        Expr::InList(in_list) if !ansi => rewrite_in_list(in_list, schema),
+        Expr::InList(in_list) => rewrite_in_list(in_list, schema, ansi),
         Expr::ScalarFunction(function) => rewrite_branch_function(function, schema, ansi),
         // Spark's FILTER (WHERE ...) of an aggregate must be BOOLEAN.
         Expr::AggregateFunction(aggregate) => {
@@ -275,17 +279,18 @@ fn rewrite_case(mut case: Case, schema: &DFSchema, ansi: bool) -> Result<Transfo
     Ok(Transformed::yes(Expr::Case(case)))
 }
 
-/// Without ANSI, `x IN (...)` mixing STRING with numbers or dates compares
-/// them all as STRING (Spark's `InConversion`).
+/// `x IN (...)` compares as the values' wider type (Spark's `InConversion`):
+/// without ANSI, mixing STRING with numbers or dates compares as STRING.
 fn rewrite_in_list(
     mut in_list: datafusion::logical_expr::expr::InList,
     schema: &DFSchema,
+    ansi: bool,
 ) -> Result<Transformed<Expr>> {
     let types = std::iter::once(in_list.expr.as_ref())
         .chain(&in_list.list)
         .map(|expr| expr.get_type(schema))
         .collect::<Result<Vec<_>>>()?;
-    let Some(target) = branch_target(&types, false) else {
+    let Some(target) = branch_target(&types, ansi) else {
         return Ok(Transformed::no(Expr::InList(in_list)));
     };
     in_list.expr = Box::new(cast_branch(*in_list.expr, &target, schema)?);
@@ -297,8 +302,8 @@ fn rewrite_in_list(
     Ok(Transformed::yes(Expr::InList(in_list)))
 }
 
-/// Result branches of `if`/`ifnull`/`nvl`/`coalesce` unify like CASE (and,
-/// without ANSI, `array` elements).
+/// Result branches of `if`/`ifnull`/`nvl`/`nvl2`/`coalesce`, `array`
+/// elements and `map` keys and values unify like CASE.
 fn rewrite_branch_function(
     mut function: ScalarFunction,
     schema: &DFSchema,
@@ -309,29 +314,70 @@ fn rewrite_branch_function(
         check_stack_types(&function.args, schema)?;
         return Ok(Transformed::no(Expr::ScalarFunction(function)));
     }
-    let first = match function.func.name() {
-        "if" if function.args.len() == 3 => 1,
-        "ifnull" | "nvl" | "coalesce" => 0,
-        "make_array" | "array" if !ansi => 0,
+    let name = function.func.name().to_owned();
+    if matches!(name.as_str(), "greatest" | "least") {
+        return rewrite_extremum(function, schema, ansi);
+    }
+    if name == "map" && function.args.len() % 2 == 0 {
+        let mut changed = false;
+        for offset in 0..2 {
+            let types = function.args.iter().skip(offset).step_by(2);
+            let types = types
+                .map(|arg| arg.get_type(schema))
+                .collect::<Result<Vec<_>>>()?;
+            let Some(target) = branch_target(&types, ansi) else {
+                continue;
+            };
+            for arg in function.args.iter_mut().skip(offset).step_by(2) {
+                *arg = cast_branch(arg.clone(), &target, schema)?;
+            }
+            changed = true;
+        }
+        return Ok(Transformed::new_transformed(
+            Expr::ScalarFunction(function),
+            changed,
+        ));
+    }
+    let first = match name.as_str() {
+        "if" | "nvl2" if function.args.len() == 3 => 1,
+        "ifnull" | "nvl" | "coalesce" | "make_array" | "array" => 0,
         _ => return Ok(Transformed::no(Expr::ScalarFunction(function))),
     };
     let branches = function.args[first..]
         .iter()
         .map(|arg| arg.get_type(schema))
         .collect::<Result<Vec<_>>>()?;
+    // `array` types its elements' nullability itself; a nullable marker on
+    // an element would not survive constant folding (a type mismatch).
+    let element_casts = matches!(name.as_str(), "make_array" | "array");
+    // STRING with numbers under ANSI: `SparkArrayFunction::coerce_types`
+    // promotes them (without ANSI they are STRING, below).
+    if element_casts
+        && ansi
+        && branches.iter().any(is_string)
+        && branches.iter().any(DataType::is_numeric)
+    {
+        return Ok(Transformed::no(Expr::ScalarFunction(function)));
+    }
     let Some(target) = branch_target(&branches, ansi) else {
         return Ok(Transformed::no(Expr::ScalarFunction(function)));
     };
     for arg in &mut function.args[first..] {
-        *arg = cast_branch(arg.clone(), &target, schema)?;
+        *arg = match cast_branch(arg.clone(), &target, schema)? {
+            Expr::ScalarFunction(marker)
+                if element_casts && marker.func.name() == "spark_nullable" =>
+            {
+                marker.args.into_iter().next().expect("one argument")
+            }
+            cast => cast,
+        };
     }
     Ok(Transformed::yes(Expr::ScalarFunction(function)))
 }
 
-/// Spark's common type where it differs from DataFusion's: DATE with
-/// TIMESTAMP is that TIMESTAMP; STRING with integral types is BIGINT and
-/// with floating types DOUBLE (ANSI). Without ANSI a STRING with numbers
-/// or datetimes is STRING (Spark's legacy string promotion).
+/// Spark's common type of branches ([`crate::spark_wider_type`]), when
+/// they differ. Without ANSI a STRING with numbers or datetimes is STRING
+/// (Spark's legacy string promotion).
 fn branch_target(branches: &[DataType], ansi: bool) -> Option<DataType> {
     if !ansi && branches.iter().any(is_string) {
         let promoted = |t: &DataType| {
@@ -344,38 +390,127 @@ fn branch_target(branches: &[DataType], ansi: bool) -> Option<DataType> {
             .all(|t| is_string(t) || t == &DataType::Null || promoted(t));
         return (fits && branches.iter().any(promoted)).then_some(DataType::Utf8);
     }
-    let has_date = branches
-        .iter()
-        .any(|t| matches!(t, DataType::Date32 | DataType::Date64));
-    if let Some(timestamp) = branches
-        .iter()
-        .find(|t| matches!(t, DataType::Timestamp(..)))
-        .filter(|_| has_date)
-    {
-        return Some(timestamp.clone());
-    }
-    let has_string = branches.iter().any(is_string);
-    let numeric = branches
-        .iter()
-        .filter(|t| t.is_integer() || t.is_floating())
-        .collect::<Vec<_>>();
-    let others = branches
-        .iter()
-        .any(|t| !(is_string(t) || t.is_integer() || t.is_floating() || t == &DataType::Null));
-    if !has_string || numeric.is_empty() || others {
+    let first = branches.iter().find(|t| **t != DataType::Null)?;
+    let same =
+        |t: &DataType| t == first || *t == DataType::Null || (is_string(t) && is_string(first));
+    if branches.iter().all(same) {
         return None;
     }
-    Some(if numeric.iter().any(|t| t.is_floating()) {
-        DataType::Float64
-    } else {
-        DataType::Int64
-    })
+    crate::spark_wider_type::wider_common(branches, ansi, true)
+}
+
+/// `greatest`/`least` widen without promoting STRING (Spark's
+/// `findWiderTypeWithoutStringPromotion`); no common type is an error.
+fn rewrite_extremum(
+    mut function: ScalarFunction,
+    schema: &DFSchema,
+    ansi: bool,
+) -> Result<Transformed<Expr>> {
+    let types = function
+        .args
+        .iter()
+        .map(|arg| arg.get_type(schema))
+        .collect::<Result<Vec<_>>>()?;
+    let Some(first) = types.iter().find(|t| **t != DataType::Null) else {
+        return Ok(Transformed::no(Expr::ScalarFunction(function)));
+    };
+    if types.iter().all(|t| t == first || *t == DataType::Null) {
+        return Ok(Transformed::no(Expr::ScalarFunction(function)));
+    }
+    let Some(target) = crate::spark_wider_type::wider_common(&types, ansi, false) else {
+        let atomic = |t: &DataType| {
+            is_string(t)
+                || t.is_numeric()
+                || matches!(
+                    t,
+                    DataType::Null
+                        | DataType::Boolean
+                        | DataType::Date32
+                        | DataType::Timestamp(..)
+                        | DataType::Binary
+                )
+        };
+        if !types.iter().all(atomic) {
+            return Ok(Transformed::no(Expr::ScalarFunction(function)));
+        }
+        let name = function.func.name();
+        let text = |exprs: &[Expr]| {
+            exprs
+                .iter()
+                .map(crate::spark_overflow::spark_text)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let shown = types
+            .iter()
+            .map(|t| format!("\"{}\"", crate::spark_overflow::spark_type(t)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return plan_err!(
+            "[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Cannot resolve \"{name}({})\" due to data type mismatch: Input to `{name}` should all be the same type, but it's [{shown}]. SQLSTATE: 42K09",
+            text(&function.args)
+        );
+    };
+    for arg in &mut function.args {
+        *arg = cast_branch(arg.clone(), &target, schema)?;
+    }
+    Ok(Transformed::yes(Expr::ScalarFunction(function)))
+}
+
+/// UNION columns take the wider type of their inputs: each input gets a
+/// casting projection before DataFusion's coercion unifies them.
+fn widen_union(union: Union, ansi: bool) -> Result<LogicalPlan> {
+    let targets = (0..union.schema.fields().len())
+        .map(|index| {
+            let types = union
+                .inputs
+                .iter()
+                .map(|input| input.schema().field(index).data_type().clone())
+                .collect::<Vec<_>>();
+            branch_target(&types, ansi)
+        })
+        .collect::<Vec<_>>();
+    if targets.iter().all(Option::is_none) {
+        return Ok(LogicalPlan::Union(union));
+    }
+    let inputs = union
+        .inputs
+        .into_iter()
+        .map(|input| {
+            let schema = input.schema().clone();
+            let exprs = schema
+                .iter()
+                .zip(&targets)
+                .map(|((qualifier, field), target)| {
+                    let column = Expr::Column(Column::from((qualifier, field)));
+                    let Some(target) = target else {
+                        return Ok(column);
+                    };
+                    let cast = cast_branch(column.clone(), target, &schema)?;
+                    if cast == column {
+                        return Ok(column);
+                    }
+                    Ok(mark_nullable_casts(cast, &schema, false)?
+                        .alias_qualified(qualifier.cloned(), field.name()))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(std::sync::Arc::new(LogicalPlan::Projection(
+                Projection::try_new(exprs, input)?,
+            )))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(LogicalPlan::Union(Union::try_new_with_loose_types(inputs)?))
 }
 
 fn cast_branch(expr: Expr, target: &DataType, schema: &DFSchema) -> Result<Expr> {
     let data_type = expr.get_type(schema)?;
     let needs_cast = match target {
-        DataType::Timestamp(..) => matches!(data_type, DataType::Date32 | DataType::Date64),
+        // A TIMESTAMP_NTZ reads as local time in a TIMESTAMP.
+        DataType::Timestamp(_, zone) => match data_type {
+            DataType::Date32 | DataType::Date64 => true,
+            DataType::Timestamp(_, None) => zone.is_some(),
+            _ => false,
+        },
         _ => &data_type != target,
     };
     if needs_cast && is_string(target) && data_type.is_floating() {
@@ -387,10 +522,17 @@ fn cast_branch(expr: Expr, target: &DataType, schema: &DFSchema) -> Result<Expr>
             vec![expr],
         )));
     }
-    Ok(if needs_cast {
-        Expr::Cast(Cast::new(Box::new(expr), target.clone()))
+    if !needs_cast {
+        return Ok(expr);
+    }
+    // Spark's cast of a literal STRING is nullable; to the projection's
+    // marking a literal cast to DATE/TIMESTAMP reads as a typed literal.
+    let literal = matches!(expr, Expr::Literal(..));
+    let cast = Expr::Cast(Cast::new(Box::new(expr), target.clone()));
+    Ok(if literal && force_nullable(&data_type, target) {
+        spark_nullable(cast)
     } else {
-        expr
+        cast
     })
 }
 
@@ -865,7 +1007,7 @@ mod decimal_text_tests {
 
 /// Spark's `Cast.forceNullable`: casts that may produce NULL (or fail) on a
 /// non-NULL input are nullable whatever their input.
-fn force_nullable(from: &DataType, to: &DataType) -> bool {
+pub(crate) fn force_nullable(from: &DataType, to: &DataType) -> bool {
     use DataType as T;
     let text = |t: &DataType| matches!(t, T::Utf8 | T::LargeUtf8 | T::Utf8View);
     let binary = |t: &DataType| matches!(t, T::Binary | T::LargeBinary | T::BinaryView);
@@ -904,7 +1046,14 @@ fn force_nullable(from: &DataType, to: &DataType) -> bool {
         (T::Date32, _) => true,
         (_, T::Interval(datafusion::arrow::datatypes::IntervalUnit::MonthDayNano)) => true,
         (f, T::Decimal128(p, s) | T::Decimal256(p, s)) => match digits(f) {
-            Some((whole, scale)) => whole > i16::from(*p) - i16::from(*s) || scale > i16::from(*s),
+            // Spark's `canNullSafeCastToDecimal`: a wider DECIMAL, or one
+            // with more integral digits (rounding cannot overflow it).
+            Some((whole, scale)) => {
+                let integral = i16::from(*p) - i16::from(*s);
+                let wider = whole <= integral && scale <= i16::from(*s);
+                let decimal = matches!(f, T::Decimal128(..) | T::Decimal256(..));
+                !(wider || (decimal && integral > whole))
+            }
             None => true,
         },
         (f, t) if fractional(f) && t.is_integer() => true,
@@ -954,7 +1103,7 @@ pub(crate) fn mark_nullable_casts(expr: Expr, schema: &DFSchema, under_cast: boo
     Ok(spark_nullable(expr))
 }
 
-fn spark_nullable(expr: Expr) -> Expr {
+pub(crate) fn spark_nullable(expr: Expr) -> Expr {
     Expr::ScalarFunction(ScalarFunction::new_udf(
         std::sync::Arc::new(spark_nullable_udf()),
         vec![expr],

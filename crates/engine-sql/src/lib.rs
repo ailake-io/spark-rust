@@ -150,6 +150,7 @@ mod spark_json_tuple;
 mod spark_unbase64;
 pub use spark_delta::DeltaCdfOptions;
 mod spark_cast_rules;
+mod spark_wider_type;
 mod spark_dialect;
 mod spark_zone_names;
 mod spark_division;

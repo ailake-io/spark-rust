@@ -198,3 +198,11 @@ Conferido com probes contra o Spark 4.3.0:
 - `make_timestamp/make_date`: arredondamento de segundos, `DATETIME_FIELD_OUT_OF_BOUNDS`, lacuna de horário de verão, `INVALID_TIMEZONE`; `to_utc_timestamp/from_utc_timestamp` corretos na mudança de horário; `next_day` com `ILLEGAL_DAY_OF_WEEK`; `trunc(date, 'day'/'Q')` NULL; `extract/date_part` com YEAROFWEEK, DOW_ISO e apelidos.
 - Nomes de `F.lit` de timestamp (`TIMESTAMP '...'` no fuso da sessão, `TIMESTAMP_NTZ '...'`).
 
+### 2026-12-24 — coerção de tipos ANSI (`findWiderTypeForTwo`)
+
+- Regra única do Spark para o tipo comum (`spark_wider_type.rs`): inteiro com FLOAT vira DOUBLE; DATE/TIMESTAMP_NTZ/TIMESTAMP viram TIMESTAMP; DECIMAL mantém dígitos inteiros e reduz a escala além de 38; STRING promove para BIGINT/DOUBLE/BOOLEAN/DATE/TIMESTAMP/BINARY sob ANSI; ARRAY/MAP/STRUCT elemento a elemento.
+- Vale em `CASE`/`if`/`nvl`/`ifnull`/`coalesce`/`nvl2`, `array`, chaves e valores de `map`, `IN` sob ANSI, colunas de `UNION`; `greatest`/`least` sem promoção de STRING e com `DATA_DIFF_TYPES`.
+- Comparações: DATE vs TIMESTAMP como TIMESTAMP e STRING vs BOOLEAN como BOOLEAN (nos dois modos); sob ANSI STRING vs outro tipo atômico compara no tipo do outro (`ts > '2024'`).
+- Corrigidos valores errados: `date'2024-01-01' = timestamp'2024-01-01 00:00:00'` (antes false), `greatest('1', 2)` (antes aceito).
+- Sondas do agente (75 consultas, ANSI ligado e desligado): 196 → 106 diferenças, sem regressões. Restantes: INTERSECT/EXCEPT, VALUES com tipos mistos, comparação de tipos complexos, `CASE x WHEN` simples, `null IN (1,'a')`.
+
