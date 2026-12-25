@@ -119,7 +119,7 @@ try:
                             raise RuntimeError("RDD accumulator controls exceed local limit")
                         accumulator_updates.extend(controls)
                         continue
-                    batch = pa.RecordBatch.from_pandas(item, schema=output_schema, preserve_index=False)
+                    batch = pa.RecordBatch.from_arrays([c.combine_chunks() for c in pa.Table.from_pandas(item, schema=output_schema, preserve_index=False).columns], schema=output_schema)
                     # `from_pandas` attaches a pandas metadata blob even when the
                     # declared Spark schema has no metadata. Return the schema
                     # declared by Connect, including its metadata, on the batch.

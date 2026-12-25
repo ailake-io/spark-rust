@@ -7261,10 +7261,24 @@ impl ConnectSession {
                     param_string(params, "predictionCol").unwrap_or_else(|| "prediction".into());
                 let features = extract_features(&schema, &batches, &features_col)?;
                 let clusters = extract_labels(&schema, &batches, &prediction_col)?;
+                let weights = match param_string(params, "weightCol") {
+                    Some(col) => Some(extract_labels(&schema, &batches, &col)?),
+                    None => None,
+                };
+                if let Some(metric) = metric_name.as_deref() {
+                    if metric != "silhouette" {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "ClusteringEvaluator metricName {metric:?} is not supported (silhouette only)"
+                        )));
+                    }
+                }
                 clustering_metric(
                     &features,
                     &clusters,
-                    metric_name.as_deref().unwrap_or("squaredEuclidean"),
+                    weights.as_deref(),
+                    param_string(params, "distanceMeasure")
+                        .as_deref()
+                        .unwrap_or("squaredEuclidean"),
                 )?
             }
             other => {
@@ -8688,69 +8702,25 @@ fn ranking_metric(
 fn clustering_metric(
     features: &[MlVector],
     clusters: &[f64],
+    weights: Option<&[f64]>,
     distance_measure: &str,
 ) -> Result<f64, ConnectError> {
-    if features.len() != clusters.len() || features.is_empty() {
+    let error = |e: engine_ml::ClusteringEvaluatorError| ConnectError::UnsupportedPlan(e.to_string());
+    if features.len() != clusters.len() {
         return Err(ConnectError::UnsupportedPlan(
-            "ML evaluator dataset must be non-empty with matching feature/cluster counts".into(),
+            "ML evaluator dataset must have matching feature/cluster counts".into(),
         ));
     }
-    if distance_measure != "squaredEuclidean" && distance_measure != "cosine" {
-        return Err(ConnectError::UnsupportedPlan(format!(
-            "ClusteringEvaluator distanceMeasure {distance_measure:?} is not supported (squaredEuclidean/cosine only)"
-        )));
-    }
-    let dense: Vec<Vec<f64>> = features.iter().map(|v| v.to_dense()).collect();
-    let dim = dense[0].len();
-    let mut center_entries: Vec<(f64, Vec<f64>, f64)> = Vec::new();
-    for (row, cluster) in dense.iter().zip(clusters) {
-        let idx = match center_entries
-            .iter()
-            .position(|(label, _, _)| label == cluster)
-        {
-            Some(idx) => idx,
-            None => {
-                center_entries.push((*cluster, vec![0.0; dim], 0.0));
-                center_entries.len() - 1
-            }
-        };
-        center_entries[idx].2 += 1.0;
-        for (c, v) in center_entries[idx].1.iter_mut().zip(row.iter()) {
-            *c += *v;
-        }
-    }
-    for (_label, center, count) in center_entries.iter_mut() {
-        for v in center.iter_mut() {
-            *v /= *count;
-        }
-    }
-    let center_of = |cluster: &f64| -> &[f64] {
-        center_entries
-            .iter()
-            .find(|(label, _, _)| label == cluster)
-            .map(|(_, center, _)| center.as_slice())
-            .unwrap_or(&[])
-    };
-    let mut total = 0.0;
-    for (row, cluster) in dense.iter().zip(clusters) {
-        let center = center_of(cluster);
-        total += if distance_measure == "cosine" {
-            let dot: f64 = row.iter().zip(center.iter()).map(|(a, b)| a * b).sum();
-            let norm_row: f64 = row.iter().map(|v| v * v).sum::<f64>().sqrt();
-            let norm_center: f64 = center.iter().map(|v| v * v).sum::<f64>().sqrt();
-            if norm_row == 0.0 || norm_center == 0.0 {
-                1.0
-            } else {
-                1.0 - dot / (norm_row * norm_center)
-            }
-        } else {
-            row.iter()
-                .zip(center.iter())
-                .map(|(a, b)| (a - b) * (a - b))
-                .sum::<f64>()
-        };
-    }
-    Ok(total / features.len() as f64)
+    let examples: Vec<engine_ml::ClusteringExample> = features
+        .iter()
+        .zip(clusters)
+        .map(|(v, c)| engine_ml::ClusteringExample::new(*c, v.to_dense()))
+        .collect();
+    engine_ml::ClusteringEvaluator::new()
+        .with_distance_measure(distance_measure)
+        .map_err(error)?
+        .evaluate(&examples, weights)
+        .map_err(error)
 }
 
 fn multiclass_metric(

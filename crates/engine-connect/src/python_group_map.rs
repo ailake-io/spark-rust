@@ -106,6 +106,7 @@ function = loaded[0] if isinstance(loaded, tuple) else loaded
 input_ipc = read_frame(sys.stdin.buffer)
 key_ipc = read_frame(sys.stdin.buffer)
 schema_ipc = read_frame(sys.stdin.buffer)
+state_frame = read_frame(sys.stdin.buffer)
 if sys.stdin.buffer.read(1):
     raise RuntimeError("unexpected trailing bytes in grouped map input")
 input_reader = pa.ipc.open_stream(input_ipc)
@@ -134,7 +135,7 @@ output_schema = pa.ipc.open_stream(schema_ipc).schema
 def normalize_output(frame):
     if not isinstance(frame, pd.DataFrame):
         raise TypeError(f"grouped Pandas function returned {type(frame).__name__}; expected pandas.DataFrame")
-    batch = pa.RecordBatch.from_pandas(frame, schema=output_schema, preserve_index=False)
+    batch = pa.RecordBatch.from_arrays([c.combine_chunks() for c in pa.Table.from_pandas(frame, schema=output_schema, preserve_index=False).columns], schema=output_schema)
     # `from_pandas` attaches its own schema metadata. The Connect output type
     # is authoritative, so preserve its metadata instead.
     batch = batch.replace_schema_metadata(output_schema.metadata)
@@ -181,32 +182,107 @@ with contextlib.redirect_stdout(sys.stderr):
         def call_function(value):
             return function(group_key, value) if function_arity >= 2 else function(value)
         if eval_type == 208:
-            class _GroupState:
-                def __init__(self):
-                    self._value = None
-                @property
-                def exists(self):
-                    return self._value is not None
-                def get(self):
-                    if self._value is None:
-                        raise ValueError("state does not exist")
-                    return tuple(self._value)
-                @property
-                def getOption(self):
-                    return tuple(self._value) if self._value is not None else None
-                @property
-                def hasTimedOut(self):
-                    return False
-                @property
-                def oldTimeoutTimestamp(self):
-                    return 0
-                def update(self, new_value):
-                    self._value = tuple(new_value)
-                def remove(self):
-                    self._value = None
+            import json as _json
+            import pickle as _pickle
+            _st = _json.loads(state_frame.decode("utf-8") or "{}")
+            _value = tuple(_pickle.loads(bytes.fromhex(_st["value_hex"]))) if _st.get("value_hex") else None
+            _watermark = _st.get("watermark_ms")
+            try:
+                from pyspark.sql.streaming.state import GroupState as _GroupState
+                from pyspark.sql.types import Row as _Row
+            except ImportError:
+                _Row = lambda *values: tuple(values)
+                class _GroupState:
+                    NO_TIMESTAMP = -1
+                    def __init__(self, optionalValue, batchProcessingTimeMs, eventTimeWatermarkMs, timeoutConf, hasTimedOut, watermarkPresent, defined, updated, removed, timeoutTimestamp, keyAsUnsafe, valueSchema):
+                        self._value = optionalValue
+                        self._batch_processing_time_ms = batchProcessingTimeMs
+                        self._event_time_watermark_ms = eventTimeWatermarkMs
+                        self._timeout_conf = timeoutConf
+                        self._has_timed_out = hasTimedOut
+                        self._watermark_present = watermarkPresent
+                        self._defined = defined
+                        self._updated = updated
+                        self._removed = removed
+                        self._timeout_timestamp = timeoutTimestamp
+                        self._old_timeout_timestamp = timeoutTimestamp
+                    @property
+                    def exists(self):
+                        return self._defined
+                    @property
+                    def get(self):
+                        if self._defined:
+                            return tuple(self._value)
+                        raise ValueError("[STATE_NOT_EXISTS] State is either not defined or has already been removed.")
+                    @property
+                    def getOption(self):
+                        return tuple(self._value) if self._defined else None
+                    @property
+                    def hasTimedOut(self):
+                        return self._has_timed_out
+                    @property
+                    def oldTimeoutTimestamp(self):
+                        return self._old_timeout_timestamp
+                    def update(self, newValue):
+                        if newValue is None:
+                            raise TypeError("[CANNOT_BE_NONE] Argument `newValue` cannot be None.")
+                        converted = []
+                        for v in newValue:
+                            if isinstance(v, np.generic):
+                                v = v.tolist()
+                            elif hasattr(v, "to_pytimedelta"):
+                                v = v.to_pytimedelta()
+                            elif hasattr(v, "to_pydatetime"):
+                                v = v.to_pydatetime()
+                            converted.append(v)
+                        self._value = tuple(converted)
+                        self._defined, self._updated, self._removed = True, True, False
+                    def remove(self):
+                        self._defined, self._updated, self._removed = False, False, True
+                    def setTimeoutDuration(self, durationMs):
+                        if isinstance(durationMs, str):
+                            raise TypeError(f"[NOT_EXPECTED_TYPE] The argument `durationMs` is expected to be int, got str.")
+                        if self._timeout_conf != "ProcessingTimeTimeout":
+                            raise RuntimeError("[CANNOT_WITHOUT] Cannot set timeout duration without enabling processing time timeout in applyInPandasWithState.")
+                        if durationMs <= 0:
+                            raise ValueError(f"[VALUE_NOT_POSITIVE] Value for `durationMs` must be positive, got '{type(durationMs).__name__}'.")
+                        self._timeout_timestamp = durationMs + self._batch_processing_time_ms
+                    def setTimeoutTimestamp(self, timestampMs):
+                        import datetime
+                        if self._timeout_conf != "EventTimeTimeout":
+                            raise RuntimeError("[CANNOT_WITHOUT] Cannot set timeout duration without enabling processing time timeout in applyInPandasWithState.")
+                        if isinstance(timestampMs, datetime.datetime):
+                            timestampMs = timestampMs.timestamp() * 1000
+                        if timestampMs <= 0:
+                            raise ValueError(f"[VALUE_NOT_POSITIVE] Value for `timestampMs` must be positive, got '{type(timestampMs).__name__}'.")
+                        if self._event_time_watermark_ms != -1 and timestampMs < self._event_time_watermark_ms:
+                            raise ValueError(f"[INVALID_TIMEOUT_TIMESTAMP] Timeout timestamp ({timestampMs}) cannot be earlier than the current watermark ({self._event_time_watermark_ms}).")
+                        self._timeout_timestamp = timestampMs
+                    def getCurrentWatermarkMs(self):
+                        if not self._watermark_present:
+                            raise RuntimeError("[CANNOT_WITHOUT] Cannot get event time watermark timestamp without setting watermark before applyInPandasWithState.")
+                        return self._event_time_watermark_ms
+                    def getCurrentProcessingTimeMs(self):
+                        return self._batch_processing_time_ms
+                    def __str__(self):
+                        return "GroupState(%s)" % (self.get,) if self._defined else "GroupState(<undefined>)"
+            _state = _GroupState(
+                None if _value is None else _Row(*_value),
+                int(_st.get("processing_ms", 0)),
+                -1 if _watermark is None else int(_watermark),
+                _st.get("timeout_conf", "NoTimeout"),
+                bool(_st.get("timed_out", False)),
+                _watermark is not None,
+                _value is not None,
+                False,
+                False,
+                -1,
+                b"",
+                None,
+            )
             def _state_iter():
-                yield input_value
-            _state = _GroupState()
+                if not _st.get("timed_out", False):
+                    yield input_value
             _result = function(group_key, _state_iter(), _state)
             for frame in _result:
                 batch = normalize_output(frame)
@@ -216,6 +292,10 @@ with contextlib.redirect_stdout(sys.stderr):
                 writer.write_batch(batch)
             if output.tell() > max_bytes:
                 raise RuntimeError(f"grouped map output exceeds local limit of {max_bytes} bytes")
+            _state_out = _json.dumps({
+                "value_hex": _pickle.dumps(tuple(_state._value)).hex() if _state._defined else None,
+                "timeout": int(_state._timeout_timestamp),
+            }).encode("utf-8")
         elif eval_type == 201:
             result = call_function(input_value)
             if not isinstance(result, pd.DataFrame):
@@ -263,6 +343,8 @@ with contextlib.redirect_stdout(sys.stderr):
             if output.tell() > max_bytes:
                 raise RuntimeError(f"grouped map output exceeds local limit of {max_bytes} bytes")
 restore_worker_stdout()
+if eval_type == 208:
+    sys.stdout.buffer.write(struct.pack(">Q", len(_state_out)) + _state_out)
 sys.stdout.buffer.write(output.getvalue())
 "#;
 
@@ -506,6 +588,7 @@ pub(super) async fn execute(
             &input_ipc,
             &key_ipc,
             &schema_ipc,
+            b"",
         )?;
         let group_output = decode_group(&function.function_name, &output_schema, &output_ipc)?;
         for batch in group_output {
@@ -649,6 +732,12 @@ pub(super) async fn execute_with_state(
     let input_relation = plan.input.as_deref().ok_or_else(|| {
         ConnectError::UnsupportedPlan("ApplyInPandasWithState has no input relation".into())
     })?;
+    if !super::streaming::contains_streaming(input_relation) {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "{}java.lang.UnsupportedOperationException] applyInPandasWithState is unsupported in batch query. Use applyInPandas instead.",
+            super::JVM_EXCEPTION_PREFIX
+        )));
+    }
     let function = plan.func.as_ref().ok_or_else(|| {
         ConnectError::UnsupportedPlan("ApplyInPandasWithState has no inline function".into())
     })?;
@@ -684,11 +773,42 @@ pub(super) async fn execute_with_state(
         "applyInPandasWithState",
     )
     .await?;
-    let mut output_batches = Vec::new();
-    let mut total_output_rows = 0_usize;
-    let mut total_output_bytes = 0_usize;
-    let mut total_output_batches = 0_usize;
-    for group in group_rows {
+    // Per-group state lives with the streaming query, keyed by the group
+    // fingerprint; a batch query starts every group without state.
+    let query_context = session
+        .current_tws_query_id
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let watermark_ms = if query_context.is_some() {
+        session
+            .current_tws_watermark_ms
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+    } else {
+        None
+    };
+    let processing_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let timeout_conf = match plan.timeout_conf.as_str() {
+        "ProcessingTimeTimeout" => "ProcessingTimeTimeout",
+        "EventTimeTimeout" => "EventTimeTimeout",
+        _ => "NoTimeout",
+    };
+    const STATE_PREFIX: &str = "applyInPandasWithState\u{0}";
+    let stored_state = |fingerprint: &str| -> Option<serde_json::Value> {
+        let context = query_context.as_ref()?;
+        let snapshots = session.tws_snapshots.read().ok()?;
+        let bytes = snapshots.get(&(context.clone(), format!("{STATE_PREFIX}{fingerprint}")))?;
+        serde_json::from_slice(bytes).ok()
+    };
+    let schema_ipc = encode_schema(&output_schema)?;
+    // (fingerprint, key IPC, input IPC, timed out)
+    let mut calls: Vec<(String, Vec<u8>, Vec<u8>, bool)> = Vec::new();
+    for group in &group_rows {
         let batches = group_record_batches(&input_schema, &source_batches, &group.rows)?;
         let (input_ipc, input_rows, input_bytes) = encode_group(&input_schema, &batches)?;
         if input_rows > MAX_GROUP_ROWS || input_bytes > MAX_GROUP_ARROW_BYTES {
@@ -697,8 +817,56 @@ pub(super) async fn execute_with_state(
             )));
         }
         let key_ipc = encode_group_key(&group.key.0)?;
-        let schema_ipc = encode_schema(&output_schema)?;
-        let output_ipc = run_worker(
+        calls.push((format!("{:?}", group.key.0), key_ipc, input_ipc, false));
+    }
+    // Groups without new data whose timeout passed are called with an empty
+    // iterator and `hasTimedOut`, as Spark's FlatMapGroupsWithStateExec does.
+    let threshold = match timeout_conf {
+        "ProcessingTimeTimeout" => Some(processing_ms),
+        "EventTimeTimeout" => watermark_ms,
+        _ => None,
+    };
+    if let (Some(context), Some(threshold)) = (query_context.as_ref(), threshold) {
+        let mut timed_out: Vec<(String, Vec<u8>)> = Vec::new();
+        if let Ok(snapshots) = session.tws_snapshots.read() {
+            for ((query, name), bytes) in snapshots.iter() {
+                let Some(fingerprint) = name.strip_prefix(STATE_PREFIX) else {
+                    continue;
+                };
+                if query != context || calls.iter().any(|call| call.0 == fingerprint) {
+                    continue;
+                }
+                let Ok(state) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+                    continue;
+                };
+                let timeout = state.get("timeout").and_then(|v| v.as_i64()).unwrap_or(-1);
+                let key_hex = state.get("key_ipc_hex").and_then(|v| v.as_str()).unwrap_or("");
+                if timeout != -1 && timeout < threshold && !key_hex.is_empty() {
+                    timed_out.push((fingerprint.to_string(), hex_decode(key_hex)));
+                }
+            }
+        }
+        timed_out.sort();
+        let (empty_ipc, _, _) = encode_group(&input_schema, &[])?;
+        for (fingerprint, key_ipc) in timed_out {
+            calls.push((fingerprint, key_ipc, empty_ipc.clone(), true));
+        }
+    }
+    let mut output_batches = Vec::new();
+    let mut total_output_rows = 0_usize;
+    let mut total_output_bytes = 0_usize;
+    let mut total_output_batches = 0_usize;
+    let mut new_states: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+    for (fingerprint, key_ipc, input_ipc, timed_out) in calls {
+        let previous = stored_state(&fingerprint);
+        let state_json = serde_json::json!({
+            "value_hex": previous.as_ref().and_then(|state| state.get("value_hex").cloned()),
+            "timeout_conf": timeout_conf,
+            "timed_out": timed_out,
+            "watermark_ms": watermark_ms,
+            "processing_ms": processing_ms,
+        });
+        let output = run_worker(
             &function.function_name,
             &python.command,
             &python.python_ver,
@@ -706,8 +874,28 @@ pub(super) async fn execute_with_state(
             &input_ipc,
             &key_ipc,
             &schema_ipc,
+            state_json.to_string().as_bytes(),
         )?;
-        let group_output = decode_group(&function.function_name, &output_schema, &output_ipc)?;
+        let (state_out, output_ipc) = split_state_frame(&output)?;
+        let state_out: serde_json::Value = serde_json::from_slice(state_out).map_err(|error| {
+            ConnectError::UnsupportedPlan(format!(
+                "applyInPandasWithState worker returned invalid state: {error}"
+            ))
+        })?;
+        let saved = state_out
+            .get("value_hex")
+            .and_then(|v| v.as_str())
+            .map(|value_hex| {
+                serde_json::json!({
+                    "value_hex": value_hex,
+                    "timeout": state_out.get("timeout").and_then(|v| v.as_i64()).unwrap_or(-1),
+                    "key_ipc_hex": hex_encode(&key_ipc),
+                })
+                .to_string()
+                .into_bytes()
+            });
+        new_states.push((fingerprint, saved));
+        let group_output = decode_group(&function.function_name, &output_schema, output_ipc)?;
         for batch in group_output {
             total_output_rows = total_output_rows.saturating_add(batch.num_rows());
             total_output_bytes = total_output_bytes.saturating_add(batch.get_array_memory_size());
@@ -723,10 +911,46 @@ pub(super) async fn execute_with_state(
             output_batches.push(batch);
         }
     }
+    if let Some(context) = &query_context {
+        let mut snapshots = session.tws_snapshots.write().map_err(|_| {
+            ConnectError::UnsupportedPlan("applyInPandasWithState state lock is poisoned".into())
+        })?;
+        for (fingerprint, saved) in new_states {
+            let key = (context.clone(), format!("{STATE_PREFIX}{fingerprint}"));
+            match saved {
+                Some(bytes) => {
+                    snapshots.insert(key, bytes);
+                }
+                None => {
+                    snapshots.remove(&key);
+                }
+            }
+        }
+    }
     session
         .sql
         .read_batches(output_schema, vec![output_batches])
         .map_err(ConnectError::Sql)
+}
+
+fn split_state_frame(output: &[u8]) -> Result<(&[u8], &[u8]), ConnectError> {
+    let invalid =
+        || ConnectError::UnsupportedPlan("applyInPandasWithState worker output has no state".into());
+    let header: [u8; 8] = output.get(..8).ok_or_else(invalid)?.try_into().map_err(|_| invalid())?;
+    let length = usize::try_from(u64::from_be_bytes(header)).map_err(|_| invalid())?;
+    let end = 8usize.checked_add(length).filter(|end| *end <= output.len()).ok_or_else(invalid)?;
+    Ok((&output[8..end], &output[end..]))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex_decode(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .filter_map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
+        .collect()
 }
 
 pub(super) fn normalize_group_key(value: ScalarValue) -> ScalarValue {
@@ -870,6 +1094,7 @@ fn run_worker(
     input_ipc: &[u8],
     key_ipc: &[u8],
     schema_ipc: &[u8],
+    state_json: &[u8],
 ) -> Result<Vec<u8>, ConnectError> {
     let executable =
         std::env::var_os("SPARK_RUST_PYTHON_EXECUTABLE").unwrap_or_else(|| "python3".into());
@@ -903,6 +1128,7 @@ fn run_worker(
         .and_then(|_| write_frame(&mut stdin, input_ipc))
         .and_then(|_| write_frame(&mut stdin, key_ipc))
         .and_then(|_| write_frame(&mut stdin, schema_ipc))
+        .and_then(|_| write_frame(&mut stdin, state_json))
         .map_err(|error| {
             ConnectError::UnsupportedPlan(format!(
                 "could not write Python GroupMap input for {function_name}: {error}"
@@ -1070,7 +1296,7 @@ try:
             self._store["maps"].pop(stateName, None)
 
     def _normalize_pandas(frame):
-        batch = pa.RecordBatch.from_pandas(frame, schema=output_schema, preserve_index=False)
+        batch = pa.RecordBatch.from_arrays([c.combine_chunks() for c in pa.Table.from_pandas(frame, schema=output_schema, preserve_index=False).columns], schema=output_schema)
         return batch.replace_schema_metadata(output_schema.metadata)
 
     def _collect_pandas(result):

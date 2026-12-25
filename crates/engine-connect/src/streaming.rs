@@ -932,6 +932,11 @@ fn normalize_relation_for_checkpoint(relation: &mut proto::Relation) {
                 normalize_relation_for_checkpoint(input);
             }
         }
+        Some(proto::relation::RelType::ApplyInPandasWithState(plan)) => {
+            if let Some(input) = &mut plan.input {
+                normalize_relation_for_checkpoint(input);
+            }
+        }
         Some(proto::relation::RelType::SubqueryAlias(plan)) => {
             if let Some(input) = &mut plan.input {
                 normalize_relation_for_checkpoint(input);
@@ -1014,6 +1019,9 @@ pub(crate) fn contains_streaming(rel: &proto::Relation) -> bool {
         Some(proto::relation::RelType::GroupMap(g)) => {
             g.input.as_ref().is_some_and(|i| contains_streaming(i))
         }
+        Some(proto::relation::RelType::ApplyInPandasWithState(g)) => {
+            g.input.as_ref().is_some_and(|i| contains_streaming(i))
+        }
         Some(proto::relation::RelType::SubqueryAlias(a)) => {
             a.input.as_ref().is_some_and(|i| contains_streaming(i))
         }
@@ -1070,6 +1078,7 @@ fn contains_aggregate(rel: &proto::Relation) -> bool {
         Some(RelType::Deduplicate(p)) => p.input.as_deref().is_some_and(contains_aggregate),
         Some(RelType::SubqueryAlias(p)) => p.input.as_deref().is_some_and(contains_aggregate),
         Some(RelType::GroupMap(p)) => p.input.as_deref().is_some_and(contains_aggregate),
+        Some(RelType::ApplyInPandasWithState(p)) => p.input.as_deref().is_some_and(contains_aggregate),
         Some(RelType::WithColumns(p)) => p.input.as_deref().is_some_and(contains_aggregate),
         Some(RelType::WithColumnsRenamed(p)) => p.input.as_deref().is_some_and(contains_aggregate),
         Some(RelType::Drop(p)) => p.input.as_deref().is_some_and(contains_aggregate),
@@ -2081,6 +2090,14 @@ fn unsupported_streaming(message: &str) -> ConnectError {
     ConnectError::UnsupportedPlan(format!("{}{message};", super::UNCLASSIFIED_ANALYSIS_ERROR))
 }
 
+/// Whether `rel` runs `applyInPandasWithState` (per-group state with timeouts).
+fn contains_group_state(rel: &proto::Relation) -> bool {
+    matches!(
+        rel.rel_type,
+        Some(proto::relation::RelType::ApplyInPandasWithState(_))
+    ) || relation_children(rel).into_iter().any(contains_group_state)
+}
+
 pub(crate) fn relation_children(rel: &proto::Relation) -> Vec<&proto::Relation> {
     use proto::relation::RelType as R;
     let children = match &rel.rel_type {
@@ -2095,6 +2112,7 @@ pub(crate) fn relation_children(rel: &proto::Relation) -> Vec<&proto::Relation> 
         Some(R::WithWatermark(x)) => vec![&x.input],
         Some(R::Deduplicate(x)) => vec![&x.input],
         Some(R::GroupMap(x)) => vec![&x.input],
+        Some(R::ApplyInPandasWithState(x)) => vec![&x.input],
         _ => return stateless_input(rel).into_iter().collect(),
     };
     children.into_iter().filter_map(|child| child.as_deref()).collect()
@@ -2455,6 +2473,9 @@ fn detect_source(rel: &proto::Relation) -> Option<SourceKind> {
         Some(proto::relation::RelType::GroupMap(g)) => {
             g.input.as_ref().and_then(|i| detect_source(i))
         }
+        Some(proto::relation::RelType::ApplyInPandasWithState(g)) => {
+            g.input.as_ref().and_then(|i| detect_source(i))
+        }
         Some(proto::relation::RelType::SubqueryAlias(a)) => {
             a.input.as_ref().and_then(|i| detect_source(i))
         }
@@ -2498,6 +2519,7 @@ fn has_stream_stream_join(rel: &proto::Relation) -> bool {
         Some(R::Deduplicate(x)) => &x.input,
         Some(R::Hint(x)) => &x.input,
         Some(R::GroupMap(x)) => &x.input,
+        Some(R::ApplyInPandasWithState(x)) => &x.input,
         Some(R::SubqueryAlias(x)) => &x.input,
         Some(R::WithColumns(x)) => &x.input,
         Some(R::WithColumnsRenamed(x)) => &x.input,
@@ -3976,6 +3998,17 @@ fn rewrite_source(
                 )));
             }
         }
+        Some(proto::relation::RelType::ApplyInPandasWithState(g)) => {
+            if let Some(input) = &g.input {
+                let input = input.clone();
+                g.input = Some(Box::new(rewrite_source(
+                    &input,
+                    replacement,
+                    watermark,
+                    dedup,
+                )));
+            }
+        }
         Some(proto::relation::RelType::SubqueryAlias(a)) => {
             if let Some(input) = &a.input {
                 let input = input.clone();
@@ -4919,7 +4952,9 @@ async fn run_streaming_loop(
         };
         let (plan_watermark, plan_dedup) = extract_plan_specs(&input_relation);
         let stateful_watermark = plan_watermark.is_some()
-            && (plan_dedup.is_some() || contains_aggregate(&input_relation) && !complete_mode);
+            && (plan_dedup.is_some()
+                || contains_aggregate(&input_relation) && !complete_mode
+                || contains_group_state(&input_relation));
         let mut batch_watermark_ms = checkpoint_watermark_ms;
         let mut data_batches: u64 = 0;
         let mut partial = if complete_mode || update_snapshot_mode || append_watermark.is_some() {
@@ -6003,6 +6038,21 @@ async fn collect_plain_trigger(
             Ok((batches, exhausted))
         }
     }
+}
+
+/// `options` without the streaming file source's own options.
+pub(crate) fn without_file_source_options(
+    options: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    options
+        .iter()
+        .filter(|(key, _)| {
+            !STREAMING_FILE_SOURCE_OPTIONS
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(key))
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
 }
 
 /// Options of Spark's streaming file source (not passed to the reader).

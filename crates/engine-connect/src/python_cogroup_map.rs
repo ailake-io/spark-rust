@@ -92,7 +92,7 @@ except (TypeError, ValueError): arity = 2
 def normalize(frame):
     if not isinstance(frame, pd.DataFrame):
         raise TypeError(f"cogroup function returned {type(frame).__name__}; expected pandas.DataFrame")
-    batch = pa.RecordBatch.from_pandas(frame, schema=output_schema, preserve_index=False)
+    batch = pa.RecordBatch.from_arrays([c.combine_chunks() for c in pa.Table.from_pandas(frame, schema=output_schema, preserve_index=False).columns], schema=output_schema)
     batch = batch.replace_schema_metadata(output_schema.metadata)
     if not batch.schema.equals(output_schema, check_metadata=True):
         raise TypeError(f"cogroup function returned schema {batch.schema}; expected {output_schema}")
