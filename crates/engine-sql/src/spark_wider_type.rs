@@ -213,6 +213,157 @@ fn complex(
     }
 }
 
+/// `findTightestCommonType` with integrals inside a wider DECIMAL and
+/// complex types element-wise.
+fn tightest_nested(a: &DataType, b: &DataType, ansi: bool) -> Option<DataType> {
+    let digits = |t: &DataType| match t {
+        DataType::Int8 => Some(3),
+        DataType::Int16 => Some(5),
+        DataType::Int32 => Some(10),
+        DataType::Int64 => Some(20),
+        _ => None,
+    };
+    let integral_decimal = |x: &DataType, y: &DataType| match y {
+        DataType::Decimal128(p, s) if i16::from(*p) - i16::from(*s) >= digits(x)? => {
+            Some(y.clone())
+        }
+        _ => None,
+    };
+    if let (DataType::Struct(xs), DataType::Struct(ys)) = (a, b) {
+        // Compared by position: the names need not match.
+        if xs.len() != ys.len() {
+            return None;
+        }
+        return xs
+            .iter()
+            .zip(ys.iter())
+            .map(|(x, y)| {
+                let data_type = tightest_nested(x.data_type(), y.data_type(), ansi)?;
+                Some(x.as_ref().clone().with_data_type(data_type))
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(|fields| DataType::Struct(fields.into()));
+    }
+    tightest(a, b, ansi)
+        .or_else(|| integral_decimal(a, b))
+        .or_else(|| integral_decimal(b, a))
+        .or_else(|| complex(a, b, &|x, y| tightest_nested(x, y, ansi)))
+}
+
+/// Equal types but for field names and nullability (DataFusion compares
+/// those as they are).
+fn equal_structurally(a: &DataType, b: &DataType) -> bool {
+    match (a, b) {
+        (DataType::List(x), DataType::List(y)) => equal_structurally(x.data_type(), y.data_type()),
+        (DataType::Struct(xs), DataType::Struct(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys.iter())
+                    .all(|(x, y)| equal_structurally(x.data_type(), y.data_type()))
+        }
+        _ => a == b,
+    }
+}
+
+fn all_nullable(data_type: &DataType) -> DataType {
+    match data_type {
+        DataType::List(field) => DataType::List(Arc::new(
+            field
+                .as_ref()
+                .clone()
+                .with_data_type(all_nullable(field.data_type()))
+                .with_nullable(true),
+        )),
+        DataType::Struct(fields) => DataType::Struct(
+            fields
+                .iter()
+                .map(|f| {
+                    f.as_ref()
+                        .clone()
+                        .with_data_type(all_nullable(f.data_type()))
+                        .with_nullable(true)
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+pub(crate) fn contains_map(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Map(..) => true,
+        DataType::List(field) | DataType::LargeList(field) | DataType::FixedSizeList(field, _) => {
+            contains_map(field.data_type())
+        }
+        DataType::Struct(fields) => fields.iter().any(|f| contains_map(f.data_type())),
+        _ => false,
+    }
+}
+
+fn is_nested(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::List(_)
+            | DataType::LargeList(_)
+            | DataType::FixedSizeList(..)
+            | DataType::Struct(_)
+            | DataType::Map(..)
+    )
+}
+
+/// Spark's comparison of ARRAY/STRUCT/MAP operands: their tightest common
+/// type (casts for the operands that differ), else DataFusion's error text
+/// (mapped to BINARY_OP_DIFF_TYPES); a MAP anywhere is not orderable.
+pub(crate) fn nested_comparison(
+    left: &Expr,
+    lt: &DataType,
+    op: datafusion::logical_expr::Operator,
+    right: &Expr,
+    rt: &DataType,
+    ansi: bool,
+) -> datafusion::common::Result<Option<(Expr, Expr)>> {
+    use datafusion::logical_expr::Operator;
+    if !is_nested(lt) && !is_nested(rt) {
+        return Ok(None);
+    }
+    let Some(target) = tightest_nested(lt, rt, ansi) else {
+        return datafusion::common::plan_err!(
+            "Cannot infer common argument type for comparison operation {lt} {op} {rt}"
+        );
+    };
+    if contains_map(&target) {
+        // Spark's `a != b` is `NOT (a = b)`.
+        let symbol = match op {
+            Operator::Eq | Operator::NotEq => "=",
+            Operator::IsNotDistinctFrom => "<=>",
+            other => &other.to_string(),
+        };
+        return datafusion::common::plan_err!(
+            "[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE] Cannot resolve \"({} {symbol} {})\" due to data type mismatch: The `{symbol}` does not support ordering on type \"{}\". SQLSTATE: 42K09",
+            crate::spark_overflow::spark_text(left),
+            crate::spark_overflow::spark_text(right),
+            crate::spark_error_sql::type_sql(&target)
+        );
+    }
+    if equal_structurally(lt, rt) {
+        return Ok(None);
+    }
+    // Elements of either side may be NULL: DataFusion compares nested
+    // values only with equal nullability.
+    let target = all_nullable(&target);
+    let cast = |expr: &Expr, data_type: &DataType| {
+        // Equal types too: a folded literal can be non-null where its
+        // planned type is nullable.
+        if data_type == &DataType::Null {
+            expr.clone()
+        } else {
+            Expr::Cast(Cast::new(Box::new(expr.clone()), target.clone()))
+        }
+    };
+    Ok(Some((cast(left, lt), cast(right, rt))))
+}
+
 /// Spark's operand types for a comparison where DataFusion's differ: a
 /// DATE with a TIMESTAMP compares as that TIMESTAMP (the date at local
 /// midnight), TIMESTAMP_NTZ with TIMESTAMP as TIMESTAMP, a STRING with a
@@ -383,6 +534,40 @@ mod tests {
                 true
             ),
             None
+        );
+    }
+}
+
+#[cfg(test)]
+mod nested_comparison_tests {
+    use super::*;
+    use datafusion::logical_expr::{Operator, col};
+
+    #[test]
+    fn nested_operands_take_the_tightest_type() {
+        let list = |t: DataType| DataType::new_list(t, true);
+        let (l, r) = nested_comparison(
+            &col("a"),
+            &list(DataType::Float32),
+            Operator::Eq,
+            &col("b"),
+            &list(DataType::Float64),
+            true,
+        )
+        .unwrap()
+        .expect("cast");
+        assert!(matches!(l, Expr::Cast(_)), "{l}");
+        assert!(matches!(r, Expr::Cast(_)), "{r}");
+        assert!(
+            nested_comparison(
+                &col("a"),
+                &list(DataType::Int32),
+                Operator::Eq,
+                &col("b"),
+                &list(DataType::Decimal128(2, 1)),
+                true,
+            )
+            .is_err()
         );
     }
 }

@@ -9,11 +9,13 @@
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::common::{Column, DFSchema, Result, ScalarValue, plan_err};
-use datafusion::logical_expr::expr::{Case, Cast, ScalarFunction, TryCast};
+use datafusion::common::{Column, DFSchema, JoinType, NullEquality, Result, ScalarValue, plan_err};
+use datafusion::logical_expr::expr::{BinaryExpr, Case, Cast, ScalarFunction, TryCast};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::utils::merge_schema;
-use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, Projection, Union, lit};
+use datafusion::logical_expr::{
+    Expr, ExprSchemable, Join, LogicalPlan, Operator, Projection, Union, lit,
+};
 use datafusion::optimizer::AnalyzerRule;
 
 #[derive(Debug, Default)]
@@ -29,6 +31,7 @@ impl AnalyzerRule for SparkCastRule {
         plan.transform_up_with_subqueries(|plan| {
             let plan = match plan {
                 LogicalPlan::Union(union) => widen_union(union, ansi)?,
+                LogicalPlan::Join(join) => widen_set_operation(join, ansi)?,
                 plan => plan,
             };
             let schema = merge_schema(&plan.inputs());
@@ -125,6 +128,38 @@ fn rewrite(expr: Expr, schema: &DFSchema, ansi: bool) -> Result<Transformed<Expr
             rewrite_cast(*inner, field.data_type().clone(), true, schema, ansi)
         }
         Expr::Case(case) => rewrite_case(case, schema, ansi),
+        Expr::BinaryExpr(binary)
+            if matches!(
+                binary.op,
+                Operator::Eq
+                    | Operator::NotEq
+                    | Operator::Lt
+                    | Operator::LtEq
+                    | Operator::Gt
+                    | Operator::GtEq
+                    | Operator::IsNotDistinctFrom
+            ) =>
+        {
+            let (Ok(lt), Ok(rt)) = (binary.left.get_type(schema), binary.right.get_type(schema))
+            else {
+                return Ok(Transformed::no(Expr::BinaryExpr(binary)));
+            };
+            match crate::spark_wider_type::nested_comparison(
+                &binary.left,
+                &lt,
+                binary.op,
+                &binary.right,
+                &rt,
+                ansi,
+            )? {
+                Some((left, right)) => Ok(Transformed::yes(Expr::BinaryExpr(BinaryExpr::new(
+                    Box::new(left),
+                    binary.op,
+                    Box::new(right),
+                )))),
+                None => Ok(Transformed::no(Expr::BinaryExpr(binary))),
+            }
+        }
         Expr::InList(in_list) => rewrite_in_list(in_list, schema, ansi),
         Expr::ScalarFunction(function) => rewrite_branch_function(function, schema, ansi),
         // Spark's FILTER (WHERE ...) of an aggregate must be BOOLEAN.
@@ -245,6 +280,33 @@ fn rewrite_cast(
 }
 
 fn rewrite_case(mut case: Case, schema: &DFSchema, ansi: bool) -> Result<Transformed<Expr>> {
+    // Spark's `CASE x WHEN v ...` is `CASE WHEN x = v ...`: the keys
+    // compare as `=` does (`CASE 'a' WHEN 1` as BIGINT under ANSI).
+    if let Some(operand) = case.expr.take() {
+        case.when_then_expr = case
+            .when_then_expr
+            .into_iter()
+            .map(|(when, then)| {
+                let (mut left, mut right) = (operand.as_ref().clone(), *when);
+                // SparkOverflowRule's comparison types ran before.
+                if let (Ok(lt), Ok(rt)) = (left.get_type(schema), right.get_type(schema)) {
+                    if let Some((l, r)) =
+                        crate::spark_wider_type::comparison_operands(&left, &lt, &right, &rt, ansi)
+                    {
+                        (left, right) = (l, r);
+                    }
+                }
+                (
+                    Box::new(Expr::BinaryExpr(BinaryExpr::new(
+                        Box::new(left),
+                        Operator::Eq,
+                        Box::new(right),
+                    ))),
+                    then,
+                )
+            })
+            .collect();
+    }
     if case.expr.is_none() {
         for (when, _) in &case.when_then_expr {
             let data_type = when.get_type(schema)?;
@@ -290,6 +352,13 @@ fn rewrite_in_list(
         .chain(&in_list.list)
         .map(|expr| expr.get_type(schema))
         .collect::<Result<Vec<_>>>()?;
+    if crate::spark_wider_type::contains_map(&types[0]) {
+        return plan_err!(
+            "[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE] Cannot resolve \"{}\" due to data type mismatch: The `in` does not support ordering on type \"{}\". SQLSTATE: 42K09",
+            crate::spark_overflow::spark_text(&Expr::InList(in_list.clone())),
+            crate::spark_error_sql::type_sql(&types[0])
+        );
+    }
     let Some(target) = branch_target(&types, ansi) else {
         return Ok(Transformed::no(Expr::InList(in_list)));
     };
@@ -476,30 +545,82 @@ fn widen_union(union: Union, ansi: bool) -> Result<LogicalPlan> {
     let inputs = union
         .inputs
         .into_iter()
-        .map(|input| {
-            let schema = input.schema().clone();
-            let exprs = schema
-                .iter()
-                .zip(&targets)
-                .map(|((qualifier, field), target)| {
-                    let column = Expr::Column(Column::from((qualifier, field)));
-                    let Some(target) = target else {
-                        return Ok(column);
-                    };
-                    let cast = cast_branch(column.clone(), target, &schema)?;
-                    if cast == column {
-                        return Ok(column);
-                    }
-                    Ok(mark_nullable_casts(cast, &schema, false)?
-                        .alias_qualified(qualifier.cloned(), field.name()))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Ok(std::sync::Arc::new(LogicalPlan::Projection(
-                Projection::try_new(exprs, input)?,
-            )))
-        })
+        .map(|input| cast_input(input, &targets))
         .collect::<Result<Vec<_>>>()?;
     Ok(LogicalPlan::Union(Union::try_new_with_loose_types(inputs)?))
+}
+
+/// A projection casting `input`'s columns to their `targets`.
+fn cast_input(
+    input: std::sync::Arc<LogicalPlan>,
+    targets: &[Option<DataType>],
+) -> Result<std::sync::Arc<LogicalPlan>> {
+    let schema = input.schema().clone();
+    let exprs = schema
+        .iter()
+        .zip(targets)
+        .map(|((qualifier, field), target)| {
+            let column = Expr::Column(Column::from((qualifier, field)));
+            let Some(target) = target else {
+                return Ok(column);
+            };
+            let cast = cast_branch(column.clone(), target, &schema)?;
+            if cast == column {
+                return Ok(column);
+            }
+            Ok(mark_nullable_casts(cast, &schema, false)?
+                .alias_qualified(qualifier.cloned(), field.name()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(std::sync::Arc::new(LogicalPlan::Projection(
+        Projection::try_new(exprs, input)?,
+    )))
+}
+
+/// INTERSECT / EXCEPT (DataFusion's null-equal semi/anti join on every
+/// column) take the wider type of both sides, as UNION does; DataFusion
+/// keeps the left side's types.
+fn widen_set_operation(join: Join, ansi: bool) -> Result<LogicalPlan> {
+    let set_operation = matches!(join.join_type, JoinType::LeftSemi | JoinType::LeftAnti)
+        && join.null_equality == NullEquality::NullEqualsNull
+        && join.filter.is_none()
+        && join.on.len() == join.left.schema().fields().len()
+        && join.on.len() == join.right.schema().fields().len();
+    if !set_operation {
+        return Ok(LogicalPlan::Join(join));
+    }
+    let targets = join
+        .left
+        .schema()
+        .fields()
+        .iter()
+        .zip(join.right.schema().fields())
+        .map(|(left, right)| {
+            branch_target(&[left.data_type().clone(), right.data_type().clone()], ansi)
+        })
+        .collect::<Vec<_>>();
+    if targets.iter().all(Option::is_none) {
+        return Ok(LogicalPlan::Join(join));
+    }
+    let left = cast_input(join.left, &targets)?;
+    let right = cast_input(join.right, &targets)?;
+    let on = left
+        .schema()
+        .columns()
+        .into_iter()
+        .zip(right.schema().columns())
+        .map(|(left, right)| (Expr::Column(left), Expr::Column(right)))
+        .collect();
+    Ok(LogicalPlan::Join(Join::try_new(
+        left,
+        right,
+        on,
+        None,
+        join.join_type,
+        join.join_constraint,
+        join.null_equality,
+        join.null_aware,
+    )?))
 }
 
 fn cast_branch(expr: Expr, target: &DataType, schema: &DFSchema) -> Result<Expr> {

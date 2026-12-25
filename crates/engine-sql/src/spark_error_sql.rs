@@ -74,6 +74,7 @@ pub fn spark_sql_error(message: &str, sql: &str) -> Option<String> {
     let nodes = nodes(sql)?;
     [
         comparison_error,
+        ordering_error,
         cast_error,
         filter_error,
         generator_error,
@@ -788,6 +789,62 @@ fn comparison_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
         "[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot resolve \"{name}\" due to data type mismatch: the left and right operands of the binary operator have incompatible types (\"{}\" and \"{}\"). SQLSTATE: 42K09{};",
         type_sql(&left_type),
         type_sql(&right_type),
+        place(sql, start(sql, expr)?)
+    ))
+}
+
+/// A comparison's INVALID_ORDERING_TYPE: the comparison of the text with
+/// that operator (the planner's text renders literals its own way).
+fn ordering_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
+    let rest = after(
+        message,
+        "[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE] Cannot resolve \"",
+    )?;
+    let (_, rest) = rest.split_once("\" due to data type mismatch: The `")?;
+    let (symbol, rest) = rest.split_once('`')?;
+    let (_, data_type) = rest.split_once(" on type ")?;
+    let (data_type, _) = data_type.split_once(". SQLSTATE")?;
+    let matches = |op: &BinaryOperator| match symbol {
+        "=" => matches!(op, BinaryOperator::Eq | BinaryOperator::NotEq),
+        "<=>" => matches!(op, BinaryOperator::Spaceship),
+        "<" => matches!(op, BinaryOperator::Lt),
+        "<=" => matches!(op, BinaryOperator::LtEq),
+        ">" => matches!(op, BinaryOperator::Gt),
+        ">=" => matches!(op, BinaryOperator::GtEq),
+        _ => false,
+    };
+    if symbol == "in" {
+        // Spark places `x IN (..)` at its IN keyword.
+        let (expr, inner) = nodes.exprs.iter().find_map(|expr| match expr {
+            Expr::InList { expr: inner, .. } => Some((expr, inner)),
+            _ => None,
+        })?;
+        let after = end(sql, inner)?;
+        let at = after + (sql[after..].len() - sql[after..].trim_start().len());
+        return Some(format!(
+            "[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE] Cannot resolve \"{}\" due to data type mismatch: The `in` does not support ordering on type {data_type}. SQLSTATE: 42K09{};",
+            spark_name(expr)?,
+            place(sql, at)
+        ));
+    }
+    let (expr, left, right) = nodes.exprs.iter().find_map(|expr| match expr {
+        Expr::BinaryOp { left, op, right } if matches(op) => Some((expr, left, right)),
+        _ => None,
+    })?;
+    let op = match symbol {
+        "=" => BinaryOperator::Eq,
+        _ => match expr {
+            Expr::BinaryOp { op, .. } => op.clone(),
+            _ => return None,
+        },
+    };
+    let name = spark_name(&Expr::BinaryOp {
+        left: left.clone(),
+        op,
+        right: right.clone(),
+    })?;
+    Some(format!(
+        "[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE] Cannot resolve \"{name}\" due to data type mismatch: The `{symbol}` does not support ordering on type {data_type}. SQLSTATE: 42K09{};",
         place(sql, start(sql, expr)?)
     ))
 }
