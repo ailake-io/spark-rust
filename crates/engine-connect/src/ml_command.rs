@@ -130,6 +130,10 @@ pub(crate) struct MlSummaryData {
     pub(crate) explained_variance: Option<f64>,
     pub(crate) r2adj: Option<f64>,
     pub(crate) degrees_of_freedom: Option<i64>,
+    /// LinearRegression (normal equations): per coefficient, intercept last.
+    pub(crate) coefficient_standard_errors: Vec<f64>,
+    pub(crate) t_values: Vec<f64>,
+    pub(crate) p_values: Vec<f64>,
     pub(crate) num_instances: i64,
     /// KMeans: assignment per row, k, training cost and iterations.
     pub(crate) cluster: Vec<i32>,
@@ -7365,7 +7369,8 @@ impl ConnectSession {
                     persisted.min_confidence,
                     persisted.items_col.clone(),
                     persisted.prediction_col.clone(),
-                );
+                )
+                .map_err(ml_err)?;
                 let mut params_map = std::collections::HashMap::new();
                 for (key, value) in [("itemsCol", persisted.items_col.clone()), ("predictionCol", persisted.prediction_col.clone())] {
                     if let Ok(lit) = scalar_to_connect_literal(ScalarValue::Utf8(Some(value))) {
@@ -8220,6 +8225,43 @@ impl ConnectSession {
                 let intercept = if fit_intercept { 1.0 } else { 0.0 };
                 let dof = n - p - intercept;
                 summary.degrees_of_freedom = Some(dof as i64);
+                // Spark's normal solver: diag((A'A)^-1) * rss / dof, A = [X | 1].
+                let width = p as usize + usize::from(fit_intercept);
+                // ponytail: local O(n·p²) Gram; bounded, a distributed Gram if bigger inputs matter.
+                if p as usize <= 4096 && dof > 0.0 && (features.len() as f64) * (width * width) as f64 <= 2e9 {
+                    let mut gram = vec![vec![0.0; width]; width];
+                    for vector in &features {
+                        let mut row = vector.to_dense();
+                        if fit_intercept {
+                            row.push(1.0);
+                        }
+                        for i in 0..width {
+                            for j in 0..width {
+                                gram[i][j] += row[i] * row[j];
+                            }
+                        }
+                    }
+                    if let Some(inverse_diag) = inverse_diagonal(gram) {
+                        let rss: f64 = summary.residuals.iter().map(|r| r * r).sum();
+                        let sigma2 = rss / dof;
+                        let mut coefficients = m.coefficients().to_vec();
+                        if fit_intercept {
+                            coefficients.push(m.intercept());
+                        }
+                        summary.coefficient_standard_errors =
+                            inverse_diag.iter().map(|d| (d * sigma2).sqrt()).collect();
+                        summary.t_values = coefficients
+                            .iter()
+                            .zip(&summary.coefficient_standard_errors)
+                            .map(|(c, se)| c / se)
+                            .collect();
+                        summary.p_values = summary
+                            .t_values
+                            .iter()
+                            .map(|t| engine_ml::student_t_two_sided_p_value(*t, dof))
+                            .collect();
+                    }
+                }
                 summary.r2adj = summary.r2.map(|r2| {
                     if fit_intercept {
                         1.0 - (1.0 - r2) * (n - 1.0) / dof
@@ -8446,6 +8488,15 @@ impl ConnectSession {
                         return param_result(ScalarValue::Int64(summary.degrees_of_freedom))
                     }
                     "numInstances" => return param_result(ScalarValue::Int64(Some(summary.num_instances))),
+                    "coefficientStandardErrors" | "tValues" | "pValues"
+                        if !summary.coefficient_standard_errors.is_empty() =>
+                    {
+                        return double_array_param_result(match method.as_str() {
+                            "coefficientStandardErrors" => &summary.coefficient_standard_errors,
+                            "tValues" => &summary.t_values,
+                            _ => &summary.p_values,
+                        });
+                    }
                     "k" if summary.k > 0 => return param_result(ScalarValue::Int32(Some(summary.k as i32))),
                     "trainingCost" if summary.training_cost.is_some() => {
                         return param_result(ScalarValue::Float64(summary.training_cost))
@@ -15046,4 +15097,36 @@ fn string_list_literal(values: &[&str]) -> proto::expression::Literal {
                 .collect(),
         })),
     }
+}
+
+/// Diagonal of the inverse of a symmetric positive definite matrix
+/// (Gauss-Jordan with partial pivoting); `None` when singular.
+fn inverse_diagonal(mut a: Vec<Vec<f64>>) -> Option<Vec<f64>> {
+    let n = a.len();
+    let mut inv: Vec<Vec<f64>> = (0..n).map(|i| (0..n).map(|j| f64::from(u8::from(i == j))).collect()).collect();
+    for col in 0..n {
+        let pivot = (col..n).max_by(|x, y| a[*x][col].abs().total_cmp(&a[*y][col].abs()))?;
+        if a[pivot][col].abs() < 1e-300 {
+            return None;
+        }
+        a.swap(col, pivot);
+        inv.swap(col, pivot);
+        let scale = a[col][col];
+        for j in 0..n {
+            a[col][j] /= scale;
+            inv[col][j] /= scale;
+        }
+        for row in 0..n {
+            if row != col {
+                let factor = a[row][col];
+                if factor != 0.0 {
+                    for j in 0..n {
+                        a[row][j] -= factor * a[col][j];
+                        inv[row][j] -= factor * inv[col][j];
+                    }
+                }
+            }
+        }
+    }
+    Some((0..n).map(|i| inv[i][i]).collect())
 }

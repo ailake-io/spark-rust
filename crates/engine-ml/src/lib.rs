@@ -184,6 +184,7 @@ pub use rdd_utilities::{
     RddBinaryClassificationMetrics, RddModelError, RddMulticlassMetrics, RddRegressionMetrics,
     StreamingTest, StreamingTestMethod, StreamingTestResult, SvmWithSgd, lbfgs_minimize,
     random_normal_vector, random_poisson_vector, random_uniform_vector, sample_by_key,
+    student_t_two_sided_p_value,
 };
 pub use regex_tokenizer::{RegexTokenizer, RegexTokenizerError};
 pub use regression_evaluator::{RegressionEvaluatorError, RegressionMetric, RegressionMetrics};

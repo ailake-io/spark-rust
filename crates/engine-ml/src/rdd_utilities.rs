@@ -1216,6 +1216,14 @@ fn welch_t_test(a: &[f64], b: &[f64]) -> (f64, f64, f64) {
     (t, df, p_value)
 }
 
+/// Two-sided Student's t p-value `P(|T| > |t|)` with `dof` degrees of freedom.
+pub fn student_t_two_sided_p_value(t: f64, dof: f64) -> f64 {
+    if t.is_nan() || dof <= 0.0 {
+        return f64::NAN;
+    }
+    regularized_incomplete_beta(dof / 2.0, 0.5, dof / (dof + t * t))
+}
+
 fn regularized_incomplete_beta(a: f64, b: f64, x: f64) -> f64 {
     if x <= 0.0 {
         return 0.0;

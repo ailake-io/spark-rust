@@ -310,7 +310,17 @@ where
         min_confidence: f64,
         items_col: String,
         prediction_col: String,
-    ) -> Self {
+    ) -> Result<Self, FPGrowthError> {
+        if !(0.0..=1.0).contains(&min_confidence) {
+            return Err(FPGrowthError::InvalidMinConfidence(min_confidence));
+        }
+        for (items, _) in &itemsets {
+            let mut sorted = items.clone();
+            sorted.sort();
+            if sorted.windows(2).any(|w| w[0] == w[1]) {
+                return Err(FPGrowthError::Persistence("itemset with duplicate items".into()));
+            }
+        }
         let itemsets: Vec<FrequentItemset<T>> = itemsets
             .into_iter()
             .map(|(items, frequency)| FrequentItemset {
@@ -324,7 +334,7 @@ where
             })
             .collect();
         let rules = generate_rules(&itemsets, min_confidence);
-        Self {
+        Ok(Self {
             uid,
             min_confidence,
             itemsets,
@@ -332,7 +342,7 @@ where
             transaction_count,
             items_col,
             prediction_col,
-        }
+        })
     }
 
     /// Predicts novel items from every rule whose premise is contained in a
@@ -521,17 +531,39 @@ where
         .map(|itemset| (itemset.items.clone(), (itemset.frequency, itemset.support)))
         .collect();
     let mut rules = Vec::new();
+    // Spark's AssociationRules: one rule per item of the itemset, that item
+    // as the consequent and the rest as the antecedent (linear per itemset).
     for itemset in itemsets.iter().filter(|itemset| itemset.items.len() > 1) {
-        let mut consequent = Vec::new();
-        generate_consequents(
-            &itemset.items,
-            0,
-            &mut consequent,
-            itemset.frequency,
-            min_confidence,
-            &support,
-            &mut rules,
-        );
+        for (index, item) in itemset.items.iter().enumerate() {
+            let mut premise: Vec<T> = itemset
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != index)
+                .map(|(_, v)| v.clone())
+                .collect();
+            premise.sort();
+            let Some(&(premise_frequency, _)) = support.get(&premise) else {
+                continue;
+            };
+            let confidence = itemset.frequency as f64 / premise_frequency as f64;
+            if confidence < min_confidence {
+                continue;
+            }
+            let consequent = vec![item.clone()];
+            let consequent_support = support.get(&consequent).map(|(_, value)| *value).unwrap_or(0.0);
+            let lift = if consequent_support == 0.0 {
+                f64::INFINITY
+            } else {
+                confidence / consequent_support
+            };
+            let conviction = if confidence >= 1.0 {
+                None
+            } else {
+                Some((1.0 - consequent_support) / (1.0 - confidence))
+            };
+            rules.push(AssociationRule { premise, consequent, confidence, lift, conviction });
+        }
     }
     rules.sort_by(|left, right| {
         left.premise
@@ -542,71 +574,6 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn generate_consequents<T>(
-    items: &[T],
-    start: usize,
-    current: &mut Vec<T>,
-    union_frequency: u64,
-    min_confidence: f64,
-    support: &HashMap<Vec<T>, (u64, f64)>,
-    rules: &mut Vec<AssociationRule<T>>,
-) where
-    T: Clone + Eq + Hash + Ord,
-{
-    for index in start..items.len() {
-        current.push(items[index].clone());
-        if current.len() < items.len() {
-            let mut premise: Vec<T> = items
-                .iter()
-                .filter(|item| !current.contains(item))
-                .cloned()
-                .collect();
-            premise.sort();
-            let mut key = premise.clone();
-            key.sort();
-            if let Some(&(premise_frequency, _premise_support)) = support.get(&key) {
-                let confidence = union_frequency as f64 / premise_frequency as f64;
-                if confidence >= min_confidence {
-                    let mut consequent = current.clone();
-                    consequent.sort();
-                    let consequent_support = support
-                        .get(&consequent)
-                        .map(|(_, value)| *value)
-                        .unwrap_or(0.0);
-                    let lift = if consequent_support == 0.0 {
-                        f64::INFINITY
-                    } else {
-                        confidence / consequent_support
-                    };
-                    let conviction = if confidence >= 1.0 {
-                        None
-                    } else {
-                        Some((1.0 - consequent_support) / (1.0 - confidence))
-                    };
-                    rules.push(AssociationRule {
-                        premise,
-                        consequent,
-                        confidence,
-                        lift,
-                        conviction,
-                    });
-                    // Confidence cannot increase as the consequent is extended:
-                    // its complementary premise can only have equal/higher support.
-                    generate_consequents(
-                        items,
-                        index + 1,
-                        current,
-                        union_frequency,
-                        min_confidence,
-                        support,
-                        rules,
-                    );
-                }
-            }
-        }
-        current.pop();
-    }
-}
 
 impl FPGrowthModel<i64> {
     pub fn uid(&self) -> &str {
