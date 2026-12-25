@@ -59,6 +59,10 @@ pub struct StringIndexerModel {
     input_col: String,
     output_col: String,
     handle_invalid: StringIndexerHandleInvalid,
+    /// Multi-column models (`inputCols`): columns after the first as
+    /// `(input, output, labels)`; `multi` selects the param names.
+    others: Vec<(String, String, Vec<String>)>,
+    multi: bool,
 }
 
 pub(crate) fn generate_ml_uid(prefix: &str) -> String {
@@ -217,6 +221,8 @@ impl StringIndexer {
             input_col: self.input_col.clone(),
             output_col: self.output_col.clone(),
             handle_invalid: self.handle_invalid,
+            others: Vec::new(),
+            multi: false,
         }
     }
 }
@@ -234,7 +240,62 @@ impl StringIndexerModel {
             input_col,
             output_col,
             handle_invalid: StringIndexerHandleInvalid::default(),
+            others: Vec::new(),
+            multi: false,
         }
+    }
+
+    /// Model over `(input, output, labels)` columns, as Spark's
+    /// `StringIndexerModel(labelsArray)`; `multi` writes `inputCols`/`outputCols`.
+    pub fn from_columns(
+        uid: Option<String>,
+        mut columns: Vec<(String, String, Vec<String>)>,
+        handle_invalid: StringIndexerHandleInvalid,
+        multi: bool,
+    ) -> Result<Self, StringIndexerError> {
+        if columns.is_empty() {
+            return Err(StringIndexerError::EmptyColumnName("input"));
+        }
+        let (input_col, output_col, labels) = columns.remove(0);
+        Ok(Self {
+            uid: uid.unwrap_or_else(|| generate_ml_uid("strIdx")),
+            labels,
+            input_col,
+            output_col,
+            handle_invalid,
+            others: columns,
+            multi,
+        })
+    }
+
+    /// Every column as `(input, output, labels)`, first column included.
+    pub fn columns(&self) -> Vec<(&str, &str, &[String])> {
+        std::iter::once((self.input_col.as_str(), self.output_col.as_str(), self.labels.as_slice()))
+            .chain(self.others.iter().map(|(i, o, l)| (i.as_str(), o.as_str(), l.as_slice())))
+            .collect()
+    }
+
+    pub fn is_multi(&self) -> bool {
+        self.multi
+    }
+
+    /// Single-column model for column `index` (same uid and handleInvalid).
+    pub fn column_model(&self, index: usize) -> Option<Self> {
+        let (input, output, labels) = *self.columns().get(index)?;
+        Some(Self {
+            uid: self.uid.clone(),
+            labels: labels.to_vec(),
+            input_col: input.to_string(),
+            output_col: output.to_string(),
+            handle_invalid: self.handle_invalid,
+            others: Vec::new(),
+            multi: false,
+        })
+    }
+
+    pub fn with_handle_invalid(mut self, handle_invalid: StringIndexerHandleInvalid) -> Self {
+        self.handle_invalid = handle_invalid;
+        self
     }
 
     pub fn labels(&self) -> &[String] {
@@ -308,14 +369,20 @@ impl StringIndexerModel {
             .map_err(|error| persistence_error("create data dir", error))?;
 
         let mut param_map = serde_json::Map::new();
-        param_map.insert(
-            "inputCol".to_string(),
-            serde_json::Value::String(self.input_col.clone()),
-        );
-        param_map.insert(
-            "outputCol".to_string(),
-            serde_json::Value::String(self.output_col.clone()),
-        );
+        let columns = self.columns();
+        if self.multi {
+            param_map.insert("inputCols".to_string(), serde_json::json!(columns.iter().map(|c| c.0).collect::<Vec<_>>()));
+            param_map.insert("outputCols".to_string(), serde_json::json!(columns.iter().map(|c| c.1).collect::<Vec<_>>()));
+        } else {
+            param_map.insert(
+                "inputCol".to_string(),
+                serde_json::Value::String(self.input_col.clone()),
+            );
+            param_map.insert(
+                "outputCol".to_string(),
+                serde_json::Value::String(self.output_col.clone()),
+            );
+        }
         if self.handle_invalid != StringIndexerHandleInvalid::Error {
             param_map.insert(
                 "handleInvalid".to_string(),
@@ -377,27 +444,20 @@ impl StringIndexerModel {
             )],
             schema_metadata,
         );
-        let inner_offsets = arrow::buffer::OffsetBuffer::new(arrow::buffer::ScalarBuffer::new(
-            vec![0_i32, self.labels.len() as i32].into(),
-            0,
-            2,
-        ));
+        let inner_offsets =
+            arrow::buffer::OffsetBuffer::from_lengths(columns.iter().map(|c| c.2.len()));
         let inner_array = ListArray::new(
             Arc::new(Field::new("element", DataType::Utf8, true)),
             inner_offsets,
             Arc::new(StringArray::from(
-                self.labels
+                columns
                     .iter()
-                    .map(|label| Some(label.as_str()))
+                    .flat_map(|c| c.2.iter().map(|label| Some(label.as_str())))
                     .collect::<Vec<_>>(),
             )) as ArrayRef,
             None,
         );
-        let outer_offsets = arrow::buffer::OffsetBuffer::new(arrow::buffer::ScalarBuffer::new(
-            vec![0_i32, 1_i32].into(),
-            0,
-            2,
-        ));
+        let outer_offsets = arrow::buffer::OffsetBuffer::from_lengths([columns.len()]);
         let outer_field = Arc::new(Field::new(
             "element",
             DataType::List(Arc::new(Field::new("element", DataType::Utf8, true))),
@@ -491,9 +551,23 @@ impl StringIndexerModel {
             .and_then(|value| value.as_str())
             .map(str::to_owned)
             .unwrap_or_else(|| generate_ml_uid("StringIndexer"));
-        let input_col =
-            param("inputCol").ok_or_else(|| persistence_error("load", "missing inputCol param"))?;
-        let output_col = param("outputCol").unwrap_or_else(|| format!("{uid}__output"));
+        let list_param = |key: &str| -> Option<Vec<String>> {
+            metadata
+                .get("paramMap")
+                .and_then(|map| map.get(key))
+                .and_then(|value| value.as_array())
+                .map(|items| items.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+        };
+        let multi_cols = list_param("inputCols").zip(list_param("outputCols"));
+        let (input_col, output_col) = match &multi_cols {
+            Some((inputs, outputs)) if !inputs.is_empty() && inputs.len() == outputs.len() => {
+                (inputs[0].clone(), outputs[0].clone())
+            }
+            _ => (
+                param("inputCol").ok_or_else(|| persistence_error("load", "missing inputCol param"))?,
+                param("outputCol").unwrap_or_else(|| format!("{uid}__output")),
+            ),
+        };
         let handle_invalid = match param("handleInvalid").as_deref() {
             Some("skip") => StringIndexerHandleInvalid::Skip,
             Some("keep") => StringIndexerHandleInvalid::Keep,
@@ -520,7 +594,7 @@ impl StringIndexerModel {
             .map_err(|error| persistence_error("open data file", error))?;
         let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
             .map_err(|error| persistence_error("open parquet", error))?;
-        let mut labels: Option<Vec<String>> = None;
+        let mut labels: Option<Vec<Vec<String>>> = None;
         for batch in reader
             .build()
             .map_err(|error| persistence_error("build parquet reader", error))?
@@ -542,29 +616,46 @@ impl StringIndexerModel {
                 .as_any()
                 .downcast_ref::<ListArray>()
                 .ok_or_else(|| persistence_error("load", "labelsArray element is not a list"))?;
-            let strings = label_lists
-                .value(0)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .cloned()
-                .ok_or_else(|| persistence_error("load", "labels are not strings"))?;
-            let mut row_labels = Vec::with_capacity(strings.len());
-            for index in 0..strings.len() {
-                if strings.is_null(index) {
-                    return Err(persistence_error("load", "label is null"));
+            let mut all = Vec::with_capacity(label_lists.len());
+            for column in 0..label_lists.len() {
+                let strings = label_lists
+                    .value(column)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .cloned()
+                    .ok_or_else(|| persistence_error("load", "labels are not strings"))?;
+                let mut row_labels = Vec::with_capacity(strings.len());
+                for index in 0..strings.len() {
+                    if strings.is_null(index) {
+                        return Err(persistence_error("load", "label is null"));
+                    }
+                    row_labels.push(strings.value(index).to_owned());
                 }
-                row_labels.push(strings.value(index).to_owned());
+                all.push(row_labels);
             }
-            labels = Some(row_labels);
+            labels = Some(all);
             break;
         }
-        let labels = labels.ok_or_else(|| persistence_error("load", "no data rows"))?;
+        let mut labels = labels.ok_or_else(|| persistence_error("load", "no data rows"))?.into_iter();
+        let first = labels.next().ok_or_else(|| persistence_error("load", "labelsArray is empty"))?;
+        let others = match &multi_cols {
+            Some((inputs, outputs)) => inputs
+                .iter()
+                .zip(outputs)
+                .skip(1)
+                .zip(labels)
+                .map(|((i, o), l)| (i.clone(), o.clone(), l))
+                .collect(),
+            None => Vec::new(),
+        };
         Ok(Self {
             uid,
-            labels,
+            labels: first,
             input_col,
             output_col,
             handle_invalid,
+            others,
+            multi: multi_cols.is_some(),
         })
     }
 

@@ -112,7 +112,10 @@ pub use decision_tree::{
 pub use elementwise_product::{ElementwiseProduct, ElementwiseProductError};
 pub use feature_hasher::{FeatureHasher, FeatureHasherError, FeatureHasherValue};
 pub use fm::{FMClassificationModel, FMClassifier, FMRegressionModel, FMRegressor, FmError};
-pub use fpgrowth::{AssociationRule, FPGrowth, FPGrowthError, FPGrowthModel, FrequentItemset};
+pub use fpgrowth::{
+    read_fpgrowth_model, write_fpgrowth_model, AssociationRule, FPGrowth, FPGrowthError, FPGrowthModel,
+    FpGrowthPersisted, FrequentItemset,
+};
 pub use gaussian_mixture::{
     GaussianCovariance, GaussianMixture, GaussianMixtureConfig, GaussianMixtureError,
     GaussianMixtureModel, MAX_LOCAL_GMM_CELLS, MAX_LOCAL_GMM_DIMENSIONS, MAX_LOCAL_GMM_ITERATIONS,

@@ -268,6 +268,14 @@ impl FPGrowth {
 }
 
 impl<T> FPGrowthModel<T> {
+    pub fn model_uid(&self) -> &str {
+        &self.uid
+    }
+
+    pub fn min_confidence(&self) -> f64 {
+        self.min_confidence
+    }
+
     pub fn freq_itemsets(&self) -> &[FrequentItemset<T>] {
         &self.itemsets
     }
@@ -293,6 +301,40 @@ impl<T> FPGrowthModel<T>
 where
     T: Clone + Eq + Hash + Ord,
 {
+    /// Rebuild a model from persisted `(items, freq)` rows; rules are
+    /// regenerated as Spark does on load.
+    pub fn from_itemsets(
+        uid: String,
+        itemsets: Vec<(Vec<T>, u64)>,
+        transaction_count: usize,
+        min_confidence: f64,
+        items_col: String,
+        prediction_col: String,
+    ) -> Self {
+        let itemsets: Vec<FrequentItemset<T>> = itemsets
+            .into_iter()
+            .map(|(items, frequency)| FrequentItemset {
+                items,
+                frequency,
+                support: if transaction_count > 0 {
+                    frequency as f64 / transaction_count as f64
+                } else {
+                    0.0
+                },
+            })
+            .collect();
+        let rules = generate_rules(&itemsets, min_confidence);
+        Self {
+            uid,
+            min_confidence,
+            itemsets,
+            rules,
+            transaction_count,
+            items_col,
+            prediction_col,
+        }
+    }
+
     /// Predicts novel items from every rule whose premise is contained in a
     /// transaction. Predictions are unique and sorted for deterministic output.
     pub fn transform(&self, transactions: &[Vec<T>]) -> Vec<Vec<T>> {
@@ -702,11 +744,68 @@ fn write_fpgrowth_itemsets(
 ) -> Result<(), FPGrowthError> {
     use arrow::array::{ArrayRef, Int64Array, ListArray};
     use arrow::buffer::{OffsetBuffer, ScalarBuffer};
+    use arrow::datatypes::{DataType, Field};
+    use std::sync::Arc;
+    let mut flat: Vec<i64> = Vec::new();
+    let mut offsets: Vec<i32> = vec![0];
+    let mut freqs: Vec<i64> = Vec::with_capacity(itemsets.len());
+    for (items, frequency) in itemsets {
+        flat.extend_from_slice(items);
+        offsets.push(flat.len() as i32);
+        freqs.push(*frequency as i64);
+    }
+    let items_list = ListArray::new(
+        Arc::new(Field::new("element", DataType::Int64, true)),
+        OffsetBuffer::new(ScalarBuffer::new(offsets.into(), 0, itemsets.len() + 1)),
+        Arc::new(Int64Array::from(flat)) as ArrayRef,
+        None,
+    );
+    write_fpgrowth_model(
+        root,
+        uid,
+        items_col,
+        prediction_col,
+        min_confidence,
+        transaction_count,
+        &items_list,
+        freqs,
+    )
+}
+
+/// Write an `FPGrowthModel` in Spark 4.3.0's layout from typed rows:
+/// `items` (a list column of any Spark-supported element type) and `freq`.
+#[allow(clippy::too_many_arguments)]
+pub fn write_fpgrowth_model(
+    root: &std::path::Path,
+    uid: &str,
+    items_col: &str,
+    prediction_col: &str,
+    min_confidence: f64,
+    transaction_count: usize,
+    items_list: &arrow::array::ListArray,
+    freqs: Vec<i64>,
+) -> Result<(), FPGrowthError> {
+    use arrow::array::{Array, ArrayRef, Int64Array};
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow::record_batch::RecordBatch;
     use parquet::arrow::ArrowWriter;
     use parquet::file::properties::WriterProperties;
     use std::sync::Arc;
+    let element_type = match items_list.value_type() {
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "string",
+        DataType::Int64 => "long",
+        DataType::Int32 => "integer",
+        DataType::Int16 => "short",
+        DataType::Int8 => "byte",
+        DataType::Float64 => "double",
+        DataType::Float32 => "float",
+        DataType::Boolean => "boolean",
+        other => {
+            return Err(FPGrowthError::Persistence(format!(
+                "FPGrowthModel items of type {other} cannot be saved"
+            )))
+        }
+    };
 
     let mut param_map = serde_json::Map::new();
     param_map.insert(
@@ -755,7 +854,7 @@ fn write_fpgrowth_itemsets(
     let row_metadata = serde_json::json!({
         "type": "struct",
         "fields": [
-            {"name": "items", "type": {"type": "array", "elementType": "long", "containsNull": true}, "nullable": false, "metadata": {}},
+            {"name": "items", "type": {"type": "array", "elementType": element_type, "containsNull": true}, "nullable": false, "metadata": {}},
             {"name": "freq", "type": "long", "nullable": false, "metadata": {}}
         ]
     });
@@ -769,25 +868,17 @@ fn write_fpgrowth_itemsets(
         vec![
             Field::new(
                 "items",
-                DataType::List(Arc::new(Field::new("element", DataType::Int64, true))),
+                DataType::List(Arc::new(Field::new("element", items_list.value_type(), true))),
                 false,
             ),
             Field::new("freq", DataType::Int64, false),
         ],
         schema_metadata,
     );
-    let mut flat: Vec<i64> = Vec::new();
-    let mut offsets: Vec<i32> = vec![0];
-    let mut freqs: Vec<i64> = Vec::with_capacity(itemsets.len());
-    for (items, frequency) in itemsets {
-        flat.extend_from_slice(items);
-        offsets.push(flat.len() as i32);
-        freqs.push(*frequency as i64);
-    }
-    let items_list = ListArray::new(
-        Arc::new(Field::new("element", DataType::Int64, true)),
-        OffsetBuffer::new(ScalarBuffer::new(offsets.into(), 0, itemsets.len() + 1)),
-        Arc::new(Int64Array::from(flat)) as ArrayRef,
+    let items_list = arrow::array::ListArray::new(
+        Arc::new(Field::new("element", items_list.value_type(), true)),
+        items_list.offsets().clone(),
+        Arc::clone(items_list.values()),
         None,
     );
     let batch = RecordBatch::try_new(
@@ -908,5 +999,80 @@ fn read_fpgrowth_itemsets(root: &std::path::Path) -> Result<LoadedFpgrowth, FPGr
             .get("minConfidence")
             .and_then(|v| v.as_f64())
             .unwrap_or(0.8),
+    })
+}
+
+/// A persisted `FPGrowthModel` with its items kept as typed list rows.
+pub struct FpGrowthPersisted {
+    pub uid: String,
+    pub items: Vec<arrow::array::ArrayRef>,
+    pub freqs: Vec<u64>,
+    pub transaction_count: usize,
+    pub items_col: String,
+    pub prediction_col: String,
+    pub min_confidence: f64,
+}
+
+/// Read a Spark 4.3.0 `FPGrowthModel` directory with items of any type.
+pub fn read_fpgrowth_model(root: &std::path::Path) -> Result<FpGrowthPersisted, FPGrowthError> {
+    use arrow::array::{Array, Int64Array, ListArray};
+    let (uid, params, raw) =
+        crate::spark_ml_read_metadata_value(root, "org.apache.spark.ml.fpm.FPGrowthModel")
+            .map_err(FPGrowthError::Persistence)?;
+    let text = |key: &str| params.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+    let mut data_files: Vec<_> = std::fs::read_dir(root.join("data"))
+        .map_err(|e| FPGrowthError::Persistence(format!("read data dir: {e}")))?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().is_some_and(|ext| ext == "parquet")
+                && path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("part-"))
+        })
+        .collect();
+    data_files.sort();
+    let (mut items, mut freqs) = (Vec::new(), Vec::new());
+    for data_path in &data_files {
+        let file = std::fs::File::open(data_path)
+            .map_err(|e| FPGrowthError::Persistence(format!("open data file: {e}")))?;
+        let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+            .and_then(|b| b.build())
+            .map_err(|e| FPGrowthError::Persistence(format!("open parquet: {e}")))?;
+        for batch in reader {
+            let batch = batch.map_err(|e| FPGrowthError::Persistence(format!("read parquet: {e}")))?;
+            let column = |name: &str| {
+                batch
+                    .schema()
+                    .index_of(name)
+                    .map(|i| batch.column(i).clone())
+                    .map_err(|e| FPGrowthError::Persistence(format!("missing {name} column: {e}")))
+            };
+            let list = column("items")?;
+            let list = list
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .ok_or_else(|| FPGrowthError::Persistence("items is not a list".to_string()))?;
+            let freq = column("freq")?;
+            let freq = freq
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or_else(|| FPGrowthError::Persistence("freq is not Int64".to_string()))?;
+            for row in 0..batch.num_rows() {
+                items.push(list.value(row));
+                freqs.push(freq.value(row).max(0) as u64);
+            }
+        }
+    }
+    Ok(FpGrowthPersisted {
+        uid,
+        items,
+        freqs,
+        transaction_count: raw
+            .get("numTrainingRecords")
+            .and_then(|v| v.as_i64())
+            .map(|v| v.max(0) as usize)
+            .unwrap_or(0),
+        items_col: text("itemsCol").unwrap_or_else(|| "items".to_string()),
+        prediction_col: text("predictionCol").unwrap_or_else(|| "prediction".to_string()),
+        min_confidence: params.get("minConfidence").and_then(|v| v.as_f64()).unwrap_or(0.8),
     })
 }

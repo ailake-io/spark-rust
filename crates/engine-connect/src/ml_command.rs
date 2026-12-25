@@ -121,9 +121,10 @@ pub(crate) struct MlSummaryData {
     pub(crate) area_under_pr: Option<f64>,
     /// Binary curves (numBins = 100, as Spark's binary LR summary).
     pub(crate) curves: Option<engine_ml::BinaryCurves>,
-    /// Model and dataset, to rebuild `predictions`.
+    /// Model and the collected dataset (a snapshot, never re-planned),
+    /// to build `predictions`.
     pub(crate) model_id: String,
-    pub(crate) dataset: Option<proto::Relation>,
+    pub(crate) dataset: Option<(datafusion::arrow::datatypes::SchemaRef, Vec<RecordBatch>)>,
     /// Regression: label - prediction per row; explained variance; r2adj; dof.
     pub(crate) residuals: Vec<f64>,
     pub(crate) explained_variance: Option<f64>,
@@ -2223,28 +2224,35 @@ impl ConnectSession {
         let (batches, string_indexer_frequencies) = if is_string_indexer {
             const LABEL_COLUMN: &str = "__spark_rust_string_indexer_label";
             const FREQUENCY_COLUMN: &str = "__spark_rust_string_indexer_frequency";
-            let input_col = param_string(params, "inputCol").unwrap_or_else(|| "input".into());
-            let input_index = schema.index_of(&input_col)?;
-            if schema.field(input_index).data_type() != &ArrowDataType::Utf8 {
-                return Err(ConnectError::UnsupportedPlan(format!(
-                    "ML StringIndexer input column {input_col:?} must be Utf8"
-                )));
+            let input_cols = match param_string_list(params, "inputCols") {
+                Some(cols) if !cols.is_empty() => cols,
+                _ => vec![param_string(params, "inputCol").unwrap_or_else(|| "input".into())],
+            };
+            let mut all = Vec::with_capacity(input_cols.len());
+            for input_col in &input_cols {
+                let input_index = schema.index_of(input_col)?;
+                if schema.field(input_index).data_type() != &ArrowDataType::Utf8 {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "ML StringIndexer input column {input_col:?} must be Utf8"
+                    )));
+                }
+                let grouped = query
+                    .clone()
+                    .aggregate(
+                        vec![col(input_col).alias(LABEL_COLUMN)],
+                        vec![aggregate_functions::count(lit(1_i32)).alias(FREQUENCY_COLUMN)],
+                    )
+                    .map_err(ConnectError::Sql)?;
+                let grouped_schema = grouped.arrow_schema();
+                let grouped_batches = grouped.collect().await.map_err(ConnectError::Sql)?;
+                all.push(extract_string_frequencies(
+                    &grouped_schema,
+                    &grouped_batches,
+                    LABEL_COLUMN,
+                    FREQUENCY_COLUMN,
+                )?);
             }
-            let grouped = query
-                .aggregate(
-                    vec![col(&input_col).alias(LABEL_COLUMN)],
-                    vec![aggregate_functions::count(lit(1_i32)).alias(FREQUENCY_COLUMN)],
-                )
-                .map_err(ConnectError::Sql)?;
-            let grouped_schema = grouped.arrow_schema();
-            let grouped_batches = grouped.collect().await.map_err(ConnectError::Sql)?;
-            let frequencies = extract_string_frequencies(
-                &grouped_schema,
-                &grouped_batches,
-                LABEL_COLUMN,
-                FREQUENCY_COLUMN,
-            )?;
-            (Vec::new(), frequencies)
+            (Vec::new(), all)
         } else if is_count_vectorizer {
             let input_col = param_string(params, "inputCol").unwrap_or_else(|| "words".into());
             count_vectorizer_statistics =
@@ -2858,7 +2866,28 @@ impl ConnectSession {
                     };
                     est = est.with_order(parsed);
                 }
-                FittedMlModel::StringIndexer(est.fit_from_frequencies(&string_indexer_frequencies))
+                match (param_string_list(params, "inputCols"), param_string_list(params, "outputCols")) {
+                    (Some(inputs), Some(outputs)) if !inputs.is_empty() => {
+                        if inputs.len() != outputs.len() {
+                            return Err(ml_err("StringIndexer inputCols and outputCols must have the same length"));
+                        }
+                        let columns = inputs
+                            .into_iter()
+                            .zip(outputs)
+                            .zip(&string_indexer_frequencies)
+                            .map(|((input, output), counts)| {
+                                (input, output, est.fit_from_frequencies(counts).labels().to_vec())
+                            })
+                            .collect();
+                        let handle_invalid = est.fit_from_frequencies(&[]).handle_invalid();
+                        FittedMlModel::StringIndexer(
+                            StringIndexerModel::from_columns(None, columns, handle_invalid, true).map_err(ml_err)?,
+                        )
+                    }
+                    _ => FittedMlModel::StringIndexer(est.fit_from_frequencies(
+                        string_indexer_frequencies.first().map(Vec::as_slice).unwrap_or(&[]),
+                    )),
+                }
             }
             "org.apache.spark.ml.feature.OneHotEncoder" => {
                 let input_cols = one_hot_columns(params, "inputCols", "inputCol", &[])?;
@@ -3354,11 +3383,20 @@ impl ConnectSession {
             ConnectError::UnsupportedPlan("ML Transform has no input relation".into())
         })?;
         let query = self.plan_relation(input).await?;
-        let params = transform.params.as_ref();
         let operator = transform
             .operator
             .as_ref()
             .ok_or_else(|| ConnectError::UnsupportedPlan("ML Transform has no operator".into()))?;
+        self.ml_transform_planned(query, transform.params.as_ref(), operator).await
+    }
+
+    /// ML transform of an already planned input.
+    async fn ml_transform_planned(
+        &self,
+        query: NativeQuery,
+        params: Option<&proto::MlParams>,
+        operator: &proto::ml_relation::transform::Operator,
+    ) -> Result<NativeQuery, ConnectError> {
         if matches!(operator, proto::ml_relation::transform::Operator::Transformer(operator)
             if operator.name == "org.apache.spark.ml.feature.VectorSlicer") {
             return self.ml_transform_vector_slicer(&query, params);
@@ -3492,6 +3530,41 @@ impl ConnectSession {
                     ))
                 })?;
             match model {
+                FittedMlModel::StringIndexer(model) if model.is_multi() => {
+                    let columns = model.columns();
+                    let inputs = param_string_list(params, "inputCols")
+                        .unwrap_or_else(|| columns.iter().map(|c| c.0.to_string()).collect());
+                    let outputs = param_string_list(params, "outputCols")
+                        .unwrap_or_else(|| columns.iter().map(|c| c.1.to_string()).collect());
+                    if inputs.len() != columns.len() || outputs.len() != columns.len() {
+                        return Err(ml_err("StringIndexerModel inputCols/outputCols do not match its labelsArray"));
+                    }
+                    let mut current = query;
+                    for (index, (input, output)) in inputs.into_iter().zip(outputs).enumerate() {
+                        let mut column = model.column_model(index).expect("column index in range");
+                        let mut column_params = params.cloned().unwrap_or_default();
+                        for (key, value) in [("inputCol", input), ("outputCol", output)] {
+                            column_params.params.insert(
+                                key.to_string(),
+                                proto::expression::Literal {
+                                    data_type: None,
+                                    literal_type: Some(proto::expression::literal::LiteralType::String(value)),
+                                },
+                            );
+                        }
+                        if let Some(h) = param_string(params, "handleInvalid") {
+                            column = column.with_handle_invalid(match h.as_str() {
+                                "skip" => StringIndexerHandleInvalid::Skip,
+                                "keep" => StringIndexerHandleInvalid::Keep,
+                                _ => StringIndexerHandleInvalid::Error,
+                            });
+                        }
+                        current = self
+                            .ml_transform_string_indexer(&current, &column, Some(&column_params))
+                            .await?;
+                    }
+                    return Ok(current);
+                }
                 FittedMlModel::StringIndexer(model) => {
                     return self
                         .ml_transform_string_indexer(&query, &model, params)
@@ -4698,19 +4771,22 @@ impl ConnectSession {
             let invalid_query = query
                 .filter(indexed.clone().is_null())
                 .map_err(ConnectError::Sql)?
-                .aggregate(
-                    Vec::new(),
-                    vec![aggregate_functions::count(lit(1_i32)).alias(INVALID_COUNT_COLUMN)],
-                )
+                .select(vec![col(&input_col).alias(INVALID_COUNT_COLUMN)])
+                .map_err(ConnectError::Sql)?
+                .limit(0, Some(1))
                 .map_err(ConnectError::Sql)?;
-            let invalid_count = extract_count_result(
-                &invalid_query.arrow_schema(),
-                &invalid_query.collect().await.map_err(ConnectError::Sql)?,
-                INVALID_COUNT_COLUMN,
-            )?;
-            if invalid_count > 0 {
-                return Err(sql_exec_err(format!(
-                    "StringIndexer input column {input_col:?} contains null or unseen labels"
+            let invalid = invalid_query.collect().await.map_err(ConnectError::Sql)?;
+            if let Some(batch) = invalid.iter().find(|b| b.num_rows() > 0) {
+                // Spark fails inside the indexer UDF with the first bad value.
+                let value = ScalarValue::try_from_array(batch.column(0), 0)?;
+                let cause = match value {
+                    ScalarValue::Utf8(Some(label)) => format!(
+                        "Unseen label: {label}. To handle unseen labels, set Param handleInvalid to keep."
+                    ),
+                    _ => "StringIndexer encountered NULL value. To handle or skip NULLS, try setting StringIndexer.handleInvalid.".to_string(),
+                };
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "[_JVM_EXCEPTION:org.apache.spark.SparkException] [FAILED_EXECUTE_UDF] User defined function (`StringIndexerModel$$Lambda`: (string) => double) failed due to: org.apache.spark.SparkException: {cause}. SQLSTATE: 39000"
                 )));
             }
         }
@@ -6758,10 +6834,22 @@ impl ConnectSession {
                     FittedMlModel::TargetEncoder(model) => {
                         model.save(path).map_err(|e| exec_err(e.to_string()))?
                     }
-                    FittedMlModel::FPGrowth(_) => {
-                        return Err(ConnectError::UnsupportedPlan(
-                            "FPGrowthModel save is not supported by the native engine yet".into(),
-                        ));
+                    FittedMlModel::FPGrowth(m) => {
+                        let list_type = ArrowDataType::List(Arc::new(Field::new("element", m.item_type.clone(), true)));
+                        let sets = m.model.freq_itemsets();
+                        let items = typed_lists(&sets.iter().map(|s| s.items.clone()).collect::<Vec<_>>(), &list_type)?;
+                        let items = items.as_any().downcast_ref::<ListArray>().ok_or_else(|| ml_err("FPGrowth items"))?;
+                        engine_ml::write_fpgrowth_model(
+                            std::path::Path::new(path),
+                            m.model.model_uid(),
+                            &m.items_col,
+                            &m.prediction_col,
+                            m.model.min_confidence(),
+                            m.model.transaction_count(),
+                            items,
+                            sets.iter().map(|s| s.frequency as i64).collect(),
+                        )
+                        .map_err(ml_err)?
                     }
                     FittedMlModel::RFormula(model) => {
                         model.save(path).map_err(|e| exec_err(e.to_string()))?
@@ -7186,12 +7274,22 @@ impl ConnectSession {
                     StringIndexerModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
                 let uid = model.uid().to_string();
                 let mut params_map = std::collections::HashMap::new();
-                for (key, value) in [
-                    ("inputCol", model.input_col().to_string()),
-                    ("outputCol", model.output_col().to_string()),
-                ] {
-                    if let Ok(lit) = scalar_to_connect_literal(ScalarValue::Utf8(Some(value))) {
-                        params_map.insert(key.to_string(), lit);
+                if model.is_multi() {
+                    let columns = model.columns();
+                    for (key, values) in [
+                        ("inputCols", columns.iter().map(|c| c.0).collect::<Vec<_>>()),
+                        ("outputCols", columns.iter().map(|c| c.1).collect::<Vec<_>>()),
+                    ] {
+                        params_map.insert(key.to_string(), string_list_literal(&values));
+                    }
+                } else {
+                    for (key, value) in [
+                        ("inputCol", model.input_col().to_string()),
+                        ("outputCol", model.output_col().to_string()),
+                    ] {
+                        if let Ok(lit) = scalar_to_connect_literal(ScalarValue::Utf8(Some(value))) {
+                            params_map.insert(key.to_string(), lit);
+                        }
                     }
                 }
                 (
@@ -7248,6 +7346,45 @@ impl ConnectSession {
                     }
                 }
                 (FittedMlModel::VectorFeature(Arc::new(model)), uid, proto::MlParams { params: params_map })
+            }
+            "org.apache.spark.ml.fpm.FPGrowthModel" => {
+                let persisted = engine_ml::read_fpgrowth_model(std::path::Path::new(path)).map_err(ml_err)?;
+                let item_type = persisted.items.first().map_or(ArrowDataType::Utf8, |a| a.data_type().clone());
+                let text = ArrowDataType::Utf8;
+                let mut itemsets = Vec::with_capacity(persisted.items.len());
+                for (items, freq) in persisted.items.iter().zip(&persisted.freqs) {
+                    let items = datafusion::arrow::compute::cast(items, &text)?;
+                    let items = items.as_any().downcast_ref::<StringArray>().ok_or_else(|| ml_err("FPGrowth items"))?;
+                    itemsets.push(((0..items.len()).map(|i| items.value(i).to_string()).collect(), *freq));
+                }
+                let uid = persisted.uid.clone();
+                let model = engine_ml::FPGrowthModel::from_itemsets(
+                    persisted.uid,
+                    itemsets,
+                    persisted.transaction_count,
+                    persisted.min_confidence,
+                    persisted.items_col.clone(),
+                    persisted.prediction_col.clone(),
+                );
+                let mut params_map = std::collections::HashMap::new();
+                for (key, value) in [("itemsCol", persisted.items_col.clone()), ("predictionCol", persisted.prediction_col.clone())] {
+                    if let Ok(lit) = scalar_to_connect_literal(ScalarValue::Utf8(Some(value))) {
+                        params_map.insert(key.to_string(), lit);
+                    }
+                }
+                if let Ok(lit) = scalar_to_connect_literal(ScalarValue::Float64(Some(persisted.min_confidence))) {
+                    params_map.insert("minConfidence".to_string(), lit);
+                }
+                (
+                    FittedMlModel::FPGrowth(Arc::new(FpGrowthFitted {
+                        model,
+                        item_type,
+                        items_col: persisted.items_col,
+                        prediction_col: persisted.prediction_col,
+                    })),
+                    uid,
+                    proto::MlParams { params: params_map },
+                )
             }
             "org.apache.spark.ml.feature.RFormulaModel" => {
                 let model = engine_ml::RFormulaModel::load(path).map_err(ml_err)?;
@@ -8068,7 +8205,8 @@ impl ConnectSession {
             }
         }
         summary.model_id = model_ref.id.clone();
-        summary.dataset = Some(dataset.clone());
+        // ponytail: the snapshot stays in memory with the summary, like Spark's cached predictions.
+        summary.dataset = Some((schema.clone(), batches.clone()));
         summary.num_instances = labels.len() as i64;
         if !has_class_metrics {
             summary.residuals = labels.iter().zip(&predictions).map(|(l, p)| l - p).collect();
@@ -8625,6 +8763,41 @@ impl ConnectSession {
                 _ => Err(ConnectError::UnsupportedPlan(format!(
                     "fetch method {method:?} is not supported for this model kind"
                 ))),
+            },
+            "labelsArray" => match &model {
+                FittedMlModel::StringIndexer(m) => {
+                    use proto::expression::literal::{Array, LiteralType};
+                    let string_type = crate::server::arrow_type_to_connect(&ArrowDataType::Utf8);
+                    let inner_type = ArrowDataType::List(Arc::new(Field::new("element", ArrowDataType::Utf8, false)));
+                    let outer_type = ArrowDataType::List(Arc::new(Field::new("element", inner_type.clone(), false)));
+                    let elements = m
+                        .columns()
+                        .iter()
+                        .map(|(_, _, labels)| proto::expression::Literal {
+                            data_type: None,
+                            literal_type: Some(LiteralType::Array(Array {
+                                element_type: Some(string_type.clone()),
+                                elements: labels
+                                    .iter()
+                                    .map(|l| proto::expression::Literal {
+                                        data_type: None,
+                                        literal_type: Some(LiteralType::String(l.clone())),
+                                    })
+                                    .collect(),
+                            })),
+                        })
+                        .collect();
+                    Ok(proto::MlCommandResult {
+                        result_type: Some(proto::ml_command_result::ResultType::Param(proto::expression::Literal {
+                            data_type: Some(crate::server::arrow_type_to_connect(&outer_type)),
+                            literal_type: Some(LiteralType::Array(Array {
+                                element_type: Some(crate::server::arrow_type_to_connect(&inner_type)),
+                                elements,
+                            })),
+                        })),
+                    })
+                }
+                _ => Err(ml_err("labelsArray needs a StringIndexerModel")),
             },
             "labels" => match &model {
                 FittedMlModel::StringIndexer(m) => string_array_param_result(m.labels()),
@@ -10387,7 +10560,7 @@ mod tests {
             Err(error) => error,
             Ok(_) => panic!("StringIndexer should fail for null or unseen labels"),
         };
-        assert!(error.to_string().contains("contains null or unseen labels"));
+        assert!(error.to_string().contains("FAILED_EXECUTE_UDF"), "{error}");
     }
 
     #[tokio::test]
@@ -12984,14 +13157,15 @@ impl ConnectSession {
                 single("prediction", Arc::new(Int32Array::from(summary.cluster.clone())))?
             }
             "predictions" => {
-                let transform = proto::ml_relation::Transform {
-                    input: summary.dataset.clone().map(Box::new),
-                    params: None,
-                    operator: Some(proto::ml_relation::transform::Operator::ObjRef(proto::ObjectRef {
-                        id: summary.model_id.clone(),
-                    })),
-                };
-                self.ml_transform_query(&transform).await?
+                let (schema, batches) = summary
+                    .dataset
+                    .clone()
+                    .ok_or_else(|| ml_err("summary has no dataset"))?;
+                let input = self.sql.read_batches(schema, vec![batches]).map_err(ConnectError::Sql)?;
+                let operator = proto::ml_relation::transform::Operator::ObjRef(proto::ObjectRef {
+                    id: summary.model_id.clone(),
+                });
+                self.ml_transform_planned(input, None, &operator).await?
             }
             _ => return Ok(None),
         };
@@ -13531,6 +13705,59 @@ impl ConnectSession {
                 };
                 let words = StopWordsRemover::load_default_stop_words(&language).map_err(ml_err)?;
                 string_array_param_result(&words)
+            }
+            "stringIndexerModelFromLabels" | "stringIndexerModelFromLabelsArray" => {
+                let uid = match scalar(0) {
+                    Some(ScalarValue::Utf8(Some(v))) => Some(v),
+                    _ => None,
+                };
+                let lists: Vec<Vec<String>> = if method == "stringIndexerModelFromLabels" {
+                    vec![strings(1)]
+                } else {
+                    match scalar(1) {
+                        Some(ScalarValue::List(array)) => {
+                            let outer = array.value(0);
+                            let outer = outer
+                                .as_any()
+                                .downcast_ref::<ListArray>()
+                                .ok_or_else(|| ml_err("labelsArray must be array<array<string>>"))?;
+                            (0..outer.len())
+                                .map(|i| {
+                                    let inner = outer.value(i);
+                                    let inner = datafusion::arrow::compute::cast(&inner, &ArrowDataType::Utf8)?;
+                                    let inner = inner.as_any().downcast_ref::<StringArray>().expect("cast to Utf8");
+                                    Ok((0..inner.len()).map(|j| inner.value(j).to_string()).collect())
+                                })
+                                .collect::<Result<_, ConnectError>>()?
+                        }
+                        _ => return Err(ml_err("labelsArray must be array<array<string>>")),
+                    }
+                };
+                let multi = method != "stringIndexerModelFromLabels";
+                let columns = lists
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, labels)| (format!("input{i}"), format!("output{i}"), labels))
+                    .collect();
+                let model = StringIndexerModel::from_columns(uid.clone(), columns, StringIndexerHandleInvalid::Error, multi)
+                    .map_err(ml_err)?;
+                let object_id = uuid::Uuid::new_v4().to_string();
+                self.ml_models
+                    .write()
+                    .map_err(|_| ConnectError::UnsupportedPlan("ML model registry lock is poisoned".into()))?
+                    .insert(object_id.clone(), FittedMlModel::StringIndexer(model));
+                Ok(proto::MlCommandResult {
+                    result_type: Some(proto::ml_command_result::ResultType::OperatorInfo(
+                        proto::ml_command_result::MlOperatorInfo {
+                            uid,
+                            params: None,
+                            warning_message: None,
+                            r#type: Some(proto::ml_command_result::ml_operator_info::Type::ObjRef(
+                                proto::ObjectRef { id: object_id },
+                            )),
+                        },
+                    )),
+                })
             }
             "countVectorizerModelFromVocabulary" => {
                 let uid = match scalar(0) {
@@ -14801,4 +15028,22 @@ fn ml_vectors_array(rows: &[MlVector]) -> ArrayRef {
         (Arc::new(Field::new("indices", indices.data_type().clone(), true)), Arc::new(indices) as ArrayRef),
         (Arc::new(Field::new("values", values.data_type().clone(), true)), Arc::new(values) as ArrayRef),
     ]))
+}
+
+/// `array<string>` literal (ML params such as `inputCols`).
+fn string_list_literal(values: &[&str]) -> proto::expression::Literal {
+    use proto::expression::literal::{Array, LiteralType};
+    proto::expression::Literal {
+        data_type: None,
+        literal_type: Some(LiteralType::Array(Array {
+            element_type: Some(crate::server::arrow_type_to_connect(&ArrowDataType::Utf8)),
+            elements: values
+                .iter()
+                .map(|v| proto::expression::Literal {
+                    data_type: None,
+                    literal_type: Some(LiteralType::String(v.to_string())),
+                })
+                .collect(),
+        })),
+    }
 }
