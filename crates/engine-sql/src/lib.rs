@@ -21696,6 +21696,13 @@ impl NativeSession {
     /// Plans text whose string literals hold their final values (see
     /// [`spark_string_literals`]); never normalizes again.
     async fn sql_normalized(&self, query: &str) -> Result<NativeQuery> {
+        // `explode(struct)` plans as DataFusion's struct UNNEST; Spark
+        // refuses it (`inline`, `stack`, `json_tuple` use that UNNEST).
+        let explodes_struct_only = {
+            let lower = query.to_ascii_lowercase();
+            lower.contains("explode")
+                && !["inline", "stack", "json_tuple"].iter().any(|name| lower.contains(name))
+        };
         // Before any rewrite reprints the query: sqlparser prints `- -x` as
         // the comment `--x`.
         let unary = spark_dialect::rewrite_unary_minus(query);
@@ -21839,6 +21846,19 @@ impl NativeSession {
             }
             Err(error) => return Err(error),
         };
+        if explodes_struct_only
+            && plan
+                .exists(|node| {
+                    Ok(matches!(node, LogicalPlan::Unnest(unnest)
+                        if !unnest.struct_type_columns.is_empty()))
+                })
+                .unwrap_or(false)
+        {
+            let query = rewritten.as_deref().unwrap_or(&query);
+            if let Some(error) = self.generator_input_error(query).await {
+                return Err(error);
+            }
+        }
         SQLOptions::new().verify_plan(&plan)?;
         let dataframe = self.context.execute_logical_plan(plan).await?;
         // SQL window extraction can run after the normal analyzer rules. Apply
