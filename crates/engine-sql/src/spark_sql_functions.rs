@@ -194,7 +194,29 @@ struct Expand<'a> {
     zone: Option<&'a str>,
     changed: bool,
     error: Option<String>,
+    /// Bytes of expansion text still allowed.
+    budget: usize,
 }
+
+impl Expand<'_> {
+    /// Charges `text` to the budget; `false` (with the error set) past it.
+    fn charge(&mut self, text: &str) -> bool {
+        match self.budget.checked_sub(text.len()) {
+            Some(left) => {
+                self.budget = left;
+                true
+            }
+            None => {
+                self.error = Some(format!(
+                    "[SQL_FUNCTION_EXPANSION_TOO_LARGE] SQL function calls expand to more than {MAX_EXPANDED_BYTES} bytes."
+                ));
+                false
+            }
+        }
+    }
+}
+
+const MAX_EXPANDED_BYTES: usize = 4 * 1024 * 1024;
 
 impl Expand<'_> {
     /// Calls shown as Spark names them: positional arguments in parameter
@@ -288,7 +310,24 @@ impl VisitorMut for Expand<'_> {
                 return ControlFlow::Break(());
             }
         };
+        // Arguments are copied into each use: bound before building the text.
+        let uses = function
+            .body
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .filter(|word| function.params.iter().any(|(p, _, _)| p.eq_ignore_ascii_case(word)))
+            .count()
+            .max(1);
+        let estimate = function.body.len() + values.iter().map(String::len).sum::<usize>().saturating_mul(uses);
+        if self.budget < estimate {
+            self.error = Some(format!(
+                "[SQL_FUNCTION_EXPANSION_TOO_LARGE] SQL function calls expand to more than {MAX_EXPANDED_BYTES} bytes."
+            ));
+            return ControlFlow::Break(());
+        }
         let body = substitute(function, &values);
+        if !self.charge(&body) {
+            return ControlFlow::Break(());
+        }
         let returns = function.returns.clone().unwrap_or_default();
         if let Some(expanded) = parse_expr(&format!("CAST(({body}) AS {returns})")) {
             *expr = expanded;
@@ -312,6 +351,9 @@ impl VisitorMut for Expand<'_> {
             }
         };
         let body = substitute(function, &values);
+        if !self.charge(&body) {
+            return ControlFlow::Break(());
+        }
         let alias_name = alias
             .as_ref()
             .map_or_else(|| function.name.rsplit('.').next().unwrap_or_default().to_owned(), |a| a.name.value.clone());
@@ -352,22 +394,16 @@ pub fn expand_sql_functions(
     };
     // Bodies may call other SQL functions; each round expands one level.
     const MAX_DEPTH: usize = 16;
-    const MAX_EXPANDED_BYTES: usize = 4 * 1024 * 1024;
+    let mut budget = MAX_EXPANDED_BYTES;
     for depth in 0..=MAX_DEPTH {
-        let mut expand = Expand { functions, zone, changed: false, error: None };
+        let mut expand = Expand { functions, zone, changed: false, error: None, budget };
         let _ = VisitMut::visit(&mut statements, &mut expand);
         if let Some(error) = expand.error {
             return Err(error);
         }
+        budget = expand.budget;
         if !expand.changed {
             return Ok((depth > 0).then(|| statements.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")));
-        }
-        // Arguments are copied into each use: bound the text, not just the depth.
-        let size: usize = statements.iter().map(|s| s.to_string().len()).sum();
-        if size > MAX_EXPANDED_BYTES {
-            return Err(format!(
-                "[SQL_FUNCTION_EXPANSION_TOO_LARGE] SQL function calls expand to more than {MAX_EXPANDED_BYTES} bytes."
-            ));
         }
     }
     Err(format!(

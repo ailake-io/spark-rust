@@ -52,7 +52,11 @@ struct Parser<'a> {
     sql: &'a str,
     tokens: Vec<TokenWithSpan>,
     labels: Vec<String>,
+    depth: usize,
 }
+
+/// Nesting bound of compound statements (sqlparser's recursion limit is 50).
+const MAX_DEPTH: usize = 50;
 
 const LOOP_STARTS: [&str; 5] = ["begin", "while", "repeat", "loop", "for"];
 const RESERVED_LABELS: [&str; 12] =
@@ -172,7 +176,17 @@ impl Parser<'_> {
         Ok((Node::Block { label: label.clone(), body, handlers }, self.end_label(i, &label)))
     }
 
-    fn statement(&mut self, mut i: usize) -> Result<(Option<Node>, usize), ConnectError> {
+    fn statement(&mut self, i: usize) -> Result<(Option<Node>, usize), ConnectError> {
+        if self.depth >= MAX_DEPTH {
+            return Err(self.syntax(i));
+        }
+        self.depth += 1;
+        let result = self.statement_at(i);
+        self.depth -= 1;
+        result
+    }
+
+    fn statement_at(&mut self, mut i: usize) -> Result<(Option<Node>, usize), ConnectError> {
         let mut label = None;
         if matches!(self.tokens.get(i + 1).map(|t| &t.token), Some(Token::Colon))
             && LOOP_STARTS.contains(&self.word(i + 2).as_str())
@@ -405,7 +419,7 @@ fn parse_script(sql: &str) -> Result<Option<Node>, ConnectError> {
         .into_iter()
         .filter(|t| !matches!(t.token, Token::Whitespace(_) | Token::EOF))
         .collect();
-    let mut parser = Parser { sql, tokens, labels: Vec::new() };
+    let mut parser = Parser { sql, tokens, labels: Vec::new(), depth: 0 };
     let labelled = matches!(parser.tokens.get(1).map(|t| &t.token), Some(Token::Colon)) && parser.word(2) == "begin";
     if parser.word(0) != "begin" && !labelled {
         return Ok(None);
@@ -668,6 +682,8 @@ impl ConnectSession {
                 }
                 Node::While { label, condition, body } => {
                     while self.condition(condition, run).await? {
+                        // Each iteration lets a cancelled operation stop the script.
+                        tokio::task::yield_now().await;
                         if let Some(flow) = loop_flow(self.exec_list(body, run).await?, label) {
                             return Ok(flow);
                         }
@@ -675,6 +691,7 @@ impl ConnectSession {
                     Ok(Flow::Normal)
                 }
                 Node::Repeat { label, body, until } => loop {
+                    tokio::task::yield_now().await;
                     if let Some(flow) = loop_flow(self.exec_list(body, run).await?, label) {
                         return Ok(flow);
                     }
@@ -683,6 +700,7 @@ impl ConnectSession {
                     }
                 },
                 Node::Loop { label, body } => loop {
+                    tokio::task::yield_now().await;
                     if let Some(flow) = loop_flow(self.exec_list(body, run).await?, label) {
                         return Ok(flow);
                     }
@@ -698,6 +716,7 @@ impl ConnectSession {
                     let mut flow = Ok(Flow::Normal);
                     'rows: for batch in &batches {
                         for row in 0..batch.num_rows() {
+                            tokio::task::yield_now().await;
                             for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
                                 let name = field.name().to_ascii_lowercase();
                                 let value = match ScalarValue::try_from_array(column, row) {
