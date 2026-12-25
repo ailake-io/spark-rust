@@ -519,31 +519,32 @@ fn rewrite(expr: Expr, schema: &DFSchema, implicit: bool) -> Result<Transformed<
             }
             Expr::BinaryExpr(binary)
         }
-        // `add_months('2024-1-31 10:00', 1)`, `datediff('2024-03-01', ..)`:
-        // these parse STRING arguments themselves; Spark casts them to DATE.
-        Expr::ScalarFunction(mut function)
-            if implicit && matches!(function.name(), "add_months" | "date_diff" | "datediff") =>
-        {
-            let dates = if function.name() == "add_months" {
-                1
-            } else {
-                2
+        // `add_months('2024-1-31 10:00', 1)`, `datediff('2024-03-01', ..)`,
+        // `from_utc_timestamp('2024-01-01 10:00', 'Z')`: Spark casts their
+        // STRING arguments; here before `TypeCoercion`, which folds STRING
+        // literals with Arrow (non-null) or leaves them to the function.
+        Expr::ScalarFunction(mut function) if !implicit => {
+            let (count, target) = match function.name() {
+                "add_months" => (1, DataType::Date32),
+                "date_diff" | "datediff" => (2, DataType::Date32),
+                "from_utc_timestamp" | "to_utc_timestamp" => {
+                    (1, DataType::Timestamp(TimeUnit::Microsecond, None))
+                }
+                _ => return Ok(Transformed::no(Expr::ScalarFunction(function))),
             };
             let mut changed = false;
-            for arg in function.args.iter_mut().take(dates) {
+            for arg in function.args.iter_mut().take(count) {
                 if arg.get_type(schema).is_ok_and(|t| is_string(&t)) {
-                    if let Some(call) =
-                        SparkStringCast::call(arg.clone(), &DataType::Date32, false, true)
-                    {
+                    if let Some(call) = SparkStringCast::call(arg.clone(), &target, false, true) {
                         *arg = call;
                         changed = true;
                     }
                 }
             }
-            if changed {
-                return Ok(Transformed::yes(Expr::ScalarFunction(function)));
-            }
-            Expr::ScalarFunction(function)
+            return Ok(Transformed::new_transformed(
+                Expr::ScalarFunction(function),
+                changed,
+            ));
         }
         other => other,
     };
