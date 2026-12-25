@@ -6342,7 +6342,15 @@ impl ConnectSession {
                 let columns: Vec<(String, String)> = schema
                     .fields()
                     .iter()
-                    .filter_map(|field| Some((field.name().clone(), field_collation(field)?.to_owned())))
+                    .filter_map(|field| {
+                        // A plain STRING column is implicitly UTF8_BINARY: mixed
+                        // with a collated one it gives Spark's indeterminate collation.
+                        let collation = field_collation(field).or_else(|| {
+                            matches!(field.data_type(), datafusion::arrow::datatypes::DataType::Utf8 | datafusion::arrow::datatypes::DataType::LargeUtf8 | datafusion::arrow::datatypes::DataType::Utf8View)
+                                .then_some("UTF8_BINARY")
+                        })?;
+                        Some((field.name().clone(), collation.to_owned()))
+                    })
                     .collect();
                 (!columns.is_empty()).then(|| (table.name.clone(), columns))
             })
@@ -19765,7 +19773,8 @@ fn schema_fields_to_ddl(
                 quote_ddl_identifier(field.name()),
                 arrow_type_to_spark_ddl(field.data_type())?
             );
-            if let Some(collation) = field_collation(field) {
+            // Defence in depth: only known collation names go into DDL.
+            if let Some(collation) = field_collation(field).and_then(engine_sql::canonical_collation) {
                 definition.push_str(&format!(" COLLATE {collation}"));
             }
             if !field.is_nullable() {

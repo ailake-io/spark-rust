@@ -766,6 +766,7 @@ fn exception_override(class: &str, message: &str) -> Option<&'static [&'static s
                     | "PARTITIONS_NOT_FOUND"
                     | "SCHEMA_NOT_EMPTY"
                     | "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE"
+                    | "INDETERMINATE_COLLATION_IN_EXPRESSION"
             )
         ) =>
         {

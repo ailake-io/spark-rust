@@ -140,6 +140,8 @@ pub(crate) struct MlSummaryData {
     pub(crate) k: usize,
     pub(crate) training_cost: Option<f64>,
     pub(crate) num_iter: Option<i32>,
+    /// Binary LogisticRegression: the optimizer's loss per state.
+    pub(crate) objective_history: Option<Vec<f64>>,
 }
 
 fn param_scalar(params: Option<&proto::MlParams>, key: &str) -> Option<ScalarValue> {
@@ -2495,6 +2497,9 @@ impl ConnectSession {
                 }
                 if let Some(fit_intercept) = param_bool(params, "fitIntercept") {
                     config = config.with_fit_intercept(fit_intercept);
+                }
+                if let Some(standardization) = param_bool(params, "standardization") {
+                    config = config.with_standardization(standardization);
                 }
                 if let Some(threshold) = param_f64(params, "threshold") {
                     config = config.with_threshold(threshold).map_err(|e| {
@@ -8209,6 +8214,9 @@ impl ConnectSession {
                 summary.curves = Some(curves);
             }
         }
+        if let FittedMlModel::LogisticRegression(m) = &model {
+            summary.objective_history = Some(m.objective_history().to_vec());
+        }
         summary.model_id = model_ref.id.clone();
         // ponytail: the snapshot stays in memory with the summary, like Spark's cached predictions.
         summary.dataset = Some((schema.clone(), batches.clone()));
@@ -8502,6 +8510,13 @@ impl ConnectSession {
                         return param_result(ScalarValue::Float64(summary.training_cost))
                     }
                     "numIter" if summary.num_iter.is_some() => return param_result(ScalarValue::Int32(summary.num_iter)),
+                    "objectiveHistory" if summary.objective_history.is_some() => {
+                        return double_array_param_result(summary.objective_history.as_deref().unwrap_or_default());
+                    }
+                    "totalIterations" if summary.objective_history.is_some() => {
+                        let total = summary.objective_history.as_ref().map_or(0, |h| h.len().saturating_sub(1));
+                        return param_result(ScalarValue::Int32(Some(total as i32)));
+                    }
                     "clusterSizes" if summary.k > 0 => {
                         let mut sizes = vec![0_i64; summary.k];
                         for c in &summary.cluster {

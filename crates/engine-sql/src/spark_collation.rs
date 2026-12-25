@@ -167,6 +167,10 @@ fn is_binary(name: &str) -> bool {
     name == "UTF8_BINARY"
 }
 
+/// Spark's indeterminate collation (`string collate null`): two different
+/// implicit collations meet, e.g. `a || b` of a UTF8_LCASE and a plain column.
+pub(crate) const INDETERMINATE: &str = "null";
+
 fn function_name(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Function(f) => Some(f.name.to_string().to_ascii_lowercase()),
@@ -208,12 +212,7 @@ fn combine(a: Option<Collation>, b: Option<Collation>) -> Result<Option<Collatio
             }
             (true, false) => Some(a),
             (false, true) => Some(b),
-            (false, false) => {
-                return Err(format!(
-                    "[COLLATION_MISMATCH.IMPLICIT] Could not determine which collation to use for string functions and operators. Error occurred due to the mismatch between implicit collations: [\"STRING COLLATE {}\", \"STRING COLLATE {}\"]. Use COLLATE function to set the collation explicitly. SQLSTATE: 42P21",
-                    a.name, b.name
-                ));
-            }
+            (false, false) => Some(Collation { name: INDETERMINATE, explicit: false }),
         },
         (Some(a), Some(b)) => Some(if a.explicit { a } else { b }),
         (a, b) => a.or(b),
@@ -425,6 +424,9 @@ fn wrap_arg(args: &mut [FunctionArg], index: usize, wrap: impl FnOnce(Expr) -> E
 
 struct Rewriter {
     error: Option<String>,
+    /// Set when an operation's inputs have an indeterminate collation; the
+    /// operation's visit turns it into Spark's error naming it.
+    indeterminate: bool,
     changed: bool,
     /// Per open SELECT, each item's collation (before its expressions are
     /// rewritten), to tag the output column with it.
@@ -448,6 +450,10 @@ impl Rewriter {
         for expr in exprs {
             let collation = self.check(collation_of(expr))?;
             out = self.check(combine(out, collation))?;
+        }
+        if out.is_some_and(|c| c.name == INDETERMINATE) {
+            self.indeterminate = true;
+            return None;
         }
         out.map(|c| c.name).filter(|name| !is_binary(name))
     }
@@ -590,6 +596,8 @@ impl VisitorMut for Rewriter {
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
         use sqlparser::ast::BinaryOperator as B;
+        // Only this operation's inputs count (ORDER BY keys may be indeterminate).
+        self.indeterminate = false;
         match expr {
             Expr::BinaryOp { left, op: B::Eq | B::NotEq | B::Lt | B::LtEq | B::Gt | B::GtEq | B::Spaceship, right } => {
                 if let Some(name) = self.shared(&[left, right]) {
@@ -631,8 +639,26 @@ impl VisitorMut for Rewriter {
                     self.changed = true;
                 }
             }
-            Expr::Function(_) => self.function(expr),
+            Expr::Function(_) => {
+                let name = function_name(expr).unwrap_or_default();
+                // String functions (concat aside) need a determinate collation.
+                if name != "concat" && PROPAGATING.contains(&name.as_str()) {
+                    if let Ok(Some(c)) = collation_of(expr) {
+                        self.indeterminate |= c.name == INDETERMINATE;
+                    }
+                }
+                if !self.indeterminate {
+                    self.function(expr);
+                    self.indeterminate = false;
+                }
+            }
             _ => {}
+        }
+        if std::mem::take(&mut self.indeterminate) && self.error.is_none() {
+            let name = crate::spark_names::spark_name(expr).unwrap_or_else(|| expr.to_string());
+            self.error = Some(format!(
+                "[INDETERMINATE_COLLATION_IN_EXPRESSION] Data type of \"{name}\" has indeterminate collation. Use COLLATE clause to set the collation explicitly. SQLSTATE: 42P22"
+            ));
         }
         if self.error.is_some() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
     }
@@ -852,7 +878,7 @@ pub(crate) fn rewrite_collations(sql: &str) -> Result<Option<String>, String> {
     let Some(mut statements) = crate::spark_names::parse_spark_sql(sql) else {
         return Ok(None);
     };
-    let mut rewriter = Rewriter { error: None, changed: false, outputs: Vec::new() };
+    let mut rewriter = Rewriter { error: None, indeterminate: false, changed: false, outputs: Vec::new() };
     let _ = VisitMut::visit(&mut statements, &mut rewriter);
     if let Some(error) = rewriter.error {
         return Err(error);
@@ -1265,8 +1291,16 @@ impl datafusion::logical_expr::ScalarUDFImpl for CollateInput {
             Some(Some(ScalarValue::Utf8(Some(name)))) => name.clone(),
             _ => return Ok(field.clone()),
         };
+        // Only a known collation, in its canonical spelling, reaches the
+        // metadata (catalog DDL is written from it).
+        let Some(collation) = (if collation == INDETERMINATE { Some(INDETERMINATE) } else { canonical(&collation) }) else {
+            return datafusion::common::plan_err!("{}", invalid_name(&collation));
+        };
+        if is_binary(collation) {
+            return Ok(field.clone());
+        }
         let mut metadata = field.metadata().clone();
-        metadata.insert(COLLATION_METADATA_KEY.to_owned(), collation);
+        metadata.insert(COLLATION_METADATA_KEY.to_owned(), collation.to_owned());
         Ok(Arc::new(field.as_ref().clone().with_metadata(metadata)))
     }
 

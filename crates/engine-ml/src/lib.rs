@@ -11,6 +11,7 @@
 
 use std::fmt;
 
+mod lbfgs;
 mod aft;
 mod als;
 mod binarizer;

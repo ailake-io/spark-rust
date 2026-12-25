@@ -81,6 +81,7 @@ pub fn spark_sql_error(message: &str, sql: &str) -> Option<String> {
         generator_error,
         extract_field_error,
         struct_field_error,
+        indeterminate_collation_error,
         coalesce_types_error,
         not_error,
         if_error,
@@ -1103,6 +1104,18 @@ fn struct_field_error(message: &str, sql: &str, _nodes: &Nodes) -> Option<String
     let at = found?;
     let start = message.find('[').unwrap_or(0);
     Some(format!("{}{}", message[start..].trim_end(), place(sql, at)))
+}
+
+/// `a = b` of differently collated columns: placed at the named expression.
+fn indeterminate_collation_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
+    let name = between(message, "[INDETERMINATE_COLLATION_IN_EXPRESSION] Data type of \"", "\" has")?;
+    if message.contains("; line ") {
+        return None;
+    }
+    let expr = nodes.exprs.iter().find(|e| crate::spark_names::spark_name(e).as_deref() == Some(name))?;
+    let at = start(sql, expr)?;
+    let begin = message.find('[').unwrap_or(0);
+    Some(format!("{}{}", message[begin..].trim_end(), place(sql, at)))
 }
 
 /// `coalesce(d, array(1))`: inputs without a common type.

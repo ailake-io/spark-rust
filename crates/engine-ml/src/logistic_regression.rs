@@ -19,6 +19,7 @@ pub struct LogisticRegressionConfig {
     tol: f64,
     fit_intercept: bool,
     threshold: f64,
+    standardization: bool,
 }
 
 impl Default for LogisticRegressionConfig {
@@ -29,6 +30,7 @@ impl Default for LogisticRegressionConfig {
             tol: 1e-6,
             fit_intercept: true,
             threshold: 0.5,
+            standardization: true,
         }
     }
 }
@@ -60,6 +62,13 @@ impl LogisticRegressionConfig {
         }
         self.tol = tol;
         Ok(self)
+    }
+
+    /// Spark's `standardization`: whether the L2 penalty applies to the
+    /// standardized coefficients (training always standardizes).
+    pub fn with_standardization(mut self, standardization: bool) -> Self {
+        self.standardization = standardization;
+        self
     }
 
     pub fn with_fit_intercept(mut self, fit_intercept: bool) -> Self {
@@ -234,87 +243,127 @@ impl LogisticRegression {
                     threshold: config.threshold,
                     iterations: 0,
                     converged: true,
+                    objective_history: Vec::new(),
                 });
             }
         }
 
+        // Spark's `LogisticRegression.trainImpl` (binomial, L2 only): the
+        // features are standardized by their weighted sample deviation and,
+        // with an intercept, centered (`fitWithMean`); Breeze's L-BFGS
+        // minimizes the weighted log loss over the weight sum.
+        let weight_of = |i: usize| weights.map_or(1.0, |values| values[i]);
+        let dense: Vec<Vec<f64>> = samples.iter().map(MlVector::to_dense).collect();
+        let mut mean = vec![0.0; feature_count];
+        let mut square_weights = 0.0;
+        for (i, row) in dense.iter().enumerate() {
+            let w = weight_of(i);
+            square_weights += w * w;
+            for (m, x) in mean.iter_mut().zip(row) {
+                *m += w * x;
+            }
+        }
+        for m in &mut mean {
+            *m /= weight_sum;
+        }
+        let mut m2 = vec![0.0; feature_count];
+        for (i, row) in dense.iter().enumerate() {
+            let w = weight_of(i);
+            for ((v, x), m) in m2.iter_mut().zip(row).zip(&mean) {
+                *v += w * (x - m) * (x - m);
+            }
+        }
+        let denominator = weight_sum - square_weights / weight_sum;
+        let inverse_std: Vec<f64> = m2
+            .iter()
+            .map(|v| {
+                let std = if denominator > 0.0 { (v / denominator).max(0.0).sqrt() } else { 0.0 };
+                if std != 0.0 { 1.0 / std } else { 0.0 }
+            })
+            .collect();
+        let fit_with_mean = config.fit_intercept;
+        let scaled_mean: Vec<f64> = mean.iter().zip(&inverse_std).map(|(m, s)| m * s).collect();
+        let scaled: Vec<Vec<f64>> = dense
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .zip(&inverse_std)
+                    .zip(&scaled_mean)
+                    .map(|((x, s), m)| if fit_with_mean { x * s - m } else { x * s })
+                    .collect()
+            })
+            .collect();
+        drop(dense);
         let parameter_count = feature_count + usize::from(config.fit_intercept);
-        let intercept_index = config.fit_intercept.then_some(feature_count);
-        let mut parameters = vec![0.0; parameter_count];
-        if let Some(intercept) = intercept_index {
-            let negative_weight = weight_sum - positive_weight;
-            parameters[intercept] = (positive_weight / negative_weight).ln();
+        let mut initial = vec![0.0; parameter_count];
+        if config.fit_intercept {
+            initial[feature_count] = (positive_weight / (weight_sum - positive_weight)).ln();
         }
-
-        let (mut objective, mut gradient) = objective_and_gradient(
-            samples,
-            labels,
-            weights,
-            weight_sum,
-            config.reg_param,
-            intercept_index,
-            &parameters,
-        )?;
-        let mut history = Vec::<(Vec<f64>, Vec<f64>, f64)>::new();
-        let mut converged =
-            gradient_norm(&gradient) <= config.tol * parameter_norm(&parameters).max(1.0);
-        let mut iterations = 0;
-
-        while !converged && iterations < config.max_iter {
-            let mut direction = lbfgs_direction(&gradient, &history);
-            let directional_derivative = dot(&gradient, &direction);
-            if !directional_derivative.is_finite() || directional_derivative >= 0.0 {
-                direction = gradient.iter().map(|value| -value).collect();
+        let reg_param = config.reg_param;
+        let standardization = config.standardization;
+        let fit_intercept = config.fit_intercept;
+        let mut cost = |parameters: &[f64]| {
+            let mut loss = 0.0;
+            let mut gradient = vec![0.0; parameter_count];
+            for (i, row) in scaled.iter().enumerate() {
+                let w = weight_of(i);
+                if w == 0.0 {
+                    continue;
+                }
+                let mut dot = 0.0;
+                for (c, x) in parameters.iter().zip(row) {
+                    dot += c * x;
+                }
+                if fit_intercept {
+                    dot += parameters[feature_count];
+                }
+                let margin = -dot;
+                let log1p_exp =
+                    if margin > 0.0 { margin + (-margin).exp().ln_1p() } else { margin.exp().ln_1p() };
+                loss += if labels[i] > 0.0 { w * log1p_exp } else { w * (log1p_exp - margin) };
+                let multiplier = w * (1.0 / (1.0 + margin.exp()) - labels[i]);
+                for (g, x) in gradient.iter_mut().zip(row) {
+                    *g += multiplier * x;
+                }
+                if fit_intercept {
+                    gradient[feature_count] += multiplier;
+                }
             }
-
-            let descent = dot(&gradient, &direction);
-            let mut step = 1.0;
-            let mut candidate = None;
-            for _ in 0..MAX_LINE_SEARCH {
-                let trial = parameters
-                    .iter()
-                    .zip(&direction)
-                    .map(|(parameter, delta)| parameter + step * delta)
-                    .collect::<Vec<_>>();
-                match objective_and_gradient(
-                    samples,
-                    labels,
-                    weights,
-                    weight_sum,
-                    config.reg_param,
-                    intercept_index,
-                    &trial,
-                ) {
-                    Ok((trial_objective, trial_gradient))
-                        if trial_objective <= objective + 1e-4 * step * descent =>
-                    {
-                        candidate = Some((trial, trial_objective, trial_gradient));
-                        break;
+            let mut value = loss / weight_sum;
+            for g in &mut gradient {
+                *g /= weight_sum;
+            }
+            if reg_param != 0.0 {
+                let mut penalty = 0.0;
+                for j in 0..feature_count {
+                    let c = parameters[j];
+                    if standardization {
+                        gradient[j] += reg_param * c;
+                        penalty += c * c;
+                    } else if inverse_std[j] != 0.0 {
+                        let temp = c * inverse_std[j] * inverse_std[j];
+                        gradient[j] += reg_param * temp;
+                        penalty += c * temp;
                     }
-                    _ => step *= 0.5,
                 }
+                value += 0.5 * reg_param * penalty;
             }
-
-            let Some((next_parameters, next_objective, next_gradient)) = candidate else {
-                break;
-            };
-            let s = subtract(&next_parameters, &parameters);
-            let y = subtract(&next_gradient, &gradient);
-            let sy = dot(&s, &y);
-            if sy > 0.0 && sy.is_finite() {
-                if history.len() == LBFGS_MEMORY {
-                    history.remove(0);
-                }
-                history.push((s, y, 1.0 / sy));
-            }
-            parameters = next_parameters;
-            objective = next_objective;
-            gradient = next_gradient;
-            iterations += 1;
-            converged =
-                gradient_norm(&gradient) <= config.tol * parameter_norm(&parameters).max(1.0);
+            (value, gradient)
+        };
+        let result = crate::lbfgs::minimize(&mut cost, initial, config.max_iter, config.tol);
+        let mut parameters = result.x;
+        if fit_with_mean {
+            let shift: f64 =
+                parameters[..feature_count].iter().zip(&scaled_mean).map(|(c, m)| c * m).sum();
+            parameters[feature_count] -= shift;
         }
-
+        for (c, s) in parameters[..feature_count].iter_mut().zip(&inverse_std) {
+            *c *= s;
+        }
+        let iterations = result.history.len().saturating_sub(1);
+        let converged = iterations < config.max_iter;
+        let objective_history = result.history;
+        let intercept_index = config.fit_intercept.then_some(feature_count);
         if parameters.iter().any(|parameter| !parameter.is_finite()) {
             return Err(LogisticRegressionError::NumericalFailure);
         }
@@ -329,6 +378,7 @@ impl LogisticRegression {
             threshold: config.threshold,
             iterations,
             converged,
+            objective_history,
         })
     }
 }
@@ -345,9 +395,17 @@ pub struct LogisticRegressionModel {
     threshold: f64,
     iterations: usize,
     converged: bool,
+    /// Spark's `objectiveHistory`: the loss at each L-BFGS state.
+    objective_history: Vec<f64>,
 }
 
 impl LogisticRegressionModel {
+    /// The training loss at each optimizer state (Spark's summary
+    /// `objectiveHistory`; `totalIterations` is its length minus one).
+    pub fn objective_history(&self) -> &[f64] {
+        &self.objective_history
+    }
+
     pub fn coefficients(&self) -> &[f64] {
         &self.coefficients
     }
@@ -952,6 +1010,7 @@ impl LogisticRegressionModel {
                 .unwrap_or(0.5),
             iterations: 0,
             converged: false,
+            objective_history: Vec::new(),
         })
     }
 
