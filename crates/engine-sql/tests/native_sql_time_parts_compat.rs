@@ -18,7 +18,9 @@ async fn hour_minute_second_accept_time_and_string_inputs() {
                 hour(TIMESTAMP '2018-02-14 12:58:59') AS timestamp_hour, \
                 hour('2018-02-14 12:58:59') AS string_hour, \
                 minute('2009-07-30 12:58:59') AS string_minute, \
-                second('2018-02-14 12:58:59') AS string_second",
+                second('2018-02-14 12:58:59') AS string_second, \
+                minute('10:11:12') AS time_only_minute, \
+                hour(' 2024-01-01T7 ') AS spark_form_hour",
         )
         .await
         .expect("Spark time-part functions should accept TIME and STRING")
@@ -48,4 +50,7 @@ async fn hour_minute_second_accept_time_and_string_inputs() {
     assert_eq!(parts[5].value(0), 12);
     assert_eq!(parts[6].value(0), 58);
     assert_eq!(parts[7].value(0), 59);
+    // Spark's string-to-timestamp forms: a time alone is today.
+    assert_eq!(parts[8].value(0), 11);
+    assert_eq!(parts[9].value(0), 7);
 }

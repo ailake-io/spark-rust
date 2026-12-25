@@ -217,6 +217,11 @@ pub(crate) fn spark_string_to_timestamp(text: &str, session: &Zone) -> Option<i6
     zoned_micros(&date.and_time(time), zone)
 }
 
+/// [`spark_string_to_timestamp`] in the session time zone `session`.
+pub(crate) fn string_to_session_timestamp(text: &str, session: &str) -> Option<i64> {
+    spark_string_to_timestamp(text, &zone_or_utc(session))
+}
+
 /// `stringToTimestampWithoutTimeZone(_, allowTimeZone = true)`.
 pub(crate) fn spark_string_to_timestamp_ntz(text: &str) -> Option<i64> {
     let (segments, _, just_time) = parse_timestamp(text)?;

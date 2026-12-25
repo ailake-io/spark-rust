@@ -1,7 +1,9 @@
 //! Spark-compatible `hour`, `minute`, and `second` extraction for temporal and string inputs.
 
 use chrono::Timelike;
-use datafusion::arrow::array::{Array, ArrayRef, new_empty_array};
+use datafusion::arrow::array::{
+    Array, ArrayRef, AsArray, TimestampMicrosecondArray, new_empty_array,
+};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
@@ -115,22 +117,6 @@ impl ScalarUDFImpl for TimePartFunction {
         }
 
         let source = input.to_array(rows)?;
-        let timestamp_array = if matches!(
-            input_type,
-            DataType::Date32
-                | DataType::Date64
-                | DataType::Utf8
-                | DataType::LargeUtf8
-                | DataType::Utf8View
-        ) {
-            Some(cast(
-                &source,
-                &DataType::Timestamp(TimeUnit::Nanosecond, None),
-            )?)
-        } else {
-            None
-        };
-        let source = timestamp_array.as_ref().unwrap_or(&source);
         let session_timezone = args
             .config_options
             .execution
@@ -138,6 +124,40 @@ impl ScalarUDFImpl for TimePartFunction {
             .as_ref()
             .map(|timezone| timezone.as_str().to_owned())
             .unwrap_or_else(|| "UTC".to_owned());
+        let timestamp_array = match input_type {
+            DataType::Date32 | DataType::Date64 => Some(cast(
+                &source,
+                &DataType::Timestamp(TimeUnit::Nanosecond, None),
+            )?),
+            // Spark casts STRING to TIMESTAMP in the session time zone
+            // (`'10:11:12'` is today at that time).
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+                let text = cast(&source, &DataType::Utf8)?;
+                let text = text.as_string::<i32>();
+                let ansi = args.config_options.execution.enable_ansi_mode;
+                let micros = text
+                    .iter()
+                    .map(|value| {
+                        let Some(value) = value else {
+                            return Ok(None);
+                        };
+                        match crate::spark_string_datetime_cast::string_to_session_timestamp(
+                            value,
+                            &session_timezone,
+                        ) {
+                            None if ansi => Err(crate::spark_string_datetime_cast::cast_invalid(
+                                value,
+                                &DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                            )),
+                            micros => Ok(micros),
+                        }
+                    })
+                    .collect::<Result<TimestampMicrosecondArray>>()?;
+                Some(Arc::new(micros.with_timezone(session_timezone.as_str())) as ArrayRef)
+            }
+            _ => None,
+        };
+        let source = timestamp_array.as_ref().unwrap_or(&source);
 
         let mut output = Vec::with_capacity(rows);
         for row in 0..rows {
