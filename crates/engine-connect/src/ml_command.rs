@@ -98,7 +98,7 @@ pub(crate) struct PicFittedModel {
 /// prediction distributions, confusion matrix over the sorted union
 /// of labels, and scalar metrics (classification accuracy/log loss or
 /// regression rmse/mse/mae/r2 depending on the model kind).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct MlSummaryData {
     pub(crate) classes: Vec<f64>,
     pub(crate) precision_by_label: Vec<f64>,
@@ -119,6 +119,22 @@ pub(crate) struct MlSummaryData {
     /// Binary logistic regression: areas under the ROC and PR curves.
     pub(crate) area_under_roc: Option<f64>,
     pub(crate) area_under_pr: Option<f64>,
+    /// Binary curves (numBins = 100, as Spark's binary LR summary).
+    pub(crate) curves: Option<engine_ml::BinaryCurves>,
+    /// Model and dataset, to rebuild `predictions`.
+    pub(crate) model_id: String,
+    pub(crate) dataset: Option<proto::Relation>,
+    /// Regression: label - prediction per row; explained variance; r2adj; dof.
+    pub(crate) residuals: Vec<f64>,
+    pub(crate) explained_variance: Option<f64>,
+    pub(crate) r2adj: Option<f64>,
+    pub(crate) degrees_of_freedom: Option<i64>,
+    pub(crate) num_instances: i64,
+    /// KMeans: assignment per row, k, training cost and iterations.
+    pub(crate) cluster: Vec<i32>,
+    pub(crate) k: usize,
+    pub(crate) training_cost: Option<f64>,
+    pub(crate) num_iter: Option<i32>,
 }
 
 fn param_scalar(params: Option<&proto::MlParams>, key: &str) -> Option<ScalarValue> {
@@ -6604,6 +6620,20 @@ impl ConnectSession {
                 });
                 Ok(param_result(ScalarValue::Utf8(Some(info.to_string())))?)
             }
+            Some(proto::ml_command::Command::Fetch(fetch))
+                if fetch.methods.len() == 1 && fetch.methods[0].method == "evaluate" =>
+            {
+                use proto::fetch::method::args::ArgsType;
+                let dataset = match fetch.methods[0].args.first().and_then(|a| a.args_type.as_ref()) {
+                    Some(ArgsType::Input(relation)) => relation.clone(),
+                    _ => return Err(ml_err("evaluate needs a dataset")),
+                };
+                let create = proto::ml_command::CreateSummary {
+                    model_ref: fetch.obj_ref.clone(),
+                    dataset: Some(dataset),
+                };
+                self.ml_summary_for(&create, false).await
+            }
             Some(proto::ml_command::Command::Fetch(fetch)) => self.ml_fetch(fetch),
             Some(proto::ml_command::Command::Delete(delete)) => {
                 self.ml_delete(&delete.obj_refs)?;
@@ -7583,6 +7613,16 @@ impl ConnectSession {
         &self,
         create: &proto::ml_command::CreateSummary,
     ) -> Result<proto::MlCommandResult, ConnectError> {
+        self.ml_summary_for(create, true).await
+    }
+
+    /// Summary of `model` over `dataset`; `training` also keeps it as the
+    /// model's `<model>.summary` (CreateSummary), `evaluate` does not.
+    async fn ml_summary_for(
+        &self,
+        create: &proto::ml_command::CreateSummary,
+        training: bool,
+    ) -> Result<proto::MlCommandResult, ConnectError> {
         let model_ref = create.model_ref.as_ref().ok_or_else(|| {
             ConnectError::UnsupportedPlan("ML CreateSummary has no model reference".into())
         })?;
@@ -8013,18 +8053,55 @@ impl ConnectSession {
             r2,
             area_under_roc: None,
             area_under_pr: None,
+            ..Default::default()
         };
         let mut summary = summary;
         if binary_scores.len() == labels.len() && !labels.is_empty() {
             // Spark's BinaryLogisticRegressionSummary bins the curve at 100.
-            if let Ok(metrics) = engine_ml::BinaryClassificationMetrics::evaluate_with_num_bins(&binary_scores, &labels, None, 100) {
-                summary.area_under_roc = Some(metrics.area_under_roc);
-                summary.area_under_pr = Some(metrics.area_under_pr);
+            if let Ok(curves) = engine_ml::BinaryCurves::compute(&binary_scores, &labels, None, 100) {
+                let area = |points: &[(f64, f64)]| -> f64 {
+                    points.windows(2).map(|w| (w[1].0 - w[0].0) * (w[1].1 + w[0].1) / 2.0).sum()
+                };
+                summary.area_under_roc = Some(area(&curves.roc));
+                summary.area_under_pr = Some(area(&curves.pr));
+                summary.curves = Some(curves);
             }
         }
+        summary.model_id = model_ref.id.clone();
+        summary.dataset = Some(dataset.clone());
+        summary.num_instances = labels.len() as i64;
+        if !has_class_metrics {
+            summary.residuals = labels.iter().zip(&predictions).map(|(l, p)| l - p).collect();
+            let mean = labels.iter().sum::<f64>() / n;
+            summary.explained_variance =
+                Some(predictions.iter().map(|p| (p - mean) * (p - mean)).sum::<f64>() / n);
+            if let FittedMlModel::LinearRegression(m) = &model {
+                let p = features.first().map_or(0, |v| v.size()) as f64;
+                // ponytail: the model does not keep fitIntercept; a zero intercept reads as "not fitted".
+                let fit_intercept = m.intercept() != 0.0;
+                let intercept = if fit_intercept { 1.0 } else { 0.0 };
+                let dof = n - p - intercept;
+                summary.degrees_of_freedom = Some(dof as i64);
+                summary.r2adj = summary.r2.map(|r2| {
+                    if fit_intercept {
+                        1.0 - (1.0 - r2) * (n - 1.0) / dof
+                    } else {
+                        1.0 - (1.0 - r2) * n / dof
+                    }
+                });
+            }
+        }
+        if let FittedMlModel::KMeans(m) = &model {
+            summary.cluster = predictions.iter().map(|p| *p as i32).collect();
+            summary.k = m.centroids().len();
+            summary.training_cost = Some(m.training_cost());
+            summary.num_iter = Some(m.iterations() as i32);
+        }
         // The client asks `<model>.summary.<metric>`: keep it under that name too.
-        if let Ok(mut summaries) = self.ml_summaries.write() {
-            summaries.insert(format!("{}.summary", model_ref.id), summary.clone());
+        if training {
+            if let Ok(mut summaries) = self.ml_summaries.write() {
+                summaries.insert(format!("{}.summary", model_ref.id), summary.clone());
+            }
         }
         let summary_id = uuid::Uuid::new_v4().to_string();
         self.ml_summaries
@@ -8118,6 +8195,7 @@ impl ConnectSession {
             r2: Some(r2),
             area_under_roc: None,
             area_under_pr: None,
+            ..Default::default()
         };
         let summary_id = uuid::Uuid::new_v4().to_string();
         self.ml_summaries
@@ -8187,6 +8265,64 @@ impl ConnectSession {
                 };
                 if let Some(value) = scalar {
                     return Ok(param_result(ScalarValue::Float64(Some(value)))?);
+                }
+                let n = summary.num_instances.max(1) as f64;
+                let false_positive_rates = || -> Vec<f64> {
+                    let m = &summary.confusion_matrix;
+                    (0..m.len())
+                        .map(|i| {
+                            let tp = m[i][i];
+                            let col: f64 = m.iter().map(|r| r[i]).sum();
+                            let row: f64 = m[i].iter().sum();
+                            let negatives = n - row;
+                            if negatives > 0.0 { (col - tp) / negatives } else { 0.0 }
+                        })
+                        .collect()
+                };
+                match method.as_str() {
+                    "labels" => return double_array_param_result(&summary.classes),
+                    "precisionByLabel" => return double_array_param_result(&summary.precision_by_label),
+                    "recallByLabel" | "truePositiveRateByLabel" => {
+                        return double_array_param_result(&summary.recall_by_label)
+                    }
+                    "fMeasureByLabel" => return double_array_param_result(&summary.f_measure_by_label),
+                    "falsePositiveRateByLabel" => return double_array_param_result(&false_positive_rates()),
+                    "weightedFalsePositiveRate" => {
+                        let rates = false_positive_rates();
+                        let total: f64 = summary
+                            .confusion_matrix
+                            .iter()
+                            .zip(&rates)
+                            .map(|(row, rate)| rate * row.iter().sum::<f64>() / n)
+                            .sum();
+                        return param_result(ScalarValue::Float64(Some(total)));
+                    }
+                    "rootMeanSquaredError" if summary.rmse.is_some() => return param_result(ScalarValue::Float64(summary.rmse)),
+                    "meanSquaredError" if summary.mse.is_some() => return param_result(ScalarValue::Float64(summary.mse)),
+                    "meanAbsoluteError" if summary.mae.is_some() => return param_result(ScalarValue::Float64(summary.mae)),
+                    "explainedVariance" if summary.explained_variance.is_some() => {
+                        return param_result(ScalarValue::Float64(summary.explained_variance))
+                    }
+                    "r2adj" if summary.r2adj.is_some() => return param_result(ScalarValue::Float64(summary.r2adj)),
+                    "degreesOfFreedom" if summary.degrees_of_freedom.is_some() => {
+                        return param_result(ScalarValue::Int64(summary.degrees_of_freedom))
+                    }
+                    "numInstances" => return param_result(ScalarValue::Int64(Some(summary.num_instances))),
+                    "k" if summary.k > 0 => return param_result(ScalarValue::Int32(Some(summary.k as i32))),
+                    "trainingCost" if summary.training_cost.is_some() => {
+                        return param_result(ScalarValue::Float64(summary.training_cost))
+                    }
+                    "numIter" if summary.num_iter.is_some() => return param_result(ScalarValue::Int32(summary.num_iter)),
+                    "clusterSizes" if summary.k > 0 => {
+                        let mut sizes = vec![0_i64; summary.k];
+                        for c in &summary.cluster {
+                            if let Some(slot) = sizes.get_mut(*c as usize) {
+                                *slot += 1;
+                            }
+                        }
+                        return long_array_param_result(&sizes);
+                    }
+                    _ => {}
                 }
                 let json_value = match method.as_str() {
                     "classes" => serde_json::to_string(&summary.classes).map_err(|e| {
@@ -8725,6 +8861,26 @@ fn connect_string_array_literal(values: &[String]) -> proto::expression::Literal
 }
 
 #[allow(deprecated)]
+fn long_array_param_result(values: &[i64]) -> Result<proto::MlCommandResult, ConnectError> {
+    let array_type = ArrowDataType::List(Arc::new(Field::new("element", ArrowDataType::Int64, false)));
+    let elements = values
+        .iter()
+        .map(|value| proto::expression::Literal {
+            data_type: None,
+            literal_type: Some(proto::expression::literal::LiteralType::Long(*value)),
+        })
+        .collect();
+    Ok(proto::MlCommandResult {
+        result_type: Some(proto::ml_command_result::ResultType::Param(proto::expression::Literal {
+            data_type: Some(crate::server::arrow_type_to_connect(&array_type)),
+            literal_type: Some(proto::expression::literal::LiteralType::Array(proto::expression::literal::Array {
+                element_type: Some(crate::server::arrow_type_to_connect(&ArrowDataType::Int64)),
+                elements,
+            })),
+        })),
+    })
+}
+
 fn double_array_param_result(values: &[f64]) -> Result<proto::MlCommandResult, ConnectError> {
     let array_type = ArrowDataType::List(Arc::new(Field::new(
         "element",
@@ -12743,9 +12899,109 @@ impl ConnectSession {
     /// a DataFrame (Word2Vec.getVectors, ALS.recommendForAllUsers,
     /// Correlation.corr, ChiSquareTest.test, KS test, PIC.assignClusters,
     /// PrefixSpan.findFrequentSequentialPatterns).
+    /// DataFrame attributes of a summary (`roc`, `pr`, `*ByThreshold`,
+    /// `predictions`, `residuals`, `cluster`). A lost training summary is
+    /// rebuilt from the dataset the client sends with the relation.
+    async fn ml_summary_relation(
+        &self,
+        fetch: &proto::Fetch,
+        summary_dataset: Option<&proto::Relation>,
+    ) -> Result<Option<NativeQuery>, ConnectError> {
+        let Some(reference) = fetch.obj_ref.as_ref() else { return Ok(None) };
+        let Some(method) = fetch.methods.last() else { return Ok(None) };
+        let key = match fetch.methods.as_slice() {
+            [first, _] if first.method == "summary" => format!("{}.summary", reference.id),
+            [_] => reference.id.clone(),
+            _ => return Ok(None),
+        };
+        let lookup = |key: &str| -> Result<Option<MlSummaryData>, ConnectError> {
+            Ok(self
+                .ml_summaries
+                .read()
+                .map_err(|_| ConnectError::UnsupportedPlan("ML summary registry lock is poisoned".into()))?
+                .get(key)
+                .cloned())
+        };
+        let mut summary = lookup(&key)?;
+        if summary.is_none() && key.ends_with(".summary") {
+            if let Some(dataset) = summary_dataset {
+                let create = proto::ml_command::CreateSummary {
+                    model_ref: Some(reference.clone()),
+                    dataset: Some(dataset.clone()),
+                };
+                self.ml_summary_for(&create, true).await?;
+                summary = lookup(&key)?;
+            }
+        }
+        let Some(summary) = summary else { return Ok(None) };
+        let pairs = |names: [&str; 2], rows: Vec<(f64, f64)>| -> Result<NativeQuery, ConnectError> {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new(names[0], ArrowDataType::Float64, false),
+                Field::new(names[1], ArrowDataType::Float64, false),
+            ]));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(datafusion::arrow::array::Float64Array::from(rows.iter().map(|r| r.0).collect::<Vec<_>>())),
+                    Arc::new(datafusion::arrow::array::Float64Array::from(rows.iter().map(|r| r.1).collect::<Vec<_>>())),
+                ],
+            )?;
+            self.sql.read_batches(schema, vec![vec![batch]]).map_err(ConnectError::Sql)
+        };
+        let curves = || {
+            summary
+                .curves
+                .clone()
+                .ok_or_else(|| ml_err(format!("{} needs a binary classification summary", method.method)))
+        };
+        let single = |name: &str, column: ArrayRef| -> Result<NativeQuery, ConnectError> {
+            let schema = Arc::new(Schema::new(vec![Field::new(name, column.data_type().clone(), false)]));
+            let batch = RecordBatch::try_new(Arc::clone(&schema), vec![column])?;
+            self.sql.read_batches(schema, vec![vec![batch]]).map_err(ConnectError::Sql)
+        };
+        let query = match method.method.as_str() {
+            "roc" => pairs(["FPR", "TPR"], curves()?.roc)?,
+            "pr" => pairs(["recall", "precision"], curves()?.pr)?,
+            "precisionByThreshold" => {
+                pairs(["threshold", "precision"], curves()?.by_threshold.iter().map(|t| (t.0, t.1)).collect())?
+            }
+            "recallByThreshold" => {
+                pairs(["threshold", "recall"], curves()?.by_threshold.iter().map(|t| (t.0, t.2)).collect())?
+            }
+            "fMeasureByThreshold" => pairs(
+                ["threshold", "F-Measure"],
+                curves()?
+                    .by_threshold
+                    .iter()
+                    .map(|t| (t.0, if t.1 + t.2 > 0.0 { 2.0 * t.1 * t.2 / (t.1 + t.2) } else { 0.0 }))
+                    .collect(),
+            )?,
+            "residuals" if !summary.residuals.is_empty() => single(
+                "residuals",
+                Arc::new(datafusion::arrow::array::Float64Array::from(summary.residuals.clone())),
+            )?,
+            "cluster" if summary.k > 0 => {
+                single("prediction", Arc::new(Int32Array::from(summary.cluster.clone())))?
+            }
+            "predictions" => {
+                let transform = proto::ml_relation::Transform {
+                    input: summary.dataset.clone().map(Box::new),
+                    params: None,
+                    operator: Some(proto::ml_relation::transform::Operator::ObjRef(proto::ObjectRef {
+                        id: summary.model_id.clone(),
+                    })),
+                };
+                self.ml_transform_query(&transform).await?
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(query))
+    }
+
     pub(crate) async fn ml_fetch_relation(
         &self,
         fetch: &proto::Fetch,
+        summary_dataset: Option<&proto::Relation>,
     ) -> Result<NativeQuery, ConnectError> {
         use proto::fetch::method::args::ArgsType;
         let reference = fetch
@@ -13032,6 +13288,9 @@ impl ConnectSession {
                     "ML helper relation {other:?} is not supported by the native engine yet"
                 ))),
             };
+        }
+        if let Some(result) = self.ml_summary_relation(fetch, summary_dataset).await? {
+            return Ok(result);
         }
         let model = self.ml_get_model(&reference.id)?;
         match (&model, method.method.as_str()) {

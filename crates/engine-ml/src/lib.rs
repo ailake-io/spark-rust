@@ -81,7 +81,7 @@ pub use aft::{AFTSurvivalRegression, AFTSurvivalRegressionModel, AftError};
 pub use als::{ALS, ALSError, ALSModel, Rating, Recommendation};
 pub use binarizer::{Binarizer, BinarizerError};
 pub use binary_classification_evaluator::{
-    BinaryClassificationEvaluatorError, BinaryClassificationMetrics,
+    BinaryClassificationEvaluatorError, BinaryClassificationMetrics, BinaryCurves,
 };
 pub use bisecting_kmeans::{
     BisectingDistanceMeasure, BisectingKMeans, BisectingKMeansConfig, BisectingKMeansError,

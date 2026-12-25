@@ -4069,3 +4069,22 @@ fn count_vectorizer_nullable_tokens_count_toward_relative_min_tf() {
     let output = model.with_binary(true).transform_nullable_batch(&documents).unwrap();
     assert_eq!(output[1].to_dense(), vec![1.0]);
 }
+
+#[test]
+fn binary_curves_follow_spark_binary_classification_metrics() {
+    let curves =
+        engine_ml::BinaryCurves::compute(&[0.9, 0.8, 0.7, 0.6], &[1.0, 0.0, 1.0, 0.0], None, 0)
+            .unwrap();
+    assert_eq!(
+        curves.roc,
+        vec![(0.0, 0.0), (0.0, 0.5), (0.5, 0.5), (0.5, 1.0), (1.0, 1.0), (1.0, 1.0)]
+    );
+    assert_eq!(
+        curves.pr,
+        vec![(0.0, 1.0), (0.5, 1.0), (0.5, 0.5), (1.0, 2.0 / 3.0), (1.0, 0.5)]
+    );
+    assert_eq!(
+        curves.by_threshold,
+        vec![(0.9, 1.0, 0.5), (0.8, 0.5, 0.5), (0.7, 2.0 / 3.0, 1.0), (0.6, 0.5, 1.0)]
+    );
+}

@@ -45,6 +45,31 @@ impl BinaryClassificationMetrics {
         weights: Option<&[f64]>,
         num_bins: usize,
     ) -> Result<Self, BinaryClassificationEvaluatorError> {
+        let curves = BinaryCurves::compute(scores, labels, weights, num_bins)?;
+        Ok(Self {
+            area_under_roc: trapezoidal_area(&curves.roc),
+            area_under_pr: trapezoidal_area(&curves.pr),
+        })
+    }
+}
+
+/// Spark `BinaryClassificationMetrics` curves: ROC `(fpr, tpr)` with the
+/// `(0,0)`/`(1,1)` end points, PR `(recall, precision)` led by
+/// `(0, firstPrecision)`, and per-threshold `(threshold, precision, recall)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BinaryCurves {
+    pub roc: Vec<(f64, f64)>,
+    pub pr: Vec<(f64, f64)>,
+    pub by_threshold: Vec<(f64, f64, f64)>,
+}
+
+impl BinaryCurves {
+    pub fn compute(
+        scores: &[f64],
+        labels: &[f64],
+        weights: Option<&[f64]>,
+        num_bins: usize,
+    ) -> Result<Self, BinaryClassificationEvaluatorError> {
         if scores.len() != labels.len() {
             return Err(BinaryClassificationEvaluatorError::LengthMismatch {
                 scores: scores.len(),
@@ -130,13 +155,17 @@ impl BinaryClassificationMetrics {
         let mut false_positives = 0.0;
         let mut roc = Vec::with_capacity(groups.len() + 2);
         let mut pr = Vec::with_capacity(groups.len() + 1);
-        for (_, positives, negatives) in &groups {
+        let mut by_threshold = Vec::with_capacity(groups.len());
+        for (threshold, positives, negatives) in &groups {
             true_positives += positives;
             false_positives += negatives;
             let recall = true_positives / total_positives;
-            let precision = true_positives / (true_positives + false_positives);
+            let predicted = true_positives + false_positives;
+            // Spark's Precision: 1.0 when nothing is predicted positive.
+            let precision = if predicted == 0.0 { 1.0 } else { true_positives / predicted };
             roc.push((false_positives / total_negatives, recall));
             pr.push((recall, precision));
+            by_threshold.push((*threshold, precision, recall));
         }
 
         let first_precision = pr.first().map_or(f64::NAN, |point| point.1);
@@ -144,16 +173,15 @@ impl BinaryClassificationMetrics {
         roc_curve.push((0.0, 0.0));
         roc_curve.extend(roc);
         roc_curve.push((1.0, 1.0));
-        let area_under_roc = trapezoidal_area(&roc_curve);
 
         let mut pr_curve = Vec::with_capacity(pr.len() + 1);
         pr_curve.push((0.0, first_precision));
         pr_curve.extend(pr);
-        let area_under_pr = trapezoidal_area(&pr_curve);
 
         Ok(Self {
-            area_under_roc,
-            area_under_pr,
+            roc: roc_curve,
+            pr: pr_curve,
+            by_threshold,
         })
     }
 }

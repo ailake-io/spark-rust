@@ -12476,7 +12476,7 @@ impl ConnectSession {
                         self.ml_transform_query(transform).await
                     }
                     Some(proto::ml_relation::MlType::Fetch(fetch)) => {
-                        self.ml_fetch_relation(fetch).await
+                        self.ml_fetch_relation(fetch, ml.model_summary_dataset.as_deref()).await
                     }
                     None => Err(ConnectError::UnsupportedPlan(
                         "ML relation has no type".into(),
