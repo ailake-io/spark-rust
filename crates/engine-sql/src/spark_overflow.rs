@@ -50,7 +50,8 @@ impl AnalyzerRule for SparkOverflowRule {
                 LogicalPlan::Aggregate(aggregate) => Some(!aggregate.group_expr.is_empty()),
                 _ => None,
             };
-            if grouped.is_none() && !ansi {
+            let window = matches!(plan, LogicalPlan::Window(_));
+            if grouped.is_none() && !ansi && !window {
                 return Ok(Transformed::no(plan));
             }
             let schema = merge_schema(&plan.inputs());
@@ -58,6 +59,14 @@ impl AnalyzerRule for SparkOverflowRule {
             plan.map_expressions(|expr| {
                 let name = names.save(&expr);
                 let rewritten = expr.transform_up(|expr| {
+                    // `sum(d) OVER (..)`: checked per frame like an
+                    // ungrouped sum (NULL without ANSI).
+                    if let Expr::WindowFunction(function) = &expr {
+                        if let Some(sum) = decimal_window_sum(function, &schema, ansi)? {
+                            return Ok(Transformed::yes(sum));
+                        }
+                        return Ok(Transformed::no(expr));
+                    }
                     if let Expr::AggregateFunction(aggregate) = &expr {
                         if let Some(grouped) = grouped {
                             if let Some(sum) = decimal_sum(aggregate, &schema, ansi, grouped)? {
@@ -322,6 +331,28 @@ fn lenient_decimal_avg(plan: LogicalPlan) -> Result<LogicalPlan> {
         let schema = merge_schema(&plan.inputs());
         plan.map_expressions(|expr| {
             expr.transform_up(|expr| {
+                // `avg(d) OVER (..)` too.
+                if let Expr::WindowFunction(function) = &expr {
+                    use datafusion::logical_expr::expr::WindowFunctionDefinition;
+                    let WindowFunctionDefinition::AggregateUDF(udaf) = &function.fun else {
+                        return Ok(Transformed::no(expr));
+                    };
+                    let lenient = datafusion::logical_expr::AggregateUDF::new_from_impl(
+                        crate::spark_avg::SparkAvgFunction::lenient(),
+                    );
+                    let decimal = function.params.args.first().is_some_and(|arg| {
+                        matches!(
+                            arg.get_type(&schema),
+                            Ok(DataType::Decimal128(..) | DataType::Decimal256(..))
+                        )
+                    });
+                    if udaf.name() != "avg" || !decimal || **udaf == lenient {
+                        return Ok(Transformed::no(expr));
+                    }
+                    let mut rewritten = function.as_ref().clone();
+                    rewritten.fun = WindowFunctionDefinition::AggregateUDF(Arc::new(lenient));
+                    return Ok(Transformed::yes(Expr::WindowFunction(Box::new(rewritten))));
+                }
                 let Expr::AggregateFunction(aggregate) = &expr else {
                     return Ok(Transformed::no(expr));
                 };
@@ -1496,6 +1527,35 @@ fn decimal_sum(
     Ok(Some(Expr::AggregateFunction(rewritten)))
 }
 
+fn decimal_window_sum(
+    function: &datafusion::logical_expr::expr::WindowFunction,
+    schema: &datafusion::common::DFSchema,
+    ansi: bool,
+) -> Result<Option<Expr>> {
+    use datafusion::logical_expr::expr::WindowFunctionDefinition;
+    let WindowFunctionDefinition::AggregateUDF(udaf) = &function.fun else {
+        return Ok(None);
+    };
+    let params = &function.params;
+    if udaf.name() != "sum"
+        || params.distinct
+        || params.args.len() != 1
+        || udaf.inner().is::<DecimalSum>()
+        || !matches!(params.args[0].get_type(schema)?, DataType::Decimal128(..))
+    {
+        return Ok(None);
+    }
+    let mut rewritten = function.clone();
+    rewritten.fun = WindowFunctionDefinition::AggregateUDF(Arc::new(
+        datafusion::logical_expr::AggregateUDF::new_from_impl(DecimalSum {
+            ansi,
+            grouped: false,
+            signature: Signature::any(1, Volatility::Immutable),
+        }),
+    ));
+    Ok(Some(Expr::WindowFunction(Box::new(rewritten))))
+}
+
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct DecimalSum {
     ansi: bool,
@@ -1543,6 +1603,7 @@ impl datafusion::logical_expr::AggregateUDFImpl for DecimalSum {
             grouped: self.grouped,
             sum: None,
             overflow: false,
+            rows: 0,
         }))
     }
     fn state_fields(
@@ -1622,6 +1683,8 @@ struct DecimalSumAccumulator {
     grouped: bool,
     sum: Option<datafusion::arrow::datatypes::i256>,
     overflow: bool,
+    /// Values in a sliding window frame (NULL once all are retracted).
+    rows: i64,
 }
 
 impl DecimalSumAccumulator {
@@ -1648,6 +1711,7 @@ impl datafusion::logical_expr::Accumulator for DecimalSumAccumulator {
         let values = values[0].as_primitive::<datafusion::arrow::datatypes::Decimal128Type>();
         for value in values.iter().flatten() {
             self.add(datafusion::arrow::datatypes::i256::from_i128(value));
+            self.rows += 1;
         }
         Ok(())
     }
@@ -1659,9 +1723,27 @@ impl datafusion::logical_expr::Accumulator for DecimalSumAccumulator {
             self.overflow |= overflows.value(row);
             if sums.is_valid(row) {
                 self.add(sums.value(row));
+                self.rows += 1;
             }
         }
         Ok(())
+    }
+    // Sliding window frames: exact in i256 (only an ungrouped sum, whose
+    // overflow is checked when evaluated, is used over windows).
+    fn retract_batch(&mut self, values: &[datafusion::arrow::array::ArrayRef]) -> Result<()> {
+        use datafusion::arrow::array::AsArray;
+        let values = values[0].as_primitive::<datafusion::arrow::datatypes::Decimal128Type>();
+        for value in values.iter().flatten() {
+            self.add(datafusion::arrow::datatypes::i256::from_i128(value).wrapping_neg());
+            self.rows -= 1;
+        }
+        if self.rows == 0 {
+            self.sum = None;
+        }
+        Ok(())
+    }
+    fn supports_retract_batch(&self) -> bool {
+        !self.grouped
     }
     fn state(&mut self) -> Result<Vec<datafusion::common::ScalarValue>> {
         Ok(vec![
@@ -1848,6 +1930,43 @@ mod decimal_sum_tests {
     use datafusion::logical_expr::Accumulator;
 
     #[test]
+    fn window_frames_retract_back_to_null() {
+        use datafusion::arrow::array::{ArrayRef, Decimal128Array};
+        use datafusion::common::ScalarValue;
+        let max = 10i128.pow(38) - 1;
+        let mut frame = DecimalSumAccumulator {
+            precision: 38,
+            scale: 0,
+            ansi: false,
+            grouped: false,
+            sum: None,
+            overflow: false,
+            rows: 0,
+        };
+        let values: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![max, max])
+                .with_precision_and_scale(38, 0)
+                .unwrap(),
+        );
+        frame.update_batch(&[Arc::clone(&values)]).unwrap();
+        // Over DECIMAL(38, 0) without ANSI: NULL, not a wrapped value.
+        assert_eq!(
+            frame.evaluate().unwrap(),
+            ScalarValue::Decimal128(None, 38, 0)
+        );
+        frame.retract_batch(&[values.slice(0, 1)]).unwrap();
+        assert_eq!(
+            frame.evaluate().unwrap(),
+            ScalarValue::Decimal128(Some(max), 38, 0)
+        );
+        frame.retract_batch(&[values.slice(1, 1)]).unwrap();
+        assert_eq!(
+            frame.evaluate().unwrap(),
+            ScalarValue::Decimal128(None, 38, 0)
+        );
+    }
+
+    #[test]
     fn decimal_sums_overflow_like_spark() {
         let max = i256::from_i128(10i128.pow(38) - 1);
         let mut total = DecimalSumAccumulator {
@@ -1857,6 +1976,7 @@ mod decimal_sum_tests {
             grouped: false,
             sum: None,
             overflow: false,
+            rows: 0,
         };
         total.add(max);
         total.add(max);
