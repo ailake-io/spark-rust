@@ -246,6 +246,12 @@ fn rewrite_cast(
     if let Some(rewritten) = timestamp_seconds_cast(&inner, &source, &target, try_cast) {
         return Ok(Transformed::yes(rewritten));
     }
+    if let (DataType::Float32 | DataType::Float64, DataType::Decimal128(p, s)) = (&source, &target)
+    {
+        return Ok(Transformed::yes(crate::spark_double_decimal::call(
+            inner, *p, *s, try_cast,
+        )));
+    }
     if !ansi && !try_cast {
         if let Some(legacy) = legacy_cast(&inner, &source, &target) {
             return Ok(Transformed::yes(legacy));
@@ -279,7 +285,61 @@ fn rewrite_cast(
     }
 }
 
-fn rewrite_case(mut case: Case, schema: &DFSchema, ansi: bool) -> Result<Transformed<Expr>> {
+/// Spark's `SimplifyConditionals` (its schema is the optimized plan's):
+/// FALSE/NULL branches go, a TRUE branch ends the CASE (its value is the
+/// ELSE), and a CASE left with no branch is its ELSE (NULL without one).
+fn simplify_case(expr: Expr, schema: &DFSchema) -> Result<Expr> {
+    let Expr::Case(mut case) = expr else {
+        return Ok(expr);
+    };
+    if case.expr.is_some() {
+        return Ok(Expr::Case(case));
+    }
+    let literal = |expr: &Expr| match expr {
+        Expr::Literal(ScalarValue::Boolean(value), _) => Some(*value),
+        Expr::Literal(ScalarValue::Null, _) => Some(None),
+        _ => None,
+    };
+    if !case
+        .when_then_expr
+        .iter()
+        .any(|(when, _)| literal(when).is_some())
+    {
+        return Ok(Expr::Case(case));
+    }
+    let data_type = Expr::Case(case.clone()).get_type(schema)?;
+    let mut branches = Vec::new();
+    for (when, then) in std::mem::take(&mut case.when_then_expr) {
+        match literal(&when) {
+            Some(Some(false) | None) => {}
+            Some(Some(true)) => {
+                case.else_expr = Some(then);
+                break;
+            }
+            _ => branches.push((when, then)),
+        }
+    }
+    if !branches.is_empty() {
+        case.when_then_expr = branches;
+        return Ok(Expr::Case(case));
+    }
+    match case.else_expr {
+        Some(value) => Ok(*value),
+        None => Ok(Expr::Literal(ScalarValue::try_from(&data_type)?, None)),
+    }
+}
+
+fn rewrite_case(case: Case, schema: &DFSchema, ansi: bool) -> Result<Transformed<Expr>> {
+    let rewritten = rewrite_case_types(case, schema, ansi)?;
+    let simplified = simplify_case(rewritten.data.clone(), schema)?;
+    Ok(if simplified == rewritten.data {
+        rewritten
+    } else {
+        Transformed::yes(simplified)
+    })
+}
+
+fn rewrite_case_types(mut case: Case, schema: &DFSchema, ansi: bool) -> Result<Transformed<Expr>> {
     // Spark's `CASE x WHEN v ...` is `CASE WHEN x = v ...`: the keys
     // compare as `=` does (`CASE 'a' WHEN 1` as BIGINT under ANSI).
     if let Some(operand) = case.expr.take() {
@@ -450,9 +510,7 @@ fn rewrite_branch_function(
 pub(crate) fn branch_target(branches: &[DataType], ansi: bool) -> Option<DataType> {
     if !ansi && branches.iter().any(is_string) {
         let promoted = |t: &DataType| {
-            // ponytail: TIMESTAMP branches keep the engine's type; their
-            // Spark text needs the session-zone formatting rule.
-            t.is_numeric() || t == &DataType::Date32
+            t.is_numeric() || matches!(t, DataType::Date32 | DataType::Timestamp(..))
         };
         let fits = branches
             .iter()
@@ -630,12 +688,16 @@ fn cast_branch(expr: Expr, target: &DataType, schema: &DFSchema) -> Result<Expr>
         DataType::Timestamp(_, zone) => match data_type {
             DataType::Date32 | DataType::Date64 => true,
             DataType::Timestamp(_, None) => zone.is_some(),
-            _ => false,
+            ref t => is_string(t),
         },
         _ => &data_type != target,
     };
-    if needs_cast && is_string(target) && data_type.is_floating() {
-        // Spark's text of a DOUBLE (`1.0E10`), as `CAST(d AS STRING)`.
+    if needs_cast
+        && is_string(target)
+        && (data_type.is_floating() || matches!(data_type, DataType::Timestamp(..)))
+    {
+        // Spark's text of a DOUBLE (`1.0E10`) or TIMESTAMP (session zone),
+        // as `CAST(x AS STRING)`.
         return Ok(Expr::ScalarFunction(ScalarFunction::new_udf(
             std::sync::Arc::new(datafusion::logical_expr::ScalarUDF::new_from_impl(
                 crate::spark_complex_string::ComplexToString::new(None),

@@ -49,7 +49,10 @@ async fn nested_comparisons_follow_spark() {
     }
     for (sql, error) in [
         ("SELECT map(1, 2) = map(1, 2)", "INVALID_ORDERING_TYPE"),
-        ("SELECT array(1) = array(1.5)", "Cannot infer common argument type"),
+        (
+            "SELECT array(1) = array(1.5)",
+            "Cannot infer common argument type",
+        ),
     ] {
         let message = match session.sql(sql).await {
             Err(error) => error.to_string(),
@@ -57,4 +60,27 @@ async fn nested_comparisons_follow_spark() {
         };
         assert!(message.contains(error), "{sql}: {message}");
     }
+}
+
+#[tokio::test]
+async fn conditionals_type_and_simplify_like_spark() {
+    let batches = NativeSession::new()
+        .sql(
+            "SELECT CASE WHEN true THEN 1 END a, if(true, ts, 'b') b, \
+             CASE WHEN true THEN 1 ELSE '2' END c \
+             FROM (SELECT TIMESTAMP '2024-01-01 10:00:00' ts)",
+        )
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect("run");
+    let schema = batches[0].schema();
+    assert!(!schema.field(0).is_nullable());
+    assert!(matches!(
+        schema.field(1).data_type(),
+        DataType::Timestamp(..)
+    ));
+    assert_eq!(schema.field(2).data_type(), &DataType::Int64);
+    assert!(!schema.field(2).is_nullable());
 }

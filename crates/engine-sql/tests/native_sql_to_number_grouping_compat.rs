@@ -60,5 +60,10 @@ async fn to_number_errors_on_malformed_grouping() {
         .await
         .expect_err("to_number should reject a short non-leading group");
 
-    assert!(error.to_string().contains("number format"));
+    assert!(
+        error.to_string().contains(
+            "[INVALID_FORMAT.MISMATCH_INPUT] The format is invalid: 99,999. The input \"STRING\" 12,34 does not match the format."
+        ),
+        "{error}"
+    );
 }

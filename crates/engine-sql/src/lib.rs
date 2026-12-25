@@ -153,6 +153,7 @@ mod spark_cast_rules;
 mod spark_wider_type;
 mod spark_unnest_nullability;
 mod spark_ast_rewrite;
+mod spark_double_decimal;
 mod spark_dialect;
 mod spark_zone_names;
 mod spark_division;

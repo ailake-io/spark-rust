@@ -485,7 +485,12 @@ impl ScalarUDFImpl for ToNumberFunction {
             match parsed {
                 Ok(v) => output.push(Some(v)),
                 Err(_) if self.try_mode => output.push(None),
-                Err(e) => return Err(DataFusionError::Execution(e)),
+                Err(_) => {
+                    return Err(DataFusionError::Execution(mismatch_input(
+                        values.value(row),
+                        formats.value(row),
+                    )));
+                }
             }
         }
         let array: ArrayRef =
@@ -507,7 +512,163 @@ fn string_castable(t: &DataType) -> bool {
     ) || t.is_numeric()
 }
 
+/// Spark's `ToNumberParser.check` errors for a number format.
+fn spark_format_error(fmt: &str) -> Option<String> {
+    #[derive(PartialEq)]
+    enum Token {
+        Digits(String),
+        Decimal,
+        Dollar,
+        Sign,
+        Minus,
+        Bracket,
+        Other(char),
+    }
+    let fmt = fmt.to_ascii_uppercase();
+    let invalid = |detail: String| Some(format!("[INVALID_FORMAT.{detail}. SQLSTATE: 42601",));
+    if fmt.is_empty() {
+        return invalid(
+            "EMPTY] The format is invalid: ''. The number format string cannot be empty".into(),
+        );
+    }
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let pair = chars.get(i + 1).map(|next| (chars[i], *next));
+        let token = match (chars[i], pair) {
+            (_, Some(('M', 'I'))) => {
+                i += 1;
+                Token::Minus
+            }
+            (_, Some(('P', 'R'))) => {
+                i += 1;
+                Token::Bracket
+            }
+            ('0' | '9' | 'G' | ',', _) => {
+                let mut group = String::new();
+                while i < chars.len() && matches!(chars[i], '0' | '9' | 'G' | ',') {
+                    group.push(chars[i]);
+                    i += 1;
+                }
+                tokens.push(Token::Digits(group));
+                continue;
+            }
+            ('.' | 'D', _) => Token::Decimal,
+            ('$', _) => Token::Dollar,
+            ('S', _) => Token::Sign,
+            (other, _) => Token::Other(other),
+        };
+        tokens.push(token);
+        i += 1;
+    }
+    let quoted = format!("'{fmt}'");
+    if !tokens.iter().any(|t| matches!(t, Token::Digits(_))) {
+        return invalid(format!(
+            "WRONG_NUM_DIGIT] The format is invalid: {quoted}. The format string requires at least one number digit"
+        ));
+    }
+    let count = |token: &Token| tokens.iter().filter(|t| *t == token).count();
+    for (token, name) in [
+        (Token::Decimal, ". or D"),
+        (Token::Dollar, "$"),
+        (Token::Sign, "S"),
+        (Token::Minus, "MI"),
+        (Token::Bracket, "PR"),
+    ] {
+        if count(&token) > 1 {
+            return invalid(format!(
+                "WRONG_NUM_TOKEN] The format is invalid: {quoted}. At most one {name} is allowed in the number format"
+            ));
+        }
+    }
+    let decimal_at = tokens.iter().position(|t| *t == Token::Decimal);
+    for (index, token) in tokens.iter().enumerate() {
+        let Token::Digits(group) = token else {
+            continue;
+        };
+        let group: Vec<char> = group.chars().collect();
+        let separator = |c: char| matches!(c, 'G' | ',');
+        let loose = group.iter().enumerate().any(|(j, c)| {
+            separator(*c) && (j == 0 || j + 1 == group.len() || separator(group[j - 1]))
+        });
+        if loose {
+            return invalid(format!(
+                "CONT_THOUSANDS_SEPS] The format is invalid: {quoted}. Thousands separators (, or G) must have digits in between them in the number format"
+            ));
+        }
+        if decimal_at.is_some_and(|d| index > d) && group.iter().any(|c| separator(*c)) {
+            return invalid(format!(
+                "THOUSANDS_SEPS_MUST_BEFORE_DEC] The format is invalid: {quoted}. Thousands separators (, or G) may not appear after the decimal point in the number format"
+            ));
+        }
+    }
+    if let Some(dollar) = tokens.iter().position(|t| *t == Token::Dollar) {
+        if tokens[..dollar]
+            .iter()
+            .any(|t| matches!(t, Token::Digits(_)))
+        {
+            return invalid(format!(
+                "CUR_MUST_BEFORE_DIGIT] The format is invalid: {quoted}. Currency characters must appear before digits in the number format"
+            ));
+        }
+        if decimal_at.is_some_and(|d| d < dollar) {
+            return invalid(format!(
+                "CUR_MUST_BEFORE_DEC] The format is invalid: {quoted}. Currency characters must appear before any decimal point in the number format"
+            ));
+        }
+    }
+    // [MI|S] [$] [0|9|G|,]* [.|D] [0|9]* [$] [PR|MI|S]
+    let allowed: [&dyn Fn(&Token) -> bool; 7] = [
+        &|t| matches!(t, Token::Minus | Token::Sign),
+        &|t| *t == Token::Dollar,
+        &|t| matches!(t, Token::Digits(_)),
+        &|t| *t == Token::Decimal,
+        &|t| matches!(t, Token::Digits(_)),
+        &|t| *t == Token::Dollar,
+        &|t| matches!(t, Token::Minus | Token::Sign | Token::Bracket),
+    ];
+    let mut next = 0;
+    for allows in allowed {
+        if tokens.get(next).is_some_and(|t| allows(t)) {
+            next += 1;
+        }
+    }
+    if let Some(token) = tokens.get(next) {
+        let name = match token {
+            Token::Digits(_) => "digit sequence".to_owned(),
+            Token::Decimal => "decimal point".to_owned(),
+            Token::Dollar => "$".to_owned(),
+            Token::Sign => "S".to_owned(),
+            Token::Minus => "MI".to_owned(),
+            Token::Bracket => "PR".to_owned(),
+            Token::Other(c) => format!("character '{c}''"),
+        };
+        return invalid(format!(
+            "UNEXPECTED_TOKEN] The format is invalid: {quoted}. Found the unexpected {name} in the format string; the structure of the format string must match: `[MI|S]` `[$]` `[0|9|G|,]*` `[.|D]` `[0|9]*` `[$]` `[PR|MI|S]`"
+        ));
+    }
+    let digits = fmt.chars().filter(|c| matches!(c, '0' | '9')).count();
+    if digits > 38 {
+        return Some(format!(
+            "[DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION] Decimal precision {digits} exceeds max precision 38. SQLSTATE: 22003"
+        ));
+    }
+    None
+}
+
+/// Spark's error for an input `format` does not read.
+fn mismatch_input(input: &str, format: &str) -> String {
+    format!(
+        "[INVALID_FORMAT.MISMATCH_INPUT] The format is invalid: {}. The input \"STRING\" {input} does not match the format. SQLSTATE: 42601",
+        format.to_ascii_uppercase()
+    )
+}
+
 fn format_precision_scale(fmt: &str) -> Result<(u8, i8)> {
+    if let Some(message) = spark_format_error(fmt) {
+        return Err(DataFusionError::Plan(message));
+    }
     let fmt = fmt.to_ascii_uppercase();
     if fmt.is_empty() || fmt.len() > MAX_FORMAT {
         return Err(DataFusionError::Plan("invalid to_number format".into()));
@@ -761,4 +922,40 @@ fn parse_number(input: &str, fmt: &str, output_scale: usize) -> std::result::Res
         value = -value;
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod spark_format_error_tests {
+    use super::spark_format_error;
+
+    #[test]
+    fn invalid_formats_name_spark_conditions() {
+        let condition = |fmt: &str| {
+            spark_format_error(fmt).map(|m| m.split(']').next().unwrap_or("").to_owned())
+        };
+        for (fmt, expected) in [
+            ("", "[INVALID_FORMAT.EMPTY"),
+            ("x", "[INVALID_FORMAT.WRONG_NUM_DIGIT"),
+            ("S99S", "[INVALID_FORMAT.WRONG_NUM_TOKEN"),
+            ("9..9", "[INVALID_FORMAT.WRONG_NUM_TOKEN"),
+            ("G99", "[INVALID_FORMAT.CONT_THOUSANDS_SEPS"),
+            ("9,G9", "[INVALID_FORMAT.CONT_THOUSANDS_SEPS"),
+            ("99.9G9", "[INVALID_FORMAT.THOUSANDS_SEPS_MUST_BEFORE_DEC"),
+            ("99$", "[INVALID_FORMAT.CUR_MUST_BEFORE_DIGIT"),
+            ("PR99", "[INVALID_FORMAT.UNEXPECTED_TOKEN"),
+            ("99MIS", "[INVALID_FORMAT.UNEXPECTED_TOKEN"),
+        ] {
+            assert_eq!(condition(fmt).as_deref(), Some(expected), "{fmt}");
+        }
+        for fmt in [
+            "999", "9g99", "MI99PR", "S$99", "99.", "$99", "9.9MI", "99S",
+        ] {
+            assert_eq!(spark_format_error(fmt), None, "{fmt}");
+        }
+        assert!(
+            spark_format_error("9x9")
+                .unwrap()
+                .contains("Found the unexpected character 'X'' in the format string")
+        );
+    }
 }

@@ -75,6 +75,7 @@ pub fn spark_sql_error(message: &str, sql: &str) -> Option<String> {
     [
         comparison_error,
         ordering_error,
+        number_format_error,
         cast_error,
         filter_error,
         generator_error,
@@ -846,6 +847,24 @@ fn ordering_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
     Some(format!(
         "[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE] Cannot resolve \"{name}\" due to data type mismatch: The `{symbol}` does not support ordering on type {data_type}. SQLSTATE: 42K09{};",
         place(sql, start(sql, expr)?)
+    ))
+}
+
+/// An invalid `to_number` format is an analysis error: placed at the call.
+fn number_format_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
+    let start_at = message.find("[INVALID_FORMAT.")?;
+    let message = &message[start_at..];
+    if message.starts_with("[INVALID_FORMAT.MISMATCH_INPUT]") || message.contains("; line ") {
+        return None;
+    }
+    let (head, _) = message.split_once("SQLSTATE: 42601")?;
+    let call = nodes.exprs.iter().find(|expr| {
+        matches!(expr, Expr::Function(function)
+            if matches!(function_name(function).as_str(), "to_number" | "try_to_number"))
+    })?;
+    Some(format!(
+        "{head}SQLSTATE: 42601{};",
+        place(sql, start(sql, call)?)
     ))
 }
 

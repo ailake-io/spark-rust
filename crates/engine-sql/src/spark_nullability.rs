@@ -566,6 +566,15 @@ impl ScalarUDFImpl for SparkNullability {
                 .ok_or(error)?;
                 vec![target; arg_types.len()]
             }
+            // `if(c, ts, 'b')`: the branches likewise.
+            Err(error) if self.inner.name() == "if" && arg_types.len() == 3 => {
+                let target = crate::spark_cast_rules::branch_target(
+                    &arg_types[1..],
+                    self.ansi.load(Ordering::Relaxed),
+                )
+                .ok_or(error)?;
+                vec![DataType::Boolean, target.clone(), target]
+            }
             result => result?,
         };
         if self.rule == Rule::Branches {
