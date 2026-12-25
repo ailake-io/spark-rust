@@ -1,5 +1,7 @@
 # Auditoria de paridade Spark 4.3.0 — 2026-12-24
 
+> Sucedida por [auditoria-paridade-2026-12-25.md](auditoria-paridade-2026-12-25.md). O lote SQL/Connect citado no item 3 foi comitado e validado (159ac65 a 4cff88f); `subtractByKey` segue aberto.
+
 ## Escopo e critério
 
 Esta revisão cruzou os inventários CSV de `compat/spark-4.3.0`, a documentação de

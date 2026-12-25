@@ -27,13 +27,15 @@ Conferido no código do HEAD `ccee8a5` e com probes contra o Spark 4.3.0 de refe
 
 ## O que ainda falta (confirmado no código)
 
+Atualizado em 2026-12-25: as sondas de [auditoria-paridade-2026-12-25.md](auditoria-paridade-2026-12-25.md) acharam gaps de SQL (comandos e sintaxe), DataFrame, MLlib e streaming que esta tabela não listava; a lista completa está lá.
+
 | Prioridade | Ponto | Estado atual |
 | --- | --- | --- |
 | Desempenho (resultado igual) | Estado do streaming | `session_window` e agregações não decomponíveis (`collect_list`, `first`…) guardam as linhas de entrada até a sessão/janela fechar em vez de parciais por grupo: mesmo resultado do Spark, mais memória em janelas longas. |
 | P2 (escala, resultado igual) | Python distribuído | `mapInPandas`/`mapInArrow`/RDD Python rodam em subprocessos paralelos no servidor Connect (como os núcleos do `local[*]`), não em executores remotos. |
-| P2 | ML | 40 `collect().await` em `ml_command.rs`: treino e parte dos transforms coletam no driver. 163 registros `partial_native_rust`. |
+| P1 | ML | 33 de 65 casos da sonda de 2026-12-25 divergem: estimadores/transformadores sem implementação, modelos de árvore, fetch de relações e summaries, `ClusteringEvaluator` com valor errado (lista em [auditoria-paridade-2026-12-25.md](auditoria-paridade-2026-12-25.md)). Escala: 40 `collect().await` em `ml_command.rs` (treino no driver). |
 | P2 | GraphX | Só execução local. |
-| P2 | RDD | Sem diferença conhecida no diferencial RDD (88 + 17 + 16 casos contra `local[2]`); `saveAsHadoop*`/`saveAsSequenceFile`/`hadoopFile` dependem do plugin JVM. |
+| P1 | RDD | `subtractByKey` ainda usa o `HashPartitioner` JVM: layout diverge do `portable_hash` para chaves string e `-1`. Fora isso, sem diferença no diferencial RDD (88 + 17 + 16 casos contra `local[2]`); `saveAsHadoop*`/`saveAsSequenceFile`/`hadoopFile` dependem do plugin JVM. |
 | P3 | Lateral correlacionado: limites | Fallback por valor de fora: padrão 10 mil valores distintos e 10 milhões de linhas por lado (DataFrame e SQL), ajustáveis por `SPARK_RUST_LATERAL_MAX_BINDINGS`/`_ROWS`/`_BYTES`/`_ARROW_BYTES`; acima disso erro (Spark não tem limite). Decorrelar em join tira o limite. |
 | Plugin JVM (fica para o fim) | Hadoop/Scala | `saveAsHadoopFile`/`saveAsHadoopDataset` e demais `saveAsHadoop*`; invocar função de `CREATE FUNCTION ... AS 'classe'` (precisa de bridge e tipo de retorno); `CREATE TEMPORARY FUNCTION` com classe; Scala `foreach`/`foreachBatch` do streaming; listeners/callbacks Scala. |
 | Dependente da JVM | JPEG YCCK | O Spark lê pelo ImageIO do JDK, que converte YCCK/CMYK com a gestão de cor do próprio JDK; a decodificação nativa fica a poucos níveis por canal (mediana 1–4) e igualdade exata exigiria reproduzir essa conversão do JDK. |
