@@ -9,7 +9,7 @@
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::common::{Column, DFSchema, Result, plan_err};
+use datafusion::common::{Column, DFSchema, Result, ScalarValue, plan_err};
 use datafusion::logical_expr::expr::{Case, Cast, ScalarFunction, TryCast};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::utils::merge_schema;
@@ -528,7 +528,38 @@ fn cast_branch(expr: Expr, target: &DataType, schema: &DFSchema) -> Result<Expr>
     // Spark's cast of a literal STRING is nullable; to the projection's
     // marking a literal cast to DATE/TIMESTAMP reads as a typed literal.
     let literal = matches!(expr, Expr::Literal(..));
-    let cast = Expr::Cast(Cast::new(Box::new(expr), target.clone()));
+    // `coalesce(1, 'a')` under ANSI: a literal the cast rejects fails only
+    // when evaluated (DataFusion fails a literal's cast at planning; Spark
+    // short-circuits CASE / coalesce first).
+    let rejected = match &expr {
+        Expr::Literal(ScalarValue::Utf8(Some(text)), _)
+            if (target.is_numeric() || target == &DataType::Boolean)
+                && ScalarValue::Utf8(Some(text.clone()))
+                    .cast_to(target)
+                    .is_err() =>
+        {
+            Some(text.clone())
+        }
+        _ => None,
+    };
+    let cast = match rejected {
+        Some(text) => Expr::ScalarFunction(ScalarFunction::new_udf(
+            std::sync::Arc::new(datafusion::logical_expr::ScalarUDF::new_from_impl(
+                SparkCastInvalid {
+                    message: format!(
+                        "[CAST_INVALID_INPUT] The value '{text}' of the type \"STRING\" cannot be cast to \"{}\" because it is malformed. Correct the value as per the syntax, or change its target type. Use `try_cast` to tolerate malformed input and return NULL instead. SQLSTATE: 22018",
+                        crate::spark_error_sql::type_sql(target)
+                    ),
+                    target: target.clone(),
+                    signature: datafusion::logical_expr::Signature::nullary(
+                        datafusion::logical_expr::Volatility::Immutable,
+                    ),
+                },
+            )),
+            vec![],
+        )),
+        None => Expr::Cast(Cast::new(Box::new(expr), target.clone())),
+    };
     Ok(if literal && force_nullable(&data_type, target) {
         spark_nullable(cast)
     } else {
@@ -1118,6 +1149,37 @@ pub(crate) fn spark_nullable_udf() -> datafusion::logical_expr::ScalarUDF {
             datafusion::logical_expr::Volatility::Immutable,
         ),
     })
+}
+
+/// A STRING literal's failed ANSI cast, raised when evaluated.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct SparkCastInvalid {
+    message: String,
+    target: DataType,
+    signature: datafusion::logical_expr::Signature,
+}
+
+impl datafusion::logical_expr::ScalarUDFImpl for SparkCastInvalid {
+    fn name(&self) -> &str {
+        "spark_cast_invalid"
+    }
+
+    fn signature(&self) -> &datafusion::logical_expr::Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(self.target.clone())
+    }
+
+    fn invoke_with_args(
+        &self,
+        _: datafusion::logical_expr::ScalarFunctionArgs,
+    ) -> Result<datafusion::logical_expr::ColumnarValue> {
+        Err(datafusion::error::DataFusionError::Execution(
+            self.message.clone(),
+        ))
+    }
 }
 
 /// Pass-through whose result is nullable.
