@@ -19324,6 +19324,8 @@ pub(crate) fn arrow_metadata_to_connect(
 ) -> Option<String> {
     let entries = metadata
         .iter()
+        // The collation travels in the STRING type, as Spark's does.
+        .filter(|(key, _)| key.as_str() != COLLATION_METADATA_KEY)
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect::<HashMap<_, _>>();
     if let Some(json) = entries.get(CONNECT_METADATA_JSON_KEY) {
@@ -20018,7 +20020,7 @@ fn parse_spark_ddl_field_type(name: String, type_text: &str) -> Result<Field, Co
 }
 
 /// Field metadata naming a string column's (non-binary) collation.
-pub(crate) const COLLATION_METADATA_KEY: &str = "__spark_rust.collation";
+pub(crate) const COLLATION_METADATA_KEY: &str = engine_sql::COLLATION_METADATA_KEY;
 
 pub(crate) fn field_collation(field: &Field) -> Option<&str> {
     field.metadata().get(COLLATION_METADATA_KEY).map(String::as_str)

@@ -88,6 +88,35 @@ thread_local! {
     /// The query being named, for text the AST drops (`extract` fields).
     static QUERY_TEXT: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+    /// Table names and aliases of the query being named (lower case): the
+    /// qualifiers a compound identifier may start with.
+    static QUALIFIERS: std::cell::RefCell<Option<std::collections::HashSet<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Table names and aliases in `statements`, lower case.
+fn qualifiers(statements: &Vec<Statement>) -> std::collections::HashSet<String> {
+    struct Collect(std::collections::HashSet<String>);
+    impl sqlparser::ast::Visitor for Collect {
+        type Break = ();
+        fn pre_visit_table_factor(&mut self, factor: &sqlparser::ast::TableFactor) -> ControlFlow<()> {
+            use sqlparser::ast::TableFactor;
+            let (name, alias) = match factor {
+                TableFactor::Table { name, alias, .. } => (name.0.last().map(|part| part.to_string()), alias),
+                TableFactor::Derived { alias, .. }
+                | TableFactor::TableFunction { alias, .. }
+                | TableFactor::Function { alias, .. }
+                | TableFactor::UNNEST { alias, .. } => (None, alias),
+                _ => (None, &None),
+            };
+            self.0.extend(name.map(|name| name.trim_matches('`').to_ascii_lowercase()));
+            self.0.extend(alias.as_ref().map(|alias| alias.name.value.to_ascii_lowercase()));
+            ControlFlow::Continue(())
+        }
+    }
+    let mut collect = Collect(Default::default());
+    let _ = sqlparser::ast::Visit::visit(statements, &mut collect);
+    collect.0
 }
 
 /// The `extract` field as written (sqlparser keeps keyword fields only as
@@ -137,9 +166,11 @@ pub fn name_select_items(sql: &str) -> Option<String> {
         return None;
     }
     QUERY_TEXT.with(|text| *text.borrow_mut() = Some(sql.to_owned()));
+    QUALIFIERS.with(|current| *current.borrow_mut() = Some(qualifiers(&statements)));
     let mut namer = Namer { changed: false };
     let _ = statements.visit(&mut namer);
     QUERY_TEXT.with(|text| *text.borrow_mut() = None);
+    QUALIFIERS.with(|current| *current.borrow_mut() = None);
     namer.changed.then(|| {
         statements
             .iter()
@@ -206,6 +237,12 @@ impl VisitorMut for Namer {
                 // Spark names `t.col` and `s.field` by the last part as
                 // typed; DataFusion names a struct field `s[field]`.
                 let Some(name) = spark_name(expr) else { continue };
+                let name = match expr {
+                    Expr::CompoundIdentifier(parts) if !name.contains("_metadata") => {
+                        parts.last().map_or(name, |part| part.value.clone())
+                    }
+                    _ => name,
+                };
                 let alias = if used.insert(name.to_ascii_lowercase()) {
                     Ident::with_quote('`', name)
                 } else {
@@ -457,7 +494,25 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
                 .map(|part| part.value.as_str())
                 .collect::<Vec<_>>()
                 .join("."),
-            _ => parts.last()?.value.clone(),
+            // Spark shows a struct field as `s.c`: the path without the
+            // table qualifier (`t.s.c`, `db.t.s.c`).
+            _ => QUALIFIERS
+                .with(|current| {
+                    let current = current.borrow();
+                    let qualifiers = current.as_ref()?;
+                    let skip = (1..parts.len().min(4))
+                        .rev()
+                        .find(|k| qualifiers.contains(&parts[k - 1].value.to_ascii_lowercase()))
+                        .unwrap_or(0);
+                    Some(
+                        parts[skip..]
+                            .iter()
+                            .map(|part| part.value.as_str())
+                            .collect::<Vec<_>>()
+                            .join("."),
+                    )
+                })
+                .or_else(|| Some(parts.last()?.value.clone()))?,
         },
         Expr::Nested(inner) => spark_name(inner)?,
         // `collate(a, UTF8_LCASE)`, the name as written.

@@ -974,11 +974,14 @@ fn schema_to_connect(schema: &Schema) -> proto::DataType {
         .iter()
         .map(|field| proto::data_type::StructField {
             name: engine_sql::spark_output_name(field.name()).to_string(),
-            data_type: Some(qualified_interval(
-                arrow_type_to_connect(field.data_type()),
-                field
-                    .metadata()
-                    .get(engine_sql::SPARK_INTERVAL_TYPE_METADATA),
+            data_type: Some(collated(
+                qualified_interval(
+                    arrow_type_to_connect(field.data_type()),
+                    field
+                        .metadata()
+                        .get(engine_sql::SPARK_INTERVAL_TYPE_METADATA),
+                ),
+                crate::field_collation(field),
             )),
             nullable: field.is_nullable(),
             metadata: crate::arrow_metadata_to_connect(field.metadata()),
@@ -990,6 +993,18 @@ fn schema_to_connect(schema: &Schema) -> proto::DataType {
             type_variation_reference: 0,
         })),
     }
+}
+
+/// A STRING column's collation (`string collate UTF8_LCASE`).
+fn collated(mut data_type: proto::DataType, collation: Option<&str>) -> proto::DataType {
+    if let (Some(proto::data_type::Kind::String(string)), Some(collation)) =
+        (data_type.kind.as_mut(), collation)
+    {
+        if !collation.eq_ignore_ascii_case("UTF8_BINARY") {
+            string.collation = collation.to_owned();
+        }
+    }
+    data_type
 }
 
 fn input_files_for_plan(plan: &proto::Plan) -> Result<Vec<String>, Status> {

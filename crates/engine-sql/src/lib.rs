@@ -9869,6 +9869,7 @@ pub use datafusion::functions_window::expr_fn as window_functions;
 pub use datafusion::prelude::{col, lit};
 pub use spark_variant::{is_variant_type, variant_type};
 pub use spark_geo::{geo_type, geo_type_info, geo_type_name, parse_geo_type_name};
+pub use spark_collation::COLLATION_METADATA_KEY;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct CountIfFunction {
@@ -19054,6 +19055,9 @@ impl NativeSession {
                     spark_string_datetime_cast::UtcTimestamp::new(inner.as_ref().clone(), to_utc),
                 ));
             }
+        }
+        for name in [spark_collation::COLLATE_INPUT, "collate"] {
+            context.register_udf(ScalarUDF::new_from_impl(spark_collation::CollateInput::new(name)));
         }
         for function in [
             spark_geo::SparkGeoFunction::geom_from_wkb(),

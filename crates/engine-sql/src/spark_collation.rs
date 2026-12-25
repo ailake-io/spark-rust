@@ -253,6 +253,15 @@ fn collation_of(expr: &Expr) -> Result<Option<Collation>, String> {
                     },
                     _ => None,
                 }
+            } else if matches!(
+                name.as_str(),
+                "min" | "max" | "first" | "last" | "first_value" | "last_value" | "any_value" | "mode"
+            ) {
+                // Aggregates keep their input's type, collation included.
+                match args.first() {
+                    Some(arg) => collation_of(arg)?,
+                    None => None,
+                }
             } else if PROPAGATING.contains(&name.as_str()) {
                 let mut out = None;
                 for arg in args {
@@ -417,6 +426,9 @@ fn wrap_arg(args: &mut [FunctionArg], index: usize, wrap: impl FnOnce(Expr) -> E
 struct Rewriter {
     error: Option<String>,
     changed: bool,
+    /// Per open SELECT, each item's collation (before its expressions are
+    /// rewritten), to tag the output column with it.
+    outputs: Vec<Vec<Option<&'static str>>>,
 }
 
 impl Rewriter {
@@ -494,7 +506,32 @@ impl VisitorMut for Rewriter {
         if self.error.is_some() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
     }
 
+    fn post_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+        let collations = self.outputs.pop().unwrap_or_default();
+        for (item, collation) in select.projection.iter_mut().zip(collations) {
+            if let (SelectItem::ExprWithAlias { expr, .. }, Some(name)) = (item, collation) {
+                *expr = call(COLLATE_INPUT, vec![expr.clone(), text(name)]);
+                self.changed = true;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+        self.outputs.push(
+            select
+                .projection
+                .iter()
+                .map(|item| match item {
+                    SelectItem::ExprWithAlias { expr, .. } => collation_of(expr)
+                        .ok()
+                        .flatten()
+                        .map(|c| c.name)
+                        .filter(|name| !is_binary(name)),
+                    _ => None,
+                })
+                .collect(),
+        );
         // DISTINCT over collated items groups by their keys.
         if matches!(select.distinct, Some(Distinct::Distinct))
             && matches!(&select.group_by, GroupByExpr::Expressions(g, _) if g.is_empty())
@@ -616,8 +653,15 @@ impl VisitorMut for Rewriter {
                 self.changed = true;
             }
             Expr::Function(_) if function_name(expr).as_deref() == Some("collate") => {
-                if let Some(inner) = args_of(expr).first().map(|e| (*e).clone()) {
-                    *expr = Expr::Nested(Box::new(inner));
+                // `collate(1, ...)` fails: the input must be a STRING.
+                let Expr::Function(function) = expr else { unreachable!() };
+                if let FunctionArguments::List(list) = &mut function.args {
+                    list.args.truncate(1);
+                    function.name = sqlparser::ast::ObjectName(vec![
+                        sqlparser::ast::ObjectNamePart::Identifier(sqlparser::ast::Ident::new(
+                            COLLATE_INPUT,
+                        )),
+                    ]);
                     self.changed = true;
                 }
             }
@@ -808,7 +852,7 @@ pub(crate) fn rewrite_collations(sql: &str) -> Result<Option<String>, String> {
     let Some(mut statements) = crate::spark_names::parse_spark_sql(sql) else {
         return Ok(None);
     };
-    let mut rewriter = Rewriter { error: None, changed: false };
+    let mut rewriter = Rewriter { error: None, changed: false, outputs: Vec::new() };
     let _ = VisitMut::visit(&mut statements, &mut rewriter);
     if let Some(error) = rewriter.error {
         return Err(error);
@@ -1149,5 +1193,87 @@ mod tests {
         assert!(error.contains("COLLATION_MISMATCH.EXPLICIT"), "{error}");
         let out = rewrite_collations("SELECT v COLLATE UTF8_LCASE AS k, count(*) FROM t GROUP BY 1").unwrap().unwrap();
         assert!(out.contains("first_value") && out.contains("GROUP BY `spark_collation_key`"), "{out}");
+    }
+}
+
+/// Field metadata key of a STRING column's collation (as the Connect
+/// layer's catalog columns carry it).
+pub const COLLATION_METADATA_KEY: &str = "__spark_rust.collation";
+
+/// The input check `collate(x, c)` becomes once the collation is applied.
+pub(crate) const COLLATE_INPUT: &str = "spark_collate_input";
+
+/// Identity on STRING; any other input is Spark's UNEXPECTED_INPUT_TYPE
+/// (the SQL error rewriter puts the call's text in for the `_`s).
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CollateInput {
+    name: &'static str,
+    signature: datafusion::logical_expr::Signature,
+}
+
+impl CollateInput {
+    /// `name`: [`COLLATE_INPUT`], or `collate` for the DataFrame API's
+    /// `F.collate(col, name)` (SQL rewrites its `collate` first).
+    pub(crate) fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            signature: datafusion::logical_expr::Signature::variadic_any(
+                datafusion::logical_expr::Volatility::Immutable,
+            ),
+        }
+    }
+}
+
+impl datafusion::logical_expr::ScalarUDFImpl for CollateInput {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn signature(&self) -> &datafusion::logical_expr::Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, args: &[DataType]) -> Result<DataType> {
+        Ok(args.first().cloned().unwrap_or(DataType::Utf8))
+    }
+
+    fn return_field_from_args(
+        &self,
+        args: datafusion::logical_expr::ReturnFieldArgs,
+    ) -> Result<datafusion::arrow::datatypes::FieldRef> {
+        let field = &args.arg_fields[0];
+        if !matches!(
+            field.data_type(),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null
+        ) {
+            // The DataFrame API's text; SQL's error rewriter replaces it.
+            let input = match args.scalar_arguments.first() {
+                Some(Some(value)) => value.to_string(),
+                _ => field.name().clone(),
+            };
+            let collation = match args.scalar_arguments.get(1) {
+                Some(Some(ScalarValue::Utf8(Some(name)))) => name.clone(),
+                _ => "_".to_owned(),
+            };
+            return datafusion::common::plan_err!(
+                "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"collate({input}, {collation})\" due to data type mismatch: The first parameter requires the \"STRING\" type, however \"{input}\" has the type \"{}\". SQLSTATE: 42K09",
+                crate::spark_error_sql::type_sql(field.data_type())
+            );
+        }
+        // `(x, 'UTF8_LCASE')`: the output column's collation.
+        let collation = match args.scalar_arguments.get(1) {
+            Some(Some(ScalarValue::Utf8(Some(name)))) => name.clone(),
+            _ => return Ok(field.clone()),
+        };
+        let mut metadata = field.metadata().clone();
+        metadata.insert(COLLATION_METADATA_KEY.to_owned(), collation);
+        Ok(Arc::new(field.as_ref().clone().with_metadata(metadata)))
+    }
+
+    fn invoke_with_args(
+        &self,
+        args: datafusion::logical_expr::ScalarFunctionArgs,
+    ) -> Result<datafusion::logical_expr::ColumnarValue> {
+        Ok(args.args[0].clone())
     }
 }
