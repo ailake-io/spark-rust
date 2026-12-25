@@ -38,7 +38,8 @@ async fn map_extractors_preserve_entries_and_null_semantics() {
         datafusion::arrow::datatypes::DataType::Utf8
             | datafusion::arrow::datatypes::DataType::Utf8View
     ));
-    assert!(!value_field.is_nullable());
+    // So does map_values (`ArrayType(valueType)`).
+    assert!(value_field.is_nullable());
 
     let keys = batch
         .column(0)

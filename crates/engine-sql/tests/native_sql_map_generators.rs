@@ -288,3 +288,27 @@ async fn map_generators_resolve_map_columns_from_registered_tables() {
     assert_eq!(positions.value(0), 0);
     assert_eq!(positions.value(1), 1);
 }
+
+#[tokio::test]
+async fn explode_is_nullable_only_with_nullable_elements_or_outer() {
+    let session = NativeSession::new();
+    let nullable = |sql: &'static str| {
+        let session = &session;
+        async move {
+            let query = session.sql(sql).await.expect("generator query should plan");
+            let schema = query.checked_arrow_schema().expect("analyzed schema");
+            // The plan still executes (optimizer rules rebuild UNNEST).
+            query.collect().await.expect("generator query should execute");
+            schema.fields().iter().map(|field| field.is_nullable()).collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(nullable("SELECT explode(array(1, 2))").await, [false]);
+    assert_eq!(nullable("SELECT explode(array(1, NULL))").await, [true]);
+    assert_eq!(nullable("SELECT explode_outer(array(1, 2))").await, [true]);
+    assert_eq!(nullable("SELECT posexplode(array(1, 2))").await, [false, false]);
+    assert_eq!(nullable("SELECT explode(map('a', 1))").await, [false, false]);
+    assert_eq!(
+        nullable("SELECT count(*) FROM (SELECT explode(array(id, id)) e FROM range(3)) GROUP BY e % 2").await,
+        [false]
+    );
+}

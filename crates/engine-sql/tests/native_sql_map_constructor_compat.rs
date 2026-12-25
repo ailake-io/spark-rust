@@ -158,9 +158,10 @@ async fn map_constructor_schema_tracks_value_nullability() {
         value_nullable(1),
         "an explicit NULL value should produce valueContainsNull=true"
     );
+    // Spark 4.3.0: `map()` is `map<void,void>`, valueContainsNull=false.
     assert!(
-        value_nullable(2),
-        "empty map retains Spark's nullable value type"
+        !value_nullable(2),
+        "an empty map has no NULL values"
     );
 
     let batches = query

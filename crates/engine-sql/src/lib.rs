@@ -151,6 +151,7 @@ mod spark_unbase64;
 pub use spark_delta::DeltaCdfOptions;
 mod spark_cast_rules;
 mod spark_wider_type;
+mod spark_unnest_nullability;
 mod spark_dialect;
 mod spark_zone_names;
 mod spark_division;
@@ -12360,6 +12361,8 @@ impl ScalarUDFImpl for MapConcatFunction {
         }
         let mut key_types = Vec::with_capacity(argument_types.len());
         let mut value_types = Vec::with_capacity(argument_types.len());
+        // Spark: `valueContainsNull` of any input.
+        let mut values_nullable = false;
         for data_type in argument_types {
             let DataType::Map(entries, _) = data_type else {
                 return Err(DataFusionError::Plan(format!(
@@ -12378,6 +12381,7 @@ impl ScalarUDFImpl for MapConcatFunction {
             }
             key_types.push(fields[0].data_type().clone());
             value_types.push(fields[1].data_type().clone());
+            values_nullable |= fields[1].is_nullable();
         }
         let key_type =
             datafusion::logical_expr::type_coercion::binary::type_union_resolution(&key_types)
@@ -12391,7 +12395,7 @@ impl ScalarUDFImpl for MapConcatFunction {
                 })?;
         let fields = Fields::from(vec![
             Field::new("key", key_type, false),
-            Field::new("value", value_type, true),
+            Field::new("value", value_type, values_nullable),
         ]);
         Ok(DataType::Map(
             std::sync::Arc::new(Field::new("entries", DataType::Struct(fields), false)),
@@ -18465,6 +18469,9 @@ impl NativeSession {
                 .with_analyzer_rule(Arc::new(SparkClockAliasesRule))
                 .with_analyzer_rule(Arc::new(SparkArraysZipNamesRule))
                 .with_analyzer_rule(Arc::new(SparkGroupingIdRule))
+                .with_analyzer_rule(Arc::new(
+                    spark_unnest_nullability::SparkUnnestNullability,
+                ))
                 .with_analyzer_rule(Arc::new(spark_partition_id::SparkPartitionIdRule))
                 .with_analyzer_rule(Arc::new(spark_local_scan::SparkLocalScanRule))
                 .with_analyzer_rule(Arc::new(trunc_null::TruncNullFormatRule))
@@ -18486,7 +18493,8 @@ impl NativeSession {
                 .with_physical_optimizer_rule(Arc::new(spark_ordered_merge::SparkOrderedMergeRule))
                 .with_physical_optimizer_rule(Arc::new(spark_stable_sort::SparkStableSortRule))
                 .with_optimizer_rule(Arc::new(ordered_limit::ListingScanFullListingRule))
-                .with_optimizer_rule(Arc::new(spark_stable_sort::KeepSortUnderAggregateRule)),
+                .with_optimizer_rule(Arc::new(spark_stable_sort::KeepSortUnderAggregateRule))
+                .with_optimizer_rule(Arc::new(spark_unnest_nullability::SparkUnnestNullability)),
         )
         .build();
         let mut context = SessionContext::new_with_state(state);
