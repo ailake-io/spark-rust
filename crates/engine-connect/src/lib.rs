@@ -8871,6 +8871,47 @@ impl ConnectSession {
                 target_table.quoted_name()
             )));
         }
+        // Static partition values fill their columns: the data must match
+        // the other columns (Spark names those only).
+        if column_list.is_empty() && !static_partitions.is_empty() {
+            let schema = parse_spark_schema(&target_table.schema_ddl)?;
+            let is_static = |column: &str| {
+                insert.partitioned.iter().flatten().any(|expr| {
+                    matches!(expr, datafusion::sql::sqlparser::ast::Expr::BinaryOp { left, op, .. }
+                        if *op == datafusion::sql::sqlparser::ast::BinaryOperator::Eq
+                            && left.to_string().trim_matches('`').eq_ignore_ascii_case(column))
+                })
+            };
+            let table_columns: Vec<String> = schema
+                .fields()
+                .iter()
+                .filter(|field| !is_static(field.name()))
+                .map(|field| format!("`{}`", field.name()))
+                .collect();
+            if let Ok(planned) = self.sql.sql(&source.to_string()).await {
+                let data: Vec<String> = planned
+                    .arrow_schema()
+                    .fields()
+                    .iter()
+                    .map(|field| format!("`{}`", field.name()))
+                    .collect();
+                if data.len() != table_columns.len() {
+                    let reason = if data.len() > table_columns.len() {
+                        ("TOO_MANY_DATA_COLUMNS", "too many data columns")
+                    } else {
+                        ("NOT_ENOUGH_DATA_COLUMNS", "not enough data columns")
+                    };
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "[INSERT_COLUMN_ARITY_MISMATCH.{}] Cannot write to {}, the reason is {}:\nTable columns: {}.\nData columns: {}.",
+                        reason.0,
+                        target_table.quoted_name(),
+                        reason.1,
+                        table_columns.join(", "),
+                        data.join(", ")
+                    )));
+                }
+            }
+        }
         let write = proto::WriteOperation {
             input: Some(proto::Relation {
                 common: None,
@@ -12648,14 +12689,19 @@ impl ConnectSession {
                                 | ArrowDataType::FixedSizeList(_, _)
                         );
                         if !is_array && !is_map {
+                            let name = match (generator.with_position, generator.outer) {
+                                (false, false) => "explode",
+                                (false, true) => "explode_outer",
+                                (true, false) => "posexplode",
+                                (true, true) => "posexplode_outer",
+                            };
+                            // A computed argument was projected as `__gen_src` first.
+                            let column = generator_source_name(project)
+                                .filter(|_| generator.source_column == "__gen_src")
+                                .unwrap_or_else(|| generator.source_column.clone());
                             return Err(ConnectError::UnsupportedPlan(format!(
-                                "native {} requires an ARRAY or MAP column, got {}",
-                                if generator.outer {
-                                    "explode_outer"
-                                } else {
-                                    "explode"
-                                },
-                                field.data_type()
+                                "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{name}({column})\" due to data type mismatch: The first parameter requires the (\"ARRAY\" or \"MAP\") type, however \"{column}\" has the type \"{}\". SQLSTATE: 42K09;",
+                                spark_type_name(field.data_type())
                             )));
                         }
                         let mut temporary = "__spark_rust_explode_value".to_string();
@@ -20871,6 +20917,20 @@ fn as_of_join_candidates(join: &proto::AsOfJoin) -> Result<proto::Relation, Conn
         }))),
     };
     Ok(joined)
+}
+
+/// Spark's name of the argument `generator_source_rewrite` projected.
+fn generator_source_name(project: &proto::Project) -> Option<String> {
+    let Some(proto::relation::RelType::Project(inner)) = project.input.as_ref()?.rel_type.as_ref()
+    else {
+        return None;
+    };
+    inner.expressions.iter().find_map(|expression| match expression.expr_type.as_ref() {
+        Some(proto::expression::ExprType::Alias(alias)) if alias.name == ["__gen_src"] => {
+            spark_auto_name(alias.expr.as_deref()?)
+        }
+        _ => None,
+    })
 }
 
 /// `explode(<expression>)` in a Project: compute the collection as a

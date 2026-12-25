@@ -4210,6 +4210,40 @@ fn with_error_position(
     if let Some(text) = sql.and_then(|sql| engine_sql::spark_sql_error(message, sql)) {
         return spark_status(status.code(), text);
     }
+    // DataFrame `filter(lit('abc'))`: Spark's FILTER_NOT_BOOLEAN.
+    if let Some(rest) = message
+        .split_once("Cannot create filter with non-boolean predicate '")
+        .map(|(_, rest)| rest)
+        .filter(|_| sql.is_none())
+    {
+        let parsed = rest.rsplit_once("' returning ").and_then(|(predicate, data_type)| {
+            let data_type = data_type.lines().next()?.trim();
+            let data_type: datafusion::arrow::datatypes::DataType = data_type.parse().ok()?;
+            // `Utf8("abc")` / `Int64(1)` literals print as their value.
+            let name = match predicate.split_once('(') {
+                Some((head, value))
+                    if !head.is_empty() && head.chars().all(|c| c.is_ascii_alphanumeric()) =>
+                {
+                    let value = value.strip_suffix(')')?;
+                    value
+                        .strip_prefix('"')
+                        .and_then(|v| v.strip_suffix('"'))
+                        .unwrap_or(value)
+                        .to_owned()
+                }
+                _ => predicate.to_owned(),
+            };
+            Some((name, crate::spark_type_name(&data_type)))
+        });
+        if let Some((name, data_type)) = parsed {
+            return spark_status(
+                status.code(),
+                format!(
+                    "[DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN] Cannot resolve \"{name}\" due to data type mismatch: Filter expression \"{name}\" of type \"{data_type}\" is not a boolean. SQLSTATE: 42K09;"
+                ),
+            );
+        }
+    }
     // Spark appends the plan to these: `;` (and the SELECT's origin in SQL).
     if (message.starts_with("[MISSING_AGGREGATION]") || message.starts_with("[MISSING_GROUP_BY]"))
         && message.ends_with("SQLSTATE: 42803")

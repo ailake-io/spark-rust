@@ -214,3 +214,13 @@ Conferido com probes contra o Spark 4.3.0:
 - `[INVALID_EXTRACT_FIELD] Cannot extract `X` from "..."` com a posição do Spark para `extract` e `date_part`.
 - Sonda de data e hora q2: 41/10 → 47/4.
 
+
+### 2026-12-25 — tipos, DDL e mensagens de erro
+
+- Nulidade de `explode`/`posexplode`/`inline` e valores de `map` (e4d42a9); `sum` DECIMAL com checagem e `avg` leniente em janelas (7bebc3a).
+- Campos de variável de lambda (`x.a`), caixa dos campos em `CAST(.. AS STRUCT<B: INT>)`, DATE com TIMESTAMP em `VALUES` (d3b44a0).
+- Tipos de INTERSECT/EXCEPT, comparações de tipos aninhados e `CASE x WHEN` simples (3840f7e); ramos TIMESTAMP/STRING, simplificação de `CASE`, DOUBLE → DECIMAL, erros de `to_number` (5fa364f).
+- DDL (b650204): `CLUSTERED BY ... INTO n BUCKETS`, `CREATE TABLE ... LIKE`, metadados de view persistente (`DESCRIBE EXTENDED`, `SHOW CREATE TABLE`, `ALTER VIEW SET/UNSET TBLPROPERTIES/RENAME`), `EXPECT_TABLE_NOT_VIEW`/`EXPECT_VIEW_NOT_TABLE`, `ALTER TABLE ... PARTITION ... RENAME`, `SET SERDEPROPERTIES`, `TRUNCATE` mantém partições, `SHOW TABLE EXTENDED`.
+- Erros (159ac65 e seguinte): `INCOMPATIBLE_COLUMN_TYPE` em INTERSECT/EXCEPT; AND/OR com texto vira BOOLEAN, outros tipos `BINARY_OP_WRONG_TYPE`/`DIFF_TYPES`; `NOT 'x'` com `CAST_INVALID_INPUT` e contexto SQL; BETWEEN com casts de comparação e `commonexpressionref()`; `-x`/`+x`/`~x`, `'a' || array`; `SELECT 1 HAVING ...` sem FROM; HAVING só com agregados dá `UNRESOLVED_COLUMN` com sugestão; tipos de entrada de `abs`/`length`/`array_contains` (`NULL_TYPE`), número de argumentos de `sqrt`, CAST de STRUCT para ARRAY; DataFrame `explode(lit(1))` e `filter(lit('abc'))`; `INSERT ... PARTITION (p=v)` com aridade do Spark.
+- Sondas de erro: q1 8/65 (todas só pelo plano que o Spark anexa à mensagem), q4 1/20, q5 1/18, q6 1/12.
+- Restantes: texto de `explode(coluna)` em SQL (a mensagem do DataFusion não traz o tipo); `sqrt()` sem argumentos; `INSERT ... PARTITION` com aridade errada: texto igual, mas o Spark reporta a classe `INSERT_PARTITION_COLUMN_ARITY_MISMATCH` com outros parâmetros; views temporárias em `SHOW TABLE EXTENDED`; `Created Time` aproximado pela data do diretório.
