@@ -269,3 +269,75 @@ async fn temp_view_shadows_table_and_databases_persist_in_hive_mode() {
     );
     assert_eq!(ok(&reopened, "SELECT * FROM t").await, ["| a |", "| 1 |"]);
 }
+
+// Debug builds plan DDL through deep (unoptimized) frames: a big stack.
+#[test]
+fn ddl_like_views_and_partitions_follow_spark() {
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(ddl_like_views_and_partitions())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn ddl_like_views_and_partitions() {
+    let dir = TempDir::new();
+    let session = ConnectSession::with_catalog(dir.0.join("wh"), None).unwrap();
+    ok(&session, "CREATE TABLE b (a INT, b STRING) USING parquet CLUSTERED BY (a) SORTED BY (b) INTO 3 BUCKETS").await;
+    let bad = sql(&session, "CREATE TABLE z (a INT) USING parquet CLUSTERED BY (a) INTO 0 BUCKETS")
+        .await
+        .unwrap_err();
+    assert!(bad.contains("[INVALID_BUCKET_COUNT]"), "{bad}");
+
+    // LIKE copies columns, bucketing and storage options; USING changes the provider.
+    ok(&session, "ALTER TABLE b SET SERDEPROPERTIES ('k'='v')").await;
+    ok(&session, "CREATE TABLE l LIKE b USING json").await;
+    let create = ok(&session, "SHOW CREATE TABLE l").await.join("\n");
+    assert!(create.contains("USING json"), "{create}");
+    assert!(create.contains("'k' = 'v'"), "{create}");
+    assert!(create.contains("INTO 3 BUCKETS"), "{create}");
+    let exists = sql(&session, "CREATE TABLE l LIKE b").await.unwrap_err();
+    assert!(exists.contains("[TABLE_OR_VIEW_ALREADY_EXISTS]"), "{exists}");
+    ok(&session, "CREATE TABLE IF NOT EXISTS l LIKE b").await;
+
+    // Persistent views keep comments and TBLPROPERTIES; table commands reject them.
+    ok(&session, "CREATE VIEW v (x COMMENT 'cx') COMMENT 'vc' TBLPROPERTIES ('p'='q') AS SELECT a FROM b").await;
+    ok(&session, "ALTER VIEW v SET TBLPROPERTIES ('p2'='q2')").await;
+    ok(&session, "ALTER VIEW v UNSET TBLPROPERTIES ('p')").await;
+    assert_eq!(ok(&session, "SHOW TBLPROPERTIES v").await, ["| key | value |", "| p2 | q2 |"]);
+    let describe = ok(&session, "DESCRIBE EXTENDED v").await.join("\n");
+    assert!(describe.contains("| x | int | cx |"), "{describe}");
+    assert!(describe.contains("| Type | VIEW |"), "{describe}");
+    assert!(describe.contains("| View Original Text | SELECT a FROM b |"), "{describe}");
+    let truncate = sql(&session, "TRUNCATE TABLE v").await.unwrap_err();
+    assert!(
+        truncate.contains("[EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE] 'TRUNCATE TABLE' expects a table but `spark_catalog`.`default`.`v` is a view."),
+        "{truncate}"
+    );
+    let alter = sql(&session, "ALTER VIEW b SET TBLPROPERTIES ('a'='b')").await.unwrap_err();
+    assert!(alter.contains("[EXPECT_VIEW_NOT_TABLE.USE_ALTER_TABLE]"), "{alter}");
+    ok(&session, "ALTER VIEW v RENAME TO w").await;
+    let moved = sql(&session, "ALTER VIEW w RENAME TO other.w").await.unwrap_err();
+    assert!(moved.contains("[RENAME_TABLE_SOURCE_DESTINATION_DATABASE_MISMATCH]"), "{moved}");
+
+    // Partitions rename, survive TRUNCATE and read as nullable.
+    ok(&session, "CREATE TABLE p (a INT, p STRING) USING parquet PARTITIONED BY (p)").await;
+    ok(&session, "INSERT INTO p VALUES (1, 'x'), (2, 'y')").await;
+    ok(&session, "ALTER TABLE p PARTITION (p='x') RENAME TO PARTITION (p='z')").await;
+    let taken = sql(&session, "ALTER TABLE p PARTITION (p='z') RENAME TO PARTITION (p='y')")
+        .await
+        .unwrap_err();
+    assert!(taken.contains("[PARTITIONS_ALREADY_EXIST]"), "{taken}");
+    assert_eq!(ok(&session, "SHOW PARTITIONS p").await, ["| partition |", "| p=y |", "| p=z |"]);
+    let shown = ok(&session, "SHOW TABLE EXTENDED LIKE 'p'").await.join("\n");
+    assert!(shown.contains("Partition Columns: [`p`]"), "{shown}");
+    ok(&session, "TRUNCATE TABLE p").await;
+    assert_eq!(ok(&session, "SHOW PARTITIONS p").await, ["| partition |", "| p=y |", "| p=z |"]);
+}

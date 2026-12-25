@@ -867,7 +867,7 @@ async fn bucket_by_validation_follows_spark() {
         (2, &["nope"], &[]),
     ))
     .await;
-    assert!(message.contains("[COLUMN_NOT_DEFINED_IN_TABLE] bucket column `nope` is not defined in table default.t, defined table columns are: `a`."), "{message}");
+    assert!(message.contains("[COLUMN_NOT_DEFINED_IN_TABLE] bucket column `nope` is not defined in table `spark_catalog`.`default`.`t`, defined table columns are: `a`."), "{message}");
     let message = error(bucketed_command(
         "t",
         "SELECT 1 AS a, 2 AS p",

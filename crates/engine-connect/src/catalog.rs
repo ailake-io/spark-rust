@@ -1517,6 +1517,9 @@ pub(crate) fn show_create_table(
             })
             .collect::<Vec<_>>()
     };
+    if table.provider == "view" {
+        return show_create_view(table, schema, &quote_pairs);
+    }
     let mut out = format!(
         "CREATE TABLE spark_catalog.{}.{} ",
         quote_if_needed(&table.database),
@@ -1590,6 +1593,51 @@ pub(crate) fn show_create_table(
         out.push_str("TBLPROPERTIES ");
         out.push_str(&concat_by_multi_lines(&quote_pairs(&properties)));
     }
+    out
+}
+
+/// `ShowCreateTableCommand.showCreateView`: columns with their comments,
+/// COMMENT, TBLPROPERTIES, the schema mode and the original text.
+fn show_create_view(
+    table: &CatalogTable,
+    schema: &datafusion::arrow::datatypes::Schema,
+    quote_pairs: &dyn Fn(&BTreeMap<String, String>) -> Vec<String>,
+) -> String {
+    let mut out = format!(
+        "CREATE VIEW {}.{} ",
+        quote_if_needed(&table.database),
+        quote_if_needed(&table.name)
+    );
+    let columns = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let comment = crate::field_comment(field)
+                .map(|comment| format!(" COMMENT '{}'", escape_single_quoted(&comment)))
+                .unwrap_or_default();
+            format!("{}{comment}", quote_if_needed(field.name()))
+        })
+        .collect::<Vec<_>>();
+    out.push_str(&concat_by_multi_lines(&columns));
+    if let Some(comment) = table.properties.get("__spark_rust.comment") {
+        out.push_str(&format!("COMMENT '{}'\n", escape_single_quoted(comment)));
+    }
+    let properties = table
+        .properties
+        .iter()
+        .filter(|(key, _)| !key.starts_with("__spark_rust."))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<BTreeMap<_, _>>();
+    if !properties.is_empty() {
+        out.push_str("TBLPROPERTIES ");
+        out.push_str(&concat_by_multi_lines(&quote_pairs(&properties)));
+    }
+    let text = table
+        .options
+        .get("viewOriginalText")
+        .or_else(|| table.options.get("viewText"))
+        .map_or("", String::as_str);
+    out.push_str(&format!("WITH SCHEMA COMPENSATION\nAS {text}\n"));
     out
 }
 

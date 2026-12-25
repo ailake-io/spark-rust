@@ -3745,6 +3745,31 @@ fn parse_error_text(message: &str, sql: &str) -> Option<String> {
     Some(text)
 }
 
+/// `; line L pos P` of a DDL command's table: the word after its keywords
+/// (`SHOW TABLE EXTENDED`: the LIKE pattern).
+fn command_table_position(sql: &str) -> Option<String> {
+    const KEYWORDS: [&str; 8] =
+        ["ALTER", "TABLE", "VIEW", "TRUNCATE", "MSCK", "REPAIR", "SHOW", "PARTITIONS"];
+    let upper = sql.to_ascii_uppercase();
+    let skip = |at: usize| at + (upper[at..].len() - upper[at..].trim_start().len());
+    let mut at = skip(0);
+    if upper[at..].starts_with("SHOW TABLE EXTENDED") {
+        at = skip(upper.find(" LIKE ")? + 6);
+    } else {
+        loop {
+            let end = upper[at..].find(char::is_whitespace).map_or(upper.len(), |end| at + end);
+            if !KEYWORDS.contains(&&upper[at..end]) {
+                break;
+            }
+            at = skip(end);
+        }
+    }
+    let before = sql.get(..at)?;
+    let line = before.matches('\n').count() + 1;
+    let pos = before.rsplit('\n').next().unwrap_or(before).chars().count();
+    (at < sql.len()).then(|| format!("; line {line} pos {pos}"))
+}
+
 /// `; line L pos P` of the `GROUP BY`/`ORDER BY` item `index` (a number).
 fn clause_item_position(sql: &str, clause: &str, index: &str) -> Option<String> {
     let lower = sql.to_ascii_lowercase();
@@ -3979,10 +4004,25 @@ fn missing_table_text(message: &str, sql: Option<&str>, database: &str) -> Optio
                 .join(".");
             Some((format!("; line {line} pos {pos};"), written))
         });
+        // SHOW TABLE EXTENDED ... PARTITION names the table by its LIKE text.
+        let found = found.or_else(|| {
+            sql.filter(|sql| sql.trim_start().to_ascii_uppercase().starts_with("SHOW TABLE EXTENDED"))
+                .and_then(command_table_position)
+                .map(|suffix| (format!("{suffix};"), name.to_owned()))
+        });
         let (suffix, shown) = found.unwrap_or_else(|| (";".to_owned(), name.to_owned()));
+        // DDL commands resolve a table or view only (no builtin namespace).
+        let like = sql.is_some_and(|sql| {
+            let upper = sql.trim_start().to_ascii_uppercase();
+            (upper.starts_with("CREATE TABLE") && upper.contains(" LIKE "))
+                || ["ALTER ", "SHOW ", "TRUNCATE ", "ANALYZE ", "REFRESH ", "MSCK ", "COMMENT "]
+                    .iter()
+                    .any(|command| upper.starts_with(command))
+        });
+        let builtin = if like { "" } else { "`system`.`builtin`, " };
         (
             shown,
-            format!("`system`.`builtin`, `system`.`session`, {current}"),
+            format!("{builtin}`system`.`session`, {current}"),
             suffix,
         )
     };
@@ -4138,6 +4178,19 @@ fn with_error_position(
     {
         if let Some(text) = missing_table_text(message, sql, database) {
             return spark_status(status.code(), text);
+        }
+        return status;
+    }
+    // Spark points at the command's table name (not for RENAME).
+    if (message.starts_with("[EXPECT_TABLE_NOT_VIEW.")
+        || message.starts_with("[EXPECT_VIEW_NOT_TABLE.")
+        || message.starts_with("[EXPECT_PERMANENT_VIEW_NOT_TEMP]"))
+        && message.ends_with("SQLSTATE: 42809")
+        && !message.contains("'ALTER TABLE' expects")
+        && !message.contains("does not support ALTER VIEW.")
+    {
+        if let Some(suffix) = sql.and_then(command_table_position) {
+            return spark_status(status.code(), format!("{message}{suffix}"));
         }
         return status;
     }

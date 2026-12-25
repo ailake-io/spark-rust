@@ -23659,6 +23659,11 @@ impl NativeGroupedData {
 }
 
 /// Spark's `ExternalCatalogUtils.escapePathName` for partition values.
+/// `expr` typed as nullable (Spark's partition columns, for one).
+pub fn spark_nullable_expr(expr: Expr) -> Expr {
+    spark_cast_rules::spark_nullable(expr)
+}
+
 pub fn spark_escape_path_name(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
