@@ -152,6 +152,7 @@ pub use spark_delta::DeltaCdfOptions;
 mod spark_cast_rules;
 mod spark_wider_type;
 mod spark_unnest_nullability;
+mod spark_ast_rewrite;
 mod spark_dialect;
 mod spark_zone_names;
 mod spark_division;
@@ -21728,6 +21729,7 @@ impl NativeSession {
         let query = named.as_deref().unwrap_or(query).to_string();
         let query = like::rewrite_like_quantifiers(&query).unwrap_or(query);
         let query = empty_map_rewrite::rewrite_empty_map_calls(&query).unwrap_or(query);
+        let query = spark_ast_rewrite::rewrite_spark_ast(&query).unwrap_or(query);
         let query = array_position_rewrite::rewrite_array_position_calls(&query).unwrap_or(query);
         let query = spark_clock_rewrite::rewrite_clock_aliases(&query).unwrap_or(query);
         let query = spark_timestamp_precision::preserve_nanos_literals(

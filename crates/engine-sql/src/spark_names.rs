@@ -695,6 +695,16 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
             format!("RLIKE({}, {})", spark_name(expr)?, spark_name(pattern)?),
             *negated,
         ),
+        // Spark names a cast to a complex type after its input.
+        Expr::Cast {
+            expr,
+            data_type:
+                sqlparser::ast::DataType::Array(_)
+                | sqlparser::ast::DataType::Map(..)
+                | sqlparser::ast::DataType::Struct(..),
+            format: None,
+            ..
+        } => spark_name(expr)?,
         Expr::Cast {
             kind: CastKind::Cast | CastKind::DoubleColon,
             expr,
